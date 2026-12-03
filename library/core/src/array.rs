@@ -6,13 +6,44 @@ use crate::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
 use crate::convert::TryFrom;
 use crate::default::Default;
 use crate::fmt::{Debug, Formatter, Result};
-use crate::intrinsics::{is_copy, read, uninit, write};
+use crate::intrinsics::{is_copy, read, write};
 use crate::iter::{DoubleEndedIterator, ExactSizeIterator, IntoIterator, Iterator};
 use crate::marker::Copy;
 use crate::mem::{ManuallyDrop, MaybeUninit, drop};
 use crate::ops::{Drop, FnMut};
 use crate::option::Option::{self, None, Some};
 use crate::slice::{Iter, IterMut};
+
+macro_rules! array_tuple {
+    (@type $ty:ident $value:ident) => { $ty };
+    ($size:literal; $($value:ident),+ $(,)?) => {
+        impl<T> From<[T; $size]> for ($(array_tuple!(@type T $value),)+) {
+            fn from(array: [T; $size]) -> Self {
+                let [$($value,)+] = array;
+                ($($value,)+)
+            }
+        }
+
+        impl<T> From<($(array_tuple!(@type T $value),)+)> for [T; $size] {
+            fn from(tuple: ($(array_tuple!(@type T $value),)+)) -> Self {
+                let ($($value,)+) = tuple;
+                [$($value,)+]
+            }
+        }
+    };
+}
+array_tuple!(1; a);
+array_tuple!(2; a, b);
+array_tuple!(3; a, b, c);
+array_tuple!(4; a, b, c, d);
+array_tuple!(5; a, b, c, d, e);
+array_tuple!(6; a, b, c, d, e, f);
+array_tuple!(7; a, b, c, d, e, f, g);
+array_tuple!(8; a, b, c, d, e, f, g, h);
+array_tuple!(9; a, b, c, d, e, f, g, h, i);
+array_tuple!(10; a, b, c, d, e, f, g, h, i, j);
+array_tuple!(11; a, b, c, d, e, f, g, h, i, j, k);
+array_tuple!(12; a, b, c, d, e, f, g, h, i, j, k, l);
 
 /// The slice's length did not match the array's length.
 #[derive(Clone, Copy, Debug)]
@@ -101,14 +132,30 @@ impl<T, const N: usize> crate::borrow::BorrowMut<[T]> for [T; N] {
 /// An array of `N` elements, each `cb(i)` for its index `i`, made in
 /// order.
 pub fn from_fn<T, const N: usize, F: FnMut(usize) -> T>(mut cb: F) -> [T; N] {
-    // Each element is written once before the array is used.
-    let mut array: ManuallyDrop<[T; N]> = ManuallyDrop::new(unsafe { uninit() });
-    let mut i = 0;
-    while i < N {
-        unsafe { write(&mut array.value[i], cb(i)) };
-        i += 1;
+    // This guard owns exactly the prefix that has been initialized so far.
+    let mut array: IntoIter<T, N> = IntoIter {
+        data: MaybeUninit::uninit(),
+        owner: crate::marker::PhantomData,
+        start: 0,
+        end: 0,
+    };
+    while array.end < N {
+        let value = cb(array.end);
+        // SAFETY: end is the next unwritten slot in the array.
+        unsafe { write((array.data.as_mut_ptr() as *mut T).add(array.end), value) };
+        array.end += 1;
     }
-    ManuallyDrop::into_inner(array)
+    let array = ManuallyDrop::new(array);
+    // SAFETY: every element is initialized. Suppressing the guard's drop
+    // transfers ownership of the entire array to the caller.
+    unsafe { read(array.value.data.as_ptr()) }
+}
+
+/// Builds an array from clones of `value`, moving the original into the last
+/// slot. An empty array drops the value without cloning it.
+pub fn repeat<T: Clone, const N: usize>(value: T) -> [T; N] {
+    let mut repeated = crate::iter::repeat_n(value, N);
+    from_fn(|_| repeated.next().unwrap())
 }
 
 impl<T, const N: usize> [T; N] {
@@ -132,8 +179,33 @@ impl<T, const N: usize> [T; N] {
     }
 
     /// An array of references to each element.
-    pub fn each_ref(&self) -> [&T; N] {
-        from_fn(|i| &self[i])
+    pub const fn each_ref(&self) -> [&T; N] {
+        let mut refs = MaybeUninit::<[&T; N]>::uninit();
+        let output = refs.as_mut_ptr().cast::<&T>();
+        let mut i = 0;
+        while i < N {
+            // SAFETY: output points to N reference slots, each written once.
+            unsafe { output.add(i).write(&self[i]) };
+            i += 1;
+        }
+        // SAFETY: the loop initialized every slot.
+        unsafe { refs.assume_init() }
+    }
+
+    /// An array of exclusive references to each element.
+    pub const fn each_mut(&mut self) -> [&mut T; N] {
+        let mut refs = MaybeUninit::<[&mut T; N]>::uninit();
+        let output = refs.as_mut_ptr().cast::<&mut T>();
+        let input = self as *mut [T; N] as *mut T;
+        let mut i = 0;
+        while i < N {
+            // SAFETY: both pointers address N elements, and each index is
+            // borrowed and written exactly once under the exclusive input borrow.
+            unsafe { output.add(i).write(&mut *input.add(i)) };
+            i += 1;
+        }
+        // SAFETY: the loop initialized every slot with a disjoint reference.
+        unsafe { refs.assume_init() }
     }
 }
 
@@ -148,6 +220,12 @@ pub struct IntoIter<T, const N: usize> {
 }
 
 impl<T, const N: usize> IntoIter<T, N> {
+    /// Creates an iterator that owns the array's elements.
+    #[deprecated(since = "1.59.0", note = "use `IntoIterator::into_iter` instead")]
+    pub fn new(array: [T; N]) -> Self {
+        IntoIterator::into_iter(array)
+    }
+
     /// Exclusive access to elements not yielded by this iterator.
     pub fn as_mut_slice(&mut self)->&mut [T] {
         // SAFETY: exactly start..end remains initialized; the iterator is
@@ -241,6 +319,13 @@ impl<T, const N: usize> Iterator for IntoIter<T, N> {
 }
 
 impl<T, const N: usize> ExactSizeIterator for IntoIter<T, N> {}
+impl<T, const N: usize> crate::iter::FusedIterator for IntoIter<T, N> {}
+
+impl<T, const N: usize> Default for IntoIter<T, N> {
+    fn default() -> Self {
+        Self { data: MaybeUninit::uninit(), owner: crate::marker::PhantomData, start: 0, end: 0 }
+    }
+}
 
 impl<T, const N: usize> DoubleEndedIterator for IntoIter<T, N> {
     fn next_back(&mut self) -> Option<T> {

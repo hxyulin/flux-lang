@@ -22,7 +22,6 @@ use crate::result::Result::{self, Err, Ok};
 /// A sized value that may be mutated through a shared reference.
 /// The caller must uphold aliasing and data-race rules when using `get`.
 /// This has `T`'s size and alignment, but hides its niches from enclosing enums.
-/// Borrowed cell storage is not supported by constant evaluation yet.
 #[lang = "unsafe_cell"]
 pub struct UnsafeCell<T: ?Sized> {
     value: T,
@@ -36,8 +35,17 @@ impl<T> UnsafeCell<T> {
     }
 
     /// Takes the value out of the cell.
-    pub fn into_inner(self) -> T {
+    #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
+    pub const fn into_inner(self) -> T {
         self.value
+    }
+
+    /// Replaces the value, returning the old value without dropping it.
+    /// # Safety
+    /// The caller must have exclusive access to the wrapped value.
+    pub const unsafe fn replace(&self, value: T) -> T {
+        // SAFETY: the caller guarantees exclusive access for this operation.
+        mem::replace(unsafe { self.as_mut_unchecked() }, value)
     }
 }
 
@@ -50,8 +58,30 @@ impl<T: ?Sized> UnsafeCell<T> {
 
     /// Exclusive access to the value.
     #[inline(always)]
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         &mut self.value
+    }
+
+    /// Views an exclusively borrowed value through an `UnsafeCell`.
+    pub const fn from_mut(value: &mut T) -> &mut Self {
+        // SAFETY: UnsafeCell has the same layout and metadata as T.
+        unsafe { &mut *(value as *mut T as *mut Self) }
+    }
+
+    /// Borrows the wrapped value for shared access.
+    /// # Safety
+    /// The caller must prevent mutation outside inner `UnsafeCell`s for the borrow.
+    pub const unsafe fn as_ref_unchecked(&self) -> &T {
+        // SAFETY: the caller guarantees shared reference validity.
+        unsafe { self.get().as_ref_unchecked() }
+    }
+
+    /// Borrows the wrapped value for exclusive access.
+    /// # Safety
+    /// The caller must prevent all other accesses to the value for the borrow.
+    pub const unsafe fn as_mut_unchecked(&self) -> &mut T {
+        // SAFETY: the caller guarantees exclusive reference validity.
+        unsafe { self.get().as_mut_unchecked() }
     }
 }
 
@@ -98,8 +128,9 @@ impl<T> Cell<T> {
     }
 
     /// Stores `val`, returning the old value.
-    pub fn replace(&self, val: T) -> T {
-        mem::replace(as_mut(&self.value), val)
+    pub const fn replace(&self, val: T) -> T {
+        // SAFETY: Cell provides exclusive access to its payload for this swap.
+        unsafe { crate::ptr::replace(self.as_ptr(), val) }
     }
 
     /// Swaps the values of two cells.
@@ -111,7 +142,8 @@ impl<T> Cell<T> {
     }
 
     /// The value, taking the cell.
-    pub fn into_inner(self) -> T {
+    #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
+    pub const fn into_inner(self) -> T {
         self.value
     }
 }
@@ -119,17 +151,17 @@ impl<T> Cell<T> {
 impl<T: ?Sized> Cell<T> {
     /// The value, mutably: the cell is borrowed mutably, so no one else
     /// sees it.
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         &mut self.value
     }
 
     /// A pointer to the value.
     pub const fn as_ptr(&self) -> *mut T {
-        &self.value as *const T as *mut T
+        self as *const Self as *mut T
     }
 
     /// The exclusively borrowed value, viewed as a cell.
-    pub fn from_mut(t: &mut T) -> &Cell<T> {
+    pub const fn from_mut(t: &mut T) -> &Cell<T> {
         // SAFETY: a cell has its value's layout, and the exclusive borrow
         // prevents other access for the returned lifetime.
         unsafe { &*(t as *mut T as *const Cell<T>) }
@@ -144,9 +176,29 @@ impl<T> Cell<[T]> {
     }
 }
 
+impl<T, const N: usize> Cell<[T; N]> {
+    /// Views the array as individually mutable cells.
+    pub const fn as_array_of_cells(&self) -> &[Cell<T>; N] {
+        // SAFETY: Cell<T> has T's layout and preserves the array alignment.
+        unsafe { &*(self as *const Self as *const [Cell<T>; N]) }
+    }
+}
+
+impl<T> AsRef<[Cell<T>]> for Cell<[T]> {
+    fn as_ref(&self) -> &[Cell<T>] { self.as_slice_of_cells() }
+}
+
+impl<T, const N: usize> AsRef<[Cell<T>; N]> for Cell<[T; N]> {
+    fn as_ref(&self) -> &[Cell<T>; N] { self.as_array_of_cells() }
+}
+
+impl<T, const N: usize> AsRef<[Cell<T>]> for Cell<[T; N]> {
+    fn as_ref(&self) -> &[Cell<T>] { self.as_array_of_cells() }
+}
+
 impl<T: Copy> Cell<T> {
     /// A copy of the value.
-    pub fn get(&self) -> T {
+    pub const fn get(&self) -> T {
         self.value
     }
 
@@ -219,6 +271,8 @@ impl Display for BorrowError {
     }
 }
 
+impl crate::error::Error for BorrowError {}
+
 /// What `RefCell::try_borrow_mut` gives where the value is lent.
 pub struct BorrowMutError {
     _private: (),
@@ -235,6 +289,8 @@ impl Display for BorrowMutError {
         f.pad("RefCell already borrowed")
     }
 }
+
+impl crate::error::Error for BorrowMutError {}
 
 /// `Cell { value: 5 }`, as rustc's.
 impl<T: Copy + Debug> Debug for Cell<T> {
@@ -282,7 +338,8 @@ impl<T> RefCell<T> {
     }
 
     /// The value, taking the cell.
-    pub fn into_inner(self) -> T {
+    #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
+    pub const fn into_inner(self) -> T {
         self.value
     }
 
@@ -329,6 +386,17 @@ impl<T: ?Sized> RefCell<T> {
         }
         self.borrow.set(b + 1);
         Ok(Ref { value: &self.value, borrow: &self.borrow })
+    }
+
+    /// Borrows the value without incrementing the shared borrow count.
+    /// # Safety
+    /// The caller must prevent mutable borrowing while the returned reference lives.
+    pub unsafe fn try_borrow_unguarded(&self) -> Result<&T, BorrowError> {
+        if self.borrow.get() < 0 {
+            Err(BorrowError { _private: () })
+        } else {
+            Ok(&self.value)
+        }
     }
 
     /// A mutable loan of the value; panics if it is lent.
@@ -444,6 +512,19 @@ impl<'b, T: ?Sized> Ref<'b, T> {
         Ref { value, borrow }
     }
 
+    /// Projects a shared loan, or returns it if the projection is absent.
+    pub fn filter_map<U: ?Sized, F>(orig: Self, f: F) -> Result<Ref<'b, U>, Self>
+    where
+        F: FnOnce(&T) -> Option<&U>,
+    {
+        let Some(value) = f(orig.value) else {
+            return Err(orig);
+        };
+        let borrow = orig.borrow;
+        mem::forget(orig);
+        Ok(Ref { value, borrow })
+    }
+
     /// Splits one shared loan into two projected loans.
     pub fn map_split<U: ?Sized, V: ?Sized, F>(orig: Self, f: F) -> (Ref<'b, U>, Ref<'b, V>)
     where F: FnOnce(&T) -> (&U, &V),
@@ -499,6 +580,22 @@ impl<'b, T: ?Sized> RefMut<'b, T> {
         let value = f(value);
         mem::forget(orig);
         RefMut { value, borrow }
+    }
+
+    /// Projects an exclusive loan, or returns it if the projection is absent.
+    pub fn filter_map<U: ?Sized, F>(mut orig: Self, f: F) -> Result<RefMut<'b, U>, Self>
+    where
+        F: FnOnce(&mut T) -> Option<&mut U>,
+    {
+        let pointer = orig.value_mut() as *mut T;
+        // SAFETY: orig retains the loan until a successful projection takes
+        // its place. On failure or unwind no projected reference survives.
+        let Some(value) = f(unsafe { &mut *pointer }) else {
+            return Err(orig);
+        };
+        let borrow = orig.borrow;
+        mem::forget(orig);
+        Ok(RefMut { value, borrow })
     }
 
     /// Splits one exclusive loan into two disjoint projected loans.
@@ -590,12 +687,19 @@ impl<T> OnceCell<T> {
     pub fn take(&mut self) -> Option<T> { self.value.get_mut().take() }
 
     /// Consumes the cell, returning its value.
-    pub fn into_inner(self) -> Option<T> { self.value.into_inner() }
+    #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
+    pub const fn into_inner(self) -> Option<T> { self.value.into_inner() }
 }
 
 impl<T> Default for OnceCell<T> {
     fn default() -> OnceCell<T> { OnceCell::new() }
 }
+
+impl<T: PartialEq> PartialEq for OnceCell<T> {
+    fn eq(&self, other: &Self) -> bool { self.get() == other.get() }
+}
+
+impl<T: Eq> Eq for OnceCell<T> {}
 impl<T> From<T> for OnceCell<T> {
     fn from(value: T) -> OnceCell<T> {
         OnceCell { value: UnsafeCell::new(Some(value)) }
@@ -610,6 +714,112 @@ impl<T: Debug> Debug for OnceCell<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut tuple = f.debug_tuple("OnceCell");
         match self.get() {
+            Some(value) => { tuple.field(value); }
+            None => { tuple.field(&format_args!("<uninit>")); }
+        }
+        tuple.finish()
+    }
+}
+
+enum LazyState<T, F> {
+    Uninit(F),
+    Init(T),
+    Poisoned,
+}
+
+/// A value initialized on its first access. A panicking initializer poisons the cell.
+pub struct LazyCell<T, F = fn() -> T> {
+    state: UnsafeCell<LazyState<T, F>>,
+}
+
+impl<T, F: FnOnce() -> T> LazyCell<T, F> {
+    /// Creates a cell that runs its initializer on demand.
+    pub const fn new(init: F) -> Self {
+        Self { state: UnsafeCell::new(LazyState::Uninit(init)) }
+    }
+
+    /// Returns the value, running the initializer at most once.
+    pub fn force(this: &Self) -> &T {
+        if let Some(value) = Self::get(this) {
+            return value;
+        }
+        Self::initialize(this);
+        Self::get(this).unwrap()
+    }
+
+    /// Initializes the cell if needed and returns exclusive access to its value.
+    pub fn force_mut(this: &mut Self) -> &mut T {
+        if Self::get(this).is_none() {
+            Self::initialize(this);
+        }
+        Self::get_mut(this).unwrap()
+    }
+
+    fn initialize(this: &Self) {
+        let state = this.state.get();
+        // SAFETY: force and force_mut call this before a value exists.
+        // There are no payload references or concurrent users.
+        let init = match unsafe { mem::replace(&mut *state, LazyState::Poisoned) } {
+            LazyState::Uninit(init) => init,
+            LazyState::Poisoned => panic("LazyCell instance has previously been poisoned"),
+            LazyState::Init(_) => unreachable!(),
+        };
+        let value = init();
+        // SAFETY: the initializer ran without a borrow of the state. Reentrant
+        // access sees Poisoned and cannot publish or borrow a value.
+        unsafe { state.write(LazyState::Init(value)) };
+    }
+}
+
+impl<T, F> LazyCell<T, F> {
+    /// Returns the initialized value, if any, without running the initializer.
+    pub fn get(this: &Self) -> Option<&T> {
+        // SAFETY: after initialization, a shared borrow can only read the state.
+        match unsafe { &*this.state.get() } {
+            LazyState::Init(value) => Some(value),
+            LazyState::Uninit(_) | LazyState::Poisoned => None,
+        }
+    }
+
+    /// Returns exclusive access to an initialized value, if any.
+    pub fn get_mut(this: &mut Self) -> Option<&mut T> {
+        match this.state.get_mut() {
+            LazyState::Init(value) => Some(value),
+            LazyState::Uninit(_) | LazyState::Poisoned => None,
+        }
+    }
+}
+
+impl<T, F: FnOnce() -> T> Deref for LazyCell<T, F> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        Self::force(self)
+    }
+}
+
+impl<T, F: FnOnce() -> T> DerefMut for LazyCell<T, F> {
+    fn deref_mut(&mut self) -> &mut T {
+        Self::force_mut(self)
+    }
+}
+
+impl<T: Default> Default for LazyCell<T> {
+    fn default() -> Self {
+        Self::new(T::default)
+    }
+}
+
+impl<T, F> From<T> for LazyCell<T, F> {
+    fn from(value: T) -> Self {
+        Self { state: UnsafeCell::new(LazyState::Init(value)) }
+    }
+}
+
+impl<T: Debug, F> Debug for LazyCell<T, F> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let mut tuple = formatter.debug_tuple("LazyCell");
+        match Self::get(self) {
             Some(value) => { tuple.field(value); }
             None => { tuple.field(&format_args!("<uninit>")); }
         }

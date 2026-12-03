@@ -11,9 +11,9 @@ pub use crate::float::ParseFloatError;
 // storage. Keeping this bound private prevents arbitrary payloads.
 pub(crate) trait NonZeroPrimitive: Copy {}
 macro_rules! nonzero_primitives {($($t:ty),*)=>{$(impl NonZeroPrimitive for $t {})*};}
-nonzero_primitives!(u8,u16,u32,u64,u128,usize,i8,i16,i32,i64,i128,isize);
+nonzero_primitives!(u8,u16,u32,u64,u128,usize,i8,i16,i32,i64,i128,isize,char);
 
-/// An integer whose value is not zero.
+/// A primitive value that is not zero.
 #[lang="nonzero"]
 #[repr(transparent)]
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Hash)]
@@ -43,6 +43,19 @@ macro_rules! nonzero_fmt {
     )*};
 }
 nonzero_fmt!(Binary, Octal, LowerHex, UpperHex, LowerExp, UpperExp);
+
+impl<T: NonZeroPrimitive + crate::ops::BitOr<Output = T>> crate::ops::BitOrAssign for NonZero<T> {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 = self.0 | rhs.0;
+    }
+}
+
+impl<T: NonZeroPrimitive + crate::ops::BitOr<Output = T>> crate::ops::BitOrAssign<T> for NonZero<T> {
+    fn bitor_assign(&mut self, rhs: T) {
+        // The left operand already has at least one bit set.
+        self.0 = self.0 | rhs;
+    }
+}
 
 macro_rules! nonzero_impl {
     ($name:ident, $t:ty, $lang:literal) => {
@@ -111,6 +124,31 @@ nonzero_widen!(u16 => i32,i64,i128);
 nonzero_widen!(u32 => i64,i128);
 nonzero_widen!(u64 => i128);
 
+macro_rules! nonzero_narrow {
+    ($source:ty => $($target:ty),+) => {$(
+        impl crate::convert::TryFrom<NonZero<$source>> for NonZero<$target> {
+            type Error = TryFromIntError;
+
+            fn try_from(value: NonZero<$source>) -> Result<Self, Self::Error> {
+                // A successful integer conversion preserves the nonzero value.
+                Ok(Self(<$target>::try_from(value.get())?))
+            }
+        }
+    )+};
+}
+nonzero_narrow!(u8 => i8);
+nonzero_narrow!(u16 => u8,i8,i16,isize);
+nonzero_narrow!(u32 => u8,u16,usize,i8,i16,i32,isize);
+nonzero_narrow!(u64 => u8,u16,u32,usize,i8,i16,i32,i64,isize);
+nonzero_narrow!(u128 => u8,u16,u32,u64,usize,i8,i16,i32,i64,i128,isize);
+nonzero_narrow!(usize => u8,u16,u32,u64,u128,i8,i16,i32,i64,i128,isize);
+nonzero_narrow!(i8 => u8,u16,u32,u64,u128,usize);
+nonzero_narrow!(i16 => i8,u8,u16,u32,u64,u128,usize);
+nonzero_narrow!(i32 => i8,i16,isize,u8,u16,u32,u64,u128,usize);
+nonzero_narrow!(i64 => i8,i16,i32,isize,u8,u16,u32,u64,u128,usize);
+nonzero_narrow!(i128 => i8,i16,i32,i64,isize,u8,u16,u32,u64,u128,usize);
+nonzero_narrow!(isize => i8,i16,i32,i64,i128,u8,u16,u32,u64,u128,usize);
+
 // Methods whose results stay nonzero, for each signedness.
 macro_rules! nonzero_common {
     ($($name:ident $t:ty),*) => {$(
@@ -122,6 +160,20 @@ macro_rules! nonzero_common {
             pub const fn saturating_mul(self, other: Self) -> Self { Self(self.0.saturating_mul(other.0)) }
             pub const fn checked_pow(self, exp: u32) -> Option<Self> {
                 match self.0.checked_pow(exp) { Some(value) => Some(Self(value)), None => None }
+            }
+            pub const fn saturating_pow(self, exp: u32) -> Self { Self(self.0.saturating_pow(exp)) }
+            pub const fn highest_one(self) -> u32 { <$t>::BITS - 1 - self.0.leading_zeros() }
+            pub const fn lowest_one(self) -> u32 { self.0.trailing_zeros() }
+            pub const fn isolate_highest_one(self) -> Self { Self(self.0.isolate_highest_one()) }
+            pub const fn isolate_lowest_one(self) -> Self { Self(self.0.isolate_lowest_one()) }
+            pub const fn count_ones(self) -> NonZeroU32 { NonZero(self.0.count_ones()) }
+
+            pub const fn from_str_radix(source: &str, radix: u32) -> Result<Self, ParseIntError> {
+                match <$t>::from_str_radix(source, radix) {
+                    Ok(0) => Err(ParseIntError { kind: IntErrorKind::Zero }),
+                    Ok(value) => Ok(Self(value)),
+                    Err(error) => Err(error),
+                }
             }
         }
     )*};
@@ -140,9 +192,28 @@ macro_rules! nonzero_unsigned {
             pub const fn is_power_of_two(self) -> bool { self.0.is_power_of_two() }
             pub const fn ilog2(self) -> u32 { <$t>::BITS - 1 - self.0.leading_zeros() }
             pub const fn ilog10(self) -> u32 { self.0.ilog10() }
+            pub const fn bit_width(self) -> NonZeroU32 { NonZero(self.0.bit_width()) }
+            pub const fn div_ceil(self, rhs: Self) -> Self { Self(self.0.div_ceil(rhs.0)) }
+            pub const fn isqrt(self) -> Self { Self(self.0.isqrt()) }
+            pub const fn midpoint(self, rhs: Self) -> Self { Self(self.0.midpoint(rhs.0)) }
             pub const fn checked_next_power_of_two(self) -> Option<Self> {
                 match self.0.checked_next_power_of_two() { Some(value) => Some(Self(value)), None => None }
             }
+        }
+
+        impl crate::ops::Div<$name> for $t {
+            type Output = $t;
+            fn div(self, rhs: $name) -> $t { self / rhs.get() }
+        }
+        impl crate::ops::DivAssign<$name> for $t {
+            fn div_assign(&mut self, rhs: $name) { *self /= rhs.get(); }
+        }
+        impl crate::ops::Rem<$name> for $t {
+            type Output = $t;
+            fn rem(self, rhs: $name) -> $t { self % rhs.get() }
+        }
+        impl crate::ops::RemAssign<$name> for $t {
+            fn rem_assign(&mut self, rhs: $name) { *self %= rhs.get(); }
         }
     )*};
 }
@@ -156,6 +227,24 @@ macro_rules! nonzero_signed {
             pub const fn is_positive(self) -> bool { self.0 > 0 }
             pub const fn checked_abs(self) -> Option<Self> {
                 match self.0.checked_abs() { Some(value) => Some(Self(value)), None => None }
+            }
+
+            #[rustc_inherit_overflow_checks]
+            pub const fn abs(self) -> Self { Self(self.0.abs()) }
+            pub const fn wrapping_abs(self) -> Self { Self(self.0.wrapping_abs()) }
+            pub const fn saturating_abs(self) -> Self { Self(self.0.saturating_abs()) }
+            pub const fn overflowing_abs(self) -> (Self, bool) {
+                let (value, overflow) = self.0.overflowing_abs();
+                (Self(value), overflow)
+            }
+
+            pub const fn checked_neg(self) -> Option<Self> {
+                match self.0.checked_neg() { Some(value) => Some(Self(value)), None => None }
+            }
+            pub const fn saturating_neg(self) -> Self { Self(self.0.saturating_neg()) }
+            pub const fn overflowing_neg(self) -> (Self, bool) {
+                let (value, overflow) = self.0.overflowing_neg();
+                (Self(value), overflow)
             }
             /// Negates the value, wrapping the minimum value back to itself.
             pub const fn wrapping_neg(self) -> Self {
@@ -183,6 +272,22 @@ macro_rules! nonzero_signed {
     )*};
 }
 nonzero_signed!(NonZeroI8 i8, NonZeroI16 i16, NonZeroI32 i32, NonZeroI64 i64, NonZeroI128 i128, NonZeroIsize isize);
+
+macro_rules! nonzero_sign_casts {
+    ($($signed:ident => $unsigned:ident),+) => {$(
+        impl $signed {
+            pub const fn cast_unsigned(self) -> $unsigned { NonZero(self.0.cast_unsigned()) }
+            pub const fn unsigned_abs(self) -> $unsigned { NonZero(self.0.unsigned_abs()) }
+        }
+        impl $unsigned {
+            pub const fn cast_signed(self) -> $signed { NonZero(self.0.cast_signed()) }
+        }
+    )+};
+}
+nonzero_sign_casts!(
+    NonZeroI8 => NonZeroU8, NonZeroI16 => NonZeroU16, NonZeroI32 => NonZeroU32,
+    NonZeroI64 => NonZeroU64, NonZeroI128 => NonZeroU128, NonZeroIsize => NonZeroUsize
+);
 
 /// Why an integer is not of another integer type: what `TryFrom`
 /// gives where the value is out of its range, too large or too small.
@@ -6970,7 +7075,7 @@ impl usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseIntError { kind: IntErrorKind }
 impl ParseIntError {
-    pub fn kind(&self) -> &IntErrorKind { &self.kind }
+    pub const fn kind(&self) -> &IntErrorKind { &self.kind }
 }
 impl crate::fmt::Display for ParseIntError {
     fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
@@ -7032,7 +7137,87 @@ macro_rules! parse_integer {
 parse_integer!(false; u8, u16, u32, u64, u128, usize);
 parse_integer!(true; i8, i16, i32, i64, i128, isize);
 
+macro_rules! integer_wrapper_ops {
+    ($wrapper:ident, $ty:ty; $($op:ident $method:ident $assign:ident $assign_method:ident),+) => {$(
+        impl crate::ops::$op<$wrapper<$ty>> for &$wrapper<$ty> {
+            type Output = $wrapper<$ty>;
+            fn $method(self, rhs: $wrapper<$ty>) -> Self::Output {
+                crate::ops::$op::$method(*self, rhs)
+            }
+        }
+        impl crate::ops::$op<&$wrapper<$ty>> for $wrapper<$ty> {
+            type Output = Self;
+            fn $method(self, rhs: &Self) -> Self {
+                crate::ops::$op::$method(self, *rhs)
+            }
+        }
+        impl crate::ops::$op<&$wrapper<$ty>> for &$wrapper<$ty> {
+            type Output = $wrapper<$ty>;
+            fn $method(self, rhs: &$wrapper<$ty>) -> Self::Output {
+                crate::ops::$op::$method(*self, *rhs)
+            }
+        }
+        impl crate::ops::$assign<&$wrapper<$ty>> for $wrapper<$ty> {
+            fn $assign_method(&mut self, rhs: &Self) {
+                crate::ops::$assign::$assign_method(self, *rhs);
+            }
+        }
+        impl crate::ops::$assign<$ty> for $wrapper<$ty> {
+            fn $assign_method(&mut self, rhs: $ty) {
+                crate::ops::$assign::$assign_method(self, $wrapper(rhs));
+            }
+        }
+        impl crate::ops::$assign<&$ty> for $wrapper<$ty> {
+            fn $assign_method(&mut self, rhs: &$ty) {
+                crate::ops::$assign::$assign_method(self, $wrapper(*rhs));
+            }
+        }
+    )+};
+}
+
+macro_rules! integer_wrapper_formats {
+    ($wrapper:ident) => {
+        integer_wrapper_formats!($wrapper; Binary, Octal, LowerHex, UpperHex);
+    };
+    ($wrapper:ident; $($trait:ident),+) => { $(
+        impl<T: crate::fmt::$trait> crate::fmt::$trait for $wrapper<T> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+                crate::fmt::$trait::fmt(&self.0, f)
+            }
+        }
+    )+ };
+}
+
+macro_rules! integer_wrapper_accumulation {
+    ($wrapper:ident, $($ty:ty),+) => { $(
+        impl crate::iter::Sum for $wrapper<$ty> {
+            fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+                iter.fold(Self(0), |sum, value| sum + value)
+            }
+        }
+
+        impl<'a> crate::iter::Sum<&'a $wrapper<$ty>> for $wrapper<$ty> {
+            fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
+                iter.fold(Self(0), |sum, value| sum + *value)
+            }
+        }
+
+        impl crate::iter::Product for $wrapper<$ty> {
+            fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
+                iter.fold(Self(1), |product, value| product * value)
+            }
+        }
+
+        impl<'a> crate::iter::Product<&'a $wrapper<$ty>> for $wrapper<$ty> {
+            fn product<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
+                iter.fold(Self(1), |product, value| product * *value)
+            }
+        }
+    )+ };
+}
+
 mod saturating;
+mod strict;
 pub use self::saturating::Saturating;
 
 /// The IEEE-754 classification of a floating-point value.
@@ -7081,3 +7266,19 @@ macro_rules! unchecked_integer {
  )*};
 }
 unchecked_integer!(u8,u16,u32,u64,u128,usize,i8,i16,i32,i64,i128,isize);
+
+macro_rules! unchecked_neg {
+    ($($ty:ty),* $(,)?) => {$(
+        impl $ty {
+            /// Negates this integer without checking for overflow.
+            ///
+            /// # Safety
+            /// This integer must be different from `Self::MIN`.
+            pub const unsafe fn unchecked_neg(self) -> Self {
+                // SAFETY: the caller guarantees the difference is representable.
+                unsafe { (0 as $ty).unchecked_sub(self) }
+            }
+        }
+    )*};
+}
+unchecked_neg!(i8, i16, i32, i64, i128, isize);

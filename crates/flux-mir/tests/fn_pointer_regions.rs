@@ -58,6 +58,26 @@ fn function_pointer_regions_match_rustc() {
             false,
         ),
         (
+            "nested_callable_cannot_substitute_static_input",
+            "fn independent(visit:&mut dyn FnMut(&[u8])){let local=[1];visit(&local);}fn main(){let _:fn(&mut dyn FnMut(&'static [u8]))=independent;}",
+            false,
+        ),
+        (
+            "nested_shared_callable_cannot_substitute_static_input",
+            "fn visit_any(f:&dyn Fn(&u32)){let local=42;f(&local);}fn main(){let _:fn(&dyn Fn(&'static u32))=visit_any;}",
+            false,
+        ),
+        (
+            "nested_shared_callable_can_use_bound_input_as_static",
+            "fn visit_static(f:&dyn Fn(&'static u32)){f(&42);}fn main(){let f:fn(&dyn Fn(&u32))=visit_static;f(&|_|{});}",
+            true,
+        ),
+        (
+            "nested_mutable_callable_is_invariant",
+            "fn visit_static(f:&mut dyn FnMut(&'static u32)){f(&42);}fn main(){let f:fn(&mut dyn FnMut(&u32))=visit_static;f(&mut |_|{});}",
+            false,
+        ),
+        (
             "fixed_owner_callback",
             "trait Tr<'a>{fn get()->&'a u32;}fn table<'a,F:Tr<'a>>()->fn()->&'a u32{F::get}fn main(){}",
             true,
@@ -150,6 +170,91 @@ fn function_pointer_regions_match_rustc() {
         (
             "implied_item_conversion",
             "fn inner<'a,'b>(x:&'a &'b u32)->&'b u32{*x}fn main(){let _:for<'a,'b>fn(&'a &'b u32)->&'a u32=inner;}",
+            false,
+        ),
+        (
+            "implied_fixed_input_cannot_bound_conversion",
+            "fn convert<'e>(p:for<'a>fn(&'a &'e u32)->&'e u32)->for<'a>fn(&'a &'e u32)->&'a u32{p}fn main(){}",
+            false,
+        ),
+        (
+            "pointer_well_formed_result_implies_fixed_bound",
+            "fn f<'a,'b>(_:fn()->&'a &'b u32,x:&'b u32)->&'a u32{x} fn main(){}",
+            true,
+        ),
+        (
+            "pointer_well_formed_independent_bound_inside_binder",
+            "fn f<'a,'b>(_:for<'c>fn(&'c &'a &'b u32),x:&'b u32)->&'a u32{x} fn main(){}",
+            true,
+        ),
+        (
+            "pointer_well_formed_bound_cannot_escape",
+            "fn f<'a,'b>(_:for<'c>fn(&'a &'c &'b u32),x:&'b u32)->&'a u32{x} fn main(){}",
+            false,
+        ),
+        (
+            "pointer_well_formed_together_with_bound_cannot_escape",
+            "fn f<'a,'b>(_:for<'c>fn(&'a (&'c u32,&'b u32)),x:&'b u32)->&'a u32{x} fn main(){}",
+            false,
+        ),
+        (
+            "pointer_well_formed_static_type",
+            "fn require<T:'static>(){} fn f<T>(_:fn(&'static T)){require::<T>()} fn main(){}",
+            true,
+        ),
+        (
+            "nested_pointer_implies_fixed_bound",
+            "fn f<'a,'b>(_:fn(fn(&'a &'b u32)),x:&'b u32)->&'a u32{x}fn main(){}",
+            true,
+        ),
+        (
+            "nested_pointer_implies_independent_fixed_bound",
+            "fn f<'a,'b>(_:for<'c>fn(fn(&'c &'a &'b u32)),x:&'b u32)->&'a u32{x}fn main(){}",
+            true,
+        ),
+        (
+            "nested_pointer_bound_cannot_escape",
+            "fn f<'a,'b>(_:for<'c>fn(fn(&'a &'c &'b u32)),x:&'b u32)->&'a u32{x}fn main(){}",
+            false,
+        ),
+        (
+            "nested_pointer_input_constrains_named_output",
+            "fn f(_:for<'a>fn(fn(&'a u32))->&'a u32){}fn main(){}",
+            true,
+        ),
+        (
+            "nested_pointer_result_constrains_named_output",
+            "fn f(_:for<'a>fn(fn()->&'a u32)->&'a u32){}fn main(){}",
+            true,
+        ),
+        (
+            "nested_pointer_does_not_constrain_elided_output",
+            "fn f<'a>(_:fn(fn(&'a u32))->&u32){}fn main(){}",
+            false,
+        ),
+        (
+            "nested_pointer_does_not_conflict_with_elided_output",
+            "fn f<'a>(_:fn((fn(&'a u32),&u32))->&u32){}fn main(){}",
+            true,
+        ),
+        (
+            "nested_pointer_input_is_covariant",
+            "struct Wrap<'a>(fn(fn(&'a u32)));fn narrow<'a>(x:Wrap<'static>,_:&'a u32)->Wrap<'a>{x}fn main(){}",
+            true,
+        ),
+        (
+            "nested_pointer_input_cannot_widen",
+            "struct Wrap<'a>(fn(fn(&'a u32)));fn widen<'a>(x:Wrap<'a>)->Wrap<'static>{x}fn main(){}",
+            false,
+        ),
+        (
+            "nested_pointer_result_is_contravariant",
+            "struct Wrap<'a>(fn(fn()->&'a u32));fn widen<'a>(x:Wrap<'a>)->Wrap<'static>{x}fn main(){}",
+            true,
+        ),
+        (
+            "nested_pointer_result_cannot_narrow",
+            "struct Wrap<'a>(fn(fn()->&'a u32));fn narrow<'a>(x:Wrap<'static>,_:&'a u32)->Wrap<'a>{x}fn main(){}",
             false,
         ),
         (

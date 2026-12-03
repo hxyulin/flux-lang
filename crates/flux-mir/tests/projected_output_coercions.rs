@@ -122,6 +122,27 @@ fn constructor_output() {
 }
 
 #[test]
+fn inherited_family_constructor_keeps_fixed_lifetimes() {
+    compare(
+        "inherited_family_static_escape",
+        r#"
+        use std::marker::PhantomData;
+        trait Data { type Item<'w, 's>; }
+        struct View;
+        struct Item<'w, 's> { value: &'w u32, state: PhantomData<&'s ()> }
+        impl Data for View { type Item<'w, 's> = Item<'static, 's>; }
+        trait Release: Data { fn invalid(value: &u32); }
+        impl Release for View {
+            fn invalid(value: &u32) {
+                let _ = Self::Item { value, state: PhantomData };
+            }
+        }
+        "#,
+        false,
+    );
+}
+
+#[test]
 fn mutable_output() {
     compare(
         "mutable_output",

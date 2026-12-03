@@ -10,14 +10,14 @@ fn unsupported_nightly_semantics_are_reported() {
             "trait T {} default impl T for u8 {}",
             "specialization is not supported yet",
         ),
-        ("fn f(box x: u8) {}", "box patterns are not supported yet"),
+        ("fn f(box x: u8) {}", "box patterns have been removed"),
         (
             "macro_rules! make { () => { impl u8 { default fn f() {} } } } make!();",
             "specialization is not supported yet",
         ),
         (
             "macro_rules! pat { () => { box x } } fn f() { let pat!() = 0; }",
-            "box patterns are not supported yet",
+            "box patterns have been removed",
         ),
     ] {
         let (_, _, hir) = flux_hir::lower_text("nightly.rs", source);

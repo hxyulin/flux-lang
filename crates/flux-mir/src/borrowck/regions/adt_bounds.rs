@@ -271,6 +271,51 @@ impl Cx<'_> {
         type_has_adt_contract(self.items, self.sigs, ty)
     }
 
+    pub(super) fn is_bevy_param_set(&self, mut ty: Ty) -> bool {
+        while let TyKind::Ref(_, inner) = ty.kind() {
+            ty = inner;
+        }
+        let TyKind::Adt(adt, _) = ty.kind() else {
+            return false;
+        };
+        let strukt = &self.items.structs[adt.strukt];
+        let krate = self.items.modules[strukt.loc.module].krate;
+        strukt.name.as_str() == "ParamSet"
+            && self.items.crates[krate.0 as usize].name.as_str() == "bevy_ecs"
+    }
+
+    /// rustc #119956 treats type-outlives requirements found while proving
+    /// a `bevy_ecs::ParamSet` parameter well-formed as implied bounds.
+    pub(super) fn assume_param_set_bounds(&mut self, ty: Ty, vars: &[Var], range: TextRange) {
+        if !self.is_bevy_param_set(ty) || vars.iter().any(|v| !self.universal_of.contains_key(v)) {
+            return;
+        }
+        let errors = self.errors.len();
+        self.param_set_type_outlives = Some(Vec::new());
+        self.adt_obligations(ty, vars, range);
+        let bounds = self.param_set_type_outlives.take().unwrap();
+        if self.errors.len() != errors {
+            return;
+        }
+        for bound in bounds {
+            match bound {
+                Outlives::Region(source, target) => {
+                    if let (Some(&source), Some(&target)) = (
+                        self.universal_of.get(&source),
+                        self.universal_of.get(&target),
+                    ) {
+                        self.known_pairs.push((source, target));
+                    }
+                }
+                Outlives::Type(ty, target) => {
+                    if let Some(&target) = self.universal_of.get(&target) {
+                        self.known_types.push((ty, target));
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn adt_obligations(&mut self, ty: Ty, vars: &[Var], range: TextRange) {
         if !self.type_has_adt_contract(ty) {
             return;
@@ -406,6 +451,7 @@ impl Cx<'_> {
                     None,
                     false,
                     Some(env),
+                    None,
                 )?;
                 if !self.impl_prove_super(&goal, env, 0) {
                     return Some(false);
@@ -427,8 +473,7 @@ impl Cx<'_> {
             ) {
                 return Some(false);
             }
-            // Trait-lifetime projection equalities need their own selection
-            // input rows. Retain an explicit boundary rather than erasing them.
+            // Recover each associated equality's own input occurrence.
             let bounds: Vec<_> = predicates
                 .iter()
                 .copied()
@@ -441,9 +486,6 @@ impl Cx<'_> {
                 .zip(metadata.projections.iter())
                 .enumerate()
             {
-                if flux_ty::regions::has_projection_inputs(self.items, projection.alias) {
-                    return None;
-                }
                 let input = self.declared_projection_input(
                     &self.items.structs[use_.strukt].generics,
                     projections,
@@ -451,6 +493,14 @@ impl Cx<'_> {
                     &bounds,
                     TextRange::default(),
                 );
+                if flux_ty::regions::has_projection_inputs(self.items, projection.alias)
+                    && (projection.alias.family_lifetimes == 0
+                        || projection.alias.owner_lifetimes != 0
+                        || !projection.alias.family_args.is_empty()
+                        || input.is_none())
+                {
+                    return None;
+                }
                 self.prove_projection(
                     *projection,
                     table,
@@ -485,6 +535,12 @@ impl Cx<'_> {
             }
         }
         true
+    }
+
+    fn adt_projection_uses(&mut self, outputs: &[(Ty, Vec<Var>)], env: &[ImplRegionGoal]) -> bool {
+        outputs
+            .iter()
+            .all(|(ty, row)| self.adt_declaration_uses(*ty, row, env) == Some(true))
     }
 }
 
@@ -532,6 +588,7 @@ pub(crate) fn check_adt_declarations(
             .struct_predicates
             .get(id)
             .map_or(Vec::new(), |p| flux_solve::traits::elaborate(sigs, p));
+        cx.header_type_equalities();
         for bound in &metadata.outlives {
             match *bound {
                 Outlives::Region(a, b) => {
@@ -582,6 +639,7 @@ pub(crate) fn check_adt_declarations(
                     None,
                     false,
                     Some(&env),
+                    None,
                 );
                 let Some(goal) = goal else {
                     return true;
@@ -595,14 +653,11 @@ pub(crate) fn check_adt_declarations(
                 break;
             }
         }
-        for (projection, table) in cx
-            .normalization
-            .projections()
-            .to_vec()
-            .iter()
-            .zip(metadata.projections.iter())
-        {
+        let projections = sigs.struct_projections.get(id).map_or(&[][..], |p| p);
+        let mut outputs = Vec::new();
+        for (projection, table) in projections.iter().zip(metadata.projections.iter()) {
             if let Some(row) = cx.instantiate_sig(projection.ty, table, &mut { map }, &[], &[]) {
+                outputs.push((projection.ty, row.clone()));
                 cx.env_regions.push((projection.alias, row));
             } else {
                 complete = false;
@@ -610,15 +665,7 @@ pub(crate) fn check_adt_declarations(
         }
         cx.close_known();
         complete &= cx.adt_environment_uses(&env);
-        for (projection, row) in cx
-            .normalization
-            .projections()
-            .to_vec()
-            .iter()
-            .zip(cx.env_regions.clone().iter())
-        {
-            complete &= cx.adt_declaration_uses(projection.ty, &row.1, &env) == Some(true);
-        }
+        complete &= cx.adt_projection_uses(&outputs, &env);
         for (&ty, table) in sigs.structs[id].iter().zip(metadata.fields.iter()) {
             let row = cx.instantiate_sig(ty, table, &mut { map }, &[], &[]);
             match row.and_then(|row| cx.adt_declaration_uses(cx.normalize(ty), &row, &env)) {
@@ -669,7 +716,10 @@ pub(crate) fn check_adt_declarations(
             continue;
         };
         let mut cx = Cx::new(&body, items, sigs, &none);
-        let Some((lifetimes, env)) = cx.impl_header_environment(imp) else {
+        let mut outputs = Vec::new();
+        let Some((lifetimes, env)) = cx.impl_header_environment_with(imp, |ty, row| {
+            outputs.push((ty, row.to_vec()));
+        }) else {
             diagnostics.push(Diagnostic {
                 file: data.file,
                 range: data.self_range,
@@ -691,16 +741,8 @@ pub(crate) fn check_adt_declarations(
         if !cx.adt_environment_uses(&env) {
             result = Some(false);
         }
-        for (projection, row) in cx
-            .normalization
-            .projections()
-            .to_vec()
-            .iter()
-            .zip(cx.env_regions.clone().iter())
-        {
-            if cx.adt_declaration_uses(projection.ty, &row.1, &env) != Some(true) {
-                result = Some(false);
-            }
+        if !cx.adt_projection_uses(&outputs, &env) {
+            result = Some(false);
         }
         for &(name, ty) in values {
             if !type_has_adt_contract(items, sigs, ty) {
@@ -768,8 +810,9 @@ pub(crate) fn check_adt_declarations(
             Some(flux_hir::Owner::Impl(imp)) => Some(imp),
             _ => None,
         };
+        let mut outputs = Vec::new();
         let (mut lifetimes, mut env, mut complete) = if let Some(imp) = owner_impl {
-            match cx.impl_header_environment(imp) {
+            match cx.impl_header_environment_with(imp, |ty, row| outputs.push((ty, row.to_vec()))) {
                 Some((lifetimes, env)) => {
                     let complete = lifetimes.len() == metadata.owner as usize;
                     (lifetimes, env, complete)
@@ -817,6 +860,7 @@ pub(crate) fn check_adt_declarations(
             }
             let predicate = flux_solve::traits::trait_self_predicate(items, owner);
             let trait_regions = TraitRefRegions {
+                associated_inputs: Box::default(),
                 bound: 0,
                 lifetimes: (0..metadata.owner).map(Region::Param).collect(),
                 args: vec![Box::default(); predicate.trait_ref.args.len()].into(),
@@ -897,6 +941,7 @@ pub(crate) fn check_adt_declarations(
                     None,
                     true,
                     Some(&env),
+                    None,
                 ) {
                     Some(goal) => complete &= cx.impl_super_goals(goal, &mut env, 0),
                     None => remaining.push((predicate, row, traits)),
@@ -910,6 +955,7 @@ pub(crate) fn check_adt_declarations(
         }
         for (projection, table) in own_projections.iter().zip(metadata.projections.iter()) {
             if let Some(row) = cx.instantiate_sig(projection.ty, table, &mut { map }, &[], &[]) {
+                outputs.push((projection.ty, row.clone()));
                 cx.env_regions.push((projection.alias, row));
             } else {
                 complete = false;
@@ -918,15 +964,7 @@ pub(crate) fn check_adt_declarations(
         cx.family_goals = env.clone();
         cx.close_known();
         complete &= cx.adt_environment_uses(&env);
-        for (projection, row) in cx
-            .normalization
-            .projections()
-            .to_vec()
-            .iter()
-            .zip(cx.env_regions.clone().iter())
-        {
-            complete &= cx.adt_declaration_uses(projection.ty, &row.1, &env) == Some(true);
-        }
+        complete &= cx.adt_projection_uses(&outputs, &env);
         for (&ty, table) in signature
             .params
             .iter()

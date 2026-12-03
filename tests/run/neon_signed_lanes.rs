@@ -50,6 +50,18 @@ fn signed_arithmetic() {
             assert_eq!(signed_shift[i], input[i] >> 31);
         }
         assert_eq!(vmaxvq_u32(vreinterpretq_u32_s32(words)), (-100i32) as u32);
+        let signs8: int8x8_t = vcls_u8(vdup_n_u8(0x80));
+        let signs8q: int8x16_t = vclsq_u8(vdupq_n_u8(0xff));
+        let signs16: int16x4_t = vcls_u16(vdup_n_u16(0xc000));
+        let signs16q: int16x8_t = vclsq_u16(vdupq_n_u16(0));
+        let signs32: int32x2_t = vcls_u32(vdup_n_u32(0xe000_0000));
+        let signs32q: int32x4_t = vclsq_u32(vdupq_n_u32(1));
+        assert_eq!(vget_lane_s8::<0>(signs8), 0);
+        assert_eq!(vgetq_lane_s8::<15>(signs8q), 7);
+        assert_eq!(vget_lane_s16::<3>(signs16), 1);
+        assert_eq!(vgetq_lane_s16::<7>(signs16q), 15);
+        assert_eq!(vget_lane_s32::<1>(signs32), 2);
+        assert_eq!(vgetq_lane_s32::<3>(signs32q), 30);
         println!("{low:?} {high:?} {packed:?}");
     }
 }

@@ -171,6 +171,14 @@ fn main(){}
             false,
         ),
         (
+            "trait_argument_static",
+            r#"struct Guard<T>(T); impl<T: 'static> Unpin for Guard<T>{}
+trait Needs<T:Unpin>{}trait Good:Needs<Guard<&'static u32>>{}
+fn main(){}
+"#,
+            true,
+        ),
+        (
             "pointer_bad",
             r#"struct Guard<T>(T); impl<T: 'static> Unpin for Guard<T>{}
 fn require<T:Unpin>(){}fn f<'a>(){let _:fn()=require::<Guard<&'a u32>>;}

@@ -31,6 +31,46 @@ fn send_sync_storage_matches_rustc() {
             false,
         ),
         (
+            "impl_trait_send_async",
+            "trait Make{fn make()->impl Future<Output=u32>+Send;}impl Make for (){async fn make()->u32{ready(()).await;7}}fn main(){}",
+            true,
+        ),
+        (
+            "impl_trait_send_async_held_rc",
+            "trait Make{fn make()->impl Future<Output=u32>+Send;}impl Make for (){async fn make()->u32{let x=Rc::new(7);ready(()).await;*x}}fn main(){}",
+            false,
+        ),
+        (
+            "impl_trait_send_explicit",
+            "trait Make{fn make()->impl Future<Output=u32>+Send;}impl Make for (){fn make()->impl Future<Output=u32>{async{ready(()).await;7}}}fn main(){}",
+            true,
+        ),
+        (
+            "impl_trait_send_explicit_held_rc",
+            "trait Make{fn make()->impl Future<Output=u32>+Send;}impl Make for (){fn make()->impl Future<Output=u32>{async{let x=Rc::new(7);ready(()).await;*x}}}fn main(){}",
+            false,
+        ),
+        (
+            "impl_trait_send_borrowed",
+            "trait Make{fn make<T:Sync>(left:&u32,right:&T)->impl Future<Output=u32>+Send;}impl Make for (){async fn make<T:Sync>(left:&u32,right:&T)->u32{ready(()).await;let _=right;*left}}fn main(){}",
+            true,
+        ),
+        (
+            "impl_trait_send_awaits_trait_output",
+            "trait Make{fn make<T:Sync>(state:&T)->impl Future<Output=u32>+Send;}struct Wrapper<M>(M);impl<M:Make> Make for Wrapper<M>{async fn make<T:Sync>(state:&T)->u32{M::make(state).await}}fn main(){}",
+            true,
+        ),
+        (
+            "impl_trait_send_uses_method_bounds",
+            "struct Request(u32);trait Extract<S>{fn extract(req:&mut u32,state:&S)->impl Future<Output=Self>+Send where Self:Sized;}trait Ext{fn extract<'a,E,S>(&'a mut self,state:&'a S)->impl Future<Output=E>+Send+'a where E:Extract<S>+'static,S:Send+Sync;}impl Ext for Request{async fn extract<'a,E,S>(&'a mut self,state:&'a S)->E where E:Extract<S>+'static,S:Send+Sync{let mut parts=self.0;let output=E::extract(&mut parts,state).await;self.0=parts;output}}fn main(){}",
+            true,
+        ),
+        (
+            "impl_trait_send_static_only",
+            "struct Token<'a>(&'a u32);unsafe impl Send for Token<'static>{}trait Make{fn make(value:Token<'_>)->impl Future<Output=()>+Send;}impl Make for (){async fn make(value:Token<'_>){ready(()).await;drop(value)}}fn main(){}",
+            false,
+        ),
+        (
             "drop_only_rc",
             "fn main(){send(async {let _held=Rc::new(7);ready(()).await;});}",
             false,
@@ -129,6 +169,27 @@ fn send_sync_storage_matches_rustc() {
             "await_future_with_inherited_send",
             "use std::pin::Pin;trait Transport:Send{}trait Erased:Future<Output=u32>+Transport{}fn check<'a>(future:Pin<Box<dyn Erased+'a>>)->impl Future<Output=u32>+Send+'a{async move{future.await}}fn main(){}",
             true,
+        ),
+        (
+            "saved_projection_needs_lifetime_specific_send",
+            r#"
+            struct Item<'a>(&'a u32);
+            unsafe impl Send for Item<'static> {}
+            struct Items<'a>(Option<&'a u32>);
+            impl<'a> Iterator for Items<'a> {
+                type Item = Item<'a>;
+                fn next(&mut self) -> Option<Self::Item> { self.0.take().map(Item) }
+            }
+            async fn consume(value: &u32) {
+                let mut items = Items(Some(value)).peekable();
+                assert!(items.peek().is_some());
+                ready(()).await;
+                drop(items.next());
+            }
+            fn check(value: &u32) { send(async move { consume(value).await }); }
+            fn main() {}
+            "#,
+            false,
         ),
         (
             "ambiguous_deferred_send_method",

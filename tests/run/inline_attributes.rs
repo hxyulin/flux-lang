@@ -4,6 +4,16 @@
 
 use std::hint::black_box;
 
+const THROUGH_CONST: u64 = black_box(42);
+
+struct Dropped<'a>(&'a std::cell::Cell<u8>);
+
+impl Drop for Dropped<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
 #[inline]
 fn hinted(x: u64) -> u64 {
     x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (x >> 7)
@@ -65,6 +75,14 @@ fn fail(message: &str) -> ! {
 }
 
 fn main() {
+    let drops = std::cell::Cell::new(0);
+    let (byte, number, owner) = black_box((7u8, THROUGH_CONST, Box::new(Dropped(&drops))));
+    assert_eq!(drops.get(), 0);
+    drop(owner);
+    assert_eq!(drops.get(), 1);
+    black_box(());
+    println!("{byte} {number}");
+
     let values: Vec<u64> = (1..=20).collect();
     let mut sum = 0u64;
     for &v in &values {
@@ -84,7 +102,11 @@ fn main() {
 
     let shapes: Vec<Box<dyn Shape>> = vec![Box::new(Square(3)), Box::new(Square(4))];
     let area: u64 = shapes.iter().map(|s| s.area()).sum();
-    println!("{area} {} {}", Square(5).area(), Tiles(7u8).total(black_box(6)));
+    println!(
+        "{area} {} {}",
+        Square(5).area(),
+        Tiles(7u8).total(black_box(6))
+    );
 
     if black_box(sum) == 0 {
         fail("unreachable");

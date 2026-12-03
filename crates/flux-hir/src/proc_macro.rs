@@ -30,6 +30,8 @@ pub struct ProcMacroToken {
 pub struct ProcMacroInput {
     /// The invocation crate index, scoped to this source graph.
     pub invocation_crate: u32,
+    /// The invocation's sequence number within its crate.
+    pub invocation_index: u32,
     pub tokens: Vec<ProcMacroToken>,
     pub attributes: Option<Vec<ProcMacroToken>>,
     pub source: Arc<SourceFile>,
@@ -166,6 +168,23 @@ pub fn proc_macro_declarations(
     for (name, helpers) in common.unwrap_or_default() {
         if derive_exports.contains(&name.as_str()) {
             result.entry(name).or_insert(helpers);
+        }
+    }
+    Ok(result)
+}
+
+/// Reads helper declarations in the crate root after rustc has expanded it.
+pub fn expanded_proc_macro_declarations(
+    source: Box<str>,
+    edition: Edition,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let expanded = flux_syntax::parse_source_text_with_edition(source, edition);
+    let mut result = BTreeMap::new();
+    for function in expanded.root().children().filter_map(ast::Fn::cast) {
+        for (name, helpers) in function_declarations(function)? {
+            if result.insert(name, helpers).is_some() {
+                return Err("ambiguous expanded proc-macro declaration".into());
+            }
         }
     }
     Ok(result)

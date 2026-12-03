@@ -99,6 +99,12 @@ fn main() {
         Some(Ordering::Equal)
     );
     assert_eq!([f32::NAN].into_iter().partial_cmp([1.0]), None);
+    assert!([1, 2].into_iter().lt([1, 3]));
+    assert!([1, 2].into_iter().le([1, 2]));
+    assert!([1, 2].into_iter().gt([1]));
+    assert!([1, 2].into_iter().ge([1, 2]));
+    assert!(![f32::NAN].into_iter().le([1.0]));
+    assert!(![f32::NAN].into_iter().ge([1.0]));
     assert!(![1.0, f32::NAN].is_sorted());
     assert!([1, 2, 2].is_sorted_by(|a, b| a <= b));
     assert!([3, 2, 1].is_sorted_by_key(|n| -n));

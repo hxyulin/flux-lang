@@ -2,6 +2,112 @@
 use super::*;
 
 impl Cx<'_> {
+    /// A trait opaque and its selected implementation have independent
+    /// capture layouts. Reconstruct the implementation's result from its
+    /// header and arguments before relating it to the normalized call value.
+    pub(super) fn impl_opaque_call_result(
+        &mut self,
+        declaration: flux_ty::Instance,
+        implementation: flux_ty::Instance,
+        (lifetimes, type_vars): (&[Var], &[Vec<Var>]),
+        operands: &[Operand],
+        range: TextRange,
+    ) -> Option<(Ty, Vec<Var>)> {
+        let (items, sigs) = (self.items, self.sigs);
+        let flux_hir::Owner::Trait(trait_) = items.functions[declaration.function].owner? else {
+            return None;
+        };
+        let flux_hir::Owner::Impl(imp) = items.functions[implementation.function].owner? else {
+            return None;
+        };
+        let trait_regions = sigs.regions.fns.get(declaration.function)?;
+        let impl_regions = sigs.regions.fns.get(implementation.function)?;
+        let header_count = 1 + items.traits[trait_].generics.len();
+        let impl_count = items.impls[imp].generics.len();
+        let (header, _) = declaration.args.split_at_checked(header_count)?;
+        let header: Vec<_> = header.iter().map(|&ty| self.normalize(ty)).collect();
+        let (header_vars, method_vars) = type_vars.split_at_checked(header_count)?;
+        let impl_args = implementation.args.get(..impl_count)?;
+        let env = self.caller_region_goals();
+        let binding = self.bind_impl(
+            imp,
+            impl_args,
+            &header,
+            header_vars,
+            lifetimes.get(..trait_regions.owner as usize)?,
+            range,
+            0,
+            Some(&env),
+        )?;
+        if binding.lifetimes.len() != impl_regions.owner as usize {
+            return None;
+        }
+        let mut impl_lifetimes: Vec<_> = binding
+            .lifetimes
+            .into_iter()
+            .map(|v| v.unwrap_or_else(|| self.fresh()))
+            .collect();
+        let own_lifetimes = (impl_regions.names.len() as u32).checked_sub(impl_regions.owner)?;
+        impl_lifetimes.extend(self.fresh_list(own_lifetimes));
+        let declared_early =
+            flux_ty::regions::method_early_lifetimes(items, sigs, declaration.function)?;
+        let impl_early =
+            flux_ty::regions::method_early_lifetimes(items, sigs, implementation.function)?;
+        if declared_early.len() != impl_early.len() {
+            return None;
+        }
+        for (declared, selected) in declared_early.into_iter().zip(impl_early) {
+            self.equate(
+                *lifetimes.get(declared as usize)?,
+                *impl_lifetimes.get(selected as usize)?,
+                Category::CallArgument,
+                range,
+            );
+        }
+        let mut impl_vars: Vec<_> = binding
+            .types
+            .into_iter()
+            .zip(impl_args)
+            .map(|(row, &ty)| {
+                row.unwrap_or_else(|| {
+                    let count = self.slots(ty);
+                    self.fresh_list(count)
+                })
+            })
+            .collect();
+        impl_vars.extend_from_slice(method_vars);
+        let sig = &sigs.fns[implementation.function];
+        let selected = self.selected_source_signature(implementation.function, range).ok()?;
+        let mut map = |region| match region {
+            Region::Static => Some(STATIC),
+            Region::Param(i) => impl_lifetimes.get(i as usize).copied(),
+            Region::Erased | Region::Late(_) => None,
+        };
+        let args = implementation.args;
+        for (i, operand) in operands.iter().enumerate() {
+            let (ty, vars) = self.operand_regions(operand);
+            let (formal, table) = selected.as_ref().map_or_else(
+                || Some((*sig.params.get(i)?, &**impl_regions.params.get(i)?)),
+                |sig| sig.params.get(i).map(|p| (p.ty, &*p.regions)),
+            )?;
+            let row = self.instantiate_sig(formal, table, &mut map, args, &impl_vars)?;
+            self.relate_types(
+                ty,
+                &vars,
+                formal.subst(args),
+                &row,
+                Variance::Covariant,
+                Category::CallArgument,
+                range,
+            );
+        }
+        let (ret, table) = selected.as_ref().map_or((sig.ret, &*impl_regions.ret), |sig| {
+            (sig.ret.ty, &*sig.ret.regions)
+        });
+        let row = self.instantiate_sig(ret, table, &mut map, args, &impl_vars)?;
+        Some((ret.subst(args), row))
+    }
+
     /// Cache only within this region check. The selected row keeps the original
     /// function namespace and never becomes a global fact about an erased Ty.
     pub(super) fn selected_source_signature(

@@ -397,12 +397,35 @@ neon_unary!(
     uint8x8_t,
     "sqxtun {0:v}.8b, {1:v}.8h"
 );
+neon_unary!(vqmovun_s32, int32x4_t, uint16x4_t, "sqxtun {0:v}.4h, {1:v}.4s");
+neon_unary!(vmovl_s16, int16x4_t, int32x4_t, "sshll {0:v}.4s, {1:v}.4h, #0");
+neon_binary!(
+    vqrdmulh_s16,
+    int16x4_t,
+    int16x4_t,
+    int16x4_t,
+    "sqrdmulh {0:v}.4h, {1:v}.4h, {2:v}.4h"
+);
 neon_binary!(
     vqrdmulhq_s16,
     int16x8_t,
     int16x8_t,
     int16x8_t,
     "sqrdmulh {0:v}.8h, {1:v}.8h, {2:v}.8h"
+);
+neon_binary!(
+    vqrdmulh_s32,
+    int32x2_t,
+    int32x2_t,
+    int32x2_t,
+    "sqrdmulh {0:v}.2s, {1:v}.2s, {2:v}.2s"
+);
+neon_binary!(
+    vqrdmulhq_s32,
+    int32x4_t,
+    int32x4_t,
+    int32x4_t,
+    "sqrdmulh {0:v}.4s, {1:v}.4s, {2:v}.4s"
 );
 neon_binary!(
     vqsubq_s16,
@@ -638,10 +661,10 @@ pairwise_accumulate!(vpadalq_u8, uint16x8_t, uint8x16_t, "uadalp {0:v}.8h, {1:v}
 pairwise_accumulate!(vpadalq_u16, uint32x4_t, uint16x8_t, "uadalp {0:v}.4s, {1:v}.8h");
 
 macro_rules! multiply_accumulate {
-    ($name:ident, $lanes:ty, $instruction:literal) => {
+    ($name:ident, $feature:literal, $acc:ty, $lanes:ty, $instruction:literal) => {
         #[inline]
-        #[target_feature(enable = "neon")]
-        pub fn $name(mut acc: uint32x4_t, a: $lanes, b: $lanes) -> uint32x4_t {
+        #[target_feature(enable = $feature)]
+        pub fn $name(mut acc: $acc, a: $lanes, b: $lanes) -> $acc {
             // SAFETY: the instruction only operates on the stated SIMD registers.
             unsafe {
                 crate::arch::asm!($instruction, inout(vreg) acc, in(vreg) a, in(vreg) b,
@@ -651,8 +674,90 @@ macro_rules! multiply_accumulate {
         }
     };
 }
-multiply_accumulate!(vmlal_u16, uint16x4_t, "umlal {0:v}.4s, {1:v}.4h, {2:v}.4h");
-multiply_accumulate!(vmlal_high_u16, uint16x8_t, "umlal2 {0:v}.4s, {1:v}.8h, {2:v}.8h");
+multiply_accumulate!(
+    vmlal_u16,
+    "neon",
+    uint32x4_t,
+    uint16x4_t,
+    "umlal {0:v}.4s, {1:v}.4h, {2:v}.4h"
+);
+multiply_accumulate!(
+    vmlal_high_u16,
+    "neon",
+    uint32x4_t,
+    uint16x8_t,
+    "umlal2 {0:v}.4s, {1:v}.8h, {2:v}.8h"
+);
+multiply_accumulate!(
+    vmlal_s16,
+    "neon",
+    int32x4_t,
+    int16x4_t,
+    "smlal {0:v}.4s, {1:v}.4h, {2:v}.4h"
+);
+multiply_accumulate!(
+    vmlal_high_s16,
+    "neon",
+    int32x4_t,
+    int16x8_t,
+    "smlal2 {0:v}.4s, {1:v}.8h, {2:v}.8h"
+);
+multiply_accumulate!(
+    vqrdmlah_s16,
+    "rdm",
+    int16x4_t,
+    int16x4_t,
+    "sqrdmlah {0:v}.4h, {1:v}.4h, {2:v}.4h"
+);
+multiply_accumulate!(
+    vqrdmlahq_s16,
+    "rdm",
+    int16x8_t,
+    int16x8_t,
+    "sqrdmlah {0:v}.8h, {1:v}.8h, {2:v}.8h"
+);
+multiply_accumulate!(
+    vqrdmlah_s32,
+    "rdm",
+    int32x2_t,
+    int32x2_t,
+    "sqrdmlah {0:v}.2s, {1:v}.2s, {2:v}.2s"
+);
+multiply_accumulate!(
+    vqrdmlahq_s32,
+    "rdm",
+    int32x4_t,
+    int32x4_t,
+    "sqrdmlah {0:v}.4s, {1:v}.4s, {2:v}.4s"
+);
+multiply_accumulate!(
+    vqrdmlsh_s16,
+    "rdm",
+    int16x4_t,
+    int16x4_t,
+    "sqrdmlsh {0:v}.4h, {1:v}.4h, {2:v}.4h"
+);
+multiply_accumulate!(
+    vqrdmlshq_s16,
+    "rdm",
+    int16x8_t,
+    int16x8_t,
+    "sqrdmlsh {0:v}.8h, {1:v}.8h, {2:v}.8h"
+);
+multiply_accumulate!(
+    vqrdmlsh_s32,
+    "rdm",
+    int32x2_t,
+    int32x2_t,
+    "sqrdmlsh {0:v}.2s, {1:v}.2s, {2:v}.2s"
+);
+multiply_accumulate!(
+    vqrdmlshq_s32,
+    "rdm",
+    int32x4_t,
+    int32x4_t,
+    "sqrdmlsh {0:v}.4s, {1:v}.4s, {2:v}.4s"
+);
 
 /// Replaces the low bits of each destination byte with a right-shifted byte.
 #[rustc_legacy_const_generics(2)]
@@ -666,6 +771,41 @@ pub fn vsriq_n_u8<const N: i32>(mut a: uint8x16_t, b: uint8x16_t) -> uint8x16_t 
     a
 }
 
+neon_binary!(
+    vadd_s16,
+    int16x4_t,
+    int16x4_t,
+    int16x4_t,
+    "add {0:v}.4h, {1:v}.4h, {2:v}.4h"
+);
+neon_binary!(
+    vsub_s16,
+    int16x4_t,
+    int16x4_t,
+    int16x4_t,
+    "sub {0:v}.4h, {1:v}.4h, {2:v}.4h"
+);
+neon_binary!(
+    vmax_s16,
+    int16x4_t,
+    int16x4_t,
+    int16x4_t,
+    "smax {0:v}.4h, {1:v}.4h, {2:v}.4h"
+);
+neon_binary!(
+    vmin_s16,
+    int16x4_t,
+    int16x4_t,
+    int16x4_t,
+    "smin {0:v}.4h, {1:v}.4h, {2:v}.4h"
+);
+neon_binary!(
+    vmin_u16,
+    uint16x4_t,
+    uint16x4_t,
+    uint16x4_t,
+    "umin {0:v}.4h, {1:v}.4h, {2:v}.4h"
+);
 neon_binary!(
     vaddq_s16,
     int16x8_t,

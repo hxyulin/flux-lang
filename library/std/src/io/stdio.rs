@@ -1,5 +1,5 @@
 //! Borrowed standard descriptors, shared input buffering and output locks.
-use super::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
+use super::{BufRead, BufReader, Error, ErrorKind, Lines, Read, Result, Write};
 use crate::alloc_crate::string::String;
 use crate::alloc_crate::vec::Vec;
 use crate::os::fd::AsRawFd;
@@ -63,6 +63,10 @@ impl Stdin {
     }
     pub fn read_line(&self, output: &mut String) -> Result<usize> {
         self.lock().read_line(output)
+    }
+
+    pub fn lines(self) -> Lines<StdinLock<'static>> {
+        self.lock().lines()
     }
 }
 impl Read for Stdin {
@@ -147,6 +151,8 @@ pub struct StdoutLock<'a> {
     _guard: core::io::OutputGuard,
     marker: PhantomData<&'a ()>,
 }
+impl core::panic::UnwindSafe for StdoutLock<'_> {}
+impl core::panic::RefUnwindSafe for StdoutLock<'_> {}
 impl Write for Stdout {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> {
         self.lock().write(bytes)
@@ -205,6 +211,8 @@ pub struct StderrLock<'a> {
     _guard: core::io::OutputGuard,
     marker: PhantomData<&'a ()>,
 }
+impl core::panic::UnwindSafe for StderrLock<'_> {}
+impl core::panic::RefUnwindSafe for StderrLock<'_> {}
 impl Write for Stderr {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> {
         self.lock().write(bytes)
@@ -319,6 +327,18 @@ impl terminal_sealed::Sealed for crate::fs::File {}
 impl IsTerminal for crate::fs::File {
     fn is_terminal(&self) -> bool {
         terminal(self.raw_fd())
+    }
+}
+impl terminal_sealed::Sealed for crate::os::fd::OwnedFd {}
+impl IsTerminal for crate::os::fd::OwnedFd {
+    fn is_terminal(&self) -> bool {
+        terminal(self.as_raw_fd())
+    }
+}
+impl terminal_sealed::Sealed for crate::os::fd::BorrowedFd<'_> {}
+impl IsTerminal for crate::os::fd::BorrowedFd<'_> {
+    fn is_terminal(&self) -> bool {
+        terminal(self.as_raw_fd())
     }
 }
 impl terminal_sealed::Sealed for Stdin {}

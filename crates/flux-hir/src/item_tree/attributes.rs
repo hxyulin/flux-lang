@@ -51,6 +51,41 @@ pub(super) fn bare_attr(attr: ast::Attr<'_>) -> bool {
     })
 }
 
+/// Checks the macro's debugger hint. Native builds emit no macro debug locations.
+pub(super) fn collapse_debuginfo_attr(
+    attr: ast::Attr<'_>,
+    seen: &mut bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let range = attr.syntax().text_range();
+    if std::mem::replace(seen, true) {
+        diagnostics.push(Diagnostic::new(
+            range,
+            "multiple `collapse_debuginfo` attributes",
+        ));
+        return;
+    }
+    let meta = attr.meta().expect("named attribute");
+    let mut tokens = Vec::new();
+    if let Some(tree) = meta.token_tree() {
+        macros::tt::tokens_of(tree.syntax(), &mut tokens);
+    }
+    if tokens.len() == 4 && tokens[2].kind == T![,] {
+        tokens.remove(2);
+    }
+    if meta.unsafe_token().is_some()
+        || meta.eq_token().is_some()
+        || !matches!(tokens.as_slice(), [open, option, close]
+            if open.kind == T!['('] && close.kind == T![')']
+                && matches!(option.text.as_str(), "yes" | "no" | "external"))
+    {
+        diagnostics.push(Diagnostic::new(
+            range,
+            "expected `yes`, `no`, or `external`",
+        ));
+    }
+}
+
 /// rustc parses limit attributes as decimal host-sized integer strings.
 pub(super) fn integer_limit_attr(attr: ast::Attr<'_>) -> Option<usize> {
     let token = attr
@@ -172,13 +207,13 @@ pub(super) fn check_inner_attrs(
             }
             continue;
         }
-        if crate_root && attr_name(attr) == Some("no_std") {
-            if !attr.meta().is_some_and(|m| {
-                m.token_tree().is_none() && m.eq_token().is_none() && m.unsafe_token().is_none()
-            }) {
+        // These crate-only attributes have no effect on modules, but their
+        // spelling is still validated there.
+        if let Some(name @ ("no_std" | "no_main")) = attr_name(attr) {
+            if !bare_attr(attr) {
                 diagnostics.push(Diagnostic::new(
                     attr.syntax().text_range(),
-                    "malformed `no_std` attribute input",
+                    format!("malformed `{name}` attribute input"),
                 ));
             }
             continue;
@@ -319,7 +354,18 @@ pub(super) fn target_feature_attr(
                         "aarch64" => {
                             matches!(
                                 feature,
-                                "neon" | "fp16" | "crc" | "aes" | "sha2" | "sha3" | "dit" | "sb"
+                                "neon"
+                                    | "fp16"
+                                    | "crc"
+                                    | "jsconv"
+                                    | "fhm"
+                                    | "dotprod"
+                                    | "aes"
+                                    | "sha2"
+                                    | "sha3"
+                                    | "rdm"
+                                    | "dit"
+                                    | "sb"
                             )
                         }
                         "x86_64" => matches!(
@@ -330,13 +376,54 @@ pub(super) fn target_feature_attr(
                                 | "ssse3"
                                 | "sse4.1"
                                 | "sse4.2"
+                                | "sse4a"
                                 | "avx"
                                 | "avx2"
                                 | "avx512f"
+                                | "avx512bf16"
+                                | "avx512bw"
+                                | "avx512bitalg"
+                                | "avx512cd"
+                                | "avx512dq"
+                                | "avx512fp16"
+                                | "avx512ifma"
+                                | "avx512vbmi"
+                                | "avx512vbmi2"
+                                | "avx512vl"
+                                | "avx512vpopcntdq"
+                                | "avx512vnni"
+                                | "avxifma"
+                                | "avxneconvert"
+                                | "avxvnni"
+                                | "avxvnniint8"
+                                | "avxvnniint16"
+                                | "adx"
+                                | "aes"
+                                | "bmi1"
+                                | "bmi2"
+                                | "cmpxchg16b"
+                                | "f16c"
+                                | "fma"
+                                | "fxsr"
+                                | "gfni"
+                                | "kl"
+                                | "lzcnt"
                                 | "pclmulqdq"
+                                | "popcnt"
+                                | "rdrand"
+                                | "rdseed"
+                                | "sha512"
+                                | "sm3"
+                                | "sm4"
+                                | "tbm"
+                                | "vaes"
                                 | "vpclmulqdq"
+                                | "widekl"
                                 | "sha"
                                 | "xsave"
+                                | "xsavec"
+                                | "xsaveopt"
+                                | "xsaves"
                         ),
                         _ => false,
                     } {
@@ -364,6 +451,34 @@ pub(super) fn target_feature_attr(
         }
     }
     enabled
+}
+
+pub(super) fn legacy_const_generic_positions(attr: ast::Attr<'_>) -> Option<Box<[u32]>> {
+    let tree = attr.meta()?.token_tree()?;
+    let tokens: Vec<_> = tree
+        .syntax()
+        .tokens()
+        .filter(|token| !token.kind().is_trivia())
+        .collect();
+    let [open, inner @ .., close] = tokens.as_slice() else {
+        return None;
+    };
+    if open.kind() != SyntaxKind::L_PAREN || inner.is_empty() || close.kind() != SyntaxKind::R_PAREN
+    {
+        return None;
+    }
+    inner
+        .chunks(2)
+        .map(|pair| {
+            let number = &pair[0];
+            if number.kind() != SyntaxKind::INT_NUMBER
+                || pair.get(1).is_some_and(|comma| comma.kind() != T![,])
+            {
+                return None;
+            }
+            number.text().parse::<u32>().ok()
+        })
+        .collect()
 }
 
 pub(super) fn target_feature_inline(attr: ast::Attr<'_>, diagnostics: &mut Vec<Diagnostic>) {
@@ -574,7 +689,7 @@ pub(crate) fn check_attr(attr: ast::Attr<'_>, diagnostics: &mut Vec<Diagnostic>)
         return;
     }
     if name == Some("link_name") {
-        link_name_attr(attr, diagnostics);
+        link_name_attr(attr, None, diagnostics);
         return;
     }
     if name == Some("link") {
@@ -675,6 +790,7 @@ pub(super) fn link_section_attr(
 /// no effect, as rustc's unused-attribute diagnostic does not reject them.
 pub(super) fn link_name_attr(
     attr: ast::Attr<'_>,
+    site: Option<&macros::CallSite<'_>>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Symbol> {
     let range = attr.syntax().text_range();
@@ -686,31 +802,56 @@ pub(super) fn link_name_attr(
         ));
         return None;
     }
-    let literal = if meta.eq_token().is_some() && meta.token_tree().is_none() {
-        match meta.expr() {
-            Some(ast::Expr::Literal(literal)) => {
-                literal.value().filter(|t| t.kind() == SyntaxKind::STRING)
-            }
-            _ => None,
+    let tokens = if meta.eq_token().is_some()
+        && meta.token_tree().is_none()
+        && let Some(expr) = meta.expr()
+    {
+        if let Some(site) = site {
+            macros::expand_attribute_value(expr, site, diagnostics)?
+        } else {
+            let mut tokens = Vec::new();
+            macros::tt::tokens_of(expr.syntax(), &mut tokens);
+            tokens
         }
     } else {
-        None
+        Vec::new()
     };
-    let Some(literal) = literal else {
-        let message = if matches!(meta.expr(), Some(ast::Expr::MacroExpr(_))) {
-            "macro-valued link names are not supported yet"
-        } else {
-            "malformed `link_name` attribute input"
-        };
-        diagnostics.push(Diagnostic::new(range, message));
-        return None;
+    let literal = match tokens.as_slice() {
+        [literal] if literal.kind == SyntaxKind::STRING => literal,
+        _ => {
+            let message = if site.is_none() && matches!(meta.expr(), Some(ast::Expr::MacroExpr(_)))
+            {
+                "macro-valued link names are not supported yet"
+            } else {
+                "malformed `link_name` attribute input"
+            };
+            diagnostics.push(Diagnostic::new(range, message));
+            return None;
+        }
     };
-    let name = match crate::literal::unescape_str(literal.text()) {
+    let name = match crate::literal::unescape_str(literal.text.as_str()) {
         Ok(name) => name,
         Err(message) => {
             diagnostics.push(Diagnostic::new(range, message));
             return None;
         }
+    };
+    let name = if let Some(raw) = name.strip_prefix('\u{1}') {
+        if cfg!(target_os = "macos") {
+            // Keel adds the Darwin C ABI prefix during object emission.
+            let Some(raw) = raw.strip_prefix('_') else {
+                diagnostics.push(Diagnostic::new(
+                    range,
+                    "assembler link names without a leading underscore are not supported on macos",
+                ));
+                return None;
+            };
+            raw
+        } else {
+            raw
+        }
+    } else {
+        &name
     };
     if name.is_empty() || name.contains('\0') {
         diagnostics.push(Diagnostic::new(
@@ -719,18 +860,11 @@ pub(super) fn link_name_attr(
         ));
         return None;
     }
-    if name.starts_with('\u{1}') {
-        diagnostics.push(Diagnostic::new(
-            range,
-            "raw assembler-prefixed link names are not supported yet",
-        ));
-        return None;
-    }
-    Some(Symbol::intern(&name))
+    Some(Symbol::intern(name))
 }
 
-/// A defined static's native export name, after expanding its literal value.
-pub(super) fn static_export_name(
+/// A definition's native export name, after expanding its literal value.
+pub(super) fn export_name_attr(
     attr: ast::Attr<'_>,
     site: &crate::macros::CallSite<'_>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -810,6 +944,7 @@ pub(super) fn link_attr(
     let mut tokens = &tokens[1..tokens.len().saturating_sub(1)];
     let mut name = None;
     let mut kind = None;
+    let mut wasm_import_module = None;
     while !tokens.is_empty() {
         let [
             SyntaxElement::Token(key),
@@ -841,12 +976,9 @@ pub(super) fn link_attr(
         let slot = match key.text() {
             "name" => &mut name,
             "kind" => &mut kind,
+            "wasm_import_module" => &mut wasm_import_module,
             _ => {
-                unsupported(
-                    diagnostics,
-                    range,
-                    "native library options other than name and kind",
-                );
+                unsupported(diagnostics, range, "this native library option");
                 return None;
             }
         };
@@ -862,6 +994,16 @@ pub(super) fn link_attr(
                 return None;
             }
         };
+    }
+    if wasm_import_module.is_some() {
+        if name.is_some() || kind.is_some() {
+            diagnostics.push(Diagnostic::new(
+                range,
+                "`wasm_import_module` cannot be combined with other `link` options",
+            ));
+        }
+        // WebAssembly import module names have no native linker equivalent.
+        return None;
     }
     let kind = match kind.as_deref() {
         None | Some("dylib") => NativeKind::Dylib,

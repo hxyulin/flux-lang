@@ -98,6 +98,12 @@ fn target_feature_contracts_match_rustc() {
             true,
         ),
         (
+            "aes_neon_implication",
+            "#[target_feature(enable=\"aes\")]fn f(){let _=neon();}",
+            "",
+            true,
+        ),
+        (
             "missing_crc",
             "#[target_feature(enable=\"crc\")]fn crc(){}#[target_feature(enable=\"sha3\")]fn f(){crc();}",
             "",

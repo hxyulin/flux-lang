@@ -133,6 +133,12 @@ impl<T: Clone + PartialEq<U>, U> PartialEq<&[U]> for Cow<'_, [T]> {
 impl<T: Clone + PartialEq<U>, U> PartialEq<&mut [U]> for Cow<'_, [T]> {
     fn eq(&self, other: &&mut [U]) -> bool { **self == **other }
 }
+impl<T: PartialEq<U>, U: Clone> PartialEq<Cow<'_, [U]>> for &[T] {
+    fn eq(&self, other: &Cow<'_, [U]>) -> bool { **self == **other }
+}
+impl<T: PartialEq<U>, U: Clone> PartialEq<Cow<'_, [U]>> for &mut [T] {
+    fn eq(&self, other: &Cow<'_, [U]>) -> bool { **self == **other }
+}
 
 impl PartialEq<str> for Cow<'_, str> {
     fn eq(&self, other: &str) -> bool { **self == *other }

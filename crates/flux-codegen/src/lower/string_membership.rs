@@ -78,7 +78,7 @@ pub(super) fn lower(
         return None;
     }
 
-    let words = string_table(lower.constant_item_value(id, args)?)?;
+    let words = string_table(lower.ctx.constant_item_value(id, args)?)?;
     let signature = Signature::new(&[Type::Ptr, Type::I64], &[Type::I8]);
     let name = format!(
         "__flux_string_membership_{}",

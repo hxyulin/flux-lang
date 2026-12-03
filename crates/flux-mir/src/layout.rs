@@ -507,6 +507,7 @@ impl<'a> Layouts<'a> {
                     .map(|&f| self.of(f).align)
                     .max()
                     .unwrap_or(1)
+                    .max(u64::from(data.repr_align))
                     .min(u64::from(data.repr_pack.unwrap_or(u32::MAX)));
                 let size = fields.iter().map(|&f| self.of(f).size).max().unwrap_or(0);
                 return Layout {
@@ -528,11 +529,17 @@ impl<'a> Layouts<'a> {
                 // its represented field's layout, including scalar validity.
                 layout.uninhabited |= field_layouts.iter().any(|field| field.uninhabited);
                 layout.shape = Shape::Struct(vec![0; fields.len()].into());
-                if lang("nonzero")
-                    && let Some(field) = fields.first()
-                    && let TyKind::Int(integer) = field.kind()
-                {
-                    layout.niche = Some(nonzero_niche(integer.bits()));
+                if lang("nonzero") {
+                    layout.niche = match fields.first().map(|field| field.kind()) {
+                        Some(TyKind::Int(integer)) => Some(nonzero_niche(integer.bits())),
+                        Some(TyKind::Char) => Some(Niche {
+                            offset: 0,
+                            bytes: 4,
+                            start: 1,
+                            end: 0x10_FFFF,
+                        }),
+                        _ => layout.niche,
+                    };
                 }
                 if lang("non_null") {
                     layout.niche = Some(Niche {
@@ -623,11 +630,6 @@ impl<'a> Layouts<'a> {
             // are, hides its value's niche.
             if lang("cell") || lang("ref_cell") || lang("unsafe_cell") {
                 layout.niche = None;
-            }
-            if lang("maybe_uninit") {
-                // A union, which has no niche.
-                layout.niche = None;
-                layout.uninhabited = false;
             }
             return layout;
         };

@@ -6,22 +6,31 @@ extern crate alloc as alloc_crate;
 #[macro_use]
 mod macros;
 
-pub use crate::alloc_crate::{alloc, borrow, boxed, fmt, format, prelude, rc, string, task, vec};
+pub use crate::alloc_crate::{borrow, boxed, fmt, format, rc, str, string, task, vec};
 pub use core::{
     any, array, cell, char, clone, cmp, convert, default, error, future, pin, hint, iter, marker,
-    mem, num, ops, option, ptr, result,
+    mem, num, ops, option, ptr, range, result,
 };
+#[doc(hidden)]
+pub mod intrinsics {
+    pub use core::intrinsics::{copy, copy_nonoverlapping, transmute, write_bytes};
+}
+#[doc(hidden)]
+pub use core::derive;
 pub use core::{dbg, eprint, eprintln, print, println, stringify, write};
 pub use core::{
-    assert, assert_eq, assert_ne, cfg, column, compile_error, concat, debug_assert, debug_assert_eq, debug_assert_ne,
+    assert, assert_eq, assert_matches, assert_ne, cfg, cfg_select, column, compile_error, concat, debug_assert,
+    debug_assert_eq, debug_assert_matches, debug_assert_ne,
     env, file, format_args, include, include_bytes, include_str, line, matches, module_path, option_env, r#try,
     todo, unimplemented, unreachable, writeln,
 };
-pub use core::{slice, str, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, primitive};
+pub use core::{slice, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, primitive};
 
 mod float;
 
 pub mod panic;
+pub mod prelude;
+pub use prelude::v1::panic;
 
 pub mod arch;
 
@@ -83,60 +92,7 @@ pub mod ascii {
     }
 }
 
-/// Stack backtraces. Flux cannot capture frames: a capture that the
-/// environment enables, or that is forced, reports Unsupported.
-pub mod backtrace {
-    /// Whether a backtrace holds frames.
-    #[non_exhaustive]
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum BacktraceStatus {
-        Unsupported,
-        Disabled,
-        Captured,
-    }
-    /// A captured stack backtrace; in Flux it never holds frames.
-    pub struct Backtrace { status: BacktraceStatus }
-    impl Backtrace {
-        // RUST_LIB_BACKTRACE, then RUST_BACKTRACE, enable captures unless "0".
-        fn enabled() -> bool {
-            match crate::env::var("RUST_LIB_BACKTRACE") {
-                Ok(s) => s != "0",
-                Err(_) => match crate::env::var("RUST_BACKTRACE") {
-                    Ok(s) => s != "0",
-                    Err(_) => false,
-                },
-            }
-        }
-        pub fn capture() -> Backtrace {
-            Backtrace { status: if Backtrace::enabled() { BacktraceStatus::Unsupported } else { BacktraceStatus::Disabled } }
-        }
-        pub fn force_capture() -> Backtrace { Backtrace { status: BacktraceStatus::Unsupported } }
-        pub const fn disabled() -> Backtrace { Backtrace { status: BacktraceStatus::Disabled } }
-        pub fn status(&self) -> BacktraceStatus {
-            match self.status {
-                BacktraceStatus::Disabled => BacktraceStatus::Disabled,
-                _ => BacktraceStatus::Unsupported,
-            }
-        }
-    }
-    impl core::fmt::Display for Backtrace {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            match self.status {
-                BacktraceStatus::Disabled => f.write_str("disabled backtrace"),
-                _ => f.write_str("unsupported backtrace"),
-            }
-        }
-    }
-    impl core::fmt::Debug for Backtrace {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            match self.status {
-                BacktraceStatus::Disabled => f.write_str("<disabled>"),
-                _ => f.write_str("<unsupported>"),
-            }
-        }
-    }
-}
-
+pub mod backtrace;
 pub mod thread;
 pub mod time;
 pub mod net;
@@ -149,6 +105,7 @@ pub mod path;
 pub mod fs;
 pub mod io;
 pub mod hash;
+pub mod alloc;
 
 pub mod sync {
     mod barrier;
@@ -163,7 +120,7 @@ pub mod sync {
     mod poison;
     pub use self::lazy_lock::LazyLock;
     pub use self::mutex::{Condvar, Mutex, MutexGuard, WaitTimeoutResult};
-    pub(crate) use self::mutex::native;
+    pub(crate) mod native;
     pub use self::rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
     pub use self::poison::{LockResult, PoisonError, TryLockError, TryLockResult};
     pub use self::once_lock::OnceLock;

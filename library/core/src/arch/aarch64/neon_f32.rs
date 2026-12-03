@@ -259,11 +259,11 @@ unary!(
     "rev64 {0:v}.4s, {1:v}.4s"
 );
 
-reinterpret128!(vreinterpretq_f32_u32, uint32x4_t, float32x4_t);
-reinterpret128!(vreinterpretq_f32_u64, uint64x2_t, float32x4_t);
-reinterpret128!(vreinterpretq_s32_f32, float32x4_t, int32x4_t);
-reinterpret128!(vreinterpretq_u32_f32, float32x4_t, uint32x4_t);
-reinterpret128!(vreinterpretq_u64_f32, float32x4_t, uint64x2_t);
+neon_reinterpret!(vreinterpretq_f32_u32, uint32x4_t, float32x4_t);
+neon_reinterpret!(vreinterpretq_f32_u64, uint64x2_t, float32x4_t);
+neon_reinterpret!(vreinterpretq_s32_f32, float32x4_t, int32x4_t);
+neon_reinterpret!(vreinterpretq_u32_f32, float32x4_t, uint32x4_t);
+neon_reinterpret!(vreinterpretq_u64_f32, float32x4_t, uint64x2_t);
 
 /// Adds the lanes using two stages of pairwise addition.
 #[inline]
@@ -460,6 +460,7 @@ pub fn vsetq_lane_u32<const N: i32>(lane: u32, mut value: uint32x4_t) -> uint32x
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vextq_f32<const N: i32>(a: float32x4_t, b: float32x4_t) -> float32x4_t {
+    const { assert!(N >= 0 && N < 4); }
     vreinterpretq_f32_u32(vextq_u32::<N>(
         vreinterpretq_u32_f32(a),
         vreinterpretq_u32_f32(b),
@@ -540,6 +541,12 @@ neon_unary!(
     float32x4_t,
     int32x4_t,
     "fcvtns {0:v}.4s, {1:v}.4s"
+);
+neon_unary!(
+    vcvtaq_u32_f32,
+    float32x4_t,
+    uint32x4_t,
+    "fcvtau {0:v}.4s, {1:v}.4s"
 );
 neon_unary!(
     vcvtq_f32_s32,

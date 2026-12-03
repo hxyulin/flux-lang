@@ -15,6 +15,9 @@ unsafe extern "C" {
     static mut IMPORTED_ALIAS: u32;
     #[link_name = "FLUX_TEST_RENAMED_DATA"]
     static RENAMED_ALIAS: u32;
+    #[cfg_attr(target_os = "macos", link_name = "\u{1}_FLUX_TEST_RENAMED_DATA")]
+    #[cfg_attr(not(target_os = "macos"), link_name = "\u{1}FLUX_TEST_RENAMED_DATA")]
+    static ASSEMBLER_ALIAS: u32;
 }
 
 fn callback<T>(value: T) -> T {
@@ -42,6 +45,9 @@ fn main() {
     let after = unsafe { IMPORTED_ALIAS };
     assert_eq!(core::ptr::addr_of!(RENAMED), unsafe {
         core::ptr::addr_of!(RENAMED_ALIAS)
+    });
+    assert_eq!(core::ptr::addr_of!(RENAMED), unsafe {
+        core::ptr::addr_of!(ASSEMBLER_ALIAS)
     });
     println!("{before} {after} {}", unsafe { RENAMED_ALIAS });
 }

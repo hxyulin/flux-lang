@@ -74,6 +74,89 @@ fn names(value: &serde_json::Value) -> Vec<&str> {
 }
 
 #[test]
+fn features_can_forward_to_dev_dependencies_in_a_library_plan() {
+    let f = Fixture::new("dev-feature-forwarding");
+    f.write(
+        "Cargo.toml",
+        r#"
+[workspace]
+exclude=["subject", "helper", "target_helper"]
+[package]
+name="app"
+version="0.1.0"
+edition="2024"
+[dependencies]
+subject={path="subject"}
+[dev-dependencies]
+root_helper={package="helper", path="helper"}
+"#,
+    );
+    f.write(
+        "subject/Cargo.toml",
+        r#"
+[package]
+name="subject"
+version="0.1.0"
+edition="2024"
+[dev-dependencies]
+helper={path="../helper"}
+[target.'cfg(unix)'.dev-dependencies]
+target_helper={path="../target_helper"}
+[features]
+default=["helper/probe", "target_helper/probe"]
+"#,
+    );
+    f.write(
+        "helper/Cargo.toml",
+        r#"
+[package]
+name="helper"
+version="0.1.0"
+edition="2024"
+[features]
+probe=[]
+"#,
+    );
+    f.write(
+        "target_helper/Cargo.toml",
+        r#"
+[package]
+name="target_helper"
+version="0.1.0"
+edition="2024"
+[features]
+probe=[]
+"#,
+    );
+    f.write("src/lib.rs", "");
+    f.write("subject/src/lib.rs", "");
+    f.write("helper/src/lib.rs", "");
+    f.write("target_helper/src/lib.rs", "");
+    f.write(
+        "Cargo.lock",
+        r#"
+version=4
+[[package]]
+name="app"
+version="0.1.0"
+dependencies=["helper", "subject"]
+[[package]]
+name="helper"
+version="0.1.0"
+[[package]]
+name="subject"
+version="0.1.0"
+"#,
+    );
+    let plan = f.plan(&["--lib", "--features", "root_helper/probe"]);
+    assert_eq!(plan["units"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        names(&unit(&plan, "subject", "target", "lib")["features"]),
+        ["default"]
+    );
+}
+
+#[test]
 fn workspace_features_and_host_units_without_cargo() {
     let f = Fixture::new("features");
     f.write(

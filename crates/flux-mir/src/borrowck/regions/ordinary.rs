@@ -13,7 +13,7 @@ pub(super) struct OrdinaryGoal {
     pub depth: u32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Context {
     projections: Vec<(flux_ty::Projection, Box<[Region]>)>,
     late_inputs: Vec<Var>,
@@ -40,13 +40,12 @@ impl Context {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
+pub(super) struct Key {
     predicate: flux_ty::Predicate,
     vars: Vec<Vec<Var>>,
     lifetimes: Vec<Var>,
-    projections: Vec<(flux_ty::Projection, Box<[Region]>)>,
-    late_inputs: Vec<Var>,
     range: TextRange,
+    context: Context,
 }
 impl Key {
     fn new(goal: &OrdinaryGoal, context: &Context) -> Self {
@@ -54,9 +53,8 @@ impl Key {
             predicate: goal.predicate,
             vars: goal.vars.clone(),
             lifetimes: goal.lifetimes.clone(),
-            projections: context.projections.clone(),
-            late_inputs: context.late_inputs.clone(),
             range: goal.range,
+            context: context.clone(),
         }
     }
 }
@@ -85,7 +83,6 @@ enum Task {
 pub(super) struct OrdinaryWork {
     pending: Vec<Task>,
     frames: Vec<Frame>,
-    proven: FxHashSet<Key>,
 }
 impl OrdinaryWork {
     /// Ordinary traits are inductive. Repeated goals cannot prove themselves,
@@ -260,6 +257,12 @@ impl Cx<'_> {
         range: TextRange,
         depth: u32,
     ) {
+        // Nested output proofs use separate worklists but add constraints to
+        // the same body. Reuse completed goals until the outer proof returns.
+        let outermost = self.ordinary_proven.is_none();
+        if outermost {
+            self.ordinary_proven = Some(FxHashSet::default());
+        }
         let root = OrdinaryGoal {
             predicate,
             vars: vars.to_vec(),
@@ -270,13 +273,12 @@ impl Cx<'_> {
         let mut work = OrdinaryWork {
             pending: vec![Task::Goal(root, Context::capture(self), None)],
             frames: Vec::new(),
-            proven: FxHashSet::default(),
         };
         while let Some(task) = work.pending.pop() {
             match task {
                 Task::Goal(goal, context, parent) => {
                     let key = Key::new(&goal, &context);
-                    if work.proven.contains(&key) {
+                    if self.ordinary_proven.as_ref().unwrap().contains(&key) {
                         continue;
                     }
                     let previous = context.install(self);
@@ -373,10 +375,13 @@ impl Cx<'_> {
                 }
                 Task::Complete(key, before) => {
                     if self.errors.len() == before {
-                        work.proven.insert(key);
+                        self.ordinary_proven.as_mut().unwrap().insert(key);
                     }
                 }
             }
+        }
+        if outermost {
+            self.ordinary_proven = None;
         }
     }
 }
@@ -426,7 +431,6 @@ mod tests {
         let mut work = OrdinaryWork {
             pending: Vec::new(),
             frames: Vec::new(),
-            proven: FxHashSet::default(),
         };
         work.enqueue_impl(
             &cx,

@@ -23,6 +23,25 @@ use crate::{
 };
 
 static OWNED_BOX: OnceLock<Option<StructId>> = OnceLock::new();
+static DISPLAY_TYPES: OnceLock<DisplayTypes> = OnceLock::new();
+
+struct DisplayTypes {
+    global: Option<StructId>,
+    default_global: rustc_hash::FxHashSet<StructId>,
+    atomic: Option<StructId>,
+}
+
+/// Whether an embedded type has Global as its trailing default argument.
+pub fn has_default_global(strukt: StructId, allocator: StructId) -> bool {
+    DISPLAY_TYPES
+        .get()
+        .is_some_and(|types| types.global == Some(allocator) && types.default_global.contains(&strukt))
+}
+
+/// Whether the type is the standard library's shared backing for atomic aliases.
+pub fn is_atomic_storage(strukt: StructId) -> bool {
+    DISPLAY_TYPES.get().is_some_and(|types| types.atomic == Some(strukt))
+}
 
 /// `alloc`'s `Box<T>` (`#[lang = "owned_box"]`). Embedded library IDs are the
 /// same in every compilation, so the ID is taken from whichever library tree
@@ -35,6 +54,33 @@ pub fn owned_box() -> Option<StructId> {
 /// later queries do not parse the library sources.
 pub(crate) fn note_library(items: &ItemTree) {
     OWNED_BOX.get_or_init(|| owned_box_in(items));
+    DISPLAY_TYPES.get_or_init(|| {
+        use crate::def_map::{Def, Ns, Resolved};
+
+        let global = items.lang_enums
+            .get(&flux_intern::Symbol::intern("global_alloc_ty"))
+            .copied();
+        let mut default_global = rustc_hash::FxHashSet::default();
+        let mut atomic = None;
+        for (id, data) in items.structs.iter() {
+            if !items.is_core(data.loc.module) {
+                continue;
+            }
+            if data.name.as_str() == "Atomic"
+                && items.module_path(data.loc.module) == "core::sync::atomic::storage"
+            {
+                atomic = Some(id);
+            }
+            if let Some((crate::TypeRef::Path(path), _)) =
+                data.generics.params.last().and_then(|param| param.default.as_ref())
+                && matches!(items.resolve(data.loc.module, path, Ns::Types),
+                    Ok(Resolved::Def(Def::Struct(id))) if global == Some(id))
+            {
+                default_global.insert(id);
+            }
+        }
+        DisplayTypes { global, default_global, atomic }
+    });
 }
 
 fn owned_box_in(items: &ItemTree) -> Option<StructId> {

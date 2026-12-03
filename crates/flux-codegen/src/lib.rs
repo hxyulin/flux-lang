@@ -14,6 +14,7 @@
 //! `abort`, as a panic does with `panic=abort`.
 
 mod aarch64_asm;
+mod darwin_names;
 mod error;
 pub use error::{Error, Stage};
 mod lifecycle;
@@ -241,6 +242,38 @@ fn measured<T>(slot: Option<&mut Option<std::time::Duration>>, f: impl FnOnce() 
     result
 }
 
+enum Assembler {
+    Darwin(keel_asm::ProgramAssembler),
+    Elf(Box<keel_asm::ObjectAssembler>),
+}
+
+const SPIN_LOOP_TEMPLATE: &str = "/* spin_loop */";
+
+fn select_spin_loops(module: &mut Module, target: Target) {
+    let instruction = match target {
+        Target::Aarch64AppleDarwin | Target::Aarch64LinuxGnu => "isb sy",
+        Target::X86_64LinuxGnu => "pause",
+        Target::Wasm32UnknownUnknown => "",
+    };
+    for function in &mut module.functions {
+        let hints: Vec<_> = function
+            .layout_insts()
+            .filter_map(|(_, inst)| {
+                matches!(
+                    function.inst_data(inst),
+                    keel_ir::InstData::InlineAsm { asm, .. } if asm.template == SPIN_LOOP_TEMPLATE
+                )
+                .then_some(inst)
+            })
+            .collect();
+        for inst in hints {
+            if let keel_ir::InstData::InlineAsm { asm, .. } = function.inst_data_mut(inst) {
+                asm.template = instruction.into();
+            }
+        }
+    }
+}
+
 fn compile_object_inner(
     module: &mut keel_ir::Module,
     target: Target,
@@ -250,6 +283,12 @@ fn compile_object_inner(
     call_hints: Option<&slice_last::CallHints>,
     mut timings: Option<&mut ObjectTimings>,
 ) -> Result<Vec<u8>, Error> {
+    if target == Target::Aarch64LinuxGnu {
+        return Err(Error::message(
+            Stage::Codegen,
+            "code generation for AArch64 Linux is not supported yet",
+        ));
+    }
     if panic_strategy == flux_mir::PanicStrategy::Unwind && target != Target::Aarch64AppleDarwin {
         return Err(Error::message(
             Stage::Codegen,
@@ -299,6 +338,7 @@ fn compile_object_inner(
         }
         Ok(dispatches)
     })?;
+    select_spin_loops(module, target);
     let dispatch_allocator = wide_dispatch::Allocator(&dispatches);
     let allocator: &(dyn keel_codegen::regalloc::RegisterAllocator + Sync) =
         if dispatches.is_empty() {
@@ -316,30 +356,32 @@ fn compile_object_inner(
         allocator,
     };
     let mut assembler = match target {
-        Target::Aarch64AppleDarwin => Some(
-            keel_asm::ObjectAssembler::with_features(
-                target,
+        Target::Aarch64AppleDarwin => Some(Assembler::Darwin(
+            keel_asm::ProgramAssembler::new(
                 // Permit explicit assembly in functions whose callers
                 // establish the CPU feature preconditions.
                 keel_asm::TargetFeatures::default()
                     .with_fp16()
                     .with_pmull()
+                    .with_aes()
+                    .with_rdm()
+                    .with_jscvt()
+                    .with_fhm()
+                    .with_dotprod()
                     .with_crc32(),
-                Default::default(),
-            )
-            .map_err(Error::assemble)?,
-        ),
+            ),
+        )),
         Target::X86_64LinuxGnu => {
             let features = keel_codegen::x86_features::module_features(module, Default::default())
                 .map_err(Error::codegen)?;
-            Some(
+            Some(Assembler::Elf(Box::new(
                 keel_asm::ObjectAssembler::with_features(
                     target,
                     keel_asm::TargetFeatures::default(),
                     features,
                 )
                 .map_err(Error::assemble)?,
-            )
+            )))
         }
         Target::Aarch64LinuxGnu | Target::Wasm32UnknownUnknown => None,
     };
@@ -356,6 +398,14 @@ fn compile_object_inner(
         emission.unwind_tables = keel_codegen::UnwindTables::All;
     }
     let lifecycle = lifecycle::Sections::prepare(module, target)?;
+    let (darwin_sections, darwin_symbols) = if target == Target::Aarch64AppleDarwin {
+        (
+            darwin_names::Sections::prepare(module),
+            darwin_names::Symbols::prepare(module),
+        )
+    } else {
+        Default::default()
+    };
     let mut sink = |mut chunk: keel_asm_ir::Program| {
         if let Some(assembler) = &mut assembler {
             let start = timed.then(std::time::Instant::now);
@@ -374,13 +424,32 @@ fn compile_object_inner(
                 }
             }
             lifecycle.rewrite(&mut chunk);
-            assembler.push(chunk);
+            match assembler {
+                Assembler::Darwin(assembler) => assembler.push(chunk),
+                Assembler::Elf(assembler) => assembler.push(chunk),
+            }
             emitted = true;
             if let Some(start) = start {
                 encoding += start.elapsed();
             }
         }
     };
+    // The AArch64 emitter has no module assembly hook. Append these
+    // fragments directly, after optimization has accounted for their symbols.
+    let darwin_assembly = if target == Target::Aarch64AppleDarwin {
+        std::mem::take(&mut module.assembly)
+    } else {
+        Vec::new()
+    };
+    if !darwin_assembly.is_empty() {
+        sink(keel_asm_ir::Program {
+            items: darwin_assembly
+                .iter()
+                .cloned()
+                .map(keel_asm_ir::Item::Text)
+                .collect(),
+        });
+    }
     let jobs = workers::limit().get();
     let parallel =
         jobs > 1 && target == Target::Aarch64AppleDarwin && module.functions.len() >= 1024;
@@ -413,7 +482,12 @@ fn compile_object_inner(
             .emission(emission)
             .program_chunks(module, &mut sink)
     };
+    darwin_symbols.restore(module);
+    darwin_sections.restore(module);
     lifecycle.restore(module);
+    if target == Target::Aarch64AppleDarwin {
+        module.assembly = darwin_assembly;
+    }
     if let (Some(timings), Some(start)) = (timings.as_deref_mut(), start) {
         // Encoding happens inside the codegen callback. Keep the two scopes exclusive.
         timings.codegen = Some(start.elapsed().saturating_sub(encoding));
@@ -428,7 +502,15 @@ fn compile_object_inner(
     }
     let start = timed.then(std::time::Instant::now);
     let result = match assembler {
-        Some(assembler) => assembler.finish().map_err(Error::assemble),
+        Some(Assembler::Darwin(assembler)) => assembler
+            .finish_assembly()
+            .and_then(|mut assembly| {
+                darwin_sections.restore_assembly(&mut assembly);
+                darwin_symbols.restore_assembly(&mut assembly);
+                assembly.to_macho()
+            })
+            .map_err(Error::assemble),
+        Some(Assembler::Elf(assembler)) => assembler.finish().map_err(Error::assemble),
         None => Err(Error::message(
             Stage::Codegen,
             match target {

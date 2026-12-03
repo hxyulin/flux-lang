@@ -83,6 +83,30 @@ fn err_fixtures() {
     check_dir("err", true);
 }
 
+#[test]
+fn const_record_spread_rejects_a_live_destructor() {
+    let text = "
+struct D;
+impl Drop for D { fn drop(&mut self) {} }
+struct S { d: Option<D>, count: u32 }
+const FULL: S = S { d: Some(D), count: 5 };
+const fn empty() -> S { S { d: None, ..FULL } }
+fn main() {}
+";
+    let (_, _, hir) = flux_hir::lower_text("main.rs", text);
+    assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    let typed = flux_mir::check_file(&hir);
+    assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+    let mir = flux_mir::build_file(&hir, &typed);
+    assert_eq!(
+        mir.diagnostics
+            .iter()
+            .map(|error| error.message.as_str())
+            .collect::<Vec<_>>(),
+        ["destructor of `S` cannot be evaluated at compile-time"]
+    );
+}
+
 /// The errors type checking reports for `text`, as `line:column:
 /// message`.
 fn type_errors(text: &str) -> Vec<String> {

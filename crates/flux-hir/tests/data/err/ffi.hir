@@ -2,7 +2,7 @@ unsafe extern fn first(i32) -> ();
 
 unsafe extern fn named(i32, ...) -> ();
 
-fn not_foreign(x@0: i32, <missing>: <error>) -> () {}
+fn not_foreign(x@0: i32) -> () {}
 
 fn literals() -> () {
     let a@0 = <missing>;

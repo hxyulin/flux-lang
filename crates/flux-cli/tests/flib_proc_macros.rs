@@ -28,6 +28,7 @@ impl Fixture {
         let root = db.add(self.path.join("consumer.rs"), "");
         ProcMacroInput {
             invocation_crate: 17,
+            invocation_index: 0,
             tokens: vec![],
             attributes: None,
             source: db.shared(root),
@@ -52,6 +53,7 @@ fn empty_mir() -> flux_mir::FileMir {
         const_values: Default::default(),
         discriminants: Default::default(),
         diagnostics: vec![],
+        warnings: Vec::new(),
         bugs: vec![],
     }
 }
@@ -199,7 +201,7 @@ use proc_macro::TokenStream;
 }
 
 #[test]
-fn rustc_host_descriptors_share_state_only_inside_one_invocation_crate_and_graph() {
+fn host_descriptors_share_state_only_inside_one_invocation_crate_and_graph() {
     let fixture = Fixture::new();
     let source = fixture.path.join("state.rs");
     let dylib = fixture.path.join("libstate.dylib");
@@ -238,53 +240,66 @@ static COUNT:AtomicUsize=AtomicUsize::new(0);
         },
     )
     .unwrap();
-    let descriptor = |name: &str| {
-        exports
-            .iter()
-            .find(|export| export.name.as_str() == name)
-            .unwrap()
-            .expander
-            .flib_descriptor()
-            .unwrap()
-    };
-    let counter_bytes = descriptor("counter");
-    let report_bytes = descriptor("report");
+    let local_dir = fixture.path.join("local");
+    let local = flux_cli::proc_macro::local::build_host(
+        &source,
+        "state",
+        flux_syntax::Edition::E2024,
+        &local_dir,
+        &[],
+        &[],
+        &fixture.path,
+    )
+    .unwrap();
     std::fs::remove_file(&source).unwrap();
-    let resolver = flux_cli::proc_macro::FlibHostResolver::default();
-    let counter = resolver.resolve(&counter_bytes).unwrap();
-    let report = resolver.resolve(&report_bytes).unwrap();
-    let expand = |host: &dyn flux_hir::ProcMacroExpander, krate| {
-        let mut input = fixture.input("");
-        input.invocation_crate = krate;
-        host.expand(input)
-            .unwrap()
-            .into_iter()
-            .map(|token| token.text)
-            .collect::<String>()
-    };
-    assert_eq!(expand(counter.as_ref(), 17), "1");
-    assert_eq!(expand(report.as_ref(), 17), "1");
-    assert_eq!(expand(counter.as_ref(), 17), "2");
-    assert_eq!(expand(report.as_ref(), 17), "2");
-    assert_eq!(expand(report.as_ref(), 18), "0");
-    let other = flux_cli::proc_macro::FlibHostResolver::default();
-    let independent = other.resolve(&report_bytes).unwrap();
-    assert_eq!(expand(independent.as_ref(), 17), "0");
-    // Replace the path without truncating the already mapped dynamic library.
-    std::fs::rename(&dylib, fixture.path.join("original.dylib")).unwrap();
-    std::fs::write(&dylib, b"changed dynamic library").unwrap();
-    assert!(
-        resolver
-            .resolve(&report_bytes)
-            .unwrap_err()
-            .contains("host changed")
-    );
-    assert!(
-        report
-            .expand(fixture.input(""))
-            .unwrap_err()
-            .contains("host changed")
-    );
+    for (exports, artifact) in [(exports, dylib), (local, local_dir.join("host"))] {
+        let descriptor = |name: &str| {
+            exports
+                .iter()
+                .find(|export| export.name.as_str() == name)
+                .unwrap()
+                .expander
+                .flib_descriptor()
+                .unwrap()
+        };
+        let counter_bytes = descriptor("counter");
+        let report_bytes = descriptor("report");
+        let resolver = flux_cli::proc_macro::FlibHostResolver::default();
+        let counter = resolver.resolve(&counter_bytes).unwrap();
+        let report = resolver.resolve(&report_bytes).unwrap();
+        let expand = |host: &dyn flux_hir::ProcMacroExpander, krate| {
+            let mut input = fixture.input("");
+            input.invocation_crate = krate;
+            host.expand(input)
+                .unwrap()
+                .into_iter()
+                .map(|token| token.text)
+                .collect::<String>()
+        };
+        assert_eq!(expand(counter.as_ref(), 17), "1");
+        assert_eq!(expand(report.as_ref(), 17), "1");
+        assert_eq!(expand(counter.as_ref(), 17), "2");
+        assert_eq!(expand(report.as_ref(), 17), "2");
+        assert_eq!(expand(report.as_ref(), 18), "0");
+        let other = flux_cli::proc_macro::FlibHostResolver::default();
+        let independent = other.resolve(&report_bytes).unwrap();
+        assert_eq!(expand(independent.as_ref(), 17), "0");
+        // Replace the path while the existing process still uses the original host.
+        std::fs::rename(&artifact, artifact.with_extension("original")).unwrap();
+        std::fs::write(&artifact, b"changed macro host").unwrap();
+        assert!(
+            resolver
+                .resolve(&report_bytes)
+                .unwrap_err()
+                .contains("host changed")
+        );
+        assert!(
+            report
+                .expand(fixture.input(""))
+                .unwrap_err()
+                .contains("host changed")
+        );
+    }
 }
 
 #[test]

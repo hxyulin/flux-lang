@@ -1,11 +1,11 @@
 //! Generic parameters, bounds and trusted Drop promises as written.
 use super::{
-    AstChildren, AstNode, Defaults, Diagnostic, GenericParam, Generics, IN_BOUNDS, ImplTraitSite,
-    LifetimeParam, OutlivesPredicate, ParamKind, Path, Relaxed, Symbol, TextRange, TypeOutlives,
-    TypeRef, WherePredicate, apply_bound_binder, ast, attr_name, binder_names, check_attr,
-    check_attrs, expanded_type, item_enabled, lower_array_len, lower_bounds, lower_const_arg,
-    lower_dyn, lower_fn_ptr, lower_generic_path, lower_impl_trait, lower_lifetime,
-    reject_impl_trait, reject_impl_trait_in_path, unsupported,
+    AstChildren, AstNode, Defaults, Diagnostic, GenericParam, Generics, IN_BOUNDS, ImplParams,
+    ImplTraitSite, LifetimeParam, OutlivesPredicate, ParamKind, Path, Relaxed, Symbol, TextRange,
+    TypeOutlives, TypeRef, WherePredicate, apply_bound_binder, ast, attr_name, binder_names,
+    check_attr, check_attrs, desugar_bound_impl_params, expanded_type, item_enabled, lower_array_len,
+    lower_bounds, lower_const_arg, lower_dyn, lower_fn_ptr, lower_generic_path, lower_impl_trait,
+    lower_lifetime, reject_impl_trait, reject_impl_trait_in_path, unsupported,
 };
 
 /// An item's generic parameter list and `where` clause: lifetime and
@@ -17,22 +17,57 @@ pub(super) fn collect_generics(
     defaults: Defaults,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Generics {
-    collect_generics_with_drop(list, where_clause, defaults, false, diagnostics)
+    let mut generics =
+        collect_generics_as_written(list, where_clause, defaults, false, diagnostics);
+    check_generic_impl_traits(&mut generics, false, diagnostics);
+    generics
 }
 
-pub(super) fn collect_generics_with_drop(
+pub(super) fn collect_impl_generics(
     list: Option<ast::GenericParamList<'_>>,
     where_clause: Option<ast::WhereClause<'_>>,
-    defaults: Defaults,
     trusted_drop: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Generics {
     let mut generics =
-        collect_generics_as_written(list, where_clause, defaults, trusted_drop, diagnostics);
+        collect_generics_as_written(list, where_clause, Defaults::No, trusted_drop, diagnostics);
+    check_generic_impl_traits(&mut generics, true, diagnostics);
+    let mut impl_params = ImplParams {
+        first: generics.params.len() as u32,
+        ..ImplParams::default()
+    };
+    for predicate in &mut generics.predicates {
+        if predicate.bound.range.end() <= generics.range.end() {
+            desugar_bound_impl_params(&mut predicate.bound.path, &mut impl_params, diagnostics);
+        }
+    }
+    impl_params.append_to(&mut generics, diagnostics);
+    generics
+}
+
+pub(super) fn collect_function_generics(
+    list: Option<ast::GenericParamList<'_>>,
+    where_clause: Option<ast::WhereClause<'_>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Generics {
+    let mut generics =
+        collect_generics_as_written(list, where_clause, Defaults::No, false, diagnostics);
+    check_generic_impl_traits(&mut generics, true, diagnostics);
+    generics
+}
+
+fn check_generic_impl_traits(
+    generics: &mut Generics,
+    allow_parameter_bounds: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let bounds = ImplTraitSite::NotAllowed("bounds");
     for p in generics.predicates.iter_mut() {
         reject_impl_trait(&mut p.ty, bounds, diagnostics);
-        reject_impl_trait_in_path(&mut p.bound.path, IN_BOUNDS, diagnostics);
+        if !allow_parameter_bounds || p.bound.range.end() > generics.range.end() {
+            let site = if allow_parameter_bounds { bounds } else { IN_BOUNDS };
+            reject_impl_trait_in_path(&mut p.bound.path, site, diagnostics);
+        }
     }
     for p in generics.type_outlives.iter_mut() {
         reject_impl_trait(&mut p.ty, bounds, diagnostics);
@@ -43,7 +78,6 @@ pub(super) fn collect_generics_with_drop(
             reject_impl_trait(ty, site, diagnostics);
         }
     }
-    generics
 }
 
 /// Only embedded implementation parameters can carry the internal unsafe
@@ -156,7 +190,21 @@ fn collect_generics_as_written(
                 relaxed.push((ty.clone(), relaxed_here));
             }
             if let Some(Some(names)) = &binder {
-                if !lifetimes.is_empty() || has_relaxed {
+                // An outlives fact that mentions no quantified lifetime is
+                // unchanged when moved outside the binder.
+                let bound_lifetime = |name| names.contains(&name);
+                let subject_mentions_binder = pred.ty().is_some_and(|ty| {
+                    ty.syntax().tokens().any(|token| {
+                        token.kind() == flux_syntax::SyntaxKind::LIFETIME_IDENT
+                            && bound_lifetime(super::lifetime_name(token.text()))
+                    })
+                });
+                if lifetimes
+                    .iter()
+                    .any(|lifetime| bound_lifetime(lifetime.name))
+                    || (!lifetimes.is_empty() && subject_mentions_binder)
+                    || has_relaxed
+                {
                     unsupported(
                         diagnostics,
                         range,
@@ -164,7 +212,15 @@ fn collect_generics_as_written(
                     );
                     continue;
                 }
-                if !bounds
+                if subject_mentions_binder {
+                    // A binder on the predicate can name lifetimes in its
+                    // subject, in addition to the callable's input lifetimes.
+                    for bound in &mut bounds {
+                        let mut outer = names.clone();
+                        outer.extend_from_slice(&bound.bound_lifetimes);
+                        bound.bound_lifetimes = outer.into();
+                    }
+                } else if !bounds
                     .iter_mut()
                     .all(|bound| apply_bound_binder(bound, names, diagnostics))
                 {
@@ -459,10 +515,43 @@ pub(crate) fn lower_type(ty: Option<ast::Type<'_>>, diagnostics: &mut Vec<Diagno
     };
     let what = match ty {
         ast::Type::PathType(path) => {
-            return match path.path().and_then(|p| lower_generic_path(p, diagnostics)) {
-                Some(path) => TypeRef::Path(path),
-                None => TypeRef::Error,
+            let Some(path) = path.path() else {
+                return TypeRef::Error;
             };
+            let syntax = path.syntax();
+            if path
+                .segment()
+                .is_some_and(|s| s.parenthesized_arg_list().is_some())
+                && syntax
+                    .tokens()
+                    .find(|t| !t.kind().is_trivia())
+                    .is_some_and(|t| {
+                        syntax
+                            .tree()
+                            .token_origin(t.index())
+                            .and_then(|origin| origin.path_allows_bare_trait())
+                            .unwrap_or_else(|| {
+                                matches!(
+                                    t.edition(),
+                                    flux_syntax::Edition::E2015 | flux_syntax::Edition::E2018
+                                )
+                            })
+                    })
+            {
+                let range = syntax.text_range();
+                return super::lower_trait_path(path, diagnostics).map_or(TypeRef::Error, |path| {
+                    TypeRef::Dyn(Box::new(super::DynRef {
+                        bounds: Box::new([super::Bound {
+                            bound_lifetimes: Box::default(),
+                            path,
+                            range,
+                        }]),
+                        lifetime: None,
+                        range,
+                    }))
+                });
+            }
+            return lower_generic_path(path, diagnostics).map_or(TypeRef::Error, TypeRef::Path);
         }
         ast::Type::TupleType(tuple) => {
             let fields = tuple
@@ -539,7 +628,7 @@ pub(crate) fn lower_type(ty: Option<ast::Type<'_>>, diagnostics: &mut Vec<Diagno
     TypeRef::Error
 }
 
-fn expand_associated_bounds(
+pub(super) fn expand_associated_bounds(
     predicates: &mut Vec<WherePredicate>,
     outlives: &mut Vec<TypeOutlives>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -575,14 +664,23 @@ fn expand_associated_bounds(
                 ));
                 continue;
             }
-            if constraint.args.is_some() || !predicate.bound.bound_lifetimes.is_empty() {
+            if !predicate.bound.bound_lifetimes.is_empty()
+                && (!constraint.lifetimes.is_empty()
+                    || constraint
+                        .bounds
+                        .iter()
+                        .any(|bound| !bound.bound_lifetimes.is_empty()))
+            {
                 diagnostics.push(Diagnostic::new(
                     constraint.range,
-                    "associated family and higher-ranked output bounds are not supported yet",
+                    "higher-ranked associated output bounds are not supported yet",
                 ));
                 continue;
             }
             let mut path = Path::single(constraint.name);
+            if let Some(args) = constraint.args {
+                path.args = Box::new([Some(args)]);
+            }
             path.qself = Some(Box::new(super::QSelf {
                 associated_bound: true,
                 ty: predicate.ty.clone(),
@@ -591,7 +689,12 @@ fn expand_associated_bounds(
                 range: constraint.range,
             }));
             let ty = TypeRef::Path(path);
-            for bound in constraint.bounds {
+            for mut bound in constraint.bounds {
+                // The projected subject still uses the enclosing bound's
+                // lifetime names after it becomes its own predicate.
+                if !predicate.bound.bound_lifetimes.is_empty() {
+                    bound.bound_lifetimes = predicate.bound.bound_lifetimes.clone();
+                }
                 expand(
                     WherePredicate {
                         ty: ty.clone(),

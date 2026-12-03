@@ -3,8 +3,8 @@ use super::{Category, Cx, FunctionUse, ItemRegions, STATIC, UniversalRelationMod
 use crate::Place;
 use flux_hir::Diagnostic;
 use flux_syntax::TextRange;
-use flux_ty::regions::{CallbackBinder, FnRegions, Region, Variance};
-use flux_ty::{FnPtrRegions, FnRegion, Ty, TyKind};
+use flux_ty::regions::{CallbackBinder, FnRegions, Outlives, Region, Variance};
+use flux_ty::{DynTy, FnPtrRegions, FnRegion, FnSigTy, Ty, TyKind};
 use rustc_hash::FxHashSet;
 
 /// Deferred universal proof for an indirect callback invocation.
@@ -54,7 +54,6 @@ fn supported_item_pointer_binder(source: &FnRegions, target: &FnPtrRegions) -> b
         CallbackBinder::Unclassified => false,
         CallbackBinder::SignatureBound => {
             if source.owner != 0
-                || source.has_bounds
                 || target.free == 0
                 || !target.types.is_empty()
                 || !target.projections.is_empty()
@@ -65,7 +64,8 @@ fn supported_item_pointer_binder(source: &FnRegions, target: &FnPtrRegions) -> b
             }
             // A predicate can fix a named lifetime without fixing the
             // pointer's elided inputs. All named source lifetimes must be
-            // represented and stay outside the pointer binder.
+            // represented and stay outside the pointer binder. Reification
+            // checks their outlives predicates against the surrounding scope.
             let mut mapped = vec![false; source.names.len()];
             for (source_row, target_row) in source
                 .params
@@ -148,6 +148,15 @@ impl Cx<'_> {
         )
     }
 
+    /// An inferred caller slot can bound the admitted input domain. Keep it in
+    /// the scoped proof graph and only install universal relations into `known`.
+    pub(super) fn add_known_input_regions(&mut self, implied: &[(Var, Var)]) {
+        self.known_pairs
+            .extend(implied.iter().copied().filter(|(a, b)| {
+                self.universal_of.contains_key(a) && self.universal_of.contains_key(b)
+            }));
+    }
+
     /// Finish a scoped higher-ranked proof. Older inference regions cannot
     /// capture its placeholders. An older region required to outlive every
     /// admitted placeholder must outlive its declared upper bounds, or static
@@ -161,7 +170,7 @@ impl Cx<'_> {
         universal: usize,
         known: usize,
         range: TextRange,
-    ) {
+    ) -> bool {
         let mut edges = vec![Vec::new(); self.vars as usize];
         for c in &self.constraints {
             edges[c.sup as usize].push(c.sub);
@@ -273,12 +282,6 @@ impl Cx<'_> {
         for (a, b) in promote {
             self.outlives(a, b, Category::CallArgument, range);
         }
-        if invalid {
-            self.errors.push(Diagnostic::new(
-                range,
-                "function pointer is not general enough",
-            ));
-        }
         for &(var, _) in &self.universal[universal..] {
             self.universal_of.remove(&var);
         }
@@ -289,17 +292,35 @@ impl Cx<'_> {
             self.holes.remove(&var);
             self.retired_pointer_placeholders.insert(var);
         }
+        !invalid
     }
 
-    pub(super) fn pointer_proof_inputs(
+    pub(super) fn check_pointer_proof(
+        &mut self,
+        before: u32,
+        bound: &[Var],
+        implied: &[(Var, Var)],
+        universal: usize,
+        known: usize,
+        range: TextRange,
+    ) {
+        if !self.finish_pointer_proof(before, bound, implied, universal, known, range) {
+            self.errors.push(Diagnostic::new(
+                range,
+                "function pointer is not general enough",
+            ));
+        }
+    }
+
+    fn pointer_proof_inputs(
         &mut self,
         target: flux_ty::FnSigTy,
         own: &[Var],
         bound: &[Var],
     ) -> Option<Vec<Vec<Var>>> {
         let rows = self.instantiate_pointer(target, own, bound)?;
-        // Reification compares independent binders, not calls on concrete
-        // references. Input well-formedness must not change output links.
+        // Reification compares higher-ranked signatures before any call has
+        // established the lifetimes required to form the arguments.
         self.close_known();
         Some(rows)
     }
@@ -378,7 +399,88 @@ impl Cx<'_> {
                 "function pointer region metadata is not supported yet",
             ));
         }
-        self.finish_pointer_proof(before, &bound, &[], universal, known, range);
+        self.check_pointer_proof(before, &bound, &[], universal, known, range);
+    }
+
+    pub(super) fn relate_callable_objects(
+        &mut self,
+        (source, sub): (DynTy, &[Var]),
+        (target, sup): (DynTy, &[Var]),
+        variance: Variance,
+        category: Category,
+        range: TextRange,
+    ) {
+        let rows = sub.split_first().zip(sup.split_first());
+        let signatures = self
+            .callable_object_signature(source)
+            .zip(self.callable_object_signature(target));
+        let Some((((&a, sub), (&b, sup)), (source, target))) = rows.zip(signatures) else {
+            self.errors.push(Diagnostic::new(
+                range,
+                "callable object signature regions are not represented",
+            ));
+            return;
+        };
+        if matches!(variance, Variance::Covariant | Variance::Invariant) {
+            self.outlives(a, b, category, range);
+        }
+        if matches!(variance, Variance::Contravariant | Variance::Invariant) {
+            self.outlives(b, a, category, range);
+        }
+        self.relate_types(
+            Ty::new(TyKind::FnPtr(source)),
+            sub,
+            Ty::new(TyKind::FnPtr(target)),
+            sup,
+            variance,
+            category,
+            range,
+        );
+    }
+
+    pub(super) fn stored_callable_object_signature(&mut self, object: DynTy) -> Option<FnSigTy> {
+        if let Some(signature) = object.callable_signature() {
+            return Some(signature);
+        }
+        if object.assoc_tys.iter().all(|&ty| self.slots(ty) == 0) {
+            return None;
+        }
+        self.callable_object_signature(object)
+    }
+
+    fn callable_object_signature(&mut self, object: DynTy) -> Option<FnSigTy> {
+        if let Some(signature) = object.callable_signature() {
+            return Some(signature);
+        }
+        flux_ty::fn_trait_kind(self.items, object.trait_)?;
+        let ([inputs], [output]) = (object.args, object.assoc_tys) else {
+            return None;
+        };
+        let TyKind::Tuple(params) = inputs.kind() else {
+            return None;
+        };
+        // Compact callable objects bind each elided input independently.
+        // A lifetime-bearing result inferred later has its own stored row.
+        let mut bound = 0;
+        let mut rows: Vec<_> = params
+            .iter()
+            .map(|&ty| {
+                let start = bound;
+                bound += self.slots(ty);
+                (start..bound).map(FnRegion::Bound).collect()
+            })
+            .collect();
+        let outputs = if self.slots(*output) == 0 {
+            rows.push(Vec::new());
+            &[][..]
+        } else {
+            rows.push(vec![FnRegion::Type(0)]);
+            std::slice::from_ref(output)
+        };
+        Some(FnSigTy {
+            regions: Some(FnPtrRegions::intern(bound, 0, &rows, outputs)),
+            ..FnSigTy::new(params, *output, false)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,6 +534,7 @@ impl Cx<'_> {
             .map(|i| self.new_universal(format!("'pointer{i}")))
             .collect();
         let prepared = self.pointer_proof_inputs(target, own, &bound);
+        let mut implied = Vec::new();
         let mut valid = false;
         if let Some(rows) = prepared {
             let inputs: Vec<_> = rows[..target.params().len()]
@@ -448,6 +551,26 @@ impl Cx<'_> {
                 if let TyKind::Tuple(params) = closure.params().kind()
                     && params.len() == target.params().len()
                 {
+                    // Check the closure body with well-formed parameters from
+                    // the expected signature, as when checking a function body.
+                    let mut outlives = Vec::new();
+                    for (&ty, row) in target.params().iter().zip(&rows) {
+                        flux_ty::regions::implied_outlives(
+                            self.items,
+                            self.sigs,
+                            ty,
+                            row,
+                            &mut outlives,
+                        );
+                    }
+                    implied.extend(outlives.into_iter().filter_map(|relation| match relation {
+                        Outlives::Region(a, b) if bound.contains(&a) || bound.contains(&b) => {
+                            Some((a, b))
+                        }
+                        _ => None,
+                    }));
+                    self.add_known_input_regions(&implied);
+                    self.close_known();
                     let mut closure_inputs = Vec::new();
                     for ((&source, source_vars), &dest) in
                         target.params().iter().zip(&rows).zip(params)
@@ -514,6 +637,10 @@ impl Cx<'_> {
                         owner_lifetimes: flux_ty::regions::function_item_owner_lifetimes(
                             self.items, self.sigs, function,
                         ),
+                        early_lifetimes: flux_ty::regions::method_early_lifetimes(
+                            self.items, self.sigs, function,
+                        )
+                        .map_or(0, |indices| indices.len() as u32),
                         sig,
                     }));
                     let old = std::mem::replace(&mut self.call_range, range);
@@ -546,7 +673,7 @@ impl Cx<'_> {
                 "function item pointer region provenance is not supported yet",
             ));
         }
-        self.finish_pointer_proof(before, &bound, &[], universal, known, range);
+        self.check_pointer_proof(before, &bound, &implied, universal, known, range);
     }
 
     /// Rechecking the same rigid domain must not mistake an earlier proof's
@@ -832,7 +959,9 @@ mod tests {
             } else if invalid == 2 {
                 cx.outlives(parent, other, Category::CallArgument, TextRange::default());
             }
-            cx.finish_pointer_proof(
+            cx.add_known_input_regions(&[(data, input)]);
+            cx.close_known();
+            cx.check_pointer_proof(
                 before,
                 &[input],
                 &[(data, input)],

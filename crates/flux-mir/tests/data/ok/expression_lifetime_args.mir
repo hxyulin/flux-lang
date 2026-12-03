@@ -102,7 +102,7 @@ fn chunks<'a, T>(_1: &mut [T]) -> Vec<&mut [T]> {
     bb1: {
         _4 = &two_phase _2;
         _5 = &two_phase (*_1);
-        _3 = push::<&mut [T]>(move _4, move _5) -> bb2;
+        _3 = push::<&mut [T], Global>(move _4, move _5) -> bb2;
     }
 
     bb2: {
@@ -142,12 +142,12 @@ fn covariant_result() -> usize {
     bb1: {
         _4 = &two_phase _2;
         _5 = &_1;
-        _3 = push::<&u8>(move _4, copy _5) -> bb2;
+        _3 = push::<&u8, Global>(move _4, copy _5) -> bb2;
     }
 
     bb2: {
         _6 = &_2;
-        _0 = len::<&u8>(copy _6) -> bb3;
+        _0 = len::<&u8, Global>(copy _6) -> bb3;
     }
 
     bb3: {

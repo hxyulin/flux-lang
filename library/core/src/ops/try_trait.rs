@@ -24,8 +24,28 @@ pub enum ControlFlow<B, C = ()> {
 use ControlFlow::{Break, Continue};
 
 impl<B, C> ControlFlow<B, C> {
+    /// Returns the break value as success or the continue value as an error.
+    pub const fn break_ok(self) -> Result<B, C> {
+        // Each arm transfers the payload. The wrapper suppresses the
+        // const drop check on the enum after its field has moved.
+        let flow = crate::mem::ManuallyDrop::new(self);
+        match flow.value {
+            Break(value) => Ok(value),
+            Continue(value) => Err(value),
+        }
+    }
+
+    /// Returns the continue value as success or the break value as an error.
+    pub const fn continue_ok(self) -> Result<C, B> {
+        let flow = crate::mem::ManuallyDrop::new(self);
+        match flow.value {
+            Continue(value) => Ok(value),
+            Break(value) => Err(value),
+        }
+    }
+
     /// Whether it is `Break`.
-    pub fn is_break(&self) -> bool {
+    pub const fn is_break(&self) -> bool {
         match self {
             Break(_) => true,
             Continue(_) => false,
@@ -33,7 +53,7 @@ impl<B, C> ControlFlow<B, C> {
     }
 
     /// Whether it is `Continue`.
-    pub fn is_continue(&self) -> bool {
+    pub const fn is_continue(&self) -> bool {
         match self {
             Break(_) => false,
             Continue(_) => true,

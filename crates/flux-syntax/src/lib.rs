@@ -131,7 +131,7 @@ pub fn parse_source_text(text: Box<str>) -> Parse {
 
 /// Parses owned source under the selected crate edition.
 pub fn parse_source_text_with_edition(text: Box<str>, edition: Edition) -> Parse {
-    let lexed = LexedStr::with_edition(&text, edition);
+    let lexed = LexedStr::for_source(&text, edition);
     let input = parser::Input::from_lexed(&lexed);
     let output = parser::parse_source_file(&input);
     let (parts, errors) = build::build(lexed, output);
@@ -216,7 +216,9 @@ pub fn parse_expansion_with_token_kinds(
             let origin = origins[at].1;
             if origin.is_type_fragment() {
                 input.set_last_type_paren();
-            } else if origin.range.is_empty() {
+            } else if origin.is_stmt_fragment() {
+                input.set_last_stmt_paren();
+            } else if origin.is_expr_fragment() {
                 input.set_last_invisible_paren();
             }
         }

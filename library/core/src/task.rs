@@ -16,10 +16,12 @@ impl<T> Poll<T> {
     }
 }
 
+#[derive(PartialEq, Debug)]
 pub struct RawWaker { data:*const (), vtable:&'static RawWakerVTable }
 impl RawWaker {
     pub const fn new(data:*const (),vtable:&'static RawWakerVTable)->Self { Self{data,vtable} }
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct RawWakerVTable {
     clone:unsafe fn(*const ())->RawWaker,
     wake:unsafe fn(*const ()),
@@ -40,10 +42,29 @@ unsafe impl Send for Waker {}
 // SAFETY: callbacks must support concurrent invocation by the from_raw contract.
 unsafe impl Sync for Waker {}
 impl Waker {
+    /// Creates a waker from its data and callbacks.
+    ///
+    /// # Safety
+    ///
+    /// The callbacks must follow the RawWaker ownership contract and support
+    /// concurrent calls from any thread.
+    pub const unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Self {
+        // SAFETY: the caller guarantees the from_raw contract.
+        unsafe { Self::from_raw(RawWaker::new(data, vtable)) }
+    }
+
     /// # Safety
     /// The raw callbacks must obey the RawWaker ownership contract and permit
     /// concurrent access from any thread, including clone, wake and drop.
     pub const unsafe fn from_raw(raw:RawWaker)->Self { Self{raw} }
+
+    pub fn data(&self) -> *const () {
+        self.raw.data
+    }
+
+    pub fn vtable(&self) -> &'static RawWakerVTable {
+        self.raw.vtable
+    }
     pub fn wake(self) {
         let this=ManuallyDrop::new(self);
         // SAFETY: from_raw guarantees the callback consumes this owned reference.
@@ -79,7 +100,7 @@ static NOOP_VTABLE:RawWakerVTable=RawWakerVTable::new(noop_clone,noop_callback,n
 // SAFETY: the callbacks ignore the null data and operate on no shared state.
 static NOOP:Waker=unsafe { Waker::from_raw(RawWaker::new(crate::ptr::null(),&NOOP_VTABLE)) };
 
-pub struct Context<'a> { waker:&'a Waker, invariant:PhantomData<&'a mut &'a ()>, not_send_sync:PhantomData<*mut ()> }
+pub struct Context<'a> { waker:&'a Waker, invariant:PhantomData<fn(&'a ()) -> &'a ()>, not_send_sync:PhantomData<*mut ()> }
 impl<'a> Context<'a> {
     pub const fn from_waker(waker:&'a Waker)->Self { Self{waker,invariant:PhantomData,not_send_sync:PhantomData} }
     pub const fn waker(&self)->&'a Waker { self.waker }

@@ -8,7 +8,7 @@ use flux_syntax::ast::{ArithOp, BinaryOp, CmpOp, LogicOp, UnaryOp};
 
 use crate::{
     Body, Diagnostic, Discriminant, Expr, ExprId, Function, Hir, Literal, LoopSource, Pat, PatId,
-    RecordTarget, Res, Stmt, StructKind, TypeRef,
+    RecordTarget, Res, Stmt, StructKind, TypeRef, VariantPatternFields,
 };
 
 pub(crate) fn file(hir: &Hir) -> String {
@@ -389,25 +389,43 @@ impl Printer<'_> {
                 fields,
                 rest,
             } => {
-                write!(self.out, "{} {{ ", self.variant_path(*strukt, *variant)).unwrap();
-                for (i, (name, pat)) in self.body.lists[*fields].iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    write!(self.out, "{name}: ").unwrap();
-                    self.pat(*pat);
-                }
-                if *rest {
-                    self.out
-                        .push_str(if fields.is_empty() { ".." } else { ", .." });
-                }
-                self.out.push_str(" }");
+                let path = self.variant_path(*strukt, *variant);
+                self.out.push_str(&path);
+                self.record_pat(&self.body.lists[*fields], *rest);
             }
             Pat::Unit(strukt, variant) => {
                 let path = self.variant_path(*strukt, *variant);
                 self.out.push_str(&path);
             }
+            Pat::ProjectedVariant { owner, name, fields } => {
+                write!(self.out, "{}::{name}", type_ref(&self.body.types[*owner])).unwrap();
+                match fields {
+                    VariantPatternFields::Tuple { pats, rest } => {
+                        self.out.push('(');
+                        self.tuple_pats(&self.body.lists[*pats], *rest);
+                        self.out.push(')');
+                    }
+                    VariantPatternFields::Record { fields, rest } => {
+                        self.record_pat(&self.body.lists[*fields], *rest);
+                    }
+                }
+            }
         }
+    }
+
+    fn record_pat(&mut self, fields: &[(flux_intern::Symbol, PatId)], rest: bool) {
+        self.out.push_str(" { ");
+        for (i, &(name, pat)) in fields.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            write!(self.out, "{name}: ").unwrap();
+            self.pat(pat);
+        }
+        if rest {
+            self.out.push_str(if fields.is_empty() { ".." } else { ", .." });
+        }
+        self.out.push_str(" }");
     }
 
     /// `S`, or `E::A` for a variant.

@@ -30,6 +30,8 @@ fn main() {
     ranked_opaque_cases();
     abstract_parser_cases();
     projected_parser_cases();
+    forwarding_cache_case();
+    associated_output_case();
     let owned = String::from("opaque borrowed data");
     let count = 73u32;
     let result = forward(reader(), &count);
@@ -37,6 +39,93 @@ fn main() {
     assert_eq!(*result, 73);
     assert_eq!(text.as_ptr(), owned.as_ptr());
     println!("{} {}", result, text);
+}
+
+trait Cache<Id: ?Sized> {
+    type Storage: AsRef<str>;
+    fn fetch(&mut self, id: &Id) -> Result<&Self::Storage, impl std::fmt::Debug>;
+    fn display<'a>(&self, id: &'a Id) -> Option<impl std::fmt::Display + 'a>;
+}
+
+impl<'b, C: Cache<Id>, Id: ?Sized> Cache<Id> for &'b mut C {
+    type Storage = C::Storage;
+
+    fn fetch(&mut self, id: &Id) -> Result<&Self::Storage, impl std::fmt::Debug> {
+        C::fetch(self, id)
+    }
+
+    fn display<'a>(&self, id: &'a Id) -> Option<impl std::fmt::Display + 'a> {
+        C::display(self, id)
+    }
+}
+
+struct TextCache(String);
+
+impl Cache<str> for TextCache {
+    type Storage = String;
+
+    fn fetch(&mut self, _: &str) -> Result<&Self::Storage, impl std::fmt::Debug> {
+        Ok::<_, ()>(&self.0)
+    }
+
+    fn display<'a>(&self, id: &'a str) -> Option<impl std::fmt::Display + 'a> {
+        Some(id)
+    }
+}
+
+fn forwarding_cache_case() {
+    let mut cache = TextCache(String::from("cached"));
+    let mut forwarded = &mut cache;
+    let id = String::from("key");
+    let text = <&mut TextCache as Cache<str>>::fetch(&mut forwarded, &id).unwrap();
+    println!("{text}");
+    let label = <&mut TextCache as Cache<str>>::display(&forwarded, &id).unwrap();
+    println!("{label}");
+}
+
+trait GetText {
+    type Item;
+    fn get(self) -> Self::Item;
+}
+
+struct Text<'a>(&'a str);
+
+impl<'a> GetText for Text<'a> {
+    type Item = &'a str;
+
+    fn get(self) -> Self::Item {
+        self.0
+    }
+}
+
+fn text<'a>(value: &'a str) -> impl GetText<Item: std::fmt::Display + 'a> {
+    Text(value)
+}
+
+trait TextSource {
+    fn text<'a>(&self, value: &'a str) -> impl GetText<Item: std::fmt::Display + 'a>;
+}
+
+struct Source;
+
+impl TextSource for Source {
+    fn text<'a>(&self, value: &'a str) -> Text<'a> {
+        Text(value)
+    }
+}
+
+fn render<'a>(value: &'a str) -> impl std::fmt::Display + 'a {
+    text(value).get()
+}
+
+fn render_from<'a>(source: &'a impl TextSource, value: &'a str) -> impl std::fmt::Display + 'a {
+    source.text(value).get()
+}
+
+fn associated_output_case() {
+    let owned = String::from("associated output");
+    println!("{}", render(&owned));
+    println!("{}", render_from(&Source, &owned));
 }
 
 trait Stream {

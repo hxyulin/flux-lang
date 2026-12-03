@@ -10,6 +10,39 @@ fn opaque_bound_regions_match_rustc() {
     for edition in ["2021", "2024"] {
         for (name, source, accepted) in [
             (
+                "projected_output_requires_its_own_lifetime",
+                "trait Produce { type Item; } struct Borrow<'a>(&'a str); impl<'a> Produce for Borrow<'a> { type Item = &'a str; } fn wrong<'a, 'b>(_: &'a str, second: &'b str) -> impl Produce<Item: 'a> { Borrow(second) } fn main() {}",
+                false,
+            ),
+            (
+                "projected_method_output_cannot_weaken_the_bound",
+                "trait Produce { type Item; } struct Borrow<'a>(&'a str); impl<'a> Produce for Borrow<'a> { type Item = &'a str; } trait Factory { fn make<'a>(&self, text: &'a str) -> impl Produce<Item: 'static>; } struct F; impl Factory for F { fn make<'a>(&self, text: &'a str) -> Borrow<'a> { Borrow(text) } } fn main() {}",
+                false,
+            ),
+            (
+                "projected_future_cannot_assume_send",
+                r#"
+use std::{fmt::Display, future::{Future, pending}, rc::Rc};
+trait Produce: Future<Output = Result<Self::Item, ()>> + Send { type Item; }
+impl<T, F: Future<Output = Result<T, ()>> + Send> Produce for F {
+    type Item = T;
+}
+trait Factory {
+    fn get(&self) -> impl Produce<Item: Display>;
+}
+struct Reader;
+impl Factory for Reader {
+    async fn get(&self) -> Result<impl Display, ()> {
+        let local = Rc::new(1);
+        pending::<()>().await;
+        Ok(*local)
+    }
+}
+fn main() {}
+"#,
+                false,
+            ),
+            (
                 "opaque_iterator_output_type",
                 r#"
 fn iter<'a, T>(_: &'a [u8]) -> impl Iterator<Item = Result<T, ()>> + 'a {
@@ -43,6 +76,26 @@ fn mapped<'a, T>(_: &'a [u8], item: T) -> impl Iterator<Item = Option<Result<T, 
 }
 fn main() {}
 "#,
+                false,
+            ),
+            (
+                "forward_opaque_with_unrelated_capture",
+                "struct Query<'a,'b>(&'a u32,&'b u32);impl<'a,'b> Query<'a,'b>{fn inner(self)->impl Iterator<Item=u32>+'a+use<'a,'b>{std::iter::once(*self.0)}fn outer(self)->impl Iterator<Item=u32>+'a+use<'a,'b>{self.inner()}}fn main(){}",
+                true,
+            ),
+            (
+                "forward_opaque_with_short_bound",
+                "struct Query<'a,'b>(&'a u32,&'b u32);impl<'a,'b> Query<'a,'b>{fn inner(self)->impl Iterator<Item=u32>+'b+use<'a,'b>{std::iter::once(self.1).copied()}fn outer(self)->impl Iterator<Item=u32>+'a+use<'a,'b>{self.inner()}}fn main(){}",
+                false,
+            ),
+            (
+                "opaque_supertrait_promises_static_storage",
+                "trait Static:'static{}impl Static for u32{}trait Command:Static{}impl<T:Static>Command for T{}fn make<T>()->impl Command{17u32}fn accept<C:'static>(_:C){}fn check<'a>(_:&'a u32){accept(make::<&'a u32>())}fn main(){}",
+                true,
+            ),
+            (
+                "opaque_supertrait_rejects_short_storage",
+                "trait Static:'static{}impl<T:'static>Static for T{}trait Command:Static{}impl<T:Static>Command for T{}fn make<T>(x:T)->impl Command{x}fn main(){}",
                 false,
             ),
             (

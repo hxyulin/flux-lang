@@ -12,13 +12,20 @@ use flux_intern::Symbol;
 use flux_syntax::parser::{self, Fragment};
 use flux_syntax::{LexedStr, SyntaxKind, T, TextRange, TokenOrigin};
 
+use crate::Derive;
+
 use super::tt::{Tok, pretty};
 
 /// A macro the compiler implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Builtin {
     Derive,
+    DeriveTrait(Derive),
+    Test,
+    GlobalAllocator,
     Asm,
+    GlobalAsm,
+    NakedAsm,
     OffsetOf,
     Pin,
     Assert,
@@ -39,6 +46,7 @@ pub enum Builtin {
     File,
     ModulePath,
     Cfg,
+    CfgSelect,
     CompileError,
     /// Other builtins flux does not have yet.
     Unsupported,
@@ -47,13 +55,17 @@ pub enum Builtin {
 impl Builtin {
     /// These builtins need their expression expansion even in statement position.
     pub(crate) fn lowers_as_expr(self) -> bool {
-        matches!(self, Self::Asm | Self::OffsetOf | Self::Pin)
+        matches!(self, Self::Asm | Self::NakedAsm | Self::OffsetOf | Self::Pin)
     }
 
     pub(crate) fn from_name(name: &str) -> Builtin {
         match name {
             "derive" => Builtin::Derive,
+            "__test" => Builtin::Test,
+            "__global_allocator" => Builtin::GlobalAllocator,
             "asm" => Builtin::Asm,
+            "global_asm" => Builtin::GlobalAsm,
+            "naked_asm" => Builtin::NakedAsm,
             "offset_of" => Builtin::OffsetOf,
             "pin" => Builtin::Pin,
             "assert" => Builtin::Assert,
@@ -74,8 +86,12 @@ impl Builtin {
             "file" => Builtin::File,
             "module_path" => Builtin::ModulePath,
             "cfg" => Builtin::Cfg,
+            "cfg_select" => Builtin::CfgSelect,
             "compile_error" => Builtin::CompileError,
-            _ => Builtin::Unsupported,
+            _ => name
+                .strip_prefix("__derive_")
+                .and_then(Derive::named)
+                .map_or(Builtin::Unsupported, Builtin::DeriveTrait),
         }
     }
 }
@@ -240,15 +256,108 @@ fn split_exprs<'a>(cx: &BuiltinCx<'_>, toks: &'a [Tok], named: bool) -> Result<A
     Ok(Args { args })
 }
 
+fn cfg_select(cx: &BuiltinCx<'_>, fragment: Fragment) -> Result<Vec<Tok>, Error> {
+    let toks = cx.toks;
+    let glued = super::tt::glue(toks);
+    let closes = super::tt::match_delimiters(&glued);
+    let input = cfg_select_input(toks, cx.edition);
+    let at = |pos| toks.get(pos).map_or(cx.call, Tok::range);
+    let mut pos = 0;
+    let mut selected = None;
+    while pos < toks.len() {
+        let matches = if toks[pos].kind == T![_] {
+            pos += 1;
+            true
+        } else {
+            crate::cfg::cfg_predicate(cx.call, toks, &mut pos, cx.cfg)?
+        };
+        if pos == toks.len() || super::tt::glue_at(toks, pos).kind != T![=>] {
+            return Err((at(pos), "expected `=>`".into()));
+        }
+        pos += 2;
+        let start = pos;
+        let branch = if toks.get(pos).is_some_and(|t| t.kind == T!['{']) {
+            let open = glued
+                .binary_search_by_key(&(pos as u32), |token| token.raw)
+                .expect("a brace is one token");
+            let Some(close) = glued.get(closes[open] as usize) else {
+                return Err((at(pos), "unclosed `cfg_select!` branch".into()));
+            };
+            pos = close.raw as usize + 1;
+            &toks[start + 1..pos - 1]
+        } else {
+            let count = parser::fragment_or_error(&input, pos, Fragment::Expr)
+                .map_err(|error| (at(error), "expected a branch expression".into()))?;
+            if count == 0 {
+                return Err((at(pos), "expected a branch expression".into()));
+            }
+            pos += count;
+            &toks[start..pos]
+        };
+        if matches && selected.is_none() {
+            selected = Some(branch);
+        } else {
+            let output = parser::parse_expansion(&cfg_select_input(branch, cx.edition), fragment);
+            if let Some(error) = output.errors.into_iter().next() {
+                return Err((cx.range_of(branch), error));
+            }
+        }
+        if toks.get(pos).is_some_and(|t| t.kind == T![,]) {
+            pos += 1;
+        } else if pos < toks.len() && toks[pos - 1].kind != T!['}'] {
+            return Err((at(pos), "expected `,`".into()));
+        }
+    }
+    selected.map(<[Tok]>::to_vec).ok_or_else(|| {
+        (
+            cx.call,
+            "none of the predicates in this `cfg_select` evaluated to true".into(),
+        )
+    })
+}
+
+fn cfg_select_input(toks: &[Tok], edition: flux_syntax::Edition) -> parser::Input {
+    let mut input = parser::Input::with_edition(edition);
+    for t in toks {
+        let ident = (t.kind == SyntaxKind::IDENT).then(|| t.text.as_str());
+        input.push_contextual(t.kind, ident == Some("union"), ident == Some("dyn"));
+        if ident == Some("safe") {
+            input.set_last_safe_keyword();
+        }
+        if ident == Some("default") {
+            input.set_last_default_keyword();
+        }
+        if t.kind == T!['('] {
+            if t.origin.is_type_fragment() {
+                input.set_last_type_paren();
+            } else if t.origin.is_expr_fragment() {
+                input.set_last_invisible_paren();
+            }
+        }
+        if t.joint {
+            input.set_last_joint();
+        }
+    }
+    input
+}
+
 /// Expands built-in macro `builtin`.
 pub(super) fn expand(
     builtin: Builtin,
     cx: &BuiltinCx<'_>,
+    fragment: Fragment,
 ) -> Result<(Vec<Tok>, Option<super::inline_asm::AsmLayout>), Error> {
     let mut out = Vec::new();
     match builtin {
-        Builtin::Asm => {
-            return super::inline_asm::expand(cx).map(|(tokens, layout)| (tokens, Some(layout)));
+        Builtin::GlobalAsm => {
+            return Err((
+                cx.call,
+                "global assembly is only supported in item position".into(),
+            ));
+        }
+        Builtin::Asm | Builtin::NakedAsm => {
+            return super::inline_asm::expand(cx, builtin == Builtin::NakedAsm)
+                .map(|(tokens, layout)| (tokens, Some(layout)));
         }
         Builtin::Pin => {
             let args = split_exprs(cx, cx.toks, false)?;
@@ -404,6 +513,7 @@ pub(super) fn expand(
             let value = crate::cfg::eval(cx.call, cx.toks, cx.cfg)?;
             cx.quote(if value { "true" } else { "false" }, &mut out);
         }
+        Builtin::CfgSelect => out = cfg_select(cx, fragment)?,
         Builtin::CompileError => {
             let message = match cx.toks {
                 [t] if t.kind == SyntaxKind::STRING => {
@@ -415,6 +525,21 @@ pub(super) fn expand(
         }
         Builtin::Derive => {
             return Err((cx.call, "expected an attribute, found `derive!`".into()));
+        }
+        Builtin::Test => {
+            return Err((cx.call, "expected an attribute, found `test!`".into()));
+        }
+        Builtin::GlobalAllocator => {
+            return Err((cx.call, "expected an attribute, found `global_allocator!`".into()));
+        }
+        Builtin::DeriveTrait(_) => {
+            return Err((
+                cx.call,
+                format!(
+                    "expected a function-like macro, found derive macro `{}`",
+                    cx.name
+                ),
+            ));
         }
         Builtin::Unsupported => {
             return Err((cx.call, format!("`{}!` is not supported yet", cx.name)));

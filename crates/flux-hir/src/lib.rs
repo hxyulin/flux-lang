@@ -21,6 +21,7 @@
 
 mod body;
 mod cfg;
+pub use cfg::native_target_features;
 pub mod def_map;
 mod documentation;
 pub mod flib;
@@ -40,14 +41,14 @@ mod pretty;
 mod proc_macro;
 pub use proc_macro::{
     ProcMacro, ProcMacroExpander, ProcMacroExpansion, ProcMacroInput, ProcMacroKind,
-    ProcMacroResolver, ProcMacroToken, proc_macro_declarations,
+    ProcMacroResolver, ProcMacroToken, expanded_proc_macro_declarations, proc_macro_declarations,
 };
 mod source;
 
 pub use body::{
     AsmOptions, AsmRegister, AsmTemplatePiece, Binding, BindingId, Body, BodyLists, BodySourceMap,
     Expr, ExprId, InlineAsm, Literal, LoopSource, MatchArm, Pat, PatId, PathGenerics, RecordTarget,
-    Res, SegmentArgs, Stmt, TypeRefId,
+    Res, SegmentArgs, Stmt, TypeRefId, VariantPatternFields,
 };
 pub use flux_syntax::ast::{ArithOp, BinaryOp, CmpOp, LogicOp, UnaryOp};
 pub use item_tree::{
@@ -60,7 +61,7 @@ pub use item_tree::{
     TypeOutlives, TypeRef, UseCapture, Variant, VariantData, Visibility, WherePredicate,
     array_target, is_primitive, raw_ptr_target, slice_target,
 };
-pub use library::{Core, owned_box};
+pub use library::{Core, has_default_global, is_atomic_storage, owned_box};
 pub use lower::{LoweredBody, lower_body, lower_const};
 pub use macros::{Builtin, MacroDef, MacroId, MacroKind, MacroScope, MacroScopeId};
 pub use source::{CORE_ROOT, CrateCfg, FileId, SourceDb, SourceFile};
@@ -139,13 +140,28 @@ pub struct SourceCrate {
 
 /// Lowers a nonempty source graph; the final crate is the executable.
 pub fn lower_sources(db: &mut SourceDb, sources: &[SourceCrate]) -> Hir {
-    assert!(!sources.is_empty(), "expected an executable source crate");
-    let items = ItemTree::from_sources(db, sources);
-    lower_items(db, items, true)
+    collect_sources(db, sources).lower(db)
 }
 
 /// Appends a source graph to an existing checked prefix without loading source libraries.
-pub fn lower_sources_on(db: &mut SourceDb, mut items: ItemTree, sources: &[SourceCrate]) -> Hir {
+pub fn lower_sources_on(db: &mut SourceDb, items: ItemTree, sources: &[SourceCrate]) -> Hir {
+    collect_sources_on(db, items, sources).lower(db)
+}
+
+/// Collects a source graph before lowering bodies.
+pub fn collect_sources(db: &mut SourceDb, sources: &[SourceCrate]) -> CollectedSource {
+    assert!(!sources.is_empty(), "expected an executable source crate");
+    let items = ItemTree::from_sources(db, sources);
+    let from = items.core;
+    CollectedSource { items, from }
+}
+
+/// Collects a source graph on a checked prefix before lowering bodies.
+pub fn collect_sources_on(
+    db: &mut SourceDb,
+    mut items: ItemTree,
+    sources: &[SourceCrate],
+) -> CollectedSource {
     assert!(!sources.is_empty(), "expected an executable source crate");
     let from = items.counts();
     let base = items.crates.len() as u32;
@@ -163,7 +179,7 @@ pub fn lower_sources_on(db: &mut SourceDb, mut items: ItemTree, sources: &[Sourc
             .collect();
         items.add_source_crate(db, source.root, source.name, false, dependencies);
     }
-    lower_items_from(db, items, true, from)
+    CollectedSource { items, from }
 }
 
 /// Collects and lowers one source crate after previously loaded artifact crates.
@@ -185,6 +201,18 @@ pub struct CollectedSource {
 }
 
 impl CollectedSource {
+    /// Appends a crate whose dependencies belong to the already collected graph.
+    pub fn append_crate(
+        &mut self,
+        db: &mut SourceDb,
+        root: FileId,
+        name: Symbol,
+        dependencies: Vec<(Symbol, CrateId)>,
+    ) {
+        self.items
+            .add_source_crate(db, root, name, false, dependencies);
+    }
+
     pub fn has_errors(&self) -> bool {
         !self.items.diagnostics.is_empty()
             || !self.items.has_artifact_builtins() && !Core::get().diagnostics.is_empty()

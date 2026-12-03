@@ -53,6 +53,15 @@ impl<'a> LexedStr<'a> {
 
     /// Lexes keywords using the source crate edition.
     pub fn with_edition(text: &'a str, edition: crate::Edition) -> LexedStr<'a> {
+        Self::lex(text, edition, false)
+    }
+
+    /// Lexes a source file, including any shebang or frontmatter at its start.
+    pub fn for_source(text: &'a str, edition: crate::Edition) -> LexedStr<'a> {
+        Self::lex(text, edition, true)
+    }
+
+    fn lex(text: &'a str, edition: crate::Edition, source_file: bool) -> LexedStr<'a> {
         assert!(
             u32::try_from(text.len()).is_ok(),
             "source files are limited to 4 GiB"
@@ -73,6 +82,9 @@ impl<'a> LexedStr<'a> {
                 errors: Vec::new(),
             },
         };
+        if source_file {
+            lexer.source_header();
+        }
         while lexer.pos < text.len() {
             lexer.token();
         }
@@ -168,6 +180,93 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
+    fn source_header(&mut self) {
+        if self.text.starts_with('\u{feff}') {
+            self.push(WHITESPACE, 0, None);
+            self.pos = '\u{feff}'.len_utf8();
+        }
+        let start = self.pos;
+        if self.text[start..].starts_with("#!") {
+            self.pos += 2;
+            if self.shebang_is_inner_attribute() {
+                self.pos = start;
+            } else {
+                self.pos = start + self.text[start..].lines().next().unwrap_or_default().len();
+                self.push(SHEBANG, start, None);
+            }
+        }
+
+        let start = self.pos;
+        self.whitespace();
+        if self.pos > start {
+            self.push(WHITESPACE, start, None);
+        }
+        if self.text[self.pos..].starts_with("---") {
+            self.frontmatter(self.pos > start && self.bytes[self.pos - 1] != b'\n');
+        }
+    }
+
+    fn shebang_is_inner_attribute(&mut self) -> bool {
+        loop {
+            self.whitespace();
+            let rest = &self.text[self.pos..];
+            if rest.starts_with("//")
+                && !rest.starts_with("//!")
+                && (!rest.starts_with("///") || rest.starts_with("////"))
+            {
+                self.pos += rest.find('\n').unwrap_or(rest.len());
+            } else if rest.starts_with("/*")
+                && !rest.starts_with("/*!")
+                && (!rest.starts_with("/**")
+                    || rest.starts_with("/***")
+                    || rest.starts_with("/**/"))
+            {
+                self.pos += 2;
+                if self.block_comment().is_some() {
+                    return false;
+                }
+            } else {
+                return rest.starts_with('[');
+            }
+        }
+    }
+
+    fn frontmatter(&mut self, indented: bool) {
+        let start = self.pos;
+        let rest = &self.text[start..];
+        let opening = rest.lines().next().unwrap_or_default();
+        let width = opening.bytes().take_while(|&b| b == b'-').count();
+        let fence = &opening[..width];
+        let info = opening[width..].trim_matches(is_whitespace);
+        let mut chars = info.chars();
+        let invalid_info = chars.next().is_some_and(|c| {
+            !is_ident_start(c) || !chars.all(|c| is_ident_continue(c) || matches!(c, '-' | '.'))
+        });
+        self.pos += rest.find('\n').unwrap_or(rest.len());
+        let mut closing = None;
+        while self.pos < self.text.len() {
+            let line_start = self.pos + 1;
+            let line = &self.text[line_start..];
+            self.pos = line_start + line.find('\n').unwrap_or(line.len());
+            if let Some(suffix) = self.text[line_start..self.pos].strip_prefix(fence) {
+                closing = Some(suffix.chars().all(is_whitespace));
+                break;
+            }
+        }
+        let error = if indented {
+            Some("invalid preceding whitespace for frontmatter opening")
+        } else if invalid_info {
+            Some("invalid infostring for frontmatter")
+        } else {
+            match closing {
+                Some(true) => None,
+                Some(false) => Some("frontmatter close does not match the opening"),
+                None => Some("unclosed frontmatter"),
+            }
+        };
+        self.push(FRONTMATTER, start, error.map(str::to_owned));
+    }
+
     /// The byte `n` ahead, or 0 past the end. Callers compare against
     /// non-zero bytes only, so the sentinel never matches by accident.
     #[inline]

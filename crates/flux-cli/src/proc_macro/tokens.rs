@@ -1,18 +1,24 @@
 //! Checked flat-token encoding and physical-source callbacks for protocol 6.
 use super::protocol::{FlatTree, SpanJoin as JoinedSpan, SubRequest, SubResponse};
 use flux_hir::{ProcMacroInput, ProcMacroToken};
-use flux_syntax::{LexedStr, SyntaxKind, TextRange, TokenOrigin};
+use flux_syntax::{Edition, LexedStr, SyntaxKind, TextRange, TokenOrigin};
+
+#[derive(Clone, Copy)]
+struct DecodedOrigin {
+    origin: TokenOrigin,
+    edition: Edition,
+}
 
 pub(super) struct Codec<'a> {
     input: &'a ProcMacroInput,
     pub spans: Vec<u32>,
     origins: Vec<TokenOrigin>,
-    contexts: Vec<u32>,
+    contexts: Vec<(u32, Edition)>,
     span_ids: std::collections::BTreeMap<[u32; 5], u32>,
     file: u32,
 }
 impl<'a> Codec<'a> {
-    pub fn new(input: &'a ProcMacroInput) -> Result<Self, String> {
+    pub fn new(input: &'a ProcMacroInput, definition_edition: Edition) -> Result<Self, String> {
         let edition = match input.source.edition {
             flux_syntax::Edition::E2015 => 0,
             flux_syntax::Edition::E2018 => 1,
@@ -23,7 +29,11 @@ impl<'a> Codec<'a> {
             input,
             spans: Vec::new(),
             origins: Vec::new(),
-            contexts: vec![0, input.mixed_context, 0],
+            contexts: vec![
+                (0, definition_edition),
+                (input.mixed_context, definition_edition),
+                (0, definition_edition),
+            ],
             span_ids: std::collections::BTreeMap::new(),
             file: edition << 23,
         };
@@ -38,7 +48,7 @@ impl<'a> Codec<'a> {
                 .end()
                 .checked_sub(input.range_base)
                 .ok_or("invalid proc-macro call source range")?;
-            let row = [codec.file, 0, start, end, ctx];
+            let row = [codec.file, 0, start, end, codec.wire_context(ctx)?];
             codec.span_ids.insert(row, id);
             codec.spans.extend(row);
         }
@@ -49,7 +59,16 @@ impl<'a> Codec<'a> {
         });
         Ok(codec)
     }
-    fn span(&mut self, origin: TokenOrigin) -> Result<u32, String> {
+    fn wire_context(&self, index: usize) -> Result<u32, String> {
+        // Declarative expansions can give distinct invocations the same byte
+        // range. Keep the per-crate invocation index visible to Span::Debug
+        // while retaining the equality relations between contexts in this call.
+        self.input
+            .invocation_index
+            .checked_add(u32::try_from(index).map_err(|_| "too many proc-macro span contexts")?)
+            .ok_or_else(|| "too many proc-macro span contexts".into())
+    }
+    fn span(&mut self, origin: TokenOrigin, edition: Edition) -> Result<u32, String> {
         let anchor = if let Some(index) = self
             .origins
             .iter()
@@ -71,16 +90,19 @@ impl<'a> Codec<'a> {
             .end()
             .checked_sub(self.input.range_base)
             .ok_or("invalid proc-macro token source range")?;
+        // The edition follows resolution context through located_at and
+        // resolved_at. Forwarded source tokens keep their own edition.
+        let context = (origin.ctxt, edition);
         let ctxt = self
             .contexts
             .iter()
-            .position(|&ctxt| ctxt == origin.ctxt)
+            .position(|&known| known == context)
             .unwrap_or_else(|| {
                 let id = self.contexts.len();
-                self.contexts.push(origin.ctxt);
+                self.contexts.push(context);
                 id
             });
-        let row = [self.file, anchor as u32, start, end, ctxt as u32];
+        let row = [self.file, anchor as u32, start, end, self.wire_context(ctxt)?];
         if let Some(&id) = self.span_ids.get(&row) {
             return Ok(id);
         }
@@ -112,7 +134,7 @@ impl<'a> Codec<'a> {
             if close == Some(t.text.as_str()) {
                 break;
             }
-            let span = self.span(t.origin)?;
+            let span = self.span(t.origin, t.edition)?;
             *pos += 1;
             if let Some((delimiter, close)) = match t.text.as_str() {
                 "(" => Some((1, ")")),
@@ -122,6 +144,7 @@ impl<'a> Codec<'a> {
             } {
                 let child = self.group(tree, tokens, pos, Some(close), depth + 1)?;
                 let end = tokens.get(*pos).ok_or("unclosed proc-macro delimiter")?;
+                let end_edition = end.edition;
                 let mut end = end.origin;
                 let delimiter = if delimiter == 1 && t.origin.is_type_fragment() {
                     // Rustc exposes a forwarded macro_rules type as an
@@ -132,7 +155,7 @@ impl<'a> Codec<'a> {
                 } else {
                     delimiter
                 };
-                let end = self.span(end)?;
+                let end = self.span(end, end_edition)?;
                 tree.subtree[child as usize * 5..child as usize * 5 + 3]
                     .copy_from_slice(&[span, end, delimiter]);
                 *pos += 1;
@@ -148,6 +171,7 @@ impl<'a> Codec<'a> {
                         (n.kind == SyntaxKind::IDENT || n.kind.is_keyword())
                             && n.origin.group == t.origin.group
                             && n.origin.ctxt == t.origin.ctxt
+                            && n.edition == t.edition
                             && (t.origin.range.end() == n.origin.range.start()
                                 || t.origin.range == n.origin.range)
                     }) {
@@ -158,10 +182,13 @@ impl<'a> Codec<'a> {
                         );
                     }
                     combined = format!("{}{}", t.text, next.text);
-                    literal_span = self.span(TokenOrigin {
-                        range: TextRange::new(t.origin.range.start(), next.origin.range.end()),
-                        ..t.origin
-                    })?;
+                    literal_span = self.span(
+                        TokenOrigin {
+                            range: TextRange::new(t.origin.range.start(), next.origin.range.end()),
+                            ..t.origin
+                        },
+                        t.edition,
+                    )?;
                     *pos += 1;
                     combined.as_str()
                 } else {
@@ -225,7 +252,7 @@ impl<'a> Codec<'a> {
         tree.subtree[index as usize * 5 + 3..index as usize * 5 + 5].copy_from_slice(&[lo, hi]);
         Ok(index)
     }
-    fn origin(&self, id: u32, spans: &[u32]) -> Result<TokenOrigin, String> {
+    fn origin(&self, id: u32, spans: &[u32]) -> Result<DecodedOrigin, String> {
         let row = spans
             .get(id as usize * 5..id as usize * 5 + 5)
             .ok_or("invalid host token span")?;
@@ -241,7 +268,10 @@ impl<'a> Codec<'a> {
             .ok_or("unknown host span anchor")?;
         // The host may change a span's source location independently of its
         // hygiene (for example Span::call_site().located_at(input.span())).
-        let ctxt = match row[4] {
+        let index = row[4]
+            .checked_sub(self.input.invocation_index)
+            .ok_or("unknown host span context")?;
+        let (ctxt, edition) = match index {
             2 => return Err("proc-macro definition-site hygiene is not supported yet".into()),
             index => *self
                 .contexts
@@ -258,10 +288,13 @@ impl<'a> Codec<'a> {
                 row[3] + self.input.range_base,
             )
         };
-        Ok(TokenOrigin {
-            range,
-            ctxt,
-            group: base.group,
+        Ok(DecodedOrigin {
+            origin: TokenOrigin {
+                range,
+                ctxt,
+                group: base.group,
+            },
+            edition,
         })
     }
     pub fn decode(&self, tree: FlatTree, spans: &[u32]) -> Result<Vec<ProcMacroToken>, String> {
@@ -288,6 +321,7 @@ impl<'a> Codec<'a> {
                 }
                 previous.text.push_str(&token.text);
                 previous.kind = SyntaxKind::LIFETIME_IDENT;
+                previous.edition = token.edition;
                 previous.joint = token.joint;
             } else {
                 joined.push(token);
@@ -316,28 +350,29 @@ impl<'a> Codec<'a> {
         let pair = match row[2] {
             0 if depth != 0 => {
                 let mut open = self.origin(row[0], spans)?;
-                if !open.is_type_fragment() {
-                    return Err(
-                        "invisible proc-macro delimiter groups are not supported yet".into(),
-                    );
-                }
                 let mut close = self.origin(row[1], spans)?;
-                open.range = TextRange::empty(open.range.start());
-                close.range = TextRange::empty(close.range.end());
-                close.group &= !TokenOrigin::TYPE_FRAGMENT;
-                Some((("(", open), (")", close)))
+                if open.origin.is_type_fragment() {
+                    open.origin.range = TextRange::empty(open.origin.range.start());
+                    close.origin.range = TextRange::empty(close.origin.range.end());
+                    close.origin.group &= !TokenOrigin::TYPE_FRAGMENT;
+                    Some((("(", open), (")", close)))
+                } else {
+                    // Rustc flattens groups constructed with Delimiter::None
+                    // in procedural macro output.
+                    None
+                }
             }
             0 => None,
             1..=3 => {
                 let (open, close) = [("(", ")"), ("{", "}"), ("[", "]")][row[2] as usize - 1];
                 let mut open_origin = self.origin(row[0], spans)?;
-                if open_origin.is_type_fragment() {
+                if open_origin.origin.is_type_fragment() {
                     // A macro can give a visible group the span of a
                     // forwarded type. The visible delimiter still wins.
-                    open_origin.group &= !TokenOrigin::TYPE_FRAGMENT;
-                    if open_origin.range.is_empty() {
-                        open_origin.range = self.input.call;
-                        open_origin.group = TokenOrigin::SYNTHETIC;
+                    open_origin.origin.group &= !TokenOrigin::TYPE_FRAGMENT;
+                    if open_origin.origin.range.is_empty() {
+                        open_origin.origin.range = self.input.call;
+                        open_origin.origin.group = TokenOrigin::SYNTHETIC;
                     }
                 }
                 Some(((open, open_origin), (close, self.origin(row[1], spans)?)))
@@ -418,7 +453,7 @@ impl<'a> Codec<'a> {
     fn atom(
         &self,
         text: &str,
-        origin: TokenOrigin,
+        DecodedOrigin { origin, edition }: DecodedOrigin,
         joint: bool,
         out: &mut Vec<ProcMacroToken>,
     ) -> Result<(), String> {
@@ -430,7 +465,7 @@ impl<'a> Codec<'a> {
                 return Err("unpaired lifetime punctuation from host macro".into());
             }
             out.push(ProcMacroToken {
-                edition: self.input.source.edition,
+                edition,
                 kind: SyntaxKind::ERROR,
                 text: text.into(),
                 joint,
@@ -438,7 +473,7 @@ impl<'a> Codec<'a> {
             });
             return Ok(());
         }
-        let lexed = LexedStr::with_edition(text, self.input.source.edition);
+        let lexed = LexedStr::with_edition(text, edition);
         if !lexed.errors().is_empty() {
             return Err(format!("invalid generated token `{text}`"));
         }
@@ -447,7 +482,7 @@ impl<'a> Codec<'a> {
                 return Err("unexpected trivia inside generated token".into());
             }
             out.push(ProcMacroToken {
-                edition: self.input.source.edition,
+                edition,
                 kind: lexed.kind(i),
                 text: lexed.token_text(i).into(),
                 joint: if i + 1 == lexed.len() {

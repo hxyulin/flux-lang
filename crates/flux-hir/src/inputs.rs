@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Actual file contents and environment values consumed by macro expansion.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub struct TrackedInputs {
 pub(crate) struct InputTrace {
     inputs: Mutex<TrackedInputs>,
     observations: AtomicU64,
+    macro_invocations: AtomicU32,
     macro_needs_expansion: AtomicBool,
 }
 
@@ -27,9 +28,11 @@ impl InputTrace {
     pub(crate) fn from_inputs(inputs: TrackedInputs) -> Self {
         // An archive preserves the outputs, but cannot certify the host's report.
         let needs_expansion = !inputs.macro_outputs.is_empty();
+        let macro_invocations = inputs.macro_outputs.len() as u32;
         Self {
             inputs: Mutex::new(inputs),
             observations: AtomicU64::default(),
+            macro_invocations: AtomicU32::new(macro_invocations),
             macro_needs_expansion: AtomicBool::new(needs_expansion),
         }
     }
@@ -40,6 +43,7 @@ impl Clone for InputTrace {
         Self {
             inputs: Mutex::new(inputs.clone()),
             observations: AtomicU64::new(self.observations.load(Ordering::Relaxed)),
+            macro_invocations: AtomicU32::new(self.macro_invocations.load(Ordering::Relaxed)),
             macro_needs_expansion: AtomicBool::new(
                 self.macro_needs_expansion.load(Ordering::Relaxed),
             ),
@@ -58,6 +62,13 @@ impl crate::CrateData {
         self.input_trace
             .observations
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn observe_macro_invocation(&self) -> u32 {
+        self.observe_input();
+        self.input_trace
+            .macro_invocations
+            .fetch_add(1, Ordering::Relaxed)
     }
 
     /// Whether lowering executed a host macro, including empty expansions.

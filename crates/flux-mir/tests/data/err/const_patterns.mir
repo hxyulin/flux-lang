@@ -411,7 +411,7 @@ fn below_negative_infinity(_1: f64) -> () {
     }
 }
 
-error file5 1685..1704: constant patterns with non-structural or unsupported fields are not supported yet
+error file5 2447..2466: constant patterns with non-structural or unsupported fields are not supported yet
 error 202..214: attempt to compute `i32::MAX + 1_i32`, which would overflow
 error 387..388: non-exhaustive patterns: `0_i32` not covered
 error 500..501: non-exhaustive patterns: `false` not covered

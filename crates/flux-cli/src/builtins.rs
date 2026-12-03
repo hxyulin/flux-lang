@@ -18,7 +18,7 @@ use crate::flib::executable::{CheckMethod, CheckedIdentity, ExecutableIdentity};
 use crate::flib::{Archive, ArchiveIndex, write_atomic};
 
 const MAGIC: &[u8; 8] = b"FLUXSUIT";
-const VERSION: u32 = 9;
+const VERSION: u32 = 20;
 const NAME: &str = "flux-builtins.flib";
 const UNWIND_NAME: &str = "flux-builtins-unwind.flib";
 static ABORT: OnceLock<Option<PreparedSuite>> = OnceLock::new();
@@ -628,6 +628,7 @@ pub fn empty_mir() -> FileMir {
         const_values: Default::default(),
         discriminants: Default::default(),
         diagnostics: Vec::new(),
+        warnings: Vec::new(),
         bugs: Vec::new(),
     }
 }

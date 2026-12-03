@@ -5,6 +5,9 @@ pub struct Barrier {
     state: Mutex<State>,
     changed: Condvar,
     threads: usize,
+    // The Darwin barrier inherits the unwind contract of native locks.
+    #[cfg(target_os = "macos")]
+    unwind: core::marker::PhantomData<&'static mut ()>,
 }
 
 struct State {
@@ -22,6 +25,8 @@ impl Barrier {
             state: Mutex::new(State { arrived: 0, generation: 0 }),
             changed: Condvar::new(),
             threads,
+            #[cfg(target_os = "macos")]
+            unwind: core::marker::PhantomData,
         }
     }
 

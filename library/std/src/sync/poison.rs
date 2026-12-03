@@ -32,6 +32,8 @@ impl<T> Debug for PoisonError<T> {
     }
 }
 
+impl<T> core::error::Error for PoisonError<T> {}
+
 impl<T> Display for PoisonError<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.write_str("poisoned lock: another task failed inside")

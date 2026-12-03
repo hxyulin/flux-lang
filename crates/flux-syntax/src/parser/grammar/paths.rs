@@ -68,7 +68,17 @@ fn path_segment(p: &mut Parser<'_>, mode: Mode, first: bool) {
         p.bump(T![<]);
         types::type_(p);
         if p.eat(T![as]) {
+            // A `$trait:ty` capture can supply the whole trait path. Its
+            // synthetic delimiters must remain outside the path type.
+            let mut wrappers = 0;
+            while p.at(T!['(']) && p.input.is_type_paren(p.pos) {
+                p.bump(T!['(']);
+                wrappers += 1;
+            }
             types::path_type(p);
+            for _ in 0..wrappers {
+                p.expect(T![')']);
+            }
         }
         p.expect(T![>]);
         if !p.at(T![::]) {

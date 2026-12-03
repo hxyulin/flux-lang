@@ -53,8 +53,7 @@ pub struct SourceFile {
     pub(crate) range_base: u32,
     /// The file's syntax tree, which holds its text.
     pub parse: Parse,
-    /// For the items a macro call in item position expanded to, the
-    /// file the call is in, which the tree's ranges are in.
+    /// The file whose coordinates a synthetic expansion uses.
     pub expansion_of: Option<FileId>,
 }
 
@@ -90,6 +89,7 @@ pub struct SourceDb {
     by_path: rustc_hash::FxHashMap<PathBuf, FileId>,
     next_include_offset: u32,
     crate_output_overrides: rustc_hash::FxHashSet<FileId>,
+    native_macro_host: Option<FileId>,
     compilation_dirs: rustc_hash::FxHashMap<FileId, PathBuf>,
     proc_macros: rustc_hash::FxHashMap<FileId, Vec<crate::ProcMacro>>,
     metadata_proc_macros: bool,
@@ -117,8 +117,16 @@ const PROC_MACRO_FILES: &[(&str, &str)] = &[(
 const STD_FILES: &[(&str, &str)] = &[
     ("lib.rs", include_str!("../../../library/std/src/lib.rs")),
     (
+        "backtrace.rs",
+        include_str!("../../../library/std/src/backtrace.rs"),
+    ),
+    (
         "panic.rs",
         include_str!("../../../library/std/src/panic.rs"),
+    ),
+    (
+        "prelude.rs",
+        include_str!("../../../library/std/src/prelude.rs"),
     ),
     (
         "io/buffered.rs",
@@ -151,6 +159,10 @@ const STD_FILES: &[(&str, &str)] = &[
     ),
     ("os.rs", include_str!("../../../library/std/src/os.rs")),
     (
+        "os/linux.rs",
+        include_str!("../../../library/std/src/os/linux.rs"),
+    ),
+    (
         "process.rs",
         include_str!("../../../library/std/src/process.rs"),
     ),
@@ -163,6 +175,10 @@ const STD_FILES: &[(&str, &str)] = &[
         include_str!("../../../library/std/src/process/command.rs"),
     ),
     ("arch.rs", include_str!("../../../library/std/src/arch.rs")),
+    (
+        "arch/x86_detect.rs",
+        include_str!("../../../library/std/src/arch/x86_detect.rs"),
+    ),
     (
         "float.rs",
         include_str!("../../../library/std/src/float.rs"),
@@ -231,6 +247,10 @@ const STD_FILES: &[(&str, &str)] = &[
         include_str!("../../../library/std/src/sync/mutex.rs"),
     ),
     (
+        "sync/native.rs",
+        include_str!("../../../library/std/src/sync/native.rs"),
+    ),
+    (
         "sync/rwlock.rs",
         include_str!("../../../library/std/src/sync/rwlock.rs"),
     ),
@@ -241,6 +261,10 @@ const STD_FILES: &[(&str, &str)] = &[
     (
         "sync/mpsc.rs",
         include_str!("../../../library/std/src/sync/mpsc.rs"),
+    ),
+    (
+        "alloc.rs",
+        include_str!("../../../library/std/src/alloc.rs"),
     ),
 ];
 
@@ -382,6 +406,10 @@ const CORE_FILES: &[(&str, &str)] = &[
     ("ptr.rs", include_str!("../../../library/core/src/ptr.rs")),
     ("cell.rs", include_str!("../../../library/core/src/cell.rs")),
     ("hash.rs", include_str!("../../../library/core/src/hash.rs")),
+    (
+        "hash/sip.rs",
+        include_str!("../../../library/core/src/hash/sip.rs"),
+    ),
     ("bool.rs", include_str!("../../../library/core/src/bool.rs")),
     (
         "borrow.rs",
@@ -396,6 +424,18 @@ const CORE_FILES: &[(&str, &str)] = &[
         include_str!("../../../library/core/src/ascii.rs"),
     ),
     ("arch.rs", include_str!("../../../library/core/src/arch.rs")),
+    (
+        "arch/aarch64/neon_arithmetic.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_arithmetic.rs"),
+    ),
+    (
+        "arch/aarch64/neon_convert.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_convert.rs"),
+    ),
+    (
+        "arch/aarch64/neon_extended.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_extended.rs"),
+    ),
     (
         "arch/aarch64/neon_f32.rs",
         include_str!("../../../library/core/src/arch/aarch64/neon_f32.rs"),
@@ -413,12 +453,192 @@ const CORE_FILES: &[(&str, &str)] = &[
         include_str!("../../../library/core/src/arch/aarch64/neon_lanes.rs"),
     ),
     (
+        "arch/aarch64/neon_memory.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_memory.rs"),
+    ),
+    (
+        "arch/aarch64/neon_multiply.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_multiply.rs"),
+    ),
+    (
+        "arch/aarch64/neon_reductions.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_reductions.rs"),
+    ),
+    (
+        "arch/aarch64/neon_reinterpret.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_reinterpret.rs"),
+    ),
+    (
+        "arch/aarch64/neon_shift.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_shift.rs"),
+    ),
+    (
+        "arch/aarch64/neon_table.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_table.rs"),
+    ),
+    (
+        "arch/aarch64/neon_variable.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_variable.rs"),
+    ),
+    (
+        "arch/aarch64/neon_widen.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_widen.rs"),
+    ),
+    (
         "runtime.rs",
         include_str!("../../../library/core/src/runtime.rs"),
     ),
     (
         "arch/x86_64.rs",
         include_str!("../../../library/core/src/arch/x86_64.rs"),
+    ),
+    (
+        "arch/x86_64/broadcast.rs",
+        include_str!("../../../library/core/src/arch/x86_64/broadcast.rs"),
+    ),
+    (
+        "arch/x86_64/casts.rs",
+        include_str!("../../../library/core/src/arch/x86_64/casts.rs"),
+    ),
+    (
+        "arch/x86_64/controls.rs",
+        include_str!("../../../library/core/src/arch/x86_64/controls.rs"),
+    ),
+    (
+        "arch/x86_64/conversions.rs",
+        include_str!("../../../library/core/src/arch/x86_64/conversions.rs"),
+    ),
+    (
+        "arch/x86_64/crypto.rs",
+        include_str!("../../../library/core/src/arch/x86_64/crypto.rs"),
+    ),
+    (
+        "arch/x86_64/float_arithmetic.rs",
+        include_str!("../../../library/core/src/arch/x86_64/float_arithmetic.rs"),
+    ),
+    (
+        "arch/x86_64/float_compare.rs",
+        include_str!("../../../library/core/src/arch/x86_64/float_compare.rs"),
+    ),
+    (
+        "arch/x86_64/float_fused.rs",
+        include_str!("../../../library/core/src/arch/x86_64/float_fused.rs"),
+    ),
+    (
+        "arch/x86_64/float_memory.rs",
+        include_str!("../../../library/core/src/arch/x86_64/float_memory.rs"),
+    ),
+    (
+        "arch/x86_64/float_range.rs",
+        include_str!("../../../library/core/src/arch/x86_64/float_range.rs"),
+    ),
+    (
+        "arch/x86_64/float_rounding.rs",
+        include_str!("../../../library/core/src/arch/x86_64/float_rounding.rs"),
+    ),
+    (
+        "arch/x86_64/float_transform.rs",
+        include_str!("../../../library/core/src/arch/x86_64/float_transform.rs"),
+    ),
+    (
+        "arch/x86_64/gfni.rs",
+        include_str!("../../../library/core/src/arch/x86_64/gfni.rs"),
+    ),
+    (
+        "arch/x86_64/half_arithmetic.rs",
+        include_str!("../../../library/core/src/arch/x86_64/half_arithmetic.rs"),
+    ),
+    (
+        "arch/x86_64/half_arithmetic/complex.rs",
+        include_str!("../../../library/core/src/arch/x86_64/half_arithmetic/complex.rs"),
+    ),
+    (
+        "arch/x86_64/half_arithmetic/compare.rs",
+        include_str!("../../../library/core/src/arch/x86_64/half_arithmetic/compare.rs"),
+    ),
+    (
+        "arch/x86_64/half_arithmetic/conversion.rs",
+        include_str!("../../../library/core/src/arch/x86_64/half_arithmetic/conversion.rs"),
+    ),
+    (
+        "arch/x86_64/half_arithmetic/scalar_conversion.rs",
+        include_str!("../../../library/core/src/arch/x86_64/half_arithmetic/scalar_conversion.rs"),
+    ),
+    (
+        "arch/x86_64/indexed_memory.rs",
+        include_str!("../../../library/core/src/arch/x86_64/indexed_memory.rs"),
+    ),
+    (
+        "arch/x86_64/integer_accumulation.rs",
+        include_str!("../../../library/core/src/arch/x86_64/integer_accumulation.rs"),
+    ),
+    (
+        "arch/x86_64/integer_arithmetic.rs",
+        include_str!("../../../library/core/src/arch/x86_64/integer_arithmetic.rs"),
+    ),
+    (
+        "arch/x86_64/integer_compare.rs",
+        include_str!("../../../library/core/src/arch/x86_64/integer_compare.rs"),
+    ),
+    (
+        "arch/x86_64/integer_construct.rs",
+        include_str!("../../../library/core/src/arch/x86_64/integer_construct.rs"),
+    ),
+    (
+        "arch/x86_64/integer_logic.rs",
+        include_str!("../../../library/core/src/arch/x86_64/integer_logic.rs"),
+    ),
+    (
+        "arch/x86_64/integer_shifts.rs",
+        include_str!("../../../library/core/src/arch/x86_64/integer_shifts.rs"),
+    ),
+    (
+        "arch/x86_64/integer_width.rs",
+        include_str!("../../../library/core/src/arch/x86_64/integer_width.rs"),
+    ),
+    (
+        "arch/x86_64/key_locker.rs",
+        include_str!("../../../library/core/src/arch/x86_64/key_locker.rs"),
+    ),
+    (
+        "arch/x86_64/lane_blocks.rs",
+        include_str!("../../../library/core/src/arch/x86_64/lane_blocks.rs"),
+    ),
+    (
+        "arch/x86_64/masked_memory.rs",
+        include_str!("../../../library/core/src/arch/x86_64/masked_memory.rs"),
+    ),
+    (
+        "arch/x86_64/masks.rs",
+        include_str!("../../../library/core/src/arch/x86_64/masks.rs"),
+    ),
+    (
+        "arch/x86_64/memory.rs",
+        include_str!("../../../library/core/src/arch/x86_64/memory.rs"),
+    ),
+    (
+        "arch/x86_64/processor.rs",
+        include_str!("../../../library/core/src/arch/x86_64/processor.rs"),
+    ),
+    (
+        "arch/x86_64/rearrange.rs",
+        include_str!("../../../library/core/src/arch/x86_64/rearrange.rs"),
+    ),
+    (
+        "arch/x86_64/scalar_bits.rs",
+        include_str!("../../../library/core/src/arch/x86_64/scalar_bits.rs"),
+    ),
+    (
+        "arch/x86_64/shuffle.rs",
+        include_str!("../../../library/core/src/arch/x86_64/shuffle.rs"),
+    ),
+    (
+        "arch/x86_64/strings.rs",
+        include_str!("../../../library/core/src/arch/x86_64/strings.rs"),
+    ),
+    (
+        "arch/x86_64/vectors.rs",
+        include_str!("../../../library/core/src/arch/x86_64/vectors.rs"),
     ),
     (
         "char/case.rs",
@@ -430,6 +650,10 @@ const CORE_FILES: &[(&str, &str)] = &[
     ),
     ("char.rs", include_str!("../../../library/core/src/char.rs")),
     ("ffi.rs", include_str!("../../../library/core/src/ffi.rs")),
+    (
+        "ffi/va_list.rs",
+        include_str!("../../../library/core/src/ffi/va_list.rs"),
+    ),
     ("str.rs", include_str!("../../../library/core/src/str.rs")),
     (
         "unicode.rs",
@@ -476,6 +700,18 @@ const CORE_FILES: &[(&str, &str)] = &[
     ("io.rs", include_str!("../../../library/core/src/io.rs")),
     ("iter.rs", include_str!("../../../library/core/src/iter.rs")),
     ("mem.rs", include_str!("../../../library/core/src/mem.rs")),
+    (
+        "mem/drop_guard.rs",
+        include_str!("../../../library/core/src/mem/drop_guard.rs"),
+    ),
+    (
+        "range.rs",
+        include_str!("../../../library/core/src/range.rs"),
+    ),
+    (
+        "num/strict.rs",
+        include_str!("../../../library/core/src/num/strict.rs"),
+    ),
     ("net.rs", include_str!("../../../library/core/src/net.rs")),
     ("num.rs", include_str!("../../../library/core/src/num.rs")),
     ("ops.rs", include_str!("../../../library/core/src/ops.rs")),
@@ -593,6 +829,7 @@ impl SourceDb {
             by_path: self.by_path.clone(),
             next_include_offset: self.next_include_offset,
             crate_output_overrides: self.crate_output_overrides.clone(),
+            native_macro_host: self.native_macro_host,
             compilation_dirs: self.compilation_dirs.clone(),
             proc_macros: self.proc_macros.clone(),
             metadata_proc_macros: self.metadata_proc_macros,
@@ -624,6 +861,7 @@ impl SourceDb {
             by_path,
             next_include_offset,
             crate_output_overrides: Default::default(),
+            native_macro_host: None,
             compilation_dirs: Default::default(),
             proc_macros: Default::default(),
             metadata_proc_macros: false,
@@ -745,6 +983,16 @@ impl SourceDb {
         self.crate_output_overrides.contains(&root)
     }
 
+    /// Allows macro entry attributes on free functions at this crate's root.
+    /// The native host driver validates and registers the expanded exports.
+    pub fn set_native_macro_host(&mut self, root: FileId) {
+        self.native_macro_host = Some(root);
+    }
+
+    pub(crate) fn is_native_macro_host(&self, root: FileId) -> bool {
+        self.native_macro_host == Some(root)
+    }
+
     /// Sets a physical root's compilation inputs before lowering its source
     /// graph. Embedded libraries keep their own configuration and cannot be
     /// changed through a user crate's inputs.
@@ -814,10 +1062,10 @@ impl SourceDb {
         id
     }
 
-    /// Adds the items a macro call in item position in `file` expanded
-    /// to, as a file of their own.
-    pub(crate) fn add_expansion(&mut self, parse: flux_syntax::Parse, file: FileId) -> FileId {
+    /// Adds a synthetic expansion in the caller's source coordinates.
+    pub(crate) fn add_expansion(&mut self, parse: Parse, caller: FileId) -> FileId {
         let id = FileId(self.files.len() as u32);
+        let file = self.real_file(caller);
         let path = self.file(file).path.clone();
         self.files.push(Arc::new(SourceFile {
             diagnostic_text: None,

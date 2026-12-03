@@ -24,6 +24,7 @@ use flux_hir::{
     Const, ConstId, Function, FunctionId, Generics, Impl, ItemTree, Struct, StructId, Trait,
 };
 use flux_intern::Symbol;
+use flux_syntax::TextRange;
 
 pub use metadata::Metadata;
 pub use traits::{Predicate, Projection, TraitRef, TraitSig};
@@ -32,6 +33,18 @@ pub use ty::{
     FnProjection, FnPtrRegions, FnRegion, FnSigTy, GenericArgs, InferVar, IntTy, Mutability,
     OpaqueTy, ParamTy, Ty, TyKind, subst_list, symbol_list,
 };
+
+/// A Send/Sync obligation that can depend on inferred coroutine storage.
+#[derive(Debug, Clone)]
+pub struct DeferredAutoTrait {
+    pub predicate: Predicate,
+    /// The originating body bound, or `None` for a trait return contract.
+    pub root: Option<Predicate>,
+    pub range: TextRange,
+    pub caller_bounds: Box<[Predicate]>,
+    pub caller_projections: Box<[Projection]>,
+    pub unsized_params: Box<[bool]>,
+}
 
 /// The types of the anonymous constants of const generic arguments.
 pub type ArgTys = rustc_hash::FxHashMap<ConstId, Ty>;
@@ -59,6 +72,31 @@ pub fn fn_trait(items: &ItemTree, kind: ClosureKind) -> Option<flux_hir::TraitId
         ClosureKind::FnOnce => "fn_once",
     };
     items.lang_traits.get(&Symbol::intern(lang)).copied()
+}
+
+/// The kind of an async call trait, if this is one of core's three traits.
+pub fn async_fn_trait_kind(items: &ItemTree, t: flux_hir::TraitId) -> Option<ClosureKind> {
+    match items.traits[t].lang?.as_str() {
+        "async_fn" => Some(ClosureKind::Fn),
+        "async_fn_mut" => Some(ClosureKind::FnMut),
+        "async_fn_once" => Some(ClosureKind::FnOnce),
+        _ => None,
+    }
+}
+
+/// The async call trait that uses this receiver kind.
+pub fn async_fn_trait(items: &ItemTree, kind: ClosureKind) -> Option<flux_hir::TraitId> {
+    let lang = match kind {
+        ClosureKind::Fn => "async_fn",
+        ClosureKind::FnMut => "async_fn_mut",
+        ClosureKind::FnOnce => "async_fn_once",
+    };
+    items.lang_traits.get(&Symbol::intern(lang)).copied()
+}
+
+/// Whether the trait uses a parenthesized argument list with a callable binder.
+pub fn is_call_trait(items: &ItemTree, trait_: flux_hir::TraitId) -> bool {
+    fn_trait_kind(items, trait_).is_some() || async_fn_trait_kind(items, trait_).is_some()
 }
 
 /// A function's resolved signature. A generic function's mentions its
@@ -148,6 +186,8 @@ pub struct Signatures {
     /// Checked suspension-live storage templates, indexed by closure owner.
     /// Missing differs from a checked future with no saved locals.
     pub coroutine_witnesses: rustc_hash::FxHashMap<ty::ClosureId, ty::GenericArgs>,
+    /// Trait return contracts waiting for their impl method's hidden type.
+    pub pending_impl_return_auto_traits: Vec<(FunctionId, DeferredAutoTrait)>,
     /// Local inference still requires MIR-backed Send/Sync proofs. This state
     /// must be cleared by proof fulfillment before exporting an interface.
     pub pending_auto_trait_proofs: bool,
@@ -183,11 +223,14 @@ pub struct OpaqueSig {
     pub projections: Box<[Projection]>,
 }
 
-/// The traits of `core` that `flux_solve::field_types` needs to know,
-/// recorded by lang item so projection normalization does not guess by name.
+/// Language items used by type, storage, and code generation queries.
 #[derive(Debug, Clone, Default)]
 pub struct Builtins {
     pub sized: Option<flux_hir::TraitId>,
+    /// Storage with no validity requirement on the payload.
+    pub maybe_uninit: Option<StructId>,
+    /// Native variadic argument state.
+    pub va_list: Option<StructId>,
     /// Traits that can have compiler-provided structural implementations.
     pub auto_traits: Vec<flux_hir::TraitId>,
 }
@@ -196,6 +239,11 @@ impl Builtins {
     pub fn of(items: &ItemTree) -> Builtins {
         Builtins {
             sized: items.lang_traits.get(&flux_intern::sym::sized).copied(),
+            maybe_uninit: items
+                .lang_enums
+                .get(&Symbol::intern("maybe_uninit"))
+                .copied(),
+            va_list: items.lang_enums.get(&Symbol::intern("va_list")).copied(),
             auto_traits: ["send", "sync", "unpin", "unwind_safe", "ref_unwind_safe"]
                 .into_iter()
                 .filter_map(|name| items.lang_traits.get(&Symbol::intern(name)).copied())
@@ -240,6 +288,7 @@ impl Signatures {
             opaques: self.opaques.clone(),
             hidden: self.hidden.clone(),
             coroutine_witnesses: self.coroutine_witnesses.clone(),
+            pending_impl_return_auto_traits: self.pending_impl_return_auto_traits.clone(),
             pending_auto_trait_proofs: self.pending_auto_trait_proofs,
             trait_defaults: self.trait_defaults.clone(),
             impl_index: Default::default(),

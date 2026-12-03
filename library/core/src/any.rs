@@ -135,6 +135,11 @@ pub fn type_name<T: ?Sized>() -> &'static str {
     crate::intrinsics::type_name::<T>()
 }
 
+/// Describes the static type of the borrowed value.
+pub fn type_name_of_val<T: ?Sized>(_: &T) -> &'static str {
+    type_name::<T>()
+}
+
 impl crate::fmt::Debug for dyn Any {
     fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
         f.write_str("Any { .. }")

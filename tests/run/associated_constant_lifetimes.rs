@@ -47,9 +47,18 @@ impl Layout for u32 {
     const METADATA: Metadata<u32> = Metadata(43);
 }
 
+trait DefaultText {
+    const TEXT: Self;
+}
+
+impl DefaultText for &str {
+    const TEXT: Self = "flux";
+}
+
 fn main() {
     let value = 42;
     assert_eq!(*qualified::<(), _>(&value), 42);
     assert_eq!(*abbreviated::<(), _>(&value), 42);
     assert_eq!(<&u32 as Layout>::METADATA.0, 43);
+    assert_eq!(<&str as DefaultText>::TEXT, "flux");
 }

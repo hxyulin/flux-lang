@@ -5,6 +5,8 @@ use crate::string::String;
 use crate::vec::Vec;
 use core::borrow::Borrow;
 
+pub use core::slice::*;
+
 impl<T> [T] {
     /// Sorts stably while evaluating each element's key at most once.
     pub fn sort_by_cached_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {

@@ -1,4 +1,4 @@
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom};
 
 struct Stream {
     data: Vec<u8>,
@@ -56,7 +56,18 @@ fn exact<R: Read + Seek>(reader: &mut R) -> [u8; 3] {
     reader.read_exact(&mut bytes).unwrap();
     bytes
 }
+
+fn move_relative<S: Seek>(stream: &mut S, offset: i64) -> io::Result<()> {
+    stream.seek_relative(offset)
+}
+
 fn main() {
+    let mut buffered = BufReader::with_capacity(4, Cursor::new(b"abcdef"));
+    buffered.read_exact(&mut [0]).unwrap();
+    move_relative(&mut &mut buffered, 1).unwrap();
+    assert_eq!(buffered.buffer(), b"cd");
+    assert_eq!(buffered.stream_position().unwrap(), 2);
+
     let mut stream = Stream {
         data: b"abcdef".to_vec(),
         position: 0,
@@ -69,6 +80,8 @@ fn main() {
     stream.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"abcd");
     assert_eq!(stream.stream_position().unwrap(), 4);
+    move_relative(&mut stream, -1).unwrap();
+    assert_eq!(stream.stream_position().unwrap(), 3);
     assert_eq!(exact(&mut &mut stream), *b"bcd");
     assert_eq!(stream.seek(SeekFrom::End(-1)).unwrap(), 5);
     let mut tail = vec![0];

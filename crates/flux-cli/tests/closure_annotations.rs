@@ -1,4 +1,4 @@
-//! Named closure-parameter lifetimes retain their signature regions.
+//! Named closure annotation lifetimes retain their signature regions.
 mod support;
 
 use std::path::Path;
@@ -33,6 +33,21 @@ fn named_closure_parameters_match_rustc() {
         (
             "outer_local",
             "fn f<'a>(_:&'a str){let identity=|value:&'a str|value;let local=String::from(\"short\");identity(&local);}fn main(){}",
+            false,
+        ),
+        (
+            "named_return",
+            include_str!("../../../tests/run/closure_return_regions.rs"),
+            true,
+        ),
+        (
+            "named_return_cannot_escape",
+            "fn leak<'a>(_: &'a u8) -> &'static u8 { let pick = || -> &'a u8 { &1 }; pick() } fn main() {}",
+            false,
+        ),
+        (
+            "return_cannot_extend_capture",
+            "fn leak<'a>(x: &'a u8) -> &'static u8 { let pick = || -> &'static u8 { x }; pick() } fn main() {}",
             false,
         ),
         (

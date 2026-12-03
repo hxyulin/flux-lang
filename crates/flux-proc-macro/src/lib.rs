@@ -1,29 +1,111 @@
 //! Token trees and the process protocol used by Flux's procedural macro host.
 //!
 //! This bootstrap API supports token construction and traversal, byte-range spans,
-//! and a bounded binary process protocol. Spans use the invocation's root
-//! context; mixed-site contexts panic explicitly when requested. Identifiers
-//! use Unicode XID classes and NFC normalization, as Rust does.
+//! and a bounded binary process protocol. Spans retain their resolution
+//! contexts. Identifiers use Unicode XID classes and NFC normalization.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 mod unicode;
 mod unicode_data;
 
 std::thread_local! {
-    static HOST_AVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SPAN_SOURCE: std::cell::RefCell<Option<SpanSource>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct SpanSource {
+    path: PathBuf,
+    snapshot: PathBuf,
+    text: std::cell::OnceCell<Option<String>>,
+    range_base: u32,
+    call: Span,
+    mixed_context: u32,
+}
+
+fn span_source<T>(read: impl FnOnce(&SpanSource) -> T) -> Option<T> {
+    SPAN_SOURCE.with(|source| source.borrow().as_ref().map(read))
 }
 
 /// Whether the current thread is executing a Flux procedural macro host.
 pub fn is_available() -> bool {
-    HOST_AVAILABLE.with(|available| available.get())
+    SPAN_SOURCE.with(|source| source.borrow().is_some())
 }
 
-/// Enters the invocation context on the host runner's thread.
+/// Runs requests in order so exports from a crate can share process state.
 #[doc(hidden)]
-pub fn __flux_enter_host() {
-    HOST_AVAILABLE.with(|available| available.set(true));
+pub fn __flux_serve(
+    expand: impl Fn(&str, TokenStream, TokenStream) -> Result<TokenStream, String>,
+) -> Result<(), String> {
+    use std::io::Read;
+
+    let directory = std::env::args_os()
+        .nth(1)
+        .ok_or("expected a macro exchange directory")?;
+    let directory = PathBuf::from(directory);
+    let mut input = std::io::stdin();
+    let mut signal = [0];
+    while input.read(&mut signal).map_err(|error| error.to_string())? != 0 {
+        serve_request(&directory, &expand)?;
+        std::fs::write(directory.join("ready"), b"").map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn serve_request(
+    directory: &Path,
+    expand: &impl Fn(&str, TokenStream, TokenStream) -> Result<TokenStream, String>,
+) -> Result<(), String> {
+    let request =
+        std::fs::read_to_string(directory.join("request")).map_err(|error| error.to_string())?;
+    let mut fields = request.lines();
+    let name = fields.next().ok_or("missing macro name")?;
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or("invalid span coordinates")
+    };
+    let range_base = number()?;
+    let start = number()?;
+    let end = number()?;
+    let mixed_context = number()?;
+    let path = read_source_path(&directory.join("source-path"))?;
+    let read_tokens = |file| {
+        let bytes = std::fs::read(directory.join(file)).map_err(|error| error.to_string())?;
+        TokenStream::from_wire(&bytes).map_err(|error| error.to_string())
+    };
+    let attributes = read_tokens("attribute")?;
+    let input = read_tokens("input")?;
+    let source = SpanSource {
+        path,
+        snapshot: directory.join("source"),
+        text: std::cell::OnceCell::new(),
+        range_base,
+        call: Span::new(start, end),
+        mixed_context,
+    };
+    SPAN_SOURCE.with(|previous| previous.replace(Some(source)));
+    let output = expand(name, attributes, input);
+    SPAN_SOURCE.with(|previous| previous.replace(None));
+    std::fs::write(directory.join("output"), output?.to_wire()).map_err(|error| error.to_string())
+}
+
+fn read_source_path(path: &Path) -> Result<PathBuf, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes)
+            .map(PathBuf::from)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// A source byte range carried through macro expansion.
@@ -31,16 +113,31 @@ pub fn __flux_enter_host() {
 pub struct Span {
     start: u32,
     end: u32,
+    context: u32,
 }
 impl Span {
     pub fn new(start: u32, end: u32) -> Self {
-        Self { start, end }
+        Self::with_context(start, end, 0)
+    }
+    #[doc(hidden)]
+    pub fn with_context(start: u32, end: u32, context: u32) -> Self {
+        Self {
+            start,
+            end,
+            context,
+        }
+    }
+    #[doc(hidden)]
+    pub fn context(self) -> u32 {
+        self.context
     }
     pub fn call_site() -> Self {
         Self::default()
     }
     pub fn mixed_site() -> Self {
-        panic!("mixed-site procedural macro spans are not supported yet")
+        let context = span_source(|source| source.mixed_context)
+            .expect("a procedural macro host is required");
+        Self::with_context(0, 0, context)
     }
     /// The byte offset used by Flux's token protocol.
     pub fn byte_start(self) -> u32 {
@@ -52,29 +149,72 @@ impl Span {
     }
     /// An empty span immediately before this span.
     pub fn start(&self) -> Self {
-        Self::new(self.start, self.start)
+        let span = self.source_span();
+        Self::with_context(span.start, span.start, self.context)
     }
     /// An empty span immediately after this span.
     pub fn end(&self) -> Self {
-        Self::new(self.end, self.end)
+        let span = self.source_span();
+        Self::with_context(span.end, span.end, self.context)
+    }
+    /// The one-based line where this span starts.
+    pub fn line(&self) -> usize {
+        self.before_start(|before| before.bytes().filter(|&byte| byte == b'\n').count() + 1)
+            .unwrap_or(1)
+    }
+    /// The one-based column where this span starts, in Unicode scalar values.
+    pub fn column(&self) -> usize {
+        self.before_start(|before| before.rsplit('\n').next().unwrap_or("").chars().count() + 1)
+            .unwrap_or(1)
+    }
+    /// The display path of the source file.
+    pub fn file(&self) -> String {
+        span_source(|source| source.path.display().to_string())
+            .unwrap_or_else(|| "<unknown>".into())
+    }
+    /// The actual path of the source file, when the span has a local source.
+    pub fn local_file(&self) -> Option<PathBuf> {
+        span_source(|source| source.path.clone())
+    }
+    fn source_span(&self) -> Self {
+        if self.start == 0 && self.end == 0 {
+            return span_source(|source| source.call).unwrap_or(*self);
+        }
+        *self
+    }
+    fn before_start<T>(&self, read: impl FnOnce(&str) -> T) -> Option<T> {
+        let start = self.source_span().start;
+        span_source(|source| {
+            let offset = start.checked_sub(source.range_base)? as usize;
+            source
+                .text
+                .get_or_init(|| std::fs::read_to_string(&source.snapshot).ok())
+                .as_ref()?
+                .get(..offset)
+                .map(read)
+        })
+        .flatten()
     }
     pub fn join(self, other: Self) -> Option<Self> {
-        Some(Self::new(
+        if self.context != other.context {
+            return None;
+        }
+        Some(Self::with_context(
             self.start.min(other.start),
             self.end.max(other.end),
+            self.context,
         ))
     }
     /// Source text is unavailable in the byte-range-only wire protocol.
     pub fn source_text(&self) -> Option<String> {
         None
     }
-    /// Retains this location with the other's resolution context. Every span
-    /// accepted by the native host has the invocation's root context.
-    pub fn resolved_at(self, _: Self) -> Self {
-        self
+    /// Retains this location with the other's resolution context.
+    pub fn resolved_at(self, other: Self) -> Self {
+        Self::with_context(self.start, self.end, other.context)
     }
     pub fn located_at(self, other: Self) -> Self {
-        other
+        Self::with_context(other.start, other.end, self.context)
     }
 }
 /// Delimiters surrounding a token group.
@@ -116,14 +256,22 @@ impl Group {
         self.span
     }
     pub fn span_open(&self) -> Span {
-        if self.span == Span::call_site() {
+        if self.span.end == 0 {
             self.span
         } else {
-            Span::new(self.span.start, self.span.start.saturating_add(1))
+            Span::with_context(
+                self.span.start,
+                self.span.start.saturating_add(1),
+                self.span.context,
+            )
         }
     }
     pub fn span_close(&self) -> Span {
-        Span::new(self.span.end.saturating_sub(1), self.span.end)
+        Span::with_context(
+            self.span.end.saturating_sub(1),
+            self.span.end,
+            self.span.context,
+        )
     }
     pub fn set_span(&mut self, span: Span) {
         self.span = span;
@@ -196,6 +344,16 @@ impl Punct {
     }
     pub fn set_span(&mut self, span: Span) {
         self.span = span;
+    }
+}
+impl PartialEq<char> for Punct {
+    fn eq(&self, other: &char) -> bool {
+        self.ch == *other
+    }
+}
+impl PartialEq<Punct> for char {
+    fn eq(&self, other: &Punct) -> bool {
+        *self == other.ch
     }
 }
 /// A literal's spelling and source range.
@@ -879,15 +1037,24 @@ impl Lexer<'_> {
 impl TokenStream {
     /// Encodes token trees without losing spans, invisible groups, or joint punctuation.
     pub fn to_wire(&self) -> Vec<u8> {
+        fn has_context(stream: &TokenStream) -> bool {
+            stream.0.iter().any(|token| {
+                token.span().context != 0
+                    || matches!(token, TokenTree::Group(group) if has_context(&group.stream))
+            })
+        }
         fn number(out: &mut Vec<u8>, n: u32) {
             out.extend(n.to_le_bytes());
         }
-        fn stream(value: &TokenStream, out: &mut Vec<u8>) {
+        fn stream(value: &TokenStream, out: &mut Vec<u8>, contexts: bool) {
             number(out, value.0.len() as u32);
             for token in &value.0 {
                 let span = token.span();
                 number(out, span.start);
                 number(out, span.end);
+                if contexts {
+                    number(out, span.context);
+                }
                 match token {
                     TokenTree::Group(g) => {
                         out.push(match g.delimiter {
@@ -896,7 +1063,7 @@ impl TokenStream {
                             Delimiter::Bracket => 2,
                             Delimiter::None => 3,
                         });
-                        stream(&g.stream, out);
+                        stream(&g.stream, out, contexts);
                     }
                     TokenTree::Ident(i) => {
                         out.push(4);
@@ -916,20 +1083,24 @@ impl TokenStream {
                 }
             }
         }
-        let mut out = b"FPM1".to_vec();
-        stream(self, &mut out);
+        let contexts = has_context(self);
+        let mut out = if contexts { b"FPM2" } else { b"FPM1" }.to_vec();
+        stream(self, &mut out, contexts);
         out
     }
     /// Decodes a bounded, versioned token message.
     pub fn from_wire(bytes: &[u8]) -> Result<Self, LexError> {
-        struct Reader<'a>(&'a [u8]);
+        struct Reader<'a> {
+            remaining: &'a [u8],
+            contexts: bool,
+        }
         impl Reader<'_> {
             fn take(&mut self, n: usize) -> Result<&[u8], LexError> {
-                if n > self.0.len() {
+                if n > self.remaining.len() {
                     return Err(LexError);
                 }
-                let (a, b) = self.0.split_at(n);
-                self.0 = b;
+                let (a, b) = self.remaining.split_at(n);
+                self.remaining = b;
                 Ok(a)
             }
             fn byte(&mut self) -> Result<u8, LexError> {
@@ -949,7 +1120,7 @@ impl TokenStream {
                     return Err(LexError);
                 }
                 let n = self.number()? as usize;
-                if n > self.0.len() / 9 {
+                if n > self.remaining.len() / (9 + usize::from(self.contexts) * 4) {
                     return Err(LexError);
                 }
                 let mut out = TokenStream::new();
@@ -959,7 +1130,8 @@ impl TokenStream {
                     if start > end {
                         return Err(LexError);
                     }
-                    let span = Span::new(start, end);
+                    let context = if self.contexts { self.number()? } else { 0 };
+                    let span = Span::with_context(start, end, context);
                     let tag = self.byte()?;
                     let token = match tag {
                         0..=3 => TokenTree::Group(Group {
@@ -1002,12 +1174,20 @@ impl TokenStream {
                 Ok(out)
             }
         }
-        if bytes.len() > 64 * 1024 * 1024 || !bytes.starts_with(b"FPM1") {
+        if bytes.len() > 64 * 1024 * 1024 {
             return Err(LexError);
         }
-        let mut reader = Reader(&bytes[4..]);
+        let contexts = match bytes.get(..4) {
+            Some(b"FPM1") => false,
+            Some(b"FPM2") => true,
+            _ => return Err(LexError),
+        };
+        let mut reader = Reader {
+            remaining: &bytes[4..],
+            contexts,
+        };
         let stream = reader.stream(0)?;
-        if !reader.0.is_empty() {
+        if !reader.remaining.is_empty() {
             return Err(LexError);
         }
         Ok(stream)

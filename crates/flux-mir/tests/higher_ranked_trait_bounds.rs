@@ -12,6 +12,16 @@ fn higher_ranked_trait_bounds_match_rustc() {
         "impl Deref for Data<'static, 'static>",
     );
     for (name, source, valid) in [
+        (
+            "universal_family_equality",
+            include_str!("../../../tests/run/higher_ranked_family_equality.rs"),
+            true,
+        ),
+        (
+            "universal_family_wrong_value",
+            "trait G{type Out<'a>;}struct S;impl G for S{type Out<'a>=u64;}fn require<T:for<'b> G<Out<'b>=u32>>(){}fn main(){require::<S>();}",
+            false,
+        ),
         ("projected_receiver", projection, true),
         ("static_projected_receiver", &restricted_projection, false),
         (

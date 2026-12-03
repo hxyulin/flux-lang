@@ -1,8 +1,7 @@
 //! Slice Arc ownership bounds; rejected inputs are compile-only.
-#[path = "../../../tests/support/cases.rs"]
-#[allow(dead_code, reason = "oracle uses case selection only")]
-mod case_filter;
+mod support;
 use std::process::Command;
+use support::cases as case_filter;
 
 #[test]
 fn slice_ownership_bounds() {
@@ -117,7 +116,7 @@ fn erased_layout_contract_and_overflow() {
     // Inspect a test-only library module. Production code and allocator calls
     // remain unchanged; embedded-library identity, paths and abort spelling adapt.
     // This ordinary test module must not claim the trusted alloc lang item.
-    let library = include_str!("../../../library/alloc/src/sync.rs")
+    let library = support::stable_drop_impls(include_str!("../../../library/alloc/src/sync.rs"))
         .replace("mod box_conversion;", "")
         .replace("#[lang = \"arc\"]\n", "")
         .replace("use crate::alloc::", "use std::alloc::")

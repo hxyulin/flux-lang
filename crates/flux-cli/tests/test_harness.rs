@@ -24,8 +24,9 @@ fn native_test_discovery_filters_and_failures() {
     let source = r#"
 fn main(){panic!("original main must not run");}
 #[cfg(test)] mod private {
- #[test] fn ordinary(){println!("captured-parent");std::thread::spawn(||println!("captured-child")).join().unwrap();assert_eq!(2+2,4);}
- #[test] #[should_panic(expected="needle")] fn expected(){panic!("a needle");}
+ use std::prelude::rust_2024::test as case;
+ #[case] fn ordinary(){println!("captured-parent");std::thread::spawn(||println!("captured-child")).join().unwrap();assert_eq!(2+2,4);}
+ #[std::prelude::v1::test] #[should_panic(expected="needle")] fn expected(){panic!("a needle");}
  #[test] #[ignore="negative control"] fn ignored(){panic!("failure");}
  #[test] fn result()->Result<(), &'static str>{Ok(())}
  macro_rules! generate{()=>{#[test] fn expanded(){}}} generate!();

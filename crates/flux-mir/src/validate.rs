@@ -9,9 +9,11 @@
 //! code generation does over every instance it compiles, and the MIR
 //! corpus test over every file of a corpus that builds.
 
-use flux_hir::ItemTree;
+use flux_hir::{Generics, ItemTree};
+use flux_solve::traits::RigidSolver;
 use flux_ty::traits::Projection;
 use flux_ty::{ClosureOwner, Signatures, Ty, TyKind};
+use std::cell::LazyCell;
 
 use crate::{
     AggregateKind, BinOp, Body, FileMir, Operand, Place, Rvalue, StatementKind, TerminatorKind,
@@ -25,10 +27,21 @@ pub fn validate(
     env: &[Projection],
     body: &Body,
 ) -> Vec<String> {
+    validate_body(items, sigs, env, body, |_, _| false)
+}
+
+fn validate_body(
+    items: &ItemTree,
+    sigs: &Signatures,
+    env: &[Projection],
+    body: &Body,
+    caller_equal: impl Fn(Ty, Ty) -> bool,
+) -> Vec<String> {
     let mut v = Validator {
         items,
         sigs,
         env,
+        caller_equal: &caller_equal,
         body,
         errors: Vec::new(),
     };
@@ -110,30 +123,65 @@ pub(crate) fn validate_in(
     closure: bool,
     body: &Body,
 ) -> Vec<String> {
-    let (env, name) = match owner {
-        ClosureOwner::Function(f) => (
-            flux_solve::traits::projections_of(items, sigs, f),
-            items.function_path(&items.functions[f]),
-        ),
-        ClosureOwner::Const(c) if closure => (
-            flux_solve::traits::owner_projections(items, sigs, items.consts[c].owner),
-            items.const_name(c),
-        ),
-        ClosureOwner::Const(c) => (Vec::new(), items.const_name(c)),
+    let name = match owner {
+        ClosureOwner::Function(f) => items.function_path(&items.functions[f]),
+        ClosureOwner::Const(c) => items.const_name(c),
     };
     let what = if closure {
         format!("a closure in {name}")
     } else {
         name
     };
-    let found = validate(items, sigs, &env, body);
+    let found = validate_owner_body(items, sigs, owner, body);
     found.into_iter().map(|e| format!("{what}: {e}")).collect()
+}
+
+pub(crate) fn validate_owner_body(
+    items: &ItemTree,
+    sigs: &Signatures,
+    owner: ClosureOwner,
+    body: &Body,
+) -> Vec<String> {
+    use flux_solve::traits::{elaborate, owner_predicates, owner_projections};
+    let projections = match owner {
+        ClosureOwner::Function(f) => flux_solve::traits::projections_of(items, sigs, f),
+        ClosureOwner::Const(c) => owner_projections(items, sigs, items.consts[c].owner),
+    };
+    let (predicates, unsized_params) = match owner {
+        ClosureOwner::Function(f) => {
+            let data = &items.functions[f];
+            (
+                flux_solve::traits::predicates_of(items, sigs, f),
+                flux_solve::unsized_params(items, data.owner, &data.generics),
+            )
+        }
+        ClosureOwner::Const(c) => {
+            let owner = items.consts[c].owner;
+            (
+                owner_predicates(items, sigs, owner),
+                flux_solve::unsized_params(items, owner, &Generics::default()),
+            )
+        }
+    };
+    let memberships = elaborate(sigs, &predicates);
+    let proof = LazyCell::new(|| {
+        RigidSolver::new(items, sigs, &memberships, &projections, &unsized_params)
+    });
+    validate_body(items, sigs, &projections, body, |expected, actual| {
+        if !expected.has_aliases_or_opaques() && !actual.has_aliases_or_opaques() {
+            return false;
+        }
+        let expected = proof.normalize_revealed(expected);
+        let actual = proof.normalize_revealed(actual);
+        expected == actual || flux_solve::fn_regions::same_mir_shape(items, expected, actual)
+    })
 }
 
 struct Validator<'a> {
     items: &'a ItemTree,
     sigs: &'a Signatures,
     env: &'a [Projection],
+    caller_equal: &'a dyn Fn(Ty, Ty) -> bool,
     body: &'a Body,
     errors: Vec<String>,
 }
@@ -168,6 +216,7 @@ impl Validator<'_> {
             || flux_solve::fn_regions::same_type_with_empty_callable_recipes(
                 self.items, expected, actual,
             )
+            || (self.caller_equal)(expected, actual)
     }
 
     fn check(&mut self, expected: Ty, actual: Ty, what: impl FnOnce() -> String) {
@@ -341,8 +390,7 @@ impl Validator<'_> {
                     {
                         Some((a, b))
                     }
-                    _ => flux_solve::box_pointee(from)
-                        .zip(flux_solve::box_pointee(to))
+                    _ => flux_solve::box_unsize_pointees(from, to)
                         .or_else(|| {
                             flux_ty::shared_pointee(self.items, from)
                                 .zip(flux_ty::shared_pointee(self.items, to))

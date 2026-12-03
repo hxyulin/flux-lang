@@ -58,6 +58,29 @@ fn accepts(name: &str, source: &str) {
 }
 
 #[test]
+fn copy_uses_the_selected_field_projection() {
+    accepts(
+        "copy_shared_projected_field",
+        include_str!("../../../tests/run/copy_projected_field.rs"),
+    );
+    rejects(
+        "copy_mutable_projected_field",
+        r#"
+        trait Referent<'a> { type View; }
+        struct Mutable;
+        impl<'a> Referent<'a> for Mutable { type View = &'a mut u32; }
+        struct Wrapper<'a, T: Referent<'a>>(T::View);
+        impl<'a> Clone for Wrapper<'a, Mutable> {
+            fn clone(&self) -> Self { panic!() }
+        }
+        impl<'a> Copy for Wrapper<'a, Mutable> {}
+        "#,
+        "E0204",
+        "the trait `Copy` cannot be implemented for this type",
+    );
+}
+
+#[test]
 fn type_alias_bounds_find_inherited_associated_types() {
     accepts(
         "inherited_type_alias_bound",

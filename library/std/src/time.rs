@@ -1,13 +1,13 @@
 //! Monotonic and system clocks on supported Unix targets.
-use core::ops::{Add, Sub};
+use core::ops::{Add, AddAssign, Sub, SubAssign};
 pub use core::time::{Duration, TryFromFloatSecsError};
 
 const NANOS_PER_SEC: u32 = 1_000_000_000;
 
 #[repr(C)]
-struct Timespec {
-    secs: i64,
-    nanos: i64,
+pub(crate) struct Timespec {
+    pub(crate) secs: i64,
+    pub(crate) nanos: i64,
 }
 unsafe extern "C" {
     fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
@@ -113,6 +113,12 @@ impl Sub<Duration> for Instant {
             .expect("overflow when subtracting duration from instant")
     }
 }
+impl AddAssign<Duration> for Instant {
+    fn add_assign(&mut self, rhs: Duration) { *self = *self + rhs; }
+}
+impl SubAssign<Duration> for Instant {
+    fn sub_assign(&mut self, rhs: Duration) { *self = *self - rhs; }
+}
 impl Sub for Instant {
     type Output = Duration;
     fn sub(self, rhs: Self) -> Duration {
@@ -144,6 +150,13 @@ impl core::fmt::Display for SystemTimeError {
 impl core::error::Error for SystemTimeError {}
 impl SystemTime {
     pub const UNIX_EPOCH: Self = UNIX_EPOCH;
+    pub(crate) fn to_timespec(self) -> Timespec {
+        Timespec {
+            secs: self.secs,
+            nanos: self.nanos as i64,
+        }
+    }
+
     pub fn now() -> Self {
         let mut time = Timespec { secs: 0, nanos: 0 };
         // SAFETY: CLOCK_REALTIME is zero on admitted Unix platforms; the

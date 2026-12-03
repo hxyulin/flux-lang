@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 const META_MAGIC: &[u8; 8] = b"FLUXMETA";
-const VERSION: u32 = 23;
+const VERSION: u32 = 38;
 const MAX_METADATA: usize = 512 * 1024 * 1024;
 
 /// Computes a SHA-256 content identity compatible with HIR's source digests.

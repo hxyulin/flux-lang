@@ -14,16 +14,15 @@ fn collection_panic_invariants() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let directory = repo.join(format!("out/serde-collection-panic/{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    // This host proof runs the production node/heap bodies with Rust's allocator
-    // and unwinding. Removing only the trusted may_dangle marker makes the copy
-    // compile on stable; drop-check admission is covered separately by Flux.
+    // The host probe uses stable drop checking and the default hasher's length
+    // encoding. The native and contract comparisons cover the production APIs.
     let list =
         std::fs::read_to_string(repo.join("library/alloc/src/collections/linked_list.rs")).unwrap();
     assert_eq!(list.matches("#[may_dangle]").count(), 1);
-    let marker = list.find("#[may_dangle]").unwrap();
-    let header = list[..marker].rfind("unsafe impl").unwrap();
-    let mut list = list.replace("#[may_dangle]", "");
-    list.replace_range(header..header + "unsafe ".len(), "");
+    let list = support::stable_drop_impls(&list).replace(
+        "state.write_length_prefix(self.len)",
+        "state.write_usize(self.len)",
+    );
     std::fs::write(directory.join("linked_list.rs"), list).unwrap();
     std::fs::copy(
         repo.join("library/alloc/src/collections/binary_heap.rs"),

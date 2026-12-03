@@ -26,6 +26,11 @@ macro_rules! socket_owner {
                     file: self.file.try_clone()?,
                 })
             }
+
+            /// Reads and clears the socket's pending error.
+            pub fn take_error(&self) -> crate::io::Result<Option<crate::io::Error>> {
+                crate::net::native::take_error(crate::os::fd::AsRawFd::as_raw_fd(self))
+            }
         }
         impl crate::os::fd::AsRawFd for $name {
             fn as_raw_fd(&self) -> i32 {
@@ -74,3 +79,4 @@ pub(crate) mod unix;
 mod native;
 #[path = "net/ip.rs"]
 mod ip;
+pub use ip::Incoming;

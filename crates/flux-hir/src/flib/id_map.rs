@@ -7,8 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::identity::ITEM_KINDS;
 use super::{Error, IdKind};
 
-pub(super) const SLOT_SHIFT: u32 = 24;
-pub(super) const SLOT_SIZE: u32 = 1 << SLOT_SHIFT;
+const DEFAULT_SLOT_SHIFT: u32 = 24;
 
 #[derive(Debug, Clone)]
 enum DecodeRow {
@@ -88,6 +87,7 @@ pub struct IdMap {
     entries: FxHashMap<(IdKind, u32), u32>,
     // Independent section and MIR chunk readers share these immutable rows.
     compact: Option<Arc<CompactMappings>>,
+    extra_slot_bits: u32,
     strict: bool,
     owned: FxHashSet<(IdKind, u32)>,
     source_ranges: Vec<(u32, u32, u32)>,
@@ -99,6 +99,27 @@ impl IdMap {
             strict: true,
             ..Self::default()
         }
+    }
+
+    /// Creates a strict map for an artifact's ordered dependency list.
+    ///
+    /// Slot zero belongs to the artifact. The first eight slot bits preserve the encoding
+    /// of smaller artifacts. Larger lists use the additional bits they need.
+    pub fn for_dependencies(dependencies: usize) -> Result<Self, Error> {
+        let last = u32::try_from(dependencies).map_err(|_| Error("too many artifact dependencies"))?;
+        let bits = u32::BITS - last.leading_zeros();
+        Ok(Self {
+            extra_slot_bits: bits.saturating_sub(u32::BITS - DEFAULT_SLOT_SHIFT),
+            ..Self::strict()
+        })
+    }
+
+    pub(super) fn slot_shift(&self) -> u32 {
+        DEFAULT_SLOT_SHIFT - self.extra_slot_bits
+    }
+
+    pub(super) fn empty_strict(&self) -> Self {
+        Self { extra_slot_bits: self.extra_slot_bits, ..Self::strict() }
     }
 
     pub(super) fn builtin_identity(counts: &[usize; 11]) -> Self {
@@ -163,18 +184,20 @@ impl IdMap {
         if kind == IdKind::Crate {
             return Some(self.decode_slot(wire as usize)?.krate);
         }
-        let slot = self.decode_slot((wire >> SLOT_SHIFT) as usize)?;
-        slot.rows[kind as usize - 1].get(wire & (SLOT_SIZE - 1))
+        let shift = self.slot_shift();
+        let slot = self.decode_slot((wire >> shift) as usize)?;
+        slot.rows[kind as usize - 1].get(wire & ((1 << shift) - 1))
     }
 
     fn decode_entries(
         slots: &[Option<DecodeSlot>],
+        shift: u32,
     ) -> impl Iterator<Item = ((IdKind, u32), u32)> + '_ {
-        slots.iter().enumerate().flat_map(|(index, slot)| {
+        slots.iter().enumerate().flat_map(move |(index, slot)| {
             let index = index as u32;
             slot.iter().flat_map(move |slot| {
                 std::iter::once(((IdKind::Crate, index), slot.krate)).chain(slot.items().map(
-                    move |(kind, local, value)| ((kind, (index << SLOT_SHIFT) | local), value),
+                    move |(kind, local, value)| ((kind, (index << shift) | local), value),
                 ))
             })
         })
@@ -211,6 +234,7 @@ impl IdMap {
         if let Some(compact) = self.compact.take() {
             let old = Self {
                 compact: Some(compact),
+                extra_slot_bits: self.extra_slot_bits,
                 ..Self::default()
             };
             self.entries.extend(old.mappings());
@@ -271,7 +295,7 @@ impl IdMap {
     }
     /// Returns the inverse mapping, rejecting ambiguous destination indices.
     pub fn inverse(&self) -> Result<Self, Error> {
-        let mut result = Self::strict();
+        let mut result = self.empty_strict();
         for ((kind, from), to) in self.mappings() {
             if result.entries.insert((kind, to), from).is_some() {
                 return Err(Error("duplicate item reference"));
@@ -286,7 +310,7 @@ impl IdMap {
         self.entries
             .iter()
             .map(|(&key, &value)| (key, value))
-            .chain(Self::decode_entries(self.slots()))
+            .chain(Self::decode_entries(self.slots(), self.slot_shift()))
             .chain(self.identity_owned().map(|(kind, raw)| ((kind, raw), raw)))
             .chain(
                 self.identity_limits()

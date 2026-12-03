@@ -1,7 +1,14 @@
 //! Owned NUL-terminated C strings with checked construction.
+
+pub mod c_str {
+    pub use super::{CString, FromVecWithNulError, IntoStringError, NulError};
+}
+
 use crate::borrow::{Borrow, Cow, ToOwned};
 use crate::boxed::Box;
+use crate::rc::Rc;
 use crate::string::String;
+use crate::sync::Arc;
 use crate::vec::Vec;
 use core::ffi::{CStr, c_char};
 use core::hash::Hash;
@@ -79,12 +86,12 @@ impl CString {
         &self.inner
     }
     pub fn into_bytes(self) -> Vec<u8> {
-        let mut bytes = self.inner.into_vec();
+        let mut bytes = self.into_inner().into_vec();
         bytes.pop();
         bytes
     }
     pub fn into_bytes_with_nul(self) -> Vec<u8> {
-        self.inner.into_vec()
+        self.into_inner().into_vec()
     }
     pub fn into_string(self) -> Result<String, IntoStringError> {
         match String::from_utf8(self.into_bytes()) {
@@ -104,10 +111,10 @@ impl CString {
     pub fn into_boxed_c_str(self) -> Box<CStr> {
         // SAFETY: byte and CStr tails share layout and length metadata. The
         // allocation retains its single owner and its trailing NUL invariant.
-        unsafe { Box::from_raw(Box::into_raw(self.inner) as *mut CStr) }
+        unsafe { Box::from_raw(Box::into_raw(self.into_inner()) as *mut CStr) }
     }
     pub fn into_raw(self) -> *mut c_char {
-        Box::into_raw(self.inner) as *mut u8 as *mut c_char
+        Box::into_raw(self.into_inner()) as *mut u8 as *mut c_char
     }
     /// Reclaims a pointer returned by into_raw. Its allocation and terminator
     /// position must be unchanged and no other owner may reclaim it.
@@ -119,6 +126,19 @@ impl CString {
         Self {
             inner: unsafe { Box::from_raw(pointer) },
         }
+    }
+
+    fn into_inner(self) -> Box<[u8]> {
+        let owned = core::mem::ManuallyDrop::new(self);
+        // SAFETY: The CString no longer drops, and the box is moved once.
+        unsafe { core::ptr::read(&owned.inner) }
+    }
+}
+
+impl Drop for CString {
+    fn drop(&mut self) {
+        // Constructors retain the trailing NUL, even for an empty string.
+        self.inner[0] = 0;
     }
 }
 impl Default for CString {
@@ -136,6 +156,67 @@ impl AsRef<CStr> for CString {
     fn as_ref(&self) -> &CStr {
         self.as_c_str()
     }
+}
+impl core::ops::Index<core::ops::RangeFull> for CString {
+    type Output = CStr;
+
+    fn index(&self, _: core::ops::RangeFull) -> &CStr { self.as_c_str() }
+}
+
+impl core::str::FromStr for CString {
+    type Err = NulError;
+
+    fn from_str(value: &str) -> Result<CString, NulError> { CString::new(value) }
+}
+
+impl From<Vec<core::num::NonZeroU8>> for CString {
+    fn from(value: Vec<core::num::NonZeroU8>) -> CString {
+        let (pointer, len, capacity) = value.into_raw_parts();
+        // SAFETY: NonZeroU8 has the layout of u8, and every byte is nonzero.
+        let bytes = unsafe { Vec::from_raw_parts(pointer.cast::<u8>(), len, capacity) };
+        // SAFETY: The original vector's type excludes interior NUL bytes.
+        unsafe { CString::from_vec_unchecked(bytes) }
+    }
+}
+
+impl PartialEq<CStr> for CString {
+    fn eq(&self, other: &CStr) -> bool { self.as_c_str() == other }
+}
+
+impl PartialEq<CString> for CStr {
+    fn eq(&self, other: &CString) -> bool { self == other.as_c_str() }
+}
+
+impl PartialEq<&CStr> for CString {
+    fn eq(&self, other: &&CStr) -> bool { self.as_c_str() == *other }
+}
+
+impl PartialEq<CString> for &CStr {
+    fn eq(&self, other: &CString) -> bool { *self == other.as_c_str() }
+}
+
+impl PartialEq<Cow<'_, CStr>> for CStr {
+    fn eq(&self, other: &Cow<'_, CStr>) -> bool { self == other.as_ref() }
+}
+
+impl PartialEq<Cow<'_, CStr>> for CString {
+    fn eq(&self, other: &Cow<'_, CStr>) -> bool { self.as_c_str() == other.as_ref() }
+}
+
+impl PartialEq<CStr> for Cow<'_, CStr> {
+    fn eq(&self, other: &CStr) -> bool { self.as_ref() == other }
+}
+
+impl PartialEq<&CStr> for Cow<'_, CStr> {
+    fn eq(&self, other: &&CStr) -> bool { self.as_ref() == *other }
+}
+
+impl PartialEq<Cow<'_, CStr>> for &CStr {
+    fn eq(&self, other: &Cow<'_, CStr>) -> bool { *self == other.as_ref() }
+}
+
+impl PartialEq<CString> for Cow<'_, CStr> {
+    fn eq(&self, other: &CString) -> bool { self.as_ref() == other.as_c_str() }
 }
 impl Borrow<CStr> for CString {
     fn borrow(&self) -> &CStr {
@@ -173,11 +254,64 @@ impl From<Box<CStr>> for CString {
         }
     }
 }
+
+impl From<CString> for Vec<u8> {
+    fn from(value: CString) -> Self { value.into_bytes() }
+}
 impl From<&CStr> for Box<CStr> {
     fn from(value: &CStr) -> Self {
         CString::from(value).into_boxed_c_str()
     }
 }
+
+impl Clone for Box<CStr> {
+    fn clone(&self) -> Self {
+        Self::from(&**self)
+    }
+}
+
+impl From<&mut CStr> for Box<CStr> {
+    fn from(value: &mut CStr) -> Self { Self::from(&*value) }
+}
+
+impl From<Cow<'_, CStr>> for Box<CStr> {
+    fn from(value: Cow<'_, CStr>) -> Self {
+        match value {
+            Cow::Borrowed(value) => Self::from(value),
+            Cow::Owned(value) => value.into_boxed_c_str(),
+        }
+    }
+}
+
+impl Default for Box<CStr> {
+    fn default() -> Self { Self::from(c"") }
+}
+
+macro_rules! shared_c_string {
+    ($shared:ident) => {
+        impl From<&CStr> for $shared<CStr> {
+            fn from(value: &CStr) -> Self {
+                let bytes: $shared<[u8]> = $shared::from(value.to_bytes_with_nul());
+                // SAFETY: CStr has the layout of its NUL-inclusive byte slice.
+                unsafe { $shared::from_raw($shared::into_raw(bytes) as *const CStr) }
+            }
+        }
+
+        impl From<&mut CStr> for $shared<CStr> {
+            fn from(value: &mut CStr) -> Self { Self::from(&*value) }
+        }
+
+        impl From<CString> for $shared<CStr> {
+            fn from(value: CString) -> Self { Self::from(value.into_boxed_c_str()) }
+        }
+
+        impl Default for $shared<CStr> {
+            fn default() -> Self { Self::from(c"") }
+        }
+    };
+}
+shared_c_string!(Rc);
+shared_c_string!(Arc);
 impl ToOwned for CStr {
     type Owned = CString;
     fn to_owned(&self) -> CString {

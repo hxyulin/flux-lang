@@ -13,6 +13,8 @@ pub struct SelectedMethodSignature {
     pub params: Box<[SelectedSignatureType]>,
     pub ret: SelectedSignatureType,
     pub selections: Box<[(crate::AliasTy, Box<[Region]>)]>,
+    /// The prefix checked in the impl header's declaration scope.
+    pub header_selection_count: usize,
 }
 
 /// Compare explicitly qualified legacy selections from their saved inputs.
@@ -36,6 +38,8 @@ pub fn selected_method_signature(
         return None;
     }
     let mut selections = Vec::new();
+    let owner_bounds = flux_solve::traits::owner_predicates(items, sigs, function.owner);
+    let method_bounds = flux_solve::traits::predicates_of(items, sigs, method);
     let written_args = items.impls[imp].trait_ref.as_ref()?.path.args(
         items.impls[imp]
             .trait_ref
@@ -52,11 +56,13 @@ pub fn selected_method_signature(
             Some(written) => select_occurrence(
                 items,
                 sigs,
+                function.loc.module,
                 written,
                 ty,
                 row,
                 block.header_selections.get(index + 1).map_or(&[], |s| s),
                 &block.outlives,
+                &owner_bounds,
                 &mut selections,
             )?,
             None => SelectedSignatureType {
@@ -65,6 +71,7 @@ pub fn selected_method_signature(
             },
         });
     }
+    let header_selection_count = selections.len();
     if !regions.selected_inputs.is_empty()
         && regions.selected_inputs.len() != function.params.len() + 1
     {
@@ -80,11 +87,13 @@ pub fn selected_method_signature(
             select_occurrence(
                 items,
                 sigs,
+                function.loc.module,
                 &written.ty,
                 ty,
                 row,
                 regions.selected_inputs.get(index).map_or(&[], |s| s),
                 &regions.outlives,
+                &method_bounds,
                 &mut selections,
             )
         })
@@ -92,6 +101,7 @@ pub fn selected_method_signature(
     let ret = select_occurrence(
         items,
         sigs,
+        function.loc.module,
         &function.ret,
         signature.ret,
         &regions.ret,
@@ -100,6 +110,7 @@ pub fn selected_method_signature(
             .get(function.params.len())
             .map_or(&[], |s| s),
         &regions.outlives,
+        &method_bounds,
         &mut selections,
     )?;
     Some(SelectedMethodSignature {
@@ -107,6 +118,7 @@ pub fn selected_method_signature(
         params,
         ret,
         selections: selections.into(),
+        header_selection_count,
     })
 }
 
@@ -114,11 +126,13 @@ pub fn selected_method_signature(
 fn select_occurrence(
     items: &ItemTree,
     sigs: &Signatures,
+    module: ModuleId,
     written: &TypeRef,
     ty: Ty,
     regions: &[Region],
     inputs: &[ProjectionSelection],
     assumptions: &[Outlives<Region>],
+    memberships: &[crate::Predicate],
     selections: &mut Vec<(crate::AliasTy, Box<[Region]>)>,
 ) -> Option<SelectedSignatureType> {
     let inputs: Vec<_> = inputs
@@ -130,11 +144,13 @@ fn select_occurrence(
     let selected = select(
         items,
         sigs,
+        module,
         written,
         ty,
         regions,
         &inputs,
         assumptions,
+        memberships,
         &mut next,
         selections,
     )?;
@@ -145,11 +161,13 @@ fn select_occurrence(
 fn select(
     items: &ItemTree,
     sigs: &Signatures,
+    module: ModuleId,
     written: &TypeRef,
     ty: Ty,
     regions: &[Region],
     inputs: &[ProjectionSelection],
     assumptions: &[Outlives<Region>],
+    memberships: &[crate::Predicate],
     next: &mut usize,
     selections: &mut Vec<(crate::AliasTy, Box<[Region]>)>,
 ) -> Option<SelectedSignatureType> {
@@ -161,6 +179,15 @@ fn select(
             ty,
             regions: regions.into(),
         });
+    }
+    if let TypeRef::Path(path) = written
+        && path.qself.is_none()
+        && let Ok(Resolved::Def(Def::TypeAlias(alias))) = items.resolve(module, path, Ns::Types)
+    {
+        return select_alias(
+            items, sigs, module, path, alias, ty, regions, inputs, assumptions, memberships, next,
+            selections,
+        );
     }
     if let (TypeRef::Path(path), TyKind::Alias(alias)) = (written, ty.kind()) {
         if let Some(qself) = &path.qself
@@ -175,11 +202,13 @@ fn select(
                 let selected = select(
                     items,
                     sigs,
+                    module,
                     &qself.ty,
                     receiver,
                     &[],
                     inputs,
                     assumptions,
+                    memberships,
                     next,
                     selections,
                 )?;
@@ -204,7 +233,10 @@ fn select(
             }
             *next += 1;
             let input_row: Vec<_> = input.args.iter().flatten().copied().collect();
-            let normalized = flux_solve::traits::normalize(items, sigs, &[], ty);
+            // Preserve an abstract output promised by the impl or method's
+            // bounds, just as the corresponding MIR signature does.
+            let normalized =
+                flux_solve::traits::normalize_with_memberships(items, sigs, &[], memberships, ty);
             if normalized != ty {
                 // Declaration equalities can normalize an abstract family
                 // without selecting an impl. An empty row carries no region
@@ -263,11 +295,13 @@ fn select(
             Some(written) => select(
                 items,
                 sigs,
+                module,
                 written,
                 child,
                 row,
                 inputs,
                 assumptions,
+                memberships,
                 next,
                 selections,
             )?,
@@ -289,6 +323,101 @@ fn select(
         ty,
         regions: result.into(),
     })
+}
+
+/// Replay selections of a written alias argument before rebuilding its
+/// expansion. A parameter can be nested or repeated in the expanded type.
+#[allow(clippy::too_many_arguments)]
+fn select_alias(
+    items: &ItemTree,
+    sigs: &Signatures,
+    module: ModuleId,
+    path: &Path,
+    alias: TypeAliasId,
+    ty: Ty,
+    regions: &[Region],
+    inputs: &[ProjectionSelection],
+    assumptions: &[Outlives<Region>],
+    memberships: &[crate::Predicate],
+    next: &mut usize,
+    selections: &mut Vec<(crate::AliasTy, Box<[Region]>)>,
+) -> Option<SelectedSignatureType> {
+    let Some(written) = path.args(path.segments.len() - 1).filter(|args| !args.types.is_empty()) else {
+        // Projections from the alias definition are not written selections
+        // of this signature and do not consume its occurrence table.
+        return Some(SelectedSignatureType { ty, regions: regions.into() });
+    };
+    let mut errors = Vec::new();
+    let metadata = alias_regions(items, alias, Some(&sigs.trait_defaults), &mut errors);
+    let template = metadata.ty?;
+    let mut arguments: Vec<_> = type_alias_arguments(template, ty)
+        .into_iter()
+        .map(|arg| arg.unwrap_or(Ty::ERROR))
+        .collect();
+    arguments.resize(items.type_aliases[alias].generics.params.len(), Ty::ERROR);
+    if !errors.is_empty() || template.subst(&arguments) != ty {
+        return None;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Slot {
+        Alias,
+        Argument(usize, usize),
+    }
+    let counts: Vec<_> = arguments.iter().map(|&ty| slots(items, ty)).collect();
+    let mut positions = Vec::new();
+    instantiate(
+        items,
+        template,
+        &metadata.regions,
+        &mut |_| Slot::Alias,
+        &|i| {
+            let index = i as usize;
+            (0..counts[index]).map(|slot| Slot::Argument(index, slot)).collect()
+        },
+        &mut positions,
+    );
+    if positions.len() != regions.len() {
+        return None;
+    }
+    let mut own = Vec::new();
+    let mut rows: Vec<_> = counts.iter().map(|&count| vec![None; count]).collect();
+    for (position, &region) in positions.into_iter().zip(regions) {
+        match position {
+            Slot::Alias => own.push(region),
+            Slot::Argument(argument, index) => {
+                if rows[argument][index].replace(region).is_some_and(|old| old != region) {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut rows = rows
+        .into_iter()
+        .map(|row| row.into_iter().collect::<Option<Vec<_>>>())
+        .collect::<Option<Vec<_>>>()?;
+    for (index, written) in written.types.iter().enumerate() {
+        let argument = arguments.get_mut(index)?;
+        let row = rows.get_mut(index)?;
+        let selected = select(
+            items, sigs, module, written, *argument, row, inputs, assumptions, memberships, next,
+            selections,
+        )?;
+        *argument = selected.ty;
+        *row = selected.regions.into_vec();
+    }
+
+    let mut regions = Vec::new();
+    instantiate(
+        items,
+        template,
+        &own,
+        &mut |r| r,
+        &|i| rows[i as usize].clone(),
+        &mut regions,
+    );
+    let ty = template.subst(&arguments);
+    (regions.len() == slots(items, ty)).then_some(SelectedSignatureType { ty, regions: regions.into() })
 }
 
 #[cfg(test)]

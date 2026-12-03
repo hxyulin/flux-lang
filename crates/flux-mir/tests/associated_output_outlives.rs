@@ -87,6 +87,16 @@ fn associated_output_outlives_match_rustc() {
             true,
             "trait Tr{type Out<T,const N:usize>;}fn test<'a,U:Tr+'a,T:'a>(_:&'a (),x:U::Out<T,3>)->impl Sized+'a{x}fn main(){}",
         ),
+        (
+            "projected_field_in_trait_argument",
+            true,
+            "trait Event:'static{type Trigger<'a>;}trait Pattern:'static{type Event:Event;}type Trigger<'a,T>=<<T as Pattern>::Event as Event>::Trigger<'a>;struct View<'w,'t,T:Pattern>(&'w mut Trigger<'t,T>);trait Mark<I>{}fn check<T:Pattern,F:Mark<View<'static,'static,T>>>(){}fn main(){}",
+        ),
+        (
+            "projected_fields_in_distinct_trait_arguments",
+            false,
+            "trait Event:'static{type Trigger<'a>;}trait Pattern:'static{type Event:Event;}type Trigger<'a,T>=<<T as Pattern>::Event as Event>::Trigger<'a>;struct View<'w,'t,T:Pattern>(&'w mut Trigger<'t,T>);trait Mark<I>{}fn check<'short,T:Pattern,F:Mark<(View<'static,'static,T>,View<'static,'short,T>)>>(){}fn main(){}",
+        ),
     ] {
         if !case_filter::selected(name) {
             continue;

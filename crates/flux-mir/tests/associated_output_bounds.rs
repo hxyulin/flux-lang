@@ -13,6 +13,91 @@ fn associated_output_bounds_match_rustc() {
     std::fs::create_dir_all(&dir).unwrap();
     for (name, accepted, source) in [
         (
+            "ranked_associated_family_bound",
+            true,
+            include_str!("../../../tests/run/ranked_associated_bound.rs"),
+        ),
+        (
+            "ranked_associated_family_bound_requires_every_lifetime",
+            false,
+            r#"
+            trait Source { type Item<'a>; }
+            struct Borrowed<'a>(&'a u32);
+            impl Default for Borrowed<'static> { fn default() -> Self { Self(&0) } }
+            struct View;
+            impl Source for View { type Item<'a> = Borrowed<'a>; }
+            fn every_lifetime<T: for<'a> Source<Item<'a>: Default>>(_: T) {}
+            fn main() { every_lifetime(View); }
+            "#,
+        ),
+        (
+            "projected_slice_closure",
+            true,
+            include_str!("../../../tests/run/projected_slice_closure.rs"),
+        ),
+        (
+            "projection_static_type_does_not_extend_borrow",
+            false,
+            "trait Family:'static{type Store<T>;}fn reject<'a,N:Family>(value:&'a N::Store<u8>)->&'static N::Store<u8>{value}fn main(){}",
+        ),
+        (
+            "associated_family_bound",
+            true,
+            include_str!("../../../tests/run/associated_family_bound.rs"),
+        ),
+        (
+            "associated_family_bound_cannot_change_input_lifetime",
+            false,
+            "trait Event{type Trigger<'a>;} fn different<'a,E:Event<Trigger<'a>:Default>>(_: &'a E)->E::Trigger<'static>{<E::Trigger<'static> as Default>::default()} fn main(){}",
+        ),
+        (
+            "associated_deref_with_callable_output",
+            true,
+            include_str!("../../../tests/run/associated_deref_bound.rs"),
+        ),
+        (
+            "associated_deref_cannot_swap_callable_outputs",
+            false,
+            r#"
+            use std::marker::PhantomData;
+            use std::ops::Deref;
+            trait Access<R> { type Guard: Deref<Target = R>; }
+            struct Guard<F, T, R>(F, PhantomData<(T, R)>);
+            struct Map<F, T>(F, PhantomData<T>);
+            impl<F, T, R> Deref for Guard<F, T, R>
+            where F: for<'a, 'b> Fn(&'a T, &'b T) -> &'a R {
+                type Target = R;
+                fn deref(&self) -> &R { loop {} }
+            }
+            impl<F, T, R> Access<R> for Map<F, T>
+            where F: for<'a, 'b> Fn(&'a T, &'b T) -> &'b R {
+                type Guard = Guard<F, T, R>;
+            }
+            fn main() {}
+            "#,
+        ),
+        (
+            "associated_deref_requires_callable_for_every_input_lifetime",
+            false,
+            r#"
+            use std::marker::PhantomData;
+            use std::ops::Deref;
+            trait Access<R> { type Guard: Deref<Target = R>; }
+            struct Guard<F, T, R>(F, PhantomData<(T, R)>);
+            struct Map<F, T>(F, PhantomData<T>);
+            impl<F, T, R> Deref for Guard<F, T, R>
+            where F: Fn(&T) -> &R {
+                type Target = R;
+                fn deref(&self) -> &R { loop {} }
+            }
+            impl<F, T: 'static, R: 'static> Access<R> for Map<F, T>
+            where F: Fn(&'static T) -> &'static R {
+                type Guard = Guard<F, T, R>;
+            }
+            fn main() {}
+            "#,
+        ),
+        (
             "enclosing_blanket_impl",
             true,
             include_str!("../../../tests/run/enclosing_blanket_impl.rs"),

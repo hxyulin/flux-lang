@@ -9,6 +9,21 @@ use std::process::Command;
 fn supertrait_equalities_match_rustc() {
     let cases = [
         (
+            "ranked_operator_supertrait",
+            include_str!("../../../tests/run/supertrait_ranked_eq.rs"),
+            true,
+        ),
+        (
+            "ranked_operator_rejects_static_only",
+            "use std::ops::Add; struct Count; impl Add<&'static Count> for Count { type Output=Self; fn add(self,_:&'static Count)->Self{Self} } trait Numeric: Sized + for<'a> Add<&'a Self, Output=Self> {} impl Numeric for Count{} fn main(){}",
+            false,
+        ),
+        (
+            "ranked_operator_rejects_wrong_output",
+            "use std::ops::Add; struct Count; impl Add<&Count> for Count { type Output=u32; fn add(self,_:&Count)->u32{0} } trait Numeric: Sized + for<'a> Add<&'a Self, Output=Self> {} impl Numeric for Count{} fn main(){}",
+            false,
+        ),
+        (
             "associated_static_tuple",
             "trait P { type Item; } trait C: Sized { type Iter: P<Item = (&'static str, Self)>; } struct Iter<T>(T); impl<T> P for Iter<T> { type Item = (&'static str, T); } struct S; impl C for S { type Iter = Iter<Self>; } fn main() {}",
             true,

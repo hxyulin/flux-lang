@@ -98,6 +98,32 @@ fn parenthesized_dyn_bound() {
 }
 
 #[test]
+fn removed_box_patterns_are_rejected_in_disabled_items() {
+    compare(
+        "removed-box-pattern",
+        "#[cfg(any())] fn hidden(box x: Box<u8>) {}",
+        Edition::E2024,
+        false,
+    );
+}
+
+#[test]
+fn shebang_and_inner_attributes_follow_source_file_rules() {
+    compare(
+        "shebang",
+        "\u{feff}#!/usr/bin/env rust-script\r\n#![allow(dead_code)]\r\nfn main() {}\r\n",
+        Edition::E2024,
+        true,
+    );
+    compare(
+        "inner-attribute",
+        "#! /* comment */\n[allow(dead_code)]\nfn main() {}\n",
+        Edition::E2024,
+        true,
+    );
+}
+
+#[test]
 fn anonymous_trait_parameters_are_limited_to_rust_2015() {
     let source = "trait Legacy<T> { fn take(T); fn replace(&mut self, Self); }";
     compare("legacy-trait", source, Edition::E2015, true);

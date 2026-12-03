@@ -59,14 +59,19 @@ fn trait_projection_owners_match_rustc() {
             false,
         ),
         (
-            "projection_outlives_unsupported",
+            "projection_outlives",
             "fn f<'a,S:Source<'a>>() where S::Out:'static{}",
             true,
         ),
         (
-            "qualified_projection_outlives_unsupported",
+            "qualified_projection_outlives",
             "fn f<'a,S:Source<'a>>() where <S as Source<'a>>::Out:'static{}",
             true,
+        ),
+        (
+            "family_outlives_wrong_occurrence",
+            "trait Family{type Out<'a>;} fn f<'a,T:Family>(_:&'a u8)->std::any::TypeId where T::Out<'static>:'static{std::any::TypeId::of::<T::Out<'a>>()} ",
+            false,
         ),
         (
             "qualified_outlives_does_not_extend_owner",
@@ -154,11 +159,7 @@ fn trait_projection_owners_match_rustc() {
                 errors.extend(flux_mir::build_file(&hir, &typed).diagnostics);
             }
         }
-        if name.ends_with("_unsupported") {
-            assert!(errors.iter().any(|d| d.message == "type-outlives bounds on lifetime-bearing projections are not supported yet"),"Flux {name}: {errors:?}");
-        } else {
-            assert_eq!(errors.is_empty(), accepts, "Flux {name}: {errors:?}");
-        }
+        assert_eq!(errors.is_empty(), accepts, "Flux {name}: {errors:?}");
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -189,12 +190,24 @@ fn missing_or_wrong_projection_owner_metadata_is_rejected() {
                     .file
         })
         .unwrap();
+    let mut inline_only = flux_mir::check_file(&hir);
+    let block = inline_only.sigs.regions.impls.get_mut(imp).unwrap();
+    block.type_selections[0].1 = Box::default();
+    assert!(
+        flux_mir::build_file(&hir, &inline_only)
+            .diagnostics
+            .is_empty()
+    );
+
     for corruption in 0..4 {
         let mut typed = flux_mir::check_file(&hir);
         let block = typed.sigs.regions.impls.get_mut(imp).unwrap();
         let selections = &mut block.type_selections[0].1;
         match corruption {
-            0 => *selections = Box::default(),
+            0 => {
+                *selections = Box::default();
+                block.types[0].1 = Box::default();
+            }
             1 => selections[0].lifetimes = Box::default(),
             2 => selections[0].lifetimes[0] = Region::Erased,
             _ => selections[0].lifetimes[0] = Region::Param(1),

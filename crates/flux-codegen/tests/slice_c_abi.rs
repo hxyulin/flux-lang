@@ -172,26 +172,28 @@ unsafe extern "C" fn identity(_:usize,p:*mut [u8],_:usize)->*mut [u8]{p}
 
 #[test]
 fn other_wide_pointers_and_variadic_slices_still_reject() {
-    for source in [
-        "trait Trait {} unsafe extern \"C\" { fn take(p:*const dyn Trait); } fn main(){}",
-        "extern \"C\" fn take(p:&[u8]){} fn main(){}",
-        "unsafe extern \"C\" { fn take(n:usize,...); } fn main(){unsafe{take(0,core::ptr::slice_from_raw_parts(core::ptr::null::<u8>(),0));}}",
+    for (source, type_error) in [
+        (
+            "trait Trait {} unsafe extern \"C\" { fn take(p:*const dyn Trait); } fn main(){}",
+            Some("this wide pointer type in the C ABI is not supported yet"),
+        ),
+        (
+            "unsafe extern \"C\" { fn take(n:usize,...); } fn main(){unsafe{take(0,core::ptr::slice_from_raw_parts(core::ptr::null::<u8>(),0));}}",
+            None,
+        ),
     ] {
         let (_, _, hir) = flux_hir::lower_text("slice-c-abi-negative.rs", source);
         assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
         let typed = flux_mir::check_file(&hir);
-        if !typed.diagnostics.is_empty() {
+        if let Some(message) = type_error {
             assert!(
-                typed
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.message.contains("passing slices")
-                        || d.message.contains("passing references")),
+                typed.diagnostics.iter().any(|d| d.message == message),
                 "{:?}",
                 typed.diagnostics
             );
             continue;
         }
+        assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
         let mir = flux_mir::build_file(&hir, &typed);
         assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
         let errors = flux_codegen::lower_module(&hir, &typed, &mir).unwrap_err();

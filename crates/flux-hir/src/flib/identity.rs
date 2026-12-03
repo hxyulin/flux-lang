@@ -1,6 +1,5 @@
 //! Ownership scans and reference-table construction.
 
-use super::id_map::{SLOT_SHIFT, SLOT_SIZE};
 use super::{Error, IdKind, IdMap};
 use crate::{CrateId, ItemTree};
 
@@ -116,16 +115,14 @@ impl CrateIndices {
             // Several item expansions can share one source file. The source
             // records retain every expansion, including ones with only imports.
             for (&file, source) in &items.files {
-                if source
-                    .expansion_of
-                    .is_some_and(|parent| files.contains(&parent.0))
-                {
+                let Some(parent) = source.expansion_of else {
+                    continue;
+                };
+                if files.contains(&parent.0) {
                     files.insert(file.0);
                 }
-            }
-            for (&from, &to) in &items.expansion_files {
-                if files.contains(&from.0) {
-                    files.insert(to.0);
+                if files.contains(&file.0) {
+                    files.insert(parent.0);
                 }
             }
             for (&(from, _), expansion) in &items.body_expansions {
@@ -193,16 +190,17 @@ impl CrateIndices {
         slot: u32,
         tables: impl IntoIterator<Item = (IdKind, &'a [u32])>,
     ) -> Result<(), Error> {
-        if slot > 255 {
+        let shift = map.slot_shift();
+        if slot > u32::MAX >> shift {
             return Err(Error("too many artifact dependencies"));
         }
         map.insert(IdKind::Crate, krate.0, slot);
         for (kind, indices) in tables {
-            if indices.len() > SLOT_SIZE as usize {
+            if indices.len() > 1usize << shift {
                 return Err(Error("too many artifact items"));
             }
             for (local, &source) in indices.iter().enumerate() {
-                map.insert(kind, source, (slot << SLOT_SHIFT) | local as u32);
+                map.insert(kind, source, (slot << shift) | local as u32);
                 if slot == 0 {
                     map.mark_owned(kind, source);
                 }
@@ -220,13 +218,14 @@ impl CrateIndices {
         krate: CrateId,
         slot: u32,
     ) -> Result<(), Error> {
-        if slot > 255 {
+        let shift = map.slot_shift();
+        if slot > u32::MAX >> shift {
             return Err(Error("too many artifact dependencies"));
         }
         let rows = self.rows();
         if rows
             .iter()
-            .any(|indices| indices.len() > SLOT_SIZE as usize)
+            .any(|indices| indices.len() > 1usize << shift)
         {
             return Err(Error("too many artifact items"));
         }
@@ -237,7 +236,7 @@ impl CrateIndices {
             .any(|indices| indices.windows(2).any(|pair| pair[0] >= pair[1]))
             || !map.add_decode_slot(slot, krate.0, rows)
         {
-            let mut encoder = IdMap::strict();
+            let mut encoder = map.empty_strict();
             self.add_mapping(&mut encoder, krate, slot)?;
             map.extend(&encoder.inverse()?);
             return Ok(());

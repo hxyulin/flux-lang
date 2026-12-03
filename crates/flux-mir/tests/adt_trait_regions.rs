@@ -112,6 +112,16 @@ fn main() {}
             true,
         ),
         (
+            "impl_header_replays_family_equality",
+            "use std::marker::PhantomData;trait Lens{type Item<'w,'s>;}trait Query{type ReadOnly:Lens;}struct Iter<'w,'s,D:Query,S:'w>(PhantomData<(&'w S,&'s (),D)>)where D::ReadOnly:Lens<Item<'w,'s>=&'w S>;impl<'w,'s,D:Query,S:'w>Iter<'w,'s,D,S>where D::ReadOnly:Lens<Item<'w,'s>=&'w S>{fn new()->Self{Self(PhantomData)}}fn main(){}",
+            true,
+        ),
+        (
+            "impl_header_keeps_family_inputs_distinct",
+            "use std::marker::PhantomData;trait Lens{type Item<'w,'s>;}trait Query{type ReadOnly:Lens;}struct Iter<'w,'s,D:Query,S:'w>(PhantomData<(&'w S,&'s (),D)>)where D::ReadOnly:Lens<Item<'w,'s>=&'w S>;impl<'w,'s,D:Query,S:'static>Iter<'w,'s,D,S>where D::ReadOnly:Lens<Item<'static,'s>=&'static S>{fn new()->Self{Self(PhantomData)}}fn main(){}",
+            false,
+        ),
+        (
             "unused_bad_field",
             "use std::marker::PhantomData;trait Read<'a>{fn read(&self)->&'a u32;}impl<'a>Read<'a>for &'a u32{fn read(&self)->&'a u32{*self}}struct C<'a,R:Read<'a>>{r:R,marker:PhantomData<&'a()>}struct Outer<'a,'b,R:Read<'b>>{c:C<'a,R>,marker:PhantomData<&'b()>}fn main(){}",
             false,

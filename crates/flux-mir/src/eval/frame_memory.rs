@@ -4,7 +4,6 @@ use super::*;
 pub(super) struct FrameAllocation {
     pub ty: Ty,
     pub value: Value,
-    pub frozen: bool,
 }
 
 // Retain the original allocation so pointer identity cannot be reused while
@@ -14,9 +13,29 @@ struct MaterializedFields {
     result: Arc<[Value]>,
     changed: bool,
 }
-type MaterializationCache = FxHashMap<(usize, Ty), MaterializedFields>;
+type MaterializationCache = FxHashMap<(usize, Ty, Option<u32>), MaterializedFields>;
+
+struct Dereference<'a> {
+    pointer: Value,
+    source: Ty,
+    remaining: &'a [ProjectionElem],
+}
 
 impl Evaluator<'_> {
+    pub(super) fn frame_write_origin(pointer: &Value, offset: u64, size: u64) -> Option<LocalOrigin> {
+        let Value::FramePointer { origin, writable: true, write_bounds, .. } = pointer else {
+            return None;
+        };
+        (origin.mutable && write_bounds.is_none_or(|(start, end)| {
+            start <= offset && offset.checked_add(size).is_some_and(|at| at <= end)
+        })).then_some(*origin)
+    }
+
+    pub(super) fn interior_cell(&self, ty: Ty) -> bool {
+        matches!(ty.kind(), TyKind::Adt(adt, _) if ["cell", "unsafe_cell"]
+            .iter().any(|name| flux_solve::is_lang_struct(self.items, adt.strukt, name)))
+    }
+
     pub(super) fn frame_allocation(
         &self,
         origin: LocalOrigin,
@@ -54,7 +73,7 @@ impl Evaluator<'_> {
         range: TextRange,
     ) -> Result<(), EvalError> {
         self.sync_frame(locals);
-        if dest.projection.first() != Some(&ProjectionElem::Deref)
+        if !dest.projection.contains(&ProjectionElem::Deref)
             && let Some(origin) = self
                 .local_borrows
                 .last()
@@ -65,17 +84,14 @@ impl Evaluator<'_> {
         {
             *version += 1;
         }
-        if dest.projection.first() == Some(&ProjectionElem::Deref) {
-            let pointer = locals[dest.local.index()]
-                .as_ref()
-                .ok_or_else(|| unsupported_view(range))?
-                .clone();
-            let source = body.locals[dest.local].ty.subst(generics);
+        if let Some(Dereference { pointer, source, remaining }) =
+            self.deref_base(body, locals, generics, dest, range)?
+        {
             let ty = body.place_ty(dest, self.sigs).subst(generics);
             let pointer = self.projected_address(
                 pointer,
                 source,
-                &dest.projection[1..],
+                remaining,
                 locals,
                 Ty::raw_ptr(flux_ty::Mutability::Mut, ty),
                 range,
@@ -97,23 +113,17 @@ impl Evaluator<'_> {
             .map(|o| o.token)
             .filter(|t| self.frame_memory.contains_key(t));
         if let Some(token) = token {
-            if self.frame_memory[&token].frozen {
-                return Err(error(
-                    range,
-                    "constant storage has a shared reference".into(),
-                ));
-            }
             locals[dest.local.index()] = None;
             locals[dest.local.index()] = Some(std::mem::replace(
                 &mut self.frame_memory.get_mut(&token).unwrap().value,
                 Value::unit(),
             ));
-            let result = write(locals, dest, value, range);
+            let result = write(self, locals, dest, value, range);
             self.frame_memory.get_mut(&token).unwrap().value =
                 locals[dest.local.index()].take().unwrap();
             result
         } else {
-            write(locals, dest, value, range)
+            write(self, locals, dest, value, range)
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -128,6 +138,7 @@ impl Evaluator<'_> {
         range: TextRange,
     ) -> Result<Value, EvalError> {
         let target_ty = body.place_ty(place, self.sigs).subst(generics);
+        let shared_cell = !raw && mutable == flux_ty::Mutability::Not && self.interior_cell(target_ty);
         if mutable == flux_ty::Mutability::Mut {
             let empty = match target_ty.kind() {
                 TyKind::Array(_, len) => len.as_usize() == Some(0),
@@ -163,22 +174,17 @@ impl Evaluator<'_> {
             Ty::new(TyKind::Ref(mutable, target_ty))
         };
         let (pointer, source, projection) =
-            if place.projection.first() == Some(&ProjectionElem::Deref) {
-                (
-                    locals[place.local.index()]
-                        .as_ref()
-                        .ok_or_else(|| unsupported_view(range))?
-                        .clone(),
-                    body.locals[place.local].ty.subst(generics),
-                    &place.projection[1..],
-                )
+            if let Some(Dereference { pointer, source, remaining }) =
+                self.deref_base(body, locals, generics, place, range)?
+            {
+                (pointer, source, remaining)
             } else {
                 let value = locals[place.local.index()]
                     .as_ref()
                     .ok_or_else(|| error(range, "use of an uninitialized value".into()))?
                     .clone();
                 let ty = body.locals[place.local].ty.subst(generics);
-                if self.inline_interior(&value, ty) {
+                if !shared_cell && mutable != flux_ty::Mutability::Mut && self.inline_interior(&value, ty) {
                     return Err(error(
                         range,
                         "borrowing UnsafeCell in constants is not supported yet".into(),
@@ -187,16 +193,12 @@ impl Evaluator<'_> {
                 let writable = matches!(
                     body.locals[place.local].kind,
                     crate::LocalKind::Param | crate::LocalKind::User { mutable: true, .. }
-                ) || mutable == flux_ty::Mutability::Mut;
+                ) || mutable == flux_ty::Mutability::Mut || shared_cell;
                 let origin = self.local_origin(place.local, writable);
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     self.frame_memory.entry(origin.token)
                 {
-                    entry.insert(FrameAllocation {
-                        ty,
-                        value,
-                        frozen: false,
-                    });
+                    entry.insert(FrameAllocation { ty, value });
                     self.frame_slots
                         .last_mut()
                         .unwrap()
@@ -206,7 +208,8 @@ impl Evaluator<'_> {
                     Value::FramePointer {
                         origin,
                         ty,
-                        writable: mutable == flux_ty::Mutability::Mut,
+                        writable: mutable == flux_ty::Mutability::Mut || shared_cell,
+                        write_bounds: None,
                     },
                     Ty::raw_ptr(mutable, ty),
                     &place.projection[..],
@@ -215,13 +218,54 @@ impl Evaluator<'_> {
         let mut pointer =
             self.projected_address(pointer, source, projection, locals, target, range)?;
         if mutable == flux_ty::Mutability::Not {
-            self.readonly_frame_pointer(&mut pointer, !raw);
+            let bounds = if shared_cell && let Value::PointerOffset { offset, .. } = pointer {
+                let layout = self.view_layout(target_ty, range)?;
+                layout.exact.then_some((offset, offset + layout.size))
+            } else {
+                None
+            };
+            Self::restrict_frame_writes(&mut pointer, bounds);
         }
         if !raw {
             let value = self.pointer_value(&pointer, target, target, range)?;
             self.initialized(&value, target_ty, range)?;
         }
         Ok(pointer)
+    }
+
+    pub(super) fn reborrows_frame(
+        &mut self,
+        body: &Body,
+        locals: &[Option<Value>],
+        generics: GenericArgs,
+        place: &Place,
+        range: TextRange,
+    ) -> bool {
+        place.projection.iter().skip(1).any(|p| *p == ProjectionElem::Deref)
+            && self.deref_base(body, locals, generics, place, range).ok().flatten()
+                .is_some_and(|base| Self::is_frame_pointer(&base.pointer))
+    }
+
+    /// A dereference may follow fields or indices, such as a reference
+    /// stored in an Option or returned in one field of a tuple.
+    fn deref_base<'p>(
+        &mut self,
+        body: &Body,
+        locals: &[Option<Value>],
+        generics: GenericArgs,
+        place: &'p Place,
+        range: TextRange,
+    ) -> Result<Option<Dereference<'p>>, EvalError> {
+        let Some(index) = place.projection.iter().rposition(|p| *p == ProjectionElem::Deref) else {
+            return Ok(None);
+        };
+        let base = Place {
+            local: place.local,
+            projection: place.projection[..index].into(),
+        };
+        let source = body.place_ty(&base, self.sigs).subst(generics);
+        let pointer = self.operand(body, locals, generics, &Operand::Copy(base), range)?;
+        Ok(Some(Dereference { pointer, source, remaining: &place.projection[index + 1..] }))
     }
     pub(super) fn frame_slice_view(
         &mut self,
@@ -254,18 +298,19 @@ impl Evaluator<'_> {
             _ => false,
         }
     }
-    fn readonly_frame_pointer(&mut self, value: &mut Value, freeze: bool) {
+    fn restrict_frame_writes(value: &mut Value, bounds: Option<(u64, u64)>) {
         match value {
-            Value::FramePointer {
-                origin, writable, ..
-            } => {
-                *writable = false;
-                if freeze && let Some(allocation) = self.frame_memory.get_mut(&origin.token) {
-                    allocation.frozen = true;
+            Value::FramePointer { writable, write_bounds, .. } => {
+                if let Some((start, end)) = bounds {
+                    *write_bounds = Some(write_bounds.map_or((start, end), |(lo, hi)| {
+                        (lo.max(start), hi.min(end))
+                    }));
+                } else {
+                    *writable = false;
                 }
             }
             Value::PointerView { pointer, .. } | Value::PointerOffset { pointer, .. } => {
-                self.readonly_frame_pointer(Arc::make_mut(pointer), freeze)
+                Self::restrict_frame_writes(Arc::make_mut(pointer), bounds);
             }
             _ => {}
         }
@@ -280,27 +325,12 @@ impl Evaluator<'_> {
         let target = pointer_pointee(pointer_ty).ok_or_else(|| unsupported_view(range))?;
         self.initialized(&value, target, range)?;
         let (base, _, offset) = self.pointer_origin(pointer.clone(), pointer_ty, range)?;
-        let Value::FramePointer {
-            origin,
-            writable: true,
-            ..
-        } = base
-        else {
-            return Err(error(
-                range,
-                "constant writes require mutable local storage".into(),
-            ));
-        };
+        let target_layout = self.view_layout(target, range)?;
+        let origin = Self::frame_write_origin(&base, offset, target_layout.size)
+            .ok_or_else(|| error(range, "constant writes require mutable local storage".into()))?;
         let allocation = self.frame_allocation(origin, range)?;
-        if allocation.frozen || !origin.mutable {
-            return Err(error(
-                range,
-                "constant writes require mutable local storage".into(),
-            ));
-        }
         let ty = allocation.ty;
         let layout = self.view_layout(ty, range)?;
-        let target_layout = self.view_layout(target, range)?;
         if offset
             .checked_add(target_layout.size)
             .is_none_or(|end| end > layout.size)
@@ -326,6 +356,9 @@ impl Evaluator<'_> {
         value: Value,
         range: TextRange,
     ) -> Result<Value, EvalError> {
+        if let Value::ByteFill { ty, byte } = value {
+            return self.decode_byte_fill(ty, byte, range, 0);
+        }
         if let Value::Uninit(ty) = value {
             if self.maybe_uninit(ty) {
                 return Ok(value);
@@ -337,10 +370,10 @@ impl Evaluator<'_> {
         }
         Ok(value)
     }
-    fn maybe_uninit(&self, ty: Ty) -> bool {
+    pub(super) fn maybe_uninit(&self, ty: Ty) -> bool {
         matches!(ty.kind(), TyKind::Adt(adt, _) if flux_solve::is_lang_struct(self.items, adt.strukt, "maybe_uninit"))
     }
-    pub(super) fn materialize_zero_sized(
+    pub(super) fn materialize_storage(
         &mut self,
         value: &mut Value,
         ty: Ty,
@@ -363,6 +396,12 @@ impl Evaluator<'_> {
         if self.maybe_uninit(ty) {
             return Ok(false);
         }
+        if let Value::ByteFill { byte, .. } = *value
+            && !self.keeps_byte_fill(ty)
+        {
+            *value = self.decode_byte_fill(ty, byte, range, depth)?;
+            return Ok(true);
+        }
         if matches!(value, Value::Uninit(_)) {
             let layout = self.view_layout(ty, range)?;
             if layout.size == 0 && !layout.uninhabited {
@@ -371,16 +410,22 @@ impl Evaluator<'_> {
             }
             return Ok(false);
         }
-        let Value::Aggregate(fields) = value else {
-            return Ok(false);
+        let (fields, variant) = match value {
+            Value::Aggregate(fields) => (fields, None),
+            Value::Variant { fields, index, .. } => (fields, Some(*index)),
+            _ => return Ok(false),
         };
-        let key = (Arc::as_ptr(fields) as *const Value as usize, ty);
+        let key = (Arc::as_ptr(fields) as *const Value as usize, ty, variant);
         if let Some(cached) = memo.get(&key) {
             *fields = cached.result.clone();
             return Ok(cached.changed);
         }
         let original = fields.clone();
-        let types = if let TyKind::Array(element, _) = ty.kind() {
+        let types = if let Some(index) = variant {
+            flux_solve::variant_fields(self.sigs, ty, index)
+                .ok_or_else(|| unsupported_view(range))?
+                .to_vec()
+        } else if let TyKind::Array(element, _) = ty.kind() {
             vec![element; fields.len()]
         } else {
             flux_solve::fields(self.sigs, ty)
@@ -396,6 +441,9 @@ impl Evaluator<'_> {
         }
         let changed = result.is_some();
         if let Some(result) = result {
+            if let TyKind::Adt(adt, _) = ty.kind() {
+                self.validate_lang_fields(adt.strukt, &result, range)?;
+            }
             *fields = result.into();
         }
         memo.insert(
@@ -428,6 +476,10 @@ impl Evaluator<'_> {
             return Err(unsupported_view(range));
         }
         if self.maybe_uninit(ty) {
+            return Ok(());
+        }
+        if let Value::ByteFill { byte, .. } = *value {
+            self.decode_byte_fill(ty, byte, range, depth)?;
             return Ok(());
         }
         if let Value::Union { field, value } = value {
@@ -491,7 +543,7 @@ impl Evaluator<'_> {
             types.into_iter().map(Value::Uninit).collect(),
         ))
     }
-    fn zero_sized(&mut self, ty: Ty, range: TextRange) -> Result<Value, EvalError> {
+    pub(super) fn zero_sized(&mut self, ty: Ty, range: TextRange) -> Result<Value, EvalError> {
         let layout = self.view_layout(ty, range)?;
         if layout.uninhabited || layout.size != 0 {
             return Err(error(range, "use of an uninitialized value".into()));
@@ -550,6 +602,53 @@ impl Evaluator<'_> {
             *stored = value;
             return Ok(());
         }
+        if let Value::UnionBytes(bytes) = stored
+            && target == Ty::int(IntTy::U8)
+            && let Value::Int { bits, ty: IntTy::U8 } = value
+        {
+            let byte = Arc::make_mut(bytes).get_mut(offset as usize)
+                .ok_or_else(|| unsupported_view(range))?;
+            *byte = bits as u8;
+            return Ok(());
+        }
+        if self.maybe_uninit(ty) {
+            // The first field is the payload. A write through a pointer to
+            // that payload keeps all other bytes in their prior state.
+            let field_ty = flux_solve::fields(self.sigs, ty)
+                .and_then(|fields| fields.first().copied())
+                .ok_or_else(|| unsupported_view(range))?;
+            let mut field = match stored {
+                Value::Union { field: 0, value } => (**value).clone(),
+                Value::ByteFill { byte, .. } => Value::ByteFill { ty: field_ty, byte: *byte },
+                Value::Uninit(_) | Value::Union { .. } => Value::Uninit(field_ty),
+                Value::UnionBytes(_) if offset == 0
+                    && self.view_layout(target, range)?.size == self.view_layout(field_ty, range)?.size => {
+                    Value::Uninit(field_ty)
+                }
+                Value::UnionBytes(_) => self.memory_value(stored, ty, 0, field_ty, range, depth + 1)?,
+                _ => return Err(unsupported_view(range)),
+            };
+            self.write_memory(
+                &mut field,
+                field_ty,
+                offset,
+                target,
+                value,
+                range,
+                depth + 1,
+            )?;
+            *stored = Value::Union {
+                field: 0,
+                value: Arc::new(field),
+            };
+            return Ok(());
+        }
+        if target == Ty::int(IntTy::U8)
+            && let Value::ByteFill { byte, .. } = *stored
+            && ty.as_int().is_some()
+        {
+            *stored = self.decode_byte_fill(ty, byte, range, depth)?;
+        }
         if target == Ty::int(IntTy::U8)
             && let (
                 Value::Int {
@@ -566,12 +665,18 @@ impl Evaluator<'_> {
         }
         if matches!(stored, Value::Uninit(_)) {
             *stored = self.expand_storage(ty, range)?;
+        } else if let Value::ByteFill { byte, .. } = *stored {
+            *stored = self.expand_byte_fill(ty, byte, range)?;
         }
-        let Value::Aggregate(fields) = stored else {
-            return Err(error(
-                range,
-                "partial scalar writes in constants are not supported yet".into(),
-            ));
+        let (variant, fields) = match stored {
+            Value::Aggregate(fields) => (0, fields),
+            Value::Variant { index, fields, .. } => (*index, fields),
+            _ => {
+                return Err(error(
+                    range,
+                    "partial scalar writes in constants are not supported yet".into(),
+                ));
+            }
         };
         let target_size = self.view_layout(target, range)?.size;
         if let TyKind::Array(element, _) = ty.kind() {
@@ -589,7 +694,7 @@ impl Evaluator<'_> {
                 .ok_or_else(|| unsupported_view(range))?;
             return self.write_memory(field, element, within, target, value, range, depth + 1);
         }
-        let index = self.memory_fields(ty, 0, range)?;
+        let index = self.memory_fields(ty, variant, range)?;
         let end = offset
             .checked_add(target_size)
             .ok_or_else(|| unsupported_view(range))?;

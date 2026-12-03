@@ -130,12 +130,24 @@ pub fn trait_requires_sized(items: &ItemTree, root: flux_hir::TraitId) -> bool {
 /// which dereferences as a built-in pointer that owns its value does, as
 /// rustc's: moves out of `*b`, and `*b` is mutable where `b` is.
 pub fn box_pointee(ty: Ty) -> Option<Ty> {
+    box_parts(ty).map(|(pointee, _)| pointee)
+}
+
+/// The pointee and allocator of the owned-box language type.
+pub fn box_parts(ty: Ty) -> Option<(Ty, Ty)> {
     let TyKind::Adt(adt, args) = ty.kind() else {
         return None;
     };
-    (Some(adt.strukt) == flux_hir::owned_box())
-        .then(|| args.first().copied())
-        .flatten()
+    let [pointee, allocator] = *args else {
+        return None;
+    };
+    (Some(adt.strukt) == flux_hir::owned_box()).then_some((pointee, allocator))
+}
+
+/// Pointees of boxes that retain the same allocator during unsizing.
+pub fn box_unsize_pointees(from: Ty, to: Ty) -> Option<(Ty, Ty)> {
+    let ((from, source), (to, target)) = (box_parts(from)?, box_parts(to)?);
+    (source == target).then_some((from, to))
 }
 
 /// The pointer stored by the trusted core Pin wrapper.
@@ -173,10 +185,9 @@ pub enum ReceiverWrap {
 pub fn receiver_wrap(items: &ItemTree, ty: Ty) -> Option<(ReceiverWrap, Ty)> {
     match ty.kind() {
         TyKind::Ref(m, pointee) => Some((ReceiverWrap::Ref(m), pointee)),
+        _ if let Some(pointee) = box_pointee(ty) => Some((ReceiverWrap::Box, pointee)),
         TyKind::Adt(adt, args) if args.len() == 1 => {
-            let wrap = if Some(adt.strukt) == flux_hir::owned_box() {
-                ReceiverWrap::Box
-            } else if is_lang_struct(items, adt.strukt, "arc") {
+            let wrap = if is_lang_struct(items, adt.strukt, "arc") {
                 ReceiverWrap::Arc
             } else if is_lang_struct(items, adt.strukt, "rc") {
                 ReceiverWrap::Rc

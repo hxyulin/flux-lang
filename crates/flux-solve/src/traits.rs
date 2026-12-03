@@ -225,8 +225,8 @@ pub fn caller_owner_projections(sigs: &Signatures, owner: Option<Owner>) -> Vec<
     out
 }
 
-/// Equalities on a bound's own Self, distinguished before substitution
-/// from equalities originating in its associated-type declarations.
+/// Header equalities implied by a bound, excluding those originating in
+/// associated type declarations.
 pub fn caller_supertrait_projections(sigs: &Signatures, env: &[Predicate]) -> Vec<Projection> {
     let mut out = Vec::new();
     let self_param = Ty::param(0, flux_intern::kw::SelfUpper);
@@ -240,7 +240,12 @@ pub fn caller_supertrait_projections(sigs: &Signatures, env: &[Predicate]) -> Ve
         out.extend(
             sig.implied
                 .iter()
-                .filter(|q| q.alias.args[0] == self_param)
+                .filter(|q| {
+                    q.alias.args[0] == self_param
+                        || sig
+                            .projected_supertraits
+                            .contains(&alias_predicate(q.alias))
+                })
                 .map(|q| q.subst(&args)),
         );
     }
@@ -313,11 +318,23 @@ const RIGID_RECURSION_LIMIT: usize = u128::BITS as usize;
 
 /// Reuse proofs that depend on the same still-active coinductive hypotheses.
 pub struct CoinductiveMemo<Goal> {
-    frames: Vec<u64>,
+    frames: Vec<CoinductiveFrame>,
     next_frame: u64,
     dependencies: u128,
     uses: u32,
-    answers: rustc_hash::FxHashMap<Goal, (u128, u64)>,
+    answers: rustc_hash::FxHashMap<Goal, usize>,
+    proofs: Vec<CoinductiveProof>,
+}
+
+struct CoinductiveFrame {
+    id: u64,
+    dependents: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CoinductiveProof {
+    dependencies: u128,
+    frame: u64,
 }
 
 impl<Goal> Default for CoinductiveMemo<Goal> {
@@ -328,6 +345,7 @@ impl<Goal> Default for CoinductiveMemo<Goal> {
             dependencies: 0,
             uses: 0,
             answers: Default::default(),
+            proofs: Vec::new(),
         }
     }
 }
@@ -339,10 +357,14 @@ impl<Goal: Eq + std::hash::Hash> CoinductiveMemo<Goal> {
         self.dependencies = 0;
         self.uses = 0;
         self.answers.clear();
+        self.proofs.clear();
     }
 
     pub fn enter(&mut self) {
-        self.frames.push(self.next_frame);
+        self.frames.push(CoinductiveFrame {
+            id: self.next_frame,
+            dependents: Vec::new(),
+        });
         self.next_frame += 1;
     }
 
@@ -355,13 +377,16 @@ impl<Goal: Eq + std::hash::Hash> CoinductiveMemo<Goal> {
     }
 
     pub fn reusable(&self, goal: &Goal, auto_path: impl FnOnce(usize) -> bool) -> Option<u128> {
-        let &(dependencies, frame) = self.answers.get(goal)?;
+        let CoinductiveProof {
+            dependencies,
+            frame,
+        } = self.proofs[*self.answers.get(goal)?];
         if dependencies == 0 {
             return Some(0);
         }
         // A frame identifies its exact active prefix. Coinduction requires
         // every edge from the first assumption to the new consumer to be auto.
-        (self.frames.get(Self::deepest(dependencies)) == Some(&frame)
+        (self.frames.get(Self::deepest(dependencies)).map(|f| f.id) == Some(frame)
             && auto_path(dependencies.trailing_zeros() as usize))
         .then_some(dependencies)
     }
@@ -392,12 +417,50 @@ impl<Goal: Eq + std::hash::Hash> CoinductiveMemo<Goal> {
     }
 
     pub fn remember(&mut self, goal: Goal, dependencies: u128) {
+        let index = *self.answers.entry(goal).or_insert_with(|| {
+            let index = self.proofs.len();
+            self.proofs.push(CoinductiveProof::default());
+            index
+        });
+        self.store_proof(index, dependencies);
+    }
+
+    fn store_proof(&mut self, index: usize, dependencies: u128) {
+        let previous = self.proofs[index];
         let frame = if dependencies == 0 {
             0
         } else {
-            self.frames[Self::deepest(dependencies)]
+            let frame = &mut self.frames[Self::deepest(dependencies)];
+            if previous.dependencies == 0 || previous.frame != frame.id {
+                frame.dependents.push(index);
+            }
+            frame.id
         };
-        self.answers.insert(goal, (dependencies, frame));
+        self.proofs[index] = CoinductiveProof {
+            dependencies,
+            frame,
+        };
+    }
+
+    /// A completed proof discharges its frame from cached subproofs. Replace
+    /// that hypothesis with the active ancestors the proof still needs.
+    /// Call only after proving the frame without untracked cuts or effects.
+    pub fn discharge(&mut self) {
+        let depth = self.frames.len() - 1;
+        let frame = &mut self.frames[depth];
+        let frame_id = frame.id;
+        let dependents = std::mem::take(&mut frame.dependents);
+        if dependents.is_empty() {
+            return;
+        }
+        let own = 1_u128 << depth;
+        let outer = self.dependencies & (own - 1);
+        for index in dependents {
+            let proof = self.proofs[index];
+            if proof.frame == frame_id && proof.dependencies & own != 0 {
+                self.store_proof(index, (proof.dependencies ^ own) | outer);
+            }
+        }
     }
 }
 
@@ -607,6 +670,11 @@ impl<'a> RigidSolver<'a> {
         result
     }
 
+    /// Normalize a body type with its caller's bounds and reveal its opaques.
+    pub fn normalize_revealed(&self, ty: Ty) -> Ty {
+        normalize_and_reveal(self.sigs, ty, |ty| self.normalize_ty(ty, None))
+    }
+
     pub fn normalize_rhs(&self, p: Projection) -> Ty {
         self.normalize_ty(p.ty, Some(p.alias))
     }
@@ -622,7 +690,8 @@ impl<'a> RigidSolver<'a> {
         })
     }
 
-    fn normalize_goal(&self, p: Predicate) -> Predicate {
+    /// Normalize a predicate's inputs in this proof's caller environment.
+    pub fn normalize_goal(&self, p: Predicate) -> Predicate {
         caller::map_predicate(p, |ty| self.normalize_ty(ty, None))
     }
 
@@ -689,10 +758,15 @@ impl<'a> RigidSolver<'a> {
         let cuts = self.proof_cuts.get();
         let coinductive_uses = path.memo.uses();
         let parent_dependencies = path.memo.begin_proof();
+        path.push(goal);
         let proven = self.prove_membership(goal, path);
-        let dependencies = path.memo.end_proof(parent_dependencies);
         let cuts = self.proof_cuts.get().wrapping_sub(cuts);
         let coinductive_cuts = path.memo.uses().wrapping_sub(coinductive_uses);
+        if proven && cuts == coinductive_cuts {
+            path.memo.discharge();
+        }
+        path.pop();
+        let dependencies = path.memo.end_proof(parent_dependencies);
         if cuts == 0 || (proven && cuts == coinductive_cuts) {
             if dependencies == 0 {
                 self.memberships_proven.borrow_mut().insert(goal, proven);
@@ -713,8 +787,7 @@ impl<'a> RigidSolver<'a> {
                         && goal.trait_ref.args.first() == Some(&params);
                 }
                 ClosureGoal::Upvars(types) => {
-                    path.push(goal);
-                    let proven = types.iter().all(|&self_ty| {
+                    return types.iter().all(|&self_ty| {
                         self.holds_at(
                             Predicate {
                                 self_ty,
@@ -723,8 +796,6 @@ impl<'a> RigidSolver<'a> {
                             path,
                         )
                     });
-                    path.pop();
-                    return proven;
                 }
                 ClosureGoal::No => {}
             }
@@ -733,30 +804,34 @@ impl<'a> RigidSolver<'a> {
             caller::matches(bounds, goal, self.bound_matching, |p| {
                 Self::normalize_predicate(self.items, self.sigs, self.projections, p)
             })
-        }) {
-            path.push(goal);
-            let proven = self.holds_at(owner, path);
-            path.pop();
-            if proven {
-                return true;
-            }
+        }) && self.holds_at(owner, path)
+        {
+            return true;
         }
-        if self.select(goal, path).is_some() {
+        if self.select_in_frame(goal, path).is_some() {
             return true;
         }
         let Some(nested) = auto_trait_requirements(self.items, self.sigs, goal) else {
             return false;
         };
-        path.push(goal);
-        let proven = nested.into_iter().all(|p| {
+        nested.into_iter().all(|p| {
             let p = self.normalize_goal(p);
             self.holds_at(p, path)
-        });
-        path.pop();
-        proven
+        })
     }
 
     fn select(&self, goal: Predicate, path: &mut ProofPath<'_>) -> Option<(ImplId, Vec<Ty>)> {
+        if path.stack.len() >= RIGID_RECURSION_LIMIT || path.stack.contains(&goal) {
+            self.record_overflow();
+            return None;
+        }
+        path.push(goal);
+        let result = self.select_in_frame(goal, path);
+        path.pop();
+        result
+    }
+
+    fn select_in_frame(&self, goal: Predicate, path: &mut ProofPath<'_>) -> Option<(ImplId, Vec<Ty>)> {
         // Normalizing an associated requirement can re-enter selection with a
         // fresh goal stack. Bound that path as well as membership recursion.
         let depth = self.depth.get();
@@ -765,17 +840,12 @@ impl<'a> RigidSolver<'a> {
             return None;
         }
         self.depth.set(depth + 1);
-        let result = self.select_at(goal, path);
+        let result = self.select_candidates(goal, path);
         self.depth.set(depth);
         result
     }
 
-    fn select_at(&self, goal: Predicate, path: &mut ProofPath<'_>) -> Option<(ImplId, Vec<Ty>)> {
-        if path.stack.len() >= RIGID_RECURSION_LIMIT || path.stack.contains(&goal) {
-            self.record_overflow();
-            return None;
-        }
-        path.push(goal);
+    fn select_candidates(&self, goal: Predicate, path: &mut ProofPath<'_>) -> Option<(ImplId, Vec<Ty>)> {
         let mut found = None;
         for imp in self
             .sigs
@@ -822,19 +892,20 @@ impl<'a> RigidSolver<'a> {
                 if p.is_tautology() {
                     return true;
                 }
+                // This candidate's equality is not in the caller environment.
+                // Both sides can use independent definitions of a repeated
+                // projection, such as Once<T>::Item inside a nested Chain.
                 let lhs = self.normalize_ty(Ty::alias(p.alias), None);
-                let rhs = self.normalize_rhs(p);
+                let rhs = self.normalize_ty(p.ty, None);
                 !has_error(lhs) && !has_error(rhs) && lhs == rhs
             }) {
                 continue;
             }
             if found.is_some() {
-                path.pop();
                 return None;
             }
             found = Some((imp, args));
         }
-        path.pop();
         found
     }
 }
@@ -903,7 +974,7 @@ pub fn declared_projections(
     out
 }
 
-/// `predicates` with the supertraits each implies, transitively, without
+/// `predicates` with the supertraits and associated supertrait bounds each implies, without
 /// repeats. The bounds of their associated types (`type Out: Bound;`) are
 /// left to [`alias_bounds`], as rustc leaves them: `type Inner: Tr;`
 /// would go on forever, and nested ones multiply.
@@ -912,9 +983,9 @@ pub fn elaborate(sigs: &Signatures, predicates: &[Predicate]) -> Vec<Predicate> 
     // without allocating a traversal stack or a set for a short input.
     if predicates.len() <= 8
         && predicates.iter().all(|p| {
-            sigs.traits
-                .get(p.trait_ref.trait_)
-                .is_none_or(|sig| sig.supertraits.is_empty())
+            sigs.traits.get(p.trait_ref.trait_).is_none_or(|sig| {
+                sig.supertraits.is_empty() && sig.projected_supertraits.is_empty()
+            })
         })
     {
         let mut out = Vec::with_capacity(predicates.len());
@@ -946,7 +1017,7 @@ pub fn elaborate(sigs: &Signatures, predicates: &[Predicate]) -> Vec<Predicate> 
         let Some(sig) = sigs.traits.get(p.trait_ref.trait_) else {
             continue;
         };
-        if sig.supertraits.is_empty() {
+        if sig.supertraits.is_empty() && sig.projected_supertraits.is_empty() {
             continue;
         }
         active.insert(p.trait_ref.trait_);
@@ -964,6 +1035,9 @@ pub fn elaborate(sigs: &Signatures, predicates: &[Predicate]) -> Vec<Predicate> 
             long.extend_from_slice(p.trait_ref.args);
             &long
         };
+        for sup in sig.projected_supertraits.iter().rev() {
+            stack.push((sup.subst(args), false));
+        }
         for sup in sig.supertraits.iter().rev() {
             stack.push((sup.subst(args).with_self(p.self_ty), false));
         }
@@ -1038,21 +1112,33 @@ pub fn alias_bounds(sigs: &Signatures, env: &[Predicate], ty: Ty) -> Vec<Predica
     let TyKind::Alias(alias) = ty.kind() else {
         return Vec::new();
     };
+    let mut root = alias.self_ty();
+    while let TyKind::Alias(owner) = root.kind() {
+        root = owner.self_ty();
+    }
+    let mut bounds = match root.kind() {
+        TyKind::Opaque(opaque) => opaque_bounds(sigs, opaque)
+            .into_iter()
+            .filter(|predicate| predicate.self_ty == ty)
+            .collect(),
+        _ => Vec::new(),
+    };
     let Some(sig) = sigs.traits.get(alias.trait_) else {
-        return Vec::new();
+        return bounds;
     };
     if !sig.type_bounds.iter().any(|&(name, _)| name == alias.name)
         || !in_env(sigs, env, alias_predicate(alias))
     {
-        return Vec::new();
+        return bounds;
     }
-    let bounds: Vec<Predicate> = sig
+    let declared: Vec<Predicate> = sig
         .type_bounds
         .iter()
         .filter(|&&(name, _)| name == alias.name)
         .map(|&(_, bound)| bound.subst(&alias.template_args()).with_self(ty))
         .collect();
-    elaborate(sigs, &bounds)
+    bounds.extend(elaborate(sigs, &declared));
+    bounds
 }
 
 /// Whether `env`, elaborated bounds, has `goal`, or the bounds of its
@@ -1721,29 +1807,35 @@ impl Normalizer<'_> {
                 {
                     return self.go(p.ty, depth + 1);
                 }
-                if let TyKind::Opaque(opaque) = args[0].kind()
-                    && let Some(p) = opaque_projections(sigs, opaque)
+                let goal = alias_predicate(alias);
+                if let TyKind::Opaque(opaque) = args[0].kind() {
+                    if let Some(p) = opaque_projections(sigs, opaque)
                         .into_iter()
                         .find(|p| p.alias == alias)
-                {
-                    return self.go(p.ty, depth + 1);
+                    {
+                        return self.go(p.ty, depth + 1);
+                    }
+                    // An opaque's membership supplies an abstract output
+                    // unless its declaration fixes that output. A blanket
+                    // impl cannot use the same membership to rewrite it.
+                    if opaque_bounds(sigs, opaque).contains(&goal) {
+                        return Ty::alias(alias);
+                    }
                 }
                 if self.caller_only {
                     if let Some(proof) = self.impl_proof
-                        && !in_env(sigs, proof.abstract_outputs, alias_predicate(alias))
+                        && !in_env(sigs, proof.abstract_outputs, goal)
                         // Conditional impls cannot specialize a caller-owned
                         // output. Globally definite impls retain their RHS.
-                        && (!in_env(sigs, &proof.env, alias_predicate(alias))
-                            || select_definite_impl(items, sigs, alias_predicate(alias)).is_some())
-                        && let Some((imp, args)) =
-                            proof.select_impl(alias_predicate(alias))
+                        && (!in_env(sigs, &proof.env, goal)
+                            || select_definite_impl(items, sigs, goal).is_some())
+                        && let Some((imp, args)) = proof.select_impl(goal)
                         && let Some(ty) = instantiate_impl_type(sigs, imp, alias, &args)
                     {
                         return self.go(ty, depth + 1);
                     }
                     return Ty::alias(alias);
                 }
-                let goal = alias_predicate(alias);
                 if let Some((imp, impl_args)) = self
                     .impl_proof
                     .and_then(|proof| proof.select_impl(goal))
@@ -1804,17 +1896,16 @@ pub fn instance_ty(items: &ItemTree, sigs: &Signatures, ty: Ty, args: &[Ty]) -> 
 
 /// Normalize projections and reveal hidden types, including projections that
 /// become resolvable only after an opaque receiver is revealed.
-pub fn normalize_revealed(
-    items: &ItemTree,
-    sigs: &Signatures,
-    env: &[Projection],
-    mut ty: Ty,
-) -> Ty {
+pub fn normalize_revealed(items: &ItemTree, sigs: &Signatures, env: &[Projection], ty: Ty) -> Ty {
+    normalize_and_reveal(sigs, ty, |ty| normalize(items, sigs, env, ty))
+}
+
+fn normalize_and_reveal(sigs: &Signatures, mut ty: Ty, normalize: impl Fn(Ty) -> Ty) -> Ty {
     if !ty.has_aliases_or_opaques() {
         return ty;
     }
     for _ in 0..=64 {
-        let normalized = normalize(items, sigs, env, ty);
+        let normalized = normalize(ty);
         let revealed = reveal(sigs, normalized);
         if revealed == normalized {
             return normalized;
@@ -2048,14 +2139,21 @@ fn impl_bounds(
         }
         let expected = normalize_projection_rhs(items, sigs, &[], projection);
         let actual = normalize(items, sigs, &[], Ty::alias(projection.alias));
+        // A different outer constructor cannot match at any lifetime. Types
+        // with bound projection lifetimes still need their occurrence rows.
+        let distinct_constructors = projection.alias.owner_lifetimes == 0
+            && projection.alias.family_lifetimes == 0
+            && projection.alias.family_args.is_empty()
+            && std::mem::discriminant(&actual.kind()) != std::mem::discriminant(&expected.kind());
         if actual != expected
             && closed(actual)
             && closed(expected)
             && !actual.has_aliases()
             && !expected.has_aliases()
-            && crate::regions::slots(items, actual) == 0
-            && crate::regions::slots(items, expected) == 0
-            && !crate::fn_regions::same_shape(actual, expected)
+            && (distinct_constructors
+                || (crate::regions::slots(items, actual) == 0
+                    && crate::regions::slots(items, expected) == 0
+                    && !crate::fn_regions::same_shape(actual, expected)))
         {
             return None;
         }
@@ -2316,7 +2414,7 @@ fn bind_by_projections_with(
     sigs: &Signatures,
     imp: ImplId,
     binds: &mut [Option<Ty>],
-    mut normalize: impl FnMut(Ty, Projection) -> Option<Ty>,
+    normalize: impl Fn(Ty, Projection) -> Option<Ty>,
 ) {
     let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
     if binds.iter().all(Option::is_some) || projections.is_empty() {
@@ -2344,10 +2442,24 @@ fn bind_by_projections_with(
                 continue;
             }
             let mut found = binds.to_vec();
-            if match_ty(p.ty, ty, &mut found) && found != binds {
-                binds.copy_from_slice(&found);
-                progress = true;
+            let normalize_ty = |ty| normalize(ty, p).unwrap_or(ty);
+            let mut deferred = Vec::new();
+            if !match_impl_argument(p.ty, ty, &mut found, &normalize_ty, &mut deferred, 0)
+                || found == binds
+            {
+                continue;
             }
+            if !deferred.is_empty() {
+                let args: Vec<_> = found.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
+                if deferred.into_iter().any(|(pattern, actual)| {
+                    let pattern = pattern.subst(&args);
+                    pattern.has_error() || normalize_ty(pattern) != normalize_ty(actual)
+                }) {
+                    continue;
+                }
+            }
+            binds.copy_from_slice(&found);
+            progress = true;
         }
         if !progress {
             return;
@@ -2429,7 +2541,7 @@ fn evaluate_with(
         env,
         unsized_params,
         memo: Default::default(),
-        other_cuts: 0,
+        cut: usize::MAX,
         overflowed: false,
         bound_matching,
     };
@@ -2472,7 +2584,9 @@ struct Holds<'a> {
     env: &'a [Predicate],
     /// Answers that can be used without assuming an active ancestor.
     memo: rustc_hash::FxHashMap<Predicate, bool>,
-    other_cuts: u32,
+    /// The earliest active goal on which an inductive cycle depended.
+    /// An untracked cut or a depth overflow uses zero.
+    cut: usize,
 }
 
 impl Holds<'_> {
@@ -2488,23 +2602,23 @@ impl Holds<'_> {
         }
         let parent_dependencies = path.memo.begin_proof();
         let coinductive_uses = path.memo.uses();
-        let cuts = self.other_cuts;
+        let outer_cut = std::mem::replace(&mut self.cut, usize::MAX);
         let holds = self.prove(goal, path);
+        let cut = self.cut;
+        self.cut = cut.min(outer_cut);
         let dependencies = path.memo.end_proof(parent_dependencies);
-        if cuts == self.other_cuts && (holds || coinductive_uses == path.memo.uses()) {
+        // A failed inductive proof can discharge cycles wholly within its
+        // own search. Only cycles through an ancestor can change the result.
+        let local_failure = !holds
+            && !is_auto_trait(self.items, goal.trait_ref.trait_)
+            && cut >= path.stack.len();
+        if (cut == usize::MAX || local_failure) && (holds || coinductive_uses == path.memo.uses()) {
             if dependencies == 0 {
                 self.memo.insert(goal, holds);
             } else {
                 path.memo.remember(goal, dependencies);
             }
         }
-        holds
-    }
-
-    fn nested(&mut self, goal: Predicate, nested: Predicate, path: &mut ProofPath<'_>) -> bool {
-        path.push(goal);
-        let holds = self.holds_at(nested, path);
-        path.pop();
         holds
     }
 
@@ -2525,18 +2639,31 @@ impl Holds<'_> {
             if coinductive && start < u128::BITS as usize {
                 path.memo.use_dependencies(1 << start);
             } else {
-                self.other_cuts = self.other_cuts.wrapping_add(1);
+                self.cut = self.cut.min(if coinductive { 0 } else { start });
             }
             self.overflowed |= !coinductive;
             return coinductive;
         }
         if path.stack.len() > 256 {
-            self.other_cuts = self.other_cuts.wrapping_add(1);
+            self.cut = 0;
             self.overflowed = true;
             return false;
         }
+        // One frame represents this hypothesis for the entire proof. Its
+        // sibling subgoals may reuse proofs that depend on the same frame.
+        path.push(goal);
+        let result = self.prove_nested(goal, path);
+        if result && self.cut == usize::MAX {
+            path.memo.discharge();
+        }
+        path.pop();
+        result
+    }
+
+    fn prove_nested(&mut self, goal: Predicate, path: &mut ProofPath<'_>) -> bool {
+        let (items, sigs, env) = (self.items, self.sigs, self.env);
         if let Some(owner) = declared_alias_bound(sigs, goal, |bounds| bounds.contains(&goal))
-            && self.nested(goal, owner, path)
+            && self.holds_at(owner, path)
         {
             return true;
         }
@@ -2568,7 +2695,7 @@ impl Holds<'_> {
                             self_ty: ty,
                             trait_ref,
                         };
-                        self.nested(goal, upvar, path)
+                        self.holds_at(upvar, path)
                     });
                 }
                 // Other traits hold through blanket `impl` blocks, below.
@@ -2598,7 +2725,7 @@ impl Holds<'_> {
             let nested = sigs.impl_predicates.get(imp).into_iter().flatten();
             nested
                 .copied()
-                .all(|p| self.nested(goal, normalize_predicate(items, sigs, p.subst(&args)), path))
+                .all(|p| self.holds_at(normalize_predicate(items, sigs, p.subst(&args)), path))
         });
         if holds {
             return true;
@@ -2608,7 +2735,7 @@ impl Holds<'_> {
         };
         nested
             .into_iter()
-            .all(|p| self.nested(goal, normalize_predicate(items, sigs, p), path))
+            .all(|p| self.holds_at(normalize_predicate(items, sigs, p), path))
     }
 }
 
@@ -2746,9 +2873,7 @@ pub fn auto_trait_requirements(
             types
         }
         TyKind::Adt(adt, args) => {
-            if items.trait_impls.get(&t).into_iter().flatten().any(|&imp| {
-                matches!(sigs.impls.get(imp).map(|ty| ty.kind()), Some(TyKind::Adt(a, _)) if a.strukt == adt.strukt)
-            }) {
+            if sigs.impl_index.has_nominal_impl(t, adt.strukt) {
                 return None;
             }
             if crate::is_lang_struct(items, adt.strukt, "phantom_pinned")
@@ -3146,6 +3271,33 @@ pub fn has_interior_mutability(items: &ItemTree, sigs: &Signatures, ty: Ty) -> b
 #[cfg(test)]
 mod query_cache_tests {
     use super::*;
+
+    #[test]
+    fn completed_cycle_keeps_its_subproofs() {
+        let mut memo = CoinductiveMemo::default();
+        memo.enter();
+        memo.enter();
+        memo.enter();
+        memo.remember("member", 0b101);
+        memo.use_dependencies(0b010);
+        memo.discharge();
+        memo.leave();
+        assert_eq!(memo.reusable(&"member", |first| first == 0), Some(0b011));
+        assert_eq!(memo.reusable(&"member", |_| false), None);
+
+        memo.discharge();
+        memo.leave();
+        assert_eq!(memo.reusable(&"member", |first| first == 0), Some(1));
+        memo.discharge();
+        memo.leave();
+        assert_eq!(memo.reusable(&"member", |_| false), Some(0));
+
+        memo.enter();
+        memo.remember("failed cycle", 1);
+        memo.leave();
+        memo.enter();
+        assert_eq!(memo.reusable(&"failed cycle", |_| true), None);
+    }
 
     #[test]
     fn active_selection_bypasses_completed_root_answers() {

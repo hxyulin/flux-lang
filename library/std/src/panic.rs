@@ -3,17 +3,22 @@
 pub use core::panic::*;
 use core::any::Any;
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use crate::boxed::Box;
 use crate::string::String;
 
 /// The payload and source location supplied to a panic hook.
+#[derive(Debug)]
 pub struct PanicHookInfo<'a> {
     payload: &'a (dyn Any + Send),
     location: &'a Location<'static>,
 }
 impl<'a> PanicHookInfo<'a> {
     pub fn payload(&self) -> &(dyn Any + Send) { self.payload }
+    /// Returns the panic message when the payload is a string.
+    pub fn payload_as_str(&self) -> Option<&str> {
+        payload_str(self.payload)
+    }
     pub fn location(&self) -> Option<&Location<'_>> { Some(self.location) }
 }
 impl core::fmt::Display for PanicHookInfo<'_> {
@@ -27,18 +32,79 @@ pub type PanicInfo<'a> = PanicHookInfo<'a>;
 type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
 static HOOK: crate::sync::RwLock<Option<Hook>> = crate::sync::RwLock::new(None);
 
-fn message(payload: &(dyn Any + Send)) -> &str {
-    if let Some(value) = payload.downcast_ref::<&'static str>() { value }
-    else if let Some(value) = payload.downcast_ref::<String>() { value.as_str() }
-    else { "Box<dyn Any>" }
+fn payload_str(payload: &(dyn Any + Send)) -> Option<&str> {
+    if let Some(value) = payload.downcast_ref::<&'static str>() {
+        Some(value)
+    } else {
+        payload.downcast_ref::<String>().map(String::as_str)
+    }
 }
+
+fn message(payload: &(dyn Any + Send)) -> &str {
+    payload_str(payload).unwrap_or("Box<dyn Any>")
+}
+
+#[repr(u8)]
+enum BacktraceStyle {
+    Off = 1,
+    Short,
+    Full,
+}
+
+fn backtrace_style() -> BacktraceStyle {
+    static STYLE: AtomicU8 = AtomicU8::new(0);
+    let style = STYLE.load(Ordering::Relaxed);
+    let style = if style == 0 {
+        let style = match crate::env::var_os("RUST_BACKTRACE") {
+            None => BacktraceStyle::Off,
+            Some(value) => match value.as_encoded_bytes() {
+                b"0" => BacktraceStyle::Off,
+                b"full" => BacktraceStyle::Full,
+                _ => BacktraceStyle::Short,
+            },
+        } as u8;
+        match STYLE.compare_exchange(0, style, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => style,
+            Err(previous) => previous,
+        }
+    } else {
+        style
+    };
+    match style {
+        2 => BacktraceStyle::Short,
+        3 => BacktraceStyle::Full,
+        _ => BacktraceStyle::Off,
+    }
+}
+
 fn default_hook(info: &PanicHookInfo<'_>) {
     let thread = crate::thread::try_current();
     let name = match &thread {
         Some(thread) => thread.name().unwrap_or("<unnamed>"),
         None => if crate::thread::is_main_thread() { "main" } else { "<unnamed>" },
     };
-    core::panicking::__panic_print(format_args!("{}", message(info.payload)), info.location, name);
+    let message = message(info.payload);
+    let location = info.location;
+    match backtrace_style() {
+        BacktraceStyle::Off => {
+            core::panicking::__panic_print(format_args!("{message}"), location, name, None);
+        }
+        style => {
+            let trace = crate::backtrace::Backtrace::force_capture();
+            match style {
+                BacktraceStyle::Full => core::panicking::__panic_print(
+                    format_args!("{message}"), location, name,
+                    Some(format_args!("stack backtrace:\n{trace:#}")),
+                ),
+                _ => core::panicking::__panic_print(
+                    format_args!("{message}"), location, name,
+                    Some(format_args!(
+                        "stack backtrace:\n{trace}note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n"
+                    )),
+                ),
+            }
+        }
+    }
 }
 
 pub fn set_hook(hook: Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>) {

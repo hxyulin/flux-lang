@@ -105,7 +105,7 @@ fn output(hash: &mut u64, input: &Input, output: Output, parents: &mut usize) ->
 }
 
 fn source(hash: &mut u64, text: &str, edition: Edition, parents: &mut usize, trace: bool) -> usize {
-    let lexed = LexedStr::with_edition(text, edition);
+    let lexed = LexedStr::for_source(text, edition);
     for error in lexed.errors() {
         mix(hash, error.token as u64);
         bytes(hash, &error.message);

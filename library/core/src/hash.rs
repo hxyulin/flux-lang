@@ -9,9 +9,16 @@
 //! `repr` type, `isize` by default) if it has more than one variant,
 //! then the fields in order.
 
+pub use crate::__derive_Hash as Hash;
+
 use crate::default::Default;
 use crate::intrinsics::slice_from_raw_parts;
 use crate::marker::PhantomData;
+
+mod sip;
+pub use self::sip::SipHasher;
+#[doc(hidden)]
+pub use self::sip::SipHasher13;
 
 /// A value that can be hashed.
 #[lang = "Hash"]

@@ -1,5 +1,178 @@
 //! Unix descriptor ownership and filesystem permission extensions.
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "os/linux.rs"]
+pub mod linux;
+
+#[cfg(target_os = "macos")]
+pub mod darwin {
+    pub(super) mod raw {
+        pub type blkcnt_t = u64;
+        pub type blksize_t = u64;
+        pub type dev_t = u64;
+        pub type ino_t = u64;
+        pub type mode_t = u32;
+        pub type nlink_t = u64;
+        pub type off_t = u64;
+        pub type time_t = i64;
+        pub type pthread_t = usize;
+
+        /// The legacy Darwin view of the native stat buffer.
+        #[repr(C)]
+        #[derive(Clone)]
+        pub struct stat {
+            pub st_dev: i32,
+            pub st_mode: u16,
+            pub st_nlink: u16,
+            pub st_ino: u64,
+            pub st_uid: u32,
+            pub st_gid: u32,
+            pub st_rdev: i32,
+            pub st_atime: i64,
+            pub st_atime_nsec: i64,
+            pub st_mtime: i64,
+            pub st_mtime_nsec: i64,
+            pub st_ctime: i64,
+            pub st_ctime_nsec: i64,
+            pub st_birthtime: i64,
+            pub st_birthtime_nsec: i64,
+            pub st_size: i64,
+            pub st_blocks: i64,
+            pub st_blksize: i32,
+            pub st_flags: u32,
+            pub st_gen: u32,
+            pub st_lspare: i32,
+            pub st_qspare: [i64; 2],
+        }
+    }
+
+    pub mod fs {
+        use super::raw::stat;
+        use crate::fs::{FileTimes, Metadata};
+        use crate::time::SystemTime;
+
+        macro_rules! metadata_ext {
+            ($($field:ident: $ty:ty),+ $(,)?) => {
+                /// Darwin extensions for reading the native metadata fields.
+                pub trait MetadataExt {
+                    #[deprecated(note = "use the metadata accessor methods")]
+                    fn as_raw_stat(&self) -> &stat;
+                    $(fn $field(&self) -> $ty;)+
+                    fn st_qspare(&self) -> [u64; 2];
+                }
+
+                impl MetadataExt for Metadata {
+                    fn as_raw_stat(&self) -> &stat {
+                        // SAFETY: Metadata retains the aligned Darwin stat
+                        // buffer, and this C-layout type matches its fields.
+                        unsafe { &*self.native.as_ptr().cast::<stat>() }
+                    }
+
+                    $(fn $field(&self) -> $ty { self.as_raw_stat().$field as $ty })+
+
+                    fn st_qspare(&self) -> [u64; 2] {
+                        let [first, second] = self.as_raw_stat().st_qspare;
+                        [first as u64, second as u64]
+                    }
+                }
+            };
+        }
+        metadata_ext! {
+            st_dev: u64,
+            st_ino: u64,
+            st_mode: u32,
+            st_nlink: u64,
+            st_uid: u32,
+            st_gid: u32,
+            st_rdev: u64,
+            st_size: u64,
+            st_atime: i64,
+            st_atime_nsec: i64,
+            st_mtime: i64,
+            st_mtime_nsec: i64,
+            st_ctime: i64,
+            st_ctime_nsec: i64,
+            st_birthtime: i64,
+            st_birthtime_nsec: i64,
+            st_blksize: u64,
+            st_blocks: u64,
+            st_flags: u32,
+            st_gen: u32,
+            st_lspare: u32,
+        }
+
+        mod sealed {
+            pub trait Sealed {}
+            impl Sealed for crate::fs::FileTimes {}
+        }
+
+        /// Darwin extensions to file timestamp updates.
+        pub trait FileTimesExt: sealed::Sealed {
+            /// Selects the file's creation time.
+            fn set_created(self, time: SystemTime) -> Self;
+        }
+
+        impl FileTimesExt for FileTimes {
+            fn set_created(self, time: SystemTime) -> Self {
+                self.with_created(time)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod macos {
+    pub mod fs {
+        pub use super::super::darwin::fs::{FileTimesExt, MetadataExt};
+    }
+
+    #[deprecated(note = "use libc for platform C types")]
+    pub mod raw {
+        pub use super::super::darwin::raw::*;
+    }
+}
+
 pub mod unix {
+    /// Legacy aliases to the Unix platform's raw types.
+    #[deprecated(note = "use libc for platform C types")]
+    pub mod raw {
+        pub type uid_t = u32;
+        pub type gid_t = u32;
+        pub type pid_t = i32;
+
+        #[cfg(target_os = "macos")]
+        pub use crate::os::darwin::raw::{
+            blkcnt_t, blksize_t, dev_t, ino_t, mode_t, nlink_t, off_t, pthread_t, time_t,
+        };
+
+        #[cfg(target_os = "linux")]
+        pub type dev_t = u64;
+        #[cfg(target_os = "linux")]
+        pub type ino_t = u64;
+        #[cfg(target_os = "linux")]
+        pub type mode_t = u32;
+        #[cfg(target_os = "linux")]
+        pub type pthread_t = u64;
+        #[cfg(target_os = "linux")]
+        pub type time_t = i64;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub type blkcnt_t = i64;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub type blksize_t = i32;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub type nlink_t = u32;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub type off_t = i64;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub type blkcnt_t = u64;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub type blksize_t = u64;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub type nlink_t = u64;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        pub type off_t = u64;
+    }
+
     /// The Unix extension traits most code imports together.
     pub mod prelude {
         pub use super::thread::JoinHandleExt;
@@ -28,18 +201,68 @@ pub mod unix {
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
     pub mod process {
         pub use crate::process::command::ExitStatusExt;
+
+        /// Returns the process ID of the current process's parent.
+        pub fn parent_id() -> u32 {
+            unsafe extern "C" { fn getppid() -> i32; }
+            // SAFETY: getppid has no pointer arguments or preconditions.
+            unsafe { getppid() as u32 }
+        }
+
         pub trait CommandExt {
-            /// Runs before exec in the forked child, after stream/cwd setup.
+            /// Sets the first argument seen by the child process.
+            fn arg0<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Self;
+
+            /// Runs before exec, after stream and working-directory setup.
             /// # Safety
             /// The callback must only perform async-signal-safe operations.
             unsafe fn pre_exec<F>(&mut self, callback: F) -> &mut Self
             where F: FnMut() -> crate::io::Result<()> + Send + Sync + 'static;
+
+            /// Sets the child process's user ID.
+            fn uid(&mut self, id: u32) -> &mut Self;
+
+            /// Sets the child process's group ID.
+            fn gid(&mut self, id: u32) -> &mut Self;
+
+            /// Sets the process group. Zero puts the child in a new group.
+            fn process_group(&mut self, group: i32) -> &mut Self;
+
+            /// Replaces the current process. Returns an error if exec fails.
+            fn exec(&mut self) -> crate::io::Error;
+
+            /// Registers a callback subject to the same restrictions as pre_exec.
+            ///
+            /// # Safety
+            /// The callback must only perform async-signal-safe operations.
+            #[deprecated(note = "use unsafe pre_exec instead")]
+            unsafe fn before_exec<F>(&mut self, callback: F) -> &mut Self
+            where F: FnMut() -> crate::io::Result<()> + Send + Sync + 'static;
         }
         impl CommandExt for crate::process::Command {
+            fn arg0<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Self {
+                self.set_arg0(arg.as_ref())
+            }
+
             unsafe fn pre_exec<F>(&mut self, callback: F) -> &mut Self
             where F: FnMut() -> crate::io::Result<()> + Send + Sync + 'static {
                 // SAFETY: the caller guarantees the hook is safe after fork.
-                unsafe { self.before_exec(callback) }
+                unsafe { self.push_pre_exec(callback) }
+            }
+
+            fn uid(&mut self, id: u32) -> &mut Self { self.set_uid(id) }
+
+            fn gid(&mut self, id: u32) -> &mut Self { self.set_gid(id) }
+
+            fn process_group(&mut self, group: i32) -> &mut Self { self.set_process_group(group) }
+
+            fn exec(&mut self) -> crate::io::Error { self.exec_current_process() }
+
+            unsafe fn before_exec<F>(&mut self, callback: F) -> &mut Self
+            where F: FnMut() -> crate::io::Result<()> + Send + Sync + 'static {
+                // SAFETY: the legacy entry point requires the same callback
+                // restrictions as pre_exec.
+                unsafe { self.push_pre_exec(callback) }
             }
         }
     }
@@ -162,6 +385,35 @@ pub mod unix {
         }
         pub fn symlink<P: AsRef<crate::path::Path>, Q: AsRef<crate::path::Path>>(original: P, link: Q) -> crate::io::Result<()> {
             crate::fs::symlink(original.as_ref(), link.as_ref())
+        }
+        /// Changes the file's ownership, following symbolic links.
+        /// An omitted user or group ID keeps its existing value.
+        pub fn chown<P: AsRef<crate::path::Path>>(path: P, uid: Option<u32>, gid: Option<u32>) -> crate::io::Result<()> {
+            crate::fs::change_owner(path.as_ref(), uid, gid, true)
+        }
+        /// Changes ownership of the specified file or symbolic link itself.
+        /// An omitted user or group ID keeps its existing value.
+        pub fn lchown<P: AsRef<crate::path::Path>>(path: P, uid: Option<u32>, gid: Option<u32>) -> crate::io::Result<()> {
+            crate::fs::change_owner(path.as_ref(), uid, gid, false)
+        }
+        /// Changes ownership through an open descriptor. An omitted ID keeps
+        /// its current value.
+        pub fn fchown<F: crate::os::fd::AsFd>(file: F, uid: Option<u32>, gid: Option<u32>) -> crate::io::Result<()> {
+            use crate::os::fd::AsRawFd;
+            unsafe extern "C" {
+                #[link_name = "fchown"]
+                fn change_file_owner(fd: i32, uid: u32, gid: u32) -> i32;
+            }
+            let fd = file.as_fd();
+            // SAFETY: fd is borrowed from file for the duration of the call.
+            let result = unsafe {
+                change_file_owner(fd.as_raw_fd(), uid.unwrap_or(u32::MAX), gid.unwrap_or(u32::MAX))
+            };
+            if result < 0 { Err(crate::io::Error::last_os_error()) } else { Ok(()) }
+        }
+        /// Changes the root directory of the current process.
+        pub fn chroot<P: AsRef<crate::path::Path>>(path: P) -> crate::io::Result<()> {
+            crate::fs::chroot(path.as_ref())
         }
         pub trait MetadataExt {
             fn dev(&self) -> u64;
@@ -293,7 +545,7 @@ pub mod unix {
         }
     }
     pub mod net {
-        pub use crate::net::unix::{UnixDatagram, UnixListener, UnixStream};
+        pub use crate::net::unix::{Incoming, UnixDatagram, UnixListener, UnixStream};
 
         #[derive(Clone)]
         pub struct SocketAddr {
@@ -323,6 +575,10 @@ pub mod unix {
                 }
             }
             pub fn as_pathname(&self)->Option<&crate::path::Path>{self.path.as_ref().map(|path|path.as_path())}
+            #[cfg(target_os = "linux")]
+            pub(crate) fn abstract_name(&self) -> Option<&[u8]> {
+                self.abstract_name.as_ref().map(|name| name.as_os_str().as_encoded_bytes())
+            }
             pub fn is_unnamed(&self)->bool {
                 #[cfg(target_os = "linux")]
                 if self.abstract_name.is_some() { return false; }
@@ -495,6 +751,8 @@ pub mod fd {
 pub mod raw {
     pub use core::ffi::{
         c_char, c_double, c_float, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint, c_ulong,
-        c_ulonglong, c_ushort, c_void,
+        c_ulonglong, c_ushort,
     };
+    #[allow(non_camel_case_types)]
+    pub type c_void = core::ffi::c_void;
 }

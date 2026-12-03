@@ -418,6 +418,29 @@ fn safe_foreign_items_survive_item_fragment_matching() {
 }
 
 #[test]
+fn macros_inside_foreign_blocks_match_rustc() {
+    for (name, source, accepted) in [
+        (
+            "foreign_function_and_static",
+            include_str!("../../../tests/run/foreign_macro_items.rs"),
+            true,
+        ),
+        (
+            "foreign_macro_requires_foreign_items",
+            r#"macro_rules! declare { () => { struct Invalid; }; } unsafe extern "C" { declare!(); }"#,
+            false,
+        ),
+        (
+            "link_name_macro_requires_string",
+            r#"macro_rules! number { () => { 1 }; } unsafe extern "C" { #[link_name = number!()] fn f(); }"#,
+            false,
+        ),
+    ] {
+        compare(name, source, None, accepted, flux_syntax::Edition::E2024);
+    }
+}
+
+#[test]
 fn forwarded_type_fragments_in_attributes() {
     for (name, source, accepted) in [
         (

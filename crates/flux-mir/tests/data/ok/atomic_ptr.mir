@@ -69,7 +69,7 @@ fn main() -> () {
 
     bb6: {
         _17 = copy _12;
-        _16 = new::<&str>(copy _17) -> bb7;
+        _16 = new::<*mut &str>(copy _17) -> bb7;
     }
 
     bb7: {
@@ -78,7 +78,7 @@ fn main() -> () {
 
     bb8: {
         _21 = &two_phase _16;
-        _20 = get_mut::<&str>(move _21) -> bb9;
+        _20 = get_mut::<*mut &str>(move _21) -> bb9;
     }
 
     bb9: {
@@ -86,7 +86,7 @@ fn main() -> () {
         _18 = const ();
         StorageDead(_20);
         _23 = move _16;
-        _22 = into_inner::<&str>(move _23) -> bb10;
+        _22 = into_inner::<*mut &str>(move _23) -> bb10;
     }
 
     bb10: {

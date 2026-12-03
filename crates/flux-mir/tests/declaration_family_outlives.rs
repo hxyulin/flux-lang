@@ -83,6 +83,16 @@ fn forwarded_family_outlives_matches_rustc() {
             false,
         ),
         (
+            "output_trait_uses_same_family_lifetime",
+            "trait Event:Sized+'static{type Trigger<'a>:Trigger<Self>;}trait Entity:Event{}trait Trigger<E:Event>{}struct Components<'a>(&'a u32);impl<'a,E:Entity+Event<Trigger<'a>=Components<'a>>>Trigger<E>for Components<'a>{}struct Add;impl Event for Add{type Trigger<'a>=Components<'a>;}impl Entity for Add{}",
+            true,
+        ),
+        (
+            "output_trait_requires_different_family_lifetime",
+            "trait Event:Sized+'static{type Trigger<'a>:Trigger<Self>;}trait Entity:Event{}trait Trigger<E:Event>{}struct Components<'a>(&'a u32);impl<'a,E:Entity+Event<Trigger<'static>=Components<'a>>>Trigger<E>for Components<'a>{}struct Add;impl Event for Add{type Trigger<'a>=Components<'a>;}impl Entity for Add{}",
+            false,
+        ),
+        (
             "selected_owner_static_missing",
             "trait S{type Out<'a>:'a where Self:'a;}struct A<T>(T);impl<T:'static>S for A<T>{type Out<'a>=&'a u32 where Self:'a;}struct W<T>(T);impl<T>S for W<T>{type Out<'a>=<A<T>as S>::Out<'a>where Self:'a;}",
             false,
@@ -130,6 +140,16 @@ fn forwarded_family_outlives_matches_rustc() {
         (
             "trait_owner_wrong_occurrence",
             "trait Family<'a>{type Output:'a;}fn get<'a,Y:Family<'a>>(_: &'a Y)->&'a Y::Output{panic!()}fn compare<Y:for<'a>Family<'a>>(a:&Y,b:&Y)->bool where for<'a><Y as Family<'a>>::Output:PartialEq<<Y as Family<'static>>::Output>{get(a)==get(b)}",
+            false,
+        ),
+        (
+            "forwarded_reference_implies_matching_output_bound",
+            "trait Family<'p>{type Output;}trait Wrapped<'p>{type Output;}struct Wrapper<T>(T);impl<'p,T:Family<'p>> Wrapped<'p> for Wrapper<T>{type Output=T::Output;}fn need<'a,T:'a>(_:&mut &'a(),_:*mut T){}fn check<'a,'b,T:for<'p> Family<'p>>(_:&'a <Wrapper<T> as Wrapped<'b>>::Output,witness:&mut &'a(),item:*mut <T as Family<'b>>::Output){need(witness,item);}",
+            true,
+        ),
+        (
+            "forwarded_reference_keeps_distinct_owner_lifetimes",
+            "trait Family<'p>{type Output;}trait Wrapped<'p>{type Output;}struct Wrapper<T>(T);impl<'p,T:Family<'p>> Wrapped<'p> for Wrapper<T>{type Output=T::Output;}fn need<'a,T:'a>(_:&mut &'a(),_:*mut T){}fn check<'a,'b,'c,T:for<'p> Family<'p>>(_:&'a <Wrapper<T> as Wrapped<'b>>::Output,witness:&mut &'a(),item:*mut <T as Family<'c>>::Output){need(witness,item);}",
             false,
         ),
         (

@@ -11,7 +11,7 @@ use crate::cmp::Ordering::{self, Equal, Greater, Less};
 use crate::cmp::{Eq, Ord, PartialEq, PartialOrd};
 use crate::iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
 use crate::marker::Copy;
-use crate::ops::{FnMut, Index, IndexMut, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
+use crate::ops::{Bound, FnMut, Index, IndexMut, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
 use crate::option::Option::{self, None, Some};
 use crate::panicking::panic;
 use crate::result::Result::{self, Err, Ok};
@@ -87,6 +87,86 @@ impl Utf8Error {
     /// input ended in the middle of a character.
     pub const fn error_len(&self) -> Option<usize> {
         if self.error_len == 0 { None } else { Some(self.error_len as usize) }
+    }
+}
+
+impl [u8] {
+    /// Iterates over valid UTF-8 spans and the invalid sequences between them.
+    pub fn utf8_chunks(&self) -> Utf8Chunks<'_> {
+        Utf8Chunks { source: self }
+    }
+}
+
+/// A valid UTF-8 span and the invalid sequence that follows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Utf8Chunk<'a> {
+    valid: &'a str,
+    invalid: &'a [u8],
+}
+
+impl<'a> Utf8Chunk<'a> {
+    pub fn valid(&self) -> &'a str { self.valid }
+    pub fn invalid(&self) -> &'a [u8] { self.invalid }
+}
+
+/// Iterates over a byte slice's successive UTF-8 chunks.
+#[derive(Clone)]
+pub struct Utf8Chunks<'a> {
+    source: &'a [u8],
+}
+
+impl<'a> Iterator for Utf8Chunks<'a> {
+    type Item = Utf8Chunk<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let source = self.source;
+        if source.is_empty() { return None; }
+        let chunk = match from_utf8(source) {
+            Ok(valid) => {
+                self.source = &[];
+                Utf8Chunk { valid, invalid: &[] }
+            }
+            Err(error) => {
+                let (valid, invalid_and_rest) = source.split_at(error.valid_up_to());
+                let (invalid, rest) = invalid_and_rest.split_at(
+                    error.error_len().unwrap_or(invalid_and_rest.len()),
+                );
+                self.source = rest;
+                // SAFETY: validation guarantees that the prefix is UTF-8.
+                Utf8Chunk { valid: unsafe { from_utf8_unchecked(valid) }, invalid }
+            }
+        };
+        Some(chunk)
+    }
+}
+
+impl crate::iter::FusedIterator for Utf8Chunks<'_> {}
+
+impl crate::fmt::Debug for Utf8Chunks<'_> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("Utf8Chunks").field("source", &Utf8ChunkSource(self.source)).finish()
+    }
+}
+
+struct Utf8ChunkSource<'a>(&'a [u8]);
+
+impl crate::fmt::Debug for Utf8ChunkSource<'_> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        use crate::fmt::Write;
+        f.write_char('"')?;
+        for chunk in self.0.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if let Some(escape) = crate::fmt::escape_debug(c, true, false) {
+                    escape.write(f)?;
+                } else {
+                    f.write_char(c)?;
+                }
+            }
+            for &byte in chunk.invalid() {
+                write!(f, "\\x{:02X}", byte)?;
+            }
+        }
+        f.write_char('"')
     }
 }
 
@@ -585,9 +665,22 @@ impl str {
         from_utf8(v)
     }
 
+    /// Borrows mutable bytes as a string after validating UTF-8.
+    pub const fn from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
+        from_utf8_mut(v)
+    }
+
     /// The `str` the bytes are, which must be UTF-8.
     pub const unsafe fn from_utf8_unchecked(v: &[u8]) -> &str {
         unsafe { from_utf8_unchecked(v) }
+    }
+
+    /// Borrows mutable bytes as a string without validating UTF-8.
+    /// # Safety
+    /// The bytes must already contain valid UTF-8.
+    pub const unsafe fn from_utf8_unchecked_mut(v: &mut [u8]) -> &mut str {
+        // SAFETY: the caller guarantees UTF-8 validity.
+        unsafe { from_utf8_unchecked_mut(v) }
     }
 
     /// The length in bytes.
@@ -643,6 +736,26 @@ impl str {
             return index == bytes.len();
         }
         !is_continuation(bytes[index])
+    }
+
+    /// Finds the last character boundary at or before the requested byte.
+    pub const fn floor_char_boundary(&self, index: usize) -> usize {
+        let len = self.len();
+        let mut index = if index > len { len } else { index };
+        while !self.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    }
+
+    /// Finds the first character boundary at or after the requested byte.
+    pub const fn ceil_char_boundary(&self, index: usize) -> usize {
+        let len = self.len();
+        let mut index = if index > len { len } else { index };
+        while !self.is_char_boundary(index) {
+            index += 1;
+        }
+        index
     }
 
     /// Whether every byte is ASCII.
@@ -728,6 +841,21 @@ impl str {
         }
     }
 
+    /// Removes a matching prefix and suffix, if both are present and disjoint.
+    pub fn strip_circumfix<P: Pattern, S: Pattern>(&self, prefix: P, suffix: S) -> Option<&str> {
+        self.strip_prefix(prefix)?.strip_suffix(suffix)
+    }
+
+    /// Removes a matching prefix, or returns the original string.
+    pub fn trim_prefix<P: Pattern>(&self, prefix: P) -> &str {
+        self.strip_prefix(prefix).unwrap_or(self)
+    }
+
+    /// Removes a matching suffix, or returns the original string.
+    pub fn trim_suffix<P: Pattern>(&self, suffix: P) -> &str {
+        self.strip_suffix(suffix).unwrap_or(self)
+    }
+
     /// The parts before and after the first match of `delimiter`.
     pub fn split_once<P: Pattern>(&self, mut delimiter: P) -> Option<(&str, &str)> {
         let (start, end) = delimiter.next_match_in(self, 0, self.len())?;
@@ -810,18 +938,71 @@ impl str {
     /// The string split at byte `mid`, which must be a character
     /// boundary (or this panics).
     #[track_caller]
-    pub fn split_at(&self, mid: usize) -> (&str, &str) {
-        if !self.is_char_boundary(mid) {
-            panic("failed to slice string")
+    pub const fn split_at(&self, mid: usize) -> (&str, &str) {
+        match self.split_at_checked(mid) {
+            Some(parts) => parts,
+            None => panic("failed to slice string"),
         }
-        (substr(self, 0, mid), substr(self, mid, self.len()))
     }
 
     /// Splits at a byte offset if it is in bounds and a character boundary.
-    pub fn split_at_checked(&self, mid: usize) -> Option<(&str, &str)> {
+    pub const fn split_at_checked(&self, mid: usize) -> Option<(&str, &str)> {
         if self.is_char_boundary(mid) {
-            Some((substr(self, 0, mid), substr(self, mid, self.len())))
+            let (left, right) = self.as_bytes().split_at(mid);
+            // SAFETY: both halves start and end at UTF-8 character boundaries.
+            Some(unsafe { (from_utf8_unchecked(left), from_utf8_unchecked(right)) })
         } else { None }
+    }
+
+    /// Splits the string mutably at a character boundary.
+    #[track_caller]
+    pub const fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
+        match self.split_at_mut_checked(mid) {
+            Some(parts) => parts,
+            None => panic("failed to slice string"),
+        }
+    }
+
+    /// Splits the string mutably if `mid` is a character boundary in range.
+    pub const fn split_at_mut_checked(&mut self, mid: usize) -> Option<(&mut str, &mut str)> {
+        let bytes = self as *mut str as *mut [u8];
+        let len = bytes.len();
+        let start = bytes.cast::<u8>();
+        if mid > len {
+            return None;
+        }
+        // SAFETY: the read is in bounds. The two ranges are disjoint and
+        // each contains complete UTF-8 sequences after the boundary check.
+        unsafe {
+            if mid < len && is_continuation(start.add(mid).read()) {
+                return None;
+            }
+            Some((
+                from_utf8_unchecked_mut(crate::slice::from_raw_parts_mut(start, mid)),
+                from_utf8_unchecked_mut(crate::slice::from_raw_parts_mut(start.add(mid), len - mid)),
+            ))
+        }
+    }
+
+    /// # Safety
+    /// The ordered indices must be in bounds and on UTF-8 boundaries.
+    #[deprecated(note = "use `get_unchecked` instead")]
+    pub unsafe fn slice_unchecked(&self, begin: usize, end: usize) -> &str {
+        // SAFETY: the caller guarantees `begin..end` indexes a valid substring.
+        unsafe { self.get_unchecked(begin..end) }
+    }
+
+    /// # Safety
+    /// The ordered indices must be in bounds and on UTF-8 boundaries.
+    #[deprecated(note = "use `get_unchecked_mut` instead")]
+    pub unsafe fn slice_mut_unchecked(&mut self, begin: usize, end: usize) -> &mut str {
+        // SAFETY: the caller guarantees `begin..end` indexes a valid substring.
+        unsafe { self.get_unchecked_mut(begin..end) }
+    }
+
+    /// Returns the byte range occupied by a substring in this string.
+    pub fn substr_range(&self, substring: &str) -> Option<crate::range::Range<usize>> {
+        self.as_bytes().subslice_range(substring.as_bytes())
     }
 
     /// The string without leading whitespace.
@@ -881,6 +1062,11 @@ impl str {
         SplitTerminator { inner: SplitInternal::new(self, pat, false) }
     }
 
+    /// Splits from the end, omitting the empty part after a final delimiter.
+    pub fn rsplit_terminator<P: Pattern>(&self, pat: P) -> RSplitTerminator<'_, P> {
+        RSplitTerminator { inner: SplitInternal::new(self, pat, false) }
+    }
+
     /// The parts of the string between the matches of `pat`, each with
     /// the match that ends it.
     pub fn split_inclusive<P: Pattern>(&self, pat: P) -> SplitInclusive<'_, P> {
@@ -926,6 +1112,12 @@ impl str {
         Lines { rest: self }
     }
 
+    /// Iterates over lines separated by LF or CRLF.
+    #[deprecated(note = "use `lines` instead")]
+    pub fn lines_any(&self) -> LinesAny<'_> {
+        LinesAny(self.lines())
+    }
+
     /// The parts of the string between runs of whitespace.
     pub fn split_whitespace(&self) -> SplitWhitespace<'_> {
         SplitWhitespace { rest: self }
@@ -953,17 +1145,22 @@ impl str {
     pub fn escape_default(&self) -> EscapeDefault<'_> {
         EscapeDefault { chars: self.chars(), current: None }
     }
+
+    /// Escapes each character using its Unicode code point.
+    pub fn escape_unicode(&self) -> EscapeUnicode<'_> {
+        EscapeUnicode { chars: self.chars(), current: None }
+    }
     /// The string as UTF-16 code units.
     pub fn encode_utf16(&self) -> EncodeUtf16<'_> {
         EncodeUtf16 { chars: self.chars(), extra: 0 }
     }
     /// Removes leading ASCII whitespace.
-    pub fn trim_ascii_start(&self) -> &str {
+    pub const fn trim_ascii_start(&self) -> &str {
         // SAFETY: removing ASCII bytes from the front keeps valid UTF-8.
         unsafe { from_utf8_unchecked(self.as_bytes().trim_ascii_start()) }
     }
     /// Removes trailing ASCII whitespace.
-    pub fn trim_ascii_end(&self) -> &str {
+    pub const fn trim_ascii_end(&self) -> &str {
         // SAFETY: removing ASCII bytes from the back keeps valid UTF-8.
         unsafe { from_utf8_unchecked(self.as_bytes().trim_ascii_end()) }
     }
@@ -996,7 +1193,7 @@ impl<'a> DoubleEndedIterator for SplitAsciiWhitespace<'a> {
 impl crate::iter::FusedIterator for SplitAsciiWhitespace<'_> {}
 
 /// What [`str::escape_debug`] gives.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EscapeDebug<'a> { chars: Chars<'a>, current: Option<crate::char::EscapeDebug> }
 impl<'a> Iterator for EscapeDebug<'a> {
     type Item = char;
@@ -1019,7 +1216,7 @@ impl crate::fmt::Display for EscapeDebug<'_> {
 }
 
 /// What [`str::escape_default`] gives.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EscapeDefault<'a> { chars: Chars<'a>, current: Option<crate::char::EscapeDefault> }
 impl<'a> Iterator for EscapeDefault<'a> {
     type Item = char;
@@ -1040,8 +1237,36 @@ impl crate::fmt::Display for EscapeDefault<'_> {
     }
 }
 
+/// A string's hexadecimal Unicode escapes.
+#[derive(Clone, Debug)]
+pub struct EscapeUnicode<'a> { chars: Chars<'a>, current: Option<crate::char::EscapeUnicode> }
+
+impl Iterator for EscapeUnicode<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        loop {
+            if let Some(current) = &mut self.current {
+                if let Some(character) = current.next() { return Some(character); }
+            }
+            self.current = Some(self.chars.next()?.escape_unicode());
+        }
+    }
+}
+
+impl crate::iter::FusedIterator for EscapeUnicode<'_> {}
+
+impl crate::fmt::Display for EscapeUnicode<'_> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        for character in self.clone() {
+            crate::fmt::Write::write_char(f, character)?;
+        }
+        Ok(())
+    }
+}
+
 /// What [`str::encode_utf16`] gives.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EncodeUtf16<'a> { chars: Chars<'a>, extra: u16 }
 impl<'a> Iterator for EncodeUtf16<'a> {
     type Item = u16;
@@ -1275,6 +1500,34 @@ fn slice_error_fail(s: &str, begin: usize, end: usize) -> ! {
     crate::panicking::panic_fmt(format_args!(
         "{which} byte index {index} is not a char boundary; it is inside {ch:?} (bytes {range:?} of string)"
     ))
+}
+
+// SAFETY: check the byte range and UTF-8 boundaries before returning either
+// view. The mutable view retains the caller's exclusive borrow.
+unsafe impl SliceIndex<str> for (Bound<usize>, Bound<usize>) {
+    type Output = str;
+
+    fn get(self, s: &str) -> Option<&str> {
+        let range = crate::slice::tuple_range_checked(self, s.len())?;
+        get_substr(s, range.start, range.end)
+    }
+
+    fn get_mut(self, s: &mut str) -> Option<&mut str> {
+        let range = crate::slice::tuple_range_checked(self, s.len())?;
+        get_substr_mut(s, range.start, range.end)
+    }
+
+    #[track_caller]
+    fn index(self, s: &str) -> &str {
+        let range = crate::slice::range(self, ..s.len());
+        substr(s, range.start, range.end)
+    }
+
+    #[track_caller]
+    fn index_mut(self, s: &mut str) -> &mut str {
+        let range = crate::slice::range(self, ..s.len());
+        substr_mut(s, range.start, range.end)
+    }
 }
 
 impl<I: SliceIndex<str>> Index<I> for str {
@@ -1558,6 +1811,25 @@ impl<'a, P: Clone> Clone for SplitTerminator<'a, P> {
     }
 }
 
+/// The parts of a string split from the end without a trailing empty part.
+pub struct RSplitTerminator<'a, P> { inner: SplitInternal<'a, P> }
+
+impl<'a, P: Pattern> Iterator for RSplitTerminator<'a, P> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> { self.inner.next_back() }
+}
+
+impl<'a, P: CharPattern> DoubleEndedIterator for RSplitTerminator<'a, P> {
+    fn next_back(&mut self) -> Option<&'a str> { self.inner.next() }
+}
+
+impl<'a, P: Clone> Clone for RSplitTerminator<'a, P> {
+    fn clone(&self) -> Self { Self { inner: self.inner.clone() } }
+}
+
+impl<P: Pattern> crate::iter::FusedIterator for RSplitTerminator<'_, P> {}
+
 /// [`str::split_inclusive`]'s iterator: parts that end with the match
 /// that ends them.
 pub struct SplitInclusive<'a, P> {
@@ -1784,7 +2056,7 @@ impl<'a, P: Clone> Clone for RMatchIndices<'a, P> {
 }
 
 /// An iterator over a string's lines: what [`str::lines`] gives.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Lines<'a> {
     rest: &'a str,
 }
@@ -1809,11 +2081,74 @@ impl<'a> Iterator for Lines<'a> {
     }
 }
 
+impl<'a> DoubleEndedIterator for Lines<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        let len = self.rest.len();
+        if len == 0 { return None; }
+        let bytes = self.rest.as_bytes();
+        let ends_with_lf = bytes[len - 1] == b'\n';
+        let end = if ends_with_lf { len - 1 } else { len };
+        let start = substr(self.rest, 0, end).rfind('\n').map_or(0, |newline| newline + 1);
+        let line_end = if ends_with_lf && end > start && bytes[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        };
+        let line = substr(self.rest, start, line_end);
+        self.rest = substr(self.rest, 0, start);
+        Some(line)
+    }
+}
+
+impl crate::iter::FusedIterator for Lines<'_> {}
+
+/// The deprecated equivalent of `Lines`.
+#[derive(Clone, Debug)]
+#[deprecated(note = "use `Lines` instead")]
+pub struct LinesAny<'a>(Lines<'a>);
+
+#[allow(deprecated)]
+impl<'a> Iterator for LinesAny<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> { self.0.next() }
+}
+
+#[allow(deprecated)]
+impl<'a> DoubleEndedIterator for LinesAny<'a> {
+    fn next_back(&mut self) -> Option<&'a str> { self.0.next_back() }
+}
+
+#[allow(deprecated)]
+impl crate::iter::FusedIterator for LinesAny<'_> {}
+
 /// An iterator over the parts of a string between runs of whitespace:
 /// what [`str::split_whitespace`] gives.
+#[derive(Clone, Debug)]
 pub struct SplitWhitespace<'a> {
     rest: &'a str,
 }
+
+impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
+    fn next_back(&mut self) -> Option<&'a str> {
+        let rest = self.rest.trim_end();
+        if rest.is_empty() {
+            self.rest = rest;
+            return None;
+        }
+        let mut chars = rest.char_indices();
+        while let Some((at, c)) = chars.next_back() {
+            if c.is_whitespace() {
+                self.rest = substr(rest, 0, at);
+                return Some(substr(rest, at + c.len_utf8(), rest.len()));
+            }
+        }
+        self.rest = "";
+        Some(rest)
+    }
+}
+
+impl crate::iter::FusedIterator for SplitWhitespace<'_> {}
 
 impl<'a> Iterator for SplitWhitespace<'a> {
     type Item = &'a str;
@@ -1843,6 +2178,16 @@ pub struct Bytes<'a> {
     front: usize,
     back: usize,
 }
+
+impl crate::fmt::Debug for Bytes<'_> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        let bytes: &[u8] = &self.bytes[self.front..self.back];
+        let remaining = bytes.iter().copied();
+        f.debug_tuple("Bytes").field(&remaining).finish()
+    }
+}
+
+impl crate::iter::FusedIterator for Bytes<'_> {}
 
 impl<'a> Iterator for Bytes<'a> {
     type Item = u8;
@@ -1903,6 +2248,8 @@ impl crate::fmt::Debug for Chars<'_> {
     }
 }
 
+impl crate::iter::FusedIterator for Chars<'_> {}
+
 impl<'a> Iterator for Chars<'a> {
     type Item = char;
 
@@ -1962,6 +2309,8 @@ impl crate::fmt::Debug for CharIndices<'_> {
         f.debug_struct("CharIndices").field("front_offset", &self.chars.front).field("iter", &self.chars).finish()
     }
 }
+
+impl crate::iter::FusedIterator for CharIndices<'_> {}
 
 impl<'a> Iterator for CharIndices<'a> {
     type Item = (usize, char);

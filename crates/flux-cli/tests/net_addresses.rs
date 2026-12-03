@@ -1,7 +1,7 @@
 //! Address parsing/formatting is independent of network system calls.
 extern crate alloc as alloc_crate;
 pub use alloc_crate::format;
-pub use std::{error, fmt, hash, str};
+pub use std::{cmp, error, fmt, hash, ops, str};
 #[path = "../../../library/core/src/net.rs"]
 pub mod facade;
 mod support;

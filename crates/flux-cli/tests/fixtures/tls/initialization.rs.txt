@@ -45,6 +45,9 @@ fn cell_set_skips_the_initializer_and_reuses_storage() {
         assert_eq!(KEY.get(), 7);
         KEY.set(19);
         assert_eq!(KEY.get(), 19);
+        KEY.update(|value| value + 4);
+        assert_eq!(KEY.take(), 23);
+        assert_eq!(KEY.get(), 0);
     })
     .join()
     .unwrap();
@@ -103,5 +106,8 @@ fn refcell_callbacks_enforce_borrows_and_release_them_after_unwind() {
         KEY.with_borrow(|values| assert_eq!(values, &[7, 19, 23]));
         KEY.set(vec![31]);
         KEY.with_borrow(|values| assert_eq!(values, &[31]));
+        assert_eq!(KEY.replace(vec![37]), vec![31]);
+        assert_eq!(KEY.take(), vec![37]);
+        KEY.with_borrow(|values| assert!(values.is_empty()));
     }).join().unwrap();
 }

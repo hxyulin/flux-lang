@@ -1,4 +1,5 @@
 //! Byte-stream reading, writing, seeking, and filesystem errors.
+use crate::alloc_crate::collections::VecDeque;
 use crate::alloc_crate::string::String;
 use crate::alloc_crate::vec::Vec;
 
@@ -15,7 +16,15 @@ pub use stdio::{stdin, stdout, stderr, Stdin, StdinLock, Stdout, StdoutLock, Std
 pub struct Sink;
 pub const fn sink() -> Sink { Sink }
 impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> { (&*self).write(bytes) }
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> { (&*self).write_vectored(buffers) }
+    fn flush(&mut self) -> Result<()> { Ok(()) }
+}
+impl Write for &Sink {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> { Ok(bytes.len()) }
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
+        Ok(buffers.iter().map(|buffer| buffer.len()).sum())
+    }
     fn flush(&mut self) -> Result<()> { Ok(()) }
 }
 
@@ -77,6 +86,22 @@ impl Error {
         self.custom_error.as_mut().map(|error| &mut **error)
     }
     pub fn into_inner(self) -> Option<crate::alloc_crate::boxed::Box<dyn core::error::Error + Send + Sync>> { self.custom_error }
+
+    /// Extracts an error of the requested type, or returns the original I/O error.
+    pub fn downcast<E>(mut self) -> core::result::Result<E, Self>
+    where
+        E: core::error::Error + Send + Sync + 'static,
+    {
+        let Some(error) = self.custom_error.take() else { return Err(self); };
+        match error.downcast::<E>() {
+            Ok(error) => Ok(*error),
+            Err(error) => {
+                self.custom_error = Some(error);
+                Err(self)
+            }
+        }
+    }
+
     pub fn last_os_error() -> Error {
         // SAFETY: libc returns this thread's live errno slot.
         let code = unsafe {
@@ -240,53 +265,59 @@ fn error_kind(code: i32) -> ErrorKind {
 }
 
 /// A category describing why an I/O operation failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    PermissionDenied,
     NotFound,
-    Interrupted,
-    InputOutputError,
-    ArgumentListTooLong,
-    Deadlock,
-    OutOfMemory,
-    ResourceBusy,
-    AlreadyExists,
-    CrossesDevices,
-    NotADirectory,
-    IsADirectory,
-    InvalidInput,
-    TooManyOpenFiles,
-    ExecutableFileBusy,
-    FileTooLarge,
-    StorageFull,
-    NotSeekable,
-    ReadOnlyFilesystem,
-    TooManyLinks,
-    BrokenPipe,
-    WouldBlock,
-    InProgress,
+    PermissionDenied,
+    ConnectionRefused,
+    ConnectionReset,
+    HostUnreachable,
+    NetworkUnreachable,
+    ConnectionAborted,
+    NotConnected,
     AddrInUse,
     AddrNotAvailable,
     NetworkDown,
-    NetworkUnreachable,
-    ConnectionAborted,
-    ConnectionReset,
-    NotConnected,
-    TimedOut,
-    ConnectionRefused,
-    FilesystemLoop,
-    InvalidFilename,
-    HostUnreachable,
+    BrokenPipe,
+    AlreadyExists,
+    WouldBlock,
+    NotADirectory,
+    IsADirectory,
     DirectoryNotEmpty,
-    QuotaExceeded,
+    ReadOnlyFilesystem,
+    FilesystemLoop,
     StaleNetworkFileHandle,
-    Unsupported,
-    Uncategorized,
-    UnexpectedEof,
-    WriteZero,
+    InvalidInput,
     InvalidData,
+    TimedOut,
+    WriteZero,
+    StorageFull,
+    NotSeekable,
+    QuotaExceeded,
+    FileTooLarge,
+    ResourceBusy,
+    ExecutableFileBusy,
+    Deadlock,
+    CrossesDevices,
+    TooManyLinks,
+    InvalidFilename,
+    ArgumentListTooLong,
+    Interrupted,
+    Unsupported,
+    UnexpectedEof,
+    OutOfMemory,
+    InProgress,
+    TooManyOpenFiles,
+    InputOutputError,
     Other,
+    Uncategorized,
+}
+
+impl core::fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.description())
+    }
 }
 
 impl From<ErrorKind> for Error {
@@ -481,6 +512,54 @@ impl Read for &[u8] {
     }
 }
 
+impl Read for VecDeque<u8> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let (mut front, _) = self.as_slices();
+        let count = front.read(buf)?;
+        drop(self.drain(..count));
+        Ok(count)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        if buf.len() > self.len() {
+            self.clear();
+            return Err(Error {
+                custom_error: None,
+                code: 0,
+                message: Some("failed to fill whole buffer"),
+                custom_kind: Some(ErrorKind::UnexpectedEof),
+            });
+        }
+        let (front, back) = self.as_slices();
+        let first = core::cmp::min(front.len(), buf.len());
+        let (first_buf, second_buf) = buf.split_at_mut(first);
+        first_buf.copy_from_slice(&front[..first]);
+        second_buf.copy_from_slice(&back[..second_buf.len()]);
+        drop(self.drain(..buf.len()));
+        Ok(())
+    }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize> {
+        let count = self.len();
+        buf.try_reserve(count)?;
+        let (front, back) = self.as_slices();
+        buf.extend_from_slice(front);
+        buf.extend_from_slice(back);
+        self.clear();
+        Ok(count)
+    }
+}
+
+impl BufRead for VecDeque<u8> {
+    fn fill_buf(&mut self) -> Result<&[u8]> {
+        Ok(self.as_slices().0)
+    }
+
+    fn consume(&mut self, count: usize) {
+        drop(self.drain(..count));
+    }
+}
+
 /// The origin and offset of a seek operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeekFrom { Start(u64), End(i64), Current(i64) }
@@ -490,11 +569,33 @@ pub trait Seek {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
     fn rewind(&mut self) -> Result<()> { self.seek(SeekFrom::Start(0)).map(|_| ()) }
     fn stream_position(&mut self) -> Result<u64> { self.seek(SeekFrom::Current(0)) }
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        self.seek(SeekFrom::Current(offset)).map(|_| ())
+    }
 }
 impl<S: Seek + ?Sized> Seek for &mut S {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> { (**self).seek(pos) }
     fn rewind(&mut self) -> Result<()> { (**self).rewind() }
     fn stream_position(&mut self) -> Result<u64> { (**self).stream_position() }
+    fn seek_relative(&mut self, offset: i64) -> Result<()> { (**self).seek_relative(offset) }
+}
+
+impl<S: Seek + ?Sized> Seek for crate::alloc_crate::boxed::Box<S> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+        (**self).seek(pos)
+    }
+
+    fn rewind(&mut self) -> Result<()> {
+        (**self).rewind()
+    }
+
+    fn stream_position(&mut self) -> Result<u64> {
+        (**self).stream_position()
+    }
+
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        (**self).seek_relative(offset)
+    }
 }
 
 
@@ -579,6 +680,26 @@ impl Write for Vec<u8> {
         Ok(length)
     }
     fn write_all(&mut self, buf: &[u8]) -> Result<()> { self.extend_from_slice(buf); Ok(()) }
+}
+
+impl Write for VecDeque<u8> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        self.extend(buf);
+        Ok(buf.len())
+    }
+
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
+        let count = buffers.iter().map(|buffer| buffer.len()).sum();
+        self.reserve(count);
+        for buffer in buffers {
+            self.extend(&**buffer);
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 impl Write for &mut [u8] {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
@@ -729,7 +850,15 @@ impl BufRead for Empty {
     fn consume(&mut self, _amt: usize) {}
 }
 impl Write for Empty {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> { (&*self).write(buf) }
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> { (&*self).write_vectored(buffers) }
+    fn flush(&mut self) -> Result<()> { Ok(()) }
+}
+impl Write for &Empty {
     fn write(&mut self, buf: &[u8]) -> Result<usize> { Ok(buf.len()) }
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
+        Ok(buffers.iter().map(|buffer| buffer.len()).sum())
+    }
     fn flush(&mut self) -> Result<()> { Ok(()) }
 }
 impl Seek for Empty {

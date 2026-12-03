@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use flux_hir::flib::{Decode, Decoder, Encode, Encoder};
+use flux_syntax::Edition;
 
 use crate::flib::digest;
 use flux_hir::{ProcMacroExpander, ProcMacroResolver};
@@ -16,6 +17,9 @@ use super::{Catalog, CatalogState, Host, Reply, SUPPORTED_COMMIT, Service, TIMEO
 
 const MAGIC: &[u8] = b"FLUXPM01";
 const LOCAL_PROTOCOL: &str = "FPM1";
+const LOCAL_SESSION_PROTOCOL: &str = "FPM-SESSION1";
+const LEGACY_RUSTC_HOST: u8 = 1;
+const RUSTC_HOST_WITH_EDITION: u8 = 2;
 
 #[derive(Debug, Clone)]
 pub(super) struct FileIdentity {
@@ -103,40 +107,48 @@ fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
 pub(super) enum HostIdentity {
     Local {
         executable: FileIdentity,
+        session: bool,
     },
     Rustc {
         server: FileIdentity,
         dylib: FileIdentity,
+        edition: Option<Edition>,
     },
 }
 impl HostIdentity {
     pub(super) fn local(path: &Path) -> Result<Self, String> {
         Ok(Self::Local {
             executable: FileIdentity::capture(path)?,
+            session: true,
         })
     }
-    pub(super) fn rustc(server: &Path, dylib: &Path) -> Result<Self, String> {
+    pub(super) fn rustc(server: &Path, dylib: &Path, edition: Edition) -> Result<Self, String> {
         Ok(Self::Rustc {
             server: FileIdentity::capture(server)?,
             dylib: FileIdentity::capture(dylib)?,
+            edition: Some(edition),
         })
     }
     pub(super) fn local_path(&self) -> &Path {
         match self {
-            Self::Local { executable } => &executable.path,
+            Self::Local { executable, .. } => &executable.path,
             Self::Rustc { .. } => unreachable!("local host identity"),
         }
     }
-    pub(super) fn rustc_paths(&self) -> (&Path, &Path) {
+    pub(super) fn rustc_paths(&self) -> (&Path, &Path, Option<Edition>) {
         match self {
-            Self::Rustc { server, dylib } => (&server.path, &dylib.path),
+            Self::Rustc {
+                server,
+                dylib,
+                edition,
+            } => (&server.path, &dylib.path, *edition),
             Self::Local { .. } => unreachable!("rustc host identity"),
         }
     }
     pub(super) fn verify(&self) -> Result<(), String> {
         match self {
-            Self::Local { executable } => executable.verify(),
-            Self::Rustc { server, dylib } => {
+            Self::Local { executable, .. } => executable.verify(),
+            Self::Rustc { server, dylib, .. } => {
                 server.verify()?;
                 dylib.verify()
             }
@@ -149,16 +161,37 @@ impl HostIdentity {
             .map_err(|e| e.to_string())?;
         std::env::consts::OS.encode(e).map_err(|e| e.to_string())?;
         match self {
-            Self::Local { executable } => {
+            Self::Local {
+                executable,
+                session,
+            } => {
                 0u8.encode(e).map_err(|e| e.to_string())?;
-                LOCAL_PROTOCOL.encode(e).map_err(|e| e.to_string())?;
+                let protocol = if *session {
+                    LOCAL_SESSION_PROTOCOL
+                } else {
+                    LOCAL_PROTOCOL
+                };
+                protocol.encode(e).map_err(|e| e.to_string())?;
                 executable.encode(e)
             }
-            Self::Rustc { server, dylib } => {
-                1u8.encode(e).map_err(|e| e.to_string())?;
+            Self::Rustc {
+                server,
+                dylib,
+                edition,
+            } => {
+                let kind = if edition.is_some() {
+                    RUSTC_HOST_WITH_EDITION
+                } else {
+                    LEGACY_RUSTC_HOST
+                };
+                kind.encode(e).map_err(|e| e.to_string())?;
                 SUPPORTED_COMMIT.encode(e).map_err(|e| e.to_string())?;
                 server.encode(e)?;
-                dylib.encode(e)
+                dylib.encode(e)?;
+                if let Some(edition) = edition {
+                    edition.encode(e).map_err(|error| error.to_string())?;
+                }
+                Ok(())
             }
         }
     }
@@ -181,13 +214,24 @@ impl HostIdentity {
         let kind = u8::decode(&mut d).map_err(|e| e.to_string())?;
         let protocol = String::decode(&mut d).map_err(|e| e.to_string())?;
         let identity = match kind {
-            0 if protocol == LOCAL_PROTOCOL => Self::Local {
+            0 if protocol == LOCAL_PROTOCOL || protocol == LOCAL_SESSION_PROTOCOL => Self::Local {
                 executable: FileIdentity::decode(&mut d)?,
+                session: protocol == LOCAL_SESSION_PROTOCOL,
             },
-            1 if protocol == SUPPORTED_COMMIT => Self::Rustc {
-                server: FileIdentity::decode(&mut d)?,
-                dylib: FileIdentity::decode(&mut d)?,
-            },
+            LEGACY_RUSTC_HOST | RUSTC_HOST_WITH_EDITION if protocol == SUPPORTED_COMMIT => {
+                let server = FileIdentity::decode(&mut d)?;
+                let dylib = FileIdentity::decode(&mut d)?;
+                let edition = if kind == RUSTC_HOST_WITH_EDITION {
+                    Some(Edition::decode(&mut d).map_err(|error| error.to_string())?)
+                } else {
+                    None
+                };
+                Self::Rustc {
+                    server,
+                    dylib,
+                    edition,
+                }
+            }
             _ => return Err("unsupported procedural macro host protocol".into()),
         };
         let name = String::decode(&mut d).map_err(|e| e.to_string())?;
@@ -204,6 +248,7 @@ impl HostIdentity {
 #[derive(Default)]
 pub struct FlibHostResolver {
     catalogs: Mutex<BTreeMap<Vec<u8>, Arc<Catalog>>>,
+    local_catalogs: Mutex<BTreeMap<Vec<u8>, Arc<super::local::Catalog>>>,
 }
 
 type ExportList = [(String, super::protocol::ProcMacroKind)];
@@ -250,7 +295,7 @@ pub(super) fn rustc_exports(
     catalog: &Catalog,
     disk_cache: Option<&Path>,
 ) -> Result<Arc<ExportList>, String> {
-    let (server, dylib) = identity.rustc_paths();
+    let (server, dylib, _) = identity.rustc_paths();
     let mut key = Encoder::new();
     identity.encode_identity(&mut key)?;
     let key = key.into_bytes();
@@ -302,14 +347,22 @@ impl std::fmt::Debug for FlibHostResolver {
 impl ProcMacroResolver for FlibHostResolver {
     fn resolve(&self, bytes: &[u8]) -> Result<Arc<dyn ProcMacroExpander>, String> {
         let (identity, name) = HostIdentity::decode(bytes)?;
-        if let HostIdentity::Local { .. } = &identity {
-            identity.verify()?;
-            return Ok(super::local::restore_host(identity, name));
-        }
-        let (server, dylib) = identity.rustc_paths();
         let mut key = Encoder::new();
         identity.encode_identity(&mut key)?;
         let key = key.into_bytes();
+        if let HostIdentity::Local { session, .. } = &identity {
+            identity.verify()?;
+            let catalog = session.then(|| {
+                self.local_catalogs
+                    .lock()
+                    .expect("local proc-macro resolver poisoned")
+                    .entry(key)
+                    .or_default()
+                    .clone()
+            });
+            return Ok(super::local::restore_host(identity, name, catalog));
+        }
+        let (server, dylib, edition) = identity.rustc_paths();
         let mut catalogs = self.catalogs.lock().expect("proc-macro resolver poisoned");
         let catalog = match catalogs.get(&key) {
             Some(catalog) => catalog.clone(),
@@ -336,6 +389,7 @@ impl ProcMacroResolver for FlibHostResolver {
             catalog,
             dylib: dylib.to_owned(),
             name,
+            edition,
             identity,
         }))
     }
@@ -385,7 +439,21 @@ mod tests {
         let bytes = e.into_bytes();
         let (identity, name) = HostIdentity::decode(&bytes).unwrap();
         assert_eq!(name, "identity");
+        assert_eq!(identity.rustc_paths().2, None);
         assert_eq!(identity.descriptor(&name).unwrap(), bytes);
+
+        let HostIdentity::Rustc { server, dylib, .. } = identity else {
+            panic!("expected a rustc macro host");
+        };
+        let identity = HostIdentity::Rustc {
+            server,
+            dylib,
+            edition: Some(Edition::E2021),
+        };
+        let bytes = identity.descriptor(&name).unwrap();
+        let (identity, name) = HostIdentity::decode(&bytes).unwrap();
+        assert_eq!(name, "identity");
+        assert_eq!(identity.rustc_paths().2, Some(Edition::E2021));
     }
 
     #[test]

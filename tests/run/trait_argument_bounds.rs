@@ -29,6 +29,25 @@ impl<'de> IntoReader<'de> for Input<'de> {
 fn through<'de, E: Failure, T: IntoReader<'de, E>>(input: T) -> Result<&'de str, E> {
     input.into_reader().text()
 }
+
+trait Grid<T>: std::ops::Index<(usize, usize), Output = T> {}
+
+struct Cell(u32);
+
+impl std::ops::Index<(usize, usize)> for Cell {
+    type Output = u32;
+
+    fn index(&self, _: (usize, usize)) -> &Self::Output {
+        &self.0
+    }
+}
+
+impl Grid<u32> for Cell {}
+
+fn read_cell<G: Grid<u32, Output = u32>>(grid: &G) -> u32 {
+    grid[(0, 0)]
+}
+
 fn main() {
     let owned = String::from("borrowed variant");
     let output = decode(Input(&owned)).unwrap();
@@ -37,5 +56,5 @@ fn main() {
     let generic = through::<(), _>(Input(&owned)).unwrap();
     assert_eq!(generic.as_ptr(), owned.as_ptr());
     println!("{}", generic);
-
+    println!("{}", read_cell(&Cell(17)));
 }

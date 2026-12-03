@@ -281,13 +281,22 @@ pub(crate) fn resolve_dyn(
     fn represented_argument(items: &ItemTree, ty: Ty) -> bool {
         match ty.kind() {
             TyKind::Dynamic(object) => {
-                object.args.is_empty()
-                    && object.assoc_tys.is_empty()
+                object.args.iter().chain(object.assoc_tys).all(|&argument| {
+                        crate::regions::slots(items, argument) == 0
+                            && represented_argument(items, argument)
+                    })
                     && object.callable_signature().is_none()
                     && object.quantified_signature().is_none()
                     && items.traits[object.trait_].generics.lifetimes.is_empty()
             }
-            TyKind::FnPtr(_) | TyKind::Alias(_) | TyKind::Opaque(_) => false,
+            TyKind::Alias(alias) => {
+                // An ordinary abstract output can store the owner's written
+                // lifetime row alongside the other object equality arguments.
+                alias.family_lifetimes == 0
+                    && alias.family_args.is_empty()
+                    && alias.args.iter().all(|&ty| represented_argument(items, ty))
+            }
+            TyKind::FnPtr(_) | TyKind::Opaque(_) => false,
             _ => ty
                 .children()
                 .all(|child| represented_argument(items, child)),
@@ -327,6 +336,7 @@ pub(crate) fn resolve_dyn(
                 crate::fn_regions::Scope {
                     module,
                     self_impl: scope.self_impl,
+                    defaults: scope.defaults,
                 },
                 &bound_lifetimes,
                 &params,
@@ -381,6 +391,7 @@ pub(crate) fn resolve_dyn(
             crate::fn_regions::Scope {
                 module,
                 self_impl: scope.self_impl,
+                defaults: scope.defaults,
             },
             &first.bound_lifetimes,
             &params,

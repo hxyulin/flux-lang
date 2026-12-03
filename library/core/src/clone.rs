@@ -1,5 +1,7 @@
 //! Explicit duplication of values: `x.clone()`.
 
+pub use crate::__derive_Clone as Clone;
+
 /// Types whose values can be duplicated, perhaps at a cost:
 /// `x.clone()` is a new value equal to `x`. `#[derive(Clone)]` on a
 /// struct clones each of its fields.
@@ -108,3 +110,21 @@ impl<A: Clone, B: Clone, C: Clone, D: Clone, E: Clone, F: Clone, G: Clone, H: Cl
         (self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), self.4.clone(), self.5.clone(), self.6.clone(), self.7.clone(), self.8.clone(), self.9.clone(), self.10.clone(), self.11.clone())
     }
 }
+
+macro_rules! extend_tuple_clone {
+    ($($name:ident $idx:tt),+;) => {};
+    ($($name:ident $idx:tt),+; $next:ident $next_idx:tt $(, $rest:ident $rest_idx:tt)*) => {
+        impl<$($name: Clone,)+ $next: Clone> Clone for ($($name,)+ $next,) {
+            fn clone(&self) -> Self {
+                ($(self.$idx.clone(),)+ self.$next_idx.clone(),)
+            }
+        }
+
+        impl<$($name: crate::marker::Copy,)+ $next: crate::marker::Copy> crate::marker::Copy
+            for ($($name,)+ $next,) {}
+
+        extend_tuple_clone!($($name $idx,)+ $next $next_idx; $($rest $rest_idx),*);
+    };
+}
+
+extend_tuple_clone!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11; M 12, N 13, O 14, P 15);

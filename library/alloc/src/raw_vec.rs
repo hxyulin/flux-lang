@@ -7,13 +7,14 @@
 use core::ptr::NonNull;
 use core::marker::PhantomData;
 
-use crate::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
+use crate::alloc::{Allocator, Global, Layout};
 use crate::collections::TryReserveError;
 
-pub(crate) struct RawVec<T> {
+pub(crate) struct RawVec<T, A: Allocator = Global> {
     ptr: NonNull<T>,
     cap: usize,
     owner: PhantomData<T>,
+    allocator: A,
 }
 
 /// rustc's `RawVec::MIN_NON_ZERO_CAP`.
@@ -34,40 +35,52 @@ pub(crate) fn capacity_overflow() -> ! {
 
 impl<T> RawVec<T> {
     pub(crate) const fn new() -> RawVec<T> {
+        Self::new_in(Global)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> RawVec<T> {
+        Self::with_capacity_in(capacity, Global)
+    }
+
+    pub(crate) unsafe fn from_raw_parts(ptr: *mut T, capacity: usize) -> RawVec<T> {
+        // SAFETY: the original block belongs to the global allocator.
+        unsafe { Self::from_raw_parts_in(ptr, capacity, Global) }
+    }
+}
+
+impl<T, A: Allocator> RawVec<T, A> {
+    pub(crate) const fn new_in(allocator: A) -> Self {
         RawVec {
             ptr: NonNull::dangling(),
             cap: 0,
             owner: PhantomData,
+            allocator,
         }
     }
 
     /// Room for exactly `capacity` values.
-    pub(crate) fn with_capacity(capacity: usize) -> RawVec<T> {
-        if size_of::<T>() == 0 || capacity == 0 {
-            return RawVec::new();
+    pub(crate) fn with_capacity_in(capacity: usize, allocator: A) -> Self {
+        let mut buffer = Self::new_in(allocator);
+        if size_of::<T>() != 0 && capacity != 0
+            && let Err(error) = buffer.finish_grow(capacity)
+        {
+            error.handle();
         }
-        let layout = match Layout::array::<T>(capacity) {
-            Ok(layout) => layout,
-            Err(_) => capacity_overflow(),
-        };
-        let ptr = unsafe { alloc(layout) };
-        if ptr.is_null() {
-            handle_alloc_error(layout);
-        }
-        RawVec {
-            ptr: unsafe { NonNull::new_unchecked(ptr as *mut T) },
-            cap: capacity,
-            owner: PhantomData,
-        }
+        buffer
     }
 
     /// Takes over `ptr`'s memory, room for `capacity` values.
-    pub(crate) unsafe fn from_raw_parts(ptr: *mut T, capacity: usize) -> RawVec<T> {
+    pub(crate) unsafe fn from_raw_parts_in(ptr: *mut T, capacity: usize, allocator: A) -> Self {
         RawVec {
             ptr: unsafe { NonNull::new_unchecked(ptr) },
             cap: if size_of::<T>() == 0 { 0 } else { capacity },
             owner: PhantomData,
+            allocator,
         }
+    }
+
+    pub(crate) const fn allocator(&self) -> &A {
+        &self.allocator
     }
 
     #[inline(always)]
@@ -75,7 +88,7 @@ impl<T> RawVec<T> {
         self.ptr.as_ptr()
     }
 
-    pub(crate) fn capacity(&self) -> usize {
+    pub(crate) const fn capacity(&self) -> usize {
         if size_of::<T>() == 0 {
             usize::MAX
         } else {
@@ -135,18 +148,17 @@ impl<T> RawVec<T> {
             return Err(TryReserveError::capacity_overflow());
         }
         let new_layout = Layout::array::<T>(cap).map_err(|_| TryReserveError::capacity_overflow())?;
-        let ptr = if self.cap == 0 {
-            unsafe { alloc(new_layout) }
+        let block = if self.cap == 0 {
+            self.allocator.allocate(new_layout)
         } else {
             let old_layout = unsafe {
                 Layout::from_size_align_unchecked(self.cap * size_of::<T>(), align_of::<T>())
             };
-            unsafe { realloc(self.ptr.as_ptr() as *mut u8, old_layout, new_layout.size()) }
+            // SAFETY: ptr owns old_layout and the new layout is larger.
+            unsafe { self.allocator.grow(self.ptr.cast::<u8>(), old_layout, new_layout) }
         };
-        if ptr.is_null() {
-            return Err(TryReserveError::alloc_error(new_layout));
-        }
-        self.ptr = unsafe { NonNull::new_unchecked(ptr as *mut T) };
+        let block = block.map_err(|_| TryReserveError::alloc_error(new_layout))?;
+        self.ptr = block.cast::<T>();
         self.cap = cap;
         Ok(())
     }
@@ -159,29 +171,33 @@ impl<T> RawVec<T> {
         let old_layout =
             unsafe { Layout::from_size_align_unchecked(self.cap * size_of::<T>(), align_of::<T>()) };
         if cap == 0 {
-            unsafe { dealloc(self.ptr.as_ptr() as *mut u8, old_layout) };
+            // SAFETY: the caller has no live elements and ptr owns old_layout.
+            unsafe { self.allocator.deallocate(self.ptr.cast::<u8>(), old_layout) };
             self.ptr = NonNull::dangling();
             self.cap = 0;
             return;
         }
-        let new_size = cap * size_of::<T>();
-        let ptr = unsafe { realloc(self.ptr.as_ptr() as *mut u8, old_layout, new_size) };
-        if ptr.is_null() {
-            handle_alloc_error(unsafe { Layout::from_size_align_unchecked(new_size, align_of::<T>()) });
+        // SAFETY: cap is smaller than the capacity and the alignment is unchanged.
+        let new_layout = unsafe { Layout::from_size_align_unchecked(cap * size_of::<T>(), align_of::<T>()) };
+        // SAFETY: ptr owns old_layout and the new layout is smaller.
+        match unsafe { self.allocator.shrink(self.ptr.cast::<u8>(), old_layout, new_layout) } {
+            Ok(block) => {
+                self.ptr = block.cast::<T>();
+                self.cap = cap;
+            }
+            Err(_) => TryReserveError::alloc_error(new_layout).handle(),
         }
-        self.ptr = unsafe { NonNull::new_unchecked(ptr as *mut T) };
-        self.cap = cap;
     }
 }
 
 // SAFETY: deallocation never reads T; owners separately destroy live elements.
-unsafe impl<#[may_dangle] T> Drop for RawVec<T> {
+unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawVec<T, A> {
     fn drop(&mut self) {
         if self.cap != 0 && size_of::<T>() != 0 {
             unsafe {
                 let layout =
                     Layout::from_size_align_unchecked(self.cap * size_of::<T>(), align_of::<T>());
-                dealloc(self.ptr.as_ptr() as *mut u8, layout);
+                self.allocator.deallocate(self.ptr.cast::<u8>(), layout);
             }
         }
     }

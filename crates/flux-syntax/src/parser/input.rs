@@ -19,6 +19,7 @@ pub struct Input {
     default_keywords: Vec<u64>,
     invisible_parens: Vec<u64>,
     type_parens: Vec<usize>,
+    stmt_parens: Vec<usize>,
 }
 
 impl Input {
@@ -41,6 +42,7 @@ impl Input {
             default_keywords: Vec::with_capacity(lexed.len() / 64 + 1),
             invisible_parens: Vec::with_capacity(lexed.len() / 64 + 1),
             type_parens: Vec::new(),
+            stmt_parens: Vec::new(),
         };
         let mut was_joint = false;
         for (i, &kind) in lexed.kinds().iter().enumerate() {
@@ -124,6 +126,16 @@ impl Input {
 
     pub(crate) fn is_type_paren(&self, index: usize) -> bool {
         self.type_parens.binary_search(&index).is_ok()
+    }
+
+    /// Marks the last opening delimiter as an invisible statement fragment.
+    pub fn set_last_stmt_paren(&mut self) {
+        self.set_last_invisible_paren();
+        self.stmt_parens.push(self.kinds.len() - 1);
+    }
+
+    pub(crate) fn is_stmt_paren(&self, index: usize) -> bool {
+        self.stmt_parens.binary_search(&index).is_ok()
     }
 
     /// Marks the last token pushed as joint with the next.

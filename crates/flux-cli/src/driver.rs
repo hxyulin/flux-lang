@@ -421,7 +421,7 @@ fn run(command: Command) -> Result<bool, String> {
         }
         Command::Lex { file } => {
             let text = read(&file)?;
-            let lexed = LexedStr::new(&text);
+            let lexed = LexedStr::for_source(&text, flux_syntax::Edition::E2024);
             for i in 0..lexed.len() {
                 println!(
                     "{:?}@{:?} {:?}",
@@ -495,6 +495,7 @@ fn run(command: Command) -> Result<bool, String> {
                 flux_mir::build_file(&hir, &typed)
             };
             print!("{}", mir.debug_dump(&hir));
+            report_warnings(&db, &mir.warnings);
             let mut errors = mir.diagnostics.clone();
             Ok(report_all(&db, &mut errors))
         }

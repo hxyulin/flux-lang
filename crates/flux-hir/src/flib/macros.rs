@@ -5,8 +5,10 @@ use crate::macros::{MacroDef, MacroKind, MacroScope};
 use flux_syntax::{SyntaxKind, TokenOrigin};
 use std::sync::Arc;
 
+use crate::Derive;
 use crate::macros::builtin::Builtin;
-const BUILTINS: [Builtin; 24] = [
+
+const BUILTINS: &[Builtin] = &[
     Builtin::Derive,
     Builtin::Asm,
     Builtin::Assert,
@@ -31,6 +33,20 @@ const BUILTINS: [Builtin; 24] = [
     Builtin::Unsupported,
     Builtin::OffsetOf,
     Builtin::Pin,
+    Builtin::CfgSelect,
+    Builtin::GlobalAsm,
+    Builtin::DeriveTrait(Derive::Clone),
+    Builtin::DeriveTrait(Derive::Copy),
+    Builtin::DeriveTrait(Derive::PartialEq),
+    Builtin::DeriveTrait(Derive::Eq),
+    Builtin::DeriveTrait(Derive::PartialOrd),
+    Builtin::DeriveTrait(Derive::Ord),
+    Builtin::DeriveTrait(Derive::Default),
+    Builtin::DeriveTrait(Derive::Debug),
+    Builtin::DeriveTrait(Derive::Hash),
+    Builtin::Test,
+    Builtin::GlobalAllocator,
+    Builtin::NakedAsm,
 ];
 
 impl Encode for TokenOrigin {
@@ -512,6 +528,8 @@ impl Encode for SyntaxKind {
             Self::SAFE_KW => 248,
             Self::DEFAULT_KW => 249,
             Self::BOX_PAT => 250,
+            Self::SHEBANG => 251,
+            Self::FRONTMATTER => 252,
         };
         tag.encode(e)
     }
@@ -770,6 +788,8 @@ impl Decode for SyntaxKind {
             248 => Ok(Self::SAFE_KW),
             249 => Ok(Self::DEFAULT_KW),
             250 => Ok(Self::BOX_PAT),
+            251 => Ok(Self::SHEBANG),
+            252 => Ok(Self::FRONTMATTER),
             _ => Err(Error("invalid syntax kind tag")),
         }
     }

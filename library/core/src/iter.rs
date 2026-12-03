@@ -68,7 +68,7 @@ pub trait Iterator {
         while let Some(next)=self.next(){if !compare(&previous,&next){return false;}previous=next;}
         true
     }
-    fn is_sorted_by_key<K,F>(mut self,mut key:F)->bool where Self:Sized,K:PartialOrd,F:FnMut(Self::Item)->K{
+    fn is_sorted_by_key<F,K>(mut self,mut key:F)->bool where Self:Sized,K:PartialOrd,F:FnMut(Self::Item)->K{
         let Some(first)=self.next()else{return true;};
         let mut previous=key(first);
         while let Some(next)=self.next(){let next=key(next);if !(previous<=next){return false;}previous=next;}
@@ -653,6 +653,32 @@ pub trait Iterator {
         }
     }
 
+    /// Whether these items are lexicographically less than the other items.
+    fn lt<I: IntoIterator>(self, other: I) -> bool
+    where Self: Sized, Self::Item: PartialOrd<I::Item> {
+        self.partial_cmp(other) == Some(crate::cmp::Ordering::Less)
+    }
+
+    /// Whether these items are lexicographically less than or equal to the other items.
+    fn le<I: IntoIterator>(self, other: I) -> bool
+    where Self: Sized, Self::Item: PartialOrd<I::Item> {
+        use crate::cmp::Ordering::{Equal, Less};
+        matches!(self.partial_cmp(other), Some(Less | Equal))
+    }
+
+    /// Whether these items are lexicographically greater than the other items.
+    fn gt<I: IntoIterator>(self, other: I) -> bool
+    where Self: Sized, Self::Item: PartialOrd<I::Item> {
+        self.partial_cmp(other) == Some(crate::cmp::Ordering::Greater)
+    }
+
+    /// Whether these items are lexicographically greater than or equal to the other items.
+    fn ge<I: IntoIterator>(self, other: I) -> bool
+    where Self: Sized, Self::Item: PartialOrd<I::Item> {
+        use crate::cmp::Ordering::{Equal, Greater};
+        matches!(self.partial_cmp(other), Some(Greater | Equal))
+    }
+
     /// Whether the iterators differ in length or any corresponding item.
     fn ne<I: IntoIterator>(self, other: I) -> bool
     where Self: Sized, Self::Item: crate::cmp::PartialEq<I::Item>,
@@ -1165,7 +1191,7 @@ impl<B, I: DoubleEndedIterator, F: FnMut(I::Item) -> Option<B>> DoubleEndedItera
 }
 
 /// [`Iterator::enumerate`]'s.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Enumerate<I> {
     iter: I,
     count: usize,
@@ -1242,16 +1268,18 @@ pub struct Zip<A, B> {
     // number of pairs.
     index: usize,
     len: usize,
+    indexed: bool,
 }
 
 impl<A: Iterator, B: Iterator> Zip<A, B> {
     fn new(a: A, b: B) -> Zip<A, B> {
-        let len = if A::__RANDOM_ACCESS && B::__RANDOM_ACCESS {
+        let indexed = A::__RANDOM_ACCESS && B::__RANDOM_ACCESS;
+        let len = if indexed {
             crate::cmp::min(a.size_hint().0, b.size_hint().0)
         } else {
             0
         };
-        Zip { a, b, index: 0, len }
+        Zip { a, b, index: 0, len, indexed }
     }
 
     /// The `n`th pair from here, taking pairs one at a time.
@@ -1263,6 +1291,18 @@ impl<A: Iterator, B: Iterator> Zip<A, B> {
             n -= 1;
         }
         None
+    }
+}
+
+impl<A: crate::fmt::Debug, B: crate::fmt::Debug> crate::fmt::Debug for Zip<A, B> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        let mut debug = f.debug_struct("Zip");
+        // Indexed iteration can yield elements without advancing an inner
+        // iterator's ordinary cursor. Only format cursors we used normally.
+        if !self.indexed {
+            debug.field("a", &self.a).field("b", &self.b);
+        }
+        debug.finish()
     }
 }
 
@@ -1442,6 +1482,10 @@ pub struct Chain<A, B> {
     b: Option<B>,
 }
 
+impl<A: Default, B: Default> Default for Chain<A, B> {
+    fn default() -> Self { Self { a: Some(A::default()), b: Some(B::default()) } }
+}
+
 impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for Chain<A, B> {
     type Item = A::Item;
     const __TRUSTED_LEN: bool = A::__TRUSTED_LEN && B::__TRUSTED_LEN;
@@ -1537,6 +1581,19 @@ impl<I: Iterator> Iterator for Take<I> {
         }
     }
 
+    fn nth(&mut self, index: usize) -> Option<I::Item> {
+        if self.n > index {
+            self.n -= index + 1;
+            self.iter.nth(index)
+        } else {
+            if self.n != 0 {
+                self.iter.nth(self.n - 1);
+                self.n = 0;
+            }
+            None
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         if self.n == 0 {
             return (0, Some(0));
@@ -1565,6 +1622,21 @@ impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Take<I>
 }
 
 impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {}
+impl<I: FusedIterator> FusedIterator for Take<I> {}
+
+impl<A: Clone> DoubleEndedIterator for Take<Repeat<A>> {
+    fn next_back(&mut self) -> Option<A> { self.next() }
+
+    fn nth_back(&mut self, index: usize) -> Option<A> { self.nth(index) }
+}
+
+impl<A: Clone> ExactSizeIterator for Take<Repeat<A>> {
+    fn len(&self) -> usize { self.n }
+}
+
+impl<A, F: FnMut() -> A> ExactSizeIterator for Take<RepeatWith<F>> {
+    fn len(&self) -> usize { self.n }
+}
 
 /// [`Iterator::skip`]'s.
 #[derive(Clone)]
@@ -1750,7 +1822,7 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for SkipWhile<I, P> {
 }
 
 /// [`Iterator::step_by`]'s.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct StepBy<I> {
     iter: I,
     step: usize,
@@ -1786,7 +1858,7 @@ impl<I: Iterator> Iterator for StepBy<I> {
 impl<I: ExactSizeIterator> ExactSizeIterator for StepBy<I> {}
 
 /// [`Iterator::rev`]'s.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Rev<I> {
     iter: I,
 }
@@ -1832,7 +1904,7 @@ impl<B, I: ExactSizeIterator, F: FnMut(I::Item) -> B> ExactSizeIterator for Map<
 impl<B, I: FusedIterator, F: FnMut(I::Item) -> B> FusedIterator for Map<I, F> {}
 
 /// [`Iterator::copied`]'s.
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub struct Copied<I> {
     it: I,
 }
@@ -1879,7 +1951,7 @@ impl<'a, T: Copy, I: DoubleEndedIterator<Item = &'a T>> DoubleEndedIterator for 
 impl<'a, T: Copy, I: ExactSizeIterator<Item = &'a T>> ExactSizeIterator for Copied<I> {}
 
 /// [`Iterator::cloned`]'s.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Cloned<I> {
     it: I,
 }
@@ -1928,6 +2000,10 @@ impl<'a, T: Clone, I: ExactSizeIterator<Item = &'a T>> ExactSizeIterator for Clo
 #[derive(Clone, Debug)]
 pub struct Fuse<I> {
     iter: Option<I>,
+}
+
+impl<I: Default> Default for Fuse<I> {
+    fn default() -> Self { Self { iter: Some(I::default()) } }
 }
 
 impl<I: Iterator> Iterator for Fuse<I> {
@@ -2244,6 +2320,27 @@ impl<I: Iterator> Peekable<I> {
         I::Item: PartialEq<T>,
     {
         self.next_if(|next| next == expected)
+    }
+
+    /// Maps the next item, putting the returned item back on `Err`.
+    pub fn next_if_map<R>(&mut self, map: impl FnOnce(I::Item) -> Result<R, I::Item>) -> Option<R> {
+        let pending = match self.next() {
+            Some(item) => match map(item) {
+                Ok(result) => return Some(result),
+                Err(item) => Some(item),
+            },
+            None => None,
+        };
+        self.peeked = Some(pending);
+        None
+    }
+
+    /// Maps the next item mutably, keeping it and any edits on `None`.
+    pub fn next_if_map_mut<R>(&mut self, map: impl FnOnce(&mut I::Item) -> Option<R>) -> Option<R> {
+        self.next_if_map(|mut item| match map(&mut item) {
+            Some(result) => Ok(result),
+            None => Err(item),
+        })
     }
 }
 
@@ -2577,6 +2674,36 @@ impl Product for usize { fn product<I: Iterator<Item = usize>>(iter: I) -> usize
 impl<'a> Product<&'a usize> for usize { fn product<I: Iterator<Item = &'a usize>>(iter: I) -> usize { iter.fold(1, |total, x| total * *x) } }
 impl ExactSizeIterator for Range<usize> {}
 
+macro_rules! nonzero_steps {
+    ($($integer:ty),+) => { $(
+        impl Step for crate::num::NonZero<$integer> {
+            fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>) {
+                match end.get().checked_sub(start.get()) {
+                    None => (0, None),
+                    Some(n) if n as u128 <= usize::MAX as u128 => (n as usize, Some(n as usize)),
+                    Some(_) => (usize::MAX, None),
+                }
+            }
+
+            fn forward_one(self) -> Self {
+                Self::new(self.get().wrapping_add(1)).expect("overflow in range")
+            }
+
+            fn backward_one(self) -> Self {
+                Self::new(self.get() - 1).expect("overflow in range")
+            }
+        }
+    )+ };
+}
+nonzero_steps!(u8, u16, u32, u64, u128, usize);
+
+impl ExactSizeIterator for Range<crate::num::NonZeroU8> {}
+impl ExactSizeIterator for Range<crate::num::NonZeroU16> {}
+impl ExactSizeIterator for Range<crate::num::NonZeroUsize> {}
+impl ExactSizeIterator for RangeInclusive<crate::num::NonZeroU8> {}
+impl ExactSizeIterator for RangeInclusive<crate::num::NonZeroU16> {}
+impl ExactSizeIterator for RangeInclusive<crate::num::NonZeroUsize> {}
+
 /// An iterator with no items: what [`empty`] gives.
 pub struct Empty<T> {
     marker: PhantomData<T>,
@@ -2586,6 +2713,8 @@ pub struct Empty<T> {
 pub const fn empty<T>() -> Empty<T> {
     Empty { marker: PhantomData }
 }
+
+impl<T> FusedIterator for Empty<T> {}
 
 impl<T> Iterator for Empty<T> {
     type Item = T;
@@ -2631,44 +2760,50 @@ impl<T> crate::default::Default for Empty<T> {
 }
 
 /// An iterator with one item: what [`once`] gives.
+#[derive(Clone, Debug)]
 pub struct Once<T> {
-    inner: Option<T>,
+    inner: crate::option::IntoIter<T>,
 }
 
 /// An iterator that gives `value` once.
 pub fn once<T>(value: T) -> Once<T> {
-    Once { inner: Some(value) }
+    Once { inner: Some(value).into_iter() }
 }
+
+/// Iterates over `first` and then `second`.
+pub fn chain<A, B>(first: A, second: B) -> Chain<A::IntoIter, B::IntoIter>
+where
+    A: IntoIterator,
+    B: IntoIterator<Item = A::Item>,
+{
+    first.into_iter().chain(second)
+}
+
+impl<T> FusedIterator for Once<T> {}
 
 impl<T> Iterator for Once<T> {
     type Item = T;
     const __TRUSTED_LEN: bool = true;
 
     fn next(&mut self) -> Option<T> {
-        self.inner.take()
+        self.inner.next()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = if self.inner.is_some() { 1 } else { 0 };
-        (n, Some(n))
+        self.inner.size_hint()
     }
 }
 
 impl<T> DoubleEndedIterator for Once<T> {
     fn next_back(&mut self) -> Option<T> {
-        self.inner.take()
+        self.inner.next_back()
     }
 }
 
 impl<T> ExactSizeIterator for Once<T> {}
 
-impl<T: Clone> Clone for Once<T> {
-    fn clone(&self) -> Once<T> {
-        Once { inner: self.inner.clone() }
-    }
-}
-
 /// An iterator that gives `f()` once: what [`once_with`] gives.
+#[derive(Clone)]
 pub struct OnceWith<F> {
     make: Option<F>,
 }
@@ -2713,6 +2848,8 @@ pub struct Repeat<A> {
 pub fn repeat<T: Clone>(elt: T) -> Repeat<T> {
     Repeat { element: elt }
 }
+
+impl<A: Clone> FusedIterator for Repeat<A> {}
 
 impl<A: Clone> Iterator for Repeat<A> {
     type Item = A;
@@ -2765,6 +2902,8 @@ pub fn repeat_with<A, F: FnMut() -> A>(repeater: F) -> RepeatWith<F> {
     RepeatWith { repeater }
 }
 
+impl<A, F: FnMut() -> A> FusedIterator for RepeatWith<F> {}
+
 impl<A, F: FnMut() -> A> Iterator for RepeatWith<F> {
     type Item = A;
     const __TRUSTED_LEN: bool = true;
@@ -2777,6 +2916,8 @@ impl<A, F: FnMut() -> A> Iterator for RepeatWith<F> {
         (usize::MAX, None)
     }
 }
+
+impl<F: Copy> Copy for RepeatWith<F> {}
 
 impl<F: Clone> Clone for RepeatWith<F> {
     fn clone(&self) -> RepeatWith<F> {
@@ -2792,6 +2933,10 @@ pub struct RepeatN<A> {
     count: usize,
 }
 
+impl<A> Default for RepeatN<A> {
+    fn default() -> Self { Self { element: None, count: 0 } }
+}
+
 /// An iterator that gives `element` `count` times: clones of it, then
 /// the value itself last. With `count` 0, `element` is dropped at once.
 pub fn repeat_n<T: Clone>(element: T, count: usize) -> RepeatN<T> {
@@ -2802,6 +2947,8 @@ pub fn repeat_n<T: Clone>(element: T, count: usize) -> RepeatN<T> {
         RepeatN { element: Some(element), count }
     }
 }
+
+impl<A: Clone> FusedIterator for RepeatN<A> {}
 
 impl<A: Clone> Iterator for RepeatN<A> {
     type Item = A;
@@ -3093,23 +3240,12 @@ macro_rules! debug_fields {
 }
 debug_fields!(Filter<I, P> [I] { iter });
 debug_fields!(FilterMap<I, F> [I] { iter });
-// std shows no fields when both sides have trusted random access.
-impl<A: Iterator + crate::fmt::Debug, B: Iterator + crate::fmt::Debug> crate::fmt::Debug for Zip<A, B> {
-    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-        if A::__RANDOM_ACCESS && B::__RANDOM_ACCESS {
-            f.debug_struct("Zip").finish()
-        } else {
-            f.debug_struct("Zip").field("a", &self.a).field("b", &self.b).finish()
-        }
-    }
-}
 debug_fields!(Chain<A, B> [A, B] { a, b });
 debug_fields!(Take<I> [I] { iter, n });
 debug_fields!(Skip<I> [I] { iter, n });
 debug_fields!(TakeWhile<I, P> [I] { iter, flag });
 debug_fields!(SkipWhile<I, P> [I] { iter, flag });
 debug_fields!(Rev<I> [I] { iter });
-debug_fields!(Copied<I> [I] { it });
 debug_fields!(Inspect<I, F> [I] { iter });
 debug_fields!(Scan<I, St, F> [I, St] { iter, state });
 debug_fields!(MapWhile<I, P> [I] { iter });

@@ -32,7 +32,7 @@ fn byte_cas_keeps_native_byte_access_and_ordering() {
         keel_opt::optimize_with_tier(&mut module, tier).unwrap();
         keel_ir::verify_module(&module).unwrap();
         let mut orders = Vec::new();
-        for function in atomic_support::named_functions(&module, "AtomicU8") {
+        for function in atomic_support::operations_on(&module, Type::I8) {
             for (_, inst) in function.layout_insts() {
                 if let InstData::AtomicCas { success, args, .. } = function.inst_data(inst) {
                     assert_eq!(function.value_type(args[1]), Type::I8);
@@ -54,7 +54,7 @@ fn byte_cas_keeps_native_byte_access_and_ordering() {
             keel_codegen::compile(&module, flux_codegen::Target::Aarch64AppleDarwin).unwrap();
         let assembly = atomic_support::function_assembly(
             &module,
-            &atomic_support::named_functions(&module, "AtomicU8"),
+            &atomic_support::operations_on(&module, Type::I8),
             &assembly,
         );
         for instruction in ["casb", "casab", "caslb", "casalb"] {
@@ -94,7 +94,7 @@ fn byte_atomic_ir_and_instruction_width_survive_optimization() {
         keel_opt::optimize_with_tier(&mut module, tier).unwrap();
         keel_ir::verify_module(&module).unwrap();
         let mut ops = Vec::new();
-        for function in atomic_support::named_functions(&module, "AtomicU8") {
+        for function in atomic_support::operations_on(&module, Type::I8) {
             for (_, inst) in function.layout_insts() {
                 match function.inst_data(inst) {
                     InstData::AtomicLoad { ty, ordering, .. } => {
@@ -125,7 +125,7 @@ fn byte_atomic_ir_and_instruction_width_survive_optimization() {
             keel_codegen::compile(&module, flux_codegen::Target::Aarch64AppleDarwin).unwrap();
         let assembly = atomic_support::function_assembly(
             &module,
-            &atomic_support::named_functions(&module, "AtomicU8"),
+            &atomic_support::operations_on(&module, Type::I8),
             &assembly,
         );
         for instruction in ["ldrb\tw", "ldarb\tw", "strb\tw", "stlrb\tw"] {
@@ -164,7 +164,7 @@ fn halfword_atomic_instructions_are_not_widened() {
         keel_ir::verify_module(&module).unwrap();
         let mut loads = 0;
         let mut stores = 0;
-        for function in atomic_support::named_functions(&module, "AtomicU16") {
+        for function in atomic_support::operations_on(&module, Type::I16) {
             for (_, inst) in function.layout_insts() {
                 match function.inst_data(inst) {
                     InstData::AtomicLoad { ty, .. } => {
@@ -187,7 +187,7 @@ fn halfword_atomic_instructions_are_not_widened() {
             keel_codegen::compile(&module, flux_codegen::Target::Aarch64AppleDarwin).unwrap();
         let assembly = atomic_support::function_assembly(
             &module,
-            &atomic_support::named_functions(&module, "AtomicU16"),
+            &atomic_support::operations_on(&module, Type::I16),
             &assembly,
         );
         for op in ["ldrh\tw", "ldarh\tw", "strh\tw", "stlrh\tw"] {

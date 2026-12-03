@@ -152,7 +152,7 @@ impl SourceInput {
 // driver error formatting, program execution, and process/global teardown.
 pub(crate) fn compile(request: CompileRequest<'_>) -> Result<bool, String> {
     let mut timings = Timings::new(request.options.timings, "compile scoped elapsed");
-    compile_inner(request, &mut timings, None, None)
+    compile_inner(request, &mut timings, None)
 }
 
 /// Reuses a host executable only; callers must still run it or invoke its macros.
@@ -160,26 +160,70 @@ pub(crate) fn compile_cached(
     request: CompileRequest<'_>,
     sdk: &OnceLock<Option<PathBuf>>,
 ) -> Result<bool, String> {
-    compile_host_cached(request, None, Some(sdk))
+    compile_host_cached(request, sdk)
 }
 
-/// Preserves source-relative loading for a wrapper generated from checked physical text.
-pub(crate) fn compile_generated_cached(
+/// Collects the actual macro crate before adding its executable entry point.
+pub(crate) fn compile_macro_host<T>(
     request: CompileRequest<'_>,
-    text: &str,
-    original: &str,
-) -> Result<bool, String> {
-    compile_host_cached(request, Some((text, original)), None)
+    runner_path: &Path,
+    generate: impl FnOnce(&flux_hir::ItemTree) -> Result<(String, T), String>,
+) -> Result<Option<T>, String> {
+    request.options.validate()?;
+    let _strategy = crate::builtins::compilation_scope(request.options.panic_strategy)?;
+    let mut timings = Timings::new(request.options.timings, "compile scoped elapsed");
+    let (mut db, root, graph) = load_sources(&request, &mut timings)?;
+    db.set_native_macro_host(root);
+    let original = db.file(root).text().to_owned();
+    let mut collected = if let Some(suite) = crate::builtins::active() {
+        flux_hir::collect_sources_on(&mut db, suite.items.clone(), &graph)
+    } else {
+        flux_hir::collect_sources(&mut db, &graph)
+    };
+    let mut errors = db.syntax_errors();
+    if collected.has_errors() || !errors.is_empty() {
+        errors.extend(collected.items.diagnostics.iter().cloned());
+        report_all(&db, &mut errors);
+        return Ok(None);
+    }
+    let (runner, exports) = generate(&collected.items)?;
+    let cache = crate::host_cache::HostCache::new(&request, Some((&runner, &original)), None)?;
+    if let Some(cache) = &cache
+        && cache.is_fresh(&request)?
+    {
+        eprintln!("fresh flux host {}", request.crate_name);
+        return Ok(Some(exports));
+    }
+    crate::host_cache::invalidate(request.output)?;
+    let host = collected.items.main_crate();
+    let proc_macro = Symbol::intern("proc_macro");
+    let &(_, runtime) = collected.items.crates[host.0 as usize]
+        .dependencies
+        .iter()
+        .find(|(name, _)| *name == proc_macro)
+        .ok_or("missing native procedural macro runtime")?;
+    let runner = db.add(runner_path, runner);
+    collected.append_crate(
+        &mut db,
+        runner,
+        Symbol::intern("__flux_macro_runner"),
+        vec![
+            (Symbol::intern("__flux_macro_exports"), host),
+            (proc_macro, runtime),
+        ],
+    );
+    let hir = collected.lower(&db);
+    let cache = cache.as_ref().map(|cache| (cache, Some(original.as_str())));
+    Ok(compile_lowered(&request, &mut timings, db, hir, cache)?.then_some(exports))
 }
 
 fn compile_host_cached(
     request: CompileRequest<'_>,
-    generated: Option<(&str, &str)>,
-    sdk: Option<&OnceLock<Option<PathBuf>>>,
+    sdk: &OnceLock<Option<PathBuf>>,
 ) -> Result<bool, String> {
     request.options.validate()?;
     let _strategy = crate::builtins::strategy_scope(request.options.panic_strategy)?;
-    let cache = crate::host_cache::HostCache::new(&request, generated, sdk)?;
+    let cache = crate::host_cache::HostCache::new(&request, None, Some(sdk))?;
     if let Some(cache) = &cache
         && cache.is_fresh(&request)?
     {
@@ -188,37 +232,16 @@ fn compile_host_cached(
     }
     crate::host_cache::invalidate(request.output)?;
     let mut timings = Timings::new(request.options.timings, "compile scoped elapsed");
-    compile_inner(
-        request,
-        &mut timings,
-        generated.map(|(text, _)| text),
-        cache
-            .as_ref()
-            .map(|cache| (cache, generated.map(|(_, original)| original))),
-    )
+    compile_inner(request, &mut timings, cache.as_ref())
 }
 
-fn compile_inner(
-    request: CompileRequest<'_>,
+fn load_sources(
+    request: &CompileRequest<'_>,
     timings: &mut Timings,
-    generated: Option<&str>,
-    cache: Option<(&crate::host_cache::HostCache, Option<&str>)>,
-) -> Result<bool, String> {
-    request.options.validate()?;
-    let _strategy = crate::builtins::compilation_scope(request.options.panic_strategy)?;
-    let cache_request = &request;
-    let mut linked_inputs = None;
-    let CompileRequest {
-        file,
-        crate_name,
-        output,
-        options,
-        sources,
-        native,
-    } = &request;
-    let mut native = options.native_link(native);
-    let (file, crate_name, output, options, sources) =
-        (*file, *crate_name, *output, *options, *sources);
+) -> Result<(SourceDb, flux_hir::FileId, Vec<flux_hir::SourceCrate>), String> {
+    let file = request.file;
+    let options = request.options;
+    let sources = request.sources;
     let suite = crate::builtins::active();
     // `core`'s files are parsed with the database.
     let (mut db, root) = timings.time("database + root load/parse", || {
@@ -228,10 +251,7 @@ fn compile_inner(
         let edition = sources
             .last()
             .map_or(flux_syntax::Edition::E2024, |s| s.edition);
-        let root = match generated {
-            Some(text) => Ok(db.add_with_edition(file, text, edition)),
-            None => db.load_with_edition(file, edition),
-        };
+        let root = db.load_with_edition(file, edition);
         (db, root)
     });
     let root = root?;
@@ -247,8 +267,6 @@ fn compile_inner(
         for source in sources {
             let source_root = if let Some(exports) = &source.host_macros {
                 db.add_proc_macro_crate(source.file.clone(), exports.clone())
-            } else if generated.is_some() && source.file == file {
-                root
             } else {
                 db.load_with_edition(&source.file, source.edition)?
             };
@@ -272,6 +290,19 @@ fn compile_inner(
         }
         Ok::<_, String>(graph)
     })?;
+    Ok((db, root, graph))
+}
+
+fn compile_inner(
+    request: CompileRequest<'_>,
+    timings: &mut Timings,
+    cache: Option<&crate::host_cache::HostCache>,
+) -> Result<bool, String> {
+    request.options.validate()?;
+    let _strategy = crate::builtins::compilation_scope(request.options.panic_strategy)?;
+    let (mut db, root, graph) = load_sources(&request, timings)?;
+    let crate_name = request.crate_name;
+    let suite = crate::builtins::active();
     let hir = timings.time("hir (includes module load/parse)", || {
         if let Some(suite) = suite {
             if graph.is_empty() {
@@ -291,6 +322,21 @@ fn compile_inner(
             flux_hir::lower_sources(&mut db, &graph)
         }
     });
+    compile_lowered(&request, timings, db, hir, cache.map(|cache| (cache, None)))
+}
+
+fn compile_lowered(
+    request: &CompileRequest<'_>,
+    timings: &mut Timings,
+    db: SourceDb,
+    hir: flux_hir::Hir,
+    cache: Option<(&crate::host_cache::HostCache, Option<&str>)>,
+) -> Result<bool, String> {
+    let options = request.options;
+    let output = request.output;
+    let mut native = options.native_link(&request.native);
+    let mut linked_inputs = None;
+    let suite = crate::builtins::active();
     let providers = suite.map(|s| s.providers()).transpose()?;
     let roots = providers
         .as_ref()
@@ -342,6 +388,7 @@ fn compile_inner(
             }
         });
         errors.extend(mir.diagnostics.iter().cloned());
+        crate::driver::report_warnings(&db, &mir.warnings);
         if errors.is_empty() {
             let target = Target::host()
                 .ok_or("flux can only compile for arm64 macOS and x86-64 Linux hosts")?;
@@ -464,7 +511,7 @@ fn compile_inner(
         && let Some((cache, original)) = cache
         && let Some(consumed) = &linked_inputs
     {
-        cache.record(cache_request, &hir.items, original, consumed)?;
+        cache.record(request, &hir.items, original, consumed)?;
     }
     Ok(errors.is_empty())
 }

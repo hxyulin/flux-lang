@@ -26,8 +26,8 @@ fn native_atomic_ir_and_instructions_survive_optimization() {
         // The load/store methods themselves carry pointers throughout. A null
         // constructor and unrelated formatting may materialize pointer constants.
         let mut pointer_bridges = 0;
-        for f in atomic_support::named_functions(&module, "AtomicPtr") {
-            if f.name.contains("AtomicPtr4load") || f.name.contains("AtomicPtr5store") {
+        for f in atomic_support::operations_on(&module, Type::Ptr) {
+            if f.name.contains("Atomic4load") || f.name.contains("Atomic5store") {
                 pointer_bridges += 1;
                 for (_, inst) in f.layout_insts() {
                     match f.inst_data(inst) {
@@ -58,7 +58,7 @@ fn native_atomic_ir_and_instructions_survive_optimization() {
         }
         assert!(pointer_bridges > 0, "no pointer atomic bridge coverage");
         let mut operations = Vec::new();
-        for function in atomic_support::named_functions(&module, "AtomicPtr") {
+        for function in atomic_support::operations_on(&module, Type::Ptr) {
             for (_, inst) in function.layout_insts() {
                 match function.inst_data(inst) {
                     InstData::AtomicLoad { ty, ordering, .. } => {
@@ -92,7 +92,7 @@ fn native_atomic_ir_and_instructions_survive_optimization() {
         let asm = keel_codegen::compile(&module, flux_codegen::Target::Aarch64AppleDarwin).unwrap();
         let probe_asm = atomic_support::function_assembly(
             &module,
-            &atomic_support::named_functions(&module, "AtomicPtr"),
+            &atomic_support::operations_on(&module, Type::Ptr),
             &asm,
         );
         for instruction in ["ldr\tx", "str\tx", "ldar\tx", "stlr\tx"] {

@@ -21,6 +21,12 @@ pub(crate) const unsafe fn ptr_offset<T>(pointer: *const T, count: isize) -> *co
     loop {}
 }
 
+/// Measures the whole-element distance between pointers to the same allocation.
+#[rustc_intrinsic]
+pub(crate) const unsafe fn ptr_offset_from<T>(pointer: *const T, origin: *const T) -> isize {
+    loop {}
+}
+
 /// A bitwise copy of `*src`, which need not be `Copy`: the caller makes
 /// sure that only one of the two is used and dropped.
 #[rustc_intrinsic]
@@ -34,21 +40,35 @@ pub(crate) const unsafe fn write<T>(dst: *mut T, value: T) {
     loop {}
 }
 
+/// Fills `count` elements with `value` repeated in each byte.
+#[rustc_intrinsic]
+pub const unsafe fn write_bytes<T>(dst: *mut T, value: u8, count: usize) {
+    loop {}
+}
+
 /// Copies raw storage, including uninitialized bytes and pointer provenance.
 #[rustc_intrinsic]
-pub(crate) const unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize) {
+pub const unsafe fn copy<T>(src: *const T, dst: *mut T, count: usize) {
     loop {}
 }
 
 #[rustc_intrinsic]
-pub(crate) const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {
+pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: usize) {
     loop {}
 }
+
+pub use crate::mem::transmute;
 
 /// A value of type `T` that is not there: memory to write each part of
 /// before it is used (`array::from_fn`'s array).
 #[rustc_intrinsic]
 pub(crate) const unsafe fn uninit<T>() -> T {
+    loop {}
+}
+
+/// Initializes every byte of the storage without creating a value of `T`.
+#[rustc_intrinsic]
+pub(crate) const fn zeroed_maybe_uninit<T>() -> crate::mem::MaybeUninit<T> {
     loop {}
 }
 
@@ -77,7 +97,7 @@ pub(crate) const fn ctpop<T>(x: T) -> u32 {
     loop {}
 }
 
-/// Tests the complete representation of a primitive integer for zero.
+/// Tests the representation of an integer or character for zero.
 #[rustc_intrinsic]
 pub(crate) const fn is_nonzero<T: crate::num::NonZeroPrimitive>(x: T) -> bool {
     loop {}
@@ -189,7 +209,7 @@ pub(crate) const fn raw_slice_from_parts_mut<T>(data: *mut T, len: usize) -> *mu
 
 /// The C string at `ptr`, which must end in NUL and stay there for as
 /// long as the reference is used.
-pub(crate) unsafe fn c_str_from_ptr<'a>(ptr: *const u8) -> &'a crate::ffi::CStr {
+pub(crate) const unsafe fn c_str_from_ptr<'a>(ptr: *const u8) -> &'a crate::ffi::CStr {
     let mut len = 0;
     // SAFETY: the caller guarantees an accessible NUL-terminated byte sequence.
     while unsafe { *ptr.add(len) } != 0 {
@@ -204,7 +224,7 @@ pub(crate) unsafe fn c_str_from_ptr<'a>(ptr: *const u8) -> &'a crate::ffi::CStr 
 /// where this is called in another function. Code generation passes
 /// each `#[track_caller]` function its caller's location.
 #[rustc_intrinsic]
-pub(crate) fn caller_location() -> &'static crate::panic::Location<'static> {
+pub(crate) const fn caller_location() -> &'static crate::panic::Location<'static> {
     loop {}
 }
 
@@ -552,3 +572,5 @@ pub(crate) const fn ptr_is_null<T: ?Sized>(pointer: *const T) -> bool { loop {} 
 pub(crate) const unsafe fn ptr_byte_add<T: ?Sized>(pointer: *const T, count: usize) -> *const T { loop {} }
 #[rustc_intrinsic]
 pub(crate) const unsafe fn ptr_byte_sub<T: ?Sized>(pointer: *const T, count: usize) -> *const T { loop {} }
+#[rustc_intrinsic]
+pub(crate) const fn ptr_wrapping_byte_offset<T: ?Sized>(pointer: *const T, count: isize) -> *const T { loop {} }

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Default, Serialize)]
 struct ScriptOutput {
@@ -31,6 +31,8 @@ struct Output {
     script: Option<ScriptOutput>,
     #[serde(skip)]
     macros: Option<Vec<flux_hir::ProcMacro>>,
+    #[serde(skip)]
+    rustc_command: Option<Arc<Command>>,
 }
 #[derive(Serialize)]
 struct Prepared {
@@ -272,7 +274,7 @@ fn run_scoped<'scope>(
                             break;
                         }
                     };
-                    outputs[index].artifact = Some(work.artifact.clone());
+                    let proc_macro = plan.units[index].target.kind == "proc-macro";
                     started[index] = true;
                     running += 1;
                     reservations[index] = 1;
@@ -283,7 +285,7 @@ fn run_scoped<'scope>(
                             index,
                             result: None,
                         };
-                        completion.result = Some(work.run().map(|()| None));
+                        completion.result = Some(work.run(proc_macro).map(Some));
                     });
                 }
                 if failure.is_none() {
@@ -781,15 +783,9 @@ fn flux_unit(
     let mut output = Output::default();
     if unit.target.kind != "build-script" {
         let (sources, native) = host_sources(plan, outputs, index, version)?;
-        if native != flux_codegen::NativeLink::default() {
-            return Err(format!(
-                "native libraries in the procedural macro host of {} are not supported yet",
-                package.name
-            ));
-        }
         eprintln!("flux host {} proc-macro ({index})", package.name);
         output.macros = Some(crate::proc_macro_native::build_host_graph(
-            sources, &directory,
+            sources, &directory, native,
         )?);
         output.artifact = Some(directory.join("host"));
         return Ok(output);
@@ -1168,21 +1164,26 @@ struct Fingerprint {
 }
 
 impl RustcUnit {
-    fn run(mut self) -> Result<()> {
+    fn run(mut self, proc_macro: bool) -> Result<Output> {
         if self.fresh() {
             eprintln!("fresh host {}", self.label);
-            return Ok(());
+        } else {
+            // A failed or interrupted build must not look fresh afterwards.
+            let _ = std::fs::remove_file(&self.fingerprint);
+            eprintln!("rustc host {}", self.label);
+            crate::cargo::output(&mut self.command, "native host compilation")?;
+            let fingerprint = self.record()?;
+            std::fs::write(
+                &self.fingerprint,
+                serde_json::to_vec(&fingerprint).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
         }
-        // A failed or interrupted build must not look fresh afterwards.
-        let _ = std::fs::remove_file(&self.fingerprint);
-        eprintln!("rustc host {}", self.label);
-        crate::cargo::output(&mut self.command, "native host compilation")?;
-        let fingerprint = self.record()?;
-        std::fs::write(
-            &self.fingerprint,
-            serde_json::to_vec(&fingerprint).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())
+        Ok(Output {
+            artifact: Some(self.artifact),
+            rustc_command: proc_macro.then(|| Arc::new(self.command)),
+            ..Output::default()
+        })
     }
 
     fn fresh(&self) -> bool {
@@ -1410,14 +1411,60 @@ fn macro_exports(
         discovered = crate::proc_macro::rustc_server(rustc)?;
         &discovered
     };
-    crate::proc_macro::exports_from_server(
+    let edition = crate::cargo::edition(&target.edition)?;
+    let mut exports = crate::proc_macro::exports_from_server(
         server,
         artifact,
         &target.root,
-        crate::cargo::edition(&target.edition)?,
+        edition,
         cfg,
         Some(&artifact.with_extension("macro-exports-v1")),
-    )
+    )?;
+    // An exported macro can be declared by a macro in a host dependency.
+    // Expand under the same edition, features, profile and externs as the dylib.
+    if exports.iter().any(|export| export.helpers.is_none())
+        && let Some(command) = &output.rustc_command
+    {
+        let expanded = expand_host_crate(command)?;
+        let declarations =
+            flux_hir::expanded_proc_macro_declarations(expanded.into_boxed_str(), edition)?;
+        for export in &mut exports {
+            if export.helpers.is_none()
+                && let Some(helpers) = declarations.get(export.name.as_str())
+            {
+                export.helpers = Some(
+                    helpers
+                        .iter()
+                        .map(|name| flux_intern::Symbol::intern(name))
+                        .collect(),
+                );
+            }
+        }
+    }
+    Ok(exports)
+}
+
+fn expand_host_crate(compilation: &Command) -> Result<String> {
+    let mut command = Command::new(compilation.get_program());
+    if let Some(directory) = compilation.get_current_dir() {
+        command.current_dir(directory);
+    }
+    for (name, value) in compilation.get_envs() {
+        if let Some(value) = value {
+            command.env(name, value);
+        } else {
+            command.env_remove(name);
+        }
+    }
+    command.args(
+        compilation
+            .get_args()
+            .filter(|arg| !arg.as_encoded_bytes().starts_with(b"--emit=")),
+    );
+    command
+        .env("RUSTC_BOOTSTRAP", "1")
+        .arg("-Zunpretty=expanded");
+    crate::cargo::output(&mut command, "rustc host macro declaration expansion")
 }
 
 fn environment(package: &PlannedPackage, target: &Target) -> Result<BTreeMap<String, String>> {

@@ -105,6 +105,14 @@ macro_rules! cfg {
 
 #[macro_export]
 #[rustc_builtin_macro]
+macro_rules! cfg_select {
+    ($($branch:tt)*) => {
+        /* compiler built-in */
+    };
+}
+
+#[macro_export]
+#[rustc_builtin_macro]
 macro_rules! compile_error {
     ($msg:expr $(,)?) => {{ /* compiler built-in */ }};
 }
@@ -190,6 +198,30 @@ macro_rules! assert_eq {
 }
 
 #[macro_export]
+macro_rules! assert_matches {
+    ($value:expr, $(|)? $($pattern:pat_param)|+ $(if $guard:expr)? $(,)?) => {{
+        match $value {
+            $($pattern)|+ $(if $guard)? => {}
+            ref unmatched => $crate::panicking::assert_matches_failed(
+                unmatched,
+                $crate::stringify!($($pattern)|+ $(if $guard)?),
+                $crate::option::Option::None,
+            ),
+        }
+    }};
+    ($value:expr, $(|)? $($pattern:pat_param)|+ $(if $guard:expr)?, $($arg:tt)+) => {{
+        match $value {
+            $($pattern)|+ $(if $guard)? => {}
+            ref unmatched => $crate::panicking::assert_matches_failed(
+                unmatched,
+                $crate::stringify!($($pattern)|+ $(if $guard)?),
+                $crate::option::Option::Some($crate::format_args!($($arg)+)),
+            ),
+        }
+    }};
+}
+
+#[macro_export]
 macro_rules! assert_ne {
     ($left:expr, $right:expr $(,)?) => {{
         match (&$left, &$right) {
@@ -229,6 +261,15 @@ macro_rules! debug_assert_eq {
     ($($arg:tt)*) => {
         if $crate::cfg!(debug_assertions) {
             $crate::assert_eq!($($arg)*);
+        }
+    };
+}
+
+#[macro_export]
+macro_rules! debug_assert_matches {
+    ($($arg:tt)*) => {
+        if $crate::cfg!(debug_assertions) {
+            $crate::assert_matches!($($arg)*);
         }
     };
 }
@@ -362,3 +403,58 @@ macro_rules! dbg {
 #[macro_export]
 #[rustc_builtin_macro]
 macro_rules! derive { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __test { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __global_allocator { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_Clone { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_PartialEq { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_Eq { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_PartialOrd { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_Ord { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_Default { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_Debug { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_Hash { ($($t:tt)*) => { }; }
+
+#[doc(hidden)]
+#[macro_export]
+#[rustc_builtin_macro]
+macro_rules! __derive_Copy { ($($t:tt)*) => { }; }

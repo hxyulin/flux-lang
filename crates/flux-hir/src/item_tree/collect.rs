@@ -1,6 +1,8 @@
 //! File and macro item collection, followed by derives and constructors.
 mod proc_macros;
 mod test_harness;
+mod global_allocator;
+mod panic_handler;
 use super::{
     Abi, AnonConst, Arc, AstNode, Block, BodyExpansion, Bound, Const, ConstId, CrateData, CrateId,
     Defaults, Derive, Diagnostic, Discriminant, FIELD_TYPES, Field, FileId, FsPath, Function,
@@ -10,7 +12,7 @@ use super::{
     PathBuf, RECURSION_LIMIT, Relaxed, SourceDb, Struct, StructId, StructKind, Symbol, SyntaxKind,
     SyntaxNode, TextRange, Trait, TraitId, TraitType, TypeAlias, TypeOutlives, TypeRef, TypesFile,
     Use, UseKind, Variant, Visibility, WherePredicate, ast, attr_name, check_attr, check_attrs,
-    check_inert_attrs, check_inner_attrs, collect_generics, collect_generics_with_drop,
+    check_inert_attrs, check_inner_attrs, collect_generics, collect_impl_generics,
     collect_opaques, const_expr_root, core_path, def_start, derive_attr, desugar_impl_params,
     discriminant_value, enum_repr, expand_types, function_abi, generic_in_discriminant, int_range,
     is_anon_const, is_item_kind, item_enabled, item_enabled_with_test_context, kw, lang_attr,
@@ -61,19 +63,19 @@ impl ItemTree {
             items: self,
             derives: Vec::new(),
             ctors: Vec::new(),
-            block_counts: rustc_hash::FxHashMap::default(),
-            module_dir_kinds: rustc_hash::FxHashMap::default(),
-            fn_ids: rustc_hash::FxHashMap::default(),
-            impl_ids: rustc_hash::FxHashMap::default(),
-            adt_ids: rustc_hash::FxHashMap::default(),
+            block_counts: Default::default(),
+            module_dir_kinds: Default::default(),
+            fn_ids: Default::default(),
+            impl_ids: Default::default(),
+            adt_ids: Default::default(),
             macro_scope: None,
             expansion_depth: 0,
             macro_paths: Vec::new(),
-            collected_imports: rustc_hash::FxHashSet::default(),
+            collected_imports: Default::default(),
             pending_items: Vec::new(),
             pending_macro_imports: Vec::new(),
             has_deferred_macro_scopes: false,
-            replaced_assoc_items: rustc_hash::FxHashSet::default(),
+            replaced_assoc_items: Default::default(),
             pending_body_macros: Vec::new(),
             namespace_preview_dirty: true,
             legacy_calls: Vec::new(),
@@ -97,7 +99,7 @@ impl ItemTree {
             collector.items.finish_macro_scopes(scope_start, from);
         }
         self.resolve_sized_dispatch(from);
-        self.check_overflow_lint_overrides();
+        self.check_lint_overrides();
         // Early predecessor lookup must agree with completed scopes. A local
         // item/import declared later may shadow a dependency's import name.
         for call in macro_paths {
@@ -134,12 +136,12 @@ enum PendingItemKind {
     DeclarationMacros,
 }
 
-/// Where a macro call among associated items puts the items it expands
-/// to: an `impl` block (and whether it implements a trait) or a trait.
+/// Which declarations an item macro is allowed to produce.
 #[derive(Clone, Copy)]
 enum AssocOwner {
     Impl(ImplId, bool),
     Trait(TraitId),
+    Extern(Abi),
 }
 struct PendingItem {
     kind: PendingItemKind,
@@ -329,6 +331,7 @@ impl Collector<'_> {
             loaded_externs: LoadedCrates::default(),
             dependencies,
             no_std: false,
+            no_main: false,
         });
         if let Some(exports) = self.db.proc_macros(root) {
             self.items.insert_file(root, self.db.shared(root));
@@ -362,7 +365,7 @@ impl Collector<'_> {
                 module: ctx.module,
                 path: lowered,
                 expected,
-                file: self.real_file(ctx.file),
+                file: self.items.real_file(ctx.file),
                 range: path.syntax().text_range(),
             });
         }
@@ -406,16 +409,18 @@ impl Collector<'_> {
             }
         }
         let no_std = crate_root && attrs.iter().any(|a| attr_name(a) == Some("no_std"));
-        if no_std {
+        if crate_root {
             let own = self.items.modules[module].krate;
-            self.items.crates[own.0 as usize].no_std = true;
+            let data = &mut self.items.crates[own.0 as usize];
+            data.no_std |= no_std;
+            data.no_main = attrs.iter().any(|a| attr_name(a) == Some("no_main"));
         }
         check_inner_attrs(
             source.attrs(),
             is_core,
             crate_root,
             self.db.crate_output_overridden(file),
-            self.db.file(self.real_file(file)),
+            self.db.file(self.items.real_file(file)),
             &self.items.crates[self.items.modules[module].krate.0 as usize],
             &mut self.items.diagnostics,
         );
@@ -440,16 +445,18 @@ impl Collector<'_> {
                 SyntaxKind::MODULE | SyntaxKind::BLOCK_EXPR => false,
                 SyntaxKind::MACRO_TYPE => true,
                 SyntaxKind::ATTR => ast::Attr::cast(node).is_some_and(|attr| {
-                    matches!(attr_name(attr), Some("deprecated" | "export_name"))
-                        && node
-                            .descendants()
-                            .any(|child| child.kind() == SyntaxKind::MACRO_EXPR)
+                    matches!(
+                        attr_name(attr),
+                        Some("deprecated" | "export_name" | "link_name")
+                    ) && node
+                        .descendants()
+                        .any(|child| child.kind() == SyntaxKind::MACRO_EXPR)
                 }),
                 _ => node.children().any(has_declaration_macro),
             }
         }
         let start = self.items.diagnostics.len();
-        if item_enabled(syntax, &mut self.items.diagnostics) {
+        if self.scoped_item_enabled(ctx, syntax, None) {
             self.namespace_preview_dirty = true;
             let kind = if self.items.has_pending_macro_scope(self.macro_scope)
                 && has_declaration_macro(syntax)
@@ -609,14 +616,7 @@ impl Collector<'_> {
         self.record_macro_path(ctx, path, def);
         let definition = def;
         let def = &self.items.macros[definition];
-        let site = macros::CallSite {
-            read_text: crate::source::SourceDb::read_include_str,
-            scope: self.macro_scope,
-            items: self.items,
-            krate: self.items.modules[ctx.module].krate,
-            module: ctx.module,
-            real_file: self.real_file(ctx.file),
-        };
+        let site = self.macro_call_site(ctx);
         let expansion = macros::expand(
             def,
             call,
@@ -624,12 +624,7 @@ impl Collector<'_> {
             flux_syntax::parser::Fragment::Type,
             diagnostics,
         )?;
-        let file = self
-            .db
-            .add_expansion(expansion.parse, self.real_file(ctx.file));
-        self.items
-            .expansion_files
-            .insert(file, self.real_file(ctx.file));
+        let file = self.db.add_expansion(expansion.parse, ctx.file);
         self.items
             .expansion_sites
             .insert(file, (ctx.file, call.id()));
@@ -702,14 +697,27 @@ impl Collector<'_> {
         }
     }
 
-    /// The file `file` is part of: itself, or the file of the call a
-    /// macro expansion's items are from.
-    fn real_file(&self, file: FileId) -> FileId {
-        self.items
-            .expansion_files
-            .get(&file)
-            .copied()
-            .unwrap_or(file)
+    /// Includes keep their own physical file and ranges.
+    fn add_macro_source(
+        &mut self,
+        caller: FileId,
+        call_range: TextRange,
+        parse: flux_syntax::Parse,
+        included_path: Option<PathBuf>,
+    ) -> Option<FileId> {
+        let Some(path) = included_path else {
+            return Some(self.db.add_expansion(parse, caller));
+        };
+        let edition = self.db.file(caller).edition;
+        match self.db.add_inclusion(parse, path, edition) {
+            Ok(file) => Some(file),
+            Err(message) => {
+                self.items
+                    .diagnostics
+                    .push(Diagnostic::new(call_range, message));
+                None
+            }
+        }
     }
 
     /// Defines the macro `macro_rules! name { .. }` at `node`, in textual
@@ -725,7 +733,7 @@ impl Collector<'_> {
                         (def.group == origin.source_group()).then_some(def.file)
                     })
                 })
-                .unwrap_or_else(|| self.real_file(ctx.file));
+                .unwrap_or_else(|| self.items.real_file(ctx.file));
         let Some(def) = MacroDef::from_rules(
             node,
             krate,
@@ -744,7 +752,9 @@ impl Collector<'_> {
             let krate_data = &self.items.crates[krate.0 as usize];
             if !matches!(
                 self.items.macros[id].kind,
-                macros::MacroKind::Builtin(macros::Builtin::Asm)
+                macros::MacroKind::Builtin(
+                    macros::Builtin::Asm | macros::Builtin::GlobalAsm | macros::Builtin::NakedAsm
+                )
             ) && (krate_data.is_core
                 || self.items.modules[krate_data.root].file == FileId::std_root())
             {
@@ -761,10 +771,18 @@ impl Collector<'_> {
         let node = mc.syntax();
         let is_definition = macros::is_macro_rules(node);
         let attrs = crate::cfg::Attrs::new(mc.attrs());
+        let mut has_collapse_debuginfo = false;
         for attr in attrs.iter() {
             match attr_name(attr) {
                 Some("macro_export") => export = true,
                 Some("rustc_builtin_macro") if is_core => builtin = true,
+                Some("collapse_debuginfo") if is_definition => {
+                    super::attributes::collapse_debuginfo_attr(
+                        attr,
+                        &mut has_collapse_debuginfo,
+                        &mut self.items.diagnostics,
+                    );
+                }
                 // Rustc accepts this legacy spelling with an unused-attribute warning.
                 Some("macro_use") if is_definition && super::attributes::bare_attr(attr) => {}
                 _ => check_attr(attr, &mut self.items.diagnostics),
@@ -813,16 +831,20 @@ impl Collector<'_> {
             ));
             return;
         }
-        let real = self.real_file(ctx.file);
-        let site = macros::CallSite {
-            read_text: crate::source::SourceDb::read_include_str,
-            scope: self.macro_scope,
-            items: self.items,
-            krate: self.items.modules[ctx.module].krate,
-            module: ctx.module,
-            real_file: real,
-        };
+        let site = self.macro_call_site(ctx);
         let mut diagnostics = Vec::new();
+        if matches!(
+            def.kind,
+            macros::MacroKind::Builtin(macros::Builtin::GlobalAsm)
+        ) {
+            let krate = site.krate;
+            let contents = macros::global_assembly(node, &site, &mut diagnostics);
+            if let Some(contents) = contents {
+                self.items.global_assembly.push((krate, contents));
+            }
+            self.items.diagnostics.extend(diagnostics);
+            return;
+        }
         let expansion = macros::expand(
             &def,
             node,
@@ -834,29 +856,19 @@ impl Collector<'_> {
         let Some(expansion) = expansion else {
             return;
         };
-        let file = if let Some(path) = expansion.included_path {
-            match self
-                .db
-                .add_inclusion(expansion.parse, path, self.db.file(ctx.file).edition)
-            {
-                Ok(file) => file,
-                Err(message) => {
-                    self.items
-                        .diagnostics
-                        .push(Diagnostic::new(node.text_range(), message));
-                    return;
-                }
-            }
-        } else {
-            let file = self.db.add_expansion(expansion.parse, real);
-            self.items.expansion_files.insert(file, real);
-            file
+        let Some(file) = self.add_macro_source(
+            ctx.file,
+            node.text_range(),
+            expansion.parse,
+            expansion.included_path,
+        ) else {
+            return;
         };
         self.items
             .expansion_sites
             .insert(file, (ctx.file, node.id()));
-        self.items.insert_file(file, self.db.shared(file));
         let shared = self.db.shared(file);
+        self.items.insert_file(file, Arc::clone(&shared));
         let items: Vec<NodeId> = shared
             .parse
             .tree()
@@ -1163,21 +1175,44 @@ impl Collector<'_> {
         trait_vis
     }
 
-    fn attribute_site(&self, ctx: Ctx) -> macros::CallSite<'_> {
+    fn collect_generated_items(&mut self, ctx: Ctx, range: TextRange, source: String) {
+        let parse = flux_syntax::parse_expansion_with_edition(
+            source.into_boxed_str(),
+            &[],
+            range,
+            flux_syntax::parser::Fragment::Items,
+            self.items.edition(ctx.module),
+        );
+        let file = self.db.add_expansion(parse, ctx.file);
+        let shared = self.db.shared(file);
+        self.items.insert_file(file, shared.clone());
+        let nodes = shared
+            .parse
+            .root()
+            .children()
+            .filter(|node| is_item_kind(node.kind()))
+            .map(|node| node.id())
+            .collect::<Vec<_>>();
+        let start = self.items.diagnostics.len();
+        self.collect_items(Ctx { module: ctx.module, file }, &nodes);
+        self.tag(start, file);
+    }
+
+    fn macro_call_site(&self, ctx: Ctx) -> macros::CallSite<'_> {
         macros::CallSite {
             items: self.items,
             krate: self.items.modules[ctx.module].krate,
             module: ctx.module,
             scope: self.macro_scope,
-            real_file: self.real_file(ctx.file),
-            read_text: crate::source::SourceDb::read_include_str,
+            real_file: self.items.real_file(ctx.file),
+            read_text: SourceDb::read_include_str,
         }
     }
 
     fn check_item_attr(&mut self, ctx: Ctx, attr: ast::Attr<'_>) {
         if attr_name(attr) == Some("deprecated") {
             let mut diagnostics = Vec::new();
-            let site = self.attribute_site(ctx);
+            let site = self.macro_call_site(ctx);
             super::attributes::deprecated_attr(attr, Some(&site), &mut diagnostics);
             self.items.diagnostics.extend(diagnostics);
         } else {
@@ -1188,7 +1223,7 @@ impl Collector<'_> {
     /// `type Pair<T> = (T, T);`, outside traits and `impl` blocks.
     fn collect_type_alias(&mut self, ctx: Ctx, t: ast::TypeAlias<'_>) {
         let mut diagnostics = Vec::new();
-        let site = self.attribute_site(ctx);
+        let site = self.macro_call_site(ctx);
         super::attributes::check_attrs_with(t.attrs(), &mut diagnostics, |attr, diagnostics| {
             if attr_name(attr) == Some("deprecated") {
                 super::attributes::deprecated_attr(attr, Some(&site), diagnostics);
@@ -1304,6 +1339,58 @@ impl Collector<'_> {
             ));
             return;
         }
+        if generics.is_empty()
+            && generics.lifetimes.is_empty()
+            && generics.predicates.is_empty()
+            && generics.outlives.is_empty()
+            && generics.type_outlives.is_empty()
+        {
+            let mut predicates = Vec::new();
+            let mut outlives = Vec::new();
+            for bound in &mut bounds {
+                if bound
+                    .path
+                    .args
+                    .last()
+                    .is_none_or(|args| args.as_ref().is_none_or(|args| args.bounds.is_empty()))
+                {
+                    continue;
+                }
+                // In `type Item: TryFrom<Source, Error: Into<E>>`, the
+                // nested subject is `<Self::Item as TryFrom<Source>>::Error`.
+                let mut subject = Path::single(name);
+                subject.qself = Some(Box::new(super::QSelf {
+                    associated_bound: true,
+                    ty: TypeRef::Path(Path::single(kw::SelfUpper)),
+                    ty_range: name_range,
+                    trait_: None,
+                    range: name_range,
+                }));
+                let mut expanded = vec![WherePredicate {
+                    ty: TypeRef::Path(subject),
+                    ty_range: name_range,
+                    bound: bound.clone(),
+                }];
+                super::generics::expand_associated_bounds(
+                    &mut expanded,
+                    &mut outlives,
+                    diagnostics,
+                );
+                let mut expanded = expanded.into_iter();
+                *bound = expanded.next().expect("the root bound is retained").bound;
+                predicates.extend(expanded);
+            }
+            if !predicates.is_empty() {
+                let mut written = std::mem::take(&mut data.generics.predicates).into_vec();
+                written.extend(predicates);
+                data.generics.predicates = written.into_boxed_slice();
+            }
+            if !outlives.is_empty() {
+                let mut written = std::mem::take(&mut data.generics.type_outlives).into_vec();
+                written.extend(outlives);
+                data.generics.type_outlives = written.into_boxed_slice();
+            }
+        }
         data.types.push(TraitType {
             maybe_unsized,
             name,
@@ -1418,15 +1505,41 @@ impl Collector<'_> {
             );
         }
         let mut type_outlives = generics.type_outlives.into_vec();
+        let mut predicates = generics.predicates.into_vec();
         type_outlives.extend(lifetimes.into_iter().map(|lifetime| TypeOutlives {
             ty: TypeRef::Path(Path::single(kw::SelfUpper)),
             ty_range: name.syntax().text_range(),
             lifetime,
         }));
-        generics.type_outlives = type_outlives.into();
         for bound in &mut supertraits {
             reject_impl_trait_in_path(&mut bound.path, IN_BOUNDS, diagnostics);
+            if bound
+                .path
+                .args
+                .last()
+                .and_then(Option::as_ref)
+                .is_some_and(|args| !args.bounds.is_empty())
+            {
+                let mut expanded = vec![WherePredicate {
+                    ty: TypeRef::Path(Path::single(kw::SelfUpper)),
+                    ty_range: bound.range,
+                    bound: bound.clone(),
+                }];
+                super::generics::expand_associated_bounds(
+                    &mut expanded,
+                    &mut type_outlives,
+                    diagnostics,
+                );
+                let mut expanded = expanded.into_iter();
+                *bound = expanded
+                    .next()
+                    .expect("the root bound is always retained")
+                    .bound;
+                predicates.extend(expanded);
+            }
         }
+        generics.predicates = predicates.into();
+        generics.type_outlives = type_outlives.into();
         let name_range = name.syntax().text_range();
         let id = self.items.traits.alloc(Trait {
             name: Symbol::intern(name.text()),
@@ -1575,7 +1688,7 @@ impl Collector<'_> {
             } else if attr_name(attr) == Some("debugger_visualizer") {
                 super::attributes::check_debugger_visualizer(
                     attr,
-                    self.db.file(self.real_file(ctx.file)),
+                    self.db.file(self.items.real_file(ctx.file)),
                     &self.items.crates[self.items.modules[ctx.module].krate.0 as usize],
                     &mut self.items.diagnostics,
                 );
@@ -1595,9 +1708,10 @@ impl Collector<'_> {
 
     fn module_dir(&self, ctx: Ctx) -> (&FsPath, Option<ModuleDirKind>) {
         let parent = &self.items.modules[ctx.module];
-        let source = self.db.file(self.real_file(ctx.file));
+        let file = self.items.real_file(ctx.file);
+        let source = self.db.file(file);
         let kind = self.module_dir_kinds.get(&ctx.module).copied();
-        if source.range_base != 0 && self.real_file(parent.file) != self.real_file(ctx.file) {
+        if source.range_base != 0 && self.items.real_file(parent.file) != file {
             // An include starts a new directory at the included source file.
             (
                 source.path.parent().unwrap_or_else(|| FsPath::new("")),
@@ -1749,7 +1863,7 @@ impl Collector<'_> {
                 false,
                 false,
                 false,
-                self.db.file(self.real_file(ctx.file)),
+                self.db.file(self.items.real_file(ctx.file)),
                 &self.items.crates[krate.0 as usize],
                 &mut self.items.diagnostics,
             );
@@ -1992,10 +2106,9 @@ impl Collector<'_> {
                 "visibility qualifiers are not permitted here",
             ));
         }
-        let generics = collect_generics_with_drop(
+        let generics = collect_impl_generics(
             imp.generic_param_list(),
             imp.where_clause(),
-            Defaults::No,
             trusted_drop,
             diagnostics,
         );
@@ -2071,10 +2184,10 @@ impl Collector<'_> {
         for &node in nodes {
             let syntax = shared.parse.tree().node(node);
             let test = match owner {
-                AssocOwner::Trait(_) => None,
+                AssocOwner::Trait(_) | AssocOwner::Extern(_) => None,
                 AssocOwner::Impl(..) => Some(false),
             };
-            if !item_enabled_with_test_context(syntax, &mut self.items.diagnostics, test) {
+            if !self.scoped_item_enabled(ctx, syntax, test) {
                 continue;
             }
             if self.proc_item_needs_scope(ctx, syntax) {
@@ -2122,6 +2235,7 @@ impl Collector<'_> {
                 self.collect_impl_item(ctx, id, is_trait_impl, item)
             }
             AssocOwner::Trait(id) => self.collect_trait_item(ctx, id, item),
+            AssocOwner::Extern(abi) => self.collect_extern_item(ctx, abi, item),
         }
     }
 
@@ -2184,6 +2298,10 @@ impl Collector<'_> {
         let (owner_name, position) = match owner {
             AssocOwner::Impl(..) => ("impls", "non-impl item macro in impl item position"),
             AssocOwner::Trait(_) => ("traits", "non-trait item macro in trait item position"),
+            AssocOwner::Extern(_) => (
+                "extern blocks",
+                "non-extern item macro in extern item position",
+            ),
         };
         if macros::is_macro_rules(call.syntax()) {
             self.items.diagnostics.push(Diagnostic::new(
@@ -2214,7 +2332,8 @@ impl Collector<'_> {
         if matches!(
             def.kind,
             macros::MacroKind::Builtin(macros::Builtin::Include)
-        ) {
+        ) && !matches!(owner, AssocOwner::Extern(_))
+        {
             self.items.diagnostics.push(Diagnostic::new(
                 call.syntax().text_range(),
                 format!("{position}: include"),
@@ -2228,15 +2347,7 @@ impl Collector<'_> {
             ));
             return;
         }
-        let real = self.real_file(ctx.file);
-        let site = macros::CallSite {
-            read_text: crate::source::SourceDb::read_include_str,
-            scope: self.macro_scope,
-            items: self.items,
-            krate: self.items.modules[ctx.module].krate,
-            module: ctx.module,
-            real_file: real,
-        };
+        let site = self.macro_call_site(ctx);
         let mut diagnostics = Vec::new();
         let expansion = macros::expand(
             &def,
@@ -2247,23 +2358,13 @@ impl Collector<'_> {
         );
         self.items.diagnostics.extend(diagnostics);
         let Some(expansion) = expansion else { return };
-        let file = if let Some(path) = expansion.included_path {
-            match self
-                .db
-                .add_inclusion(expansion.parse, path, self.db.file(ctx.file).edition)
-            {
-                Ok(file) => file,
-                Err(message) => {
-                    self.items
-                        .diagnostics
-                        .push(Diagnostic::new(call.syntax().text_range(), message));
-                    return;
-                }
-            }
-        } else {
-            let file = self.db.add_expansion(expansion.parse, real);
-            self.items.expansion_files.insert(file, real);
-            file
+        let Some(file) = self.add_macro_source(
+            ctx.file,
+            call.syntax().text_range(),
+            expansion.parse,
+            expansion.included_path,
+        ) else {
+            return;
         };
         self.collect_assoc_expansion(ctx, owner, file);
     }
@@ -2345,6 +2446,11 @@ impl Collector<'_> {
         }
         let in_extern_block = extern_block.is_some();
         let is_core = self.items.is_core(ctx.module);
+        let module = &self.items.modules[ctx.module];
+        let native_macro_entry = !in_extern_block
+            && owner.is_none()
+            && module.parent.is_none()
+            && self.db.is_native_macro_host(module.file);
         if let Some(safe) = f.safe_token() {
             if !in_extern_block {
                 self.items.diagnostics.push(Diagnostic::new(
@@ -2363,14 +2469,17 @@ impl Collector<'_> {
         let mut precise_live_drops = false;
         let mut intrinsic = false;
         let mut sized_dispatch = None;
-        let mut legacy_const_generic = None;
+        let mut legacy_const_generics = Box::default();
         let mut track_caller = false;
         let mut inline = None;
         let mut cold = false;
         let mut do_not_const_check = false;
         let mut lang = None;
         let mut link_name = None;
+        let mut export_name = None;
         let mut link_section = None;
+        let mut naked = None;
+        let mut panic_handler = None;
         let attrs = crate::cfg::Attrs::new(f.attrs());
         let has_target_feature = attrs.iter().any(|a| attr_name(a) == Some("target_feature"));
         let mut enabled_features = Vec::new();
@@ -2387,6 +2496,53 @@ impl Collector<'_> {
             ));
         }
         for attr in attrs.iter() {
+            if native_macro_entry
+                && matches!(
+                    attr_name(attr),
+                    Some("proc_macro" | "proc_macro_attribute" | "proc_macro_derive")
+                )
+                && attr
+                    .meta()
+                    .is_some_and(|meta| meta.unsafe_token().is_none())
+            {
+                continue;
+            }
+            if attr_name(attr) != Some("test") && self.is_test_attr(ctx.module, attr) {
+                continue;
+            }
+            if attr_name(attr) == Some("naked") {
+                let range = attr.syntax().text_range();
+                if !attr.meta().is_some_and(|meta| {
+                    meta.unsafe_token().is_some()
+                        && meta.token_tree().is_none()
+                        && meta.eq_token().is_none()
+                }) {
+                    self.items.diagnostics.push(Diagnostic::new(range, "expected `#[unsafe(naked)]`"));
+                }
+                if naked.replace(range).is_some() {
+                    self.items.diagnostics.push(Diagnostic::new(range, "duplicate naked attribute"));
+                }
+                continue;
+            }
+            if attr_name(attr) == Some("panic_handler") {
+                let range = attr.syntax().text_range();
+                if !attr.meta().is_some_and(|m| {
+                    m.token_tree().is_none() && m.eq_token().is_none() && m.unsafe_token().is_none()
+                }) {
+                    self.items.diagnostics.push(Diagnostic::new(range, "malformed panic handler attribute"));
+                } else if panic_handler.replace(range).is_some() {
+                    self.items.diagnostics.push(Diagnostic::new(range, "duplicate panic handler attribute"));
+                }
+                continue;
+            }
+            if attr_name(attr) == Some("export_name") {
+                let mut diagnostics = Vec::new();
+                let site = self.macro_call_site(ctx);
+                let name = super::attributes::export_name_attr(attr, &site, &mut diagnostics);
+                self.items.diagnostics.extend(diagnostics);
+                export_name = export_name.or(name.map(|name| (name, attr.syntax().text_range())));
+                continue;
+            }
             if attr_name(attr) == Some("no_mangle") {
                 let valid = attr
                     .meta()
@@ -2419,7 +2575,10 @@ impl Collector<'_> {
             }
 
             if attr_name(attr) == Some("link_name") {
-                let name = super::attributes::link_name_attr(attr, &mut self.items.diagnostics);
+                let mut diagnostics = Vec::new();
+                let site = self.macro_call_site(ctx);
+                let name = super::attributes::link_name_attr(attr, Some(&site), &mut diagnostics);
+                self.items.diagnostics.extend(diagnostics);
                 if in_extern_block && link_name.is_none() {
                     link_name = name;
                 }
@@ -2470,26 +2629,13 @@ impl Collector<'_> {
                     sized_dispatch = parsed;
                 }
             } else if is_core && attr_name(attr) == Some("rustc_legacy_const_generics") {
-                // The bounded convention used by our NEON wrappers. Keep the
-                // position explicit rather than recognizing names at call sites.
-                let tree = attr.meta().and_then(|m| m.token_tree());
-                let tokens: Vec<_> = tree
-                    .into_iter()
-                    .flat_map(|t| t.syntax().tokens())
-                    .filter(|t| !t.kind().is_trivia())
-                    .collect();
-                if let [l, n, r] = tokens.as_slice()
-                    && l.kind() == SyntaxKind::L_PAREN
-                    && n.kind() == SyntaxKind::INT_NUMBER
-                    && r.kind() == SyntaxKind::R_PAREN
-                    && let Ok(position) = n.text().parse::<u32>()
-                {
-                    legacy_const_generic = Some(position);
+                if let Some(positions) = super::attributes::legacy_const_generic_positions(attr) {
+                    legacy_const_generics = positions;
                 } else {
                     unsupported(
                         &mut self.items.diagnostics,
                         attr.syntax().text_range(),
-                        "malformed legacy const generic position",
+                        "malformed legacy const generic positions",
                     );
                 }
             } else if is_core && attr_name(attr) == Some("rustc_do_not_const_check") {
@@ -2522,12 +2668,20 @@ impl Collector<'_> {
             None => 0,
         };
         let diagnostics = &mut self.items.diagnostics;
-        let mut generics = collect_generics(
-            f.generic_param_list(),
-            f.where_clause(),
-            Defaults::No,
-            diagnostics,
-        );
+        let mut generics = if in_extern_block {
+            collect_generics(
+                f.generic_param_list(),
+                f.where_clause(),
+                Defaults::No,
+                diagnostics,
+            )
+        } else {
+            super::generics::collect_function_generics(
+                f.generic_param_list(),
+                f.where_clause(),
+                diagnostics,
+            )
+        };
         if in_extern_block && !generics.is_empty() {
             let what = if generics.params.iter().all(GenericParam::is_const) {
                 "const"
@@ -2587,6 +2741,22 @@ impl Collector<'_> {
             Some(abi) => abi,
             None => function_abi(f.abi(), diagnostics),
         };
+        if let Some(range) = naked {
+            let message = if abi == Abi::Rust {
+                Some("naked functions require a non-Rust ABI")
+            } else if in_extern_block || f.body().is_none() {
+                Some("naked functions require a body")
+            } else if f.const_token().is_some() || f.async_token().is_some() {
+                Some("naked functions cannot be const or async")
+            } else if inline.is_some() || track_caller {
+                Some("attribute incompatible with `#[unsafe(naked)]`")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                diagnostics.push(Diagnostic::new(range, message));
+            }
+        }
         if abi.is_c() && track_caller {
             diagnostics.push(Diagnostic::new(
                 f.syntax().text_range(),
@@ -2600,6 +2770,18 @@ impl Collector<'_> {
             first: (owner_params + generics.params.len()) as u32,
             ..ImplParams::default()
         };
+        if !in_extern_block {
+            for predicate in &mut generics.predicates {
+                if predicate.bound.range.end() <= generics.range.end() {
+                    super::desugar_bound_impl_params(
+                        &mut predicate.bound.path,
+                        &mut impl_params,
+                        diagnostics,
+                    );
+                }
+            }
+        }
+        impl_params.async_parameter = is_async;
         if let Some(list) = f.param_list() {
             if let Some(param) = list
                 .self_param()
@@ -2646,12 +2828,29 @@ impl Collector<'_> {
             for (i, param) in enabled_params.into_iter().enumerate() {
                 check_inert_attrs(param.attrs(), diagnostics);
                 if let Some(dots) = param.dot3_token() {
-                    let message = if !in_extern_block {
+                    let message = if !in_extern_block && abi == Abi::Rust {
                         Some("`...` is not supported for non-extern functions")
-                    } else if extern_block == Some(Abi::Rust) {
+                    } else if !abi.is_c() {
                         Some("variadic functions require a C-compatible ABI")
                     } else if i + 1 != count {
                         Some("`...` must be the last argument of a C-variadic function")
+                    } else if !in_extern_block {
+                        if !cfg!(any(
+                            all(target_arch = "aarch64", target_vendor = "apple"),
+                            all(target_arch = "x86_64", target_os = "linux"),
+                        )) {
+                            Some("C variadic function definitions are not supported on this target yet")
+                        } else if f.unsafe_token().is_none() {
+                            Some("functions with a C variable argument list must be unsafe")
+                        } else if param.pat().is_none() {
+                            Some("missing pattern for `...` argument")
+                        } else if f.const_token().is_some() || f.async_token().is_some() {
+                            Some("C variadic functions cannot be const or async")
+                        } else if naked.is_some() {
+                            Some("C variadic naked functions are not supported yet")
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -2684,16 +2883,7 @@ impl Collector<'_> {
                 });
             }
         }
-        if !impl_params.params.is_empty() {
-            fn extend<T>(list: &mut Box<[T]>, more: Vec<T>) {
-                let mut all = std::mem::take(list).into_vec();
-                all.extend(more);
-                *list = all.into();
-            }
-            extend(&mut generics.params, impl_params.params);
-            extend(&mut generics.predicates, impl_params.predicates);
-            extend(&mut generics.type_outlives, impl_params.type_outlives);
-        }
+        impl_params.append_to(&mut generics, diagnostics);
         let (mut ret, ret_range) = match f.ret_type() {
             Some(ret) => (
                 lower_type(ret.ty(), diagnostics),
@@ -2730,25 +2920,38 @@ impl Collector<'_> {
             });
             path.args = args.into();
             ret = TypeRef::Opaque(opaques.len() as u32);
-            opaques.push(super::ImplTraitRef {
-                maybe_unsized: false,
-                edition: f
-                    .async_token()
-                    .expect("async function has its keyword")
-                    .edition(),
-                bounds: Box::new([Bound {
-                    bound_lifetimes: Box::default(),
-                    path,
+            opaques.push(
+                super::ImplTraitRef {
+                    maybe_unsized: false,
+                    edition: f
+                        .async_token()
+                        .expect("async function has its keyword")
+                        .edition(),
+                    bounds: Box::new([Bound {
+                        bound_lifetimes: Box::default(),
+                        path,
+                        range: ret_range,
+                    }]),
+                    lifetimes: Box::default(),
+                    captures: None,
+                    use_range: ret_range,
                     range: ret_range,
-                }]),
-                lifetimes: Box::default(),
-                captures: None,
-                use_range: ret_range,
-                range: ret_range,
-                name: Symbol::intern("impl Future"),
-            });
+                    name: Symbol::intern("impl Future"),
+                }
+                .into_opaque(diagnostics),
+            );
         }
         let has_body = f.body().is_some();
+        if let Some((name, range)) = export_name {
+            if !has_body || in_extern_block || owner_params != 0 || !generics.params.is_empty() {
+                diagnostics.push(Diagnostic::new(
+                    range,
+                    "`export_name` requires a defined function without type or const parameters",
+                ));
+            } else {
+                link_name = Some(name);
+            }
+        }
         if matches!(owner, Some(Owner::Impl(_))) && !has_body {
             diagnostics.push(Diagnostic::new(
                 TextRange::new(def_start(f.syntax()), f.syntax().text_range().end()),
@@ -2799,18 +3002,24 @@ impl Collector<'_> {
         } else {
             f.syntax().text_range().end()
         };
-        if legacy_const_generic.is_some_and(|position| {
-            position as usize != params.len()
-                || generics.params.len() != 1
-                || !generics.params[0].is_const()
+        if !legacy_const_generics.is_empty()
+            && (legacy_const_generics.len() != generics.params.len()
+                || !generics.params.iter().all(|param| param.is_const())
                 || owner.is_some()
-        }) {
+                || legacy_const_generics
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &position)| {
+                        position as usize >= params.len() + legacy_const_generics.len()
+                            || legacy_const_generics[..i].contains(&position)
+                    }))
+        {
             unsupported(
                 &mut self.items.diagnostics,
                 f.syntax().text_range(),
-                "legacy const generics without one trailing const parameter",
+                "legacy const generic positions do not match the function signature",
             );
-            legacy_const_generic = None;
+            legacy_const_generics = Box::default();
         }
         let intrinsic = if intrinsic {
             let identity = crate::Intrinsic::from_name(name.text());
@@ -2849,11 +3058,12 @@ impl Collector<'_> {
             abi,
             is_const: f.const_token().is_some(),
             is_async,
+            is_naked: naked.is_some(),
             inherits_overflow_checks,
             const_unstable,
             precise_live_drops,
             intrinsic,
-            legacy_const_generic,
+            legacy_const_generics,
             track_caller,
             inline,
             cold,
@@ -2887,6 +3097,9 @@ impl Collector<'_> {
         }
         if let Some(body) = f.body() {
             self.collect_body_items(ctx, body.syntax().id(), BodyOwner::Function(id));
+        }
+        if let Some(range) = panic_handler {
+            self.make_panic_handler(ctx, id, range);
         }
         Some(id)
     }
@@ -3055,15 +3268,7 @@ impl Collector<'_> {
             } else {
                 flux_syntax::parser::Fragment::Expr
             };
-            let real = self.real_file(ctx.file);
-            let site = macros::CallSite {
-                read_text: crate::source::SourceDb::read_include_str,
-                scope: self.macro_scope,
-                items: self.items,
-                krate: self.items.modules[ctx.module].krate,
-                module: ctx.module,
-                real_file: real,
-            };
+            let site = self.macro_call_site(ctx);
             let mut diagnostics = Vec::new();
             let Some(expansion) = macros::expand(&def, node, &site, fragment, &mut diagnostics)
             else {
@@ -3075,23 +3280,13 @@ impl Collector<'_> {
                 return;
             }
             self.record_macro_path(ctx, path, id);
-            let file = if let Some(path) = expansion.included_path {
-                match self
-                    .db
-                    .add_inclusion(expansion.parse, path, self.db.file(ctx.file).edition)
-                {
-                    Ok(file) => file,
-                    Err(message) => {
-                        self.items
-                            .diagnostics
-                            .push(Diagnostic::new(node.text_range(), message));
-                        return;
-                    }
-                }
-            } else {
-                let file = self.db.add_expansion(expansion.parse, real);
-                self.items.expansion_files.insert(file, real);
-                file
+            let Some(file) = self.add_macro_source(
+                ctx.file,
+                node.text_range(),
+                expansion.parse,
+                expansion.included_path,
+            ) else {
+                return;
             };
             self.items
                 .expansion_sites
@@ -3152,8 +3347,7 @@ impl Collector<'_> {
                 }
             };
             let owner_generics = self.items.owner_generics(owner);
-            let generic_self = matches!(owner, Some(Owner::Trait(_)))
-                || owner_generics.is_some_and(|g| !g.params.is_empty() || !g.lifetimes.is_empty());
+            let generic_self = owner.is_some_and(|owner| self.anon_self_is_generic(owner));
             let generics = owner_generics
                 .into_iter()
                 .chain(generics)
@@ -3222,9 +3416,10 @@ impl Collector<'_> {
                 continue;
             };
             let callee = &self.items.functions[callee];
-            let Some(position) = callee.legacy_const_generic else {
+            let positions = &callee.legacy_const_generics;
+            if positions.is_empty() {
                 continue;
-            };
+            }
             let function = &self.items.functions[pending.function];
             if let Some(name) = path.as_name() {
                 let mut file = pending.ctx.file;
@@ -3274,25 +3469,21 @@ impl Collector<'_> {
                 .flat_map(|list| list.args())
                 .filter(|arg| item_enabled(arg.syntax(), &mut Vec::new()))
                 .collect();
-            if args.len() != callee.params.len() + 1 {
+            if args.len() != callee.params.len() + positions.len() {
                 continue;
             }
-            let expr = const_expr_root(args[position as usize]);
-            if !is_anon_const(expr)
-                || self
-                    .items
-                    .anon_consts
-                    .contains_key(&(pending.ctx.file, expr.syntax().id()))
-            {
-                continue;
-            }
-            // Keep the existing direct representation of negative integer
-            // literals, which type-only checking can evaluate without MIR.
-            if let ast::Expr::PrefixExpr(prefix) = expr
-                && prefix.op_kind() == Some(ast::UnaryOp::Neg)
-                && let Some(ast::Expr::Literal(literal)) = prefix.expr().map(const_expr_root)
-                && literal.kind() == Some(ast::LiteralKind::Int)
-            {
+            let constants: Vec<_> = positions
+                .iter()
+                .map(|&position| const_expr_root(args[position as usize]))
+                .filter(|&expr| {
+                    is_anon_const(expr)
+                        && !self
+                            .items
+                            .anon_consts
+                            .contains_key(&(pending.ctx.file, expr.syntax().id()))
+                })
+                .collect();
+            if constants.is_empty() {
                 continue;
             }
             let owner_generics = self.items.owner_generics(function.owner);
@@ -3308,16 +3499,16 @@ impl Collector<'_> {
                 generics,
                 generic_self: function
                     .owner
-                    .is_some_and(|owner| matches!(owner, Owner::Trait(_)))
-                    || owner_generics
-                        .is_some_and(|g| !g.params.is_empty() || !g.lifetimes.is_empty()),
+                    .is_some_and(|owner| self.anon_self_is_generic(owner)),
                 function: Some(pending.function),
                 item: function.name,
             };
             let start = self.items.diagnostics.len();
             let old_scope = self.macro_scope;
             self.macro_scope = pending.macro_scope;
-            self.anon_const(pending.ctx.file, expr, AnonUse::Arg, &scope, &mut counts);
+            for expr in constants {
+                self.anon_const(pending.ctx.file, expr, AnonUse::Arg, &scope, &mut counts);
+            }
             self.macro_scope = old_scope;
             self.tag(start, pending.ctx.file);
         }
@@ -3329,14 +3520,18 @@ impl Collector<'_> {
         let owner = match owner {
             AssocOwner::Impl(id, _) => Owner::Impl(id),
             AssocOwner::Trait(id) => Owner::Trait(id),
+            AssocOwner::Extern(_) => {
+                for &node in nodes {
+                    self.collect_anon_consts(ctx, node);
+                }
+                return;
+            }
         };
         let generics = self
             .items
             .owner_generics(Some(owner))
             .expect("associated owner has generics");
-        let generic_self = matches!(owner, Owner::Trait(_))
-            || !generics.params.is_empty()
-            || !generics.lifetimes.is_empty();
+        let generic_self = self.anon_self_is_generic(owner);
         let mut scope = AnonScope {
             self_adt: None,
             module: ctx.module,
@@ -3360,6 +3555,19 @@ impl Collector<'_> {
                 &mut counts,
             );
         }
+    }
+
+    fn anon_self_is_generic(&self, owner: Owner) -> bool {
+        let Owner::Impl(imp) = owner else {
+            return true;
+        };
+        let imp = &self.items.impls[imp];
+        // An impl can take lifetimes in its trait arguments while implementing
+        // the trait for a concrete type such as `u32` or `Owned`.
+        !imp.generics.params.is_empty()
+            || (!imp.generics.lifetimes.is_empty()
+                && !matches!(&imp.self_ty, TypeRef::Path(path)
+                    if path.qself.is_none() && path.args.is_empty()))
     }
 
     /// Allocates the anonymous constants of item `node` (array lengths,
@@ -3431,7 +3639,7 @@ impl Collector<'_> {
                         ast::GenericParam::TypeParam(p) => (p.name(), false),
                         ast::GenericParam::ConstParam(p) => (p.name(), true),
                         ast::GenericParam::LifetimeParam(_) => {
-                            if kind == SyntaxKind::IMPL || scope.self_adt.is_some() {
+                            if scope.self_adt.is_some() {
                                 scope.generic_self = true;
                             }
                             continue;
@@ -3439,9 +3647,7 @@ impl Collector<'_> {
                     };
                     if let Some(name) = name {
                         scope.generics.push((Symbol::intern(name.text()), is_const));
-                        if matches!(kind, SyntaxKind::IMPL | SyntaxKind::TRAIT)
-                            || scope.self_adt.is_some()
-                        {
+                        if kind == SyntaxKind::TRAIT || scope.self_adt.is_some() {
                             scope.generic_self = true;
                         }
                     }
@@ -3463,11 +3669,12 @@ impl Collector<'_> {
                     }
                 }
                 SyntaxKind::IMPL => {
-                    scope.owner = self
+                    let owner = self
                         .impl_ids
                         .get(&(file, node.id()))
-                        .filter(|_| !scope.generic_self)
                         .map(|&imp| Owner::Impl(imp));
+                    scope.generic_self = owner.is_none_or(|owner| self.anon_self_is_generic(owner));
+                    scope.owner = owner.filter(|_| !scope.generic_self);
                 }
                 SyntaxKind::TRAIT => scope.generic_self = true,
                 _ => {}
@@ -3552,7 +3759,8 @@ impl Collector<'_> {
         counts: &mut rustc_hash::FxHashMap<Symbol, u32>,
     ) {
         let expr = const_expr_root(expr);
-        if !is_anon_const(expr)
+        if (what == AnonUse::Arg && super::negative_const_arg(expr).is_some())
+            || !is_anon_const(expr)
             || self
                 .items
                 .anon_consts
@@ -3567,54 +3775,49 @@ impl Collector<'_> {
         let diagnostics = &mut self.items.diagnostics;
         let mut generic = false;
         let mut depends = false;
-        // Macro arguments are token trees, not evaluated expressions. A macro
-        // can discard a generic name entirely; its expansion is checked when
-        // lowering this constant's body.
-        let arguments: Vec<_> = expr
-            .syntax()
-            .descendants()
-            .filter(|node| node.kind() == SyntaxKind::TOKEN_TREE)
-            .map(|node| node.text_range())
-            .collect();
-        for token in expr.syntax().tokens() {
-            if arguments.iter().any(|range| {
-                range.start() <= token.text_range().start()
-                    && token.text_range().end() <= range.end()
+        // A generic can name a bare argument or qualify a path. The final
+        // segment of `usize::MAX` belongs to `usize`, even in a scope
+        // declaring `const MAX`. Token trees have no parsed paths until
+        // expansion, where the constant body's lowering checks them.
+        for path in expr.syntax().descendants().filter_map(ast::Path::cast) {
+            if path.qualifier().is_some() {
+                continue;
+            }
+            let Some(segment) = path.segment() else { continue };
+            let Some(name) = segment.name_ref() else { continue };
+            if segment.colon2_token().is_some_and(|token| {
+                token.raw_range().start() < name.syntax().raw_range().start()
             }) {
                 continue;
             }
-            match token.kind() {
-                SyntaxKind::SELF_TYPE_KW if scope.generic_self => {
-                    diagnostics.push(Diagnostic::new(
-                        token.text_range(),
-                        "generic `Self` types are currently not permitted in anonymous constants",
-                    ));
-                    generic = true;
-                }
-                SyntaxKind::IDENT => {
-                    let Some(&(_, is_const)) = scope
-                        .generics
-                        .iter()
-                        .rev()
-                        .find(|(n, _)| n.as_str() == token.text())
-                    else {
-                        continue;
-                    };
-                    generic = true;
-                    // A repeat count may name type parameters, as rustc
-                    // allows for compatibility; its value then depends
-                    // on them.
-                    if what == AnonUse::Repeat && !is_const {
-                        depends = true;
-                        continue;
-                    }
-                    diagnostics.push(Diagnostic::new(
-                        token.text_range(),
-                        "generic parameters may not be used in const operations",
-                    ));
-                }
-                _ => {}
+            let range = name.syntax().text_range();
+            if name.text() == "Self" && scope.generic_self {
+                diagnostics.push(Diagnostic::new(
+                    range,
+                    "generic `Self` types are currently not permitted in anonymous constants",
+                ));
+                generic = true;
+                continue;
             }
+            let Some(&(_, is_const)) = scope
+                .generics
+                .iter()
+                .rev()
+                .find(|(generic, _)| generic.as_str() == name.text())
+            else {
+                continue;
+            };
+            generic = true;
+            // A repeat count may name type parameters, as rustc allows
+            // for compatibility. Its value then depends on them.
+            if what == AnonUse::Repeat && !is_const {
+                depends = true;
+                continue;
+            }
+            diagnostics.push(Diagnostic::new(
+                range,
+                "generic parameters may not be used in const operations",
+            ));
         }
         if depends {
             diagnostics.push(Diagnostic::new(
@@ -3770,19 +3973,24 @@ impl Collector<'_> {
         let mut export_symbol = None;
         let mut link_section = None;
         let mut used = false;
+        let mut global_allocator = None;
         let mut saw_link_name = false;
         for attr in attrs.iter() {
+            if attr_name(attr) == Some("global_allocator")
+                || self.resolves_builtin_attr(ctx.module, attr, macros::Builtin::GlobalAllocator)
+            {
+                let range = attr.syntax().text_range();
+                if foreign || !super::attributes::bare_attr(attr) {
+                    diagnostics.push(Diagnostic::new(range, "expected a bare `global_allocator` on a defined static"));
+                } else if global_allocator.replace(range).is_some() {
+                    diagnostics.push(Diagnostic::new(range, "multiple global allocator attributes"));
+                }
+                continue;
+            }
             match attr_name(attr) {
                 Some("export_name") if !foreign => {
-                    let site = macros::CallSite {
-                        items: self.items,
-                        krate: self.items.modules[ctx.module].krate,
-                        module: ctx.module,
-                        scope: self.macro_scope,
-                        real_file: self.real_file(ctx.file),
-                        read_text: crate::source::SourceDb::read_include_str,
-                    };
-                    export_symbol = super::attributes::static_export_name(attr, &site, diagnostics)
+                    let site = self.macro_call_site(ctx);
+                    export_symbol = super::attributes::export_name_attr(attr, &site, diagnostics)
                         .or(export_symbol);
                 }
                 Some("no_mangle") if !foreign => {
@@ -3821,10 +4029,13 @@ impl Collector<'_> {
                         used = true;
                     }
                 }
-                Some("link_name") if foreign && !saw_link_name => {
-                    saw_link_name = true;
-                    extern_symbol =
-                        super::attributes::link_name_attr(attr, diagnostics).or(extern_symbol);
+                Some("link_name") => {
+                    let site = self.macro_call_site(ctx);
+                    let name = super::attributes::link_name_attr(attr, Some(&site), diagnostics);
+                    if foreign && !saw_link_name {
+                        saw_link_name = true;
+                        extern_symbol = name.or(extern_symbol);
+                    }
                 }
                 _ => check_attr(attr, diagnostics),
             }
@@ -3895,6 +4106,15 @@ impl Collector<'_> {
         });
         if let Some(body) = st.body() {
             self.collect_body_items(ctx, body.syntax().id(), BodyOwner::Const(id));
+        }
+        if let Some(range) = global_allocator
+            && has_body
+        {
+            if st.mut_token().is_some() {
+                self.items.diagnostics.push(Diagnostic::new(range, "the global allocator must be an immutable static"));
+            } else {
+                self.make_global_allocator(ctx, id, symbol, range);
+            }
         }
     }
 
@@ -4089,18 +4309,45 @@ impl Collector<'_> {
     }
 
     fn is_derive_attr(&self, ctx: Ctx, attr: ast::Attr<'_>) -> bool {
-        if attr_name(attr) == Some("derive") {
-            return true;
-        }
+        attr_name(attr) == Some("derive")
+            || self.resolves_builtin_attr(ctx.module, attr, macros::Builtin::Derive)
+    }
+
+    fn is_test_attr(&self, module: ModuleId, attr: ast::Attr<'_>) -> bool {
+        attr_name(attr) == Some("test")
+            || self.resolves_builtin_attr(module, attr, macros::Builtin::Test)
+    }
+
+    fn scoped_item_enabled(
+        &mut self,
+        ctx: Ctx,
+        node: SyntaxNode<'_>,
+        free_test_function: Option<bool>,
+    ) -> bool {
+        let mut diagnostics = Vec::new();
+        let enabled =
+            item_enabled_with_test_context(node, &mut diagnostics, free_test_function, |attr| {
+                self.is_test_attr(ctx.module, attr)
+            });
+        self.items.diagnostics.extend(diagnostics);
+        enabled
+    }
+
+    fn resolves_builtin_attr(
+        &self,
+        module: ModuleId,
+        attr: ast::Attr<'_>,
+        builtin: macros::Builtin,
+    ) -> bool {
         let Some(path) = attr.meta().and_then(|m| m.path()) else {
             return false;
         };
         let Some(path) = lower_path(path, &mut Vec::new()) else {
             return false;
         };
-        matches!(macros::resolve_predecessor(self.items,ctx.module,&path,crate::def_map::Ns::Macros),
+        matches!(macros::resolve_predecessor(self.items,module,&path,crate::def_map::Ns::Macros),
             Some(crate::def_map::Resolved::Def(crate::def_map::Def::Macro(id)))
-            if matches!(self.items.macros[id].kind,macros::MacroKind::Builtin(macros::Builtin::Derive)))
+            if self.items.macros[id].kind.builtin() == Some(builtin))
     }
 
     fn collect_struct(&mut self, ctx: Ctx, s: ast::Struct<'_>) {
@@ -4229,18 +4476,9 @@ impl Collector<'_> {
             return;
         };
         for (derive, range) in &derives {
-            if !matches!(derive, Derive::Copy | Derive::Clone) {
+            if !matches!(derive, Derive::Copy | Derive::Clone | Derive::Eq) {
                 unsupported(&mut self.items.diagnostics, *range, "this union derive");
             }
-        }
-        if derives.iter().any(|(d, _)| *d == Derive::Clone)
-            && !derives.iter().any(|(d, _)| *d == Derive::Copy)
-        {
-            unsupported(
-                &mut self.items.diagnostics,
-                s.syntax().text_range(),
-                "union Clone without Copy",
-            );
         }
         let diagnostics = &mut self.items.diagnostics;
         let generics = collect_generics(
@@ -4274,13 +4512,6 @@ impl Collector<'_> {
                 s.syntax().text_range(),
                 "packed unions cannot have an alignment hint",
             ));
-        }
-        if repr_align != 1 {
-            unsupported(
-                &mut self.items.diagnostics,
-                s.syntax().text_range(),
-                "union alignment hints",
-            );
         }
         let name_range = name.syntax().text_range();
         let id = self.items.structs.alloc(Struct {
@@ -4570,8 +4801,12 @@ impl Collector<'_> {
             if lint_level == crate::LintLevel::Expect
                 && let Some((expr, _, _, _)) = overflow_literal
             {
-                self.items
-                    .fulfill_overflow_expectation(ctx.module, ctx.file, expr.syntax().id());
+                self.items.fulfill_lint_expectation(
+                    ctx.module,
+                    ctx.file,
+                    expr.syntax().id(),
+                    "overflowing_literals",
+                );
             }
             let diagnostics = &mut self.items.diagnostics;
             let placeholder = next.unwrap_or(Discriminant::Value(0));
@@ -4925,11 +5160,12 @@ impl Collector<'_> {
                     abi: Abi::Rust,
                     is_const: true,
                     is_async: false,
+                    is_naked: false,
                     inherits_overflow_checks: false,
                     const_unstable: false,
                     precise_live_drops: false,
                     intrinsic: None,
-                    legacy_const_generic: None,
+                    legacy_const_generics: Box::default(),
                     is_variadic: false,
                     track_caller: false,
                     inline: None,
@@ -4962,9 +5198,9 @@ impl Collector<'_> {
             .map(|d| d.1)
             .collect();
         for &(ctx, strukt, derive, range, node) in &derives {
+            let data = &self.items.structs[strukt];
             let copies = derive == Derive::Clone
-                && self.items.structs[strukt].generics.params.is_empty()
-                && copy.contains(&strukt);
+                && (data.is_union || data.generics.params.is_empty() && copy.contains(&strukt));
             self.derive(ctx, strukt, derive, copies, range, node);
         }
     }
@@ -5044,7 +5280,9 @@ impl Collector<'_> {
                 });
             }
         }
-        if s.repr_pack.is_some() && !matches!(derive, Derive::Default | Derive::Copy) {
+        if (s.is_union && derive == Derive::Clone)
+            || (s.repr_pack.is_some() && !matches!(derive, Derive::Default | Derive::Copy))
+        {
             for param in params.iter().filter(|p| !p.is_const()) {
                 predicates.push(WherePredicate {
                     ty: TypeRef::Path(Path::single(param.name)),
@@ -5257,11 +5495,12 @@ impl Collector<'_> {
             abi: Abi::Rust,
             is_const: false,
             is_async: false,
+            is_naked: false,
             inherits_overflow_checks: false,
             const_unstable: false,
             precise_live_drops: false,
             intrinsic: None,
-            legacy_const_generic: None,
+            legacy_const_generics: Box::default(),
             track_caller: false,
             inline: None,
             cold: false,
@@ -5321,16 +5560,23 @@ impl Collector<'_> {
             if !item_enabled(item.syntax(), &mut self.items.diagnostics) {
                 continue;
             }
-            match item {
-                ast::Item::Fn(f) => {
-                    self.collect_fn(ctx, f, Some(block_abi), None);
-                }
-                ast::Item::Static(st) => self.collect_static(ctx, st, true),
-                _ => self.items.diagnostics.push(Diagnostic::new(
-                    item.syntax().text_range(),
-                    "only functions and statics can be declared in `extern` blocks",
-                )),
+            self.collect_extern_item(ctx, block_abi, item);
+        }
+    }
+
+    fn collect_extern_item(&mut self, ctx: Ctx, abi: Abi, item: ast::Item<'_>) {
+        match item {
+            ast::Item::Fn(f) => {
+                self.collect_fn(ctx, f, Some(abi), None);
             }
+            ast::Item::Static(st) => self.collect_static(ctx, st, true),
+            ast::Item::MacroCall(call) => {
+                self.collect_assoc_macro(ctx, AssocOwner::Extern(abi), call)
+            }
+            _ => self.items.diagnostics.push(Diagnostic::new(
+                item.syntax().text_range(),
+                "only functions and statics can be declared in `extern` blocks",
+            )),
         }
     }
 }

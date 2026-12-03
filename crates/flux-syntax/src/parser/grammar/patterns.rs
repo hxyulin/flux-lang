@@ -91,6 +91,7 @@ pub(super) fn pattern_single(p: &mut Parser<'_>) {
         }
         T![box] => {
             let m = p.start();
+            p.error("box patterns have been removed");
             p.bump(T![box]);
             pattern_single(p);
             m.complete(p, BOX_PAT);

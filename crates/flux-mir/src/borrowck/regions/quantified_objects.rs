@@ -174,6 +174,11 @@ impl Cx<'_> {
                 "quantified object region requirements cannot be proved",
             ));
         }
-        self.finish_pointer_proof(before, &bound, &[], universals, known, range);
+        if !self.finish_pointer_proof(before, &bound, &[], universals, known, range) {
+            self.errors.push(Diagnostic::new(
+                range,
+                "implementation is not general enough for this trait object",
+            ));
+        }
     }
 }

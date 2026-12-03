@@ -2,21 +2,37 @@
 //! `Binary`.
 
 use super::*;
+use crate::marker::PhantomData;
+
+macro_rules! decimal_digits {
+    ($name:ident, $ty:ty) => {
+        fn $name(buf: &mut [u8], mut n: $ty) -> usize {
+            let mut curr = buf.len();
+            loop {
+                curr -= 1;
+                buf[curr] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    return curr;
+                }
+            }
+        }
+    };
+}
+decimal_digits!(write_u64, u64);
+decimal_digits!(write_u128, u128);
+
+fn decimal_str(buf: &[u8], start: usize) -> &str {
+    // SAFETY: the writer filled the suffix with ASCII decimal digits and
+    // an optional ASCII minus sign.
+    unsafe { crate::str::from_utf8_unchecked(&buf[start..]) }
+}
 
 /// Writes `n`'s decimal digits, after a `-` unless `is_nonnegative`.
 fn fmt_u64(n: u64, is_nonnegative: bool, f: &mut Formatter<'_>) -> Result {
     let mut buf = [0u8; 20];
-    let mut curr = buf.len();
-    let mut n = n;
-    loop {
-        curr -= 1;
-        buf[curr] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let digits = unsafe { crate::str::from_utf8_unchecked(crate::intrinsics::subslice(&buf, curr, 20)) };
+    let start = write_u64(&mut buf, n);
+    let digits = decimal_str(&buf, start);
     f.pad_integral(is_nonnegative, "", digits)
 }
 
@@ -25,19 +41,83 @@ fn fmt_u128(n: u128, is_nonnegative: bool, f: &mut Formatter<'_>) -> Result {
         return fmt_u64(n as u64, is_nonnegative, f);
     }
     let mut buf = [0u8; 39];
-    let mut curr = buf.len();
-    let mut n = n;
-    loop {
-        curr -= 1;
-        buf[curr] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let digits = unsafe { crate::str::from_utf8_unchecked(crate::intrinsics::subslice(&buf, curr, 39)) };
+    let start = write_u128(&mut buf, n);
+    let digits = decimal_str(&buf, start);
     f.pad_integral(is_nonnegative, "", digits)
 }
+
+pub trait NumBufferType {
+    type Bytes: AsMut<[u8]>;
+    const EMPTY: Self::Bytes;
+}
+
+/// Reusable storage for the decimal representation of an integer.
+pub struct NumBuffer<T: NumBufferType> {
+    bytes: T::Bytes,
+    type_: PhantomData<T>,
+}
+
+impl<T: NumBufferType> NumBuffer<T> {
+    /// Creates a buffer sized for the longest decimal representation of T.
+    pub const fn new() -> Self {
+        Self { bytes: T::EMPTY, type_: PhantomData }
+    }
+}
+
+impl<T: NumBufferType> Debug for NumBuffer<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        f.debug_struct("NumBuffer").finish()
+    }
+}
+
+fn format_decimal(buffer: &mut [u8], magnitude: u128, negative: bool) -> &str {
+    let mut start = if magnitude <= u64::MAX as u128 {
+        write_u64(buffer, magnitude as u64)
+    } else {
+        write_u128(buffer, magnitude)
+    };
+    if negative {
+        start -= 1;
+        buffer[start] = b'-';
+    }
+    decimal_str(buffer, start)
+}
+
+macro_rules! format_into {
+    ($($ty:ty, $len:literal, $signed:literal;)*) => {$(
+        impl NumBufferType for $ty {
+            type Bytes = [u8; $len];
+            const EMPTY: Self::Bytes = [0; $len];
+        }
+
+        impl $ty {
+            /// Writes the decimal representation into the supplied buffer.
+            pub fn format_into(self, buffer: &mut NumBuffer<Self>) -> &str {
+                let negative = $signed && (self as i128) < 0;
+                let bits = self as u128;
+                let magnitude = if negative { 0u128.wrapping_sub(bits) } else { bits };
+                format_decimal(buffer.bytes.as_mut(), magnitude, negative)
+            }
+        }
+    )*};
+}
+
+format_into! {
+    u8, 3, false;
+    u16, 5, false;
+    u32, 10, false;
+    u64, 20, false;
+    u128, 39, false;
+    i8, 4, true;
+    i16, 6, true;
+    i32, 11, true;
+    i64, 20, true;
+    i128, 40, true;
+}
+#[cfg(target_pointer_width = "64")]
+format_into! { usize, 20, false; isize, 20, true; }
+#[cfg(target_pointer_width = "32")]
+format_into! { usize, 10, false; isize, 11, true; }
 
 /// Writes `n`'s digits in base `1 << shift` (hexadecimal, octal or
 /// binary), upper-case if `upper`, after `prefix` for `{:#}`.

@@ -1,4 +1,4 @@
-pub use std::{boxed, vec};
+pub use std::{boxed, collections, vec};
 extern crate alloc as alloc_crate;
 mod binary_heap;
 mod linked_list;

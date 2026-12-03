@@ -444,6 +444,36 @@ fn main() {
 }
 
 #[test]
+fn never_fallback_matches_rustc_in_every_edition() {
+    let case = Case::new();
+    let infallible = r#"
+fn report<T: std::error::Error>(_: T) -> Result<u128, ()> { Err(()) }
+
+fn main() {
+    let value = <u128 as std::convert::TryFrom<u128>>::try_from(17)
+        .or_else(|error| report(error))
+        .unwrap();
+    println!("{}", value);
+}
+"#;
+    let unit_only = r#"
+trait OnlyUnit {}
+impl OnlyUnit for () {}
+fn take<T: OnlyUnit>(_: T) {}
+fn main() { take(panic!()); }
+"#;
+    for edition in [Edition::E2015, Edition::E2018, Edition::E2021, Edition::E2024] {
+        case.check(infallible, edition, true);
+        case.check(unit_only, edition, false);
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        assert_eq!(case.runtime(infallible, edition), b"17\n");
+    }
+}
+
+#[test]
 fn match_arm_temporaries_drop_before_pattern_bindings() {
     let case = Case::new();
     let source = include_str!("fixtures/edition2021/match_arm_drop_order.rs");

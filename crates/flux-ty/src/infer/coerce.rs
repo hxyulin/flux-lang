@@ -7,6 +7,77 @@ use super::{
 type TypeEqualities = Vec<(Ty, Ty)>;
 
 impl Ctx<'_> {
+    /// Use the trait's argument type when it calls for a reference coercion.
+    pub(super) fn hint_trait_argument(
+        &mut self,
+        function: flux_hir::FunctionId,
+        index: usize,
+        generics: &[Ty],
+        actual: Ty,
+        expected: Ty,
+    ) {
+        let Some(flux_hir::Owner::Trait(trait_)) = self.items.functions[function].owner else {
+            return;
+        };
+        let formal = self.sigs.fns[function].params[index];
+        let expected = self.shallow(expected);
+        let (parameter, expected, reference) = match (formal.kind(), expected.kind()) {
+            (TyKind::Param(parameter), TyKind::Infer(_)) => (parameter, expected, None),
+            (TyKind::Ref(_, formal), TyKind::Ref(mutability, expected))
+                if matches!(self.shallow(expected).kind(), TyKind::Infer(_)) =>
+            {
+                let TyKind::Param(parameter) = formal.kind() else {
+                    return;
+                };
+                (parameter, expected, Some(mutability))
+            }
+            _ => return,
+        };
+        let owner_count = 1 + self.items.traits[trait_].generics.len();
+        if parameter.index == 0
+            || parameter.index as usize >= owner_count
+            || matches!(
+                self.shallow(generics[0]).kind(),
+                TyKind::Infer(_) | TyKind::Error
+            )
+        {
+            return;
+        }
+        let actual = self.shallow(actual);
+        let TyKind::Ref(from, referent) = actual.kind() else {
+            return;
+        };
+        let trait_args = &generics[1..owner_count];
+        let viable = |cx: &mut Self, ty| {
+            cx.unify(expected, ty) && cx.may_hold(generics[0], trait_, Some(trait_args), 0)
+        };
+        if let Some(to) = reference {
+            if !self.probe(|cx| viable(cx, referent)) {
+                let goal = Predicate {
+                    self_ty: generics[0],
+                    trait_ref: crate::TraitRef {
+                        trait_,
+                        name: self.items.traits[trait_].name,
+                        args: Ty::list(trait_args),
+                    },
+                };
+                if let Some(candidate) = self.unique_trait_argument(goal, expected)
+                    && (to == Mutability::Not || from == Mutability::Mut)
+                    && self.probe(|cx| {
+                        cx.deref_coercion(from, referent, to, candidate, TextRange::default()).is_some()
+                    })
+                {
+                    self.unify(expected, candidate);
+                }
+            }
+        } else if from == Mutability::Mut {
+            let shared = Ty::new(TyKind::Ref(Mutability::Not, referent));
+            if !self.probe(|cx| viable(cx, actual)) && self.probe(|cx| viable(cx, shared)) {
+                self.unify(expected, shared);
+            }
+        }
+    }
+
     pub(super) fn pinned_pointees(&mut self, actual: Ty, expected: Ty) -> Option<(Ty, Ty)> {
         flux_solve::pin_pointer(self.items, self.shallow(actual))?;
         flux_solve::pin_pointer(self.items, self.shallow(expected))?;
@@ -24,16 +95,11 @@ impl Ctx<'_> {
         index: usize,
     ) {
         self.coerce(actual, expected, expr);
-        let place = self.blame(expr);
         if self.closure_locals.is_empty()
-            || self.reborrows.get(place).is_some()
-            || self.unsizes.get(place).is_some()
             || !matches!(
                 self.sigs.fns[function].params[index].kind(),
                 TyKind::Ref(Mutability::Not, _)
             )
-            || !self.captures_place(place)
-            || self.known(actual) != self.known(expected)
         {
             return;
         }
@@ -45,6 +111,61 @@ impl Ctx<'_> {
         if let Some(crate::regions::Region::Param(region)) =
             regions.params.get(index).and_then(|row| row.first())
             && (*region as usize) < regions.names.len()
+        {
+            self.reborrow_captured_reference(actual, expected, expr);
+        }
+    }
+
+    pub(super) fn coerce_field(
+        &mut self,
+        actual: Ty,
+        expected: Ty,
+        expr: ExprId,
+        strukt: flux_hir::StructId,
+        variant: u32,
+        index: usize,
+    ) {
+        self.coerce(actual, expected, expr);
+        if self.closure_locals.is_empty()
+            || !matches!(
+                self.shallow(expected).kind(),
+                TyKind::Ref(Mutability::Not, _)
+            )
+        {
+            return;
+        }
+        let start = self
+            .sigs
+            .variant_starts
+            .get(strukt)
+            .map_or(0, |starts| starts[variant as usize] as usize);
+        let field = start + index;
+        let Some(&declared) = self
+            .sigs
+            .structs
+            .get(strukt)
+            .and_then(|fields| fields.get(field))
+        else {
+            return;
+        };
+        let Some(regions) = self.sigs.regions.structs.get(strukt) else {
+            return;
+        };
+        if matches!(declared.kind(), TyKind::Ref(Mutability::Not, _))
+            && let Some(crate::regions::Region::Param(region)) =
+                regions.fields.get(field).and_then(|row| row.first())
+            && *region < regions.lifetimes
+        {
+            self.reborrow_captured_reference(actual, expected, expr);
+        }
+    }
+
+    pub(super) fn reborrow_captured_reference(&mut self, actual: Ty, expected: Ty, expr: ExprId) {
+        let place = self.blame(expr);
+        if self.reborrows.get(place).is_none()
+            && self.unsizes.get(place).is_none()
+            && self.captures_place(place)
+            && self.known(actual) == self.known(expected)
         {
             self.reborrows.insert(place, Mutability::Not);
         }
@@ -225,13 +346,16 @@ impl Ctx<'_> {
         }
         // A `Box<[T; N]>` or `Box<T>` where a `Box<[T]>` or `Box<dyn
         // Tr>` is wanted: rustc's `CoerceUnsized` of boxes.
-        if let (Some(p), Some(q)) = (
-            flux_solve::box_pointee(self.shallow(actual)),
-            flux_solve::box_pointee(self.shallow(expected)),
-        ) {
+        if let (Some((p, source_allocator)), Some((q, target_allocator))) = (
+            flux_solve::box_parts(self.shallow(actual)),
+            flux_solve::box_parts(self.shallow(expected)),
+        ) && self.can_unify(source_allocator, target_allocator)
+        {
             let (p, q) = (self.shallow(p), self.shallow(q));
             if let Some(equalities) = self.array_unsize(p, q) {
-                if equalities.into_iter().all(|(a, b)| self.unify(a, b)) {
+                if self.unify(source_allocator, target_allocator)
+                    && equalities.into_iter().all(|(a, b)| self.unify(a, b))
+                {
                     self.unsizes.insert(expr, expected);
                 } else {
                     let range = self.range(blamed);
@@ -242,7 +366,8 @@ impl Ctx<'_> {
             if let Some((source, target, equalities)) = self.object_unsize(p, q)
                 && let TyKind::Dynamic(object) = target.kind()
             {
-                if self.unsize_to_dyn(source, target, object, blamed)
+                if self.unify(source_allocator, target_allocator)
+                    && self.unsize_to_dyn(source, target, object, blamed)
                     && equalities.into_iter().all(|(a, b)| self.unify(a, b))
                 {
                     self.unsizes.insert(expr, expected);
@@ -254,7 +379,7 @@ impl Ctx<'_> {
             }
             match (p.kind(), q.kind()) {
                 (TyKind::Array(elem, _), TyKind::Slice(wanted)) => {
-                    if self.unify(elem, wanted) {
+                    if self.unify(source_allocator, target_allocator) && self.unify(elem, wanted) {
                         self.unsizes.insert(expr, expected);
                     } else {
                         let range = self.range(blamed);
@@ -263,7 +388,9 @@ impl Ctx<'_> {
                     return;
                 }
                 (_, TyKind::Dynamic(d)) if !self.can_unify(p, q) => {
-                    if self.unsize_to_dyn(p, q, d, blamed) {
+                    if self.unify(source_allocator, target_allocator)
+                        && self.unsize_to_dyn(p, q, d, blamed)
+                    {
                         self.unsizes.insert(expr, expected);
                     } else {
                         let range = self.range(blamed);
@@ -497,6 +624,14 @@ impl Ctx<'_> {
         // does, so a mismatch is reported at the element, and each
         // element may be coerced: the tuple then has the type it is
         // coerced to (one whose context wanted a tuple was already).
+        if let Some(branches) = self.tuple_coercion_branches(actual, expected, blamed) {
+            for branch in branches {
+                let ty = self.expr_types[branch];
+                self.coerce(ty, expected, branch);
+            }
+            self.retype(expr, blamed, expected);
+            return;
+        }
         if let Expr::Tuple(fields) = &self.body.exprs[blamed]
             && !self.coerced_tuples.contains(&blamed)
             && let TyKind::Tuple(elements) = self.shallow(expected).kind()
@@ -568,7 +703,10 @@ impl Ctx<'_> {
         while let TyKind::Ref(_, inner) = callable_source.kind() {
             callable_source = inner;
         }
-        let caller_callable = matches!(callable_source.kind(), TyKind::Param(_) | TyKind::Alias(_));
+        let caller_callable = matches!(
+            callable_source.kind(),
+            TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_)
+        );
         if crate::fn_trait_kind(self.items, d.trait_).is_some()
             && d.args
                 .iter()
@@ -578,6 +716,7 @@ impl Ctx<'_> {
                 TyKind::Closure(..) | TyKind::Dynamic(_) | TyKind::FnDef(_) | TyKind::FnPtr(_)
             )
             && !caller_callable
+            && !matches!(callable_source.kind(), TyKind::FnDef(_))
             && !crate::objects::forwards_callable_input_binder(self.items, source, d)
         {
             self.error(range, "higher-ranked callable object coercions from non-closure types are not supported yet");
@@ -588,18 +727,9 @@ impl Ctx<'_> {
             && d.assoc_tys
                 .iter()
                 .any(|&ty| crate::regions::slots(self.items, ty) != 0)
-            && !d
-                .callable_signature()
+            && d.callable_signature()
                 .and_then(|signature| signature.regions)
-                .is_some_and(|regions| {
-                    regions.inputs_output.last().is_some_and(|row| {
-                        row.iter().all(|region| *region == crate::FnRegion::Static)
-                            || (regions.bound == 0
-                                && d.args
-                                    .iter()
-                                    .all(|&ty| crate::regions::slots(self.items, ty) == 0))
-                    })
-                })
+                .is_none()
         {
             self.error(
                 range,
@@ -789,10 +919,11 @@ impl Ctx<'_> {
         {
             return self.can_unsize_object_tail(source, target, object);
         }
-        if let (Some(p), Some(q)) = (
-            flux_solve::box_pointee(actual),
-            flux_solve::box_pointee(expected),
-        ) {
+        if let (Some((p, source)), Some((q, target))) = (
+            flux_solve::box_parts(actual),
+            flux_solve::box_parts(expected),
+        ) && self.can_unify(source, target)
+        {
             let (p, q) = (self.shallow(p), self.shallow(q));
             if let Some(equalities) = self.array_unsize(p, q) {
                 return equalities.into_iter().all(|(a, b)| self.can_unify(a, b));
@@ -919,6 +1050,11 @@ impl Ctx<'_> {
             _ => {}
         }
         let blamed = self.blame(expr);
+        if let Some(branches) = self.tuple_coercion_branches(actual, expected, blamed) {
+            return branches
+                .into_iter()
+                .all(|branch| self.can_coerce(self.expr_types[branch], expected, branch));
+        }
         if let Expr::Tuple(fields) = &self.body.exprs[blamed]
             && !self.coerced_tuples.contains(&blamed)
             && let TyKind::Tuple(elements) = expected.kind()
@@ -933,6 +1069,29 @@ impl Ctx<'_> {
                     });
         }
         self.can_unify(actual, expected)
+    }
+
+    /// A tuple target learned from a surrounding branch can still coerce the
+    /// values of this conditional at the expressions that produce them.
+    fn tuple_coercion_branches(
+        &mut self,
+        actual: Ty,
+        expected: Ty,
+        expr: ExprId,
+    ) -> Option<[ExprId; 2]> {
+        if !matches!(self.shallow(expected).kind(), TyKind::Tuple(_))
+            || self.shallow(actual) == self.shallow(expected)
+        {
+            return None;
+        }
+        match self.body.exprs[expr] {
+            Expr::If {
+                then_branch,
+                else_branch: Some(other),
+                ..
+            } => Some([then_branch, other]),
+            _ => None,
+        }
     }
 
     fn can_unsize_object_tail(&mut self, source: Ty, target: Ty, object: crate::DynTy) -> bool {

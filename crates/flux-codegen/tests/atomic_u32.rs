@@ -24,7 +24,7 @@ fn native_atomic_ir_and_instructions_survive_optimization() {
         keel_opt::optimize_with_tier(&mut module, tier).unwrap();
         keel_ir::verify_module(&module).unwrap();
         let mut operations = Vec::new();
-        for function in atomic_support::named_functions(&module, "AtomicU32") {
+        for function in atomic_support::operations_on(&module, Type::I32) {
             for (_, inst) in function.layout_insts() {
                 match function.inst_data(inst) {
                     InstData::AtomicLoad { ty, ordering, .. } => {
@@ -81,7 +81,7 @@ fn native_atomic_ir_and_instructions_survive_optimization() {
         let asm = keel_codegen::compile(&module, flux_codegen::Target::Aarch64AppleDarwin).unwrap();
         let probe_asm = atomic_support::function_assembly(
             &module,
-            &atomic_support::named_functions(&module, "AtomicU32"),
+            &atomic_support::operations_on(&module, Type::I32),
             &asm,
         );
         for instruction in [

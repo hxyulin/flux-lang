@@ -19,6 +19,26 @@ fn explicit_register_operands_match_rustc() {
             format!("\"\", in(\"{register}\") 1usize, in(\"{alias}\") 2u32"),
         ),
         (
+            "late_output_alias",
+            true,
+            format!("\"\", in(\"{register}\") 1usize, lateout(\"{alias}\") _"),
+        ),
+        (
+            "late_output_before_input",
+            true,
+            format!("\"\", lateout(\"{alias}\") _, in(\"{register}\") 1usize"),
+        ),
+        (
+            "early_output_alias",
+            false,
+            format!("\"\", in(\"{register}\") 1usize, out(\"{alias}\") _"),
+        ),
+        (
+            "late_output_twice",
+            false,
+            format!("\"\", lateout(\"{alias}\") _, lateout(\"{register}\") _"),
+        ),
+        (
             "reserved",
             false,
             format!("\"\", in(\"{reserved}\") 1usize"),
@@ -71,6 +91,7 @@ fn explicit_register_identity_survives_metadata() {
         AsmRegister::InputFixed(Symbol::intern("x0")),
         AsmRegister::Fixed(Symbol::intern("v1")),
         AsmRegister::OutputFixed(Symbol::intern("rax")),
+        AsmRegister::LateOutputFixed(Symbol::intern("x0")),
     ] {
         let mut encoder = Encoder::new();
         value.encode(&mut encoder).unwrap();
@@ -98,6 +119,12 @@ fn discarded_outputs_require_a_live_output_for_pure_assembly() {
             false,
             "\"/* {0} */\", inout(reg) 1usize => _, options(pure, nomem)",
         ),
+        ("noreturn", true, "\"\", options(noreturn)"),
+        (
+            "noreturn_output",
+            false,
+            "\"/* {0} */\", out(reg) _, options(noreturn)",
+        ),
     ] {
         let source = format!("fn main() {{ unsafe {{ core::arch::asm!({assembly}); }} }}");
         let path = root.join(format!("{name}.rs"));
@@ -124,4 +151,26 @@ fn discarded_outputs_require_a_live_output_for_pure_assembly() {
         );
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn assembly_options_read_older_metadata() {
+    use flux_hir::AsmOptions;
+    use flux_hir::flib::{Decode, Decoder, Encode, Encoder};
+
+    let mut old = Decoder::new(&[1, 0, 0, 0, 1]);
+    let options = AsmOptions::decode(&mut old).unwrap();
+    old.finish().unwrap();
+    assert!(options.nomem && options.pure && !options.noreturn);
+
+    let options = AsmOptions {
+        noreturn: true,
+        ..AsmOptions::default()
+    };
+    let mut encoder = Encoder::new();
+    options.encode(&mut encoder).unwrap();
+    let bytes = encoder.into_bytes();
+    let mut decoder = Decoder::new(&bytes);
+    assert_eq!(AsmOptions::decode(&mut decoder).unwrap(), options);
+    decoder.finish().unwrap();
 }

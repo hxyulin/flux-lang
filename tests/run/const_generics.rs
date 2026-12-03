@@ -183,7 +183,18 @@ fn width<A: Width>(_a: &A) -> usize {
     A::WIDTH
 }
 
+struct UpperBound<const MAX: usize = { usize::MAX }>;
+
+impl<const MAX: usize> UpperBound<MAX> {
+    fn max(&self) -> usize {
+        MAX
+    }
+}
+
 fn main() {
+    let bound: UpperBound = UpperBound;
+    assert_eq!(bound.max(), usize::MAX);
+
     let mut s = Stack::<i32, 4>::new(0);
     s.push(5);
     s.push(6);

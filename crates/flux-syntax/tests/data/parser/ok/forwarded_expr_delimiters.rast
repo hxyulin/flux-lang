@@ -1,0 +1,66 @@
+SOURCE_FILE@0..88
+  MACRO_CALL@0..70
+    PATH@0..11
+      PATH_SEGMENT@0..11
+        NAME_REF@0..11
+          IDENT@0..11 "macro_rules"
+    BANG@11..12 "!"
+    WHITESPACE@12..13 " "
+    NAME@13..18
+      IDENT@13..18 "halve"
+    WHITESPACE@18..19 " "
+    TOKEN_TREE@19..70
+      L_CURLY@19..20 "{"
+      WHITESPACE@20..25 "\n    "
+      TOKEN_TREE@25..39
+        L_PAREN@25..26 "("
+        BANG@26..27 "!"
+        IDENT@27..30 "div"
+        WHITESPACE@30..31 " "
+        DOLLAR@31..32 "$"
+        IDENT@32..33 "n"
+        COLON@33..34 ":"
+        IDENT@34..38 "expr"
+        R_PAREN@38..39 ")"
+      WHITESPACE@39..40 " "
+      EQ@40..41 "="
+      R_ANGLE@41..42 ">"
+      WHITESPACE@42..43 " "
+      TOKEN_TREE@43..67
+        L_CURLY@43..44 "{"
+        WHITESPACE@44..45 " "
+        IDENT@45..51 "reduce"
+        BANG@51..52 "!"
+        TOKEN_TREE@52..65
+          L_PAREN@52..53 "("
+          BANG@53..54 "!"
+          IDENT@54..57 "div"
+          WHITESPACE@57..58 " "
+          DOLLAR@58..59 "$"
+          IDENT@59..60 "n"
+          WHITESPACE@60..61 " "
+          SLASH@61..62 "/"
+          WHITESPACE@62..63 " "
+          INT_NUMBER@63..64 "2"
+          R_PAREN@64..65 ")"
+        WHITESPACE@65..66 " "
+        R_CURLY@66..67 "}"
+      SEMICOLON@67..68 ";"
+      WHITESPACE@68..69 "\n"
+      R_CURLY@69..70 "}"
+  WHITESPACE@70..72 "\n\n"
+  MACRO_CALL@72..87
+    PATH@72..77
+      PATH_SEGMENT@72..77
+        NAME_REF@72..77
+          IDENT@72..77 "halve"
+    BANG@77..78 "!"
+    TOKEN_TREE@78..86
+      L_PAREN@78..79 "("
+      BANG@79..80 "!"
+      IDENT@80..83 "div"
+      WHITESPACE@83..84 " "
+      INT_NUMBER@84..85 "8"
+      R_PAREN@85..86 ")"
+    SEMICOLON@86..87 ";"
+  WHITESPACE@87..88 "\n"

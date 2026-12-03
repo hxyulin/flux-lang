@@ -104,6 +104,9 @@ fn ty_at(
             sigs.fns.get(f.function).ok_or_else(invalid)?;
             if f.owner_lifetimes
                 != flux_ty::regions::function_item_owner_lifetimes(items, sigs, f.function)
+                || f.early_lifetimes
+                    != flux_ty::regions::method_early_lifetimes(items, sigs, f.function)
+                        .map_or(0, |indices| indices.len() as u32)
             {
                 return Err(invalid());
             }
@@ -372,7 +375,7 @@ fn named_call_regions(
                 || items.functions.get(func).is_none()
                 || sigs.fns.get(func).is_none()
                 || flux_ty::regions::named_call_lifetimes(items, sigs, func)
-                    != Some(row.len() as u32)
+                    .is_none_or(|slots| slots.len() != row.len())
                 || row.iter().any(|region| match *region {
                     flux_ty::regions::Region::Param(index) => index as usize >= names,
                     flux_ty::regions::Region::Late(_) => true,
@@ -403,7 +406,7 @@ fn operand_type_args(
                 && body.operand_type_args.get(dest.local).is_some()
             {
                 let Rvalue::Use(Operand::Const(
-                    operand @ (Constant::Fn { .. } | Constant::Item { .. }),
+                    operand @ (Constant::Fn { .. } | Constant::Item { .. } | Constant::ItemRef { .. }),
                 )) = value
                 else {
                     return Err(Error::new("invalid MIR annotated operand assignment"));
@@ -437,12 +440,28 @@ fn operand_type_args(
                     items.functions.get(function).ok_or_else(invalid)?.owner,
                 )
             }
-            Constant::Item { id, args, .. } => {
+            Constant::Item { id, args, .. } | Constant::ItemRef { id, args, .. } => {
+                if matches!(operand, Constant::ItemRef { .. })
+                    && !matches!(data.ty.kind(), TyKind::Ref(flux_ty::Mutability::Not, _))
+                {
+                    return Err(Error::new("invalid MIR annotated constant reference"));
+                }
                 let owner = items.consts.get(id).ok_or_else(invalid)?.owner;
-                let Some(flux_hir::Owner::Trait(trait_)) = owner else {
-                    return Err(Error::new("invalid MIR associated constant owner"));
+                let expected = match owner {
+                    Some(flux_hir::Owner::Trait(trait_)) => {
+                        items.traits.get(trait_).ok_or_else(invalid)?.generics.len() + 1
+                    }
+                    Some(flux_hir::Owner::Impl(imp))
+                        if matches!(&**rows, [(flux_ty::regions::IMPL_SELF_ARG, _)]) => {
+                        let data = items.impls.get(imp).ok_or_else(invalid)?;
+                        if data.trait_ref.is_some() {
+                            return Err(Error::new("invalid MIR associated constant owner"));
+                        }
+                        data.generics.len()
+                    }
+                    _ => return Err(Error::new("invalid MIR associated constant owner")),
                 };
-                if args.len() != items.traits.get(trait_).ok_or_else(invalid)?.generics.len() + 1 {
+                if args.len() != expected {
                     return Err(Error::new("invalid MIR associated constant arguments"));
                 }
                 (args, owner)
@@ -766,13 +785,7 @@ pub(super) fn body_for_owner(
     if !check_types {
         return Ok(());
     }
-    let env = match owner {
-        flux_ty::ClosureOwner::Function(f) => flux_solve::traits::projections_of(items, sigs, f),
-        flux_ty::ClosureOwner::Const(c) => {
-            flux_solve::traits::owner_projections(items, sigs, items.consts[c].owner)
-        }
-    };
-    if !crate::validate::validate(items, sigs, &env, body).is_empty() {
+    if !crate::validate::validate_owner_body(items, sigs, owner, body).is_empty() {
         return Err(Error::new("ill-typed imported MIR"));
     }
     Ok(())
@@ -794,6 +807,7 @@ pub(super) fn value(
     depth: u32,
 ) -> Result<(), Error> {
     if matches!(v, Value::Uninit(t) if !matches!(t.kind(), TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "maybe_uninit")))
+        || matches!(v, Value::ByteFill { ty, .. } if !matches!(ty.kind(), TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt) || flux_solve::is_lang_struct(items, adt.strukt, "maybe_uninit")))
     {
         return Err(invalid());
     }
@@ -826,7 +840,7 @@ fn value_at(
         return Ok(());
     }
     match v {
-        Value::Uninit(stored) => {
+        Value::Uninit(stored) | Value::ByteFill { ty: stored, .. } => {
             ty(*stored, items, sigs, depth + 1)?;
         }
         Value::Union { value, .. } => value_at(value, items, sigs, depth + 1, memo)?,
@@ -979,6 +993,12 @@ fn value_for_storage(
         value_at(v, items, sigs, depth, memo)?;
     }
     match (v, expected.kind()) {
+        (Value::ByteFill { ty, .. }, _)
+            if (storage
+                || matches!(expected.kind(), TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt)))
+                && (*ty == expected
+                    || (expected.has_aliases()
+                        && *ty == flux_solve::traits::normalize(items, sigs, &[], expected))) => {}
         (Value::Uninit(ty), _)
             if storage
                 && (*ty == expected
@@ -998,6 +1018,13 @@ fn value_for_storage(
             let types = fields(expected, None, sigs)?;
             let ty = types.get(*field as usize).copied().ok_or_else(invalid)?;
             value_for_storage(value, ty, items, sigs, depth + 1, memo, storage)?;
+        }
+        (Value::UnionBytes(bytes), TyKind::Adt(adt, _)) if sigs.unions.contains(&adt.strukt) => {
+            let discriminants = crate::Discriminants::new();
+            let layout = crate::layout::Layouts::new(items, sigs, &discriminants).of(expected);
+            if !layout.exact || layout.size != bytes.len() as u64 {
+                return Err(invalid());
+            }
         }
         (Value::Aggregate(values), TyKind::Array(element, len)) => {
             if len.as_usize().is_some_and(|n| n != values.len() as u64) {

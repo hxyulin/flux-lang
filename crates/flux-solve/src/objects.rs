@@ -7,7 +7,9 @@
 //! paths, and dyn compatibility from its items as written.
 
 use flux_hir::def_map::{Def, Ns, Resolved};
-use flux_hir::{Bound, ItemTree, ModuleId, TraitId, TypeRef};
+use flux_hir::{
+    Bound, GenericArgs, ItemTree, ModuleId, Path, PathAnchor, TraitId, TypeAliasId, TypeRef,
+};
 use flux_intern::{Symbol, kw};
 
 /// Trait `t` and its supertraits, through any chain of them, each once,
@@ -78,19 +80,30 @@ fn dispatchable_receiver(items: &ItemTree, module: ModuleId, ty: &TypeRef, pinne
         TypeRef::Ref { pointee, .. } => is_self(pointee),
         TypeRef::Path(path) if !is_self(ty) => {
             let last = path.segments.len().saturating_sub(1);
-            let Some([arg]) = path.args(last).map(|args| &args.types[..]) else {
+            let Some([arg, params @ ..]) = path.args(last).map(|args| &args.types[..]) else {
                 return true;
             };
             let Ok(Resolved::Def(Def::Struct(strukt))) = items.resolve(module, path, Ns::Types)
             else {
                 return true;
             };
-            if Some(strukt) == flux_hir::owned_box()
-                || crate::is_lang_struct(items, strukt, "arc")
+            if Some(strukt) == flux_hir::owned_box() {
+                return is_self(arg)
+                    && match params {
+                        [] => true,
+                        [TypeRef::Path(allocator)] => {
+                            matches!(items.resolve(module, allocator, Ns::Types),
+                                Ok(Resolved::Def(Def::Struct(id)))
+                                if crate::is_lang_struct(items, id, "global_alloc_ty"))
+                        }
+                        _ => false,
+                    };
+            }
+            if crate::is_lang_struct(items, strukt, "arc")
                 || crate::is_lang_struct(items, strukt, "rc")
             {
-                is_self(arg)
-            } else if !pinned && crate::is_lang_struct(items, strukt, "pin") {
+                params.is_empty() && is_self(arg)
+            } else if !pinned && params.is_empty() && crate::is_lang_struct(items, strukt, "pin") {
                 dispatchable_receiver(items, module, arg, true)
             } else {
                 false
@@ -126,6 +139,156 @@ fn mentions_self(ty: &TypeRef) -> bool {
             })
         }),
         _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelfUse {
+    Absent,
+    Bare,
+    Nested,
+}
+
+struct MethodSelfUse<'a> {
+    items: &'a ItemTree,
+    supertraits: Vec<TraitId>,
+    aliases: Vec<TypeAliasId>,
+}
+
+impl MethodSelfUse<'_> {
+    fn type_use(
+        &mut self,
+        module: ModuleId,
+        params: &[(Symbol, SelfUse)],
+        ty: &TypeRef,
+    ) -> SelfUse {
+        let found = match ty {
+            TypeRef::Path(path) => return self.path_use(module, params, path),
+            TypeRef::Tuple(types) => types
+                .iter()
+                .any(|ty| self.type_use(module, params, ty) != SelfUse::Absent),
+            TypeRef::Ptr { pointee, .. }
+            | TypeRef::Ref { pointee, .. }
+            | TypeRef::Array { elem: pointee, .. }
+            | TypeRef::Slice(pointee) => self.type_use(module, params, pointee) != SelfUse::Absent,
+            TypeRef::FnPtr {
+                params: inputs,
+                ret,
+                ..
+            } => inputs
+                .iter()
+                .chain(std::iter::once(ret.as_ref()))
+                .any(|ty| self.type_use(module, params, ty) != SelfUse::Absent),
+            TypeRef::Dyn(object) => object
+                .bounds
+                .iter()
+                .any(|bound| self.path_use(module, params, &bound.path) != SelfUse::Absent),
+            _ => false,
+        };
+        if found {
+            SelfUse::Nested
+        } else {
+            SelfUse::Absent
+        }
+    }
+
+    fn path_use(&mut self, module: ModuleId, params: &[(Symbol, SelfUse)], path: &Path) -> SelfUse {
+        if path.qself.is_none() && path.anchor == PathAnchor::Plain {
+            if path.segments.first() == Some(&kw::SelfUpper) && path.segments.len() == 1 {
+                return SelfUse::Bare;
+            }
+            if let Some(&(_, used)) = params
+                .iter()
+                .find(|(name, _)| Some(name) == path.segments.first())
+            {
+                // An alias parameter's unqualified associated type does not
+                // identify which trait provides the projection here.
+                return if used == SelfUse::Bare && path.segments.len() > 1 {
+                    SelfUse::Nested
+                } else {
+                    used
+                };
+            }
+        }
+        if let Some(qualified) = &path.qself {
+            let input = self.type_use(module, params, &qualified.ty);
+            if let Some(trait_path) = &qualified.trait_ {
+                if self.path_uses_args(module, params, trait_path) {
+                    return SelfUse::Nested;
+                }
+                if input != SelfUse::Absent
+                    && !(input == SelfUse::Bare
+                        && matches!(self.items.resolve(module, trait_path, Ns::Types),
+                            Ok(Resolved::Def(Def::Trait(t))) if self.supertraits.contains(&t)
+                                && self.items.traits[t].generics.params.is_empty()))
+                {
+                    return SelfUse::Nested;
+                }
+            } else if input != SelfUse::Absent {
+                return SelfUse::Nested;
+            }
+        } else if let Ok(Resolved::Def(Def::TypeAlias(alias))) =
+            self.items.resolve(module, path, Ns::Types)
+        {
+            let last = path.segments.len().saturating_sub(1);
+            let written = path.args(last).map_or(&[][..], |args| &args.types);
+            let given: Vec<_> = written
+                .iter()
+                .map(|ty| self.type_use(module, params, ty))
+                .collect();
+            if self.aliases.len() >= 32 || self.aliases.contains(&alias) {
+                return SelfUse::Nested;
+            }
+            self.aliases.push(alias);
+            let def = &self.items.type_aliases[alias];
+            let mut args = Vec::with_capacity(def.generics.params.len());
+            for (index, param) in def.generics.params.iter().enumerate() {
+                let used = if let Some(&used) = given.get(index) {
+                    used
+                } else if let Some((ty, _)) = &param.default {
+                    self.type_use(def.loc.module, &args, ty)
+                } else {
+                    SelfUse::Absent
+                };
+                args.push((param.name, used));
+            }
+            let used = if args.iter().all(|&(_, used)| used == SelfUse::Absent) {
+                SelfUse::Absent
+            } else {
+                self.type_use(def.loc.module, &args, &def.ty)
+            };
+            self.aliases.pop();
+            return used;
+        }
+        if self.path_uses_args(module, params, path) {
+            SelfUse::Nested
+        } else {
+            SelfUse::Absent
+        }
+    }
+
+    fn path_uses_args(
+        &mut self,
+        module: ModuleId,
+        params: &[(Symbol, SelfUse)],
+        path: &Path,
+    ) -> bool {
+        path.args
+            .iter()
+            .flatten()
+            .any(|args| self.uses_args(module, params, args))
+    }
+
+    fn uses_args(
+        &mut self,
+        module: ModuleId,
+        params: &[(Symbol, SelfUse)],
+        args: &GenericArgs,
+    ) -> bool {
+        args.types
+            .iter()
+            .chain(args.bindings.iter().map(|binding| &binding.ty))
+            .any(|ty| self.type_use(module, params, ty) != SelfUse::Absent)
     }
 }
 
@@ -203,6 +366,17 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
             let name = items.consts[c].name.map_or("_", |n| n.as_str());
             return Some(format!("it contains associated const `{name}`"));
         }
+        let mut self_use = MethodSelfUse {
+            items,
+            supertraits: supertraits_of(items, current),
+            aliases: Vec::new(),
+        };
+        let params: Vec<_> = data
+            .generics
+            .params
+            .iter()
+            .map(|param| (param.name, SelfUse::Absent))
+            .collect();
         for &f in &data.functions {
             let function = &items.functions[f];
             // `where Self: Sized` keeps a method off trait objects.
@@ -230,7 +404,11 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
                     "method `{name}`'s `self` parameter cannot be dispatched on"
                 ));
             }
-            if function.params.iter().skip(1).any(|p| mentions_self(&p.ty)) {
+            let mut uses_self = |ty: &TypeRef| {
+                mentions_self(ty)
+                    && self_use.type_use(function.loc.module, &params, ty) != SelfUse::Absent
+            };
+            if function.params.iter().skip(1).any(|p| uses_self(&p.ty)) {
                 return Some(format!(
                     "method `{name}` references the `Self` type in this parameter"
                 ));
@@ -240,7 +418,7 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
                     "method `{name}` references an `impl Trait` type in its return type"
                 ));
             }
-            if mentions_self(&function.ret) {
+            if uses_self(&function.ret) {
                 return Some(format!(
                     "method `{name}` references the `Self` type in its return type"
                 ));

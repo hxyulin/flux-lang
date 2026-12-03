@@ -1,5 +1,8 @@
 //! An owning ring buffer with constant-time endpoint insertion and removal.
-use crate::raw_vec::{RawVec, min_non_zero_cap};
+use crate::collections::TryReserveError;
+use crate::raw_vec::RawVec;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
 use core::iter::FusedIterator;
 use core::ops::{Index, IndexMut, RangeBounds};
 use core::{ptr, slice};
@@ -80,28 +83,79 @@ impl<T> VecDeque<T> {
             offset - tail
         }
     }
-    /// Allocates the replacement before transferring any live element.
+    /// Reserves space for at least `additional` more elements.
     pub fn reserve(&mut self, additional: usize) {
-        let required = self.len.checked_add(additional).expect("capacity overflow");
-        if required <= self.capacity() {
-            return;
+        if let Err(error) = self.try_reserve(additional) {
+            error.handle();
         }
-        let capacity = required
-            .max(self.capacity().saturating_mul(2))
-            .max(min_non_zero_cap(size_of::<T>()));
-        let replacement: RawVec<T> = RawVec::with_capacity(capacity);
-        for offset in 0..self.len {
-            // SAFETY: each source is initialized and read exactly once. The
-            // distinct replacement allocation has capacity for all live items.
-            unsafe {
-                ptr::write(
-                    replacement.ptr().add(offset),
-                    ptr::read(self.buf.ptr().add(self.index(offset))),
-                );
+    }
+
+    /// Reserves space without deliberately allocating extra capacity.
+    pub fn reserve_exact(&mut self, additional: usize) {
+        if let Err(error) = self.try_reserve_exact(additional) {
+            error.handle();
+        }
+    }
+
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve_inner(additional, false)
+    }
+
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve_inner(additional, true)
+    }
+
+    fn try_reserve_inner(&mut self, additional: usize, exact: bool) -> Result<(), TryReserveError> {
+        let old_cap = self.capacity();
+        if additional <= old_cap - self.len {
+            return Ok(());
+        }
+        if exact {
+            self.buf.try_reserve_exact(self.len, additional)?;
+        } else {
+            self.buf.try_reserve(self.len, additional)?;
+        }
+
+        let first = self.len.min(old_cap - self.head);
+        let second = self.len - first;
+        if second == 0 {
+            return Ok(());
+        }
+        let growth = self.capacity() - old_cap;
+        let base = self.buf.ptr();
+        // SAFETY: the old elements retain their physical slots after growth.
+        // Moving one span restores the ring invariant in the larger buffer.
+        unsafe {
+            if second < first && second <= growth {
+                ptr::copy_nonoverlapping(base, base.add(old_cap), second);
+            } else {
+                ptr::copy(base.add(self.head), base.add(self.head + growth), first);
+                self.head += growth;
             }
         }
-        self.buf = replacement;
-        self.head = 0;
+        Ok(())
+    }
+
+    /// Shrinks the allocation as far as the live elements permit.
+    pub fn shrink_to_fit(&mut self) {
+        self.shrink_to(self.len);
+    }
+
+    /// Shrinks the allocation while retaining space for `min_capacity` elements.
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        let capacity = self.len.max(min_capacity);
+        if size_of::<T>() == 0 || capacity >= self.capacity() {
+            return;
+        }
+        self.make_contiguous();
+        let base = self.buf.ptr();
+        if self.head != 0 {
+            // SAFETY: all initialized elements now form one span. Moving it
+            // to the start preserves the part retained by RawVec's shrink.
+            unsafe { ptr::copy(base.add(self.head), base, self.len) };
+            self.head = 0;
+        }
+        self.buf.shrink_to_fit(capacity);
     }
     pub fn push_back(&mut self, value: T) {
         self.reserve(1);
@@ -124,6 +178,20 @@ impl<T> VecDeque<T> {
             ptr::write(self.buf.ptr().add(self.head), value);
         }
         self.len += 1;
+    }
+
+    /// Appends a value and returns an exclusive reference to it.
+    #[must_use]
+    pub fn push_back_mut(&mut self, value: T) -> &mut T {
+        self.push_back(value);
+        self.back_mut().unwrap()
+    }
+
+    /// Prepends a value and returns an exclusive reference to it.
+    #[must_use]
+    pub fn push_front_mut(&mut self, value: T) -> &mut T {
+        self.push_front(value);
+        self.front_mut().unwrap()
     }
     pub fn pop_front(&mut self) -> Option<T> {
         if self.is_empty() {
@@ -150,6 +218,16 @@ impl<T> VecDeque<T> {
         Some(unsafe { ptr::read(self.buf.ptr().add(index)) })
     }
 
+    /// Removes the first element if the predicate accepts it.
+    pub fn pop_front_if(&mut self, predicate: impl FnOnce(&mut T) -> bool) -> Option<T> {
+        if predicate(self.front_mut()?) { self.pop_front() } else { None }
+    }
+
+    /// Removes the last element if the predicate accepts it.
+    pub fn pop_back_if(&mut self, predicate: impl FnOnce(&mut T) -> bool) -> Option<T> {
+        if predicate(self.back_mut()?) { self.pop_back() } else { None }
+    }
+
     /// Inserts `value` at `index`, shifting the nearer end of the deque.
     ///
     /// # Panics
@@ -170,6 +248,13 @@ impl<T> VecDeque<T> {
         }
     }
 
+    /// Inserts a value and returns an exclusive reference to it.
+    #[must_use]
+    pub fn insert_mut(&mut self, index: usize, value: T) -> &mut T {
+        self.insert(index, value);
+        self.get_mut(index).unwrap()
+    }
+
     /// Removes and returns the element at `index`, preserving the other elements' order.
     pub fn remove(&mut self, index: usize) -> Option<T> {
         if index >= self.len {
@@ -186,6 +271,106 @@ impl<T> VecDeque<T> {
             }
             self.pop_back()
         }
+    }
+
+    /// Removes a value and puts the first element in its place.
+    pub fn swap_remove_front(&mut self, index: usize) -> Option<T> {
+        if index >= self.len {
+            return None;
+        }
+        self.swap(0, index);
+        self.pop_front()
+    }
+
+    /// Removes a value and puts the last element in its place.
+    pub fn swap_remove_back(&mut self, index: usize) -> Option<T> {
+        if index >= self.len {
+            return None;
+        }
+        self.swap(index, self.len - 1);
+        self.pop_back()
+    }
+
+    /// Moves all values from `other` to the end of this deque.
+    pub fn append(&mut self, other: &mut Self) {
+        self.reserve(other.len);
+        while let Some(value) = other.pop_front() {
+            self.push_back(value);
+        }
+    }
+
+    /// Splits the deque at `index`, returning the tail.
+    #[track_caller]
+    #[must_use]
+    pub fn split_off(&mut self, index: usize) -> Self {
+        assert!(index <= self.len, "`at` out of bounds");
+        let mut tail = Self::with_capacity(self.len - index);
+        while self.len > index {
+            tail.push_front(self.pop_back().unwrap());
+        }
+        tail
+    }
+
+    /// Keeps the first `len` elements, dropping the rest.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            let count = self.len - len;
+            let start = self.index(len);
+            self.len = len;
+            self.drop_removed(start, count);
+        }
+    }
+
+    /// Keeps the last `len` elements, dropping the rest.
+    pub fn retain_back(&mut self, len: usize) {
+        if len < self.len {
+            let count = self.len - len;
+            let start = self.head;
+            self.head = self.index(count);
+            self.len = len;
+            self.drop_removed(start, count);
+        }
+    }
+
+    fn drop_removed(&mut self, start: usize, count: usize) {
+        if !core::mem::needs_drop::<T>() {
+            return;
+        }
+        let first = count.min(self.capacity() - start);
+        let second = count - first;
+        let base = self.buf.ptr();
+        // SAFETY: these two spans were initialized and have just been
+        // removed from the deque. The guard destroys the second span if a
+        // destructor in the first span unwinds.
+        let _later = core::mem::DropGuard::new(base, |base| unsafe {
+            crate::vec::drop_range(base, 0, second);
+        });
+        unsafe { crate::vec::drop_range(base, start, start + first) };
+    }
+
+    /// Resizes by cloning `value` to fill any newly appended elements.
+    pub fn resize(&mut self, len: usize, value: T)
+    where T: Clone,
+    {
+        if len <= self.len {
+            self.truncate(len);
+            return;
+        }
+        let additional = len - self.len;
+        self.reserve(additional);
+        for _ in 1..additional {
+            self.push_back(value.clone());
+        }
+        self.push_back(value);
+    }
+
+    /// Resizes by calling `make` for each newly appended element.
+    pub fn resize_with(&mut self, len: usize, mut make: impl FnMut() -> T) {
+        self.reserve(len.saturating_sub(self.len));
+        while self.len < len {
+            self.push_back(make());
+        }
+        self.truncate(len);
     }
 
     /// Rotates the first `mid` elements to the back without allocating.
@@ -262,24 +447,90 @@ impl<T> VecDeque<T> {
         }
     }
 
+    /// Searches a deque sorted in ascending order.
+    pub fn binary_search(&self, target: &T) -> Result<usize, usize>
+    where T: Ord,
+    {
+        self.binary_search_by(|value| value.cmp(target))
+    }
+
+    /// Searches a deque ordered by the supplied comparison.
+    pub fn binary_search_by<'a, F: FnMut(&'a T) -> Ordering>(
+        &'a self, mut compare: F,
+    ) -> Result<usize, usize> {
+        let (front, back) = self.as_slices();
+        let split = front.len();
+        match back.first().map(|element| compare(element)) {
+            Some(Ordering::Equal) => Ok(split),
+            Some(Ordering::Less) => back
+                .binary_search_by(compare)
+                .map(|index| split + index)
+                .map_err(|index| split + index),
+            _ => front.binary_search_by(compare),
+        }
+    }
+
     /// Searches a deque sorted by `key`. Returns the matching index or insertion point.
     pub fn binary_search_by_key<'a, B: Ord, F: FnMut(&'a T) -> B>(
         &'a self,
         target: &B,
         mut key: F,
     ) -> Result<usize, usize> {
-        use core::cmp::Ordering;
+        self.binary_search_by(|element| key(element).cmp(target))
+    }
 
-        let (front, back) = self.as_slices();
-        let split = front.len();
-        match back.first().map(|element| key(element).cmp(target)) {
-            Some(Ordering::Equal) => Ok(split),
-            Some(Ordering::Less) => back
-                .binary_search_by_key(target, key)
-                .map(|index| split + index)
-                .map_err(|index| split + index),
-            _ => front.binary_search_by_key(target, key),
+    /// Finds the first element outside the predicate's initial true partition.
+    pub fn partition_point<P: FnMut(&T) -> bool>(&self, mut predicate: P) -> usize {
+        let mut low = 0;
+        let mut high = self.len;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if predicate(self.get(mid).unwrap()) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
         }
+        low
+    }
+
+    /// Makes all elements contiguous without allocating, preserving their order.
+    pub fn make_contiguous(&mut self) -> &mut [T] {
+        if size_of::<T>() == 0 || self.len == 0 {
+            self.head = 0;
+        }
+        let capacity = self.capacity();
+        let available = capacity - self.head;
+        if self.len > available {
+            let front = available;
+            let back = self.len - front;
+            let free = capacity - self.len;
+            let base = self.buf.ptr();
+            // SAFETY: the two initialized spans end at capacity and back.
+            // Each move keeps the other span intact until it has been placed.
+            if front <= free {
+                unsafe {
+                    ptr::copy(base, base.add(front), back);
+                    ptr::copy_nonoverlapping(base.add(self.head), base, front);
+                }
+                self.head = 0;
+            } else if back <= free {
+                unsafe {
+                    ptr::copy(base.add(self.head), base.add(free), front);
+                    ptr::copy_nonoverlapping(base, base.add(free + front), back);
+                }
+                self.head = free;
+            } else {
+                // The gap is smaller than either live span. Rotating the
+                // entire ring is linear in the number of live elements.
+                let ring = unsafe {
+                    slice::from_raw_parts_mut(base.cast::<core::mem::MaybeUninit<T>>(), capacity)
+                };
+                ring.rotate_left(self.head);
+                self.head = 0;
+            }
+        }
+        self.as_mut_slices().0
     }
 
     pub fn as_mut_slices(&mut self) -> (&mut [T], &mut [T]) {
@@ -410,6 +661,49 @@ impl<T: PartialEq> PartialEq for VecDeque<T> {
 
 impl<T: Eq> Eq for VecDeque<T> {}
 
+impl<T: PartialOrd> PartialOrd for VecDeque<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.iter().partial_cmp(other.iter())
+    }
+}
+
+impl<T: Ord> Ord for VecDeque<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.iter().cmp(other.iter())
+    }
+}
+
+impl<T: Hash> Hash for VecDeque<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_length_prefix(self.len);
+        for value in self {
+            value.hash(state);
+        }
+    }
+}
+
+macro_rules! deque_array_eq {
+    ($($rhs:ty),+ $(,)?) => {$(
+        impl<T: PartialEq<U>, U, const N: usize> PartialEq<$rhs> for VecDeque<T> {
+            fn eq(&self, other: &$rhs) -> bool {
+                self.len == N && self.iter().eq(other.iter())
+            }
+        }
+    )+};
+}
+deque_array_eq!([U; N], &[U; N], &mut [U; N]);
+
+macro_rules! deque_slice_eq {
+    ($($rhs:ty),+ $(,)?) => {$(
+        impl<T: PartialEq<U>, U> PartialEq<$rhs> for VecDeque<T> {
+            fn eq(&self, other: &$rhs) -> bool {
+                self.len == other.len() && self.iter().eq(other.iter())
+            }
+        }
+    )+};
+}
+deque_slice_eq!(crate::vec::Vec<U>, &[U], &mut [U]);
+
 impl<T: core::fmt::Debug> core::fmt::Debug for VecDeque<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
@@ -452,6 +746,14 @@ pub struct Iter<'a, T> {
     first: slice::Iter<'a, T>,
     second: slice::Iter<'a, T>,
 }
+impl<T> Default for Iter<'_, T> {
+    fn default() -> Self { Self { first: Default::default(), second: Default::default() } }
+}
+impl<T: core::fmt::Debug> core::fmt::Debug for Iter<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Iter").field(&self.first.as_slice()).field(&self.second.as_slice()).finish()
+    }
+}
 impl<T> Clone for Iter<'_, T> {
     fn clone(&self) -> Self {
         Self {
@@ -484,6 +786,14 @@ impl<T> FusedIterator for Iter<'_, T> {}
 pub struct IterMut<'a, T> {
     first: slice::IterMut<'a, T>,
     second: slice::IterMut<'a, T>,
+}
+impl<T> Default for IterMut<'_, T> {
+    fn default() -> Self { Self { first: Default::default(), second: Default::default() } }
+}
+impl<T: core::fmt::Debug> core::fmt::Debug for IterMut<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("IterMut").field(&self.first.as_slice()).field(&self.second.as_slice()).finish()
+    }
 }
 impl<'a, T> Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
@@ -520,8 +830,14 @@ impl<'a, T> IntoIterator for &'a mut VecDeque<T> {
         self.iter_mut()
     }
 }
+#[derive(Clone)]
 pub struct IntoIter<T> {
     deque: VecDeque<T>,
+}
+impl<T: core::fmt::Debug> core::fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.deque).finish()
+    }
 }
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
@@ -561,6 +877,18 @@ pub struct Drain<'a, T> {
     back: usize,
     tail_start: usize,
     tail_len: usize,
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Drain<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let start = self.deque.len;
+        f.debug_tuple("Drain")
+            .field(&(self.tail_start - start))
+            .field(&self.front)
+            .field(&self.tail_len)
+            .field(&(self.back - self.front))
+            .finish()
+    }
 }
 
 impl<T> Iterator for Drain<'_, T> {

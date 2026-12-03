@@ -35,13 +35,15 @@ pub enum SocketAddr {
 }
 
 impl Ipv4Addr {
+    pub const BITS: u32 = 32;
     pub const LOCALHOST: Self = Self::new(127, 0, 0, 1);
     pub const UNSPECIFIED: Self = Self::new(0, 0, 0, 0);
     pub const BROADCAST: Self = Self::new(255, 255, 255, 255);
     pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Self {
-        Self {
-            octets: [a, b, c, d],
-        }
+        Self::from_octets([a, b, c, d])
+    }
+    pub const fn from_octets(octets: [u8; 4]) -> Self {
+        Self { octets }
     }
     pub const fn octets(&self) -> [u8; 4] {
         self.octets
@@ -70,6 +72,12 @@ impl Ipv4Addr {
     }
     pub const fn is_link_local(&self) -> bool {
         self.octets[0] == 169 && self.octets[1] == 254
+    }
+    pub const fn is_documentation(&self) -> bool {
+        matches!(
+            self.octets,
+            [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _]
+        )
     }
     pub const fn is_broadcast(&self) -> bool {
         self.to_bits() == u32::MAX
@@ -100,6 +108,7 @@ impl Ipv4Addr {
     }
 }
 impl Ipv6Addr {
+    pub const BITS: u32 = 128;
     pub const LOCALHOST: Self = Self::new(0, 0, 0, 0, 0, 0, 0, 1);
     pub const UNSPECIFIED: Self = Self::new(0, 0, 0, 0, 0, 0, 0, 0);
     #[expect(
@@ -127,6 +136,13 @@ impl Ipv6Addr {
                 h as u8,
             ],
         }
+    }
+    pub const fn from_octets(octets: [u8; 16]) -> Self {
+        Self { octets }
+    }
+    pub const fn from_segments(segments: [u16; 8]) -> Self {
+        let [a, b, c, d, e, f, g, h] = segments;
+        Self::new(a, b, c, d, e, f, g, h)
     }
     pub const fn octets(&self) -> [u8; 16] {
         self.octets
@@ -161,6 +177,12 @@ impl Ipv6Addr {
     pub const fn is_multicast(&self) -> bool {
         self.octets[0] == 0xff
     }
+    pub const fn is_unique_local(&self) -> bool {
+        self.octets[0] & 0xfe == 0xfc
+    }
+    pub const fn is_unicast_link_local(&self) -> bool {
+        self.octets[0] == 0xfe && self.octets[1] & 0xc0 == 0x80
+    }
     pub const fn to_ipv4_mapped(&self) -> Option<Ipv4Addr> {
         let s = self.segments();
         if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
@@ -193,7 +215,14 @@ impl Ipv6Addr {
             None
         }
     }
+    pub const fn to_canonical(&self) -> IpAddr {
+        match self.to_ipv4_mapped() {
+            Some(ip) => IpAddr::V4(ip),
+            None => IpAddr::V6(*self),
+        }
+    }
 }
+
 impl IpAddr {
     pub const fn is_ipv4(&self) -> bool {
         matches!(self, Self::V4(_))
@@ -221,10 +250,7 @@ impl IpAddr {
     }
     pub const fn to_canonical(&self) -> Self {
         match self {
-            Self::V6(ip) => match ip.to_ipv4_mapped() {
-                Some(v4) => Self::V4(v4),
-                None => *self,
-            },
+            Self::V6(ip) => ip.to_canonical(),
             _ => *self,
         }
     }
@@ -239,10 +265,10 @@ impl SocketAddrV4 {
     pub const fn port(&self) -> u16 {
         self.port
     }
-    pub fn set_ip(&mut self, ip: Ipv4Addr) {
+    pub const fn set_ip(&mut self, ip: Ipv4Addr) {
         self.ip = ip;
     }
-    pub fn set_port(&mut self, port: u16) {
+    pub const fn set_port(&mut self, port: u16) {
         self.port = port;
     }
 }
@@ -267,16 +293,16 @@ impl SocketAddrV6 {
     pub const fn scope_id(&self) -> u32 {
         self.scope_id
     }
-    pub fn set_ip(&mut self, ip: Ipv6Addr) {
+    pub const fn set_ip(&mut self, ip: Ipv6Addr) {
         self.ip = ip;
     }
-    pub fn set_port(&mut self, port: u16) {
+    pub const fn set_port(&mut self, port: u16) {
         self.port = port;
     }
-    pub fn set_flowinfo(&mut self, value: u32) {
+    pub const fn set_flowinfo(&mut self, value: u32) {
         self.flowinfo = value;
     }
-    pub fn set_scope_id(&mut self, value: u32) {
+    pub const fn set_scope_id(&mut self, value: u32) {
         self.scope_id = value;
     }
 }
@@ -305,13 +331,13 @@ impl SocketAddr {
     pub const fn is_ipv6(&self) -> bool {
         matches!(self, Self::V6(_))
     }
-    pub fn set_port(&mut self, port: u16) {
+    pub const fn set_port(&mut self, port: u16) {
         match self {
             Self::V4(a) => a.set_port(port),
             Self::V6(a) => a.set_port(port),
         }
     }
-    pub fn set_ip(&mut self, ip: IpAddr) {
+    pub const fn set_ip(&mut self, ip: IpAddr) {
         match (self, ip) {
             (Self::V4(a), IpAddr::V4(ip)) => a.set_ip(ip),
             (Self::V6(a), IpAddr::V6(ip)) => a.set_ip(ip),
@@ -357,6 +383,66 @@ impl From<Ipv6Addr> for u128 {
         value.to_bits()
     }
 }
+
+macro_rules! address_bitop {
+    ($address:ty, $operation:ident, $method:ident, $assignment:ident, $assign:ident, $op:tt) => {
+        impl crate::ops::$operation for $address {
+            type Output = Self;
+
+            fn $method(self, rhs: Self) -> Self {
+                Self::from_bits(self.to_bits() $op rhs.to_bits())
+            }
+        }
+
+        impl crate::ops::$operation<&$address> for $address {
+            type Output = $address;
+
+            fn $method(self, rhs: &$address) -> $address { self $op *rhs }
+        }
+
+        impl crate::ops::$operation<$address> for &$address {
+            type Output = $address;
+
+            fn $method(self, rhs: $address) -> $address { *self $op rhs }
+        }
+
+        impl crate::ops::$operation<&$address> for &$address {
+            type Output = $address;
+
+            fn $method(self, rhs: &$address) -> $address { *self $op *rhs }
+        }
+
+        impl crate::ops::$assignment for $address {
+            fn $assign(&mut self, rhs: Self) { *self = *self $op rhs; }
+        }
+
+        impl crate::ops::$assignment<&$address> for $address {
+            fn $assign(&mut self, rhs: &$address) { *self = *self $op *rhs; }
+        }
+    };
+}
+
+macro_rules! address_bitops {
+    ($address:ty) => {
+        address_bitop!($address, BitAnd, bitand, BitAndAssign, bitand_assign, &);
+        address_bitop!($address, BitOr, bitor, BitOrAssign, bitor_assign, |);
+
+        impl crate::ops::Not for $address {
+            type Output = Self;
+
+            fn not(self) -> Self { Self::from_bits(!self.to_bits()) }
+        }
+
+        impl crate::ops::Not for &$address {
+            type Output = $address;
+
+            fn not(self) -> $address { !*self }
+        }
+    };
+}
+
+address_bitops!(Ipv4Addr);
+address_bitops!(Ipv6Addr);
 impl From<Ipv4Addr> for IpAddr {
     fn from(value: Ipv4Addr) -> Self {
         Self::V4(value)
@@ -367,6 +453,31 @@ impl From<Ipv6Addr> for IpAddr {
         Self::V6(value)
     }
 }
+
+macro_rules! compare_ip_versions {
+    ($($version:ident($address:ty)),+) => { $(
+        impl PartialEq<$address> for IpAddr {
+            fn eq(&self, other: &$address) -> bool { *self == IpAddr::$version(*other) }
+        }
+
+        impl PartialEq<IpAddr> for $address {
+            fn eq(&self, other: &IpAddr) -> bool { IpAddr::$version(*self) == *other }
+        }
+
+        impl PartialOrd<$address> for IpAddr {
+            fn partial_cmp(&self, other: &$address) -> Option<crate::cmp::Ordering> {
+                self.partial_cmp(&IpAddr::$version(*other))
+            }
+        }
+
+        impl PartialOrd<IpAddr> for $address {
+            fn partial_cmp(&self, other: &IpAddr) -> Option<crate::cmp::Ordering> {
+                IpAddr::$version(*self).partial_cmp(other)
+            }
+        }
+    )+ };
+}
+compare_ip_versions!(V4(Ipv4Addr), V6(Ipv6Addr));
 impl From<[u8; 4]> for IpAddr {
     fn from(value: [u8; 4]) -> Self {
         Self::V4(Ipv4Addr::from(value))

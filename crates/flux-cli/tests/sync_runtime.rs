@@ -105,11 +105,20 @@ fn actual_implementations_host_contention_and_poison() {
     let mut source = String::from(
         "extern crate alloc as alloc_crate;\npub use std::{thread, time};\nmod sync { pub use crate::implementation::OnceLock; }\nmod implementation {\n",
     );
-    for module in ["once_lock", "lazy_lock", "mutex", "rwlock", "poison"] {
-        source.push_str(&format!(
-            "#[path = {:?}] mod {module};\n",
-            root.join(format!("library/std/src/sync/{module}.rs"))
-        ));
+    for module in [
+        "once",
+        "once_lock",
+        "lazy_lock",
+        "mutex",
+        "native",
+        "rwlock",
+        "poison",
+    ] {
+        let mut path = root.join(format!("library/std/src/sync/{module}.rs"));
+        if module == "once_lock" {
+            path = support::stable_once_lock_source(&path, &dir);
+        }
+        source.push_str(&format!("#[path = {path:?}] mod {module};\n"));
     }
     source.push_str("pub use self::once_lock::OnceLock;\npub use self::lazy_lock::LazyLock;\npub use self::mutex::*;\npub use self::rwlock::*;\npub use self::poison::*;\n}\n");
     source.push_str(include_str!("fixtures/sync_runtime/host.rs.txt"));

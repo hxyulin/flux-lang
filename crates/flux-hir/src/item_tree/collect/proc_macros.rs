@@ -1,8 +1,7 @@
 //! Procedural attribute replacement and custom-derive item collection.
 use super::{
-    AssocOwner, AstNode, Collector, Ctx, Derive, Diagnostic, MacroId, NodeId, SourceDb, Symbol,
-    SyntaxKind, SyntaxNode, TextRange, ast, attr_name, check_attr, is_item_kind, item_enabled,
-    macros,
+    AssocOwner, AstNode, Collector, Ctx, Derive, Diagnostic, MacroId, NodeId, Symbol, SyntaxKind,
+    SyntaxNode, TextRange, ast, attr_name, check_attr, is_item_kind, item_enabled, macros,
 };
 use flux_syntax::T;
 use rustc_hash::FxHashSet;
@@ -57,6 +56,11 @@ impl Collector<'_> {
     }
 
     pub(super) fn proc_path(&self, ctx: Ctx, tokens: &[macros::tt::Tok]) -> Option<MacroId> {
+        let id = self.resolved_macro_path(ctx, tokens)?;
+        matches!(self.items.macros[id].kind, macros::MacroKind::ProcMacro(_)).then_some(id)
+    }
+
+    fn resolved_macro_path(&self, ctx: Ctx, tokens: &[macros::tt::Tok]) -> Option<MacroId> {
         let mut starts = Vec::new();
         let text = macros::tt::write_text(tokens, &mut starts);
         let parse = flux_syntax::parse_included_source(
@@ -78,7 +82,7 @@ impl Collector<'_> {
         else {
             return None;
         };
-        matches!(self.items.macros[id].kind, macros::MacroKind::ProcMacro(_)).then_some(id)
+        Some(id)
     }
 
     fn proc_attribute(&self, ctx: Ctx, attr: ast::Attr<'_>) -> Option<MacroId> {
@@ -233,6 +237,7 @@ impl Collector<'_> {
             }
         }
         let mut derives = Vec::new();
+        let mut derives_default = false;
         let mut replacement = Vec::new();
         let mut root_helpers = Vec::new();
         if attribute.is_none() {
@@ -276,11 +281,10 @@ impl Collector<'_> {
                             }
                             continue;
                         }
-                        if let Some(id) = self.proc_path(ctx, part) {
-                            let macros::MacroKind::ProcMacro(host) = &self.items.macros[id].kind
-                            else {
-                                unreachable!()
-                            };
+                        let kind = self
+                            .resolved_macro_path(ctx, part)
+                            .map(|id| &self.items.macros[id].kind);
+                        if let Some(macros::MacroKind::ProcMacro(host)) = kind {
                             if host.kind != crate::ProcMacroKind::Derive {
                                 self.items.diagnostics.push(Diagnostic::new(
                                     attr.syntax().text_range(),
@@ -290,6 +294,10 @@ impl Collector<'_> {
                             }
                             derives.push((host.clone(), attr.syntax().text_range()));
                         } else {
+                            derives_default |= matches!(
+                                kind.and_then(macros::MacroKind::builtin),
+                                Some(macros::Builtin::DeriveTrait(Derive::Default))
+                            ) || matches!(part, [name] if name.text.as_str() == "Default");
                             if !kept.is_empty() {
                                 let mut comma = part[0];
                                 comma.kind = T![,];
@@ -369,6 +377,12 @@ impl Collector<'_> {
                     child.kind(),
                     SyntaxKind::VARIANT | SyntaxKind::RECORD_FIELD | SyntaxKind::TUPLE_FIELD
                 );
+                let default_variant = derives_default && child.kind() == SyntaxKind::VARIANT;
+                let retain = |attr: ast::Attr<'_>| {
+                    !accepts_helpers
+                        || !is_derive_helper(attr, &helper_names)
+                        || (default_variant && attr_name(attr) == Some("default"))
+                };
                 for attr in child.children().filter_map(ast::Attr::cast) {
                     let range = attr.syntax().raw_range();
                     if attr_name(attr) == Some("cfg_attr") {
@@ -378,13 +392,13 @@ impl Collector<'_> {
                         for attr in configured.iter() {
                             let start = derive_tokens.len();
                             macros::tt::tokens_of(attr.syntax(), &mut derive_tokens);
-                            if !accepts_helpers || !is_derive_helper(attr, &helper_names) {
+                            if retain(attr) {
                                 retained_tokens.extend_from_slice(&derive_tokens[start..]);
                             }
                         }
                         derive_attrs.push((range, derive_tokens));
                         retained_attrs.push((range, retained_tokens));
-                    } else if accepts_helpers && is_derive_helper(attr, &helper_names) {
+                    } else if !retain(attr) {
                         retained_attrs.push((range, Vec::new()));
                     }
                 }
@@ -411,15 +425,7 @@ impl Collector<'_> {
         macros::tt::configured_proc_tokens(syntax, &skip, &retained_attrs, &mut body);
         let mut input = replacement.clone();
         input.extend(body);
-        let real = self.real_file(ctx.file);
-        let site = macros::CallSite {
-            read_text: SourceDb::read_include_str,
-            scope: self.macro_scope,
-            items: self.items,
-            krate: self.items.modules[ctx.module].krate,
-            module: ctx.module,
-            real_file: real,
-        };
+        let site = self.macro_call_site(ctx);
         let mut diagnostics = Vec::new();
         let mut contexts = Vec::new();
         let mut output = if attribute.is_some() {
@@ -467,8 +473,7 @@ impl Collector<'_> {
             macros::parse_proc_output(&output, &site, syntax.text_range(), &mut diagnostics);
         self.items.diagnostics.extend(diagnostics);
         if let Some(parse) = parse {
-            let file = self.db.add_expansion(parse, real);
-            self.items.expansion_files.insert(file, real);
+            let file = self.db.add_expansion(parse, ctx.file);
             if let Some(owner) = owner {
                 self.collect_assoc_expansion(ctx, owner, file);
                 return true;

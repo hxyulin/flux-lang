@@ -16,6 +16,31 @@ fn constant_call_temporaries_match_rustc() {
             true,
         ),
         (
+            "array_with_const_constructed_variants",
+            include_str!("../../../tests/run/const_borrow_variant_fields.rs"),
+            true,
+        ),
+        (
+            "array_with_active_destructor",
+            "enum E{Byte(u8),Owned(Vec<u8>)}const fn hold(v:&[E])->&[E]{v}const C:&[E]=hold(&[E::Owned(Vec::new())]);",
+            false,
+        ),
+        (
+            "array_with_explicit_enum_destructor",
+            "enum E{Byte(u8)}impl Drop for E{fn drop(&mut self){}}const fn byte()->u8{42}const fn hold(v:&[E])->&[E]{v}const C:&[E]=hold(&[E::Byte(byte())]);",
+            false,
+        ),
+        (
+            "array_with_opaque_variant",
+            "enum E{Byte(u8),Owned(Vec<u8>)}const fn item()->E{E::Byte(42)}const fn hold(v:&[E])->&[E]{v}const C:&[E]=hold(&[item()]);",
+            false,
+        ),
+        (
+            "union_with_interior_mutability",
+            "use std::{cell::Cell,mem::ManuallyDrop};union U{byte:u8,cell:ManuallyDrop<Cell<u8>>}const fn byte()->u8{42}const fn hold(v:&U)->&U{v}const C:&U=hold(&U{byte:byte()});",
+            false,
+        ),
+        (
             "array_with_interior_mutable_variant",
             "use std::cell::Cell;enum E{Cell(Cell<u32>)}const fn hold(v:&'static[&'static E])->&'static[&'static E]{v}const C:&[&E]=hold(&[&E::Cell(Cell::new(7))]);",
             false,

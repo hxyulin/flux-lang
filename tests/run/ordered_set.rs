@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, btree_set};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::rc::Rc;
 
 struct Key { id: u32, label: String, drops: Rc<Cell<usize>> }
@@ -24,6 +25,13 @@ fn main() {
     assert_eq!(cloned.into_iter().sum::<i32>(), 32896);
     let names: BTreeSet<String> = ["Ω", "alpha", "中", "alpha"].into_iter().map(String::from).collect();
     assert!(names.contains("中"));
+    let mut range = names.range::<str, _>((Excluded("alpha"), Unbounded));
+    assert_eq!(range.next_back().map(String::as_str), Some("中"));
+    assert_eq!(format!("{range:?}"), "Range { iter: [(\"Ω\", SetValZST)] }");
+    assert_eq!(range.clone().count(), 1);
+    assert_eq!(range.next().map(String::as_str), Some("Ω"));
+    assert_eq!(range.next_back(), None);
+    assert_eq!(btree_set::Range::<String>::default().next(), None);
     println!("set {:?} {}", names, set.len());
 
     let drops = Rc::new(Cell::new(0));

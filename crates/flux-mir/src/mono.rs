@@ -67,15 +67,79 @@ fn neon_immediate_error(items: &ItemTree, instance: Instance) -> Option<&'static
         return None;
     }
     let module = &items.modules[function.loc.module];
-    if module.name.as_str() != "aarch64"
+    let module_name = module.name.as_str();
+    if module_name != "aarch64"
         && !(matches!(
-            module.name.as_str(),
-            "neon_f32" | "neon_f64" | "neon_integer" | "neon_lanes"
+            module_name,
+            "neon_convert"
+                | "neon_extended"
+                | "neon_f32"
+                | "neon_f64"
+                | "neon_integer"
+                | "neon_lanes"
+                | "neon_memory"
+                | "neon_multiply"
+                | "neon_shift"
         ) && module
             .parent
             .is_some_and(|parent| items.modules[parent].name.as_str() == "aarch64"))
     {
         return None;
+    }
+    let valid_immediate = |index: usize, lower, upper| {
+        matches!(instance.args.get(index).map(|ty| ty.kind()), Some(TyKind::Value(value))
+            if (lower..upper).contains(&value.bits()))
+    };
+    if module_name == "neon_lanes"
+        && let Some((first, second)) = neon_lane_transfer_bounds(function.name.as_str())
+    {
+        return (!valid_immediate(0, 0, first)
+            || second.is_some_and(|upper| !valid_immediate(1, 0, upper)))
+        .then_some("lane index out of range");
+    }
+    if module_name == "neon_shift" {
+        let (lower, upper) = neon_shift_bounds(function.name.as_str())?;
+        return (!valid_immediate(0, lower, upper)).then_some("shift amount out of range");
+    }
+    if module_name == "neon_convert" {
+        let (_, types) = function.name.as_str().split_once("_n_")?;
+        let (dst, src) = types.split_once('_')?;
+        let integer = if dst.starts_with('f') { src } else { dst };
+        let width = integer.get(1..)?.parse::<u128>().ok()?;
+        return (!valid_immediate(0, 1, width + 1)).then_some("conversion scale out of range");
+    }
+    if module_name == "neon_extended" {
+        let (operation, _) = function.name.as_str().rsplit_once('_')?;
+        if operation == "vxarq" {
+            return (!valid_immediate(0, 0, 64)).then_some("rotation amount out of range");
+        }
+        let vector_bits = if operation.contains("_laneq") {
+            128
+        } else if operation.contains("_lane") {
+            64
+        } else {
+            return None;
+        };
+        let lane_bits = if operation.starts_with("vdot") {
+            32
+        } else {
+            16
+        };
+        return (!valid_immediate(0, 0, vector_bits / lane_bits))
+            .then_some("lane index out of range");
+    }
+    if module_name == "neon_multiply" {
+        let (operation, lane) = function.name.as_str().rsplit_once('_')?;
+        let vector_bits = if operation.ends_with("_laneq") {
+            128
+        } else if operation.ends_with("_lane") {
+            64
+        } else {
+            return None;
+        };
+        let lane_bits = lane.get(1..)?.parse::<u128>().ok()?;
+        return (!valid_immediate(0, 0, vector_bits / lane_bits))
+            .then_some("lane index out of range");
     }
     let (lower, upper, message) = match function.name.as_str() {
         "vsetq_lane_u64" | "vfmaq_laneq_f64" | "vld1q_lane_f64" | "vst1q_lane_f64"
@@ -87,7 +151,9 @@ fn neon_immediate_error(items: &ItemTree, instance: Instance) -> Option<&'static
         "vshrq_n_u16" => (1, 17, "shift amount out of range: expected 1..=16"),
         "vgetq_lane_u32" | "vgetq_lane_f32" | "vdupq_laneq_f32" | "vmuls_laneq_f32"
         | "vsetq_lane_f32" | "vsetq_lane_u32" | "vextq_f32" | "vfmaq_laneq_f32"
-        | "vld1q_lane_f32" | "vst1q_lane_f32" => (0, 4, "lane index out of range"),
+        | "vld1q_lane_f32" | "vst1q_lane_f32" | "vget_lane_s16" | "vget_lane_u16" => {
+            (0, 4, "lane index out of range")
+        }
         "vget_lane_u32" | "vget_lane_f32" | "vdupq_lane_f32" | "vmul_lane_f32"
         | "vfmaq_lane_f32" | "vmlaq_lane_f32" => (0, 2, "lane index out of range"),
         "vshlq_n_u32" => (0, 32, "shift amount out of range: expected 0..=31"),
@@ -99,10 +165,54 @@ fn neon_immediate_error(items: &ItemTree, instance: Instance) -> Option<&'static
         }
         "vextq_u16" | "vgetq_lane_u16" => (0, 8, "lane index out of range"),
         "vextq_u32" => (0, 4, "lane index out of range"),
+        name if module_name == "neon_memory" => {
+            // The type suffix gives the lane width, and `q` indicates a
+            // 128-bit vector. This covers all load/store lane specializations.
+            let (operation, lane) = name.split_once("_lane_")?;
+            let lane_width = lane.get(1..)?.parse::<u128>().ok()?;
+            let width = if operation.ends_with('q') {
+                128u128
+            } else {
+                64u128
+            };
+            (0, width.checked_div(lane_width)?, "lane index out of range")
+        }
         _ => return None,
     };
-    (!matches!(instance.args.first().map(|ty|ty.kind()),Some(TyKind::Value(v)) if (lower..upper).contains(&v.bits())))
-        .then_some(message)
+    (!valid_immediate(0, lower, upper)).then_some(message)
+}
+
+fn neon_shift_bounds(name: &str) -> Option<(u128, u128)> {
+    let (operation, lane) = name.split_once("_n_")?;
+    let width = lane.get(1..)?.parse::<u128>().ok()?;
+    let operation = operation
+        .strip_suffix("_high")
+        .unwrap_or(operation)
+        .trim_end_matches(['q', 'b', 'h', 's', 'd']);
+    Some(match operation {
+        "vshl" | "vqshl" | "vqshlu" | "vsli" => (0, width),
+        "vshll" => (0, width + 1),
+        "vshrn" | "vrshrn" | "vqshrn" | "vqrshrn" | "vqshrun" | "vqrshrun" => (1, width / 2 + 1),
+        "vshr" | "vrshr" | "vsri" | "vsra" | "vrsra" => (1, width + 1),
+        _ => return None,
+    })
+}
+
+fn neon_lane_transfer_bounds(name: &str) -> Option<(u128, Option<u128>)> {
+    let (operation, suffix) = name.rsplit_once('_')?;
+    let (first, second): (u128, Option<u128>) = match operation {
+        "vget_lane" | "vset_lane" | "vext" | "vdup_lane" | "vdupq_lane" => (64, None),
+        "vgetq_lane" | "vsetq_lane" | "vextq" | "vdup_laneq" | "vdupq_laneq" => (128, None),
+        "vdupb_lane" | "vduph_lane" | "vdups_lane" | "vdupd_lane" => (64, None),
+        "vdupb_laneq" | "vduph_laneq" | "vdups_laneq" | "vdupd_laneq" => (128, None),
+        "vcopy_lane" => (64, Some(64)),
+        "vcopy_laneq" => (64, Some(128)),
+        "vcopyq_lane" => (128, Some(64)),
+        "vcopyq_laneq" => (128, Some(128)),
+        _ => return None,
+    };
+    let width = suffix.get(1..)?.parse::<u128>().ok()?;
+    Some((first.checked_div(width)?, second.map(|bits| bits / width)))
 }
 
 /// Every instance of a function with a body that the program needs, in
@@ -280,7 +390,8 @@ fn collect_roots(
     let root = items.module_of(items.main_crate());
     let main = mir.bodies.iter().map(|(id, _)| id).find(|&id| {
         let f = &items.functions[id];
-        f.name.as_str() == items.entry_function_name(items.main_crate())
+        !items.uses_native_entry(items.main_crate())
+            && f.name.as_str() == items.entry_function_name(items.main_crate())
             && f.loc.module == root
             && f.owner.is_none()
     });
@@ -726,9 +837,13 @@ fn collect_roots(
                 let name = callee_data.name;
                 if hir.items.is_core(callee_data.loc.module)
                     && (name.as_str().starts_with("_mm") || name.as_str().starts_with("__x86_mm"))
+                    // The unmasked 512-bit byte align accepts any i32 in rustc.
+                    && name.as_str() != "_mm512_alignr_epi8"
                     && !callee.args.is_empty()
                 {
-                    let limit = if matches!(
+                    let limit = if matches!(name.as_str(), "_mm_prefetch" | "__x86_mm_prefetch") {
+                        8
+                    } else if matches!(
                         name.as_str(),
                         "_mm256_extracti128_si256" | "_mm256_insertf128_si256"
                     ) {
@@ -738,8 +853,6 @@ fn collect_roots(
                         "_mm_extract_epi32"
                             | "__x86_mm_extract_epi32"
                             | "_mm512_extracti32x4_epi32"
-                            | "_mm_prefetch"
-                            | "__x86_mm_prefetch"
                     ) {
                         4
                     } else {
@@ -1749,8 +1862,7 @@ pub fn expand_intrinsics(
         }
         if intrinsic == flux_hir::Intrinsic::BoxCallOnce {
             if generic_args[1].is_dyn() {
-                // The intrinsic retains its Box receiver type in MIR. Codegen
-                // calls the object's owning slot with the thin box pointer.
+                // Codegen calls the object's owning slot with its data pointer.
                 continue;
             }
             let instance = box_call_once(items, generic_args);
@@ -1784,6 +1896,8 @@ pub fn expand_intrinsics(
         if matches!(
             intrinsic.name(),
             "__panic_catch"
+                | "__black_box"
+                | "__spin_loop"
                 | "caller_location"
                 | "ptr_metadata_word"
                 | "ptr_with_metadata"
@@ -1791,11 +1905,15 @@ pub fn expand_intrinsics(
                 | "read_unaligned"
                 | "read_volatile"
                 | "write_volatile"
+                | "write_bytes"
+                | "zeroed_maybe_uninit"
                 | "transmute"
                 | "copy"
                 | "copy_nonoverlapping"
                 | "fmaf32"
                 | "fmaf64"
+                | "va_start"
+                | "va_arg"
         ) || intrinsic.is_neon()
             || intrinsic.is_x86()
             || intrinsic.is_integer_bit_operation()
@@ -2032,11 +2150,15 @@ pub fn expand_intrinsics(
                 (dest, Rvalue::Use(Operand::Const(constant)))
             }
             (
-                name @ ("ptr_add" | "ptr_sub" | "ptr_offset" | "ptr_byte_add" | "ptr_byte_sub"),
-                [ptr, count],
+                name @ ("ptr_add"
+                | "ptr_sub"
+                | "ptr_offset"
+                | "ptr_byte_add"
+                | "ptr_byte_sub"
+                | "ptr_wrapping_byte_offset"
+                | "ptr_offset_from"),
+                [ptr, arg],
             ) => {
-                let bytewise = matches!(name, "ptr_byte_add" | "ptr_byte_sub");
-                let usize_ty = Ty::int(flux_ty::IntTy::Usize);
                 let mut temp = |ty, value| {
                     let local = body.locals.alloc(LocalDecl {
                         ty,
@@ -2048,6 +2170,30 @@ pub fn expand_intrinsics(
                     });
                     Operand::Move(local.into())
                 };
+                if name == "ptr_offset_from" {
+                    let int_ty = Ty::int(flux_ty::IntTy::Isize);
+                    let address = temp(int_ty, Rvalue::Cast(ptr.clone(), int_ty));
+                    let origin = temp(int_ty, Rvalue::Cast(arg.clone(), int_ty));
+                    let bytes = temp(int_ty, Rvalue::BinaryOp(crate::BinOp::Sub, address, origin));
+                    let size = Operand::Const(Constant::Int {
+                        bits: u128::from(layouts.of(arg_ty).size),
+                        ty: flux_ty::IntTy::Isize,
+                    });
+                    body.blocks[block].statements.push(Statement {
+                        kind: StatementKind::Assign(
+                            dest,
+                            Rvalue::BinaryOp(crate::BinOp::Div, bytes, size),
+                        ),
+                        range,
+                    });
+                    body.blocks[block].terminator.kind = goto;
+                    continue;
+                }
+                let bytewise = matches!(
+                    name,
+                    "ptr_byte_add" | "ptr_byte_sub" | "ptr_wrapping_byte_offset"
+                );
+                let usize_ty = Ty::int(flux_ty::IntTy::Usize);
                 // Address arithmetic reads only the thin data pointer. Casting
                 // a wide pointer straight to usize would retain metadata leaves.
                 let data = if bytewise {
@@ -2057,7 +2203,7 @@ pub fn expand_intrinsics(
                     ptr.clone()
                 };
                 let address = temp(usize_ty, Rvalue::Cast(data, usize_ty));
-                let count = temp(usize_ty, Rvalue::Cast(count.clone(), usize_ty));
+                let count = temp(usize_ty, Rvalue::Cast(arg.clone(), usize_ty));
                 let size = Operand::Const(Constant::Int {
                     bits: if bytewise {
                         1

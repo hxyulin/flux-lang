@@ -119,6 +119,9 @@ pub struct TraitSig {
     /// `Sup` in `trait Tr: Sup`, in terms of the trait's parameters,
     /// `Self` first.
     pub supertraits: Box<[TraitRef]>,
+    /// Bounds written on an output of a supertrait, such as
+    /// `trait Tr: Sup<Out: Copy>`.
+    pub projected_supertraits: Box<[Predicate]>,
     /// The default of each of its own parameters, if it has one, in terms
     /// of the parameters before it: `Self` in `trait Add<Rhs = Self>`.
     pub defaults: Box<[Option<Ty>]>,

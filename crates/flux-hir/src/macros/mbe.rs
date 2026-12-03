@@ -167,6 +167,7 @@ struct Rule {
 enum Loc {
     /// A token to match, an index into the definition's glued tokens.
     Token(u32),
+    DefinitionCrate,
     /// The start of a delimited group; its tokens follow.
     Delimited,
     Sequence {
@@ -260,6 +261,7 @@ fn trees(glued: &[Glued], closes: &[u32], from: usize, to: usize) -> Vec<Tree> {
 /// A matcher as written, before it is flattened.
 enum M {
     Token(u32),
+    DefinitionCrate(u32),
     Group {
         open: u32,
         close: u32,
@@ -364,6 +366,10 @@ impl DefReader<'_> {
                 Tree::Leaf(g) if self.kind(*g) == T![$] => {
                     let dollar = *g;
                     match trees.get(i + 1) {
+                        Some(Tree::Leaf(name)) if self.kind(*name) == T![crate] => {
+                            out.push(M::DefinitionCrate(*name));
+                            i += 2;
+                        }
                         Some(Tree::Leaf(name)) if self.is_name(*name) => {
                             let name_g = *name;
                             let name = self.tok(name_g).text;
@@ -512,7 +518,7 @@ impl DefReader<'_> {
     fn first(&self, ms: &[M], out: &mut Vec<Follow>) -> bool {
         for m in ms {
             match m {
-                M::Token(g) => {
+                M::Token(g) | M::DefinitionCrate(g) => {
                     out.push(Follow::Token(*g));
                     return false;
                 }
@@ -549,7 +555,7 @@ impl DefReader<'_> {
                 f
             };
             match m {
-                M::Token(_) => {}
+                M::Token(_) | M::DefinitionCrate(_) => {}
                 M::Group { close, inner, .. } => {
                     self.check_follow(inner, &[Follow::Token(*close)]);
                 }
@@ -661,6 +667,7 @@ fn flatten(ms: &[M], locs: &mut Vec<Loc>, next_metavar: &mut usize, seq_depth: u
     for m in ms {
         match m {
             M::Token(g) => locs.push(Loc::Token(*g)),
+            M::DefinitionCrate(_) => locs.push(Loc::DefinitionCrate),
             M::Group { open, close, inner } => {
                 locs.push(Loc::Delimited);
                 locs.push(Loc::Token(*open));
@@ -857,7 +864,9 @@ impl<'a> CallInput<'a> {
             if t.kind == T!['('] {
                 if t.origin.is_type_fragment() {
                     parser_input.set_last_type_paren();
-                } else if t.origin.range.is_empty() {
+                } else if t.origin.is_stmt_fragment() {
+                    parser_input.set_last_stmt_paren();
+                } else if t.origin.is_expr_fragment() {
                     parser_input.set_last_invisible_paren();
                 }
             }
@@ -1196,6 +1205,18 @@ impl Rules {
                             next.push(mp);
                         }
                     }
+                    Loc::DefinitionCrate => {
+                        if token.is_some_and(|token| {
+                            token.kind == T![crate]
+                                && super::definition_crate(
+                                    input.toks[token.raw as usize].origin.ctxt,
+                                )
+                                .is_some()
+                        }) {
+                            mp.idx += 1;
+                            next.push(mp);
+                        }
+                    }
                     Loc::Delimited => {
                         mp.idx += 1;
                         cur.push(mp);
@@ -1509,13 +1530,18 @@ impl Transcriber<'_, '_> {
                             (self.def)(&marker, out);
                             continue;
                         }
-                        // An expression stays one when put among other
-                        // tokens: `$e * 2` multiplies all of `$e`. A type is
-                        // atomic too, including in `value as $t << count`.
-                        let wrap = kind == FragKind::Ty
-                            || (matches!(kind, FragKind::Expr | FragKind::Expr2021)
-                                && end - start > 1);
-                        if wrap {
+                        // Preserve the grammar and boundary of each captured fragment.
+                        let fragment = match kind {
+                            FragKind::Ty => Some(flux_syntax::TokenOrigin::TYPE_FRAGMENT),
+                            FragKind::Expr | FragKind::Expr2021 if end - start > 1 => {
+                                Some(flux_syntax::TokenOrigin::EXPR_FRAGMENT)
+                            }
+                            FragKind::Stmt if !raw[0].origin.is_stmt_fragment() => {
+                                Some(flux_syntax::TokenOrigin::STMT_FRAGMENT)
+                            }
+                            _ => None,
+                        };
+                        if let Some(fragment) = fragment {
                             let first = raw[0].origin;
                             out.push(Tok {
                                 edition: raw[0].edition,
@@ -1524,12 +1550,7 @@ impl Transcriber<'_, '_> {
                                 joint: false,
                                 origin: flux_syntax::TokenOrigin {
                                     range: TextRange::empty(first.range.start()),
-                                    group: if kind == FragKind::Ty {
-                                        first.source_group()
-                                            | flux_syntax::TokenOrigin::TYPE_FRAGMENT
-                                    } else {
-                                        first.source_group()
-                                    },
+                                    group: first.source_group() | fragment,
                                     ..first
                                 },
                             });
@@ -1550,7 +1571,7 @@ impl Transcriber<'_, '_> {
                         if let Some(last) = out.last_mut() {
                             last.joint = false;
                         }
-                        if wrap {
+                        if let Some(fragment) = fragment {
                             let last = raw[raw.len() - 1].origin;
                             out.push(Tok {
                                 edition: raw[raw.len() - 1].edition,
@@ -1559,6 +1580,11 @@ impl Transcriber<'_, '_> {
                                 joint: false,
                                 origin: flux_syntax::TokenOrigin {
                                     range: TextRange::empty(last.range.end()),
+                                    group: if kind == FragKind::Ty {
+                                        last.group
+                                    } else {
+                                        last.source_group() | fragment
+                                    },
                                     ..last
                                 },
                             });

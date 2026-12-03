@@ -137,6 +137,8 @@ pub struct FnRegions {
     /// its parameter and return types imply (`&'a T` that `T: 'a`).
     /// The body may assume them, and a call must meet them.
     pub outlives: Box<[Outlives<Region>]>,
+    /// Written outlives bounds on exact associated output occurrences.
+    pub projection_bounds: Box<[ProjectionOutlives]>,
     /// Explicit lifetime/type-outlives predicates on this signature.
     /// This does not include trait predicates; use `callback_binder` for the
     /// supported callback provenance boundary.
@@ -168,6 +170,8 @@ pub struct OpaqueRegions {
     pub captures: Box<[Region]>,
     /// `'a` in `impl Tr + 'a`: what its hidden type outlives.
     pub outlives: Box<[Region]>,
+    /// `'a` in `impl Tr<Item: 'a>`: what each projected output outlives.
+    pub projection_bounds: Box<[ProjectionOutlives]>,
     /// The slots of what its bounds say associated types are
     /// (`impl Iterator<Item = &'a T>`), as [`crate::OpaqueSig`] lists
     /// them; none where they cannot be matched, which only errors cause.
@@ -179,6 +183,7 @@ pub struct OpaqueRegions {
 pub struct OpaqueBoundRegions {
     pub origin: u32,
     pub predicate: crate::Predicate,
+    pub subject: Box<[Region]>,
     pub regions: TraitRefRegions,
 }
 
@@ -212,6 +217,8 @@ pub struct StructRegions {
 /// Preserving these tables does not establish that an obligation holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraitRefRegions {
+    /// Family lifetime argument rows in written associated binding order.
+    pub associated_inputs: Box<[Box<[Region]>]>,
     /// Independently quantified non-callable lifetime slots (`Region::Late`).
     pub bound: u32,
     pub lifetimes: Box<[Region]>,
@@ -355,23 +362,22 @@ pub fn has_projection_inputs(items: &ItemTree, alias: crate::AliasTy) -> bool {
             && alias.args.iter().any(|&ty| slots(items, ty) != 0))
 }
 
-/// Occurrence rows of a non-callable object's type and equality arguments.
-/// Callable input regions remain bound at each call, not stored in the object.
+/// Occurrence rows of an object's type and equality arguments. Compact
+/// callable inputs are bound at each call. Their result is outside that binder.
 pub fn object_region_types(items: &ItemTree, object: crate::DynTy) -> impl Iterator<Item = Ty> {
-    let count =
-        if object.quantified.is_some() || crate::fn_trait_kind(items, object.trait_).is_some() {
-            0
-        } else {
-            usize::MAX
-        };
-    object.callable.or(object.quantified).into_iter().chain(
-        object
-            .args
-            .iter()
-            .chain(object.assoc_tys)
-            .copied()
-            .take(count),
-    )
+    let signature = object.callable.or(object.quantified);
+    let args = match (signature, crate::fn_trait_kind(items, object.trait_)) {
+        (None, None) => object.args,
+        _ => &[],
+    };
+    let outputs = if signature.is_none() {
+        object.assoc_tys
+    } else {
+        &[]
+    };
+    signature
+        .into_iter()
+        .chain(args.iter().chain(outputs).copied())
 }
 
 /// The object bound followed by its principal's explicit lifetime arguments.
@@ -390,15 +396,13 @@ pub fn object_associated_range(
     object: crate::DynTy,
     name: Symbol,
 ) -> Option<std::ops::Range<usize>> {
-    if object.quantified.is_some() || crate::fn_trait_kind(items, object.trait_).is_some() {
+    if object.quantified.is_some() || object.callable.is_some() {
         return None;
     }
-    let mut at = object_own_slots(items, object)
-        + object
-            .args
-            .iter()
-            .map(|&ty| slots(items, ty))
-            .sum::<usize>();
+    let mut at = object_own_slots(items, object);
+    if crate::fn_trait_kind(items, object.trait_).is_none() {
+        at += object.args.iter().map(|&ty| slots(items, ty)).sum::<usize>();
+    }
     for (&associated, &ty) in object.assoc_names.iter().zip(object.assoc_tys) {
         let end = at + slots(items, ty);
         if associated == name {
@@ -455,7 +459,7 @@ pub fn slots(items: &ItemTree, ty: Ty) -> usize {
                     .sum::<usize>()
         }
         TyKind::FnDef(def) => {
-            def.owner_lifetimes as usize
+            def.fixed_region_count()
                 + def.args.iter().map(|&ty| slots(items, ty)).sum::<usize>()
         }
         TyKind::FnPtr(sig) => sig.regions.map_or(0, |r| {
@@ -556,7 +560,7 @@ fn instantiate_at<R: Copy>(
             }
         }
         TyKind::FnDef(def) => {
-            for _ in 0..def.owner_lifetimes as usize {
+            for _ in 0..def.fixed_region_count() {
                 own_slot(next, out);
             }
             for &ty in def.args {

@@ -46,6 +46,14 @@ impl<T> Option<T> {
         }
     }
 
+    /// Returns a mutable slice of length one if the value is present.
+    pub const fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Some(value) => crate::slice::from_mut(value),
+            None => &mut [],
+        }
+    }
+
     /// The value; panics on `None`.
     #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
     #[track_caller]
@@ -175,6 +183,11 @@ impl<T> Option<T> {
         }
     }
 
+    /// Applies `f` to the value or constructs the output's default.
+    pub fn map_or_default<U: crate::default::Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+        self.map_or_else(U::default, f)
+    }
+
     /// `Ok` with the value, or `Err(err())` on `None`.
     pub fn ok_or_else<E, F: FnOnce() -> E>(self, err: F) -> crate::result::Result<T, E> {
         match self {
@@ -270,8 +283,8 @@ impl<T> Option<T> {
         if taken { self.take() } else { None }
     }
 
-    /// Puts `value` in, giving back what was there. (`const` in rustc.)
-    pub fn replace(&mut self, value: T) -> Option<T> {
+    /// Puts `value` in, giving back what was there.
+    pub const fn replace(&mut self, value: T) -> Option<T> {
         crate::mem::replace(self, Some(value))
     }
 
@@ -433,7 +446,7 @@ impl<T> crate::iter::IntoIterator for Option<T> {
     type IntoIter = IntoIter<T>;
 
     fn into_iter(self) -> IntoIter<T> {
-        IntoIter { inner: self }
+        IntoIter { inner: Item { opt: self } }
     }
 }
 
@@ -447,16 +460,14 @@ impl<'a, T> crate::iter::IntoIterator for &'a Option<T> {
 }
 
 /// [`Option::into_iter`]'s.
+#[derive(Clone, Debug)]
 pub struct IntoIter<T> {
-    inner: Option<T>,
+    inner: Item<T>,
 }
 
-impl<T: crate::clone::Clone> crate::clone::Clone for IntoIter<T> {
-    fn clone(&self) -> Self {
-        IntoIter {
-            inner: self.inner.clone(),
-        }
-    }
+#[derive(Clone, Debug)]
+struct Item<T> {
+    opt: Option<T>,
 }
 
 impl<T> crate::iter::Iterator for IntoIter<T> {
@@ -464,26 +475,40 @@ impl<T> crate::iter::Iterator for IntoIter<T> {
     const __TRUSTED_LEN: bool = true;
 
     fn next(&mut self) -> Option<T> {
-        self.inner.take()
+        self.inner.opt.take()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = if self.inner.is_some() { 1 } else { 0 };
+        let n = if self.inner.opt.is_some() { 1 } else { 0 };
         (n, Some(n))
     }
 }
 
 impl<T> crate::iter::DoubleEndedIterator for IntoIter<T> {
     fn next_back(&mut self) -> Option<T> {
-        self.inner.take()
+        self.inner.opt.take()
     }
 }
 
 impl<T> crate::iter::ExactSizeIterator for IntoIter<T> {}
 
+impl<'a, T> From<&'a Option<T>> for Option<&'a T> {
+    fn from(value: &'a Option<T>) -> Self { value.as_ref() }
+}
+
+impl<'a, T> From<&'a mut Option<T>> for Option<&'a mut T> {
+    fn from(value: &'a mut Option<T>) -> Self { value.as_mut() }
+}
+
 /// [`Option::iter`]'s.
 pub struct Iter<'a, T> {
     inner: Option<&'a T>,
+}
+
+impl<T: crate::fmt::Debug> crate::fmt::Debug for Iter<'_, T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("Iter").field("inner", &Item { opt: self.inner }).finish()
+    }
 }
 
 impl<'a, T> crate::clone::Clone for Iter<'a, T> {
@@ -516,17 +541,29 @@ impl<'a, T> crate::iter::ExactSizeIterator for Iter<'a, T> {}
 
 impl<T> Option<Option<T>> {
     /// The inner option: `None` if either is.
-    pub fn flatten(self) -> Option<T> {
-        match self {
+    pub const fn flatten(self) -> Option<T> {
+        let slot = crate::mem::ManuallyDrop::new(self);
+        match slot.value {
             Some(inner) => inner,
             None => None,
         }
     }
 }
 
-impl<T, E> Option<crate::result::Result<T, E>> {
-    pub fn transpose(self) -> crate::result::Result<Option<T>, E> {
+impl<T, U> Option<(T, U)> {
+    /// Splits a present pair into two present values.
+    pub fn unzip(self) -> (Option<T>, Option<U>) {
         match self {
+            Some((first, second)) => (Some(first), Some(second)),
+            None => (None, None),
+        }
+    }
+}
+
+impl<T, E> Option<crate::result::Result<T, E>> {
+    pub const fn transpose(self) -> crate::result::Result<Option<T>, E> {
+        let slot = crate::mem::ManuallyDrop::new(self);
+        match slot.value {
             Some(crate::result::Result::Ok(value)) => crate::result::Result::Ok(Some(value)),
             Some(crate::result::Result::Err(error)) => crate::result::Result::Err(error),
             None => crate::result::Result::Ok(None),
@@ -545,6 +582,12 @@ impl<'a, T> crate::iter::IntoIterator for &'a mut Option<T> {
 }
 
 pub struct IterMut<'a, T> { inner: Option<&'a mut T> }
+
+impl<T: crate::fmt::Debug> crate::fmt::Debug for IterMut<'_, T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("IterMut").field("inner", &Item { opt: self.inner.as_deref() }).finish()
+    }
+}
 impl<'a, T> crate::iter::Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
     const __TRUSTED_LEN: bool = true;
@@ -565,7 +608,7 @@ impl<'a, T> crate::iter::FusedIterator for IterMut<'a, T> {}
 
 impl<T> Option<T> {
     /// Projects a pinned optional value without moving the contained value.
-    pub fn as_pin_ref(self: crate::pin::Pin<&Self>) -> Option<crate::pin::Pin<&T>> {
+    pub const fn as_pin_ref(self: crate::pin::Pin<&Self>) -> Option<crate::pin::Pin<&T>> {
         match self.get_ref() {
             Some(value) => {
                 // SAFETY: Option's contained value remains pinned with its owner.
@@ -575,7 +618,7 @@ impl<T> Option<T> {
         }
     }
     /// Projects an exclusive pin without moving the contained value.
-    pub fn as_pin_mut(self: crate::pin::Pin<&mut Self>) -> Option<crate::pin::Pin<&mut T>> {
+    pub const fn as_pin_mut(self: crate::pin::Pin<&mut Self>) -> Option<crate::pin::Pin<&mut T>> {
         // SAFETY: matching the reference never moves or replaces the option.
         match unsafe { self.get_unchecked_mut() } {
             Some(value) => {

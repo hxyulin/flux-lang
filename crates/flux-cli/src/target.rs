@@ -40,11 +40,7 @@ pub(crate) fn cfg_with_panic(
     for width in ["8", "16", "32", "64", "ptr"] {
         result.insert(format!("target_has_atomic={width:?}"));
     }
-    for feature in if macos {
-        &["neon"][..]
-    } else {
-        &["fxsr", "sse", "sse2"][..]
-    } {
+    for feature in flux_hir::native_target_features() {
         result.insert(format!("target_feature={feature:?}"));
     }
     Ok(result)

@@ -11,32 +11,22 @@ use flux_hir::{
     ArithOp, AssocItem, BinaryOp, Binding, BindingId, Body, BodySourceMap, CmpOp, ConstId,
     Diagnostic, Expr, ExprId, FunctionId, Generics, ItemTree, LifetimeRef, Literal, LogicOp,
     LoopSource, Pat, PatId, RecordTarget, Res, SegmentArgs, Stmt, StructId, StructKind, TypeRefId,
-    UnaryOp,
+    UnaryOp, VariantPatternFields,
 };
 use flux_intern::Symbol;
 use flux_solve::traits::{elaborate, predicates_of};
 use flux_syntax::TextRange;
 
+use crate::resolve::resolve_or_report_with;
 use crate::traits::Predicate;
 use crate::ty::{FloatTy, InferVar, IntTy, Mutability, Ty, TyKind};
 use crate::{
-    ConstInstance, FnSig, Instance, Signatures, TypeScope, function_name, generic_names,
-    impl_target, resolve_or_report, self_ty, wrong_arg_count,
+    ConstInstance, DeferredAutoTrait, FnSig, Instance, Signatures, TypeScope, function_name,
+    generic_names, impl_target, self_ty, wrong_arg_count,
 };
 pub use closure::{Capture, CaptureMode, CaptureProj, ClosureInfo};
 
 use solve::{CallSite, Obligation};
-
-/// A local Send/Sync requirement whose coroutine storage must be checked by MIR.
-#[derive(Debug, Clone)]
-pub struct DeferredAutoTrait {
-    pub predicate: Predicate,
-    pub root: Predicate,
-    pub range: TextRange,
-    pub caller_bounds: Box<[Predicate]>,
-    pub caller_projections: Box<[crate::Projection]>,
-    pub unsized_params: Box<[bool]>,
-}
 
 /// The types of one body.
 #[derive(Debug, Clone)]
@@ -53,6 +43,8 @@ pub struct InferenceResult {
     pub field_indices: ArenaMap<Expr, u32>,
     /// Variants named through a normalized associated type, indexed by the value expression.
     pub associated_variants: ArenaMap<Expr, (StructId, u32)>,
+    /// Ordinary constructor patterns selected after normalizing a type alias.
+    pub resolved_patterns: ArenaMap<Pat, Pat>,
     pub offsets: ArenaMap<Expr, (Ty, Box<[u32]>)>,
     /// How many references a `Field` or `Index` expression's base is
     /// dereferenced through first: one for `r.a` with `r: &S`, or `r[0]`
@@ -121,6 +113,8 @@ pub struct InferenceResult {
     pub pat_types: ArenaMap<Pat, Ty>,
     /// Resolved local annotations and their region slots, before pattern dereferencing.
     pub let_regions: ArenaMap<Pat, (Ty, Box<[crate::regions::Region]>)>,
+    /// Slots that do not introduce a new elided lifetime in a closure parameter.
+    pub closure_context_regions: ArenaMap<Pat, Box<[u32]>>,
     /// How many references a pattern that is not a binding sees through
     /// before it matches: one for `Some(x)` matching a `&Option<i32>`.
     pub pat_derefs: ArenaMap<Pat, u32>,
@@ -442,7 +436,7 @@ impl<'a> Ctx<'a> {
             source_map,
             vars: Vec::new(),
             undo: Vec::new(),
-            undo_floor: 0,
+            undo_floor: None,
             obligation_scratch: Vec::new(),
             projection_scratch: Vec::new(),
             expr_types: ArenaMap::new(),
@@ -450,6 +444,7 @@ impl<'a> Ctx<'a> {
             binding_types: ArenaMap::new(),
             field_indices: ArenaMap::new(),
             associated_variants: ArenaMap::new(),
+            resolved_patterns: ArenaMap::new(),
             offsets: ArenaMap::new(),
             field_derefs: ArenaMap::new(),
             unsized_indices: ArenaMap::new(),
@@ -488,6 +483,8 @@ impl<'a> Ctx<'a> {
             caller_projections: owner.caller_projections,
             self_trait: owner.self_trait,
             projections: Vec::new(),
+            registered_impl_projections: FxHashSet::default(),
+            definite_impl_projection_checks: FxHashMap::default(),
             normalizing: Vec::new(),
             obligations: Vec::new(),
             deferred_auto_traits: Vec::new(),
@@ -508,6 +505,7 @@ impl<'a> Ctx<'a> {
             closure_hints: ArenaMap::new(),
             mismatched_closures: FxHashSet::default(),
             hinted_closures: FxHashSet::default(),
+            async_once_only: FxHashSet::default(),
             closure_infos: Default::default(),
             closure_locals: Vec::new(),
             unit_matches: FxHashSet::default(),
@@ -669,9 +667,8 @@ struct Ctx<'a> {
     /// below `undo_floor` are recorded: the others the innermost probe
     /// created, and removes when it ends.
     undo: Vec<(u32, VarValue)>,
-    /// How many variables there were when the innermost probe started;
-    /// zero outside probes.
-    undo_floor: usize,
+    /// How many variables there were when the innermost probe started.
+    undo_floor: Option<usize>,
     /// Reusable buffers owned by solver passes.
     obligation_scratch: Vec<Obligation>,
     projection_scratch: Vec<solve::PendingProjection>,
@@ -680,6 +677,7 @@ struct Ctx<'a> {
     binding_types: ArenaMap<Binding, Ty>,
     field_indices: ArenaMap<Expr, u32>,
     associated_variants: ArenaMap<Expr, (StructId, u32)>,
+    resolved_patterns: ArenaMap<Pat, Pat>,
     offsets: ArenaMap<Expr, (Ty, Box<[u32]>)>,
     field_derefs: ArenaMap<Expr, u32>,
     unsized_indices: ArenaMap<Expr, ()>,
@@ -740,6 +738,10 @@ struct Ctx<'a> {
     /// Associated types whose `Self` is not known yet, each standing for
     /// a variable until it is.
     projections: Vec<solve::PendingProjection>,
+    /// Selected impl equalities already registered for fully known arguments.
+    registered_impl_projections: FxHashSet<(flux_hir::ImplId, crate::GenericArgs)>,
+    /// Definite equality checks on closed inputs in this body's caller environment.
+    definite_impl_projection_checks: FxHashMap<(flux_hir::ImplId, crate::GenericArgs), bool>,
     /// The associated types being normalized, innermost last: one met
     /// again within its own normalization is rustc's overflow (E0275).
     normalizing: Vec<crate::ty::AliasTy>,
@@ -776,6 +778,8 @@ struct Ctx<'a> {
     /// The closures whose signatures follow from the `Fn`-family bounds
     /// of the parameters they are passed as.
     hinted_closures: FxHashSet<ExprId>,
+    /// Coroutines that need to take ownership of the closure environment.
+    async_once_only: FxHashSet<ExprId>,
     /// What each closure analyzed captures, innermost first.
     closure_infos: rustc_hash::FxHashMap<ExprId, ClosureInfo>,
     /// The bindings of the closures being inferred, innermost last.
@@ -847,8 +851,12 @@ impl Ctx<'_> {
             flux_hir::LintLevel::Allow => {}
             flux_hir::LintLevel::Expect => {
                 if let Some((file, node)) = self.source_map.lint_node(expr) {
-                    self.items
-                        .fulfill_overflow_expectation(self.module, file, node);
+                    self.items.fulfill_lint_expectation(
+                        self.module,
+                        file,
+                        node,
+                        "overflowing_literals",
+                    );
                 }
             }
             flux_hir::LintLevel::Warn => self.warnings.push(Diagnostic::new(range, message)),
@@ -874,7 +882,7 @@ impl Ctx<'_> {
     /// Gives `var` value `value`, for an open probe to undo.
     fn set_var(&mut self, var: InferVar, value: VarValue) {
         let slot = &mut self.vars[var.0 as usize].0;
-        if (var.0 as usize) < self.undo_floor {
+        if self.undo_floor.is_some_and(|floor| (var.0 as usize) < floor) {
             self.undo.push((var.0, *slot));
         }
         *slot = value;
@@ -1427,6 +1435,10 @@ impl Ctx<'_> {
                 }
             }
             TyKind::Adt(adt, args) if !args.is_empty() => {
+                let args = flux_ty_ir::ty::adt_display_args(adt.strukt, args);
+                if args.is_empty() {
+                    return adt.name.to_string();
+                }
                 let args: Vec<String> = args.iter().map(|&a| self.describe(a)).collect();
                 format!("{}<{}>", adt.name, args.join(", "))
             }
@@ -1524,6 +1536,16 @@ impl Ctx<'_> {
     }
 
     fn resolve_body_type(&mut self, ty_ref: TypeRefId, local: bool, argument: bool) -> Ty {
+        self.resolve_body_type_with(ty_ref, local, argument, false)
+    }
+
+    fn resolve_body_type_with(
+        &mut self,
+        ty_ref: TypeRefId,
+        local: bool,
+        argument: bool,
+        infer_path_lifetimes: bool,
+    ) -> Ty {
         self.type_modules.insert(ty_ref, self.module);
         let range = self
             .source_map
@@ -1547,6 +1569,7 @@ impl Ctx<'_> {
             Some(&inherited_proof),
         );
         let scope = TypeScope {
+            opaque_self: None,
             self_ty: self.self_ty,
             self_impl: self.owner_fn.and_then(|f| self.items.impl_of(f)),
             self_supertraits: &self_supertraits,
@@ -1558,7 +1581,9 @@ impl Ctx<'_> {
             defer_projection_sizes: false,
             size_sigs: Some(self.sigs),
             in_trait_bound: false,
+            in_associated_output_bound: false,
             bounds: &self.param_env,
+            lifetime_bounds: &[],
             self_trait: self.self_trait,
             self_types: &[],
             defaults: Some(&self.sigs.trait_defaults),
@@ -1567,18 +1592,20 @@ impl Ctx<'_> {
             function: None,
             unsized_params: &self.unsized_params,
         };
-        let ty = resolve_or_report(
+        let ty = resolve_or_report_with(
             self.items,
             self.module,
             &self.body.types[ty_ref],
             scope,
             range,
             &mut self.diagnostics,
+            infer_path_lifetimes,
         );
         self.check_written_lifetimes(ty_ref, ty, local, argument);
         let ty = self.fill_placeholders(ty, range);
-        if ty.has_infer()
-            && matches!(&self.body.types[ty_ref], flux_hir::TypeRef::Path(path) if path.qself.is_some())
+        if (infer_path_lifetimes
+            || (ty.has_infer()
+                && matches!(&self.body.types[ty_ref], flux_hir::TypeRef::Path(path) if path.qself.is_some())))
             && let TyKind::Alias(alias) = ty.kind()
         {
             self.body_aliases.insert(ty_ref, alias);
@@ -1728,6 +1755,13 @@ impl Ctx<'_> {
         let mut out = ArenaMap::new();
         for (expr, generics) in body.generic_args.iter() {
             let (item, ty) = (generics.item.as_ref(), generics.ty.as_ref());
+            let named_call = item.is_some_and(|item| !item.lifetimes.is_empty())
+                && (call_of.contains_key(&expr)
+                    || matches!(body.exprs[expr], Expr::MethodCall { .. }))
+                && calls.get(expr).is_some_and(|instance| {
+                    crate::regions::named_call_lifetimes(self.items, self.sigs, instance.function)
+                        .is_some()
+                });
             // Which of the path's argument lists are related to regions, as
             // the constructor's type or an inherent function's self type.
             let (item_ok, ty_ok) = match body.exprs[expr] {
@@ -1773,30 +1807,17 @@ impl Ctx<'_> {
                     }
                     (item.is_some(), item.is_none())
                 }
-                Expr::Path(Res::Function(_))
-                    if call_of.contains_key(&expr)
-                        && calls.get(expr).is_some_and(|instance| {
-                            crate::regions::named_call_lifetimes(
-                                self.items,
-                                self.sigs,
-                                instance.function,
-                            )
-                            .is_some()
-                        }) =>
-                {
-                    (true, false)
-                }
                 // The self type's are in `call_regions`.
-                Expr::Path(Res::Function(_))
-                    if calls
+                Expr::Path(Res::Function(_)) => (
+                    named_call,
+                    calls
                         .get(expr)
-                        .is_some_and(|i| self.items.impl_of(i.function).is_some()) =>
-                {
-                    (false, true)
-                }
+                        .is_some_and(|i| self.items.impl_of(i.function).is_some()),
+                ),
+                Expr::MethodCall { .. } => (named_call, false),
                 // Written in the path's type, which `call_regions` has, or
                 // reported where it is resolved.
-                Expr::Path(Res::Assoc { trait_: None, .. }) => (false, true),
+                Expr::Path(Res::Assoc { trait_: None, .. }) => (named_call, true),
                 Expr::Path(Res::Assoc { .. }) if const_arg_regions.get(expr).is_some() => {
                     (false, true)
                 }
@@ -1808,8 +1829,9 @@ impl Ctx<'_> {
                     self.items.functions[i.function].owner == Some(flux_hir::Owner::Trait(t))
                 }) =>
                 {
-                    (false, true)
+                    (named_call, true)
                 }
+                Expr::Path(Res::Assoc { .. }) => (named_call, false),
                 _ => (false, false),
             };
             for (args, ok) in [(item, item_ok), (ty, ty_ok)] {
@@ -1841,8 +1863,6 @@ impl Ctx<'_> {
             }
         }
         for (expr, data) in body.exprs.iter() {
-            // A projected constructor does not yet have a row mapping the
-            // resolved ADT's regions to the associated type's definition.
             if let Expr::Record {
                 target: RecordTarget::Associated(written),
                 ..
@@ -1857,10 +1877,16 @@ impl Ctx<'_> {
                     .get(*written)
                     .copied()
                     .unwrap_or_default();
-                self.error(
-                    range,
-                    "lifetimes in associated record constructors are not supported yet",
-                );
+                if let Some(row) = self.self_family_record_regions(*written, ty) {
+                    if row.iter().any(|&r| r != crate::regions::Region::Erased) {
+                        out.insert(expr, row);
+                    }
+                } else {
+                    self.error(
+                        range,
+                        "lifetimes in associated record constructors are not supported yet",
+                    );
+                }
             }
             // Constant operands carry static regions. Check the written
             // owner before allowing an associated constant to use that model.
@@ -1895,6 +1921,120 @@ impl Ctx<'_> {
             }
         }
         out
+    }
+
+    /// Transfer the selected family's lifetimes to the record. An inherited
+    /// family needs a definite impl whose header has no unresolved inputs.
+    fn self_family_record_regions(
+        &self,
+        written: TypeRefId,
+        ty: Ty,
+    ) -> Option<Box<[crate::regions::Region]>> {
+        use crate::regions::Region;
+        let function = self.owner_fn?;
+        let enclosing = self.items.impl_of(function)?;
+        let &alias = self.body_aliases.get(written)?;
+        let flux_hir::TypeRef::Path(path) = &self.body.types[written] else {
+            return None;
+        };
+        let &[prefix, name] = path.segments.as_ref() else {
+            return None;
+        };
+        if prefix != flux_intern::kw::SelfUpper
+            || path.qself.is_some()
+            || path.anchor != flux_hir::PathAnchor::Plain
+        {
+            return None;
+        }
+        if name != alias.name || !alias.family_args.is_empty() {
+            return None;
+        }
+        let imp = if self.items.impls[enclosing].trait_ == Some(alias.trait_) {
+            enclosing
+        } else {
+            if alias.owner_lifetimes != 0
+                || !alias.args.iter().all(|&ty| {
+                    !ty.has_infer() && crate::regions::is_closed_region_free(self.items, ty)
+                })
+            {
+                return None;
+            }
+            let proof = flux_solve::traits::RigidSolver::new(self.items, self.sigs, &[], &[], &[]);
+            let (imp, args) = proof.select_impl(flux_solve::traits::alias_predicate(alias))?;
+            let rows = self.sigs.regions.impls.get(imp)?;
+            if !args.is_empty()
+                || !rows.names.is_empty()
+                || !rows.bounds.is_empty()
+                || !rows.projection_bounds.is_empty()
+                || rows.bound_selfs.iter().any(|row| !row.is_empty())
+                || rows.bound_traits.iter().any(|row| {
+                    row.bound != 0
+                        || !row.lifetimes.is_empty()
+                        || row.args.iter().any(|row| !row.is_empty())
+                })
+            {
+                return None;
+            }
+            imp
+        };
+        let metadata = self.sigs.regions.impls.get(imp)?;
+        let args = path.args(1);
+        let declaration = self.sigs.regions.traits.get(alias.trait_)?;
+        let (_, declaration) = declaration.families.iter().find(|(n, _)| *n == name)?;
+        let (_, family) = metadata.families.iter().find(|(n, _)| *n == name)?;
+        let &(_, output) = self
+            .sigs
+            .impl_types
+            .get(imp)?
+            .iter()
+            .find(|(n, _)| *n == name)?;
+        let definition = self.items.impls[imp]
+            .types
+            .iter()
+            .find(|ty| ty.name == name)?;
+        let signature = self.sigs.regions.fns.get(function)?;
+        if !definition.generics.params.is_empty()
+            || args.is_some_and(|args| !args.types.is_empty())
+            || alias.family_lifetimes as usize != definition.generics.lifetimes.len()
+            || !declaration.outlives.is_empty()
+            || !family.outlives.is_empty()
+            || !family.selections.is_empty()
+            || output != ty
+            || family.value.len() != crate::regions::slots(self.items, ty)
+            || family.owner as usize != metadata.names.len()
+            || signature.names.get(..family.owner as usize) != Some(metadata.names.as_ref())
+        {
+            return None;
+        }
+        let mut walker = self.body_walker();
+        let local: Vec<_> = match args {
+            Some(args) if !args.lifetimes.is_empty() => args
+                .lifetimes
+                .iter()
+                .map(|&arg| walker.named(arg))
+                .collect(),
+            _ => vec![Region::Erased; alias.family_lifetimes as usize],
+        };
+        if !walker.errors.is_empty() {
+            return None;
+        }
+        family
+            .value
+            .iter()
+            .map(|&region| match region {
+                Region::Static => Some(Region::Static),
+                Region::Param(index) if index < family.owner => Some(region),
+                Region::Param(index) => {
+                    let chosen = local.get((index - family.owner) as usize).copied()?;
+                    // Fresh annotation slots are independent. A repeated
+                    // family lifetime needs one shared choice.
+                    (chosen != Region::Erased
+                        || family.value.iter().filter(|&&r| r == region).count() == 1)
+                        .then_some(chosen)
+                }
+                Region::Erased | Region::Late(_) => None,
+            })
+            .collect()
     }
 
     /// Check a written constant owner before lowering the result as a
@@ -2165,14 +2305,36 @@ impl Ctx<'_> {
     /// A walker of the body's written types, whose lifetimes are those of
     /// the function the body is of.
     fn body_walker(&self) -> crate::regions::Walker<'_> {
-        let names = self
+        let signature = self
             .owner_fn
-            .and_then(|f| self.sigs.regions.fns.get(f))
-            .map_or_else(Vec::new, |r| r.names.iter().map(|n| n.name).collect());
+            .and_then(|f| self.sigs.regions.fns.get(f));
+        let names = signature.map_or_else(Vec::new, |r| r.names.iter().map(|n| n.name).collect());
         let mut walker = crate::regions::Walker::new(self.items, self.module, names);
         walker.body = true;
         walker.signatures = Some(self.sigs);
         walker.caller_projections = &self.caller_projections;
+        walker.caller_outlives = signature
+            .map(|r| r.outlives.as_ref())
+            .or_else(|| {
+                let crate::ClosureOwner::Const(id) = self.closure_owner else {
+                    return None;
+                };
+                match self.items.consts[id].owner? {
+                    flux_hir::Owner::Impl(owner) => self
+                        .sigs
+                        .regions
+                        .impls
+                        .get(owner)
+                        .map(|r| r.outlives.as_ref()),
+                    flux_hir::Owner::Trait(owner) => self
+                        .sigs
+                        .regions
+                        .traits
+                        .get(owner)
+                        .map(|r| r.outlives.as_ref()),
+                }
+            })
+            .unwrap_or_default();
         walker.infer_objects = true;
         walker.infer_unknown_owners = true;
         let owner_impl = self.owner_fn.and_then(|f| self.items.impl_of(f));
@@ -2282,8 +2444,27 @@ impl Ctx<'_> {
         expr: ExprId,
         instance: ConstInstance,
     ) -> Option<crate::regions::TypeArgRegions> {
-        let Some(flux_hir::Owner::Trait(owner)) = self.items.consts[instance.konst].owner else {
-            return None;
+        let owner = match self.items.consts[instance.konst].owner? {
+            flux_hir::Owner::Trait(owner) => owner,
+            flux_hir::Owner::Impl(imp) if self.items.impls[imp].trait_ref.is_none() => {
+                let Expr::Path(Res::Assoc { ty: Some(written), trait_: None, .. }) =
+                    self.body.exprs[expr]
+                else {
+                    return None;
+                };
+                let mut lifetimes = Vec::new();
+                crate::regions::lifetimes_in(&self.body.types[written], &mut lifetimes);
+                if lifetimes.iter().all(|lifetime| lifetime.is_anonymous() || lifetime.is_static()) {
+                    return None;
+                }
+                let owner = self.sigs.impls.get(imp)?.subst(instance.args);
+                let row = self.written_associated_receiver_regions(expr, written, owner, None)?;
+                if row.is_empty() || row.iter().all(|r| *r == crate::regions::Region::Erased) {
+                    return None;
+                }
+                return Some(vec![(crate::regions::IMPL_SELF_ARG, row)]);
+            }
+            flux_hir::Owner::Impl(_) => return None,
         };
         let carries_regions = !self.items.traits[owner].generics.lifetimes.is_empty()
             || instance
@@ -2303,7 +2484,8 @@ impl Ctx<'_> {
         if let Expr::Path(Res::Assoc { ty, trait_, .. }) = self.body.exprs[expr] {
             if let Some(written) = ty
                 && let Some(&self_ty) = instance.args.first()
-                && let Some(row) = self.written_type_regions_in(written, self_ty, const_impl)
+                && let Some(row) =
+                    self.written_associated_receiver_regions(expr, written, self_ty, const_impl)
             {
                 tables.push((0, row));
             }
@@ -2313,7 +2495,8 @@ impl Ctx<'_> {
                 for (index, (&ty, &written)) in
                     instance.args[1..].iter().zip(&written.types).enumerate()
                 {
-                    if let Some(row) = self.written_type_regions_in(written, ty, const_impl) {
+                    if let Some(row) = self.written_type_regions_in(written, ty, const_impl, false)
+                    {
                         tables.push((index as u32 + 1, row));
                     }
                 }
@@ -2370,7 +2553,7 @@ impl Ctx<'_> {
         let regions = self.sigs.regions.impls.get(imp)?;
         let owner = def.owner_lifetimes as usize;
         let mut starts = Vec::with_capacity(def.args.len() + 1);
-        starts.push(owner);
+        starts.push(def.fixed_region_count());
         for &arg in def.args {
             starts.push(starts.last()? + slots(self.items, arg));
         }
@@ -2419,7 +2602,22 @@ impl Ctx<'_> {
         written: TypeRefId,
         ty: Ty,
     ) -> Option<Box<[crate::regions::Region]>> {
-        self.written_type_regions_in(written, ty, None)
+        self.written_type_regions_in(written, ty, None, false)
+    }
+
+    fn written_associated_receiver_regions(
+        &mut self,
+        expr: ExprId,
+        written: TypeRefId,
+        ty: Ty,
+        const_impl: Option<flux_hir::ImplId>,
+    ) -> Option<Box<[crate::regions::Region]>> {
+        let qualified = self
+            .body
+            .generic_args
+            .get(expr)
+            .is_some_and(|args| args.qualified);
+        self.written_type_regions_in(written, ty, const_impl, !qualified)
     }
 
     fn written_type_regions_in(
@@ -2427,15 +2625,24 @@ impl Ctx<'_> {
         written: TypeRefId,
         ty: Ty,
         const_impl: Option<flux_hir::ImplId>,
+        infer_root_type_arguments: bool,
     ) -> Option<Box<[crate::regions::Region]>> {
         let mut found = Vec::new();
         crate::regions::lifetimes_in(&self.body.types[written], &mut found);
-        let const_header = const_impl.and_then(|imp| self.sigs.regions.impls.get(imp));
+        let const_header = const_impl
+            .or_else(|| {
+                let crate::ClosureOwner::Const(id) = self.closure_owner else {
+                    return None;
+                };
+                self.items.consts[id].owner.and_then(flux_hir::Owner::as_impl)
+            })
+            .and_then(|imp| self.sigs.regions.impls.get(imp));
         if const_header.is_none() && self.unrepresented_lifetimes(&found) {
             return None;
         }
         let inferred = self.inferred_body_alias(written);
         let mut walker = self.body_walker();
+        walker.infer_root_type_arguments = infer_root_type_arguments;
         if let Some(header) = const_header {
             walker.names = header.names.iter().map(|n| n.name).collect();
             walker.self_regions = Some(&header.self_ty);
@@ -2535,6 +2742,20 @@ impl Ctx<'_> {
             TyKind::Infer(_) => self.new_var(false, origin),
             TyKind::FnPtr(signature) if signature.regions.is_some() => {
                 self.fill_pointer_placeholders(signature, origin)
+            }
+            TyKind::Dynamic(object) if let Some(signature) = object.callable_signature() => {
+                // The callable recipe and its trait arguments repeat the
+                // same written types, including the single Output wildcard.
+                let callable = self.fill_pointer_placeholders(signature, origin);
+                let TyKind::FnPtr(signature) = callable.kind() else {
+                    return callable;
+                };
+                Ty::new(TyKind::Dynamic(crate::DynTy {
+                    args: Ty::list(&[Ty::tuple(signature.params())]),
+                    assoc_tys: Ty::list(&[signature.ret()]),
+                    callable: Some(callable),
+                    ..object
+                }))
             }
             _ => ty.map_children(|t| self.fill_placeholders(t, origin)),
         }
@@ -2764,6 +2985,7 @@ impl Ctx<'_> {
             Some(&inherited_proof),
         );
         let scope = TypeScope {
+            opaque_self: None,
             self_ty: self.self_ty,
             self_impl: self.owner_fn.and_then(|f| self.items.impl_of(f)),
             self_supertraits: &self_supertraits,
@@ -2775,7 +2997,9 @@ impl Ctx<'_> {
             defer_projection_sizes: false,
             size_sigs: Some(self.sigs),
             in_trait_bound: false,
+            in_associated_output_bound: false,
             bounds: &self.param_env,
+            lifetime_bounds: &[],
             self_trait: self.self_trait,
             self_types: &[],
             defaults: Some(&self.sigs.trait_defaults),
@@ -2830,7 +3054,7 @@ impl Ctx<'_> {
         if generics.is_some_and(|g| g.self_type)
             && let Some(self_ty) = self.self_ty
         {
-            return self_ty;
+            return self.normalize(self_ty, origin);
         }
         if let Some(generics) = generics
             && let Some(written) = generics.qualified_constructor.or(generics.alias)
@@ -3120,18 +3344,29 @@ impl Ctx<'_> {
                 own == feature
                     || match own.as_str() {
                         "sha3" => matches!(feature.as_str(), "sha2" | "neon"),
-                        "sha2" => feature.as_str() == "neon",
-                        "avx512f" => matches!(
-                            feature.as_str(),
-                            "avx2"
-                                | "avx"
-                                | "sse4.2"
-                                | "sse4.1"
-                                | "ssse3"
-                                | "sse3"
-                                | "sse2"
-                                | "sse"
-                        ),
+                        "sha2" | "rdm" => feature.as_str() == "neon",
+                        "aes" if cfg!(target_arch = "aarch64") => feature.as_str() == "neon",
+                        "avx512bf16" | "avx512bitalg" | "avx512bw" | "avx512cd" | "avx512dq" | "avx512f"
+                        | "avx512fp16" | "avx512ifma" | "avx512vbmi" | "avx512vbmi2" | "avx512vl" | "avx512vnni"
+                        | "avx512vpopcntdq" => {
+                            let implies_bw = feature.as_str() == "avx512bw"
+                                && matches!(own.as_str(), "avx512bf16" | "avx512bitalg" | "avx512fp16" | "avx512vbmi" | "avx512vbmi2");
+                            implies_bw
+                                || matches!(
+                                    feature.as_str(),
+                                    "avx512f"
+                                        | "avx2"
+                                        | "avx"
+                                        | "f16c"
+                                        | "fma"
+                                        | "sse4.2"
+                                        | "sse4.1"
+                                        | "ssse3"
+                                        | "sse3"
+                                        | "sse2"
+                                        | "sse"
+                                )
+                        }
                         "vpclmulqdq" => matches!(
                             feature.as_str(),
                             "avx"
@@ -3143,20 +3378,27 @@ impl Ctx<'_> {
                                 | "sse2"
                                 | "sse"
                         ),
-                        "sha" | "pclmulqdq" => matches!(feature.as_str(), "sse" | "sse2"),
-                        "avx2" => matches!(
+                        "aes" | "sha" | "pclmulqdq" | "kl" | "widekl" => {
+                            matches!(feature.as_str(), "sse" | "sse2")
+                                || own.as_str() == "widekl" && feature.as_str() == "kl"
+                        }
+                        "xsavec" | "xsaveopt" | "xsaves" => feature.as_str() == "xsave",
+                        "avx2" | "avxifma" | "avxneconvert" | "avxvnni" | "avxvnniint8" | "avxvnniint16"
+                        | "sha512" | "sm4" | "vaes" => matches!(
                             feature.as_str(),
-                            "avx" | "sse4.2" | "sse4.1" | "ssse3" | "sse3" | "sse2" | "sse"
-                        ),
-                        "avx" => matches!(
-                            feature.as_str(),
-                            "sse4.2" | "sse4.1" | "ssse3" | "sse3" | "sse2" | "sse"
-                        ),
+                            "avx2" | "avx" | "sse4.2" | "sse4.1" | "ssse3" | "sse3" | "sse2" | "sse"
+                        ) || own.as_str() == "vaes" && feature.as_str() == "aes",
+                        "avx" | "fma" | "f16c" | "sm3" => {
+                            (own.as_str() != "avx" && feature.as_str() == "avx")
+                                || matches!(feature.as_str(),
+                                    "sse4.2" | "sse4.1" | "ssse3" | "sse3" | "sse2" | "sse")
+                        }
                         "sse4.2" => matches!(
                             feature.as_str(),
                             "sse4.1" | "ssse3" | "sse3" | "sse2" | "sse"
                         ),
                         "sse4.1" => matches!(feature.as_str(), "ssse3" | "sse3" | "sse2" | "sse"),
+                        "sse4a" => matches!(feature.as_str(), "sse3" | "sse2" | "sse"),
                         "ssse3" => matches!(feature.as_str(), "sse3" | "sse2" | "sse"),
                         "sse3" => matches!(feature.as_str(), "sse2" | "sse"),
                         "sse2" => feature.as_str() == "sse",
@@ -3404,12 +3646,35 @@ impl Ctx<'_> {
             }
             _ => None,
         };
+        let (resolved, constructor_ty) = match body.pats[pat] {
+            Pat::ProjectedVariant { owner, name, fields } => {
+                let (pattern, ty) = self.projected_variant_pattern(owner, name, fields, range);
+                (Some(pattern), Some(ty))
+            }
+            Pat::Expr(expr)
+                if let Some(&(strukt, variant)) = self.associated_variants.get(expr)
+                    && let Some(ty) = path_ty =>
+            {
+                self.const_pats.remove(&expr);
+                self.check_projected_pattern_regions(ty, range);
+                if items.externally_non_exhaustive_variant(strukt, variant, self.module) {
+                    self.error(range, format!("variant `{}` is private", items.structs[strukt].variant(variant).name));
+                }
+                if let Some(args) = body.generic_args.get(expr).and_then(|g| g.item.as_ref())
+                    && (!args.types.is_empty() || !args.lifetimes.is_empty())
+                {
+                    self.error(args.range, "generic arguments are not allowed on this variant");
+                }
+                (Some(Pat::Unit(strukt, variant)), Some(ty))
+            }
+            _ => (None, None),
+        };
+        if let Some(pattern) = &resolved {
+            self.resolved_patterns.insert(pat, pattern.clone());
+        }
+        let pattern = resolved.as_ref().unwrap_or(&body.pats[pat]);
         let string_constant = path_ty == Some(Ty::new(TyKind::Ref(Mutability::Not, Ty::STR)));
-        let byte_constant = path_ty
-            == Some(Ty::new(TyKind::Ref(
-                Mutability::Not,
-                Ty::slice(Ty::int(IntTy::U8)),
-            )));
+        let slice_constant = path_ty.and_then(crate::slice_pattern_element).is_some();
         // Reference literals (`"a"`, `b"a"`) also match without peeling.
         let reference_literal = |e: ExprId| {
             matches!(
@@ -3417,8 +3682,8 @@ impl Ctx<'_> {
                 Expr::Literal(Literal::Str(_) | Literal::ByteStr(_) | Literal::CStr(_))
             )
         };
-        let sees_through = match body.pats[pat] {
-            Pat::Expr(e) => !reference_literal(e) && !string_constant && !byte_constant,
+        let sees_through = match *pattern {
+            Pat::Expr(e) => !reference_literal(e) && !string_constant && !slice_constant,
             Pat::Tuple { .. }
             | Pat::Slice { .. }
             | Pat::TupleStruct { .. }
@@ -3434,7 +3699,7 @@ impl Ctx<'_> {
                 (expected, mode)
             };
         self.pat_types.insert(pat, expected);
-        match &body.pats[pat] {
+        match pattern {
             Pat::Missing | Pat::Wild => {}
             Pat::Bind { binding, sub } => {
                 let data = &body.bindings[*binding];
@@ -3538,10 +3803,6 @@ impl Ctx<'_> {
                     && let Some((_, eq)) = self.lang_fn(BinaryOp::Cmp(CmpOp::Eq))
                 {
                     self.overloads.insert(*expr, (eq, vec![Ty::STR, Ty::STR]));
-                }
-                if byte_constant && let Some((_, eq)) = self.lang_fn(BinaryOp::Cmp(CmpOp::Eq)) {
-                    let slice = Ty::slice(Ty::int(IntTy::U8));
-                    self.overloads.insert(*expr, (eq, vec![slice, slice]));
                 }
                 if let Some(context) = self.const_context
                     && self.overloads.contains(*expr)
@@ -3731,7 +3992,8 @@ impl Ctx<'_> {
                     );
                 }
                 let generics = body.pat_generic_args.get(pat);
-                let ty = self.instantiate_adt(*strukt, generics, false, range);
+                let ty = constructor_ty
+                    .unwrap_or_else(|| self.instantiate_adt(*strukt, generics, false, range));
                 let of_error = self.shallow(expected) == Ty::ERROR;
                 if !self.unify(ty, expected) {
                     self.mismatch(expected, ty, range);
@@ -3783,7 +4045,8 @@ impl Ctx<'_> {
                 rest,
             } => {
                 let generics = body.pat_generic_args.get(pat);
-                let ty = self.instantiate_adt(*strukt, generics, false, range);
+                let ty = constructor_ty
+                    .unwrap_or_else(|| self.instantiate_adt(*strukt, generics, false, range));
                 self.register_struct_bounds(ty, &[], range);
                 let of_error = self.shallow(expected) == Ty::ERROR;
                 if !self.unify(ty, expected) {
@@ -3873,11 +4136,59 @@ impl Ctx<'_> {
                     );
                 }
                 let generics = body.pat_generic_args.get(pat);
-                let ty = self.instantiate_adt(*strukt, generics, false, range);
+                let ty = constructor_ty
+                    .unwrap_or_else(|| self.instantiate_adt(*strukt, generics, false, range));
                 if !self.unify(ty, expected) {
                     self.mismatch(expected, ty, range);
                 }
             }
+            Pat::ProjectedVariant { .. } => unreachable!("pattern resolved before type checking"),
+        }
+    }
+
+    fn projected_variant_pattern(
+        &mut self,
+        owner: TypeRefId,
+        name: Symbol,
+        fields: VariantPatternFields,
+        range: TextRange,
+    ) -> (Pat, Ty) {
+        let ty = self.resolve_path_type(owner, true, true);
+        let ty = self.normalize(ty, range);
+        let TyKind::Adt(adt, _) = ty.kind() else {
+            if !ty.has_error() {
+                self.error(range, format!("expected enum type, found `{ty}`"));
+            }
+            return (Pat::Missing, Ty::ERROR);
+        };
+        let strukt = adt.strukt;
+        let Some(variant) = self.items.structs[strukt].variant_named(name) else {
+            self.error(range, format!("no variant named `{name}` in `{ty}`"));
+            return (Pat::Missing, Ty::ERROR);
+        };
+        self.check_projected_pattern_regions(ty, range);
+        let def = self.items.structs[strukt].variant(variant);
+        let pattern = match fields {
+            VariantPatternFields::Tuple { pats, rest } if def.kind == StructKind::Tuple => {
+                if self.items.externally_non_exhaustive_variant(strukt, variant, self.module) {
+                    self.error(range, format!("variant `{name}` is private"));
+                }
+                Pat::TupleStruct { strukt, variant, pats, rest }
+            }
+            VariantPatternFields::Tuple { .. } => {
+                self.error(range, format!("expected tuple variant, found {} `{name}`", def.what()));
+                Pat::Missing
+            }
+            VariantPatternFields::Record { fields, rest } => {
+                Pat::Record { strukt, variant, fields, rest }
+            }
+        };
+        (pattern, ty)
+    }
+
+    fn check_projected_pattern_regions(&mut self, ty: Ty, range: TextRange) {
+        if crate::regions::slots(self.items, ty) != 0 {
+            self.error(range, "lifetimes in projected variant patterns are not supported yet");
         }
     }
 
@@ -3999,7 +4310,7 @@ impl Ctx<'_> {
                 Ty::int(IntTy::Usize)
             }
             Expr::InlineAsm(asm) => {
-                if self.unsafe_depth == 0 {
+                if !asm.options.naked && self.unsafe_depth == 0 {
                     self.error(
                         self.range(id),
                         "use of inline assembly is unsafe and requires unsafe block",
@@ -4014,7 +4325,16 @@ impl Ctx<'_> {
                 for (&operand, register) in
                     body.lists[asm.operands].iter().zip(asm.registers.iter())
                 {
-                    self.infer_expr(operand);
+                    if *register == flux_hir::AsmRegister::Sym
+                        && matches!(body.exprs[operand], Expr::Path(Res::Static(_)))
+                    {
+                        // Naming a symbol does not read its static storage.
+                        self.unsafe_depth += 1;
+                        self.infer_expr(operand);
+                        self.unsafe_depth -= 1;
+                    } else {
+                        self.infer_expr(operand);
+                    }
                     if !register.input_only() {
                         let output = asm
                             .outputs
@@ -4034,7 +4354,11 @@ impl Ctx<'_> {
                     }
                 }
                 self.deferred.push(Deferred::InlineAsm { expr: id });
-                Ty::UNIT
+                if asm.options.noreturn {
+                    Ty::NEVER
+                } else {
+                    Ty::UNIT
+                }
             }
             Expr::Missing => Ty::ERROR,
             Expr::Literal(Literal::Float { suffix, text }) => {
@@ -4076,13 +4400,43 @@ impl Ctx<'_> {
                     && let Some(receiver) = receiver
                 {
                     let target = self.normalize(receiver, self.range(id));
+                    let target = self.shallow(target);
                     if let TyKind::Adt(adt, _) = target.kind()
                         && let Some(variant) = self.items.structs[adt.strukt].variant_named(*name)
-                        && self.items.structs[adt.strukt].variant(variant).kind == StructKind::Unit
                     {
-                        self.associated_variants.insert(id, (adt.strukt, variant));
-                        self.meet_expectation(id, target);
-                        return target;
+                        let kind = self.items.structs[adt.strukt].variant(variant).kind;
+                        if kind == StructKind::Unit {
+                            self.associated_variants.insert(id, (adt.strukt, variant));
+                            self.meet_expectation(id, target);
+                            return target;
+                        }
+                        if kind == StructKind::Tuple
+                            && !self.const_pats.contains(&id)
+                            && let Some(&ctor) = self.items.ctor_fns.get(&(adt.strukt, variant))
+                        {
+                            if crate::regions::slots(self.items, target) != 0 {
+                                self.error(self.range(id), "lifetimes in projected tuple variant constructors are not supported yet");
+                                return Ty::ERROR;
+                            }
+                            if self.items.externally_non_exhaustive_variant(
+                                adt.strukt,
+                                variant,
+                                self.module,
+                            ) {
+                                self.error(self.range(id), "cannot use non-exhaustive variant constructor outside its defining crate");
+                                return Ty::ERROR;
+                            }
+                            if let Some(written) =
+                                self.body.generic_args.get(id).and_then(|g| g.item.as_ref())
+                                && (!written.types.is_empty() || !written.lifetimes.is_empty())
+                            {
+                                self.error(
+                                    written.range,
+                                    "generic arguments are not allowed on this variant",
+                                );
+                            }
+                            return self.fn_item(id, ctor, Some(target), None);
+                        }
                     }
                 }
                 match self.resolve_assoc(id, receiver, *trait_, *name) {
@@ -4231,10 +4585,8 @@ impl Ctx<'_> {
                         if let Some(ptr) = self.fn_lub(&types) {
                             return Ty::array(ptr, elements.len() as u64);
                         }
-                        // A slice reference can be the common type even
-                        // when an array reference appeared first.
                         let elem = self
-                            .array_slice_target(&types)
+                            .array_reference_target(&types)
                             .unwrap_or_else(|| self.new_var(false, self.range(id)));
                         for (element, ty) in types {
                             self.coerce(ty, elem, element);
@@ -4510,7 +4862,7 @@ impl Ctx<'_> {
                 self.unsafe_depth += u32::from(of_static);
                 let ty = self.infer_expr(*expr);
                 self.unsafe_depth -= u32::from(of_static);
-                if !is_place_expr(body, *expr) {
+                if !self.is_place_expr(*expr) {
                     self.error(self.range(*expr), "cannot take address of a temporary");
                     return Ty::ERROR;
                 }
@@ -4556,24 +4908,40 @@ impl Ctx<'_> {
             ),
             Expr::Cast { expr, ty } => {
                 let to = self.resolve_body_type(*ty, true, false);
-                let from = self.infer_expr(*expr);
-                // As in rustc, an unsuffixed literal cast to an integer type
-                // has that type: `300 as u8` is out of range, not 44.
-                let bare_literal = matches!(
-                    body.exprs[*expr],
-                    Expr::Literal(Literal::Int { suffix: None, .. })
-                );
-                if bare_literal && to.as_int().is_some() {
-                    self.unify(from, to);
+                if matches!(to.kind(), TyKind::FnPtr(_)) && self.is_closure(*expr) {
+                    self.expect(*expr, to);
                 }
-                // Only `u8` casts to `char`, so a literal is one: `65 as char`.
-                if bare_literal && to == Ty::CHAR {
-                    self.unify(from, Ty::int(IntTy::U8));
+                let from = self.infer_expr(*expr);
+                // Rustc gives an unsuffixed literal the cast's integer
+                // expectation through parentheses, negation and bitwise not.
+                let mut literal = *expr;
+                while let Expr::Unary {
+                    op: UnaryOp::Neg | UnaryOp::Not,
+                    operand,
+                } = body.exprs[literal]
+                {
+                    literal = operand;
+                }
+                if matches!(
+                    body.exprs[literal],
+                    Expr::Literal(Literal::Int { suffix: None, .. })
+                ) {
+                    let integer = match to.kind() {
+                        TyKind::Int(int) => Some(int),
+                        TyKind::RawPtr(..) => Some(IntTy::Usize),
+                        TyKind::Char => Some(IntTy::U8),
+                        _ => None,
+                    };
+                    if let Some(integer) = integer {
+                        self.unify(from, Ty::int(integer));
+                    }
                 }
                 // A cast to a type that is not a scalar is a coercion, which
-                // may fix what is not known yet: `None as Option<i32>`.
-                if matches!(to.kind(), TyKind::Adt(..) | TyKind::Tuple(_))
-                    && self.can_unify(from, to)
+                // may fix what is not known yet, as in `[] as [u8; 0]`.
+                if matches!(
+                    to.kind(),
+                    TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..)
+                ) && self.can_unify(from, to)
                 {
                     self.unify(from, to);
                 }
@@ -4603,25 +4971,7 @@ impl Ctx<'_> {
                 // pointer, which reborrows a `&mut`, then maybe a cast of
                 // the pointer. A reference to an array may become a
                 // pointer to its first element.
-                if let (TyKind::Ref(m, pointee), TyKind::RawPtr(to_m, target)) =
-                    (self.shallow(from).kind(), self.shallow(to).kind())
-                {
-                    let target = self.shallow(target);
-                    let elem = match self.shallow(pointee).kind() {
-                        TyKind::Array(elem, _) => Some(elem),
-                        _ => None,
-                    };
-                    if self.can_unify(pointee, target) {
-                        self.unify(pointee, target);
-                    } else if let Some(elem) = elem
-                        && self.can_unify(elem, target)
-                    {
-                        self.unify(elem, target);
-                    }
-                    if m == Mutability::Mut {
-                        self.reborrows.insert(*expr, to_m);
-                    }
-                }
+                self.infer_reference_to_raw_cast(*expr, from, to, false);
                 // `&a as &[i32]`, `r as &T`: a coercion, as rustc tries
                 // first. A placeholder may learn its pointee from later use.
                 if let TyKind::Ref(_, pointee) = to.kind()
@@ -4647,6 +4997,7 @@ impl Ctx<'_> {
         let (from, to) = (self.shallow(from), self.shallow(to));
         crate::shared_pointees(self.items, from, to).is_some()
             || (flux_solve::box_pointee(from).is_some() && flux_solve::box_pointee(to).is_some())
+            || self.pinned_pointees(from, to).is_some()
     }
 
     /// Reify a function item before exposing its address, preserving its
@@ -4774,14 +5125,9 @@ impl Ctx<'_> {
             }
             None => {}
         }
-        if matches!(self.shallow(self.ret).kind(), TyKind::Infer(_)) {
-            // The closure's tail or later use can determine its return type.
-            // Do not force Result's error type to the operand's error type:
-            // FromResidual may convert it to a different error after inference.
-            self.pending_try_returns.push((id, residual, self.ret));
-        } else {
-            self.check_try_return(id, residual, self.ret);
-        }
+        // The closure's tail can determine the return type, including the
+        // payload of a Poll already provided by its expected signature.
+        self.pending_try_returns.push((id, residual, self.ret));
         if matches!(self.shallow(output).kind(), TyKind::Infer(_)) {
             self.try_outputs.push(output);
         }
@@ -4947,7 +5293,18 @@ impl Ctx<'_> {
                     // `unify` may fail where `can_unify` held, on a
                     // variable that occurs twice.
                     let unified = if self.can_unify(first, arm_ty) {
-                        self.unify(first, arm_ty)
+                        let unified = self.unify(first, arm_ty);
+                        let tail = self.blame(arm.body);
+                        if unified
+                            && matches!(self.shallow(first).kind(), TyKind::Ref(Mutability::Mut, _))
+                            && self.reborrows.get(tail).is_none()
+                            && self.unsizes.get(tail).is_none()
+                        {
+                            // The previous arm supplies a coercion target,
+                            // even when the new arm has the same erased type.
+                            self.coerce(arm_ty, first, arm.body);
+                        }
+                        unified
                     } else if self.can_coerce(arm_ty, first, arm.body) {
                         self.coerce(arm_ty, first, arm.body);
                         coerced = true;
@@ -4987,7 +5344,7 @@ impl Ctx<'_> {
         };
         // A diverging arm coerces to the common result type. Connecting
         // those coercions allows an otherwise unconstrained result to use
-        // the edition's never-type fallback.
+        // never-type fallback.
         if diverges && matches!(self.shallow(result).kind(), TyKind::Infer(_)) {
             self.diverging_match_outputs.push(result);
         }
@@ -5042,7 +5399,11 @@ impl Ctx<'_> {
                         self.mutable_pattern_place(pat, init);
                     }
                     if let Some(else_branch) = else_branch {
+                        self.expect(else_branch, Ty::NEVER);
                         let else_ty = self.infer_expr(else_branch);
+                        if matches!(self.shallow(else_ty).kind(), TyKind::Infer(_)) {
+                            self.unify(else_ty, Ty::NEVER);
+                        }
                         if !matches!(self.shallow(else_ty).kind(), TyKind::Never | TyKind::Error) {
                             let found = self.describe(else_ty);
                             self.error(
@@ -5134,29 +5495,23 @@ impl Ctx<'_> {
                 };
                 self.inferred_item_pointer_regions(sig, def.function, def.args)
             });
-            let inherent_owner = |ty: Ty| {
+            let fixed_inherent_owner = |ty: Ty| {
                 let TyKind::FnDef(def) = ty.kind() else {
-                    return None;
+                    return false;
                 };
                 let Some(flux_hir::Owner::Impl(owner)) = self.items.functions[def.function].owner
                 else {
-                    return None;
+                    return false;
                 };
-                (self.items.impls[owner].trait_ref.is_none()
+                self.items.impls[owner].trait_ref.is_none()
                     && def.owner_lifetimes != 0
                     && def
                         .args
                         .iter()
-                        .all(|&ty| crate::regions::slots(self.items, ty) == 0))
-                .then_some(owner)
+                        .all(|&ty| crate::regions::slots(self.items, ty) == 0)
             };
             if let Some(Some(recipe)) = recipes.next()
-                && (recipe.free == 0
-                    || inherent_owner(first).is_some_and(|owner| {
-                        found
-                            .iter()
-                            .all(|&(_, ty)| inherent_owner(ty) == Some(owner))
-                    }))
+                && (recipe.free == 0 || found.iter().all(|&(_, ty)| fixed_inherent_owner(ty)))
                 && recipes.all(|next| next == Some(recipe))
             {
                 sig.regions = Some(recipe);
@@ -5384,10 +5739,10 @@ impl Ctx<'_> {
                 || !self.lens.new_arg_tys.borrow().is_empty())
     }
 
-    /// A direct conversion into an unsized shared owner can use the expected
+    /// A direct conversion into an unsized owner can use the expected
     /// type once the argument establishes that conversion. Otherwise the
     /// argument can still select a sized owner before unsizing.
-    fn constrain_shared_from_result(&mut self, call: ExprId, function: FunctionId, sig: &FnSig) {
+    fn constrain_from_result(&mut self, call: ExprId, function: FunctionId, sig: &FnSig) {
         let data = &self.items.functions[function];
         let Some(flux_hir::Owner::Trait(trait_)) = data.owner else {
             return;
@@ -5403,7 +5758,10 @@ impl Ctx<'_> {
         };
         let result = self.shallow(sig.ret);
         let expected = self.known(expected);
-        let Some((wanted, actual)) = crate::shared_pointees(self.items, expected, result) else {
+        let Some((wanted, actual)) = flux_solve::box_pointee(expected)
+            .zip(flux_solve::box_pointee(result))
+            .or_else(|| crate::shared_pointees(self.items, expected, result))
+        else {
             return;
         };
         if !self.sigs.is_unsized(wanted) || !matches!(self.shallow(actual).kind(), TyKind::Infer(_))
@@ -5411,8 +5769,7 @@ impl Ctx<'_> {
             return;
         }
         let source = self.known(*source);
-        if source.has_infer() || source.has_error() || expected.has_infer() || expected.has_error()
-        {
+        if source.has_error() || expected.has_infer() || expected.has_error() {
             return;
         }
         let goal = crate::TraitRef {
@@ -5421,6 +5778,19 @@ impl Ctx<'_> {
             args: Ty::list(&[source]),
         }
         .with_self(expected);
+        if source.has_infer() {
+            // An argument's outer type can identify a unique conversion
+            // even while its type arguments are still being inferred. Pass
+            // the selected input back to the nested expression.
+            if !matches!(source.kind(), TyKind::Infer(_))
+                && let Some(input) = self.unique_trait_argument(goal, source)
+                && self.probe(|cx| cx.unify(result, expected) && cx.unify(source, input))
+            {
+                self.unify(result, expected);
+                self.unify(source, input);
+            }
+            return;
+        }
         let proof = flux_solve::traits::RigidSolver::new(
             self.items,
             self.sigs,
@@ -5442,6 +5812,7 @@ impl Ctx<'_> {
                     && let Some(receiver) = receiver
                 {
                     let target = self.normalize(receiver, self.range(callee));
+                    let target = self.shallow(target);
                     if let TyKind::Adt(adt, _) = target.kind()
                         && let Some(variant) = self.items.structs[adt.strukt].variant_named(name)
                     {
@@ -5525,7 +5896,10 @@ impl Ctx<'_> {
             return Ty::ERROR;
         }
         let sig = &self.instance_sig(function, &generic_args);
-        self.meet_expectation(id, sig.ret);
+        let awaits = data.intrinsic == Some(flux_hir::Intrinsic::CoroutineAwait);
+        if !awaits {
+            self.meet_expectation(id, sig.ret);
+        }
         // What the function's own arguments make of its return type must
         // meet its structs' bounds; its block's were checked with it.
         let first_own = flux_solve::traits::owner_param_count(self.items, data.owner) as u32;
@@ -5555,14 +5929,18 @@ impl Ctx<'_> {
         }
         let at = self.source_map.segments.get(callee).copied();
         let at = at.unwrap_or_else(|| self.range(callee));
-        self.hint_closure_args(function, &generic_args, &sig.params, args, at);
+        if data.intrinsic != Some(flux_hir::Intrinsic::CoroutineNew)
+            || !matches!(args, [closure] if self.closure_hints.get(*closure).is_some())
+        {
+            self.hint_closure_args(function, &generic_args, &sig.params, args, at);
+        }
         self.hint_unsizing_constructor(id, sig.ret, &sig.params, args);
         // Closures last, as rustc checks them, so that the other
         // arguments may tell their parameters' types.
         for closures in [false, true] {
             // What can be selected first, as for method calls.
             if closures {
-                self.constrain_shared_from_result(id, function, sig);
+                self.constrain_from_result(id, function, sig);
                 let segment = self.source_map.segments.get(callee).copied();
                 let site = CallSite {
                     callee: segment.unwrap_or_else(|| self.range(callee)),
@@ -5596,7 +5974,10 @@ impl Ctx<'_> {
                 }
                 let ty = self.infer_expr(arg);
                 match sig.params.get(i) {
-                    Some(&param) => self.coerce_call_argument(ty, param, arg, function, i),
+                    Some(&param) => {
+                        self.hint_trait_argument(function, i, &generic_args, ty, param);
+                        self.coerce_call_argument(ty, param, arg, function, i);
+                    }
                     None if data.is_variadic => {
                         self.deferred.push(Deferred::VariadicArg { expr: arg, ty });
                     }
@@ -5636,6 +6017,11 @@ impl Ctx<'_> {
                 format!("cannot call non-const {what} `{name}` in {context}"),
             );
         }
+        if awaits {
+            // The awaited future decides its output. A diverging output
+            // coerces to the expectation after that projection is selected.
+            self.select_obligations();
+        }
         sig.ret
     }
 
@@ -5658,8 +6044,9 @@ impl Ctx<'_> {
         let args = if let Some((strukt, _)) = data.ctor {
             // A tuple constructor can name the ADT's arguments on its owner
             // segment, such as `Result::<T, E>::Ok`.
-            let TyKind::Adt(_, args) = self.instantiate_struct(strukt, Some(expr), range).kind()
-            else {
+            let owner =
+                target.unwrap_or_else(|| self.instantiate_struct(strukt, Some(expr), range));
+            let TyKind::Adt(_, args) = owner.kind() else {
                 return Ty::ERROR;
             };
             let args = args.to_vec();
@@ -5697,6 +6084,8 @@ impl Ctx<'_> {
             owner_lifetimes: crate::regions::function_item_owner_lifetimes(
                 items, self.sigs, function,
             ),
+            early_lifetimes: crate::regions::method_early_lifetimes(items, self.sigs, function)
+                .map_or(0, |indices| indices.len() as u32),
             sig: crate::FnSigTy {
                 is_variadic: data.is_variadic,
                 abi: data.abi,
@@ -5706,7 +6095,15 @@ impl Ctx<'_> {
     }
 
     fn call_inferred_value(&mut self, id: ExprId, callee: ExprId, ty: Ty, args: &[ExprId]) -> Ty {
-        let (callable, _) = self.autoderef(ty);
+        let (mut callable, _) = self.autoderef(ty);
+        if let TyKind::Infer(var) = callable.kind()
+            && !self.unknown(var).0
+        {
+            // A new constraint, such as the shape of a match pattern,
+            // may have selected a conversion that supplies the callable.
+            self.select_obligations();
+            callable = self.autoderef(ty).0;
+        }
         match callable.kind() {
             TyKind::FnDef(def) => self.call_value(id, callee, def.sig, Some(def.function), args),
             TyKind::FnPtr(sig) => self.call_value(id, callee, sig, None, args),
@@ -5751,6 +6148,18 @@ impl Ctx<'_> {
             let ty = self.infer_expr(arg);
             if let Some(&param) = params.get(i) {
                 self.coerce(ty, param, arg);
+                // A late-bound shared input permits capturing the referent
+                // through a reborrow, as for a direct call.
+                if function.is_none()
+                    && matches!(param.kind(), TyKind::Ref(Mutability::Not, _))
+                    && let Some(regions) = sig.regions
+                    && matches!(
+                        regions.inputs_output.get(i).and_then(|row| row.first()),
+                        Some(crate::FnRegion::Bound(_))
+                    )
+                {
+                    self.reborrow_captured_reference(ty, param, arg);
+                }
             } else if sig.is_variadic {
                 self.deferred.push(Deferred::VariadicArg { expr: arg, ty });
             }
@@ -5946,7 +6355,7 @@ impl Ctx<'_> {
                 }
                 let actual = self.infer_expr(arg);
                 if let Some(&field) = fields.get(i) {
-                    self.coerce(actual, field, arg);
+                    self.coerce_field(actual, field, arg, strukt, variant, i);
                 }
             }
         }
@@ -5958,10 +6367,43 @@ impl Ctx<'_> {
         ty
     }
 
-    /// `base.name`: a struct's field or a tuple's element.
+    /// Relates pointees and records the reborrow for a reference-to-pointer cast.
+    fn infer_reference_to_raw_cast(&mut self, operand: ExprId, from: Ty, to: Ty, fallback: bool) {
+        let (TyKind::Ref(from_mutability, pointee), TyKind::RawPtr(to_mutability, target)) =
+            (self.shallow(from).kind(), self.shallow(to).kind())
+        else {
+            return;
+        };
+        let target = self.shallow(target);
+        let pointee = self.shallow(pointee);
+        // Context may want a pointer to either the array or its first element.
+        if fallback
+            || !matches!(target.kind(), TyKind::Infer(_))
+            || !matches!(pointee.kind(), TyKind::Array(..))
+        {
+            if self.can_unify(pointee, target) {
+                self.unify(pointee, target);
+            } else if let TyKind::Array(elem, _) = pointee.kind()
+                && self.can_unify(elem, target)
+            {
+                self.unify(elem, target);
+            }
+        }
+        if from_mutability == Mutability::Mut {
+            self.reborrows.insert(operand, to_mutability);
+        }
+    }
+
     /// `*expr` for an `expr` of type `ty`.
     fn infer_deref(&mut self, id: ExprId, ty: Ty) -> Ty {
-        match self.shallow(ty).kind() {
+        let mut ty = self.shallow(ty);
+        if matches!(ty.kind(), TyKind::Infer(var) if !self.unknown(var).0) {
+            // A closure pattern can fix an associated tuple before its
+            // iterator bounds determine the types of the fields.
+            self.select_obligations();
+            ty = self.shallow(ty);
+        }
+        match ty.kind() {
             TyKind::Ref(_, pointee) => pointee,
             TyKind::RawPtr(_, pointee) => {
                 if self.unsafe_depth == 0 {
@@ -6016,28 +6458,29 @@ impl Ctx<'_> {
         }
     }
 
-    fn array_slice_target(&mut self, values: &[(ExprId, Ty)]) -> Option<Ty> {
-        let (_, first) = *values.first()?;
-        let TyKind::Ref(_, inner) = self.shallow(first).kind() else {
-            return None;
-        };
-        if !matches!(self.shallow(inner).kind(), TyKind::Array(..)) {
+    fn array_reference_target(&mut self, values: &[(ExprId, Ty)]) -> Option<Ty> {
+        let mut target = values.first()?.1;
+        if !matches!(self.shallow(target).kind(), TyKind::Ref(..)) {
             return None;
         }
-        let (index, target) = values.iter().enumerate().find_map(|(index, &(_, ty))| {
-            let TyKind::Ref(_, pointee) = self.shallow(ty).kind() else {
+        let mut changed = false;
+        for (index, &(expr, ty)) in values.iter().enumerate().skip(1) {
+            if self.shallow(ty) == self.shallow(target) || self.can_coerce(ty, target, expr) {
+                continue;
+            }
+            // A later reference can become the target if every earlier
+            // element coerces to it. An incompatible element ends the search.
+            if !matches!(self.shallow(ty).kind(), TyKind::Ref(..))
+                || !values[..index]
+                    .iter()
+                    .all(|&(earlier, actual)| self.can_coerce(actual, ty, earlier))
+            {
                 return None;
-            };
-            matches!(self.shallow(pointee).kind(), TyKind::Slice(_)).then_some((index, ty))
-        })?;
-        // A later slice cannot repair a mismatch between earlier elements.
-        (values[..index]
-            .iter()
-            .all(|&(expr, ty)| self.can_coerce(ty, first, expr))
-            && values
-                .iter()
-                .all(|&(expr, ty)| self.can_coerce(ty, target, expr)))
-        .then_some(target)
+            }
+            target = ty;
+            changed = true;
+        }
+        changed.then_some(target)
     }
 
     /// `base[index]`: an element of an array or slice, which `base` may
@@ -6103,6 +6546,23 @@ impl Ctx<'_> {
                     self.coerce(index_ty, shared, index);
                     self.record_overloaded_derefs(id, &steps);
                     return output;
+                }
+            }
+            // A shared key can dereference to a type accepted by Index.
+            // Keep exact argument and simple reborrows ahead of that search.
+            if let TyKind::Ref(_, mut pointee) = index_ty.kind() {
+                let range = self.range(index);
+                for _ in 0..128 {
+                    let Some((next, _)) = self.deref_step(pointee, range) else {
+                        break;
+                    };
+                    pointee = next;
+                    let shared = Ty::new(TyKind::Ref(Mutability::Not, pointee));
+                    if let Some(output) = self.index_overload(id, step, shared, derefs, false) {
+                        self.coerce(index_ty, shared, index);
+                        self.record_overloaded_derefs(id, &steps);
+                        return output;
+                    }
                 }
             }
             match self.deref_step(step, base_range) {
@@ -6198,6 +6658,26 @@ impl Ctx<'_> {
         }
         self.select_obligations();
         Some(self.output(trait_ref, ty, range))
+    }
+
+    /// A projection denotes a place if its base does, or if it dereferences a
+    /// reference, smart pointer, or overloaded index result.
+    fn is_place_expr(&self, expr: ExprId) -> bool {
+        match self.body.exprs[expr] {
+            Expr::Path(Res::Local(_) | Res::Static(_) | Res::Err) | Expr::Missing => true,
+            Expr::Field { expr: base, .. } => {
+                self.field_derefs.get(expr).is_some() || self.is_place_expr(base)
+            }
+            Expr::Index { base, .. } => {
+                self.field_derefs.get(expr).is_some()
+                    || self.overloads.get(expr).is_some()
+                    || self.is_place_expr(base)
+            }
+            Expr::Unary {
+                op: UnaryOp::Deref, ..
+            } => true,
+            _ => false,
+        }
     }
 
     /// Explicit mutable bindings require mutable overloaded dereferences
@@ -6334,7 +6814,11 @@ impl Ctx<'_> {
         }
         match ty.kind() {
             TyKind::Ref(_, pointee) => Some((self.shallow(pointee), false)),
-            TyKind::Adt(..) | TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) => {
+            TyKind::Adt(..)
+            | TyKind::Param(_)
+            | TyKind::Alias(_)
+            | TyKind::Opaque(_)
+            | TyKind::Dynamic(_) => {
                 let t = self.deref_trait(false)?;
                 if !self.probe(|cx| cx.may_hold(ty, t, Some(&[]), 0)) {
                     return None;
@@ -6626,7 +7110,7 @@ impl Ctx<'_> {
                 self.instantiate_struct(strukt, Some(id), origin),
             ),
             RecordTarget::Associated(written) => {
-                let ty = self.resolve_body_type(written, false, true);
+                let ty = self.resolve_body_type_with(written, false, true, true);
                 match ty.kind() {
                     TyKind::Adt(adt, _) if !items.structs[adt.strukt].is_enum() => {
                         (adt.strukt, 0, ty)
@@ -6715,7 +7199,7 @@ impl Ctx<'_> {
                 Some((index, _)) => {
                     // No types when the struct's own type is in error.
                     if let Some(&field_ty) = field_types.get(index) {
-                        self.coerce(value_ty, field_ty, value);
+                        self.coerce_field(value_ty, field_ty, value, strukt, variant, index);
                     }
                 }
                 None => {
@@ -6846,13 +7330,16 @@ impl Ctx<'_> {
         // what each should be.
         let receiver_ty = self.infer_expr(receiver);
         let mut receiver_ty = self.shallow(receiver_ty);
-        if matches!(receiver_ty.kind(), TyKind::Infer(_))
-            && (0..self.projections.len())
+        if let TyKind::Infer(var) = receiver_ty.kind() {
+            if !self.unknown(var).0 && !self.float_var(var) {
+                // A pattern can fix the iterator's item shape before its
+                // associated equality fixes the method receiver.
+                self.select_obligations();
+            } else if (0..self.projections.len())
                 .any(|index| self.shallow(self.projections[index].var) == receiver_ty)
-        {
-            // Finishing the receiver's projection can expose its declared
-            // methods even while a family argument is still inferred.
-            self.select_projections();
+            {
+                self.select_projections();
+            }
             receiver_ty = self.shallow(receiver_ty);
         }
         if receiver_ty == Ty::ERROR {
@@ -6876,6 +7363,7 @@ impl Ctx<'_> {
         // The first type the method exists for, if only through blocks
         // whose bounds do not hold.
         let mut unmet = None;
+        let mut fallback = None;
         let mut private_method = false;
         let items = self.items;
         let traits = items.trait_fns.contains_key(&method);
@@ -6886,6 +7374,7 @@ impl Ctx<'_> {
         };
         loop {
             for mode in [None, Some(Mutability::Not), Some(Mutability::Mut)] {
+                let mut blocked = None;
                 match self.probe_method(
                     base,
                     mode,
@@ -6894,6 +7383,7 @@ impl Ctx<'_> {
                     traits,
                     (method.as_str() == "into_iter").then(|| self.expression_edition(id)),
                     &mut private_method,
+                    &mut blocked,
                 ) {
                     Ok(Some((function, trait_args, target, through))) => {
                         let (d, mode) = if through {
@@ -6920,6 +7410,15 @@ impl Ctx<'_> {
                         self.error(name_range, "multiple applicable items in scope");
                         return Ty::ERROR;
                     }
+                }
+                if let Some((function, target, through)) = blocked
+                    && fallback.is_none()
+                {
+                    let (depth, borrow) = match base.kind() {
+                        TyKind::Ref(m, _) if through => (derefs + 1, Some(m)),
+                        _ => (derefs, mode),
+                    };
+                    fallback = Some((function, (target, depth, false, borrow), steps.len()));
                 }
             }
             if unmet.is_none()
@@ -6953,6 +7452,7 @@ impl Ctx<'_> {
         if let TyKind::Array(elem, _) = base.kind() {
             let slice = Ty::new(TyKind::Slice(elem));
             for mode in [Mutability::Not, Mutability::Mut] {
+                let mut blocked = None;
                 match self.probe_method(
                     slice,
                     Some(mode),
@@ -6961,6 +7461,7 @@ impl Ctx<'_> {
                     traits,
                     None,
                     &mut private_method,
+                    &mut blocked,
                 ) {
                     Ok(Some((function, trait_args, target, _))) => {
                         self.record_overloaded_derefs(id, &steps);
@@ -6980,6 +7481,11 @@ impl Ctx<'_> {
                         return Ty::ERROR;
                     }
                 }
+                if let Some((function, target, _)) = blocked
+                    && fallback.is_none()
+                {
+                    fallback = Some((function, (target, derefs, true, Some(mode)), steps.len()));
+                }
             }
             if unmet.is_none()
                 && (self.exists_unmet(slice, method, true)
@@ -6987,6 +7493,13 @@ impl Ctx<'_> {
             {
                 unmet = Some(slice);
             }
+        }
+        // Check the rejected candidate with the call's full inference context
+        // if probing found no alternative receiver. That check can resolve
+        // projections using the arguments or report the unsatisfied bound.
+        if let Some((function, adjustment, depth)) = fallback {
+            self.record_overloaded_derefs(id, &steps[..depth]);
+            return self.check_method(id, receiver, function, adjustment, None, args, name_range);
         }
         if let TyKind::Array(..) | TyKind::Slice(_) = base.kind() {
             let builtin = match method.as_str() {
@@ -7124,7 +7637,7 @@ impl Ctx<'_> {
     #[allow(clippy::type_complexity)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "method probing shares receiver adjustments and private-candidate diagnostics"
+        reason = "method probing shares receiver adjustments and rejected-candidate diagnostics"
     )]
     fn probe_method(
         &mut self,
@@ -7135,6 +7648,7 @@ impl Ctx<'_> {
         traits: bool,
         into_iter_edition: Option<flux_syntax::Edition>,
         private_seen: &mut bool,
+        blocked: &mut Option<(FunctionId, Ty, bool)>,
     ) -> Result<Option<(FunctionId, Option<crate::GenericArgs>, Ty, bool)>, ()> {
         let (items, sigs) = (self.items, self.sigs);
         // A candidate is the actual receiver type, not just impl Self:
@@ -7179,10 +7693,13 @@ impl Ctx<'_> {
                 Err(_) => {}
             }
         }
-        if inherent_found
-            .is_some_and(|(function, _, target, _)| self.inherent_bounds_possible(function, target))
-        {
-            return Ok(inherent_found);
+        if let Some((function, _, target, through)) = inherent_found {
+            if self.inherent_bounds_possible(function, target) {
+                return Ok(inherent_found);
+            }
+            // An unavailable inherent method must not prevent a trait method
+            // at a later receiver adjustment from being selected.
+            blocked.get_or_insert((function, target, through));
         }
         // A receiver that wraps Self in pointers (`self: Box<Self>`,
         // `self: &Arc<Self>`) belongs to the wrapped type's impl, while
@@ -7217,7 +7734,12 @@ impl Ctx<'_> {
                 .partition(|&f| items.is_visible(items.functions[f].loc.vis, self.module));
             *private_seen |= self.select(hidden.into_iter(), Some(pointee)).is_ok();
             match self.select(functions.into_iter(), Some(pointee)) {
-                Ok(function) => return Ok(Some((function, None, pointee, false))),
+                Ok(function) if self.inherent_bounds_possible(function, pointee) => {
+                    return Ok(Some((function, None, pointee, false)));
+                }
+                Ok(function) => {
+                    blocked.get_or_insert((function, pointee, false));
+                }
                 Err(2..) => return Err(()),
                 Err(_) => {}
             }
@@ -7237,7 +7759,7 @@ impl Ctx<'_> {
             }
         }
         if !traits {
-            return Ok(inherent_found);
+            return Ok(None);
         }
         let mut found = Vec::new();
         for (target, mode, through) in candidates.into_iter().flatten() {
@@ -7308,7 +7830,7 @@ impl Ctx<'_> {
             found.retain(preferred);
         }
         match found.as_slice() {
-            [] => Ok(inherent_found),
+            [] => Ok(None),
             [(function, trait_ref, target, through)] => Ok(Some((
                 *function,
                 trait_ref.map(|t| t.args),
@@ -7410,20 +7932,28 @@ impl Ctx<'_> {
         // The arguments other than closures, each coerced to its
         // parameter, as rustc checks them; closures follow, once the
         // others told what they can (`fold(0i32, |acc, x| ..)`'s `acc`).
+        let of_trait = matches!(data.owner, Some(flux_hir::Owner::Trait(_)));
         for (i, &arg) in args.iter().enumerate() {
             if self.is_closure(arg) {
                 continue;
             }
             let param = sig.params.get(i + 1).copied();
+            let before = param
+                .filter(|param| of_trait && i + 1 < args.len() && param.has_infer())
+                .map(|param| self.known(param));
             if let Some(param) = param {
                 self.expect(arg, param);
             }
             let ty = self.infer_expr(arg);
             if let Some(param) = param {
                 self.coerce_call_argument(ty, param, arg, function, i + 1);
+                // An earlier argument can select the trait impl and supply
+                // the coercion target for the next argument.
+                if before.is_some_and(|before| before != self.known(param)) {
+                    self.select_obligations();
+                }
             }
         }
-        let of_trait = matches!(data.owner, Some(flux_hir::Owner::Trait(_)));
         if let Some(context) = self.const_context
             && (data.const_unstable || of_trait)
         {
@@ -7660,7 +8190,7 @@ impl Ctx<'_> {
         let primitive = matches!(
             operand.kind(),
             TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool
-        ) || matches!(operand.kind(), TyKind::Infer(var) if self.unknown(var).0);
+        ) || matches!(operand.kind(), TyKind::Infer(var) if self.unknown(var).0 || self.float_var(var));
         let reference_rhs = primitive
             && !matches!(op, BinaryOp::Cmp(_))
             && matches!(self.shallow(rhs_ty).kind(), TyKind::Ref(..));
@@ -8246,11 +8776,12 @@ impl Ctx<'_> {
             }
             self.deferred.push(check);
         }
-        // Inference obligations can settle a `?` output before never
-        // fallback. In particular, unsizing an enclosing value can select an
-        // impl whose caller bounds constrain that output.
+        // Associated output obligations can settle a `?` result or a nested
+        // opaque return before never fallback. In particular, a returned
+        // opaque value may already supply the hidden type through its bounds.
         let try_outputs = std::mem::take(&mut self.try_outputs);
         if !self.closures.is_empty()
+            || !self.own_opaques.is_empty()
             || try_outputs
                 .iter()
                 .any(|&ty| matches!(self.shallow(ty).kind(), TyKind::Infer(_)))
@@ -8305,12 +8836,7 @@ impl Ctx<'_> {
                     diverging: true,
                 }
             ) {
-                let fallback = if self.items.edition(self.module) == flux_syntax::Edition::E2024 {
-                    Ty::NEVER
-                } else {
-                    Ty::UNIT
-                };
-                self.set_var(InferVar(index as u32), VarValue::Known(fallback));
+                self.set_var(InferVar(index as u32), VarValue::Known(Ty::NEVER));
             }
         }
         // A contextual `as _` can learn its function-pointer target only
@@ -8342,7 +8868,14 @@ impl Ctx<'_> {
             if let Deferred::Cast { expr, from, to } = check
                 && let Expr::Cast { expr: operand, .. } = self.body.exprs[expr]
             {
+                self.infer_reference_to_raw_cast(operand, from, to, true);
                 match (self.shallow(from).kind(), self.shallow(to).kind()) {
+                    (TyKind::RawPtr(_, source), TyKind::RawPtr(_, target))
+                        if matches!(self.shallow(source).kind(), TyKind::Infer(_))
+                            && !matches!(self.shallow(target).kind(), TyKind::Infer(_)) =>
+                    {
+                        self.unify(source, target);
+                    }
                     (TyKind::FnDef(_) | TyKind::FnPtr(_), TyKind::FnPtr(_)) => {
                         self.coerce(from, to, operand);
                         continue;
@@ -8377,6 +8910,7 @@ impl Ctx<'_> {
         // record any object coercion or shared reborrow in the operand's
         // adjustments so MIR checks the resulting borrow or unsizing.
         let deferred = std::mem::take(&mut self.deferred);
+        let mut late_coercion = false;
         for check in deferred {
             if let Deferred::Cast { expr, from, to } = check {
                 let from = self.resolve(from, &mut reported);
@@ -8387,10 +8921,13 @@ impl Ctx<'_> {
                         (from.kind(), to.kind()),
                         (TyKind::Ref(Mutability::Mut, a), TyKind::Ref(Mutability::Not, b)) if a == b
                     );
-                    if (shared_reborrow || object_pointer(from) && object_pointer(to))
+                    if (shared_reborrow
+                        || object_pointer(from) && object_pointer(to)
+                        || self.owned_pointer_cast(from, to))
                         && self.can_coerce(from, to, operand)
                     {
                         self.coerce(from, to, operand);
+                        late_coercion = true;
                         continue;
                     }
                     let from = self.function_address_operand(expr, operand, from, to);
@@ -8399,6 +8936,10 @@ impl Ctx<'_> {
                 }
             }
             self.deferred.push(check);
+        }
+        // The selected pointer target can introduce more object bounds.
+        if late_coercion && (!self.obligations.is_empty() || !self.projections.is_empty()) {
+            self.finish_obligations(&mut reported);
         }
         let opaques = self.hidden_types(&mut reported);
         self.report_unknown_lets(&mut reported);
@@ -8462,7 +9003,7 @@ impl Ctx<'_> {
             let mut written_types: Vec<_> = written
                 .into_iter()
                 .flat_map(|w| w.types.iter().enumerate())
-                .map(|(i, &ty)| ((offset + i) as u32, ty))
+                .map(|(i, &ty)| ((offset + i) as u32, ty, false))
                 .collect();
             // `S::<'a>::f` for an inherent `f`: the written type is the
             // `impl` block's self type, instantiated with the call's
@@ -8474,7 +9015,7 @@ impl Ctx<'_> {
             {
                 let owner = self.items.functions[instance.function].owner;
                 if matches!(owner, Some(flux_hir::Owner::Trait(_))) {
-                    written_types.push((0, written));
+                    written_types.push((0, written, true));
                 } else if let Some(imp) = owner.and_then(flux_hir::Owner::as_impl)
                     && matches!(self.body.types[written], flux_hir::TypeRef::Path(_))
                 {
@@ -8493,10 +9034,11 @@ impl Ctx<'_> {
             let mut tables = Vec::new();
             if let Some(written) = written.filter(|written| !written.lifetimes.is_empty())
                 && direct.contains(&expr)
-                && let Some(want) =
+                && let Some(slots) =
                     crate::regions::named_call_lifetimes(self.items, self.sigs, instance.function)
             {
-                if written.lifetimes.len() != want as usize {
+                let want = slots.len();
+                if written.lifetimes.len() != want {
                     self.error(
                         written.segment,
                         format!(
@@ -8515,11 +9057,16 @@ impl Ctx<'_> {
                     tables.push((crate::regions::FUNCTION_LIFETIMES_ARG, row));
                 }
             }
-            for (index, written) in written_types {
+            for (index, written, receiver) in written_types {
                 let Some(&ty) = instance.args.get(index as usize) else {
                     continue;
                 };
-                let Some(regions) = self.written_type_regions(written, ty) else {
+                let regions = if receiver {
+                    self.written_associated_receiver_regions(expr, written, ty, None)
+                } else {
+                    self.written_type_regions(written, ty)
+                };
+                let Some(regions) = regions else {
                     continue;
                 };
                 if regions.iter().any(|r| *r != crate::regions::Region::Erased) {
@@ -8556,7 +9103,9 @@ impl Ctx<'_> {
                     .unwrap_or(Ty::ERROR)
                     .subst(&instance.args[..count.min(instance.args.len())]);
                 let regions = match (impl_self, segment_self) {
-                    (Some((_, written)), _) => self.written_type_regions(written, self_ty),
+                    (Some((_, written)), _) => {
+                        self.written_associated_receiver_regions(expr, written, self_ty, None)
+                    }
                     (None, Some((written, _))) => self.written_adt_regions(written, self_ty),
                     (None, None) => unreachable!("checked above"),
                 };
@@ -8595,7 +9144,7 @@ impl Ctx<'_> {
                         let span = if index == TRAIT_LIFETIMES_ARG {
                             0..owner
                         } else if let Some(arg) = def.args.get(index as usize) {
-                            let start = owner
+                            let start = def.fixed_region_count()
                                 + def.args[..index as usize]
                                     .iter()
                                     .map(|&t| slots(self.items, t))
@@ -8707,6 +9256,24 @@ impl Ctx<'_> {
         for (expr, (function, args)) in overloaded.iter() {
             let function = *function;
             let args = crate::ty::map_list(args, |a| self.resolve(a, &mut reported));
+            // Trait selection can settle an inferred operand to a scalar.
+            // A comparison of two scalars of the same type is built in.
+            if let Expr::Binary {
+                op: BinaryOp::Cmp(_),
+                lhs,
+                rhs,
+            } = self.body.exprs[expr]
+                && let [left, right] = args
+                && left == right
+                && matches!(
+                    left.kind(),
+                    TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
+                )
+                && self.expr_types.get(lhs) == Some(left)
+                && self.expr_types.get(rhs) == Some(right)
+            {
+                continue;
+            }
             overloads.insert(expr, Instance { function, args });
         }
         self.overloads = overloaded;
@@ -8763,6 +9330,17 @@ impl Ctx<'_> {
         // same slot layout as the locals MIR will build.
         let annotations = std::mem::take(&mut self.let_annotations);
         let mut let_regions = ArenaMap::new();
+        let closure_params: rustc_hash::FxHashSet<_> = self
+            .closure_infos
+            .iter()
+            .filter(|(_, info)| !info.hinted)
+            .flat_map(|(&expr, _)| match &self.body.exprs[expr] {
+                Expr::Closure { params, .. } => &self.body.lists[*params],
+                _ => &[],
+            })
+            .copied()
+            .collect();
+        let mut closure_context_regions = ArenaMap::new();
         for (pat, &(written, ty)) in annotations.iter() {
             let ty = self.resolve(ty, &mut reported);
             let module = self
@@ -8791,6 +9369,23 @@ impl Ctx<'_> {
             walker.module = module;
             walker.inferred_root_alias = inferred;
             walker.infer_unknown_owners = false;
+            if closure_params.contains(&pat) {
+                // The borrow in `&mut _` has a written elision, while all
+                // of the pointee's own regions are left to type inference.
+                let mut probe = walker.clone();
+                let first_elided = (probe.names.len() + probe.fresh.len()) as u32;
+                probe.elided = crate::regions::Elided::Fresh;
+                let row = probe.regions(&self.body.types[written], ty);
+                let context = row
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, region)| {
+                        (!matches!(region, crate::regions::Region::Param(n) if *n >= first_elided))
+                            .then_some(index as u32)
+                    })
+                    .collect();
+                closure_context_regions.insert(pat, context);
+            }
             let regions = walker.regions(&self.body.types[written], ty);
             for (range, message) in walker.errors {
                 // Normalization may reveal a selected projection only after
@@ -8836,6 +9431,7 @@ impl Ctx<'_> {
                     self.body,
                     self.source_map,
                     &pat_types,
+                    &self.resolved_patterns,
                     &self.pat_derefs,
                     &self.expr_types,
                     &ArenaMap::new(),
@@ -8861,12 +9457,38 @@ impl Ctx<'_> {
                     ..c.clone()
                 })
                 .collect();
+            let return_regions = match (&self.body.exprs[expr], ty.kind()) {
+                (
+                    Expr::Closure {
+                        ret: Some(written), ..
+                    },
+                    TyKind::Closure(_, args),
+                ) => {
+                    let ret = crate::ClosureArgs::split(args).ret();
+                    self.written_type_regions(*written, ret)
+                        .filter(|row| {
+                            row.iter()
+                                .any(|region| *region != crate::regions::Region::Erased)
+                        })
+                        .map(|row| {
+                            let range = self
+                                .source_map
+                                .types
+                                .get(*written)
+                                .copied()
+                                .unwrap_or_default();
+                            (row, range)
+                        })
+                }
+                _ => None,
+            };
             closures.insert(
                 expr,
                 ClosureInfo {
                     ty,
                     kind: info.kind,
                     captures,
+                    return_regions,
                     hinted: info.hinted,
                 },
             );
@@ -8897,7 +9519,7 @@ impl Ctx<'_> {
             for goal in pending {
                 deferred_auto_traits.push(DeferredAutoTrait {
                     predicate: self.resolve_auto_trait_predicate(goal.pred, &mut reported),
-                    root: self.resolve_auto_trait_predicate(goal.root, &mut reported),
+                    root: Some(self.resolve_auto_trait_predicate(goal.root, &mut reported)),
                     range: goal.range,
                     caller_bounds: caller_bounds.clone(),
                     caller_projections: caller_projections.clone(),
@@ -8913,6 +9535,7 @@ impl Ctx<'_> {
             binding_types: self.binding_types,
             field_indices: self.field_indices,
             associated_variants: self.associated_variants,
+            resolved_patterns: self.resolved_patterns,
             offsets: self.offsets,
             field_derefs: self.field_derefs,
             unsized_indices: self.unsized_indices,
@@ -8932,6 +9555,7 @@ impl Ctx<'_> {
             try_conversions,
             pat_types,
             let_regions,
+            closure_context_regions,
             pat_derefs: self.pat_derefs,
             pat_refs: self.pat_refs,
             deferred_pats,
@@ -9257,13 +9881,21 @@ impl Ctx<'_> {
                     places.insert(lhs);
                     places.insert(rhs);
                 }
+                // Compound assignment borrows its left operand mutably.
+                Expr::Binary {
+                    op: BinaryOp::Assign(Some(_)),
+                    lhs,
+                    ..
+                } => {
+                    places.insert(lhs);
+                }
                 // A place matched, which a slice pattern sees into:
                 // `match *s { [x, ..] => .. }`.
                 Expr::Match {
                     scrutinee: expr, ..
                 }
                 | Expr::Let { expr, .. }
-                    if is_place_expr(body, expr) =>
+                    if self.is_place_expr(expr) =>
                 {
                     places.insert(expr);
                 }
@@ -9298,7 +9930,7 @@ impl Ctx<'_> {
                         // Destructuring a place observes its elements; it
                         // does not materialize an unsized slice value. An
                         // unsized by-value binding is still rejected above.
-                        && (matches!(body.pats[pat], Pat::Bind { .. }) || is_place_expr(body, init))
+                        && (matches!(body.pats[pat], Pat::Bind { .. }) || self.is_place_expr(init))
                         // A call's value must be sized, wherever it goes.
                         && !matches!(body.exprs[init], Expr::Call { .. } | Expr::MethodCall { .. })
                     {
@@ -9339,13 +9971,7 @@ impl Ctx<'_> {
                     VarValue::Unknown { int: true, .. } => Ty::int(IntTy::I32),
                     VarValue::Unknown {
                         diverging: true, ..
-                    } => {
-                        if self.items.edition(self.module) != flux_syntax::Edition::E2024 {
-                            Ty::UNIT
-                        } else {
-                            Ty::NEVER
-                        }
-                    }
+                    } => Ty::NEVER,
                     _ => {
                         if reported.insert(var) && !self.tainted {
                             self.error(origin, "type annotations needed");
@@ -9570,11 +10196,8 @@ impl Ctx<'_> {
                     let ty = self.resolve(ty, reported);
                     // A range reports its other types itself.
                     let string = ty == Ty::new(TyKind::Ref(Mutability::Not, Ty::STR));
-                    let bytes =
-                        ty == Ty::new(TyKind::Ref(Mutability::Not, Ty::slice(Ty::int(IntTy::U8))));
                     if !in_range
                         && !string
-                        && !bytes
                         && !crate::structural_pattern_type(self.items, self.sigs, ty)
                     {
                         self.error(
@@ -9613,7 +10236,19 @@ impl Ctx<'_> {
                                 self.error(self.range(*output), "different types for split assembly operands are not supported yet");
                             }
                         }
-                        if ty != Ty::ERROR
+                        if register == flux_hir::AsmRegister::Sym {
+                            let symbol = match self.body.exprs[operand] {
+                                Expr::Path(Res::Static(_)) => true,
+                                Expr::Path(_) => matches!(ty.kind(), TyKind::FnDef(_)),
+                                _ => false,
+                            };
+                            if ty != Ty::ERROR && !symbol {
+                                self.error(
+                                    self.range(operand),
+                                    "expected a function or static symbol",
+                                );
+                            }
+                        } else if ty != Ty::ERROR
                             && !crate::inline_asm::supports(self.items, self.sigs, ty, register)
                         {
                             self.error(
@@ -9643,7 +10278,7 @@ impl Ctx<'_> {
                                 }
                                 flux_hir::AsmRegister::RegByte => false,
                                 flux_hir::AsmRegister::XmmReg => modifier == 'x',
-                                flux_hir::AsmRegister::Const => false,
+                                flux_hir::AsmRegister::Const | flux_hir::AsmRegister::Sym => false,
                                 _ => unreachable!(),
                             };
                             if !valid {
@@ -9733,17 +10368,7 @@ impl Ctx<'_> {
                             BinaryOp::Cmp(_),
                             TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Tuple([]),
                         ) => true,
-                        (BinaryOp::Cmp(_), TyKind::RawPtr(_, pointee)) => {
-                            if self.is_unsized(pointee)
-                                && !matches!(op, BinaryOp::Cmp(CmpOp::Eq | CmpOp::Ne))
-                            {
-                                self.error(
-                                    self.range(expr),
-                                    "wide pointer comparisons are not supported yet",
-                                );
-                            }
-                            true
-                        }
+                        (BinaryOp::Cmp(_), TyKind::RawPtr(..)) => true,
                         (BinaryOp::Arith(op) | BinaryOp::Assign(Some(op)), TyKind::Bool) => {
                             matches!(op, ArithOp::BitAnd | ArithOp::BitOr | ArithOp::BitXor)
                         }
@@ -10107,19 +10732,5 @@ fn array_eq_elems(lhs: Ty, rhs: Ty) -> Option<(Ty, Ty)> {
         (TyKind::Array(a, _), _) => Some((a, slice_behind(rhs)?)),
         (_, TyKind::Array(b, _)) => Some((slice_behind(lhs)?, b)),
         _ => None,
-    }
-}
-
-/// Whether `expr` is a place, which `&raw const` may point to: a local,
-/// a static, or a field, element or dereference of one.
-fn is_place_expr(body: &Body, expr: ExprId) -> bool {
-    match &body.exprs[expr] {
-        Expr::Path(Res::Local(_) | Res::Static(_) | Res::Err) | Expr::Missing => true,
-        Expr::Field { expr, .. } => is_place_expr(body, *expr),
-        Expr::Index { .. } => true,
-        Expr::Unary {
-            op: UnaryOp::Deref, ..
-        } => true,
-        _ => false,
     }
 }

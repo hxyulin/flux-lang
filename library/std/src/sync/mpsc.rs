@@ -443,11 +443,26 @@ impl<T> Receiver<T> {
 pub struct Iter<'a, T> {
     receiver: &'a Receiver<T>,
 }
+impl<T: Debug> Debug for Iter<'_, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Iter").field("rx", &self.receiver).finish()
+    }
+}
 pub struct TryIter<'a, T> {
     receiver: &'a Receiver<T>,
 }
+impl<T: Debug> Debug for TryIter<'_, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TryIter").field("rx", &self.receiver).finish()
+    }
+}
 pub struct IntoIter<T> {
     receiver: Receiver<T>,
+}
+impl<T: Debug> Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IntoIter").field("rx", &self.receiver).finish()
+    }
 }
 impl<T> Iterator for Iter<'_, T> {
     type Item = T;

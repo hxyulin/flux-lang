@@ -19,6 +19,8 @@ pub trait Error: crate::fmt::Debug + crate::fmt::Display {
     }
 }
 
+impl Error for ! {}
+
 impl<T: Error + ?Sized> Error for &T {
     #[allow(deprecated)]
     fn cause(&self) -> crate::option::Option<&dyn Error> {

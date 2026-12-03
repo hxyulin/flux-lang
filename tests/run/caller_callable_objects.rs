@@ -36,6 +36,87 @@ fn update<F: FnMut(&mut u32)>(mut f: F, x: &mut u32) {
 fn boxed<F: Fn(&u32) -> bool + 'static>(f: F) -> Box<dyn Fn(&u32) -> bool> {
     Box::new(f)
 }
+
+struct Input<'a: 'b, 'b>(&'a str, &'b str);
+
+fn call_input<'a: 'b, 'b>(
+    input: &mut Input<'a, 'b>,
+    handler: &mut dyn FnMut(&mut Input<'a, 'b>) -> usize,
+) -> usize {
+    handler(input)
+}
+
+fn wrap_input<'a: 'b, 'b>(
+    mut handler: impl FnMut(&mut Input<'a, 'b>) -> usize,
+) -> impl FnMut(&mut Input<'a, 'b>) -> usize {
+    move |input: &mut Input<'a, 'b>| call_input(input, &mut handler)
+}
+
+trait System: 'static {
+    fn run(&mut self, value: &mut u32);
+}
+
+type BoxedSystem = Box<dyn System>;
+
+fn invoke(system: &mut BoxedSystem, value: &mut u32) {
+    system.run(value);
+}
+
+fn with_system(f: impl FnOnce(&mut BoxedSystem), system: &mut BoxedSystem) {
+    f(system);
+}
+
+fn step(system: &mut BoxedSystem, value: &mut u32) {
+    let run = |system: &mut _| invoke(system, value);
+    with_system(run, system);
+}
+
+struct Increment;
+
+impl System for Increment {
+    fn run(&mut self, value: &mut u32) {
+        *value += 1;
+    }
+}
+
+trait QueryData {
+    type Item<'a>;
+    fn item(value: &u32) -> Self::Item<'_>;
+}
+
+struct Shared;
+
+impl QueryData for Shared {
+    type Item<'a> = &'a u32;
+
+    fn item(value: &u32) -> Self::Item<'_> {
+        value
+    }
+}
+
+fn apply_if<D: QueryData>(
+    value: &mut u32,
+    mut predicate: impl FnMut(D::Item<'_>) -> bool,
+    amount: &'static u32,
+) {
+    if predicate(D::item(value)) {
+        *value += amount;
+    }
+}
+
+fn command<D: QueryData>(
+    predicate: impl FnMut(D::Item<'_>) -> bool + 'static,
+) -> impl FnOnce(&mut u32) + 'static {
+    let amount = &17;
+    move |value: &mut u32| apply_if::<D>(value, predicate, amount)
+}
+
+struct Text<'a>(&'a str);
+
+fn forward_text(callback: impl Fn(&Text<'_>)) -> impl Fn(&Text<'_>) {
+    move |text| callback(text)
+}
+
 fn main() {
     let input = [
         Instruction { opcode: 1 },
@@ -64,4 +145,27 @@ fn main() {
     assert!(borrowed(&7));
     assert!(!borrowed(&8));
     println!("caller objects {} {} {}", result, value, calls);
+
+    let left = String::from("call");
+    let right = String::from("back");
+    let mut input = Input(&left, &right);
+    let mut callback = wrap_input(|input| input.0.len() + input.1.len());
+    println!("{}", callback(&mut input));
+
+    let mut system: BoxedSystem = Box::new(Increment);
+    step(&mut system, &mut value);
+    command::<Shared>(|value| *value == 12)(&mut value);
+    println!("{}", value);
+
+    let callback: Box<dyn Fn(&Text<'_>)> = Box::new(forward_text(|text| println!("{}", text.0)));
+    callback(&Text(&String::from("forwarded")));
+
+    let label = String::from("called once");
+    let mut count = 0;
+    let callback = std::panic::AssertUnwindSafe(move || {
+        drop(label);
+        count += 1;
+        count
+    });
+    println!("{}", callback());
 }

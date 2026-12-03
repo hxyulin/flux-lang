@@ -17,6 +17,7 @@ impl Encode for CrateData {
         self.extern_aliases.encode(e)?;
         self.dependencies.encode(e)?;
         self.no_std.encode(e)?;
+        self.no_main.encode(e)?;
         self.macro_use.encode(e)?;
         self.compilation_dir.encode(e)?;
         self.environment.encode(e)?;
@@ -44,6 +45,7 @@ impl Decode for CrateData {
         let extern_aliases = Decode::decode(d)?;
         let dependencies = Decode::decode(d)?;
         let no_std = Decode::decode(d)?;
+        let no_main = Decode::decode(d)?;
         let macro_use = Decode::decode(d)?;
         let compilation_dir = Decode::decode(d)?;
         let environment = Decode::decode(d)?;
@@ -59,6 +61,7 @@ impl Decode for CrateData {
             extern_aliases,
             dependencies,
             no_std,
+            no_main,
             macro_use,
             is_core,
             compilation_dir,

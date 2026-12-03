@@ -100,6 +100,137 @@ fn helper_derive_and_direct_host_macro_dependencies() {
 }
 
 #[test]
+fn native_macro_host_links_build_script_frameworks() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='consumer'\nversion='0.1.0'\ndependencies=['outer']\n[[package]]\nname='outer'\nversion='0.1.0'\n",
+    );
+    fixture.write(
+        "outer/Cargo.toml",
+        "[package]\nname='outer'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n",
+    );
+    fixture.write(
+        "outer/build.rs",
+        r#"fn main() { println!("cargo::rustc-link-lib=framework=CoreFoundation"); }"#,
+    );
+    fixture.write(
+        "outer/src/lib.rs",
+        r#"
+use proc_macro::TokenStream;
+
+unsafe extern "C" {
+    fn CFAbsoluteTimeGetCurrent() -> f64;
+}
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    // SAFETY: This function takes no arguments and returns the current time.
+    assert!(unsafe { CFAbsoluteTimeGetCurrent() } > 0.0);
+    "42".parse().unwrap()
+}
+"#,
+    );
+    let build = run_command(
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .current_dir(&fixture.0)
+            .args(["build", "--offline", "--macro-host-compiler", "flux"]),
+        &fixture.0,
+    );
+    success(&build);
+    let output = run_command(
+        &mut Command::new(fixture.0.join("target/flux/debug/consumer")),
+        &fixture.0,
+    );
+    success(&output);
+    assert_eq!(output.stdout, b"42\n");
+}
+
+#[test]
+fn imported_macro_declares_a_derive_helper() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "Cargo.lock",
+        r#"
+version = 4
+
+[[package]]
+name = "consumer"
+version = "0.1.0"
+dependencies = ["outer"]
+
+[[package]]
+name = "helper"
+version = "0.1.0"
+
+[[package]]
+name = "outer"
+version = "0.1.0"
+dependencies = ["helper"]
+"#,
+    );
+    let build = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command.current_dir(&fixture.0).args([
+            "build",
+            "--offline",
+            "--manifest-path",
+            "Cargo.toml",
+            "--macro-host-compiler",
+            "rustc",
+        ]);
+        run_command(&mut command, &fixture.0)
+    };
+    fixture.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    fixture.write(
+        "helper/src/lib.rs",
+        r#"
+#[macro_export]
+macro_rules! declare_derive {
+    ($helper:ident) => {
+        #[proc_macro_derive(Answer, attributes($helper))]
+        pub fn derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            assert!(input.to_string().contains(stringify!($helper)));
+            "impl Value { fn answer() -> u32 { 42 } }".parse().unwrap()
+        }
+    };
+}
+"#,
+    );
+    fixture.write(
+        "outer/src/lib.rs",
+        r#"
+#[cfg(debug_assertions)]
+helper::declare_derive!(answer);
+#[cfg(not(debug_assertions))]
+helper::declare_derive!(released_answer);
+"#,
+    );
+    fixture.write(
+        "src/main.rs",
+        "#[derive(outer::Answer)] #[answer] struct Value; fn main() { println!(\"{}\", Value::answer()); }",
+    );
+    success(&build());
+    let output = run_command(
+        &mut Command::new(fixture.0.join("target/flux/debug/consumer")),
+        &fixture.0,
+    );
+    success(&output);
+    assert_eq!(output.stdout, b"42\n");
+
+    fixture.write(
+        "src/main.rs",
+        "#[derive(outer::Answer)] #[released_answer] struct Value; fn main() {}",
+    );
+    let output = build();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("released_answer"));
+}
+
+#[test]
 fn host_macro_cycles_report_an_error() {
     let fixture = Fixture::new();
     fixture.write("helper/Cargo.toml", "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nouter={path='../outer'}\n");

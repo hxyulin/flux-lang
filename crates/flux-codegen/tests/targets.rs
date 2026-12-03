@@ -5,6 +5,49 @@ mod process;
 use flux_codegen::{OptimizationTier, Target};
 
 #[test]
+fn macho_object_keeps_link_names_outside_assembly_grammar() {
+    let source = r#"
+#[used]
+#[unsafe(link_section = ".native-end,counter.current")]
+static COUNTER: u32 = 37;
+
+#[unsafe(export_name = "exact\nname")]
+#[unsafe(link_section = "__TEXT,step.fast")]
+pub extern "C" fn step(value: u32) -> u32 { value + COUNTER }
+
+unsafe extern "C" {
+    #[link_name = "exact\nname"]
+    fn call(value: u32) -> u32;
+}
+
+fn main() { println!("{}", unsafe { call(5) }); }
+"#;
+    let (_, _, hir) = flux_hir::lower_text("native-names.rs", source);
+    assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    let typed = flux_mir::check_file(&hir);
+    assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+    let mir = flux_mir::build_file(&hir, &typed);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    let mut module = flux_codegen::lower_module(&hir, &typed, &mir).unwrap();
+    let object = flux_codegen::compile_object(
+        &mut module,
+        Target::Aarch64AppleDarwin,
+        OptimizationTier::Fast,
+    )
+    .unwrap();
+
+    // A Mach-O section header begins with its 16-byte name and segment.
+    for (name, segment) in [("counter.current", ".native-end"), ("step.fast", "__TEXT")] {
+        let mut header = [0; 32];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[16..16 + segment.len()].copy_from_slice(segment.as_bytes());
+        assert!(object.windows(header.len()).any(|bytes| bytes == header));
+    }
+    let symbol = b"_exact\nname\0";
+    assert!(object.windows(symbol.len()).any(|bytes| bytes == symbol));
+}
+
+#[test]
 fn full_tier_uses_target_selection_for_offset_loads() {
     let source = "func @probe(ptr) -> i64 {\nblock0(v0: ptr):\n v1 = iconst.i64 8\n v2 = ptradd v0, v1\n v3 = load.i64 v2\n return v3\n}\n";
     for tier in [

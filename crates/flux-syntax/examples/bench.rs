@@ -40,7 +40,7 @@ impl Phases {
 
 fn run(text: &str) -> Phases {
     let t0 = Instant::now();
-    let lexed = LexedStr::new(text);
+    let lexed = LexedStr::for_source(text, flux_syntax::Edition::E2024);
     let t1 = Instant::now();
     let input = Input::from_lexed(&lexed);
     let t2 = Instant::now();
@@ -65,7 +65,7 @@ fn run(text: &str) -> Phases {
 /// The identifier and lifetime texts of a file, as the item tree will
 /// intern them.
 fn names(text: &str) -> Vec<&str> {
-    let lexed = LexedStr::new(text);
+    let lexed = LexedStr::for_source(text, flux_syntax::Edition::E2024);
     (0..lexed.len())
         .filter(|&i| {
             matches!(

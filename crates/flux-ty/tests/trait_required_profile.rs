@@ -423,9 +423,8 @@ fn represented_supertrait_lifetimes_use_the_generic_profile() {
 }
 
 #[test]
-fn region_free_supertrait_keeps_its_lifetime_edge_boundary() {
+fn region_free_supertrait_keeps_its_static_lifetime_argument() {
     let (hir, _, _) = resolve("trait T<'a>: A {} trait A:B<'static> {} trait B<'b> {}");
     let (_, diagnostics) = flux_ty::signatures(&hir.items);
-    assert!(diagnostics.iter().any(|d| d.message
-        == "lifetimes in supertraits and associated type bounds are not supported yet"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

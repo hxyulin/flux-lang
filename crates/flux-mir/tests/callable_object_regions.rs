@@ -71,6 +71,30 @@ fn borrowed_environment() {
         true,
     );
 }
+
+#[test]
+fn joined_inherent_items_require_owner_outlives() {
+    compare(
+        "joined_inherent_items_require_owner_outlives",
+        r#"
+struct Stream<'a, 'b>(&'a str, &'b str);
+struct First<'a>(&'a str);
+struct Second<'a>(&'a str);
+impl<'a: 'b, 'b> First<'a> {
+    fn parse(input: &mut Stream<'a, 'b>) -> &'a str { input.0 }
+}
+impl<'a: 'b, 'b> Second<'a> {
+    fn parse(input: &mut Stream<'a, 'b>) -> &'a str { input.0.trim() }
+}
+fn parse<'a, 'b>(input: &mut Stream<'a, 'b>, first: bool) -> &'a str {
+    let parser = match first { true => First::parse, false => Second::parse };
+    parser(input)
+}
+"#,
+        false,
+    );
+}
+
 #[test]
 fn binder_escape() {
     compare(

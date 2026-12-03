@@ -103,8 +103,8 @@ impl char {
         value<=0x1f || (value>=0x7f && value<=0x9f)
     }
 
-    pub fn is_lowercase(self) -> bool { crate::char_properties::has_case_property(self, 4) }
-    pub fn is_uppercase(self) -> bool { crate::char_properties::has_case_property(self, 8) }
+    pub const fn is_lowercase(self) -> bool { crate::char_properties::has_case_property(self, 4) }
+    pub const fn is_uppercase(self) -> bool { crate::char_properties::has_case_property(self, 8) }
     pub fn to_lowercase(self) -> ToLowercase { case::lower(self) }
     pub fn to_uppercase(self) -> ToUppercase { case::upper(self) }
     pub fn is_alphabetic(self) -> bool { crate::char_properties::has_property(self, 1) }
@@ -120,19 +120,15 @@ impl char {
     }
     pub fn escape_debug(self) -> EscapeDebug {
         let escape = crate::fmt::escape_debug(self, true, true);
-        let literal = if escape.is_none() { Some(self) } else { None };
         let inner = match escape {
             Some(crate::fmt::Escape::Unicode(_)) => self.escape_default(),
             Some(crate::fmt::Escape::Backslash(value)) => {
                 let mut chars = ['\0'; 10]; chars[0] = '\\'; chars[1] = value;
                 EscapeDefault { chars, front: 0, back: 2 }
             }
-            None => {
-                let mut chars = ['\0'; 10]; chars[0] = self;
-                EscapeDefault { chars, front: 0, back: 1 }
-            }
+            None => return EscapeDebug::literal(self),
         };
-        EscapeDebug { inner, literal }
+        EscapeDebug { inner, literal: None }
     }
     pub fn escape_default(self) -> EscapeDefault {
         let mut chars = ['\0'; 10];
@@ -145,23 +141,23 @@ impl char {
         } else if self >= ' ' && self <= '~' {
             chars[0] = self; 1
         } else {
-            chars[0] = '\\'; chars[1] = 'u'; chars[2] = '{';
-            let mut value = self as u32;
-            let mut reversed = ['\0'; 6];
-            let mut digits = 0;
-            loop {
-                reversed[digits] = b"0123456789abcdef"[(value & 15) as usize] as char;
-                digits += 1; value >>= 4;
-                if value == 0 { break; }
-            }
-            for index in 0..digits { chars[3 + index] = reversed[digits - 1 - index]; }
-            chars[3 + digits] = '}';
-            4 + digits
+            return unicode_escape(self);
         };
         EscapeDefault { chars, front: 0, back }
     }
+
+    /// Escapes this character as its hexadecimal Unicode code point.
+    pub fn escape_unicode(self) -> EscapeUnicode {
+        EscapeUnicode(unicode_escape(self))
+    }
     /// The highest code point.
     pub const MAX: char = '\u{10FFFF}';
+    /// The lowest code point.
+    pub const MIN: char = '\0';
+    /// The most UTF-8 bytes needed to encode a character.
+    pub const MAX_LEN_UTF8: usize = 4;
+    /// The most UTF-16 code units needed to encode a character.
+    pub const MAX_LEN_UTF16: usize = 2;
     /// `U+FFFD`, which decoding puts in place of what is not UTF-8.
     pub const REPLACEMENT_CHARACTER: char = '\u{FFFD}';
 
@@ -237,7 +233,7 @@ impl char {
     /// Writes the `char`'s UTF-8 bytes at the start of `dst`, which must
     /// be long enough (or this panics), and gives them as a `str`.
     #[track_caller]
-    pub fn encode_utf8(self, dst: &mut [u8]) -> &mut str {
+    pub const fn encode_utf8(self, dst: &mut [u8]) -> &mut str {
         let len = self.len_utf8();
         if dst.len() < len {
             crate::panicking::panic("encode_utf8: buffer too small")
@@ -248,7 +244,8 @@ impl char {
             dst[i] = bytes[i];
             i += 1;
         }
-        unsafe { crate::str::from_utf8_unchecked_mut(&mut dst[..len]) }
+        // SAFETY: the initialized prefix contains the encoded character.
+        unsafe { crate::str::from_utf8_unchecked_mut(dst.split_at_mut(len).0) }
     }
 
     /// How many `u16`s UTF-16 takes for the `char`: 1 or 2.
@@ -412,6 +409,50 @@ impl char {
 #[derive(Clone)]
 pub struct EscapeDefault { chars: [char; 10], front: usize, back: usize }
 
+fn unicode_escape(character: char) -> EscapeDefault {
+    let mut chars = ['\0'; 10];
+    chars[0] = '\\';
+    chars[1] = 'u';
+    chars[2] = '{';
+    let mut value = character as u32;
+    let mut reversed = ['\0'; 6];
+    let mut digits = 0;
+    loop {
+        reversed[digits] = b"0123456789abcdef"[(value & 15) as usize] as char;
+        digits += 1;
+        value >>= 4;
+        if value == 0 { break; }
+    }
+    let mut index = 0;
+    while index < digits {
+        chars[3 + index] = reversed[digits - 1 - index];
+        index += 1;
+    }
+    chars[3 + digits] = '}';
+    EscapeDefault { chars, front: 0, back: 4 + digits }
+}
+
+/// A character's Unicode escape.
+#[derive(Clone)]
+pub struct EscapeUnicode(EscapeDefault);
+
+impl Iterator for EscapeUnicode {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> { self.0.next() }
+
+    fn size_hint(&self) -> (usize, Option<usize>) { self.0.size_hint() }
+}
+
+impl crate::iter::ExactSizeIterator for EscapeUnicode {}
+impl crate::iter::FusedIterator for EscapeUnicode {}
+
+impl crate::fmt::Display for EscapeUnicode {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        crate::fmt::Display::fmt(&self.0, f)
+    }
+}
+
 #[derive(Clone)]
 pub struct EscapeDebug { inner: EscapeDefault, literal: Option<char> }
 impl EscapeDebug {
@@ -451,6 +492,32 @@ impl crate::fmt::Display for EscapeDefault {
     }
 }
 
+struct EscapeIterDebug<'a, T>(&'a T);
+
+impl<T: crate::fmt::Display> crate::fmt::Debug for EscapeIterDebug<'_, T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_tuple("EscapeIterInner").field(&format_args!("'{}'", self.0)).finish()
+    }
+}
+
+impl crate::fmt::Debug for EscapeDefault {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_tuple("EscapeDefault").field(&EscapeIterDebug(self)).finish()
+    }
+}
+
+impl crate::fmt::Debug for EscapeUnicode {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_tuple("EscapeUnicode").field(&EscapeIterDebug(&self.0)).finish()
+    }
+}
+
+impl crate::fmt::Debug for EscapeDebug {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_tuple("EscapeDebug").field(&EscapeIterDebug(self)).finish()
+    }
+}
+
 /// Why a `u32` is not a `char`: what `char::try_from` gives for a
 /// surrogate or a value past `char::MAX`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -471,6 +538,9 @@ impl crate::fmt::Display for TryFromCharError {
         f.pad("unicode code point out of range")
     }
 }
+
+impl crate::error::Error for CharTryFromError {}
+impl crate::error::Error for TryFromCharError {}
 
 impl From<u8> for char {
     fn from(byte: u8) -> char {
@@ -501,6 +571,7 @@ impl Step for char {
     fn forward_one(self) -> char {
         let next = match self as u32 {
             0xD7FF => 0xE000,
+            0x10FFFF => panic!("overflow in `Step::forward`"),
             code => code + 1,
         };
         unsafe { char::from_u32_unchecked(next) }

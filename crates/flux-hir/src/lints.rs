@@ -2,9 +2,16 @@
 //! never pass through this policy.
 use crate::{FileId, ItemTree, ModuleId};
 use flux_syntax::{
-    NodeId,
+    NodeId, TextRange,
     ast::{self, AstNode},
 };
+
+const DENIED_BY_DEFAULT: [&str; 3] = [
+    "overflowing_literals",
+    "arithmetic_overflow",
+    "unconditional_panic",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LintLevel {
     Allow,
@@ -53,7 +60,7 @@ impl ItemTree {
             }
         }
         self.lint_sites(file, node, &mut sites);
-        let mut level = if name == "overflowing_literals" {
+        let mut level = if DENIED_BY_DEFAULT.contains(&name) {
             LintLevel::Deny
         } else {
             LintLevel::Warn
@@ -120,7 +127,7 @@ impl ItemTree {
             expectation,
         )
     }
-    pub(crate) fn check_overflow_lint_overrides(&mut self) {
+    pub(crate) fn check_lint_overrides(&mut self) {
         let files = self.lint_files(Some(self.main_crate()));
         let mut found = Vec::new();
         for (file, module) in files {
@@ -147,10 +154,8 @@ impl ItemTree {
                         .and_then(|m| m.token_tree())
                         .is_some_and(|tree| {
                             tree.syntax().tokens().any(|token| {
-                                matches!(
-                                    token.text().strip_prefix("r#").unwrap_or(token.text()),
-                                    "overflowing_literals" | "warnings"
-                                )
+                                let name = token.text().strip_prefix("r#").unwrap_or(token.text());
+                                DENIED_BY_DEFAULT.contains(&name) || name == "warnings"
                             })
                         })
                 }) {
@@ -159,12 +164,12 @@ impl ItemTree {
                 if !enabled(attr.syntax(), &mut enabled_nodes) {
                     continue;
                 }
-                if let Some(parent) = attr.syntax().parent()
-                    && let Some(error) = self
-                        .lint_setting(module, file, parent.id(), "overflowing_literals")
-                        .1
-                {
-                    found.push(error);
+                if let Some(parent) = attr.syntax().parent() {
+                    for lint in DENIED_BY_DEFAULT {
+                        if let Some(error) = self.lint_setting(module, file, parent.id(), lint).1 {
+                            found.push(error);
+                        }
+                    }
                 }
             }
         }
@@ -216,7 +221,7 @@ fn ancestors(file: FileId, node: flux_syntax::SyntaxNode<'_>, sites: &mut Vec<(F
 #[derive(Debug, Default)]
 pub(crate) struct LintWarnings(
     std::sync::Mutex<Vec<crate::Diagnostic>>,
-    std::sync::Mutex<rustc_hash::FxHashSet<(FileId, flux_syntax::TextRange)>>,
+    std::sync::Mutex<rustc_hash::FxHashSet<(FileId, TextRange, &'static str)>>,
 );
 impl Clone for LintWarnings {
     fn clone(&self) -> Self {
@@ -236,18 +241,23 @@ impl ItemTree {
     pub fn record_lint_warning(&self, warning: crate::Diagnostic) {
         self.lint_warnings.0.lock().unwrap().push(warning);
     }
-    /// Signature constants retain a source range rather than an expression ID.
+    /// Look up the lint at a source range when only a lowered expression remains.
     pub fn lint_level_at(
         &self,
         module: ModuleId,
         file: FileId,
-        range: flux_syntax::TextRange,
+        range: TextRange,
         name: &str,
     ) -> LintLevel {
-        let (file, _) = self.source_span(file, range);
-        let Some(source) = self.files.get(&file) else {
+        let Some((file, node)) = self.lint_node_at(file, range) else {
             return LintLevel::Deny;
         };
+        self.lint_level(module, file, node, name)
+    }
+
+    fn lint_node_at(&self, file: FileId, range: TextRange) -> Option<(FileId, NodeId)> {
+        let (file, _) = self.source_span(file, range);
+        let source = self.files.get(&file)?;
         let node = source
             .parse
             .root()
@@ -258,41 +268,40 @@ impl ItemTree {
             })
             .min_by_key(|node| node.text_range().len())
             .unwrap_or_else(|| source.parse.root());
-        self.lint_level(module, file, node.id(), name)
+        Some((file, node.id()))
     }
 }
 
 impl ItemTree {
-    pub fn fulfill_overflow_expectation(&self, module: ModuleId, file: FileId, node: NodeId) {
-        if let Some(origin) = self
-            .lint_setting(module, file, node, "overflowing_literals")
-            .2
-        {
-            self.lint_warnings.1.lock().unwrap().insert(origin);
-        }
-    }
-    pub fn fulfill_overflow_expectation_at(
+    pub fn fulfill_lint_expectation(
         &self,
         module: ModuleId,
         file: FileId,
-        range: flux_syntax::TextRange,
+        node: NodeId,
+        name: &'static str,
     ) {
-        if let Some(source) = self.files.get(&file)
-            && let Some(node) = source
-                .parse
-                .root()
-                .descendants()
-                .filter(|node| {
-                    let r = node.text_range();
-                    r.start() <= range.start() && range.end() <= r.end()
-                })
-                .min_by_key(|node| node.text_range().len())
-        {
-            self.fulfill_overflow_expectation(module, file, node.id());
+        if let Some((file, range)) = self.lint_setting(module, file, node, name).2 {
+            self.lint_warnings
+                .1
+                .lock()
+                .unwrap()
+                .insert((file, range, name));
         }
     }
-    pub fn overflow_expectation_diagnostics(
+    pub fn fulfill_lint_expectation_at(
         &self,
+        module: ModuleId,
+        file: FileId,
+        range: TextRange,
+        name: &'static str,
+    ) {
+        if let Some((file, node)) = self.lint_node_at(file, range) {
+            self.fulfill_lint_expectation(module, file, node, name);
+        }
+    }
+    pub fn lint_expectation_diagnostics(
+        &self,
+        names: &[&'static str],
     ) -> (Vec<crate::Diagnostic>, Vec<crate::Diagnostic>) {
         let files = self.lint_files(None);
         let mut errors = Vec::new();
@@ -318,20 +327,17 @@ impl ItemTree {
                     };
                     let mut tokens = Vec::new();
                     crate::macros::tt::tokens_of(tree.syntax(), &mut tokens);
-                    if !has_name(&tokens, "overflowing_literals") {
+                    if !names.iter().any(|name| has_name(&tokens, name)) {
                         continue;
                     }
                     if !enabled(raw.syntax(), &mut enabled_nodes) {
                         continue;
                     }
                     let range = attr.syntax().text_range();
-                    if self
-                        .lint_warnings
-                        .1
-                        .lock()
-                        .unwrap()
-                        .contains(&(file, range))
-                    {
+                    let fulfilled = self.lint_warnings.1.lock().unwrap();
+                    if names.iter().all(|&name| {
+                        !has_name(&tokens, name) || fulfilled.contains(&(file, range, name))
+                    }) {
                         continue;
                     }
                     let parent = raw.syntax().parent().unwrap_or_else(|| source.parse.root());

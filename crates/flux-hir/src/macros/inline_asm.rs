@@ -16,7 +16,7 @@ pub(crate) struct AsmLayout {
     pub outputs: Box<[u32]>,
 }
 
-pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error> {
+pub(crate) fn expand(cx: &BuiltinCx<'_>, naked: bool) -> Result<(Vec<Tok>, AsmLayout), Error> {
     let tokens = cx.toks;
     let range = cx.call;
     let mut input = parser::Input::default();
@@ -32,8 +32,10 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error>
     let mut expressions = Vec::new();
     let mut outputs = Vec::new();
     let mut registers = Vec::new();
-    let mut options = AsmOptions::default();
+    let mut options = AsmOptions { naked, noreturn: naked, ..AsmOptions::default() };
     let mut seen_options = Vec::new();
+    let mut raw = false;
+    let mut att_syntax = false;
     let mut template_count = 0;
     while at < tokens.len() && tokens[at].kind == SyntaxKind::STRING {
         if template_count != 0 {
@@ -91,12 +93,18 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error>
                     return Err((token.range(), "duplicate assembly option".into()));
                 }
                 seen_options.push(token.text);
+                if naked && !matches!(token.text.as_str(), "raw" | "att_syntax") {
+                    return Err((token.range(), "unsupported option for naked assembly".into()));
+                }
                 match token.text.as_str() {
+                    "raw" if naked => raw = true,
+                    "att_syntax" if naked && cfg!(target_arch = "x86_64") => att_syntax = true,
                     "nomem" => options.nomem = true,
                     "readonly" => options.readonly = true,
                     "preserves_flags" => options.preserves_flags = true,
                     "nostack" => options.nostack = true,
                     "pure" => options.pure = true,
+                    "noreturn" => options.noreturn = true,
                     _ => {
                         return Err((
                             token.range(),
@@ -122,19 +130,23 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error>
                     "assembly operands cannot follow options".into(),
                 ));
             }
+            if naked && !matches!(kind, "const" | "sym") {
+                return Err((token.range(), "naked assembly only accepts const and sym operands".into()));
+            }
             if !matches!(
                 kind,
                 "inout" | "inlateout" | "in" | "out" | "lateout" | "const"
-            ) {
+            ) && !(naked && kind == "sym") {
                 return Err((
                     tokens[at].range(),
                     format!("assembly operand `{kind}` is not supported yet"),
                 ));
             }
             at += 1;
-            let register = if kind == "const" {
-                AsmRegister::Const
-            } else {
+            let register = match kind {
+                "const" => AsmRegister::Const,
+                "sym" => AsmRegister::Sym,
+                _ => {
                 if tokens.get(at).is_none_or(|t| t.kind != T!['(']) {
                     return Err((range, "expected `(`".into()));
                 }
@@ -149,14 +161,15 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error>
                         range,
                         "explicit assembly register is not supported on this target yet".into(),
                     ))?;
-                    if registers
-                        .iter()
-                        .any(|register: &AsmRegister| register.fixed() == Some(name))
-                    {
-                        return Err((
-                            range,
-                            "overlapping explicit registers are not supported yet".into(),
-                        ));
+                    if registers.iter().any(|register: &AsmRegister| {
+                        register.fixed() == Some(name)
+                            && !matches!(
+                                (register, kind),
+                                (AsmRegister::InputFixed(_), "lateout")
+                                    | (AsmRegister::LateOutputFixed(_), "in")
+                            )
+                    }) {
+                        return Err((range, "overlapping explicit registers".into()));
                     }
                     AsmRegister::Fixed(name)
                 } else {
@@ -180,7 +193,8 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error>
                 at += 1;
                 match (kind, register) {
                     ("in", AsmRegister::Fixed(name)) => AsmRegister::InputFixed(name),
-                    ("out" | "lateout", AsmRegister::Fixed(name)) => AsmRegister::OutputFixed(name),
+                    ("out", AsmRegister::Fixed(name)) => AsmRegister::OutputFixed(name),
+                    ("lateout", AsmRegister::Fixed(name)) => AsmRegister::LateOutputFixed(name),
                     ("in", AsmRegister::RegByte) => AsmRegister::InputRegByte,
                     ("out" | "lateout", AsmRegister::RegByte) => AsmRegister::OutputRegByte,
                     ("in", AsmRegister::XmmReg) => AsmRegister::InputXmmReg,
@@ -191,11 +205,20 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error>
                     ("out" | "lateout", AsmRegister::Vreg) => AsmRegister::OutputVreg,
                     _ => register,
                 }
+                }
             };
             let n = parser::fragment_len(&input, at, parser::Fragment::Expr)
                 .filter(|&n| n > 0)
                 .ok_or((range, "expected an assembly operand expression".into()))?;
-            expressions.push(tokens[at..at + n].to_vec());
+            let mut expression = tokens[at..at + n].to_vec();
+            if naked && register == AsmRegister::Const {
+                let mut constant = Vec::new();
+                cx.quote("const {", &mut constant);
+                constant.append(&mut expression);
+                cx.quote("}", &mut constant);
+                expression = constant;
+            }
+            expressions.push(expression);
             if register.fixed().is_some() && name.is_some() {
                 return Err((range, "explicit register operands cannot have names".into()));
             }
@@ -247,6 +270,9 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error>
             "assembly options `nomem` and `readonly` are mutually exclusive".into(),
         ));
     }
+    if options.noreturn && registers.iter().any(|register| !register.input_only()) {
+        return Err((range, "assembly with `noreturn` cannot have outputs".into()));
+    }
     if options.pure && !options.nomem && !options.readonly {
         return Err((
             range,
@@ -264,7 +290,17 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>) -> Result<(Vec<Tok>, AsmLayout), Error>
     {
         return Err((range, "`pure` assembly requires an output".into()));
     }
-    let template = template(&text, &names, &registers, range)?;
+    if naked && cfg!(target_arch = "x86_64") && !att_syntax {
+        text = format!(".intel_syntax noprefix\n{text}\n.att_syntax");
+    }
+    let template = if raw {
+        if !registers.is_empty() {
+            return Err((range, "unused assembly operand".into()));
+        }
+        vec![AsmTemplatePiece::Text(Symbol::intern(&text))]
+    } else {
+        template(&text, &names, &registers, range)?
+    };
     let mut tuple = Vec::new();
     cx.quote("(", &mut tuple);
     let mut output_indices = Vec::with_capacity(outputs.len());
@@ -389,6 +425,9 @@ fn template(
             || (key.is_empty() || key.parse::<usize>().is_ok()) && names[index].is_some()
         {
             return Err((range, "invalid assembly operand reference".into()));
+        }
+        if modifier.is_some() && matches!(registers[index], AsmRegister::Const | AsmRegister::Sym) {
+            return Err((range, "modifiers are not allowed on const or sym assembly operands".into()));
         }
         used[index] = true;
         pieces.push(AsmTemplatePiece::Operand {

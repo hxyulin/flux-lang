@@ -30,8 +30,17 @@ impl<T> BinaryHeap<T> {
     pub fn reserve_exact(&mut self, additional: usize) {
         self.data.reserve_exact(additional);
     }
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), crate::collections::TryReserveError> {
+        self.data.try_reserve(additional)
+    }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), crate::collections::TryReserveError> {
+        self.data.try_reserve_exact(additional)
+    }
     pub fn shrink_to_fit(&mut self) {
         self.data.shrink_to_fit();
+    }
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.data.shrink_to(min_capacity);
     }
     pub fn peek(&self) -> Option<&T> {
         self.data.first()
@@ -45,7 +54,7 @@ impl<T> BinaryHeap<T> {
     pub fn into_vec(self) -> Vec<T> {
         self.data
     }
-    pub fn drain(&mut self) -> Drain<'_, T> { self.data.drain(..) }
+    pub fn drain(&mut self) -> Drain<'_, T> { Drain { iter: self.data.drain(..) } }
     pub fn iter(&self) -> Iter<'_, T> {
         Iter {
             inner: self.data.iter(),
@@ -107,6 +116,16 @@ impl<T: Ord> BinaryHeap<T> {
         self.data.append(&mut other.data);
         self.rebuild();
     }
+    /// Keeps only elements accepted by the predicate and restores heap order.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {
+        let mut guard = RebuildOnDrop { heap: self, removed: false };
+        let removed = &mut guard.removed;
+        guard.heap.data.retain(|element| {
+            let keep = keep(element);
+            *removed |= !keep;
+            keep
+        });
+    }
     pub fn into_sorted_vec(mut self) -> Vec<T> {
         let mut end = self.len();
         while end > 1 {
@@ -115,6 +134,19 @@ impl<T: Ord> BinaryHeap<T> {
             self.sift_down(0, end);
         }
         self.data
+    }
+}
+
+struct RebuildOnDrop<'a, T: Ord> {
+    heap: &'a mut BinaryHeap<T>,
+    removed: bool,
+}
+
+impl<T: Ord> Drop for RebuildOnDrop<'_, T> {
+    fn drop(&mut self) {
+        if self.removed {
+            self.heap.rebuild();
+        }
     }
 }
 
@@ -207,6 +239,14 @@ impl<T: Ord> Extend<T> for BinaryHeap<T> {
 pub struct Iter<'a, T> {
     inner: slice::Iter<'a, T>,
 }
+impl<T> Default for Iter<'_, T> {
+    fn default() -> Self { Self { inner: Default::default() } }
+}
+impl<T: core::fmt::Debug> core::fmt::Debug for Iter<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Iter").field(&self.inner.as_slice()).finish()
+    }
+}
 impl<'a, T> Clone for Iter<'a, T> {
     fn clone(&self) -> Self {
         Self {
@@ -234,8 +274,17 @@ impl<T> ExactSizeIterator for Iter<'_, T> {
     }
 }
 impl<T> FusedIterator for Iter<'_, T> {}
+#[derive(Clone)]
 pub struct IntoIter<T> {
     inner: vec::IntoIter<T>,
+}
+impl<T: core::fmt::Debug> core::fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.inner.as_slice()).finish()
+    }
+}
+impl<T> Default for IntoIter<T> {
+    fn default() -> Self { Self { inner: Default::default() } }
 }
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
@@ -274,7 +323,24 @@ impl<'a, T> IntoIterator for &'a BinaryHeap<T> {
     }
 }
 
-pub type Drain<'a,T> = vec::Drain<'a,T>;
+/// An iterator draining all values from a binary heap.
+#[derive(Debug)]
+pub struct Drain<'a, T: 'a> {
+    iter: vec::Drain<'a, T>,
+}
+
+impl<T> Iterator for Drain<'_, T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> { self.iter.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+impl<T> DoubleEndedIterator for Drain<'_, T> {
+    fn next_back(&mut self) -> Option<T> { self.iter.next_back() }
+}
+
+impl<T> ExactSizeIterator for Drain<'_, T> {}
+impl<T> FusedIterator for Drain<'_, T> {}
 impl<T> From<BinaryHeap<T>> for Vec<T> {
     fn from(heap: BinaryHeap<T>) -> Self { heap.into_vec() }
 }

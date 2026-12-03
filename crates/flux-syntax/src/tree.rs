@@ -201,8 +201,12 @@ impl TokenOrigin {
     pub const TYPE_FRAGMENT: u32 = 1 << 31;
     const LEGACY_PATH_FRAGMENT: u32 = 1 << 30;
     const MODERN_PATH_FRAGMENT: u32 = 1 << 29;
+    /// Flag on the synthetic delimiters of a substituted expression.
+    pub const EXPR_FRAGMENT: u32 = 1 << 28;
+    /// Tag on the synthetic delimiters of a substituted statement.
+    pub const STMT_FRAGMENT: u32 = Self::TYPE_FRAGMENT | Self::EXPR_FRAGMENT;
     /// Largest representable source group before the reserved trivia group.
-    pub const MAX_SOURCE_GROUP: u32 = Self::MODERN_PATH_FRAGMENT - 2;
+    pub const MAX_SOURCE_GROUP: u32 = Self::EXPR_FRAGMENT - 2;
     /// Trivia, which do not count for a node's range.
     const TRIVIA: u32 = u32::MAX;
 
@@ -217,7 +221,17 @@ impl TokenOrigin {
 
     /// Whether this origin marks the opening delimiter of a type fragment.
     pub fn is_type_fragment(self) -> bool {
-        self.fragment_flags() & Self::TYPE_FRAGMENT != 0
+        self.fragment_flags() & Self::STMT_FRAGMENT == Self::TYPE_FRAGMENT
+    }
+
+    /// Whether this origin marks a delimiter of an expression fragment.
+    pub fn is_expr_fragment(self) -> bool {
+        self.fragment_flags() & Self::STMT_FRAGMENT == Self::EXPR_FRAGMENT
+    }
+
+    /// Whether this origin marks a delimiter of a statement fragment.
+    pub fn is_stmt_fragment(self) -> bool {
+        self.fragment_flags() & Self::STMT_FRAGMENT == Self::STMT_FRAGMENT
     }
 
     /// The fragment metadata stored beside the source group.

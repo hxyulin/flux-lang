@@ -128,6 +128,8 @@ fn reexports_and_cached_library_ids() {
 fn facade_keeps_library_privacy_and_alloc_opt_in() {
     for source in [
         "use std::intrinsics; fn main() {}",
+        "use std::intrinsics::*; fn main() {}",
+        "use std::intrinsics::size_of; fn main() {}",
         "use std::fmt::flags; fn main() {}",
         "use alloc::vec::Vec; fn main() {}",
         "use std::vec::RawVec; fn main() {}",
@@ -178,6 +180,7 @@ fn implemented_facade_modules_are_admitted() {
         "use std::fs; fn main() {}",
         "use std::sync::atomic::AtomicU64; fn main() {}",
         "use std::num::NonZeroU64; fn main() {}",
+        "use std::intrinsics::{copy, copy_nonoverlapping, transmute, write_bytes}; fn main() {}",
     ] {
         let (_, _, hir) = flux_hir::lower_text("main.rs", source);
         assert!(

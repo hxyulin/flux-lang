@@ -22,7 +22,7 @@ fn production_arc_try_unwrap_host_races_and_unwind() {
     // registration nor the boxed conversion that uses Flux's metadata intrinsic.
     std::fs::write(
         root.join("implementation.rs"),
-        production
+        support::stable_drop_impls(&production)
             .replace("mod box_conversion;", "")
             .replace("#[lang = \"arc\"]", "")
             .replace("core::panicking::abort_now()", "std::process::abort()"),
@@ -33,7 +33,21 @@ extern crate alloc as host_alloc;
 pub use host_alloc::{vec,boxed,string,borrow};
 use std::sync::atomic::{AtomicUsize,Ordering::SeqCst};
 static ALLOCS:AtomicUsize=AtomicUsize::new(0);static DEALLOCS:AtomicUsize=AtomicUsize::new(0);
-pub mod alloc{pub use std::alloc::{Layout,handle_alloc_error};pub unsafe fn alloc(layout:Layout)->*mut u8{super::ALLOCS.fetch_add(1,super::SeqCst);unsafe{std::alloc::alloc(layout)}}pub unsafe fn dealloc(ptr:*mut u8,layout:Layout){super::DEALLOCS.fetch_add(1,super::SeqCst);unsafe{std::alloc::dealloc(ptr,layout)}}}
+pub mod alloc {
+    pub use std::alloc::{Layout, handle_alloc_error};
+    pub unsafe fn alloc(layout: Layout) -> *mut u8 {
+        super::ALLOCS.fetch_add(1, super::SeqCst);
+        unsafe { std::alloc::alloc(layout) }
+    }
+    pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+        super::ALLOCS.fetch_add(1, super::SeqCst);
+        unsafe { std::alloc::alloc_zeroed(layout) }
+    }
+    pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
+        super::DEALLOCS.fetch_add(1, super::SeqCst);
+        unsafe { std::alloc::dealloc(ptr, layout) }
+    }
+}
 mod raw_vec{pub fn capacity_overflow()->!{panic!("capacity overflow")}}
 mod implementation;
 use implementation::Arc;

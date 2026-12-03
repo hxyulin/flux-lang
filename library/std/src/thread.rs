@@ -106,6 +106,8 @@ struct Inner {
 /// A handle to a thread: its identity, name, and parking token.
 #[derive(Clone)]
 pub struct Thread { inner: crate::alloc_crate::sync::Arc<Inner> }
+impl core::panic::RefUnwindSafe for Thread {}
+impl core::panic::UnwindSafe for Thread {}
 impl Thread {
     pub(crate) fn new(name: Option<crate::alloc_crate::string::String>) -> Thread {
         Thread { inner: crate::alloc_crate::sync::Arc::new(Inner {
@@ -231,6 +233,21 @@ impl Builder {
     {
         scoped::spawn_with(self.name, self.stack_size, f)
     }
+    /// Starts a thread whose closure or result may borrow from the caller.
+    ///
+    /// # Safety
+    /// Ensure all borrowed data outlives the worker, including destruction of
+    /// its closure and any result the worker drops. Joining the returned
+    /// handle before the data expires establishes this.
+    pub unsafe fn spawn_unchecked<F, T>(self, f: F) -> crate::io::Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send,
+        T: Send,
+    {
+        // SAFETY: the caller guarantees the lifetime of the borrowed data.
+        unsafe { scoped::spawn_unchecked(self.name, self.stack_size, f) }
+    }
+
     pub fn spawn_scoped<'scope, 'env, F, T>(self, scope: &'scope Scope<'scope, 'env>, f: F) -> crate::io::Result<ScopedJoinHandle<'scope, T>>
     where
         F: FnOnce() -> T + Send + 'scope,

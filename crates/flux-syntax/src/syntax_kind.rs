@@ -147,6 +147,8 @@ pub enum SyntaxKind {
     // Trivia and errors.
     WHITESPACE,
     COMMENT,
+    SHEBANG,
+    FRONTMATTER,
     /// An unknown character as a token, or a span the parser could not
     /// understand as a node.
     ERROR,
@@ -307,7 +309,7 @@ use SyntaxKind::*;
 
 impl SyntaxKind {
     pub fn is_trivia(self) -> bool {
-        matches!(self, WHITESPACE | COMMENT)
+        matches!(self, WHITESPACE | COMMENT | SHEBANG | FRONTMATTER)
     }
 
     pub fn is_keyword(self) -> bool {

@@ -48,7 +48,7 @@ pub fn generate() -> String {
         }
         output.push_str("];\n\n");
         output.push_str(
-            r#"pub(crate) fn FUNCTION(c: char, mask: u8) -> bool {
+            r#"pub(crate) const fn FUNCTION(c: char, mask: u8) -> bool {
     let code = c as u32;
     BOUNDS
     let mut low = 0;

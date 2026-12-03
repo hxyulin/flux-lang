@@ -1,6 +1,12 @@
 //! Projection equality proofs retain each predicate's original input occurrence.
 use super::*;
-pub(super) type ProjectionInputRecipe = (flux_ty::Predicate, Box<[Region]>, TraitRefRegions);
+#[derive(Clone)]
+pub(super) struct ProjectionInputRecipe {
+    pub predicate: flux_ty::Predicate,
+    pub subject: Box<[Region]>,
+    pub traits: TraitRefRegions,
+    pub family: Box<[Region]>,
+}
 
 impl Cx<'_> {
     pub(super) fn callable_output_recipe_present(
@@ -109,11 +115,12 @@ impl Cx<'_> {
         let mut next = 0;
         for (bound_index, written) in written.iter().enumerate() {
             let last = written.path.segments.len().saturating_sub(1);
-            for binding in written
+            for (binding_index, binding) in written
                 .path
                 .args(last)
                 .into_iter()
                 .flat_map(|args| args.bindings.iter())
+                .enumerate()
             {
                 if next == index {
                     if projections
@@ -121,7 +128,17 @@ impl Cx<'_> {
                         .is_some_and(|p| p.alias.name == binding.name)
                         && let Some((predicate, own, rows)) = bounds.get(bound_index)
                     {
-                        return Some((*predicate, Box::from(*own), rows.clone()));
+                        let family = rows
+                            .associated_inputs
+                            .get(binding_index)
+                            .cloned()
+                            .unwrap_or_default();
+                        return Some(ProjectionInputRecipe {
+                            predicate: *predicate,
+                            subject: Box::from(*own),
+                            traits: rows.clone(),
+                            family,
+                        });
                     }
                     self.errors.push(Diagnostic::new(
                         range,
@@ -154,12 +171,28 @@ impl Cx<'_> {
         args: &[Ty],
         arg_vars: &[Vec<Var>],
     ) -> Option<ImplRegionGoal> {
-        let (predicate, own, rows) = recipe;
         // The original bound's subject has already passed ordinary membership.
         // Its written row remains authoritative even when substitution produces
         // an abstract associated subject; do not reselect that subject here.
-        let goal = self.impl_region_goal_with_proof(
-            *predicate, own, rows, lifetimes, args, arg_vars, None, true,
+        // Its argument can still need a projected output such as F::Output.
+        let projection_inputs = recipe
+            .predicate
+            .trait_ref
+            .args
+            .iter()
+            .any(|&arg| arg.subst(args).has_aliases())
+            .then(|| self.caller_region_goals());
+        let goal = self.impl_region_goal_with_inputs(
+            recipe.predicate,
+            &recipe.subject,
+            &recipe.traits,
+            lifetimes,
+            args,
+            arg_vars,
+            None,
+            true,
+            projection_inputs.as_deref(),
+            None,
         )?;
         // The goal's arguments were normalized while building their rows.
         // Compare the alias in that same form, including nested RPITITs.
@@ -209,8 +242,9 @@ impl Cx<'_> {
     ) -> Option<Vec<Vec<Var>>> {
         let caller_constraints = self.constraints.len();
         let mut output = None;
+        let async_call = super::async_fn_trait_kind(self.items, predicate.trait_ref.trait_).is_some();
         for (projection, table) in &self.call_projections {
-            if !self.is_fn_output(projection.alias)
+            if async_call || !self.is_fn_output(projection.alias)
                 || projection.alias.args.first() != Some(&predicate.self_ty)
                 || projection.alias.args.get(1) != predicate.trait_ref.args.first()
             {
@@ -228,10 +262,9 @@ impl Cx<'_> {
             }
             output = Some((*projection, table.clone()));
         }
-        let count = rows
-            .args
+        let count = self_table
             .iter()
-            .flat_map(|row| row.iter())
+            .chain(rows.args.iter().flatten())
             .filter_map(|region| match region {
                 Region::Late(index) => Some(*index as usize + 1),
                 _ => None,
@@ -419,7 +452,7 @@ impl Cx<'_> {
                         let (signature, own) = match source.kind() {
                             TyKind::FnPtr(signature) => (signature, own),
                             TyKind::Dynamic(object) => {
-                                (object.callable_signature()?, own.get(1..)?)
+                                (self.stored_callable_object_signature(object)?, own.get(1..)?)
                             }
                             _ => unreachable!(),
                         };
@@ -545,8 +578,8 @@ mod tests {
         let a = cx.new_universal("'a".into());
         let b = cx.new_universal("'b".into());
         let parameter = |index| Ty::param(index, flux_intern::kw::SelfUpper);
-        let direct = (
-            flux_ty::Predicate {
+        let direct = ProjectionInputRecipe {
+            predicate: flux_ty::Predicate {
                 self_ty: parameter(0),
                 trait_ref: flux_ty::TraitRef {
                     trait_: own,
@@ -554,12 +587,13 @@ mod tests {
                     args: Ty::list(&[parameter(1)]),
                 },
             },
-            Box::default(),
-            TraitRefRegions {
+            subject: Box::default(),
+            traits: TraitRefRegions {
                 args: vec![Box::default()].into(),
                 ..TraitRefRegions::default()
             },
-        );
+            family: Box::default(),
+        };
         let goal = cx
             .projection_input_goal(
                 alias,
@@ -580,8 +614,8 @@ mod tests {
             )
             .is_none()
         );
-        let inherited = (
-            flux_ty::Predicate {
+        let inherited = ProjectionInputRecipe {
+            predicate: flux_ty::Predicate {
                 self_ty: parameter(0),
                 trait_ref: flux_ty::TraitRef {
                     trait_: child,
@@ -589,12 +623,13 @@ mod tests {
                     args: Ty::list(&[parameter(1), parameter(2)]),
                 },
             },
-            Box::default(),
-            TraitRefRegions {
+            subject: Box::default(),
+            traits: TraitRefRegions {
                 args: vec![Box::default(), Box::default()].into(),
                 ..TraitRefRegions::default()
             },
-        );
+            family: Box::default(),
+        };
         let args = [Ty::UNIT, reference, reference];
         let goal = cx
             .projection_input_goal(alias, &inherited, &[], &args, &[vec![], vec![a], vec![a]])

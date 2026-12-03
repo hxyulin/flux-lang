@@ -35,6 +35,42 @@ const FLAGS: u32 = {
     unsafe { flags.value }
 };
 
+// SAFETY: Bytes must have no padding, and BYTES must initialize all its bytes.
+unsafe trait Encoding {
+    type Bytes: 'static;
+    const BYTES: Self::Bytes;
+}
+
+// SAFETY: An array of bytes has no padding.
+unsafe impl Encoding for u32 {
+    type Bytes = [u8; 2];
+    const BYTES: Self::Bytes = *b"hi";
+}
+
+union WireBytes<T: Encoding, const N: usize> {
+    typed: std::mem::ManuallyDrop<T::Bytes>,
+    array: [u8; N],
+}
+
+trait ReadBytes {
+    const DATA: &'static [u8];
+}
+
+impl<T: Encoding, const N: usize> ReadBytes for (T, [(); N]) {
+    const DATA: &'static [u8] = {
+        assert!(N == std::mem::size_of::<T::Bytes>());
+        // SAFETY: The initialized field contains exactly N initialized bytes.
+        unsafe {
+            const {
+                &WireBytes::<T, N> {
+                    typed: std::mem::ManuallyDrop::new(T::BYTES),
+                }
+                .array
+            }
+        }
+    };
+}
+
 fn main() {
     // SAFETY: Both headers initialize `word` with a pointer to `WORD`.
     unsafe {
@@ -45,4 +81,5 @@ fn main() {
     assert_eq!(*WORD_PTR, &raw const WORD);
     assert_eq!(BLOCK.flags, FLAGS);
     println!("{FLAGS}");
+    println!("{:?}", <(u32, [(); 2])>::DATA);
 }

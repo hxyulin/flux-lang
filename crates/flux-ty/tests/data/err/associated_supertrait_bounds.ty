@@ -1,0 +1,6 @@
+struct Missing {}
+struct Entry {}
+struct Wrong {}
+fn main() -> ()
+error 194..201: the trait bound `u8: Output` is not satisfied
+error 347..352: type mismatch resolving `<Entry as Output>::Value == u8`

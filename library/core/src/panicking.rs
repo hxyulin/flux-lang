@@ -3,7 +3,7 @@
 
 use crate::fmt::{Arguments, Debug, Display};
 use crate::option::Option::{self, None, Some};
-use crate::panic::Location;
+use crate::panic::{Location, PanicInfo};
 
 unsafe extern "C" {
     fn abort() -> !;
@@ -25,14 +25,27 @@ pub const fn __panic_unwind_enabled() -> bool { false }
 pub unsafe fn __panic_catch(callback: unsafe extern "C-unwind" fn(*mut u8), data: *mut u8) -> *mut u8 { loop {} }
 
 unsafe extern "C-unwind" {
-    fn __flux_panic_str(data: *const u8, len: usize, location: *const Location<'static>) -> !;
     fn __flux_panic_fmt(args: *const Arguments<'_>, location: *const Location<'static>) -> !;
 }
 
-/// Prints the default panic message without initiating another panic.
+#[unsafe(export_name = "__flux_dispatch_panic")]
+pub(crate) unsafe extern "C-unwind" fn __default_panic_dispatch(info: *const PanicInfo<'_>) -> ! {
+    // SAFETY: panic_fmt retains the arguments and their caller until dispatch returns or unwinds.
+    unsafe {
+        let info = &*info;
+        __flux_panic_fmt(info.arguments(), info.caller())
+    }
+}
+
+/// Prints the default panic message and an optional stack trace.
 #[doc(hidden)]
-pub fn __panic_print(args: Arguments<'_>, location: &Location<'_>, name: &str) {
-    crate::io::print_panic(args, location, name);
+pub fn __panic_print(
+    args: Arguments<'_>,
+    location: &Location<'_>,
+    name: &str,
+    trace: Option<Arguments<'_>>,
+) {
+    crate::io::print_panic(args, location, name, trace);
 }
 
 /// Panics with `message`.
@@ -41,8 +54,7 @@ pub fn __panic_print(args: Arguments<'_>, location: &Location<'_>, name: &str) {
 #[doc(hidden)]
 #[rustc_do_not_const_check]
 pub const fn panic(message: &'static str) -> ! {
-    // SAFETY: the runtime borrows the static bytes only while owning the payload.
-    unsafe { __flux_panic_str(message.as_ptr(), message.len(), Location::caller()) }
+    panic_fmt(Arguments::new_const(&[message]))
 }
 
 /// `panic!("{}", x)`.
@@ -60,8 +72,9 @@ pub const fn panic_display<T: Display>(x: &T) -> ! {
 #[doc(hidden)]
 #[rustc_do_not_const_check]
 pub const fn panic_fmt(args: Arguments<'_>) -> ! {
-    // SAFETY: the runtime formats and owns the payload before unwinding or abort.
-    unsafe { __flux_panic_fmt(&args, Location::caller()) }
+    let info = PanicInfo::new(&args, Location::caller());
+    // SAFETY: the dispatcher only borrows this information while the arguments are live.
+    unsafe { __default_panic_dispatch(&info) }
 }
 
 /// Reports invalid floating-point clamp bounds. Constant evaluation uses the
@@ -126,16 +139,37 @@ pub enum AssertKind {
     Match,
 }
 
+#[track_caller]
+#[doc(hidden)]
+pub fn assert_matches_failed<T: Debug + ?Sized>(
+    value: &T,
+    pattern: &str,
+    args: Option<Arguments<'_>>,
+) -> ! {
+    struct Pattern<'a>(&'a str);
+
+    impl Debug for Pattern<'_> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    assert_failed(AssertKind::Match, value, &Pattern(pattern), args)
+}
+
 /// A failed `assert_eq!` or `assert_ne!`, whose operands must implement
 /// `Debug`.
 #[track_caller]
 #[doc(hidden)]
-pub fn assert_failed<T: Debug, U: Debug>(
+pub fn assert_failed<T: Debug + ?Sized, U: Debug + ?Sized>(
     kind: AssertKind,
     left: &T,
     right: &U,
     args: Option<Arguments<'_>>,
 ) -> ! {
+    // Format the references so the erased formatting arguments are sized.
+    let left = &left;
+    let right = &right;
     let op = match kind {
         AssertKind::Eq => "==",
         AssertKind::Ne => "!=",

@@ -30,6 +30,10 @@ macro_rules! integer {
         assert_eq!(calls,1);
         let before=value.load(Relaxed);
         assert_eq!(value.fetch_update(Release,Relaxed,|_|None),Err(before));
+        assert_eq!(value.try_update(AcqRel,Acquire,|_|Some(7)),Ok(before));
+        assert_eq!(value.try_update(AcqRel,Acquire,|_|None),Err(7));
+        assert_eq!(value.update(AcqRel,Acquire,|old|old+1),7);
+        assert_eq!(value.load(Relaxed),8);
         value.store(3,Relaxed);
         assert_eq!(value.fetch_max(7,Relaxed),3);
         assert_eq!(value.fetch_min(5,Relaxed),7);
@@ -77,6 +81,8 @@ fn main() {
     assert!(flag.fetch_xor(true,Relaxed));
     assert!(!flag.swap(true,Relaxed));
     assert_eq!(flag.fetch_update(SeqCst,Acquire,|_|None),Err(true));
+    assert!(flag.update(SeqCst,Acquire,|old|!old));
+    assert!(!flag.load(Relaxed));
     let mut values=[1u32,2];
     let first=values.as_mut_ptr();
     // SAFETY: both pointers stay within this live array.
@@ -85,6 +91,7 @@ fn main() {
     assert_eq!(pointer.compare_exchange(first,second,SeqCst,Acquire),Ok(first));
     assert_eq!(pointer.compare_exchange(first,core::ptr::null_mut(),Release,Relaxed),Err(second));
     assert_eq!(pointer.fetch_update(AcqRel,Acquire,|_|Some(first)),Ok(second));
+    assert_eq!(pointer.try_update(AcqRel,Acquire,|_|None),Err(first));
     assert_eq!(pointer.swap(second,Acquire),first);
     assert_eq!(unsafe {*pointer.load(Acquire)},2);
     #[repr(C)]struct Neighbors {left:u16,value:AtomicU16,right:u16}

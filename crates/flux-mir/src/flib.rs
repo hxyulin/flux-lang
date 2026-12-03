@@ -961,6 +961,10 @@ impl Encode for Value {
                 field.encode(e)?;
                 allocations::encode_value(value, e)
             }
+            Self::UnionBytes(bytes) => {
+                17u8.encode(e)?;
+                bytes.as_ref().encode(e)
+            }
             Self::Float { bits, ty } => {
                 0u8.encode(e)?;
                 bits.encode(e)?;
@@ -1068,6 +1072,11 @@ impl Encode for Value {
                 14u8.encode(e)?;
                 ty.encode(e)
             }
+            Self::ByteFill { ty, byte } => {
+                16u8.encode(e)?;
+                ty.encode(e)?;
+                byte.encode(e)
+            }
             Self::FramePointer { .. } | Self::LocalRef { .. } => {
                 Err(Error::new("frame-local value cannot be serialized"))
             }
@@ -1125,6 +1134,8 @@ impl Decode for Value {
                     len: Decode::decode(d)?,
                 }),
                 14 => Ok(Self::Uninit(Decode::decode(d)?)),
+                16 => Ok(Self::ByteFill { ty: Decode::decode(d)?, byte: Decode::decode(d)? }),
+                17 => Ok(Self::UnionBytes(Vec::<u8>::decode(d)?.into())),
                 _ => Err(Error::new("invalid MIR metadata tag")),
             }?;
             allocations::decoded_height(&value, d)?;

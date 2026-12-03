@@ -95,6 +95,35 @@ impl<T> Offset<<StreamValue<T> as Stream>::Checkpoint> for StreamValue<T> {
         23
     }
 }
+
+struct WireValue;
+trait Erase {
+    type Repr;
+}
+impl Erase for u32 {
+    type Repr = WireValue;
+}
+impl<'a> Erase for &'a str {
+    type Repr = &'a str;
+}
+impl<'a, T: Erase> Erase for &'a T {
+    type Repr = &'a T::Repr;
+}
+
+trait EncodeVector {
+    fn tag(&self) -> u32;
+}
+impl<T: Erase<Repr = WireValue>> EncodeVector for T {
+    fn tag(&self) -> u32 {
+        1
+    }
+}
+impl EncodeVector for &str {
+    fn tag(&self) -> u32 {
+        2
+    }
+}
+
 fn main() {
     let item: Item = 17u32.into();
     let Item::Value(Value(n)) = item;
@@ -121,5 +150,7 @@ fn main() {
     let checkpoint = Checkpoint(17u8, core::marker::PhantomData::<StreamValue<u8>>);
     assert_eq!(value.offset(&value), 11);
     assert_eq!(value.offset(&checkpoint), 23);
+    assert_eq!(91u32.tag(), 1);
+    assert_eq!("slice".tag(), 2);
     println!("coherence {} {} {}", parser.0, values.0.len(), n);
 }

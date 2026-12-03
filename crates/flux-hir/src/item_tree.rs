@@ -16,7 +16,7 @@ use attributes::{
     target_feature_attr, target_feature_inline,
 };
 pub(crate) use generics::lower_type;
-use generics::{collect_generics, collect_generics_with_drop};
+use generics::{collect_generics, collect_impl_generics};
 pub use imports::Uses;
 pub use sized_dispatch::SizedDispatch;
 
@@ -35,7 +35,7 @@ use crate::macros::{self, MacroDef, MacroId, MacroScope, MacroScopeId, RECURSION
 use crate::source::{FileId, SourceDb, SourceFile};
 
 /// Built-in derives recognized during item collection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Derive {
     Clone,
     Copy,
@@ -49,7 +49,7 @@ pub enum Derive {
 }
 
 impl Derive {
-    fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
         Some(match name {
             "Clone" => Self::Clone,
             "Copy" => Self::Copy,
@@ -166,6 +166,8 @@ pub struct ItemTree {
     pub uses: Uses,
     /// Native libraries requested by literal foreign-block attributes.
     pub native_libraries: Vec<NativeLibrary>,
+    /// Global assembly collected from each source crate.
+    pub global_assembly: Vec<(CrateId, String)>,
     /// What each module's names mean, imports included.
     pub def_map: DefMap,
     /// The associated items of each type's inherent `impl` blocks, by
@@ -217,9 +219,6 @@ pub struct ItemTree {
     span_index: std::sync::OnceLock<SpanIndex>,
     /// Diagnostic files retained by decoded crates, including body-only includes.
     pub(crate) artifact_files: rustc_hash::FxHashMap<CrateId, Vec<FileId>>,
-    /// The file each expansion of a macro call in item position is part
-    /// of, by the file its items are in.
-    pub expansion_files: rustc_hash::FxHashMap<FileId, FileId>,
     /// Exact invocation identities for source-level scope inheritance.
     pub(crate) expansion_sites: rustc_hash::FxHashMap<FileId, (FileId, NodeId)>,
     /// Body expansions retained so collection and lowering share block identities.
@@ -293,6 +292,8 @@ pub struct CrateData {
     pub dependencies: Vec<(Symbol, CrateId)>,
     /// Use core's prelude and omit the implicit std extern/macro preludes.
     pub no_std: bool,
+    /// The executable supplies its own native entry point.
+    pub no_main: bool,
 }
 
 /// Resolution can load metadata through an immutable item-tree query. Cloning
@@ -608,6 +609,24 @@ pub struct WherePredicate {
     pub bound: Bound,
 }
 
+impl TypeRef {
+    /// A projection written as an associated bound on `Self`, possibly nested.
+    pub fn is_associated_bound_on_self(&self) -> bool {
+        let mut ty = self;
+        let mut projected = false;
+        while let TypeRef::Path(path) = ty {
+            match &path.qself {
+                Some(qself) if qself.associated_bound => {
+                    ty = &qself.ty;
+                    projected = true;
+                }
+                _ => return projected && path.as_name() == Some(kw::SelfUpper),
+            }
+        }
+        false
+    }
+}
+
 /// An associated item of an `impl` block's type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssocItem {
@@ -869,7 +888,7 @@ pub struct Function {
     pub target_features: Option<Box<[Symbol]>>,
     /// Declared in an `extern` block, so defined elsewhere (in C).
     pub is_extern: bool,
-    /// An explicit native symbol, from `link_name` or `no_mangle`.
+    /// An explicit native symbol from `link_name`, `no_mangle`, or `export_name`.
     pub link_name: Option<Symbol>,
     /// The section explicitly requested for the function's code.
     pub link_section: Option<Symbol>,
@@ -880,6 +899,8 @@ pub struct Function {
     /// Returns an implicit opaque future; its final opaque declaration owns
     /// the written output type and captures every input lifetime.
     pub is_async: bool,
+    /// Its body consists of one assembly operation and uses the target ABI directly.
+    pub is_naked: bool,
     /// `#[rustc_inherit_overflow_checks]`, which only `core` may write:
     /// arithmetic overflow in it is checked where its caller's would be.
     pub inherits_overflow_checks: bool,
@@ -898,9 +919,9 @@ pub struct Function {
     /// replaces its calls with what it does once their types are known
     /// (`mono::expand_intrinsics`), so its body never runs.
     pub intrinsic: Option<crate::Intrinsic>,
-    /// Core-only legacy calling convention: one const argument at this
-    /// zero-based position in a direct call, omitted from runtime arguments.
-    pub legacy_const_generic: Option<u32>,
+    /// Core-only direct-call positions of const arguments, listed in const
+    /// parameter order. The arguments are omitted from the runtime call.
+    pub legacy_const_generics: Box<[u32]>,
     /// `#[track_caller]`: code generation passes it where it is called
     /// from, which `Location::caller` and its panics report.
     pub track_caller: bool,
@@ -937,7 +958,7 @@ pub struct Function {
     /// The `impl Trait` types of its return type, which
     /// [`TypeRef::Opaque`] names by index: each an opaque type whose
     /// hidden type its body decides.
-    pub opaques: Box<[ImplTraitRef]>,
+    pub opaques: Box<[OpaqueDecl]>,
     /// Made by `#[derive]` on this struct, with a body made for its
     /// fields: `clone`, `eq`, `Eq`'s check, `partial_cmp` or `cmp`.
     /// `Derive::Copy` is a `clone`
@@ -1221,6 +1242,16 @@ impl AssocBinding {
 pub const MISPLACED_BINDING: &str = "associated item constraints are not allowed here";
 
 impl GenericArgs {
+    /// An explicit `<>` supplies no arguments.
+    pub fn is_empty(&self) -> bool {
+        self.lifetimes.is_empty()
+            && self.types.is_empty()
+            && self.bindings.is_empty()
+            && self.bounds.is_empty()
+            && !self.parenthesized
+            && self.bound_lifetimes.is_empty()
+    }
+
     /// Reports each of its bindings: they belong in trait bounds only.
     pub fn reject_bindings(&self, diagnostics: &mut Vec<Diagnostic>) {
         for bound in &self.bounds {
@@ -1424,6 +1455,49 @@ pub struct ImplTraitRef {
     pub name: Symbol,
 }
 
+/// The trait and lifetime predicates of a return-position opaque type.
+#[derive(Debug, Clone)]
+pub struct OpaqueDecl {
+    pub edition: flux_syntax::Edition,
+    pub predicates: Box<[WherePredicate]>,
+    pub type_outlives: Box<[TypeOutlives]>,
+    pub lifetimes: Box<[LifetimeRef]>,
+    pub captures: Option<Box<[UseCapture]>>,
+    pub use_range: TextRange,
+    pub range: TextRange,
+    pub name: Symbol,
+}
+
+impl ImplTraitRef {
+    fn into_opaque(self, diagnostics: &mut Vec<Diagnostic>) -> OpaqueDecl {
+        // The opaque's printed name cannot name a source type parameter.
+        // It denotes the synthetic subject substituted by each use.
+        let ty = TypeRef::Path(Path::single(self.name));
+        let mut predicates = self
+            .bounds
+            .into_vec()
+            .into_iter()
+            .map(|bound| WherePredicate {
+                ty: ty.clone(),
+                ty_range: self.range,
+                bound,
+            })
+            .collect();
+        let mut type_outlives = Vec::new();
+        generics::expand_associated_bounds(&mut predicates, &mut type_outlives, diagnostics);
+        OpaqueDecl {
+            edition: self.edition,
+            predicates: predicates.into(),
+            type_outlives: type_outlives.into(),
+            lifetimes: self.lifetimes,
+            captures: self.captures,
+            use_range: self.use_range,
+            range: self.range,
+            name: self.name,
+        }
+    }
+}
+
 /// `dyn Tr + 'a`, as written.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DynRef {
@@ -1466,6 +1540,8 @@ pub enum ArrayLenKind {
     Bool(bool),
     /// A `char`, a const generic argument.
     Char(char),
+    /// An inferred constant written as `_`.
+    Infer,
     /// Another expression, at this node of this file's tree (a macro
     /// expansion's items are in a file of their own): an anonymous
     /// constant ([`ItemTree::anon_consts`]), unless it was an error
@@ -1497,6 +1573,7 @@ impl std::fmt::Display for ArrayLen {
             ArrayLenKind::Path(path) => write!(f, "{path}"),
             ArrayLenKind::Bool(b) => write!(f, "{b}"),
             ArrayLenKind::Char(c) => write!(f, "{c:?}"),
+            ArrayLenKind::Infer => f.write_str("_"),
             ArrayLenKind::Anon(..) => f.write_str("{const}"),
             ArrayLenKind::Error => f.write_str("<error>"),
         }
@@ -1626,6 +1703,10 @@ impl ItemTree {
         } else {
             "main"
         }
+    }
+
+    pub fn uses_native_entry(&self, krate: CrateId) -> bool {
+        self.crates[krate.0 as usize].no_main && self.entry_function_name(krate) == "main"
     }
 
     /// Whether the compiler library prefix was loaded from trusted metadata.
@@ -1759,6 +1840,13 @@ impl ItemTree {
 
     pub fn is_core(&self, module: ModuleId) -> bool {
         self.crates[self.modules[module].krate.0 as usize].is_core
+    }
+
+    /// Whether the module belongs to an embedded target architecture.
+    pub fn is_core_arch_module(&self, module: ModuleId, arch: &str) -> bool {
+        self.is_core(module)
+            && std::iter::successors(Some(module), |&module| self.modules[module].parent)
+                .any(|module| self.modules[module].name.as_str() == arch)
     }
 
     /// The embedded standard library, identified by its reserved source root.
@@ -1905,10 +1993,12 @@ impl ItemTree {
         }
     }
 
-    /// The file `file` is part of: itself, or for the items of a macro
-    /// call in item position, the call's.
+    /// The file whose coordinates are used by `file`.
     pub fn real_file(&self, file: FileId) -> FileId {
-        self.expansion_files.get(&file).copied().unwrap_or(file)
+        self.files
+            .get(&file)
+            .and_then(|source| source.expansion_of)
+            .unwrap_or(file)
     }
 
     /// Adds or replaces source file `id`.
@@ -2030,7 +2120,9 @@ pub(crate) fn def_start(node: SyntaxNode<'_>) -> u32 {
 /// A false predicate does not suppress validation of the other attributes;
 /// modules and functions also inherit the cfg on their contents.
 pub(crate) fn item_enabled(node: SyntaxNode<'_>, diagnostics: &mut Vec<Diagnostic>) -> bool {
-    item_enabled_with_test_context(node, diagnostics, None)
+    item_enabled_with_test_context(node, diagnostics, None, |attr| {
+        attr_name(attr) == Some("test")
+    })
 }
 
 /// Macro-expanded impl items have a fragment root rather than their impl as
@@ -2039,6 +2131,7 @@ fn item_enabled_with_test_context(
     node: SyntaxNode<'_>,
     diagnostics: &mut Vec<Diagnostic>,
     free_test_function: Option<bool>,
+    is_test: impl Fn(ast::Attr<'_>) -> bool,
 ) -> bool {
     let attrs = crate::cfg::Attrs::new(node.children().filter_map(ast::Attr::cast));
     let mut enabled = attrs.errors.is_empty();
@@ -2074,7 +2167,7 @@ fn item_enabled_with_test_context(
         }
     }
     if enabled {
-        for attr in attrs.iter().filter(|attr| attr_name(*attr) == Some("test")) {
+        for attr in attrs.iter().filter(|attr| is_test(*attr)) {
             let range = attr.syntax().text_range();
             let meta = attr.meta().expect("named attribute");
             if meta.unsafe_token().is_some() {
@@ -2165,7 +2258,7 @@ pub(crate) fn invisible_expr(node: SyntaxNode<'_>) -> Option<ast::Expr<'_>> {
     let paren = ast::ParenExpr::cast(node)?;
     let open = paren.l_paren_token()?;
     let origin = node.tree().token_origin(open.index())?;
-    if origin.range.is_empty() && !origin.is_type_fragment() {
+    if origin.is_expr_fragment() {
         paren.expr()
     } else {
         None
@@ -2798,54 +2891,51 @@ fn derive_attr(
             first.text_range().start(),
             item[path_len - 1].text_range().end(),
         );
-        let name = match item.as_slice() {
-            [only] if single => only.into_token().map_or("", |t| t.text()),
-            _ => {
-                let names = item
-                    .iter()
-                    .filter_map(|e| e.into_token())
-                    .filter(|t| t.kind() == SyntaxKind::IDENT)
-                    .collect::<Vec<_>>();
-                let path = Path {
-                    edition: None,
-                    bare_trait_object: None,
-                    anchor: if first.kind() == SyntaxKind::COLON {
-                        PathAnchor::Global
-                    } else {
-                        PathAnchor::Plain
-                    },
-                    qself: None,
-                    segments: names.iter().map(|t| Symbol::intern(t.text())).collect(),
-                    ranges: names.iter().map(|t| t.text_range()).collect(),
-                    anchor_ranges: Box::default(),
-                    args: Box::default(),
-                };
-                match macros::resolve_predecessor(
-                    items_tree,
-                    module,
-                    &path,
-                    crate::def_map::Ns::Types,
-                ) {
-                    Some(crate::def_map::Resolved::Def(crate::def_map::Def::Trait(id)))
-                        if items_tree.is_core(items_tree.traits[id].loc.module) =>
-                    {
-                        items_tree.traits[id].name.as_str()
-                    }
-                    _ => {
-                        error(range, "cannot find derive macro in this scope".into());
-                        continue;
-                    }
+        let names = item
+            .iter()
+            .filter_map(|e| e.into_token())
+            .filter(|t| t.kind() == SyntaxKind::IDENT)
+            .collect::<Vec<_>>();
+        let path = Path {
+            edition: None,
+            bare_trait_object: None,
+            anchor: if first.kind() == SyntaxKind::COLON {
+                PathAnchor::Global
+            } else {
+                PathAnchor::Plain
+            },
+            qself: None,
+            segments: names.iter().map(|t| Symbol::intern(t.text())).collect(),
+            ranges: names.iter().map(|t| t.text_range()).collect(),
+            anchor_ranges: Box::default(),
+            args: Box::default(),
+        };
+        let resolved = match macros::resolve_predecessor(
+            items_tree,
+            module,
+            &path,
+            crate::def_map::Ns::Macros,
+        ) {
+            Some(crate::def_map::Resolved::Def(crate::def_map::Def::Macro(id))) => {
+                items_tree.macros[id].kind.builtin()
+            }
+            _ => None,
+        };
+        let name = names.last().map_or("", |token| token.text());
+        match resolved {
+            Some(macros::Builtin::DeriveTrait(derive)) => out.push((derive, range)),
+            _ if single => {
+                if let Some(derive) = Derive::named(name) {
+                    out.push((derive, range));
+                } else {
+                    error(
+                        range,
+                        format!("cannot find derive macro `{name}` in this scope"),
+                    );
                 }
             }
-        };
-        let Some(derive) = Derive::named(name) else {
-            error(
-                range,
-                format!("cannot find derive macro `{name}` in this scope"),
-            );
-            continue;
-        };
-        out.push((derive, range));
+            _ => error(range, "cannot find derive macro in this scope".into()),
+        }
     }
 }
 
@@ -2853,35 +2943,33 @@ fn derive_attr(
 /// `None` for any other attribute. Its other options only label spans,
 /// which flux does not show.
 fn on_unimplemented_attr(attr: ast::Attr<'_>) -> Option<Option<Box<str>>> {
-    let path = attr.meta()?.path()?;
+    let meta = attr.meta()?;
+    let path = meta.path()?;
     let qualifier = path.qualifier()?;
     fn name<'t>(p: ast::Path<'t>) -> Option<&'t str> {
         p.segment().and_then(|s| s.name_ref()).map(|n| n.text())
     }
-    if qualifier.qualifier().is_some()
+    if meta.unsafe_token().is_some()
+        || qualifier.qualifier().is_some()
         || name(qualifier) != Some("diagnostic")
         || name(path) != Some("on_unimplemented")
     {
         return None;
     }
-    let text = attr.meta()?.syntax().text();
-    let Some(at) = text.find("message") else {
-        return Some(None);
-    };
-    let rest = text[at + "message".len()..]
-        .trim_start()
-        .strip_prefix('=')?;
-    let rest = rest.trim_start().strip_prefix('"')?;
-    let mut message = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(Some(message.into())),
-            '\\' => message.extend(chars.next()),
-            c => message.push(c),
-        }
-    }
-    Some(None)
+    let tree = meta.token_tree()?;
+    let mut tokens = Vec::new();
+    macros::tt::tokens_of(tree.syntax(), &mut tokens);
+    let message = tokens.windows(3).find_map(|entry| {
+        let [key, eq, value] = entry else { return None };
+        (key.kind == SyntaxKind::IDENT
+            && key.text.as_str() == "message"
+            && eq.kind == T![=]
+            && value.kind == SyntaxKind::STRING)
+            .then(|| crate::literal::unescape_str(value.text.as_str()).ok())
+            .flatten()
+            .map(String::into_boxed_str)
+    });
+    Some(message)
 }
 
 /// `#[lang = "name"]`'s name.
@@ -2895,8 +2983,15 @@ fn lang_attr(attr: ast::Attr<'_>) -> Option<Symbol> {
 }
 
 /// The trait of `impl Tr for S`, which must be a path.
-fn lower_bound_type(ty: ast::Type<'_>, diagnostics: &mut Vec<Diagnostic>) -> Option<Bound> {
+fn lower_bound_type(mut ty: ast::Type<'_>, diagnostics: &mut Vec<Diagnostic>) -> Option<Bound> {
     let range = ty.syntax().text_range();
+    while let ast::Type::ParenType(paren) = ty
+        && let Some(open) = paren.l_paren_token()
+        && let Some(origin) = open.tree().token_origin(open.index())
+        && origin.is_type_fragment()
+    {
+        ty = paren.ty()?;
+    }
     let ast::Type::PathType(path) = ty else {
         diagnostics.push(Diagnostic::new(range, "expected a trait, found type"));
         return None;
@@ -3246,6 +3341,10 @@ enum Nested {
     /// The parameters of `Fn(A) -> B` in a bound.
     FnParam,
     FnRet,
+    /// The direct trait bound of an opaque return type.
+    OpaqueBound,
+    /// A positional or binding input within that bound.
+    OpaqueArgument,
 }
 
 /// Calls `f` on each `impl Trait` in `ty` (not inside them), with where
@@ -3290,9 +3389,14 @@ fn visit_impl_traits(ty: &mut TypeRef, at: Nested, f: &mut dyn FnMut(&mut TypeRe
 /// [`visit_impl_traits`] for the types in `path`.
 fn visit_path_impl_traits(path: &mut Path, at: Nested, f: &mut dyn FnMut(&mut TypeRef, Nested)) {
     if let Some(qself) = &mut path.qself {
-        visit_impl_traits(&mut qself.ty, at, f);
+        let input = if at == Nested::OpaqueBound {
+            Nested::OpaqueArgument
+        } else {
+            at
+        };
+        visit_impl_traits(&mut qself.ty, input, f);
         if let Some(t) = &mut qself.trait_ {
-            visit_path_impl_traits(t, at, f);
+            visit_path_impl_traits(t, input, f);
         }
     }
     for args in path.args.iter_mut().flatten() {
@@ -3306,7 +3410,8 @@ fn visit_generic_impl_traits(
     f: &mut dyn FnMut(&mut TypeRef, Nested),
 ) {
     let (p, r) = match (args.parenthesized, at) {
-        (true, Nested::Site) => (Nested::FnParam, Nested::FnRet),
+        (true, Nested::Site | Nested::OpaqueBound) => (Nested::FnParam, Nested::FnRet),
+        (false, Nested::OpaqueBound) => (Nested::OpaqueArgument, Nested::Site),
         _ => (at, at),
     };
     for t in args.types.iter_mut() {
@@ -3324,7 +3429,7 @@ fn visit_generic_impl_traits(
 /// `site` ("field types").
 fn not_allowed(at: Nested, site: &str) -> String {
     let position = match at {
-        Nested::Site => site,
+        Nested::Site | Nested::OpaqueBound | Nested::OpaqueArgument => site,
         Nested::FnPtrParam => "`fn` pointer parameters",
         Nested::FnPtrRet => "`fn` pointer return types",
         Nested::FnParam => "the parameters of `Fn` trait bounds",
@@ -3397,11 +3502,35 @@ fn report_impl_trait(
 /// bounded by its bounds.
 #[derive(Debug, Default)]
 struct ImplParams {
-    /// The index of the first, among the function's parameters.
+    /// The index of the first synthetic parameter in the item's type scope.
     first: u32,
     params: Vec<GenericParam>,
     predicates: Vec<WherePredicate>,
     type_outlives: Vec<TypeOutlives>,
+    async_parameter: bool,
+    lifetimes: Vec<LifetimeParam>,
+}
+
+impl ImplParams {
+    fn append_to(mut self, generics: &mut Generics, diagnostics: &mut Vec<Diagnostic>) {
+        if self.params.is_empty() {
+            return;
+        }
+        generics::expand_associated_bounds(
+            &mut self.predicates,
+            &mut self.type_outlives,
+            diagnostics,
+        );
+        fn extend<T>(list: &mut Box<[T]>, more: Vec<T>) {
+            let mut all = std::mem::take(list).into_vec();
+            all.extend(more);
+            *list = all.into();
+        }
+        extend(&mut generics.params, self.params);
+        extend(&mut generics.lifetimes, self.lifetimes);
+        extend(&mut generics.predicates, self.predicates);
+        extend(&mut generics.type_outlives, self.type_outlives);
+    }
 }
 
 /// Makes each `impl Trait` in `ty`, a parameter's type, a type
@@ -3409,6 +3538,16 @@ struct ImplParams {
 /// bounds too.
 fn desugar_impl_params(ty: &mut TypeRef, out: &mut ImplParams, diagnostics: &mut Vec<Diagnostic>) {
     visit_impl_traits(ty, Nested::Site, &mut |t, at| {
+        desugar_impl_param(t, at, out, diagnostics)
+    });
+}
+
+fn desugar_bound_impl_params(
+    path: &mut Path,
+    out: &mut ImplParams,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    visit_path_impl_traits(path, Nested::Site, &mut |t, at| {
         desugar_impl_param(t, at, out, diagnostics)
     });
 }
@@ -3444,9 +3583,19 @@ fn desugar_impl_param(
         may_dangle: false,
     });
     for bound in it.bounds.iter_mut() {
+        if out.async_parameter {
+            bind_async_parameter_lifetimes(&mut bound.path, &mut out.lifetimes);
+        }
         visit_path_impl_traits(&mut bound.path, Nested::Site, &mut |t, at| {
             desugar_impl_param(t, at, out, diagnostics)
         });
+    }
+    if out.async_parameter {
+        for lifetime in &mut it.lifetimes {
+            if lifetime.is_anonymous() {
+                *lifetime = async_parameter_lifetime(&mut out.lifetimes, lifetime.range);
+            }
+        }
     }
     let param = TypeRef::ImplParam(index);
     out.predicates
@@ -3464,39 +3613,132 @@ fn desugar_impl_param(
     *ty = param;
 }
 
+fn async_parameter_lifetime(lifetimes: &mut Vec<LifetimeParam>, range: TextRange) -> LifetimeRef {
+    let name = Symbol::intern(&format!("'_async#{}", lifetimes.len()));
+    lifetimes.push(LifetimeParam {
+        may_dangle: false,
+        name,
+        range,
+    });
+    LifetimeRef { name, range }
+}
+
+/// Anonymous regions in an async function's argument-position `impl Trait`
+/// belong to the function and its future. Nested callable signatures keep
+/// their own independent elision rules.
+fn bind_async_parameter_lifetimes(path: &mut Path, lifetimes: &mut Vec<LifetimeParam>) {
+    fn visit(ty: &mut TypeRef, lifetimes: &mut Vec<LifetimeParam>) {
+        match ty {
+            TypeRef::Path(path) => bind_async_parameter_lifetimes(path, lifetimes),
+            TypeRef::Ref {
+                lifetime, amp, pointee, ..
+            } => {
+                if lifetime.is_none_or(|l| l.is_anonymous()) {
+                    let range = lifetime.map_or(*amp, |l| l.range);
+                    *lifetime = Some(async_parameter_lifetime(lifetimes, range));
+                }
+                visit(pointee, lifetimes);
+            }
+            TypeRef::Ptr { pointee, .. }
+            | TypeRef::Array { elem: pointee, .. }
+            | TypeRef::Slice(pointee) => visit(pointee, lifetimes),
+            TypeRef::Tuple(types) => {
+                for ty in types {
+                    visit(ty, lifetimes);
+                }
+            }
+            TypeRef::Dyn(object) => {
+                if let Some(lifetime) = &mut object.lifetime
+                    && lifetime.is_anonymous()
+                {
+                    *lifetime = async_parameter_lifetime(lifetimes, lifetime.range);
+                }
+                for bound in &mut object.bounds {
+                    bind_async_parameter_lifetimes(&mut bound.path, lifetimes);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn arguments(args: &mut GenericArgs, lifetimes: &mut Vec<LifetimeParam>) {
+        if args.parenthesized {
+            return;
+        }
+        for lifetime in &mut args.lifetimes {
+            if lifetime.is_anonymous() {
+                *lifetime = async_parameter_lifetime(lifetimes, lifetime.range);
+            }
+        }
+        for ty in &mut args.types {
+            visit(ty, lifetimes);
+        }
+        for binding in &mut args.bindings {
+            if let Some(args) = &mut binding.args {
+                arguments(args, lifetimes);
+            }
+            visit(&mut binding.ty, lifetimes);
+        }
+    }
+
+    if let Some(qself) = &mut path.qself {
+        visit(&mut qself.ty, lifetimes);
+        if let Some(owner) = &mut qself.trait_ {
+            bind_async_parameter_lifetimes(owner, lifetimes);
+        }
+    }
+    for args in path.args.iter_mut().flatten() {
+        arguments(args, lifetimes);
+    }
+}
+
 /// Makes each `impl Trait` in `ty`, a function's return type, an opaque
 /// type ([`TypeRef::Opaque`]) in `out`.
-fn collect_opaques(
+fn collect_opaques(ty: &mut TypeRef, out: &mut Vec<OpaqueDecl>, diagnostics: &mut Vec<Diagnostic>) {
+    visit_impl_traits(ty, Nested::Site, &mut |t, at| {
+        collect_opaque(t, at, out, diagnostics);
+    });
+}
+
+fn collect_opaque(
     ty: &mut TypeRef,
-    out: &mut Vec<ImplTraitRef>,
+    at: Nested,
+    out: &mut Vec<OpaqueDecl>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    visit_impl_traits(ty, Nested::Site, &mut |t, at| {
-        if at != Nested::Site {
-            report_impl_trait(t, at, ImplTraitSite::NotAllowed(""), diagnostics);
-            return;
-        }
-        let TypeRef::ImplTrait(it) = std::mem::replace(t, TypeRef::Error) else {
-            return;
-        };
-        let mut it = *it;
-        if it.maybe_unsized {
+    if matches!(at, Nested::OpaqueBound | Nested::OpaqueArgument) {
+        if let TypeRef::ImplTrait(decl) = ty {
             diagnostics.push(Diagnostic::new(
-                it.range,
-                "`?Sized` return-position `impl Trait` is not supported yet",
+                decl.range,
+                "nested `impl Trait` is not allowed",
             ));
-            return;
+            *ty = TypeRef::Error;
         }
-        for bound in it.bounds.iter_mut() {
-            reject_impl_trait_in_path(
-                &mut bound.path,
-                ImplTraitSite::Unsupported("nested `impl Trait` types"),
-                diagnostics,
-            );
-        }
-        *t = TypeRef::Opaque(out.len() as u32);
-        out.push(it);
-    });
+        return;
+    }
+    if at != Nested::Site {
+        report_impl_trait(ty, at, ImplTraitSite::NotAllowed(""), diagnostics);
+        return;
+    }
+    let TypeRef::ImplTrait(decl) = std::mem::replace(ty, TypeRef::Error) else {
+        return;
+    };
+    let mut decl = *decl;
+    if decl.maybe_unsized {
+        diagnostics.push(Diagnostic::new(
+            decl.range,
+            "`?Sized` return-position `impl Trait` is not supported yet",
+        ));
+        return;
+    }
+    // An associated output's own capture table precedes its containing opaque.
+    for bound in &mut decl.bounds {
+        visit_path_impl_traits(&mut bound.path, Nested::OpaqueBound, &mut |ty, at| {
+            collect_opaque(ty, at, out, diagnostics);
+        });
+    }
+    *ty = TypeRef::Opaque(out.len() as u32);
+    out.push(decl.into_opaque(diagnostics));
 }
 
 thread_local! {
@@ -3687,6 +3929,7 @@ pub(crate) fn lower_array_len(
             }
             _ => ArrayLenKind::Error,
         },
+        ast::Expr::UnderscoreExpr(_) => ArrayLenKind::Infer,
         ast::Expr::PathExpr(path) => {
             match path.path().and_then(|p| lower_generic_path(p, diagnostics)) {
                 Some(path) => ArrayLenKind::Path(path),
@@ -3713,6 +3956,19 @@ pub(crate) fn lower_const_arg(
         };
     };
     let range = expr.syntax().text_range();
+    if let Some(literal) = negative_const_arg(expr) {
+        let kind = match literal.value().map(|t| crate::literal::parse_int(t.text())) {
+            Some(Ok(crate::Literal::Int { value, suffix })) => {
+                ArrayLenKind::NegLit { value, suffix }
+            }
+            Some(Err(message)) => {
+                diagnostics.push(Diagnostic::new(range, message));
+                ArrayLenKind::Error
+            }
+            _ => ArrayLenKind::Error,
+        };
+        return ArrayLen { kind, range };
+    }
     let kind = match expr {
         _ if is_anon_const(expr) => anon_kind(expr, diagnostics),
         ast::Expr::Literal(literal) => match literal.kind() {
@@ -3735,6 +3991,19 @@ pub(crate) fn lower_const_arg(
         _ => return lower_array_len(Some(expr), whole, diagnostics),
     };
     ArrayLen { kind, range }
+}
+
+fn negative_const_arg(expr: ast::Expr<'_>) -> Option<ast::Literal<'_>> {
+    let ast::Expr::PrefixExpr(prefix) = expr else {
+        return None;
+    };
+    if prefix.op_kind() != Some(ast::UnaryOp::Neg) {
+        return None;
+    }
+    let ast::Expr::Literal(literal) = const_expr_root(prefix.expr()?) else {
+        return None;
+    };
+    (literal.kind() == Some(ast::LiteralKind::Int)).then_some(literal)
 }
 
 /// The expression a constant written as `expr` is: `expr` without
@@ -3768,6 +4037,7 @@ pub(crate) fn const_expr_root(expr: ast::Expr<'_>) -> ast::Expr<'_> {
 /// types need ordinary expression resolution to select associated constants.
 pub(crate) fn is_anon_const(expr: ast::Expr<'_>) -> bool {
     match expr {
+        ast::Expr::UnderscoreExpr(_) => false,
         ast::Expr::Literal(literal) => !matches!(
             literal.kind(),
             Some(ast::LiteralKind::Int | ast::LiteralKind::Bool(_) | ast::LiteralKind::Char)
@@ -4043,10 +4313,9 @@ mod drop_parameter_tests {
         assert!(parsed.errors().is_empty());
         let imp = parsed.root().children().find_map(ast::Impl::cast).unwrap();
         let mut errors = Vec::new();
-        let generics = collect_generics_with_drop(
+        let generics = collect_impl_generics(
             imp.generic_param_list(),
             None,
-            Defaults::No,
             true,
             &mut errors,
         );

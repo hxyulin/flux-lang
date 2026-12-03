@@ -11,6 +11,16 @@ const SIZE: usize = 4;
 const DOUBLE: usize = SIZE * 2;
 const PRIMES: [u32; 5] = [2, 3, 5, 7, 11];
 
+#[allow(unconditional_panic)]
+const fn cast_array(valid: bool) -> [u16; 1] {
+    if !valid {
+        let _ = ([] as [u8; 0])[0];
+    }
+    [300] as [u16; 1]
+}
+
+const CAST_ARRAY: [u16; 1] = cast_array(true);
+
 struct Matrix {
     rows: [[i64; 3]; 3],
     scale: i64,
@@ -114,7 +124,18 @@ fn count_empty(values: &[u8]) -> bool {
     values.is_empty()
 }
 
+#[allow(deprecated)]
+fn array_iterator_constructor() {
+    let mut parts = core::array::IntoIter::new([String::from("start"), String::from("end")]);
+    assert_eq!(parts.next_back().unwrap(), "end");
+    assert_eq!(parts.next().unwrap(), "start");
+    assert_eq!(parts.next(), None);
+    assert_eq!(core::array::IntoIter::<u8, 0>::new([]).len(), 0);
+}
+
 fn main() {
+    array_iterator_constructor();
+    assert_eq!(CAST_ARRAY, [300]);
     let a = [1, 2, 3, 4];
     let total = sum(&a);
     unsafe { printf(c"sum %d len %d\n".as_ptr(), total, a.len() as i32) };

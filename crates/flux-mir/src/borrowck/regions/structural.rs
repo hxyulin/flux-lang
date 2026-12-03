@@ -50,10 +50,7 @@ impl Cx<'_> {
             && goal.lifetimes.is_empty()
             && goal.bound.is_empty()
             && goal.vars.iter().all(Vec::is_empty)
-            && self.saved_auto_trait_rows_independent(goal.predicate, &mut FxHashSet::default(), 0)
-            && !self.requires_lifetime_proof(goal.predicate, &mut FxHashSet::default(), 0)
-            && flux_solve::traits::RigidSolver::new(self.items, self.sigs, &[], &[], &[])
-                .holds(goal.predicate, &mut Vec::new())
+            && self.prove_auto_trait_without_rows(goal.predicate, &[])
         {
             return Some(true);
         }
@@ -97,19 +94,29 @@ impl Cx<'_> {
             if offset != row.len() {
                 return None;
             }
-            // Type arguments provide their complete existing rows. Written
-            // hidden lifetimes need a separate recipe and cannot be guessed.
-            let output =
-                self.instantiate_sig(hidden, &[], &mut |_| None, opaque.args, &arguments)?;
             let actual = hidden.subst(opaque.args);
-            if requirements.len() != 1
-                || requirements[0].self_ty != actual
-                || output.len() != self.slots(actual) as usize
-            {
+            let [requirement] = requirements else {
+                return None;
+            };
+            if requirement.self_ty != actual {
+                return None;
+            }
+            // Type arguments provide their own rows. If captured lifetimes
+            // need a hidden placement recipe, prove only structural bounds
+            // whose result is independent of that placement.
+            let Some(output) =
+                self.instantiate_sig(hidden, &[], &mut |_| None, opaque.args, &arguments)
+            else {
+                let predicates: Vec<_> = env.iter().map(|goal| goal.predicate).collect();
+                return self
+                    .prove_auto_trait_without_rows(*requirement, &predicates)
+                    .then(Vec::new);
+            };
+            if output.len() != self.slots(actual) as usize {
                 return None;
             }
             return Some(vec![ImplRegionGoal {
-                predicate: requirements[0],
+                predicate: *requirement,
                 vars: vec![output],
                 lifetimes: Vec::new(),
                 bound: Vec::new(),
@@ -144,20 +151,7 @@ impl Cx<'_> {
                 let predicates: Vec<_> = env.iter().map(|goal| goal.predicate).collect();
                 for (&template, requirement) in stored.iter().zip(requirements) {
                     if requirement.self_ty != template.subst(parts.parent)
-                        || !self.saved_auto_trait_rows_independent(
-                            *requirement,
-                            &mut FxHashSet::default(),
-                            0,
-                        )
-                        || self.requires_lifetime_proof(*requirement, &mut FxHashSet::default(), 0)
-                        || !flux_solve::traits::RigidSolver::new(
-                            self.items,
-                            self.sigs,
-                            &predicates,
-                            self.normalization.projections(),
-                            &self.unsized_params,
-                        )
-                        .holds(*requirement, &mut Vec::new())
+                        || !self.prove_auto_trait_without_rows(*requirement, &predicates)
                     {
                         // Saved types have no signature occurrence rows. Only
                         // region-independent proofs can use their type witness.
@@ -234,10 +228,26 @@ impl Cx<'_> {
         self.auto_component_goals(requirements, &components, &rows, env, depth)
     }
 
-    /// A saved-state witness records types, not the local occurrence rows.
-    /// Structural decomposition can discard a reference's own lifetime, but
-    /// selected impl headers may constrain it even without explicit bounds.
-    fn saved_auto_trait_rows_independent(
+    fn prove_auto_trait_without_rows(
+        &mut self,
+        goal: flux_ty::Predicate,
+        predicates: &[flux_ty::Predicate],
+    ) -> bool {
+        self.auto_trait_rows_independent(goal, &mut FxHashSet::default(), 0)
+            && !self.requires_lifetime_proof(goal, &mut FxHashSet::default(), 0)
+            && flux_solve::traits::RigidSolver::new(
+                self.items,
+                self.sigs,
+                predicates,
+                self.normalization.projections(),
+                &self.unsized_params,
+            )
+            .holds(goal, &mut Vec::new())
+    }
+
+    /// Structural decomposition can discard a reference's own lifetime.
+    /// Selected impl headers can constrain it even without explicit bounds.
+    fn auto_trait_rows_independent(
         &mut self,
         goal: flux_ty::Predicate,
         seen: &mut FxHashSet<flux_ty::Predicate>,
@@ -249,10 +259,36 @@ impl Cx<'_> {
         if !seen.insert(goal) {
             return true;
         }
+        let opaque = match goal.self_ty.kind() {
+            TyKind::Opaque(opaque) => Some(opaque),
+            TyKind::Alias(alias)
+                if !flux_ty::regions::has_declared_projection_inputs(alias)
+                    && alias.args.len() == 1 =>
+            {
+                match alias.self_ty().kind() {
+                    TyKind::Opaque(opaque) => Some(opaque),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(opaque) = opaque
+            && goal.trait_ref.args.is_empty()
+            && self.items.traits[goal.trait_ref.trait_]
+                .lang
+                .is_some_and(|lang| matches!(lang.as_str(), "send" | "sync"))
+            && self.opaque_bound_metadata(opaque)
+            && flux_solve::traits::alias_bounds(self.sigs, &[], goal.self_ty).contains(&goal)
+        {
+            // A written opaque bound covers every occurrence of the opaque or
+            // its ordinary associated output. Explicit projection inputs would
+            // require occurrence rows to identify the same output.
+            return true;
+        }
         if let Some(requirements) = self.structural_requirements(goal) {
-            return requirements.into_iter().all(|requirement| {
-                self.saved_auto_trait_rows_independent(requirement, seen, depth + 1)
-            });
+            return requirements
+                .into_iter()
+                .all(|requirement| self.auto_trait_rows_independent(requirement, seen, depth + 1));
         }
         if self.slots(goal.self_ty) == 0 {
             return true;
@@ -272,19 +308,80 @@ impl Cx<'_> {
             // Its membership does not depend on the object's lifetime slot.
             return flux_solve::traits::dyn_bounds(self.sigs, goal.self_ty, object).contains(&goal);
         }
-        // A forwarding impl such as `Box<T>: Send where T: Send` can
-        // carry regions through T without inspecting or relating any of
-        // them. Check the original header and recurse on each prerequisite.
-        let Some((imp, arguments)) = self.matching_impl(goal) else {
+        // A forwarding impl can carry regions through a type parameter.
+        // A position with its own unrestricted lifetime parameter can
+        // also accept any row. Check every prerequisite independently.
+        if let Some((imp, arguments)) = self.matching_impl(goal) {
+            return self.impl_rows_independent(imp, &arguments, seen, depth);
+        }
+        let TyKind::Alias(alias) = goal.self_ty.kind() else {
             return false;
         };
+        flux_solve::traits::is_auto_trait(self.items, goal.trait_ref.trait_)
+            && self
+                .projection_output_without_rows(alias, seen, depth + 1)
+                .is_some_and(|self_ty| {
+                    self.auto_trait_rows_independent(
+                        flux_ty::Predicate { self_ty, ..goal },
+                        seen,
+                        depth + 1,
+                    )
+                })
+    }
+
+    /// The output type of a saved projection is available without rows when
+    /// its impl selection works for any placement of the input regions.
+    fn projection_output_without_rows(
+        &mut self,
+        alias: flux_ty::AliasTy,
+        seen: &mut FxHashSet<flux_ty::Predicate>,
+        depth: u32,
+    ) -> Option<Ty> {
+        let trait_regions = self.sigs.regions.traits.get(alias.trait_)?;
+        let declaration = self.sigs.traits.get(alias.trait_)?;
+        if flux_ty::regions::has_declared_projection_inputs(alias)
+            || alias.args.iter().any(|ty| ty.has_aliases())
+            || !trait_regions.names.is_empty()
+            || !trait_regions.outlives.is_empty()
+            || trait_regions
+                .families
+                .iter()
+                .any(|(name, family)| *name == alias.name && !family.outlives.is_empty())
+            || declaration.families.iter().any(|(name, family)| {
+                *name == alias.name
+                    && (!family.predicates.is_empty() || !family.projections.is_empty())
+            })
+        {
+            return None;
+        }
+        let (imp, arguments) = self.matching_impl(flux_solve::traits::alias_predicate(alias))?;
+        let regions = self.sigs.regions.impls.get(imp)?;
+        if regions
+            .type_selections
+            .iter()
+            .any(|(name, selections)| *name == alias.name && !selections.is_empty())
+            || regions.families.iter().any(|(name, family)| {
+                *name == alias.name
+                    && (!family.outlives.is_empty() || !family.selections.is_empty())
+            })
+            || !self.impl_rows_independent(imp, &arguments, seen, depth)
+        {
+            return None;
+        }
+        flux_solve::traits::instantiate_impl_type(self.sigs, imp, alias, &arguments)
+    }
+
+    fn impl_rows_independent(
+        &mut self,
+        imp: flux_hir::ImplId,
+        arguments: &[Ty],
+        seen: &mut FxHashSet<flux_ty::Predicate>,
+        depth: u32,
+    ) -> bool {
         let Some(regions) = self.sigs.regions.impls.get(imp) else {
             return false;
         };
-        regions.names.is_empty()
-            && regions.self_ty.is_empty()
-            && regions.trait_lifetimes.is_empty()
-            && regions.trait_args.iter().all(|row| row.is_empty())
+        header_patterns::independent_header_regions(regions)
             && regions.header_selections.iter().all(|row| row.is_empty())
             && regions.bounds.is_empty()
             && regions.projection_bounds.is_empty()
@@ -301,11 +398,7 @@ impl Cx<'_> {
                 .is_none_or(|p| p.is_empty())
             && self.sigs.impl_predicates.get(imp).is_none_or(|predicates| {
                 predicates.iter().all(|&predicate| {
-                    self.saved_auto_trait_rows_independent(
-                        predicate.subst(&arguments),
-                        seen,
-                        depth + 1,
-                    )
+                    self.auto_trait_rows_independent(predicate.subst(arguments), seen, depth + 1)
                 })
             })
     }
@@ -371,10 +464,13 @@ impl Cx<'_> {
                 Outlives::Type(ty, end) => {
                     let end = map(end)?;
                     let rows = self.instantiate_sig(ty, &[], &mut { map }, &args, &goal.vars)?;
-                    for var in rows {
-                        self.outlives(var, end, Category::Boring, TextRange::default());
-                    }
-                    self.type_outlives(self.normalize(ty.subst(&args)), end, TextRange::default());
+                    self.stored_type_outlives(
+                        self.normalize(ty.subst(&args)),
+                        &rows,
+                        end,
+                        Category::Boring,
+                        TextRange::default(),
+                    );
                 }
             }
         }

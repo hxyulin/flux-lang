@@ -12,13 +12,16 @@
 
 use rustc_hash::FxHashMap;
 
-use flux_hir::Diagnostic;
-use flux_syntax::TextRange;
-
 use crate::eval::{Value, binary, sign_extend, truncate};
 use crate::{
-    BasicBlock, BinOp, Body, Constant, Local, Operand, Rvalue, StatementKind, TerminatorKind, UnOp,
+    AssertMessage, BasicBlock, BinOp, Body, Constant, Local, Operand, Rvalue, StatementKind,
+    TerminatorKind, UnOp,
 };
+use flux_hir::Diagnostic;
+
+const ARITHMETIC_OVERFLOW: &str = "arithmetic_overflow";
+const UNCONDITIONAL_PANIC: &str = "unconditional_panic";
+pub(crate) const NAMES: &[&str] = &[ARITHMETIC_OVERFLOW, UNCONDITIONAL_PANIC];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -30,18 +33,18 @@ enum Mode {
     Never,
 }
 
-/// The lints' errors in `body`. `consts` are the constants' values.
-pub fn check(
+/// Emit each lint violation before applying its source scope's lint level.
+pub(crate) fn check(
     body: &Body,
     sigs: &flux_ty::Signatures,
     consts: &crate::eval::ConstValues,
-) -> Vec<Diagnostic> {
+    mut emit: impl FnMut(&'static str, Diagnostic),
+) {
     if body.in_core {
-        return Vec::new();
+        return;
     }
     let modes = modes(body);
     let mut known: FxHashMap<Local, Value> = FxHashMap::default();
-    let mut diagnostics = Vec::new();
     // Blocks a known condition rules out are not checked, as in rustc:
     // `if false { 255u8 + 1 }` compiles.
     let mut reachable = vec![false; body.blocks.len()];
@@ -56,15 +59,12 @@ pub fn check(
             let StatementKind::Assign(dest, rvalue) = &statement.kind else {
                 continue;
             };
-            let value = evaluate(
-                body,
-                sigs,
-                rvalue,
-                &known,
-                consts,
-                statement.range,
-                &mut diagnostics,
-            );
+            let value = evaluate(body, sigs, rvalue, &known, consts, || {
+                emit(
+                    ARITHMETIC_OVERFLOW,
+                    Diagnostic::new(statement.range, "this arithmetic operation will overflow"),
+                );
+            });
             if !dest.projection.is_empty() {
                 continue;
             }
@@ -115,14 +115,27 @@ pub fn check(
             }
         }
         match &data.terminator.kind {
-            TerminatorKind::Assert { cond, expected, .. } => {
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                msg,
+                ..
+            } => {
                 if let Some(Value::Bool(value)) = operand(cond, &known, consts)
                     && value != *expected
                 {
-                    diagnostics.push(Diagnostic::new(
-                        data.terminator.range,
-                        "this operation will panic at runtime",
-                    ));
+                    let name = match msg {
+                        AssertMessage::DivisionOverflow(..)
+                        | AssertMessage::RemainderOverflow(..) => ARITHMETIC_OVERFLOW,
+                        _ => UNCONDITIONAL_PANIC,
+                    };
+                    emit(
+                        name,
+                        Diagnostic::new(
+                            data.terminator.range,
+                            "this operation will panic at runtime",
+                        ),
+                    );
                 }
             }
             TerminatorKind::Call { dest, .. } | TerminatorKind::CallIndirect { dest, .. } => {
@@ -136,7 +149,6 @@ pub fn check(
             }
         }
     }
-    diagnostics
 }
 
 /// How far each local's known value may be propagated.
@@ -223,11 +235,13 @@ fn operand(
                 Some(value.clone())
             }
             Value::Uninit(_)
+            | Value::ByteFill { .. }
             | Value::Function(_)
             | Value::DynPointer { .. }
             | Value::Aggregate(_)
             | Value::Variant { .. }
             | Value::Union { .. }
+            | Value::UnionBytes(_)
             | Value::Static(_)
             | Value::StaticPart { .. }
             | Value::Ref(_)
@@ -260,15 +274,8 @@ fn evaluate(
     rvalue: &Rvalue,
     known: &FxHashMap<Local, Value>,
     consts: &crate::eval::ConstValues,
-    range: TextRange,
-    diagnostics: &mut Vec<Diagnostic>,
+    mut overflow: impl FnMut(),
 ) -> Option<Value> {
-    let overflow = |diagnostics: &mut Vec<Diagnostic>| {
-        diagnostics.push(Diagnostic::new(
-            range,
-            "this arithmetic operation will overflow",
-        ));
-    };
     match rvalue {
         Rvalue::Use(op) => operand(op, known, consts),
         Rvalue::BinaryOp(op @ (BinOp::Shl | BinOp::Shr), l, r) => {
@@ -278,7 +285,7 @@ fn evaluate(
             if let Value::Int { bits, ty } = amount
                 && (sign_extend(bits, ty) < 0 || sign_extend(bits, ty) >= i128::from(width))
             {
-                overflow(diagnostics);
+                overflow();
                 return None;
             }
             binary(*op, &operand(l, known, consts)?, &amount).ok()
@@ -290,7 +297,7 @@ fn evaluate(
                 // Division is checked by an assertion before it.
                 Err(_) if matches!(op, BinOp::Div | BinOp::Rem) => None,
                 Err(_) => {
-                    overflow(diagnostics);
+                    overflow();
                     None
                 }
             }
@@ -303,7 +310,7 @@ fn evaluate(
             }),
             (UnOp::Neg, Value::Int { bits, ty }) => {
                 if ty.is_signed() && bits == 1u128 << (ty.bits() - 1) {
-                    overflow(diagnostics);
+                    overflow();
                     return None;
                 }
                 Some(Value::Int {
@@ -323,11 +330,13 @@ fn evaluate(
                 Value::Int { bits, ty } => sign_extend(bits, ty) as u128,
                 Value::Bool(b) => u128::from(b),
                 Value::Uninit(_)
+                | Value::ByteFill { .. }
                 | Value::Function(_)
                 | Value::DynPointer { .. }
                 | Value::Aggregate(_)
                 | Value::Variant { .. }
                 | Value::Union { .. }
+                | Value::UnionBytes(_)
                 | Value::Static(_)
                 | Value::StaticPart { .. }
                 | Value::Ref(_)

@@ -68,7 +68,7 @@ fn ordinary_helper_unwind_ownership() {
     let source = std::fs::read_to_string(repo.join("library/alloc/src/boxed.rs")).unwrap();
     let start = source.find("fn __boxed_last_sized").unwrap();
     let end = source[start..]
-        .find("impl<I: Iterator + ?Sized> Iterator for Box<I>")
+        .find("impl<I: Iterator + ?Sized, A: Allocator> Iterator for Box<I, A>")
         .unwrap()
         + start;
     let driver = root.join("host.rs");

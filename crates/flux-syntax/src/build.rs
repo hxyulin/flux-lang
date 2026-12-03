@@ -280,7 +280,7 @@ mod tests {
             crate::Edition::E2021,
             crate::Edition::E2024,
         ] {
-            let lexed = LexedStr::with_edition(source, edition);
+            let lexed = LexedStr::for_source(source, edition);
             let input = crate::parser::Input::from_lexed(&lexed);
             let (tree, errors) = build_tree(lexed, crate::parser::parse_source_file(&input));
             let owned = crate::parse_source_text_with_edition(source.into(), edition);

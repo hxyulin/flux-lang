@@ -82,7 +82,14 @@ fn once_cell_panic_keeps_valid_storage() {
         .join(format!("../../out/backend-std/host-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let cell = include_str!("../../../library/core/src/cell.rs");
-    let implementation = &cell[cell.find("/// A value initialized at most once").unwrap()..];
+    let start = cell.find("/// A value initialized at most once").unwrap();
+    let end = cell.find("\nenum LazyState").unwrap();
+    // The host test exercises initialization and unwind cleanup. The embedded
+    // implementation uses a compiler-only attribute for const destruction.
+    let implementation = cell[start..end].replace(
+        "    #[rustc_allow_const_fn_unstable(const_precise_live_drops)]\n    pub const fn into_inner",
+        "    pub fn into_inner",
+    );
     let driver = r#"
 use std::cell::UnsafeCell;
 use std::fmt::{self,Debug,Formatter};

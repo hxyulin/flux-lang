@@ -11,6 +11,8 @@ use super::{
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TypeScope<'a> {
     pub self_ty: Option<Ty>,
+    /// The synthetic subject of an opaque's return bounds.
+    pub opaque_self: Option<Ty>,
     /// The written impl header provides the inputs of bare `Self::Assoc`.
     pub self_impl: Option<flux_hir::ImplId>,
     pub generics: &'a [Symbol],
@@ -25,9 +27,13 @@ pub struct TypeScope<'a> {
     /// Function-pointer binders do not yet retain inherited projection regions.
     pub in_fn_pointer: bool,
     pub in_trait_bound: bool,
+    /// Associated output contracts can retain named equality inputs.
+    pub in_associated_output_bound: bool,
     /// The bounds in scope, with what they imply: where `T::Out` finds
     /// its trait.
     pub bounds: &'a [Predicate],
+    /// Named region predicates in the declaration introducing these bounds.
+    pub lifetime_bounds: &'a [flux_hir::OutlivesPredicate],
     /// In a trait's `impl` block, its trait: `Self::Out` is its type.
     pub self_trait: Option<TraitRef>,
     /// Resolved supertrait edges for inherited `Self::Out` in an impl.
@@ -134,7 +140,9 @@ impl TypeScope<'_> {
             let tail = flux_ty_ir::metadata::tail(self.struct_fields, ty, |id| {
                 items.structs[id].is_enum()
             });
-            if matches!(tail.kind(), TyKind::Alias(_)) && !tail.has_params() {
+            // Local impls are resolved after struct fields, including impls
+            // of imported traits. Recheck the projected size with those impls.
+            if matches!(tail.kind(), TyKind::Alias(_)) {
                 return false;
             }
         }
@@ -151,6 +159,11 @@ impl TypeScope<'_> {
 
     /// The generic parameter called `name`, if one is in scope.
     pub fn param(&self, name: Symbol) -> Option<Ty> {
+        if let Some(ty) = self.opaque_self
+            && matches!(ty.kind(), TyKind::Param(p) if p.name == name)
+        {
+            return Some(ty);
+        }
         let index = self.generics.iter().rposition(|&n| n == name)?;
         Some(Ty::param(index as u32, name))
     }
@@ -770,7 +783,7 @@ pub fn resolve_type(
             // Generic arguments are only for the type itself, not the
             // modules before it.
             for i in 0..last {
-                if let Some(args) = path.args(i) {
+                if let Some(args) = path.args(i).filter(|args| !args.is_empty()) {
                     let name = path.segments[i];
                     errors.push((
                         args.ranges.first().copied().unwrap_or(args.range),
@@ -781,7 +794,7 @@ pub fn resolve_type(
             let args = path.args(last);
             // Arguments to something that takes none.
             let no_args = |errors: &mut Vec<(TextRange, String)>, what: String| {
-                if let Some(args) = args {
+                if let Some(args) = args.filter(|args| !args.is_empty()) {
                     errors.push((
                         args.ranges.first().copied().unwrap_or(args.range),
                         format!("type arguments are not allowed on {what}"),
@@ -810,7 +823,7 @@ pub fn resolve_type(
                 && path.segments.len() > 1
                 && first.is_some_and(|f| scope.param(f).is_some() || f == kw::SelfUpper);
             if path.qself.is_some() || relative {
-                return assoc_type(items, module, path, scope, range, errors);
+                return assoc_type(items, module, path, scope, range, errors, false);
             }
             let resolved = match items.resolve(module, path, Ns::Types) {
                 Err(e @ ResolveError::Private { .. }) => {
@@ -992,6 +1005,7 @@ pub fn resolve_type(
                 fn_regions::Scope {
                     module,
                     self_impl: scope.self_impl,
+                    defaults: scope.defaults,
                 },
                 bound_lifetimes,
                 written,
@@ -1128,7 +1142,7 @@ pub fn const_value(
         match items.lint_level_at(module, file, range, "overflowing_literals") {
             flux_hir::LintLevel::Allow => false,
             flux_hir::LintLevel::Expect => {
-                items.fulfill_overflow_expectation_at(module, file, range);
+                items.fulfill_lint_expectation_at(module, file, range, "overflowing_literals");
                 false
             }
             flux_hir::LintLevel::Warn => {
@@ -1147,6 +1161,18 @@ pub fn const_value(
     };
     let konst = match &len.kind {
         flux_hir::ArrayLenKind::Error => return None,
+        flux_hir::ArrayLenKind::Infer => {
+            if let Some(items) = scope.signature_of {
+                errors.push((
+                    range,
+                    format!(
+                        "the placeholder `_` is not allowed within types on item signatures for {items}"
+                    ),
+                ));
+                return None;
+            }
+            return Some(Ty::infer(ty::InferVar::PLACEHOLDER));
+        }
         flux_hir::ArrayLenKind::Const(konst) => *konst,
         flux_hir::ArrayLenKind::NegLit {
             value: magnitude,
@@ -1315,15 +1341,16 @@ fn assoc_type(
     scope: TypeScope<'_>,
     range: TextRange,
     errors: &mut Vec<(TextRange, String)>,
+    infer_lifetimes: bool,
 ) -> Ty {
-    let base = assoc_type_base(items, module, path, scope, range, errors);
-    let TyKind::Alias(alias) = base.kind() else {
-        return base;
+    let Some((alias, selected)) = assoc_type_base(items, module, path, scope, range, errors) else {
+        return Ty::ERROR;
     };
     if scope.in_fn_pointer
         && path.qself.is_none()
-        && regions::has_projection_inputs(items, alias)
-        && fn_regions::projection_impl(items, scope.self_impl, path, alias).is_none()
+        && let TyKind::Alias(projection) = selected.unwrap_or_else(|| Ty::alias(alias)).kind()
+        && regions::has_projection_inputs(items, projection)
+        && fn_regions::projection_impl(items, scope.self_impl, path, projection).is_none()
     {
         errors.push((
             range,
@@ -1340,13 +1367,15 @@ fn assoc_type(
         scope,
         path.range(index, range),
         errors,
+        infer_lifetimes,
     )
-    .map(Ty::alias)
+    .map(|alias| selected.unwrap_or_else(|| Ty::alias(alias)))
     .unwrap_or(Ty::ERROR)
 }
 
 /// The family's own argument list, shared by projection paths and equality
 /// bindings. Trait membership remains exclusively in `alias.args`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_family_arguments(
     items: &ItemTree,
     module: ModuleId,
@@ -1355,6 +1384,7 @@ pub(crate) fn resolve_family_arguments(
     scope: TypeScope<'_>,
     at: TextRange,
     errors: &mut Vec<(TextRange, String)>,
+    infer_lifetimes: bool,
 ) -> Option<crate::AliasTy> {
     let Some(declaration) = items.traits[alias.trait_]
         .types
@@ -1371,7 +1401,7 @@ pub(crate) fn resolve_family_arguments(
     }
     let lifetimes = declaration.generics.lifetimes.len();
     let given_lifetimes = written.map_or(0, |args| args.lifetimes.len());
-    if given_lifetimes != lifetimes {
+    if given_lifetimes != lifetimes && !(infer_lifetimes && given_lifetimes == 0) {
         errors.push((
             written.map_or(at, |args| args.range),
             format!("expected {lifetimes} lifetime arguments, found {given_lifetimes}"),
@@ -1416,7 +1446,7 @@ fn assoc_type_base(
     scope: TypeScope<'_>,
     range: TextRange,
     errors: &mut Vec<(TextRange, String)>,
-) -> Ty {
+) -> Option<(crate::AliasTy, Option<Ty>)> {
     let (self_ty, trait_path, name_index) = match &path.qself {
         Some(qself) => {
             let ty = resolve_type(items, module, &qself.ty, scope, qself.ty_range, errors);
@@ -1438,13 +1468,21 @@ fn assoc_type_base(
             range,
             "associated types of associated types are not supported yet".into(),
         ));
-        return Ty::ERROR;
+        return None;
     }
     if self_ty == Ty::ERROR {
-        return Ty::ERROR;
+        return None;
     }
     let name = path.segments[name_index];
     let at = path.range(name_index, range);
+    // A selected value can itself be a projection into another family. The
+    // arguments written here still belong to the original associated type.
+    let resolved = |trait_ref, value| {
+        Some((
+            flux_solve::traits::alias_of(items, trait_ref, self_ty, name),
+            value,
+        ))
+    };
     let has_type = |t: flux_hir::TraitId| items.traits[t].types.iter().any(|ty| ty.name == name);
     let captures_inputs = |t: flux_hir::TraitId| {
         !items.traits[t].generics.lifetimes.is_empty()
@@ -1463,11 +1501,8 @@ fn assoc_type_base(
             path: trait_path.clone(),
             range: qrange,
         };
-        let Some((mut trait_ref, _)) =
-            traits::resolve_bound(items, module, &bound, self_ty, scope, errors)
-        else {
-            return Ty::ERROR;
-        };
+        let (mut trait_ref, _) =
+            traits::resolve_bound(items, module, &bound, self_ty, scope, errors)?;
         if !has_type(trait_ref.trait_)
             && path.qself.as_ref().is_some_and(|q| q.associated_bound)
             && let Ok(Some(owner)) = traits::supertrait_with_type(items, trait_ref, self_ty, name)
@@ -1482,7 +1517,7 @@ fn assoc_type_base(
                     trait_ref.name
                 ),
             ));
-            return Ty::ERROR;
+            return None;
         }
         let self_written = path.qself.as_ref().is_some_and(
             |q| matches!(&q.ty, TypeRef::Path(p) if p.as_name() == Some(kw::SelfUpper)),
@@ -1492,7 +1527,7 @@ fn assoc_type_base(
             && Some(trait_ref) == scope.self_trait
             && let Some(&(_, ty)) = scope.self_types.iter().find(|(n, _)| *n == name)
         {
-            return ty;
+            return resolved(trait_ref, Some(ty));
         }
         // Ordinary projection occurrences retain their input region rows.
         // Callable projections still use their separate bound-input protocol.
@@ -1507,11 +1542,9 @@ fn assoc_type_base(
                 qrange,
                 "lifetimes in qualified trait projections are not supported yet".into(),
             ));
-            return Ty::ERROR;
+            return None;
         }
-        return Ty::alias(flux_solve::traits::alias_of(
-            items, trait_ref, self_ty, name,
-        ));
+        return resolved(trait_ref, None);
     }
     // `Self::Out` in a trait's `impl` block: the block's own.
     // (Only written `Self`: `I::Item` in `impl<I: It> Tr for I` is `I`'s
@@ -1526,11 +1559,9 @@ fn assoc_type_base(
                 && !captures_inputs(trait_ref.trait_)
                 && let Some(&(_, ty)) = scope.self_types.iter().find(|(n, _)| *n == name)
             {
-                return ty;
+                return resolved(trait_ref, Some(ty));
             }
-            return Ty::alias(flux_solve::traits::alias_of(
-                items, trait_ref, self_ty, name,
-            ));
+            return resolved(trait_ref, None);
         }
         if written_self {
             let found: Vec<_> = scope
@@ -1551,7 +1582,7 @@ fn assoc_type_base(
                             .find(|(tr, n, _)| tr == inherited && *n == name)
                         && regions::is_closed_region_free(items, ty)
                     {
-                        return ty;
+                        return resolved(*inherited, Some(ty));
                     }
                     // AliasTy has no table for erased trait-argument regions.
                     // Preserve the qualified-projection boundary here too.
@@ -1561,14 +1592,10 @@ fn assoc_type_base(
                             .iter()
                             .any(|&t| regions::slots(items, t) != 0)
                     {
-                        return Ty::alias(flux_solve::traits::alias_of(
-                            items, *inherited, self_ty, name,
-                        ));
+                        return resolved(*inherited, None);
                     }
                     if captures_inputs(inherited.trait_) {
-                        return Ty::alias(flux_solve::traits::alias_of(
-                            items, *inherited, self_ty, name,
-                        ));
+                        return resolved(*inherited, None);
                     }
                     if let Some(&(_, _, ty)) = scope
                         .self_inherited_types
@@ -1583,7 +1610,7 @@ fn assoc_type_base(
                             && (scope.in_fn_pointer || type_has_pointer_binder(ty))
                         {
                             errors.push((at, "inherited associated type regions in function pointers are not supported yet".into()));
-                            return Ty::ERROR;
+                            return None;
                         }
                         if ty.has_aliases() {
                             // Keep the declaring supertrait's projection. Its
@@ -1591,25 +1618,21 @@ fn assoc_type_base(
                             // normalization must retain that header selection
                             // and its lifetime recipe, rather than exposing an
                             // erased RHS under the spelling `Self::Out`.
-                            return Ty::alias(flux_solve::traits::alias_of(
-                                items, *inherited, self_ty, name,
-                            ));
+                            return resolved(*inherited, None);
                         }
                         if scope.signature_of != Some("functions") && regions::slots(items, ty) != 0
                         {
                             errors.push((at, "region-bearing inherited associated types outside function signatures are not supported yet".into()));
-                            return Ty::ERROR;
+                            return None;
                         }
-                        return ty;
+                        return resolved(*inherited, Some(ty));
                     }
-                    return Ty::alias(flux_solve::traits::alias_of(
-                        items, *inherited, self_ty, name,
-                    ));
+                    return resolved(*inherited, None);
                 }
                 [] => errors.push((at, format!("associated type `{name}` not found for `Self`"))),
                 _ => errors.push((at, format!("ambiguous associated type `{name}` for `Self`"))),
             }
-            return Ty::ERROR;
+            return None;
         }
     }
     if !matches!(
@@ -1617,7 +1640,7 @@ fn assoc_type_base(
         TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_)
     ) {
         errors.push((range, "ambiguous associated type".into()));
-        return Ty::ERROR;
+        return None;
     }
     // `T::Out`: from the one trait among its bounds' with a type `Out`.
     let mut found: Vec<TraitRef> = Vec::new();
@@ -1648,28 +1671,26 @@ fn assoc_type_base(
                         }
                     };
                     errors.push((range, message));
-                    return Ty::ERROR;
+                    return None;
                 }
             }
         }
     }
     match found.as_slice() {
-        [trait_ref] => Ty::alias(flux_solve::traits::alias_of(
-            items, *trait_ref, self_ty, name,
-        )),
+        [trait_ref] => resolved(*trait_ref, None),
         [] => {
             errors.push((
                 at,
                 format!("associated type `{name}` not found for `{self_ty}`"),
             ));
-            Ty::ERROR
+            None
         }
         _ => {
             errors.push((
                 range,
                 format!("ambiguous associated type `{name}` in bounds of `{self_ty}`"),
             ));
-            Ty::ERROR
+            None
         }
     }
 }
@@ -1779,14 +1800,20 @@ fn written_has_pointer_binder(
             .iter()
             .any(|t| written_has_pointer_binder(items, module, t, seen)),
         TypeRef::Path(path) => {
-            if path.qself.is_some() {
+            // Qualification selects an associated value without binding the
+            // lifetimes in its input type. Look for a written pointer there.
+            if path.qself.as_ref().is_some_and(|qself| {
+                written_has_pointer_binder(items, module, &qself.ty, seen)
+            }) {
                 return true;
             }
+            let qualifier = path.qself.as_ref().and_then(|qself| qself.trait_.as_ref());
             if path
                 .args
                 .iter()
+                .chain(qualifier.into_iter().flat_map(|path| path.args.iter()))
                 .flatten()
-                .flat_map(|a| a.types.iter())
+                .flat_map(|a| a.types.iter().chain(a.bindings.iter().map(|binding| &binding.ty)))
                 .any(|t| written_has_pointer_binder(items, module, t, seen))
             {
                 return true;
@@ -2253,9 +2280,7 @@ pub(crate) fn pinned_pointees(items: &ItemTree, from: Ty, to: Ty) -> Option<(Ty,
         (TyKind::Ref(a, source), TyKind::Ref(b, target)) if a == b || a == Mutability::Mut => {
             Some((source, target))
         }
-        _ => flux_solve::box_pointee(from)
-            .zip(flux_solve::box_pointee(to))
-            .or_else(|| shared_pointees(items, from, to)),
+        _ => flux_solve::box_unsize_pointees(from, to).or_else(|| shared_pointees(items, from, to)),
     }
 }
 
@@ -2303,8 +2328,33 @@ pub(super) fn resolve_or_report(
     range: TextRange,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Ty {
+    resolve_or_report_with(items, module, ty, scope, range, diagnostics, false)
+}
+
+pub(super) fn resolve_or_report_with(
+    items: &ItemTree,
+    module: ModuleId,
+    ty: &TypeRef,
+    scope: TypeScope<'_>,
+    range: TextRange,
+    diagnostics: &mut Vec<Diagnostic>,
+    infer_path_lifetimes: bool,
+) -> Ty {
     let mut errors = Vec::new();
-    let ty = resolve_type(items, module, ty, scope, range, &mut errors);
+    let ty = match ty {
+        TypeRef::Path(path)
+            if infer_path_lifetimes
+                && (path.qself.is_some() && path.segments.len() == 1
+                    || path.anchor == flux_hir::PathAnchor::Plain
+                        && path.qself.is_none()
+                        && path.segments.len() == 2
+                        && (path.segments[0] == kw::SelfUpper
+                            || scope.param(path.segments[0]).is_some())) =>
+        {
+            assoc_type(items, module, path, scope, range, &mut errors, true)
+        }
+        _ => resolve_type(items, module, ty, scope, range, &mut errors),
+    };
     diagnostics.extend(
         errors
             .into_iter()

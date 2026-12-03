@@ -1,5 +1,5 @@
 //! Borrowed Unix OS strings retain arbitrary bytes and slice metadata.
-use super::OsString;
+pub use super::OsString;
 use crate::alloc_crate::borrow::{Cow, ToOwned};
 use crate::alloc_crate::string::String;
 use core::borrow::Borrow;
@@ -41,6 +41,14 @@ impl OsStr {
         self.inner.eq_ignore_ascii_case(other.as_ref().as_encoded_bytes())
     }
     pub fn display(&self) -> Display<'_> { Display { os_str: self } }
+}
+
+impl<'a> TryFrom<&'a OsStr> for &'a str {
+    type Error = core::str::Utf8Error;
+
+    fn try_from(value: &'a OsStr) -> Result<Self, Self::Error> {
+        core::str::from_utf8(value.as_encoded_bytes())
+    }
 }
 
 /// Formats an OS string lossily, replacing invalid UTF-8 with U+FFFD.
@@ -97,10 +105,48 @@ os_str_eq!(OsString, OsStr);
 os_str_eq!(OsStr, OsString);
 os_str_eq!(OsString, &OsStr);
 os_str_eq!(&OsStr, OsString);
+os_str_eq!(Cow<'_, OsStr>, OsStr);
+os_str_eq!(OsStr, Cow<'_, OsStr>);
+os_str_eq!(Cow<'_, OsStr>, &OsStr);
+os_str_eq!(&OsStr, Cow<'_, OsStr>);
+os_str_eq!(Cow<'_, OsStr>, OsString);
+os_str_eq!(OsString, Cow<'_, OsStr>);
+
+macro_rules! os_str_order {
+    ($left:ty, $right:ty) => {
+        impl PartialOrd<$right> for $left {
+            fn partial_cmp(&self, other: &$right) -> Option<core::cmp::Ordering> {
+                Some(AsRef::<OsStr>::as_ref(self).cmp(AsRef::<OsStr>::as_ref(other)))
+            }
+        }
+    };
+}
+os_str_order!(OsStr, str);
+os_str_order!(OsString, str);
+os_str_order!(OsString, OsStr);
+os_str_order!(OsStr, OsString);
+os_str_order!(OsString, &OsStr);
+os_str_order!(&OsStr, OsString);
+os_str_order!(Cow<'_, OsStr>, OsStr);
+os_str_order!(OsStr, Cow<'_, OsStr>);
+os_str_order!(Cow<'_, OsStr>, &OsStr);
+os_str_order!(&OsStr, Cow<'_, OsStr>);
+os_str_order!(Cow<'_, OsStr>, OsString);
+os_str_order!(OsString, Cow<'_, OsStr>);
 
 use crate::alloc_crate::boxed::Box;
 use crate::alloc_crate::rc::Rc;
 use crate::alloc_crate::sync::Arc;
+
+macro_rules! copy_borrowed_os_str {
+    ($($owner:ident),+) => { $(
+        impl From<&mut OsStr> for $owner<OsStr> {
+            fn from(value: &mut OsStr) -> Self { Self::from(&*value) }
+        }
+    )+ };
+}
+copy_borrowed_os_str!(Box, Rc, Arc);
+
 impl From<&OsStr> for Box<OsStr> {
     fn from(value: &OsStr) -> Box<OsStr> { value.to_os_string().into_boxed_os_str() }
 }

@@ -526,6 +526,7 @@ pub(crate) fn compile_native_pipelined(
         return Err(error.to_string());
     }
     errors.extend(local_mir.diagnostics.iter().cloned());
+    crate::driver::report_warnings(&state.db, &local_mir.warnings);
     if !errors.is_empty() {
         report_all(&state.db, &mut errors);
         return Ok(false);

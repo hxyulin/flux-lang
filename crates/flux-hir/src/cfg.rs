@@ -66,7 +66,7 @@ pub(crate) fn eval(
     Ok(value)
 }
 
-fn cfg_predicate(
+pub(crate) fn cfg_predicate(
     call: TextRange,
     toks: &[Tok],
     pos: &mut usize,
@@ -112,7 +112,9 @@ fn cfg_predicate(
         };
     }
     let mut value = None;
-    if toks.get(*pos).is_some_and(|t| t.kind == T![=]) {
+    if toks.get(*pos).is_some_and(|t| t.kind == T![=])
+        && crate::macros::tt::glue_at(toks, *pos).kind == T![=]
+    {
         *pos += 1;
         match toks.get(*pos) {
             Some(t) if t.kind == SyntaxKind::STRING => {
@@ -156,11 +158,7 @@ fn cfg_predicate(
         // Flux emits a fixed baseline target, independently of the flags used
         // to compile Flux itself. Only baseline features are advertised here;
         // optional CPU extensions require an explicit codegen configuration.
-        ("target_feature", Some(v)) => match std::env::consts::ARCH {
-            "aarch64" => v == "neon",
-            "x86_64" => matches!(v, "fxsr" | "sse" | "sse2"),
-            _ => false,
-        },
+        ("target_feature", Some(v)) => native_target_features().contains(&v),
         _ => cfg.is_some_and(|cfg| match value.as_deref() {
             None => cfg.names.iter().any(|candidate| &**candidate == name),
             Some(value) => cfg
@@ -169,6 +167,20 @@ fn cfg_predicate(
                 .any(|(key, candidate)| &**key == name && &**candidate == value),
         }),
     })
+}
+
+/// Baseline target features shared by source cfgs and the Cargo planner.
+pub fn native_target_features() -> &'static [&'static str] {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => &[
+            "aes", "crc", "dit", "dotprod", "dpb", "dpb2", "fcma", "fhm", "flagm", "fp16",
+            "frintts", "jsconv", "lor", "lse", "neon", "paca", "pacg", "pan", "pmuv3", "ras",
+            "rcpc", "rcpc2", "rdm", "sb", "sha2", "sha3", "ssbs", "vh",
+        ],
+        ("aarch64", _) => &["neon"],
+        ("x86_64", _) => &["fxsr", "sse", "sse2"],
+        _ => &[],
+    }
 }
 
 /// Expanded conditional attributes. Keeping the small expansion trees here lets

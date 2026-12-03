@@ -150,6 +150,24 @@ fn trait_default_projection_outlives_bounds_follow_the_call() {
 }
 
 #[test]
+fn projected_type_default_keeps_its_borrow() {
+    let source = include_str!("../../../tests/run/associated_default_supertrait_regions.rs");
+    check(source, true);
+    check(
+        &format!(
+            "{source}\nfn escape(value: &u32) -> ArrayView<'static, u32, Axis> {{ view(value) }}"
+        ),
+        false,
+    );
+    check(
+        &format!(
+            "{source}\nfn escape(value: &u32) -> ArrayView<'static, u32, Axis> {{ ArrayView::<'static, u32, Axis>::from_value(value) }}"
+        ),
+        false,
+    );
+}
+
+#[test]
 fn abbreviated_local_projection_needs_an_unambiguous_owner() {
     check(
         "trait Family<'a>{type Out;} fn f<'a,'b,C:Family<'a>+Family<'b>>(){let _: Option<C::Out>=None;} fn main(){}",

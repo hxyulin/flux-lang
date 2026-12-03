@@ -48,6 +48,25 @@ struct Package {
     library: Option<Target>,
     script: Option<PathBuf>,
 }
+
+impl Package {
+    fn dev_dependency_aliases(&self) -> impl Iterator<Item = &String> {
+        let targets = self
+            .table
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
+        std::iter::once(&self.table)
+            .chain(targets)
+            .filter_map(|table| {
+                table
+                    .get("dev-dependencies")
+                    .and_then(toml::Value::as_table)
+            })
+            .flat_map(Table::keys)
+    }
+}
 #[derive(Clone, Serialize)]
 struct Target {
     name: String,
@@ -244,10 +263,9 @@ fn make_plan(options: &Options) -> Result<Plan> {
         let features = planner.states.entry((root, Domain::Target)).or_default();
         for feature in options.features.iter().flat_map(|s| s.split_whitespace()) {
             if let Some((dep, name)) = feature.split_once('/') {
-                if !planner.packages[&root]
-                    .dependencies
-                    .iter()
-                    .any(|d| d.alias == dep)
+                let package = &planner.packages[&root];
+                if !package.dependencies.iter().any(|d| d.alias == dep)
+                    && !package.dev_dependency_aliases().any(|alias| alias == dep)
                 {
                     return Err(format!("unknown dependency `{dep}` in requested feature"));
                 }
@@ -858,7 +876,8 @@ fn check_path_name(package: &Package, name: &str) -> Result<()> {
 
 fn expand(package: &Package, state: &mut Features) -> Result<()> {
     let mut optional = BTreeSet::new();
-    let mut required = BTreeSet::new();
+    // Forwarding can name a dev dependency even in plans without dev units.
+    let mut required: BTreeSet<_> = package.dev_dependency_aliases().cloned().collect();
     for dependency in &package.dependencies {
         if boolean(&dependency.spec, "optional", false)? {
             optional.insert(dependency.alias.clone());

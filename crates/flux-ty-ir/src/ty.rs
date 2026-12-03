@@ -613,7 +613,15 @@ pub struct FnDefTy {
     pub args: GenericArgs,
     /// Region slots belonging to this item's enclosing impl or trait.
     pub owner_lifetimes: u32,
+    /// Early-bound lifetimes of the function itself, fixed by the item value.
+    pub early_lifetimes: u32,
     pub sig: FnSigTy,
+}
+
+impl FnDefTy {
+    pub fn fixed_region_count(self) -> usize {
+        self.owner_lifetimes as usize + self.early_lifetimes as usize
+    }
 }
 
 /// The last three generic arguments of a closure's type: its kind
@@ -1464,6 +1472,16 @@ impl IntTy {
     }
 }
 
+/// Type arguments written in diagnostics for an ADT with a default allocator.
+pub fn adt_display_args(strukt: StructId, args: GenericArgs) -> GenericArgs {
+    match args {
+        [prefix @ .., allocator]
+            if matches!(allocator.kind(), TyKind::Adt(global, [])
+                if flux_hir::has_default_global(strukt, global.strukt)) => prefix,
+        _ => args,
+    }
+}
+
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind() {
@@ -1483,6 +1501,25 @@ impl fmt::Display for Ty {
             }
             TyKind::Adt(adt, []) => write!(f, "{}", adt.name),
             TyKind::Adt(adt, args) => {
+                if let [value] = args
+                    && flux_hir::is_atomic_storage(adt.strukt)
+                {
+                    match value.kind() {
+                        TyKind::RawPtr(Mutability::Mut, element) => {
+                            return write!(f, "AtomicPtr<{element}>");
+                        }
+                        TyKind::Bool => return f.write_str("AtomicBool"),
+                        TyKind::Int(integer) => {
+                            let (prefix, rest) = integer.name().as_str().split_at(1);
+                            return write!(f, "Atomic{}{rest}", if prefix == "i" { "I" } else { "U" });
+                        }
+                        _ => {}
+                    }
+                }
+                let args = adt_display_args(adt.strukt, args);
+                if args.is_empty() {
+                    return write!(f, "{}", adt.name);
+                }
                 write!(f, "{}<", adt.name)?;
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
@@ -1688,6 +1725,7 @@ mod tests {
             name: Symbol::intern("child_fn"),
             args,
             owner_lifetimes: 0,
+            early_lifetimes: 0,
             sig,
         }));
         assert_eq!(

@@ -7,7 +7,7 @@ use super::{Decode, Decoder, Encode, Encoder, Error, IdMap};
 use crate::{FileId, ItemTree, SourceDb};
 use flux_arena::LayeredArena;
 
-const MAGIC: &str = "FLUX-BUILTIN-HIR-4";
+const MAGIC: &str = "FLUX-BUILTIN-HIR-7";
 
 fn write_arena<T: Encode>(arena: &LayeredArena<T>, e: &mut Encoder) -> Result<(), Error> {
     for (_, value) in arena.iter() {
@@ -154,8 +154,7 @@ fn write_records(items: &ItemTree, e: &mut Encoder) -> Result<(), Error> {
         default_variants,
         macro_names,
         exported_macros,
-        macro_prelude,
-        expansion_files
+        macro_prelude
     );
     let mut files: Vec<_> = items.files.keys().copied().collect();
     files.sort_by_key(|id| id.0);
@@ -277,8 +276,7 @@ fn read_records(
         default_variants,
         macro_names,
         exported_macros,
-        macro_prelude,
-        expansion_files
+        macro_prelude
     );
     let files = Vec::<FileId>::decode(d)?;
     for id in files {

@@ -31,7 +31,8 @@ pub mod fmt;
 mod float;
 pub mod hash;
 pub mod hint;
-mod intrinsics;
+#[doc(hidden)]
+pub mod intrinsics;
 #[doc(hidden)]
 pub mod io;
 pub mod iter;
@@ -40,6 +41,7 @@ pub mod mem;
 pub mod net;
 pub mod num;
 pub mod ops;
+pub mod range;
 pub mod option;
 pub mod panic;
 #[doc(hidden)]
@@ -147,6 +149,8 @@ pub mod f32 {
 
     /// Mathematical constants, rounded to f32.
     pub mod consts {
+        pub const EULER_GAMMA: f32 = 0.577215664901532860606512090082402431_f32;
+        pub const GOLDEN_RATIO: f32 = 1.618033988749894848204586834365638118_f32;
         pub const PI: f32 = 3.14159265358979323846264338327950288_f32;
         pub const TAU: f32 = 6.28318530717958647692528676655900577_f32;
         pub const FRAC_PI_2: f32 = 1.57079632679489661923132169163975144_f32;
@@ -188,6 +192,8 @@ pub mod f64 {
 
     /// Mathematical constants, rounded to f64.
     pub mod consts {
+        pub const EULER_GAMMA: f64 = 0.577215664901532860606512090082402431_f64;
+        pub const GOLDEN_RATIO: f64 = 1.618033988749894848204586834365638118_f64;
         pub const PI: f64 = 3.14159265358979323846264338327950288_f64;
         pub const TAU: f64 = 6.28318530717958647692528676655900577_f64;
         pub const FRAC_PI_2: f64 = 1.57079632679489661923132169163975144_f64;

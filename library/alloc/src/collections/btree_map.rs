@@ -14,6 +14,7 @@ const NONE: usize = usize::MAX;
 
 struct Node<K, V> {
     entry: Option<(K, V)>,
+    parent: usize,
     left: usize,
     right: usize,
     height: usize,
@@ -30,6 +31,7 @@ impl<K: Clone, V: Clone> Clone for Node<K, V> {
     fn clone(&self) -> Self {
         Self {
             entry: self.entry.clone(),
+            parent: self.parent,
             left: self.left,
             right: self.right,
             height: self.height,
@@ -81,7 +83,7 @@ impl<K, V> BTreeMap<K, V> {
 
     pub fn iter(&self) -> Iter<'_, K, V> {
         let mut iter = Iter {
-            map: self,
+            nodes: &self.nodes,
             stack: Vec::new(),
             back_stack: Vec::new(),
             remaining: self.len,
@@ -96,16 +98,25 @@ impl<K, V> BTreeMap<K, V> {
         K: Borrow<Q> + Ord,
         Q: Ord,
     {
+        self.find_slot(key).unwrap_or(NONE)
+    }
+
+    fn find_slot<Q: ?Sized>(&self, key: &Q) -> Result<usize, (usize, bool)>
+    where K: Borrow<Q> + Ord, Q: Ord {
         let mut index = self.root;
+        let mut parent = NONE;
+        let mut left = false;
         while index != NONE {
             let node = &self.nodes[index];
-            match key.cmp(node.entry.as_ref().unwrap().0.borrow()) {
-                Ordering::Less => index = node.left,
-                Ordering::Greater => index = node.right,
-                Ordering::Equal => return index,
-            }
+            left = match key.cmp(node.entry.as_ref().unwrap().0.borrow()) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => return Ok(index),
+            };
+            parent = index;
+            index = if left { node.left } else { node.right };
         }
-        NONE
+        Err((parent, left))
     }
 
     pub fn get<Q: ?Sized>(&self, key: &Q) -> Option<&V>
@@ -163,10 +174,25 @@ impl<K, V> BTreeMap<K, V> {
         self.nodes[index].height = 1 + if left > right { left } else { right };
     }
 
+    fn set_link(&mut self, parent: usize, left: bool, child: usize) {
+        if parent == NONE {
+            self.root = child;
+        } else if left {
+            self.nodes[parent].left = child;
+        } else {
+            self.nodes[parent].right = child;
+        }
+        if child != NONE {
+            self.nodes[child].parent = parent;
+        }
+    }
+
     fn rotate_left(&mut self, index: usize) -> usize {
         let pivot = self.nodes[index].right;
-        self.nodes[index].right = self.nodes[pivot].left;
-        self.nodes[pivot].left = index;
+        let parent = self.nodes[index].parent;
+        self.set_link(index, false, self.nodes[pivot].left);
+        self.set_link(pivot, true, index);
+        self.nodes[pivot].parent = parent;
         self.update_height(index);
         self.update_height(pivot);
         pivot
@@ -174,8 +200,10 @@ impl<K, V> BTreeMap<K, V> {
 
     fn rotate_right(&mut self, index: usize) -> usize {
         let pivot = self.nodes[index].left;
-        self.nodes[index].left = self.nodes[pivot].right;
-        self.nodes[pivot].right = index;
+        let parent = self.nodes[index].parent;
+        self.set_link(index, true, self.nodes[pivot].right);
+        self.set_link(pivot, false, index);
+        self.nodes[pivot].parent = parent;
         self.update_height(index);
         self.update_height(pivot);
         pivot
@@ -187,17 +215,54 @@ impl<K, V> BTreeMap<K, V> {
         let right = self.nodes[index].right;
         if self.height(left) > self.height(right) + 1 {
             if self.height(self.nodes[left].right) > self.height(self.nodes[left].left) {
-                self.nodes[index].left = self.rotate_left(left);
+                let child = self.rotate_left(left);
+                self.set_link(index, true, child);
             }
             return self.rotate_right(index);
         }
         if self.height(right) > self.height(left) + 1 {
             if self.height(self.nodes[right].left) > self.height(self.nodes[right].right) {
-                self.nodes[index].right = self.rotate_right(right);
+                let child = self.rotate_right(right);
+                self.set_link(index, false, child);
             }
             return self.rotate_left(index);
         }
         index
+    }
+
+    fn balance_to_root(&mut self, mut index: usize) {
+        while index != NONE {
+            let parent = self.nodes[index].parent;
+            let left = parent != NONE && self.nodes[parent].left == index;
+            let root = self.balance(index);
+            self.set_link(parent, left, root);
+            index = parent;
+        }
+    }
+
+    fn end_index(&self, mut index: usize, first: bool) -> usize {
+        while index != NONE {
+            let node = &self.nodes[index];
+            let child = if first { node.left } else { node.right };
+            if child == NONE {
+                break;
+            }
+            index = child;
+        }
+        index
+    }
+
+    fn successor(&self, mut index: usize) -> usize {
+        let right = self.nodes[index].right;
+        if right != NONE {
+            return self.end_index(right, true);
+        }
+        let mut parent = self.nodes[index].parent;
+        while parent != NONE && self.nodes[parent].right == index {
+            index = parent;
+            parent = self.nodes[parent].parent;
+        }
+        parent
     }
 }
 
@@ -208,71 +273,62 @@ impl<K: Ord, V> BTreeMap<K, V> {
     }
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let (root, old, _) = self.insert_at(self.root, key, value);
-        self.root = root;
-        old
-    }
-
-    fn insert_at(&mut self, index: usize, key: K, value: V) -> (usize, Option<V>, usize) {
-        if index == NONE {
-            let node = Node { entry: Some((key, value)), left: NONE, right: NONE, height: 1 };
-            let new = if self.free == NONE {
-                let new = self.nodes.len();
-                self.nodes.push(node);
-                new
-            } else {
-                let new = self.free;
-                self.free = self.nodes[new].right;
-                self.nodes[new] = node;
-                new
-            };
-            self.len += 1;
-            return (new, None, new);
-        }
-        let order = key.cmp(&self.nodes[index].entry.as_ref().unwrap().0);
-        let old;
-        let inserted;
-        match order {
-            Ordering::Equal => {
+        match self.find_slot(&key) {
+            Ok(index) => {
                 // Keep the original key, including its identity and owned resources.
                 let entry = self.nodes[index].entry.as_mut().unwrap();
-                return (index, Some(core::mem::replace(&mut entry.1, value)), index);
+                Some(core::mem::replace(&mut entry.1, value))
             }
-            Ordering::Less => {
-                let (child, previous, slot) = self.insert_at(self.nodes[index].left, key, value);
-                self.nodes[index].left = child;
-                old = previous;
-                inserted = slot;
-            }
-            Ordering::Greater => {
-                let (child, previous, slot) = self.insert_at(self.nodes[index].right, key, value);
-                self.nodes[index].right = child;
-                old = previous;
-                inserted = slot;
+            Err((parent, left)) => {
+                self.insert_at(parent, left, key, value);
+                None
             }
         }
-        (self.balance(index), old, inserted)
+    }
+
+    fn insert_at(&mut self, parent: usize, left: bool, key: K, value: V) -> usize {
+        let node = Node { entry: Some((key, value)), parent, left: NONE, right: NONE, height: 1 };
+        let index = if self.free == NONE {
+            let index = self.nodes.len();
+            self.nodes.push(node);
+            index
+        } else {
+            let index = self.free;
+            self.free = self.nodes[index].right;
+            self.nodes[index] = node;
+            index
+        };
+        self.len += 1;
+        self.set_link(parent, left, index);
+        self.balance_to_root(parent);
+        index
     }
 }
 
 pub struct Iter<'a, K, V> {
-    map: &'a BTreeMap<K, V>,
+    nodes: &'a [Node<K, V>],
     stack: Vec<usize>,
     back_stack: Vec<usize>,
     remaining: usize,
+}
+
+impl<K, V> Default for Iter<'_, K, V> {
+    fn default() -> Self {
+        Self { nodes: &[], stack: Vec::new(), back_stack: Vec::new(), remaining: 0 }
+    }
 }
 
 impl<K, V> Iter<'_, K, V> {
     fn descend_back(&mut self, mut index: usize) {
         while index != NONE {
             self.back_stack.push(index);
-            index = self.map.nodes[index].right;
+            index = self.nodes[index].right;
         }
     }
     fn descend(&mut self, mut index: usize) {
         while index != NONE {
             self.stack.push(index);
-            index = self.map.nodes[index].left;
+            index = self.nodes[index].left;
         }
     }
 }
@@ -282,7 +338,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
         let index = self.stack.pop()?;
-        let node = &self.map.nodes[index];
+        let node = &self.nodes[index];
         self.remaining -= 1;
         self.descend(node.right);
         let entry = node.entry.as_ref().unwrap();
@@ -295,7 +351,7 @@ impl<'a, K, V> core::iter::DoubleEndedIterator for Iter<'a, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 { return None; }
         let index = self.back_stack.pop()?;
-        let node = &self.map.nodes[index];
+        let node = &self.nodes[index];
         self.remaining -= 1;
         self.descend_back(node.left);
         node.entry.as_ref().map(|(key, value)| (key, value))
@@ -425,6 +481,11 @@ pub struct IterMut<'a, K, V> {
     entries: Vec<Option<(&'a K, &'a mut V)>>,
     keys: core::marker::PhantomData<&'a mut K>,
 }
+impl<K, V> Default for IterMut<'_, K, V> {
+    fn default() -> Self {
+        Self { order: Default::default(), entries: Vec::new(), keys: core::marker::PhantomData }
+    }
+}
 // SAFETY: each remaining tuple owns an exclusive node borrow from iter_mut.
 // Already yielded nodes have been removed, so moving the remaining disjoint
 // nodes needs K: Send, not K: Sync, even though their keys are read-only.
@@ -445,6 +506,9 @@ impl<K, V> core::iter::ExactSizeIterator for IterMut<'_, K, V> {}
 impl<K, V> core::iter::FusedIterator for IterMut<'_, K, V> {}
 
 pub struct ValuesMut<'a, K, V> { inner: IterMut<'a, K, V> }
+impl<K, V> Default for ValuesMut<'_, K, V> {
+    fn default() -> Self { Self { inner: Default::default() } }
+}
 impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
     type Item = &'a mut V;
     fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(_, value)| value) }
@@ -467,35 +531,25 @@ impl<K, V> BTreeMap<K, V> {
     pub fn values(&self) -> Values<'_, K, V> { Values { inner: self.iter() } }
 
     pub fn first_key_value(&self) -> Option<(&K, &V)> where K: Ord {
-        let mut index = self.root;
-        if index == NONE { return None; }
-        while self.nodes[index].left != NONE { index = self.nodes[index].left; }
-        self.nodes[index].entry.as_ref().map(|(key, value)| (key, value))
+        self.end_key_value(true)
     }
 
     pub fn last_key_value(&self) -> Option<(&K, &V)> where K: Ord {
-        let mut index = self.root;
+        self.end_key_value(false)
+    }
+
+    fn end_key_value(&self, first: bool) -> Option<(&K, &V)> {
+        let index = self.end_index(self.root, first);
         if index == NONE { return None; }
-        while self.nodes[index].right != NONE { index = self.nodes[index].right; }
         self.nodes[index].entry.as_ref().map(|(key, value)| (key, value))
     }
 
     pub fn pop_first(&mut self) -> Option<(K, V)> where K: Ord {
-        if self.root == NONE { return None; }
-        let (root, first) = self.detach_min(self.root);
-        self.root = root;
-        let entry = self.nodes[first].entry.take();
-        self.release(first);
-        entry
+        self.first_entry().map(OccupiedEntry::remove_entry)
     }
 
     pub fn pop_last(&mut self) -> Option<(K, V)> where K: Ord {
-        if self.root == NONE { return None; }
-        let (root, last) = self.detach_max(self.root);
-        self.root = root;
-        let entry = self.nodes[last].entry.take();
-        self.release(last);
-        entry
+        self.last_entry().map(OccupiedEntry::remove_entry)
     }
 
     /// Moves the entries with keys at or above `key` to a new map.
@@ -531,58 +585,40 @@ impl<K, V> BTreeMap<K, V> {
 
     /// Visits entries in ascending key order, retaining those accepted by `f`.
     pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F) where K: Ord {
-        let mut order = Vec::new();
-        let mut stack = Vec::new();
-        let mut at = self.root;
-        while at != NONE || !stack.is_empty() {
-            while at != NONE { stack.push(at); at = self.nodes[at].left; }
-            at = stack.pop().unwrap();
-            order.push(at);
-            at = self.nodes[at].right;
-        }
-        for index in order {
-            let keep = {
-                let (key, value) = self.nodes[index].entry.as_mut().unwrap();
-                f(key, value)
-            };
-            if !keep {
-                // Determine the path before changing ownership. A comparison
-                // panic leaves all links and entries intact.
-                let mut path = Vec::new();
-                let key = &self.nodes[index].entry.as_ref().unwrap().0;
-                let mut at = self.root;
-                while at != index {
-                    let left = key < &self.nodes[at].entry.as_ref().unwrap().0;
-                    path.push(left);
-                    at = if left { self.nodes[at].left } else { self.nodes[at].right };
-                }
-                let (root, removed) = self.remove_path(self.root, &path);
-                self.root = root;
-                drop(removed);
-            }
-        }
+        self.extract_if(.., |key, value| !f(key, value)).for_each(drop);
     }
 
-    // Keep surviving entries in their original slots, including successors
-    // already queued by retain. No user comparisons run after unlinking.
-    fn remove_path(&mut self, index: usize, path: &[bool]) -> (usize, Option<(K, V)>) {
-        if let Some((&left, rest)) = path.split_first() {
-            let child = if left { self.nodes[index].left } else { self.nodes[index].right };
-            let (child, entry) = self.remove_path(child, rest);
-            if left { self.nodes[index].left = child; } else { self.nodes[index].right = child; }
-            return (self.balance(index), entry);
+    /// Lazily removes and yields entries within `range` accepted by `pred`.
+    pub fn extract_if<F, R>(&mut self, range: R, pred: F) -> ExtractIf<'_, K, V, R, F>
+    where K: Ord, R: core::ops::RangeBounds<K>, F: FnMut(&K, &mut V) -> bool {
+        ExtractIf { pred, inner: self.extract_if_inner(range) }
+    }
+
+    pub(super) fn extract_if_inner<R>(&mut self, range: R) -> ExtractIfInner<'_, K, V, R>
+    where K: Ord, R: core::ops::RangeBounds<K> {
+        use core::ops::Bound::{Excluded, Included, Unbounded};
+
+        let mut next = NONE;
+        if self.root != NONE {
+            let start = range.start_bound();
+            let mut index = self.root;
+            while index != NONE {
+                let node = &self.nodes[index];
+                let key = &node.entry.as_ref().unwrap().0;
+                let accept = match start {
+                    Included(start) => key.cmp(start) != Ordering::Less,
+                    Excluded(start) => key.cmp(start) == Ordering::Greater,
+                    Unbounded => true,
+                };
+                if accept {
+                    next = index;
+                    index = node.left;
+                } else {
+                    index = node.right;
+                }
+            }
         }
-        let left = self.nodes[index].left;
-        let right = self.nodes[index].right;
-        let entry = self.nodes[index].entry.take();
-        let root = if left == NONE { right } else if right == NONE { left } else {
-            let (right, next) = self.detach_min(right);
-            self.nodes[next].left = left;
-            self.nodes[next].right = right;
-            self.balance(next)
-        };
-        self.release(index);
-        (root, entry)
+        ExtractIfInner { map: self, range, next }
     }
 
     /// Iterates over keys in the given bounds without copying entries.
@@ -594,7 +630,7 @@ impl<K, V> BTreeMap<K, V> {
         use core::ops::Bound::{Included, Excluded, Unbounded};
         // As in Rust's map, an empty tree has no interval to validate.
         if self.root == NONE {
-            return Range { map: self, front: Vec::new(), back: Vec::new(), finished: true };
+            return Range::default();
         }
         let start = range.start_bound();
         let end = range.end_bound();
@@ -629,7 +665,7 @@ impl<K, V> BTreeMap<K, V> {
             (Some(&a), Some(&b)) => self.nodes[a].entry.as_ref().unwrap().0 > self.nodes[b].entry.as_ref().unwrap().0,
             _ => true,
         };
-        Range { map: self, front, back, finished }
+        Range { nodes: &self.nodes, front, back, finished }
     }
 
     /// Iterates over the keys and mutable values in the given bounds.
@@ -668,45 +704,32 @@ impl<K, V> BTreeMap<K, V> {
 
     pub fn remove_entry<Q: ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
     where K: Borrow<Q> + Ord, Q: Ord {
-        let (root, removed) = self.remove_at(self.root, key);
-        self.root = root;
-        removed
+        let index = self.find_slot(key).ok()?;
+        Some(self.remove_index(index))
     }
 
-    fn remove_at<Q: ?Sized>(&mut self, index: usize, key: &Q) -> (usize, Option<(K, V)>)
-    where K: Borrow<Q> + Ord, Q: Ord {
-        if index == NONE { return (NONE, None); }
-        let order = key.cmp(self.nodes[index].entry.as_ref().unwrap().0.borrow());
-        let removed;
-        match order {
-            Ordering::Less => {
-                let (child, old) = self.remove_at(self.nodes[index].left, key);
-                if old.is_none() { return (index, None); }
-                self.nodes[index].left = child;
-                removed = old;
-            }
-            Ordering::Greater => {
-                let (child, old) = self.remove_at(self.nodes[index].right, key);
-                if old.is_none() { return (index, None); }
-                self.nodes[index].right = child;
-                removed = old;
-            }
-            Ordering::Equal => {
-                let left = self.nodes[index].left;
-                let right = self.nodes[index].right;
-                let entry = self.nodes[index].entry.take();
-                if left == NONE || right == NONE {
-                    self.release(index);
-                    return (if left == NONE { right } else { left }, entry);
-                }
-                let (child, successor) = self.detach_min(right);
-                self.nodes[index].right = child;
-                self.nodes[index].entry = self.nodes[successor].entry.take();
-                self.release(successor);
-                removed = entry;
-            }
-        }
-        (self.balance(index), removed)
+    // Relink the successor in place so an extracting iterator can keep its
+    // slot across the mutation. Rebalancing needs no key comparisons.
+    fn remove_index(&mut self, index: usize) -> (K, V) {
+        let node = &mut self.nodes[index];
+        let (parent, left, right) = (node.parent, node.left, node.right);
+        let entry = node.entry.take().unwrap();
+        let is_left = parent != NONE && self.nodes[parent].left == index;
+        let replacement = if left == NONE {
+            right
+        } else if right == NONE {
+            left
+        } else {
+            let (right, next) = self.detach_min(right);
+            self.set_link(next, true, left);
+            self.set_link(next, false, right);
+            self.nodes[next].parent = parent;
+            self.balance(next)
+        };
+        self.set_link(parent, is_left, replacement);
+        self.release(index);
+        self.balance_to_root(parent);
+        entry
     }
 
     // Detaching a successor never compares or drops keys. Once removal changes
@@ -715,16 +738,8 @@ impl<K, V> BTreeMap<K, V> {
         let left = self.nodes[index].left;
         if left == NONE { return (self.nodes[index].right, index); }
         let (child, minimum) = self.detach_min(left);
-        self.nodes[index].left = child;
+        self.set_link(index, true, child);
         (self.balance(index), minimum)
-    }
-
-    fn detach_max(&mut self, index: usize) -> (usize, usize) {
-        let right = self.nodes[index].right;
-        if right == NONE { return (self.nodes[index].left, index); }
-        let (child, maximum) = self.detach_max(right);
-        self.nodes[index].right = child;
-        (self.balance(index), maximum)
     }
 
     fn release(&mut self, index: usize) {
@@ -736,13 +751,16 @@ impl<K, V> BTreeMap<K, V> {
 
 impl<K, V> Clone for Iter<'_, K, V> {
     fn clone(&self) -> Self {
-        Self { map: self.map, stack: self.stack.clone(), back_stack: self.back_stack.clone(), remaining: self.remaining }
+        Self { nodes: self.nodes, stack: self.stack.clone(), back_stack: self.back_stack.clone(), remaining: self.remaining }
     }
 }
 impl<K, V> core::iter::ExactSizeIterator for Iter<'_, K, V> {}
 impl<K, V> core::iter::FusedIterator for Iter<'_, K, V> {}
 
 pub struct Keys<'a, K, V> { inner: Iter<'a, K, V> }
+impl<K, V> Default for Keys<'_, K, V> {
+    fn default() -> Self { Self { inner: Default::default() } }
+}
 impl<'a, K, V> Iterator for Keys<'a, K, V> {
     type Item = &'a K;
     fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(key, _)| key) }
@@ -758,6 +776,9 @@ impl<K, V> core::iter::ExactSizeIterator for Keys<'_, K, V> {}
 impl<K, V> core::iter::FusedIterator for Keys<'_, K, V> {}
 
 pub struct Values<'a, K, V> { inner: Iter<'a, K, V> }
+impl<K, V> Default for Values<'_, K, V> {
+    fn default() -> Self { Self { inner: Default::default() } }
+}
 impl<'a, K, V> Iterator for Values<'a, K, V> {
     type Item = &'a V;
     fn next(&mut self) -> Option<Self::Item> { self.inner.next().map(|(_, value)| value) }
@@ -831,22 +852,54 @@ pub enum Entry<'a, K, V> {
     Vacant(VacantEntry<'a, K, V>),
     Occupied(OccupiedEntry<'a, K, V>),
 }
-pub struct VacantEntry<'a, K, V> { map: &'a mut BTreeMap<K, V>, key: K }
-pub struct OccupiedEntry<'a, K, V> { map: &'a mut BTreeMap<K, V>, index: usize, path: Vec<bool> }
+pub struct VacantEntry<'a, K, V> {
+    map: &'a mut BTreeMap<K, V>,
+    key: K,
+    parent: usize,
+    left: bool,
+}
+pub struct OccupiedEntry<'a, K, V> { map: &'a mut BTreeMap<K, V>, index: usize }
 
 impl<K: Ord, V> BTreeMap<K, V> {
-    pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        let mut index = self.root;
-        let mut path = Vec::new();
-        while index != NONE {
-            let node = &self.nodes[index];
-            match key.cmp(&node.entry.as_ref().unwrap().0) {
-                Ordering::Equal => return Entry::Occupied(OccupiedEntry { map: self, index, path }),
-                Ordering::Less => { path.push(true); index = node.left; },
-                Ordering::Greater => { path.push(false); index = node.right; },
+    pub(super) fn replace_key(&mut self, key: K, value: V) -> Option<K> {
+        match self.find_slot(&key) {
+            Ok(index) => {
+                let entry = self.nodes[index].entry.as_mut().unwrap();
+                Some(core::mem::replace(&mut entry.0, key))
+            }
+            Err((parent, left)) => {
+                self.insert_at(parent, left, key, value);
+                None
             }
         }
-        Entry::Vacant(VacantEntry { map: self, key })
+    }
+
+    pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
+        match self.find_slot(&key) {
+            Ok(index) => Entry::Occupied(OccupiedEntry { map: self, index }),
+            Err((parent, left)) => {
+                Entry::Vacant(VacantEntry { map: self, key, parent, left })
+            }
+        }
+    }
+
+    /// Borrows the smallest entry for inspection, update, or removal.
+    pub fn first_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
+        self.end_entry(true)
+    }
+
+    /// Borrows the largest entry for inspection, update, or removal.
+    pub fn last_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
+        self.end_entry(false)
+    }
+
+    fn end_entry(&mut self, first: bool) -> Option<OccupiedEntry<'_, K, V>> {
+        let index = self.end_index(self.root, first);
+        if index == NONE {
+            None
+        } else {
+            Some(OccupiedEntry { map: self, index })
+        }
     }
 }
 impl<'a, K: Ord, V> Entry<'a, K, V> {
@@ -855,6 +908,16 @@ impl<'a, K: Ord, V> Entry<'a, K, V> {
     }
     pub fn or_insert(self, default: V) -> &'a mut V {
         match self { Entry::Vacant(entry) => entry.insert(default), Entry::Occupied(entry) => entry.into_mut() }
+    }
+    /// Sets the entry to `value` and returns its occupied handle.
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
+        match self {
+            Entry::Vacant(entry) => entry.insert_entry(value),
+            Entry::Occupied(mut entry) => {
+                entry.insert(value);
+                entry
+            }
+        }
     }
     pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
         match self { Entry::Vacant(entry) => entry.insert(default()), Entry::Occupied(entry) => entry.into_mut() }
@@ -877,17 +940,18 @@ impl<'a, K: Ord, V> VacantEntry<'a, K, V> {
     pub fn key(&self) -> &K { &self.key }
     pub fn into_key(self) -> K { self.key }
     pub fn insert(self, value: V) -> &'a mut V {
-        let (root, _, index) = self.map.insert_at(self.map.root, self.key, value);
-        self.map.root = root;
-        &mut self.map.nodes[index].entry.as_mut().unwrap().1
+        self.insert_entry(value).into_mut()
+    }
+    /// Fills this vacant slot and returns its occupied handle.
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
+        let index = self.map.insert_at(self.parent, self.left, self.key, value);
+        OccupiedEntry { map: self.map, index }
     }
 }
 impl<'a, K: Ord, V> OccupiedEntry<'a, K, V> {
     pub fn remove(self) -> V { self.remove_entry().1 }
     pub fn remove_entry(self) -> (K, V) {
-        let (root, entry) = self.map.remove_path(self.map.root, &self.path);
-        self.map.root = root;
-        entry.unwrap()
+        self.map.remove_index(self.index)
     }
     pub fn key(&self) -> &K { &self.map.nodes[self.index].entry.as_ref().unwrap().0 }
     pub fn get(&self) -> &V { &self.map.nodes[self.index].entry.as_ref().unwrap().1 }
@@ -922,7 +986,7 @@ impl<K: Ord + core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Occupi
 
 impl<K, V> IntoIter<K, V> {
     fn remaining(&self) -> Iter<'_, K, V> {
-        Iter { map: &self.map, stack: self.stack.clone(), back_stack: self.back_stack.clone(), remaining: self.map.len }
+        Iter { nodes: &self.map.nodes, stack: self.stack.clone(), back_stack: self.back_stack.clone(), remaining: self.map.len }
     }
 }
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Iter<'_, K, V> {
@@ -961,22 +1025,23 @@ mod tests {
     use super::*;
 
     fn validate(map: &BTreeMap<i32, i32>) {
-        fn visit(map: &BTreeMap<i32, i32>, index: usize, lower: Option<i32>, upper: Option<i32>, seen: &mut [bool]) -> usize {
+        fn visit(map: &BTreeMap<i32, i32>, index: usize, parent: usize, lower: Option<i32>, upper: Option<i32>, seen: &mut [bool]) -> usize {
             if index == NONE { return 0; }
             assert!(!seen[index], "tree link repeats slot {index}");
             seen[index] = true;
             let node = &map.nodes[index];
+            assert_eq!(node.parent, parent);
             let key = node.entry.as_ref().unwrap().0;
             assert!(lower.is_none_or(|bound| bound < key));
             assert!(upper.is_none_or(|bound| key < bound));
-            let left = visit(map, node.left, lower, Some(key), seen);
-            let right = visit(map, node.right, Some(key), upper, seen);
+            let left = visit(map, node.left, index, lower, Some(key), seen);
+            let right = visit(map, node.right, index, Some(key), upper, seen);
             assert!(left.abs_diff(right) <= 1, "unbalanced key {key}: {left}, {right}");
             assert_eq!(node.height, 1 + left.max(right));
             node.height
         }
         let mut seen = vec![false; map.nodes.len()];
-        visit(map, map.root, None, None, &mut seen);
+        visit(map, map.root, NONE, None, None, &mut seen);
         assert_eq!(seen.iter().filter(|&&live| live).count(), map.len());
         let mut free = map.free;
         while free != NONE {
@@ -1280,14 +1345,19 @@ mod tests {
 
 /// A borrowed, double-ended view over an ordered key interval.
 pub struct Range<'a, K, V> {
-    map: &'a BTreeMap<K, V>,
+    nodes: &'a [Node<K, V>],
     front: Vec<usize>,
     back: Vec<usize>,
     finished: bool,
 }
 impl<K, V> Clone for Range<'_, K, V> {
     fn clone(&self) -> Self {
-        Self { map: self.map, front: self.front.clone(), back: self.back.clone(), finished: self.finished }
+        Self { nodes: self.nodes, front: self.front.clone(), back: self.back.clone(), finished: self.finished }
+    }
+}
+impl<K, V> Default for Range<'_, K, V> {
+    fn default() -> Self {
+        Self { nodes: &[], front: Vec::new(), back: Vec::new(), finished: true }
     }
 }
 impl<K, V> Range<'_, K, V> {
@@ -1295,8 +1365,8 @@ impl<K, V> Range<'_, K, V> {
         if self.finished { return None; }
         let index = self.front.pop()?;
         if self.back.last() == Some(&index) { self.finished = true; }
-        let mut at = self.map.nodes[index].right;
-        while at != NONE { self.front.push(at); at = self.map.nodes[at].left; }
+        let mut at = self.nodes[index].right;
+        while at != NONE { self.front.push(at); at = self.nodes[at].left; }
         Some(index)
     }
 }
@@ -1304,7 +1374,7 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
     type Item = (&'a K, &'a V);
     fn next(&mut self) -> Option<Self::Item> {
         let index = self.next_index()?;
-        self.map.nodes[index].entry.as_ref().map(|(key, value)| (key, value))
+        self.nodes[index].entry.as_ref().map(|(key, value)| (key, value))
     }
 }
 impl<'a, K, V> core::iter::DoubleEndedIterator for Range<'a, K, V> {
@@ -1312,17 +1382,28 @@ impl<'a, K, V> core::iter::DoubleEndedIterator for Range<'a, K, V> {
         if self.finished { return None; }
         let index = self.back.pop()?;
         if self.front.last() == Some(&index) { self.finished = true; }
-        let mut at = self.map.nodes[index].left;
-        while at != NONE { self.back.push(at); at = self.map.nodes[at].right; }
-        self.map.nodes[index].entry.as_ref().map(|(key, value)| (key, value))
+        let mut at = self.nodes[index].left;
+        while at != NONE { self.back.push(at); at = self.nodes[at].right; }
+        self.nodes[index].entry.as_ref().map(|(key, value)| (key, value))
     }
 }
 impl<K, V> core::iter::FusedIterator for Range<'_, K, V> {}
+
+impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Range<'_, K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
 
 /// A mutable, double-ended view over an ordered key interval.
 pub struct RangeMut<'a, K, V> {
     entries: crate::vec::IntoIter<Option<(&'a K, &'a mut V)>>,
     keys: core::marker::PhantomData<&'a mut K>,
+}
+impl<K, V> Default for RangeMut<'_, K, V> {
+    fn default() -> Self {
+        Self { entries: Default::default(), keys: core::marker::PhantomData }
+    }
 }
 // SAFETY: the remaining entries hold disjoint exclusive borrows, just as
 // IterMut does. Keys are only exposed as shared references when yielded.
@@ -1341,6 +1422,75 @@ impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for RangeMut<'_,
             let (key, value) = entry.as_ref().unwrap();
             (*key, &**value)
         })).finish()
+    }
+}
+
+/// An iterator that removes entries accepted by the predicate as it advances.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct ExtractIf<'a, K, V, R, F> {
+    pred: F,
+    inner: ExtractIfInner<'a, K, V, R>,
+}
+
+pub(super) struct ExtractIfInner<'a, K, V, R> {
+    map: &'a mut BTreeMap<K, V>,
+    range: R,
+    next: usize,
+}
+
+impl<K, V, R> ExtractIfInner<'_, K, V, R> {
+    pub(super) fn peek(&self) -> Option<(&K, &V)> {
+        if self.next == NONE {
+            return None;
+        }
+        self.map.nodes[self.next].entry.as_ref().map(|(key, value)| (key, value))
+    }
+
+    pub(super) fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.map.len()))
+    }
+
+    pub(super) fn next<F>(&mut self, pred: &mut F) -> Option<(K, V)>
+    where K: PartialOrd, R: core::ops::RangeBounds<K>, F: FnMut(&K, &mut V) -> bool {
+        use core::ops::Bound::{Excluded, Included, Unbounded};
+
+        while self.next != NONE {
+            // If the predicate unwinds, the current entry stays in the map
+            // and the iterator cannot call the predicate a second time.
+            let index = core::mem::replace(&mut self.next, NONE);
+            let (key, value) = self.map.nodes[index].entry.as_mut().unwrap();
+            match self.range.end_bound() {
+                Included(end) if (*key).le(end) => {},
+                Excluded(end) if (*key).lt(end) => {},
+                Unbounded => {},
+                _ => return None,
+            }
+            let remove = pred(key, value);
+            let next = self.map.successor(index);
+            if remove {
+                let entry = self.map.remove_index(index);
+                self.next = next;
+                return Some(entry);
+            }
+            self.next = next;
+        }
+        None
+    }
+}
+
+impl<K, V, R, F> Iterator for ExtractIf<'_, K, V, R, F>
+where K: PartialOrd, R: core::ops::RangeBounds<K>, F: FnMut(&K, &mut V) -> bool {
+    type Item = (K, V);
+    fn next(&mut self) -> Option<Self::Item> { self.inner.next(&mut self.pred) }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+}
+
+impl<K, V, R, F> core::iter::FusedIterator for ExtractIf<'_, K, V, R, F>
+where K: PartialOrd, R: core::ops::RangeBounds<K>, F: FnMut(&K, &mut V) -> bool {}
+
+impl<K: core::fmt::Debug, V: core::fmt::Debug, R, F> core::fmt::Debug for ExtractIf<'_, K, V, R, F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtractIf").field("peek", &self.inner.peek()).finish_non_exhaustive()
     }
 }
 

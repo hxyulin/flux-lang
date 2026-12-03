@@ -19,4 +19,14 @@ fn main() {
     println!("{}", *cloned);
     drop(cloned);
     assert!(cell.try_borrow_mut().is_ok());
+
+    let values = RefCell::new(vec![5, 17, 29]);
+    let original = Ref::filter_map(values.borrow(), |v| v.get(3)).unwrap_err();
+    assert!(values.try_borrow_mut().is_err());
+    assert_eq!(original.as_slice(), &[5, 17, 29]);
+    let slice = Ref::filter_map(original, |v| v.get(1..)).unwrap();
+    assert!(values.try_borrow_mut().is_err());
+    println!("{:?}", &*slice);
+    drop(slice);
+    assert!(values.try_borrow_mut().is_ok());
 }

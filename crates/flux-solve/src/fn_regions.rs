@@ -236,6 +236,25 @@ pub fn same_mir_shape(items: &ItemTree, a: Ty, b: Ty) -> bool {
     same_shape_in(a, b, Some(items))
 }
 
+/// A concrete substitution can leave a callable whose counterparts use the
+/// compact representation. Match their Rust signatures before comparing rows.
+fn same_callable_shape(a: DynTy, b: DynTy) -> bool {
+    match (a.callable, b.callable) {
+        (Some(a), Some(b)) => same_shape(a, b),
+        (Some(explicit), None) | (None, Some(explicit)) => {
+            let (Some(sig), [inputs], [output]) = (explicit.fn_sig(), a.args, a.assoc_tys) else {
+                return false;
+            };
+            sig.abi == flux_hir::Abi::Rust
+                && !sig.is_unsafe
+                && !sig.is_variadic
+                && matches!(inputs.kind(), TyKind::Tuple(params) if params == sig.params())
+                && *output == sig.ret()
+        }
+        (None, None) => true,
+    }
+}
+
 fn same_shape_in(a: Ty, b: Ty, items: Option<&ItemTree>) -> bool {
     if a == b {
         return true;
@@ -270,7 +289,7 @@ fn same_shape_in(a: Ty, b: Ty, items: Option<&ItemTree>) -> bool {
                 && a.args == b.args
                 && a.assoc_names == b.assoc_names
                 && a.assoc_tys == b.assoc_tys
-                && matches!((a.callable, b.callable), (Some(a), Some(b)) if same_shape(a, b))
+                && same_callable_shape(a, b)
                 && compare_rows(object_binders(items, a), object_binders(items, b)) == Some(true)
         }
         _ => false,

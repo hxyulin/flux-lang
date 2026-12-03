@@ -7,18 +7,21 @@
 //! builders' methods (`field`, `entry`) take `&dyn Debug`; the values
 //! `Arguments` holds are their addresses and functions that format them.
 
+pub use crate::__derive_Debug as Debug;
+
 use crate::marker::PhantomData;
 use crate::option::Option::{self, None, Some};
 use crate::result::Result::{Err, Ok};
 
 mod builders;
 mod num;
+pub use num::NumBuffer;
 pub mod rt;
 
 pub use builders::{DebugList, DebugMap, DebugSet, DebugStruct, DebugTuple};
 
 /// What formatting may fail with.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug, Hash)]
 pub struct Error;
 
 impl Display for Error {
@@ -776,6 +779,18 @@ impl<T: ?Sized> Debug for *mut T {
     }
 }
 
+impl<F: crate::marker::FnPtr> Pointer for F {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        pointer_fmt_inner((*self).addr(), f)
+    }
+}
+
+impl<F: crate::marker::FnPtr> Debug for F {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        Pointer::fmt(self, f)
+    }
+}
+
 impl Display for bool {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         Display::fmt(if *self { "true" } else { "false" }, f)
@@ -1010,4 +1025,10 @@ tuple_debug! {
 
 impl Debug for ! {
     fn fmt(&self, _: &mut Formatter<'_>) -> Result { match *self {} }
+}
+
+impl Display for ! {
+    fn fmt(&self, _: &mut Formatter<'_>) -> Result {
+        match *self {}
+    }
 }

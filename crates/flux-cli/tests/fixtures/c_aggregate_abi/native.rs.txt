@@ -71,6 +71,23 @@ pub extern "C" fn nullable_nonzero(value: Option<core::num::NonZeroU8>) -> Optio
 #[unsafe(no_mangle)]
 pub extern "C" fn nullable_reference(value: Option<&u64>) -> Option<&u64> { value }
 
+use core::mem::MaybeUninit;
+#[repr(transparent)]
+pub struct OptionalToken(Option<Token>);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn uninit_token(value: MaybeUninit<OptionalToken>) -> MaybeUninit<OptionalToken> {
+    value
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn uninit_words(value: MaybeUninit<Words>) -> MaybeUninit<Words> {
+    // SAFETY: the caller in this fixture passes an initialized value.
+    let mut value = unsafe { value.assume_init() };
+    value.words[1] += 11;
+    MaybeUninit::new(value)
+}
+
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
 pub struct PackedWord {
@@ -89,4 +106,74 @@ pub extern "C" fn invoke_packed(callback: extern "C" fn([PackedWord; 5]) -> [Pac
     let mut values = [PackedWord { address: 2, value: 7 }; 5];
     values[4].address = 109;
     callback(values)[0].value
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn borrowed_slice_pressure(
+    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, bytes: &[u8], tail: u64,
+) -> u64 {
+    a + b + c + d + e + f + g + bytes.len() as u64 + u64::from(bytes[0]) + tail
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn borrowed_text() -> &'static str {
+    "native"
+}
+
+#[repr(C, packed(4))]
+pub struct PackedRecord {
+    tag: u32,
+    value: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn packed_record_pressure(
+    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
+    prefix: u8, record: PackedRecord, suffix: u8,
+) -> PackedRecord {
+    PackedRecord {
+        tag: record.tag + u32::from(prefix),
+        value: record.value + a + b + c + d + e + f + g + h + u64::from(suffix),
+    }
+}
+
+#[repr(C, packed)]
+pub struct PackedMixed {
+    tag: u32,
+    x: f32,
+    y: f32,
+    valid: bool,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn packed_mixed() -> PackedMixed {
+    PackedMixed { tag: 17, x: 1.5, y: -2.5, valid: true }
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub union PackedBits {
+    bytes: [u8; 16],
+    words: [u64; 2],
+}
+
+#[repr(C, packed)]
+pub struct PackedPacket {
+    bits: PackedBits,
+    tag: u32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn packed_packet(packet: PackedPacket) -> PackedPacket {
+    PackedPacket { bits: packet.bits, tag: packet.tag + 1 }
+}
+
+#[repr(C, packed)]
+pub struct PackedFloats {
+    values: [f32; 10],
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn packed_floats() -> PackedFloats {
+    PackedFloats { values: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0] }
 }

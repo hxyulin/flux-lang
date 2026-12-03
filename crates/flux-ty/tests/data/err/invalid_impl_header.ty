@@ -1,0 +1,8 @@
+fn fmt({error}, &mut Formatter) -> Result<(), Error>
+    self@0: {error}
+    f@1: &mut Formatter
+fn debug<T>(T) -> ()
+    value@0: T
+    args@1: (&T,)
+fn main() -> ()
+error 34..44: cannot find type `Unresolved` in this scope

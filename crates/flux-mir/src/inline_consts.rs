@@ -1,4 +1,4 @@
-//! Independent evaluation frames for closed inline constants.
+//! Independent evaluation frames for inline constants.
 use crate::{Body, Operand, Rvalue, StatementKind, TerminatorKind};
 use flux_hir::ItemTree;
 use flux_ty::{ClosureOwner, Ty, TyKind};
@@ -15,12 +15,15 @@ pub(crate) fn parameters(items: &ItemTree, owner: ClosureOwner) -> usize {
     }
 }
 
-/// An independent evaluation frame may use its owner's parameters in item
-/// references. Its storage types and region constraints are otherwise closed.
+/// An independent evaluation frame can use its owner's type and const
+/// parameters. Its region constraints remain independent of the owner.
 pub(crate) fn closed(body: &Body, parameters: usize) -> bool {
-    let open = |ty: Ty| ty.has_params() || ty.has_aliases() || ty.has_opaques() || ty.has_infer();
     fn valid_argument(ty: Ty, parameters: usize) -> bool {
-        if ty.has_aliases() || ty.has_opaques() || ty.has_infer() {
+        if ty.has_opaques()
+            || ty.has_infer()
+            || ty.has_error()
+            || (parameters == 0 && ty.has_aliases())
+        {
             return false;
         }
         match ty.kind() {
@@ -28,12 +31,10 @@ pub(crate) fn closed(body: &Body, parameters: usize) -> bool {
             _ => !ty.has_params() || ty.children().all(|child| valid_argument(child, parameters)),
         }
     }
-    let valid_item =
-        |ty: Ty| matches!(ty.kind(), TyKind::FnDef(_)) && valid_argument(ty, parameters);
     if body
         .locals
         .values()
-        .any(|local| open(local.ty) && !valid_item(local.ty))
+        .any(|local| !valid_argument(local.ty, parameters))
     {
         return false;
     }
@@ -61,18 +62,18 @@ pub(crate) fn closed(body: &Body, parameters: usize) -> bool {
         return false;
     }
     let operand_open = |operand: &Operand| match operand {
-        Operand::Const(crate::Constant::TyConst { value, .. }) => open(*value),
+        Operand::Const(crate::Constant::TyConst { value, .. }) => !valid_argument(*value, parameters),
         Operand::Const(
             crate::Constant::Item { args, .. }
             | crate::Constant::ItemRef { args, .. }
             | crate::Constant::Fn { args, .. },
         ) => args.iter().any(|&arg| !valid_argument(arg, parameters)),
-        Operand::Const(crate::Constant::FnItem(ty)) => open(*ty) && !valid_item(*ty),
+        Operand::Const(crate::Constant::FnItem(ty)) => !valid_argument(*ty, parameters),
         _ => false,
     };
     for data in body.blocks.values() {
         if let TerminatorKind::Call { generic_args, .. } = &data.terminator.kind
-            && generic_args.iter().any(|&arg| open(arg))
+            && generic_args.iter().any(|&arg| !valid_argument(arg, parameters))
         {
             return false;
         }
@@ -81,7 +82,7 @@ pub(crate) fn closed(body: &Body, parameters: usize) -> bool {
                 if matches!(value, Rvalue::Aggregate(crate::AggregateKind::Closure, _)) {
                     return false;
                 }
-                if matches!(value, Rvalue::OffsetOf(ty, _) if open(*ty)) {
+                if matches!(value, Rvalue::OffsetOf(ty, _) if !valid_argument(*ty, parameters)) {
                     return false;
                 }
                 if value.operands().any(operand_open) {

@@ -70,6 +70,17 @@ fn main() {
         }
         _ => panic!("missing key"),
     }
+    if let std::collections::hash_map::Entry::Vacant(entry) = keys.entry(Key { id: 1, label: 60 }) {
+        let entry = entry.insert_entry(70);
+        assert_eq!(entry.key().label, 60);
+        assert_eq!(*entry.get(), 70);
+    } else {
+        panic!("unexpected occupied entry");
+    }
+    let entry = keys.entry(Key { id: 1, label: 80 }).insert_entry(90);
+    assert_eq!(entry.key().label, 60);
+    assert_eq!(*entry.get(), 90);
+    assert_eq!(keys.len(), 1);
 
     let mut set: Set<usize> = (0..512).collect();
     for value in 0..512 { assert!(!set.insert(value)); }
@@ -106,11 +117,26 @@ fn main() {
     assert_eq!(reused.insert(17, 29), None);
     assert_eq!(reused.insert(21, 37), None);
     assert_eq!(reused.remove(&17), Some(29));
+    reused.shrink_to(40);
+    assert!(reused.capacity() >= 40);
+    assert!(reused.capacity() < before_shrink);
+    let capacity = reused.capacity();
+    reused.shrink_to(usize::MAX);
+    assert_eq!(reused.capacity(), capacity);
     reused.shrink_to_fit();
     assert!(reused.capacity() < before_shrink);
     assert_eq!(reused.remove(&21), Some(37));
     reused.shrink_to_fit();
     assert_eq!(reused.insert(9, 11), None);
     assert_eq!(reused.get(&9), Some(&11));
+    let mut shrinking_set = Set::default();
+    shrinking_set.reserve(200);
+    shrinking_set.insert(5);
+    let capacity = shrinking_set.capacity();
+    shrinking_set.shrink_to(20);
+    assert!(shrinking_set.capacity() >= 20 && shrinking_set.capacity() < capacity);
+    assert!(shrinking_set.remove(&5));
+    shrinking_set.shrink_to_fit();
+    assert_eq!(shrinking_set.capacity(), 0);
     println!("maps {sum} set {set_sum} drops {}", drops.get());
 }

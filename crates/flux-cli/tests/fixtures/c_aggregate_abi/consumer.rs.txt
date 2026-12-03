@@ -44,6 +44,9 @@ extern "C" fn inspect_node(value: Node) -> u64 { if value.next.is_null() { 42 } 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 struct Token(core::ptr::NonNull<u8>);
+use core::mem::MaybeUninit;
+#[repr(transparent)]
+struct OptionalToken(Option<Token>);
 unsafe fn invoke<A, R>(address: *mut u8, argument: A) -> R {
     // SAFETY: callers supply the native symbol with exactly this signature.
     let callback: unsafe extern "C" fn(A) -> R = unsafe { core::mem::transmute(address) };
@@ -60,6 +63,18 @@ extern "C" fn local_packed(mut values: [PackedWord; 5]) -> [PackedWord; 5] {
     values[0].value += values[4].address;
     values
 }
+
+#[repr(C, packed(4))]
+struct PackedRecord { tag: u32, value: u64 }
+#[repr(C, packed)]
+struct PackedMixed { tag: u32, x: f32, y: f32, valid: bool }
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+union PackedBits { bytes: [u8; 16], words: [u64; 2] }
+#[repr(C, packed)]
+struct PackedPacket { bits: PackedBits, tag: u32 }
+#[repr(C, packed)]
+struct PackedFloats { values: [f32; 10] }
 
 fn main() {
     assert_eq!(inspect_node(Node { next: core::ptr::null() }), 42);
@@ -87,9 +102,45 @@ fn main() {
         assert_eq!(got.unwrap().0.as_ptr(), token.0.as_ptr());
         let got: Option<Token> = invoke(nullable, None::<Token>);
         assert!(got.is_none());
+        let handle = dlsym(lib, c"uninit_token".as_ptr());
+        let got: MaybeUninit<OptionalToken> = invoke(handle, MaybeUninit::new(OptionalToken(Some(token))));
+        assert_eq!(got.assume_init().0.unwrap().0.as_ptr(), token.0.as_ptr());
+        let got: MaybeUninit<OptionalToken> = invoke(handle, MaybeUninit::new(OptionalToken(None)));
+        assert!(got.assume_init().0.is_none());
+        let words = dlsym(lib, c"uninit_words".as_ptr());
+        let got: MaybeUninit<Words> = invoke(words, MaybeUninit::new(Words { words: [17, 25] }));
+        assert_eq!(got.assume_init().words, [17, 36]);
         let borrowed = dlsym(lib, c"borrowed_word".as_ptr());
         let got: u64 = invoke(borrowed, &41u64);
         assert_eq!(got, 42);
+        let pressure: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, &[u8], u64) -> u64 =
+            core::mem::transmute(dlsym(lib, c"borrowed_slice_pressure".as_ptr()));
+        assert_eq!(pressure(1, 2, 3, 4, 5, 6, 7, &[8, 9, 10], 11), 50);
+        let text: unsafe extern "C" fn() -> &'static str =
+            core::mem::transmute(dlsym(lib, c"borrowed_text".as_ptr()));
+        assert_eq!(text(), "native");
+        let packed_pressure: unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u8, PackedRecord, u8,
+        ) -> PackedRecord =
+            core::mem::transmute(dlsym(lib, c"packed_record_pressure".as_ptr()));
+        let PackedRecord { tag, value: packed_value } =
+            packed_pressure(1, 2, 3, 4, 5, 6, 7, 8, 9, PackedRecord { tag: 10, value: 100 }, 11);
+        assert_eq!((tag, packed_value), (19, 147));
+        let packed_mixed: unsafe extern "C" fn() -> PackedMixed =
+            core::mem::transmute(dlsym(lib, c"packed_mixed".as_ptr()));
+        let PackedMixed { tag, x, y, valid } = packed_mixed();
+        assert_eq!((tag, x, y, valid), (17, 1.5, -2.5, true));
+        let packet = dlsym(lib, c"packed_packet".as_ptr());
+        let PackedPacket { bits, tag } = invoke(packet, PackedPacket {
+            bits: PackedBits { bytes: [109; 16] }, tag: 41,
+        });
+        assert_eq!(tag, 42);
+        let bytes = bits.bytes;
+        assert_eq!(bytes, [109; 16]);
+        let packed_floats: unsafe extern "C" fn() -> PackedFloats =
+            core::mem::transmute(dlsym(lib, c"packed_floats".as_ptr()));
+        let PackedFloats { values } = packed_floats();
+        assert_eq!((values[1], values[9]), (1.0, 9.0));
         let nonzero = dlsym(lib, c"nullable_nonzero".as_ptr());
         let got: Option<core::num::NonZeroU8> = invoke(nonzero, core::num::NonZeroU8::new(201));
         assert_eq!(got.unwrap().get(), 201);

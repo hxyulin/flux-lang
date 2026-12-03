@@ -506,9 +506,15 @@ fn lower_inner(
         let expand = || {
             inline_small_builtins
                 && inline_body_requested(items, instance.function)
-                && mir
-                    .instance_body(items, instance)
-                    .is_some_and(|(body, _)| small_import_body(function, body))
+                && match mir.function_body(items, &typed.sigs, instance.function) {
+                    // A deferred body may be loaded by another instance in
+                    // the same archive chunk before the inline copies are built.
+                    Ok(_) => mir
+                        .instance_body(items, instance)
+                        .is_some_and(|(body, _)| small_import_body(function, body)),
+                    // Let instance collection report the decode error.
+                    Err(_) => true,
+                }
         };
         if admitted.borrow().contains(&instance) {
             return !expand();
@@ -747,6 +753,21 @@ fn lower_inner(
         );
     }
     let instances = collected.instances;
+    let strong_symbols: FxHashSet<_> = instances
+        .iter()
+        .filter_map(|instance| {
+            let function = &items.functions[instance.function];
+            (!function.is_extern && !runtime_fallback(items, function))
+                .then_some(function.link_name)
+                .flatten()
+        })
+        .collect();
+    let is_overridden = |function: &flux_hir::Function| {
+        runtime_fallback(items, function)
+            && function
+                .link_name
+                .is_some_and(|name| strong_symbols.contains(&name))
+    };
     let required_instances = compilation.map_or_else(Vec::new, |compilation| {
         instances
             .iter()
@@ -759,12 +780,29 @@ fn lower_inner(
         return Err(errors);
     }
     let mut module = Module::default();
+    module
+        .assembly
+        .extend(items.global_assembly.iter().filter_map(|(krate, text)| {
+            let owns = compilation.is_none_or(|compilation| match compilation.kind {
+                OutputKind::Executable => !compilation.imported.contains(krate),
+                OutputKind::Library(owner) => *krate == owner,
+                OutputKind::BuiltinSuite => {
+                    let root = items.crates[krate.0 as usize].root;
+                    items.is_core(root) || items.is_std(root)
+                }
+                OutputKind::DependencySpecializations => false,
+            });
+            owns.then(|| text.clone())
+        }));
     let mut declared_abort = false;
     let mut declared: FxHashSet<_> = instances
         .iter()
         .filter(|&&instance| {
-            !items.functions[instance.function].is_extern
-                && items.functions[instance.function].link_name.is_some()
+            let function = &items.functions[instance.function];
+            !function.is_extern
+                && function.link_name.is_some()
+                && !function.is_naked
+                && !is_overridden(function)
                 && compilation.is_none_or(|c| owns_instance(items, instance, c))
         })
         .map(|instance| symbols.function(instance.function).name.clone())
@@ -959,6 +997,10 @@ fn lower_inner(
     let mut inline_copies = Vec::new();
     let mut deferred_inline = Vec::new();
     for instance in instances {
+        if is_overridden(&items.functions[instance.function]) {
+            ctx.declare_instance(instance, &mut declared, &mut module.decls);
+            continue;
+        }
         if admitted.contains(&instance)
             || compilation.is_some_and(|c| !owns_instance(items, instance, c))
         {
@@ -994,6 +1036,12 @@ fn lower_inner(
         if let (Some(timings), Some((substitute, start))) = (timings.as_deref_mut(), substituted) {
             timings.substitute += substitute;
             timings.validate += start.elapsed();
+        }
+        if items.functions[instance.function].is_naked {
+            let assembly = ctx.naked_assembly(instance, &body)?;
+            ctx.declare_instance(instance, &mut declared, &mut module.decls);
+            module.assembly.push(assembly);
+            continue;
         }
         let function = ctx.function(instance, &body, false);
         module.functions.push(function);
@@ -1102,7 +1150,8 @@ fn lower_inner(
     }
     let root = items.module_of(items.main_crate());
     let main = items.functions.iter().find(|(id, f)| {
-        f.name.as_str() == items.entry_function_name(items.main_crate())
+        !items.uses_native_entry(items.main_crate())
+            && f.name.as_str() == items.entry_function_name(items.main_crate())
             && f.loc.module == root
             && !f.is_extern
             && f.owner.is_none()
@@ -1486,6 +1535,15 @@ fn empty_cold_marker(info: &flux_hir::Function, body: &Body) -> bool {
         })
 }
 
+// The final executable can select a process-wide allocator or a core panic
+// handler, including one supplied by a dependency object.
+fn runtime_fallback(items: &flux_hir::ItemTree, function: &flux_hir::Function) -> bool {
+    function.link_name.is_some_and(|name| {
+        name.as_str() == "__flux_dispatch_panic" || name.as_str().starts_with("__flux_global_")
+    }) && function.name.as_str().starts_with("__default_")
+        && items.is_core(function.loc.module)
+}
+
 /// Limit imported bodies to small callable Rust functions with ordinary linkage.
 fn small_import_body(info: &flux_hir::Function, body: &Body) -> bool {
     let requested = matches!(
@@ -1863,7 +1921,7 @@ fn tag_int(bytes: u8) -> IntTy {
     }
 }
 
-/// Whether values of `ty` contain an array, so live in memory.
+/// Whether values of `ty` must stay in memory.
 fn is_memory(sigs: &Signatures, ty: Ty) -> bool {
     shapes::is_memory(sigs, ty, is_memory_uncached)
 }
@@ -1872,6 +1930,9 @@ fn is_memory_uncached(sigs: &Signatures, ty: Ty) -> bool {
     match ty.kind() {
         TyKind::Array(..) => true,
         TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt) => true,
+        // Arbitrary payload bytes, including an invalid enum tag, must
+        // survive a move or return without a typed load and store.
+        TyKind::Adt(adt, _) if sigs.builtins.maybe_uninit == Some(adt.strukt) => true,
         TyKind::Tuple(_) | TyKind::Adt(..) | TyKind::Closure(..) => {
             flux_solve::contents(sigs, ty)
                 .is_some_and(|fields| fields.iter().any(|&f| is_memory(sigs, f)))
@@ -2220,6 +2281,141 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn naked_assembly(
+        &mut self,
+        instance: Instance,
+        body: &Body,
+    ) -> Result<String, Vec<Diagnostic>> {
+        use flux_hir::AsmTemplatePiece;
+        use std::fmt::Write;
+
+        let items = &self.hir.items;
+        let function = &items.functions[instance.function];
+        let diagnostic = |range, message| {
+            let mut error = Diagnostic::new(range, message);
+            error.file = function.loc.file;
+            vec![error]
+        };
+        let (template, inputs, range) = body
+            .blocks
+            .values()
+            .flat_map(|block| &block.statements)
+            .find_map(|statement| match &statement.kind {
+                StatementKind::Assign(
+                    _,
+                    Rvalue::InlineAsm {
+                        template,
+                        options,
+                        inputs,
+                        ..
+                    },
+                ) if options.naked => Some((template, inputs, statement.range)),
+                _ => None,
+            })
+            .expect("a checked naked function has an assembly body");
+        let name = instance_symbol(self.hir, self.symbols, instance);
+        let prefix = if cfg!(target_vendor = "apple") {
+            "_"
+        } else {
+            ""
+        };
+        let name = format!("{prefix}{name}");
+        let mut text = match link_section(function.link_section) {
+            Ok(Some(section)) => format!(".section {section}\n"),
+            Ok(None) => String::from(".text\n"),
+            Err(message) => return Err(diagnostic(function.name_range, message.to_owned())),
+        };
+        writeln!(text, ".globl {name}").unwrap();
+        if generic_instance(items, instance) {
+            let directive = if cfg!(target_vendor = "apple") {
+                ".weak_definition"
+            } else {
+                ".weak"
+            };
+            writeln!(text, "{directive} {name}").unwrap();
+        }
+        if cfg!(target_arch = "aarch64") {
+            text.push_str(".p2align 2\n");
+        }
+        writeln!(text, "{name}:").unwrap();
+        for piece in template.iter() {
+            match *piece {
+                AsmTemplatePiece::Text(literal) => text.push_str(literal.as_str()),
+                AsmTemplatePiece::Operand { index, .. } => match inputs[index as usize] {
+                    Operand::Const(Constant::Fn { function, args, .. }) => {
+                        let instance = self.resolve_instance(Instance { function, args });
+                        write!(text, "{prefix}{}", self.pointer_symbol(instance)).unwrap();
+                    }
+                    Operand::Const(Constant::Static { id, .. }) => {
+                        write!(text, "{prefix}{}", self.constant_storage(id)).unwrap();
+                    }
+                    ref operand => {
+                        let Some(value) = self.assembly_integer(body, operand) else {
+                            return Err(diagnostic(
+                                range,
+                                "could not evaluate naked assembly constant".to_owned(),
+                            ));
+                        };
+                        text.push_str(&value);
+                    }
+                },
+            }
+        }
+        // A custom section belongs only to this function.
+        text.push_str("\n.text\n");
+        Ok(text)
+    }
+
+    fn assembly_integer(&mut self, body: &Body, operand: &Operand) -> Option<String> {
+        use flux_mir::eval::{Value, sign_extend};
+
+        let value = match *operand {
+            Operand::Const(Constant::Int { bits, ty }) => Value::Int { bits, ty },
+            Operand::Const(Constant::Item { id, args, .. }) => {
+                self.constant_item_value(id, args)?
+            }
+            Operand::Const(Constant::Inline { index, .. }) => self
+                .evaluator
+                .eval_inline_constant(
+                    &body.inline_constants[index as usize],
+                    &[],
+                    Default::default(),
+                )
+                .ok()?,
+            _ => return None,
+        };
+        let Value::Int { bits, ty } = value else {
+            return None;
+        };
+        Some(if ty.is_signed() {
+            sign_extend(bits, ty).to_string()
+        } else {
+            bits.to_string()
+        })
+    }
+
+    fn constant_item_value(
+        &mut self,
+        id: flux_hir::ConstId,
+        args: flux_ty::GenericArgs,
+    ) -> Option<flux_mir::eval::Value> {
+        let instance = flux_solve::traits::resolve_const(
+            &self.hir.items,
+            &self.typed.sigs,
+            flux_ty::ConstInstance { konst: id, args },
+        );
+        if let Some(value) = self
+            .const_values
+            .get(instance.konst, instance.args)
+            .or_else(|| self.instance_values.get(&instance))
+        {
+            return Some(value.clone());
+        }
+        let value = self.evaluator.eval_instance(instance).ok()?;
+        self.instance_values.insert(instance, value.clone());
+        Some(value)
+    }
+
     fn resolve_instance(&mut self, instance: Instance) -> Instance {
         if instance.args.is_empty()
             && !matches!(
@@ -2304,26 +2500,58 @@ impl Ctx<'_> {
         }
         if cfg!(target_arch = "x86_64") {
             let owner = body.owner.unwrap_or(instance.function);
-            let features = self.hir.items.functions[owner]
-                .target_features
-                .as_deref()
-                .unwrap_or(&[]);
+            let data = &self.hir.items.functions[owner];
+            let features = data.target_features.as_deref().unwrap_or(&[]);
+            // These `core::arch` functions require the caller to check CPUID.
+            // Their Rust signatures do not require a target-feature attribute for the instruction.
+            let instruction_feature = if self.hir.items.is_core(data.loc.module) {
+                match data.name.as_str() {
+                    "_mm_clflush" => Some("clflush"),
+                    "__rdtscp" => Some("rdtscp"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let fused_multiply = features
+                .iter()
+                .any(|feature| feature.as_str().starts_with("avx512"))
+                .then(|| "fma".to_owned());
             function.attrs.target_features =
-                keel_ir::X86TargetFeatures::new(features.iter().filter_map(|feature| {
-                    match feature.as_str() {
+                keel_ir::X86TargetFeatures::new(
+                    features.iter().filter_map(|feature| match feature.as_str() {
                         "sse" | "sse2" => None, // Part of Keel's x86-64 baseline.
                         "sse4.1" => Some("sse41".to_owned()),
                         "sse4.2" => Some("sse42".to_owned()),
+                        "sse4a" => Some("sse3".to_owned()),
+                        "cmpxchg16b" => Some("cx16".to_owned()),
+                        // The backend models these prerequisite sets. The library
+                        // encodes additional instructions in feature-guarded assembly.
+                        "avx512bf16" | "avx512bitalg" | "avx512fp16" | "avx512vbmi" | "avx512vbmi2" => {
+                            Some("avx512bw".to_owned())
+                        }
+                        "avx512ifma" | "avx512vnni" | "avx512vpopcntdq" => Some("avx512f".to_owned()),
+                        "avxifma" | "avxneconvert" | "avxvnni" | "avxvnniint8" | "avxvnniint16" => Some("avx2".to_owned()),
+                        "sha512" | "sm4" => Some("avx2".to_owned()),
+                        "sm3" => Some("avx".to_owned()),
+                        "xsavec" | "xsaveopt" | "xsaves" => Some("xsave".to_owned()),
+                        "fxsr" | "gfni" | "kl" | "tbm" | "widekl" => None,
                         feature => Some(feature.to_owned()),
-                    }
-                }))
+                    })
+                        .chain(instruction_feature.map(str::to_owned))
+                        .chain(fused_multiply),
+                )
                 .expect("validated x86 target features");
         }
+        let fallback = runtime_fallback(
+            &self.hir.items,
+            &self.hir.items.functions[instance.function],
+        );
         function.weak_odr =
-            self.compilation.is_some() && generic_instance(&self.hir.items, instance);
+            fallback || self.compilation.is_some() && generic_instance(&self.hir.items, instance);
         // Separate instances coalesce inside the executable and cannot be
         // interposed by another image. Hidden binding permits direct addresses.
-        function.hidden = self.compilation.is_some();
+        function.hidden = self.compilation.is_some() && !fallback;
         // Hidden strong definitions bind within this executable, so the
         // optimizer may substitute their bodies at direct calls. The linker may
         // keep another object's copy of a weak ODR instance instead, so those
@@ -2427,9 +2655,10 @@ impl Ctx<'_> {
         sig: &FnSig,
         pointer_wrapper: bool,
     ) -> Signature {
+        let variadic = self.hir.items.functions[instance.function].is_variadic;
         let mut signature =
             self.convention(instance)
-                .signature(&self.typed.sigs, &self.layouts, sig, false);
+                .signature(&self.typed.sigs, &self.layouts, sig, variadic);
         if !pointer_wrapper && self.takes_location(instance) {
             signature.params.push(AbiParam::new(Type::Ptr));
         }
@@ -2481,28 +2710,7 @@ impl Ctx<'_> {
             }
             None => (String::new(), 1, 1),
         };
-        use flux_mir::eval::Value as V;
-        let bytes = path
-            .bytes()
-            .map(|b| V::Int {
-                bits: u128::from(b),
-                ty: IntTy::U8,
-            })
-            .collect();
-        let value = V::Aggregate(
-            vec![
-                V::Ref(Arc::new(V::Aggregate(bytes))),
-                V::Int {
-                    bits: line as u128,
-                    ty: IntTy::U32,
-                },
-                V::Int {
-                    bits: column as u128,
-                    ty: IntTy::U32,
-                },
-            ]
-            .into(),
-        );
+        let value = flux_mir::eval::Value::caller_location(&path, line, column);
         let strukt = items.lang_enums[&flux_intern::Symbol::intern("Location")];
         let ty = Ty::adt(strukt, items.structs[strukt].name, &[]);
         let name = self.promoted(&value, ty);
@@ -2624,6 +2832,7 @@ impl Ctx<'_> {
         let layout = self.layouts.of(ty);
         match value {
             V::Uninit(_) => {}
+            V::ByteFill { byte, .. } => bytes[at..at + layout.size as usize].fill(*byte),
             V::Float { bits, .. } => put(bytes, at, u128::from(*bits), layout.size as usize),
             V::Int { bits, .. } => put(bytes, at, *bits, layout.size as usize),
             V::RawAddr(address) => put(bytes, at, u128::from(*address), 8),
@@ -2744,6 +2953,7 @@ impl Ctx<'_> {
                 let ty = flux_solve::fields(&self.typed.sigs, ty).unwrap()[*field as usize];
                 self.write_bytes(value, ty, at, bytes, addresses);
             }
+            V::UnionBytes(raw) => bytes[at..at + raw.len()].copy_from_slice(raw),
             V::Aggregate(elements) if matches!(ty.kind(), TyKind::Array(..)) => {
                 let elem = ty.sequence_elem().unwrap_or(Ty::ERROR);
                 let stride = self.layouts.of(elem).size as usize;
@@ -2855,7 +3065,7 @@ impl Ctx<'_> {
                 (self.promoted(pointee, array), Some(len))
             }
             // A `str` is its UTF-8 bytes.
-            (TyKind::Str, flux_mir::eval::Value::Aggregate(bytes)) => {
+            (TyKind::Str | TyKind::CStr, flux_mir::eval::Value::Aggregate(bytes)) => {
                 let len = bytes.len() as u64;
                 let array = Ty::array(Ty::int(IntTy::U8), len);
                 (self.promoted(pointee, array), Some(len))
@@ -3579,7 +3789,7 @@ impl Lower<'_, '_, '_> {
             let Constant::Item { id, args, ty } = constant else {
                 unreachable!("only named array constants are candidates");
             };
-            let Some(value) = self.constant_item_value(id, args) else {
+            let Some(value) = self.ctx.constant_item_value(id, args) else {
                 continue;
             };
             let TyKind::Array(elem, _) = ty.kind() else {
@@ -4541,29 +4751,6 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(exit);
     }
 
-    fn constant_item_value(
-        &mut self,
-        id: flux_hir::ConstId,
-        args: flux_ty::GenericArgs,
-    ) -> Option<flux_mir::eval::Value> {
-        let instance = flux_solve::traits::resolve_const(
-            &self.ctx.hir.items,
-            self.sigs,
-            flux_ty::ConstInstance { konst: id, args },
-        );
-        if let Some(value) = self
-            .ctx
-            .const_values
-            .get(instance.konst, instance.args)
-            .or_else(|| self.ctx.instance_values.get(&instance))
-        {
-            return Some(value.clone());
-        }
-        let value = self.ctx.evaluator.eval_instance(instance).ok()?;
-        self.ctx.instance_values.insert(instance, value.clone());
-        Some(value)
-    }
-
     /// An operand's leaves.
     fn operand(&mut self, operand: &Operand) -> Values {
         match operand {
@@ -4571,7 +4758,7 @@ impl Lower<'_, '_, '_> {
             Operand::Const(
                 Constant::Item { id, args, ty } | Constant::ItemRef { id, args, ty },
             ) => {
-                let Some(value) = self.constant_item_value(*id, args) else {
+                let Some(value) = self.ctx.constant_item_value(*id, args) else {
                     // Reported once code generation is done.
                     return self.zeroes(*ty);
                 };
@@ -4636,6 +4823,10 @@ impl Lower<'_, '_, '_> {
         if matches!(value, V::Uninit(_)) {
             return;
         }
+        if let V::ByteFill { byte, .. } = value {
+            self.fill_memory(address, ty, *byte);
+            return;
+        }
         let sigs = self.sigs;
         if !is_memory(sigs, ty) {
             let mut leaves = Values::new();
@@ -4649,6 +4840,9 @@ impl Lower<'_, '_, '_> {
                 let ty = flux_solve::fields(sigs, ty).unwrap()[*field as usize];
                 self.store_value(address, value, ty);
             }
+            (V::UnionBytes(_), _) => {
+                self.copy_constant_storage(address, value, ty);
+            }
             (V::Aggregate(elements), TyKind::Array(elem, _)) => {
                 let size = self.ctx.layouts.of(elem).size;
                 if elements.len() >= 128
@@ -4660,10 +4854,7 @@ impl Lower<'_, '_, '_> {
                 {
                     // Large lookup tables can share their read-only bytes.
                     // Copy them into the value's own storage for by-value uses.
-                    let name = self.ctx.promoted(value, ty);
-                    let data = self.b.import_data(&name);
-                    let source = self.b.ins().symbol_addr(keel_ir::Symbol::Data(data));
-                    self.copy(address, source, ty);
+                    self.copy_constant_storage(address, value, ty);
                     return;
                 }
                 for (i, element) in elements.iter().enumerate() {
@@ -4697,6 +4888,13 @@ impl Lower<'_, '_, '_> {
         }
     }
 
+    fn copy_constant_storage(&mut self, address: Value, value: &flux_mir::eval::Value, ty: Ty) {
+        let name = self.ctx.promoted(value, ty);
+        let data = self.b.import_data(&name);
+        let source = self.b.ins().symbol_addr(keel_ir::Symbol::Data(data));
+        self.copy(address, source, ty);
+    }
+
     /// Zero leaves of type `ty`: a value for code that is never output.
     fn zeroes(&mut self, ty: Ty) -> Values {
         if is_memory(self.sigs, ty) {
@@ -4724,11 +4922,29 @@ impl Lower<'_, '_, '_> {
             .collect()
     }
 
+    fn fill_memory(&mut self, address: Value, ty: Ty, byte: u8) {
+        let size = self.ctx.layouts.of(ty).size;
+        if size != 0 {
+            let byte = self.b.ins().iconst(Type::I8, i64::from(byte));
+            let bytes = self.b.ins().iconst(Type::I64, size as i64);
+            self.b
+                .ins()
+                .intrinsic(Intrinsic::Memset, &[address, byte, bytes]);
+        }
+    }
+
+    fn filled_leaves(&mut self, ty: Ty, byte: u8) -> Values {
+        let address = self.new_slot(ty);
+        self.fill_memory(address, ty, byte);
+        self.load(Location::Memory(address), ty)
+    }
+
     /// A constant item's value, of type `ty`, as leaves.
     fn value_leaves(&mut self, value: &flux_mir::eval::Value, ty: Ty, out: &mut Values) {
         use flux_mir::eval::Value as V;
         match value {
             V::Uninit(_) => out.extend(self.zeroes(ty)),
+            V::ByteFill { byte, .. } => out.extend(self.filled_leaves(ty, *byte)),
             V::Float { bits, ty } => out.push(self.float_const(*bits, *ty)),
             V::Int { bits, ty } => out.push(self.int_const(*bits, *ty)),
             V::RawAddr(address) => {
@@ -4806,7 +5022,7 @@ impl Lower<'_, '_, '_> {
                     out.push(self.int_const(u128::from(len), IntTy::Usize));
                 }
             }
-            V::Union { .. } => unreachable!("union values use memory storage"),
+            V::Union { .. } | V::UnionBytes(_) => unreachable!("union values use memory storage"),
             V::Aggregate(fields) => {
                 let types = flux_solve::fields(self.sigs, ty).unwrap_or_default();
                 for (field, &field_ty) in fields.iter().zip(types) {
@@ -5061,7 +5277,7 @@ impl Lower<'_, '_, '_> {
                 };
                 let (pointee_of, object) = flux_solve::object_unsize(self.sigs, pointee_of, object)
                     .expect("validated structural object unsizing");
-                let leaves = self.operand(operand);
+                let mut leaves = self.operand(operand);
                 // Weakening a raw pointer's mutability retains the same
                 // object and vtable; it is not a supertrait upcast.
                 if pointee_of == object
@@ -5085,12 +5301,15 @@ impl Lower<'_, '_, '_> {
                         address,
                         address_flags(&self.address_align, address, Type::Ptr),
                     );
-                    return smallvec![leaves[0], vtable];
+                    leaves[1] = vtable;
+                    return leaves;
                 }
                 let name = self.ctx.vtable(object, pointee_of);
                 let data = self.b.import_data(&name);
                 let vtable = self.b.ins().symbol_addr(keel_ir::Symbol::Data(data));
-                smallvec![leaves[0], vtable]
+                // A custom Box retains its allocator after the data address.
+                leaves.insert(1, vtable);
+                leaves
             }
             Rvalue::Unsize(operand, _) => {
                 let from = self.body.operand_ty(operand, self.sigs);
@@ -5101,8 +5320,9 @@ impl Lower<'_, '_, '_> {
                     Some(TyKind::Array(_, len)) => array_len(len),
                     _ => 0,
                 };
-                let pointer = self.operand(operand)[0];
-                smallvec![pointer, self.int_const(u128::from(len), IntTy::Usize)]
+                let mut values = self.operand(operand);
+                values.insert(1, self.int_const(u128::from(len), IntTy::Usize));
+                values
             }
             // The address of element `start`, and `end - start` elements.
             Rvalue::Subslice { slice, start, end } => {
@@ -5199,7 +5419,10 @@ impl Lower<'_, '_, '_> {
                 }
                 value = self.b.ins().convert(ConvertOp::Bitcast, float, value);
             }
-            arguments.push(value);
+            let late_output = matches!(register, AsmRegister::LateOutputFixed(_));
+            if !late_output {
+                arguments.push(value);
+            }
             let class = register.fixed().map_or_else(
                 || {
                     if matches!(register.class(), AsmRegister::Reg | AsmRegister::RegByte) {
@@ -5215,12 +5438,18 @@ impl Lower<'_, '_, '_> {
                 input_constraints.push(class);
             } else {
                 template_indices.push(types.len());
-                input_constraints.push(types.len().to_string());
+                if !late_output {
+                    input_constraints.push(types.len().to_string());
+                }
                 types.push(self.b.function().value_type(value));
                 transports.push((original, widened, vector.then_some(ty)));
-                // Keep outputs distinct from unrelated inputs even when their
-                // incoming values are equal. This is conservative for late outputs.
-                constraints.push(format!("=&{class}"));
+                // A fixed late output can share a register with an input.
+                // Other outputs keep the existing conservative allocation.
+                constraints.push(if late_output {
+                    format!("={class}")
+                } else {
+                    format!("=&{class}")
+                });
             }
         }
         constraints.extend(input_constraints);
@@ -5245,36 +5474,11 @@ impl Lower<'_, '_, '_> {
                 AsmTemplatePiece::Operand { index, modifier } => {
                     use std::fmt::Write;
                     if registers[*index as usize] == AsmRegister::Const {
-                        use flux_mir::eval::{Value, sign_extend};
-                        let value = match inputs[*index as usize] {
-                            Operand::Const(Constant::Int { bits, ty }) => Value::Int { bits, ty },
-                            Operand::Const(Constant::Item { id, args, .. }) => {
-                                let Some(value) = self.constant_item_value(id, args) else {
-                                    // An evaluation diagnostic will discard this function.
-                                    text.push('0');
-                                    continue;
-                                };
-                                value
-                            }
-                            Operand::Const(Constant::Inline { index, .. }) => self
-                                .ctx
-                                .evaluator
-                                .eval_inline_constant(
-                                    &self.body.inline_constants[index as usize],
-                                    &[],
-                                    Default::default(),
-                                )
-                                .expect("inline constant passed instance collection"),
-                            _ => unreachable!("assembly constant is a concrete integer"),
-                        };
-                        let Value::Int { bits, ty } = value else {
-                            unreachable!("assembly constant was checked as an integer");
-                        };
-                        if ty.is_signed() {
-                            write!(text, "{}", sign_extend(bits, ty)).unwrap();
-                        } else {
-                            write!(text, "{bits}").unwrap();
-                        }
+                        let value = self
+                            .ctx
+                            .assembly_integer(self.body, &inputs[*index as usize]);
+                        // Failed constant evaluation is reported after lowering.
+                        text.push_str(value.as_deref().unwrap_or("0"));
                         continue;
                     }
 
@@ -5669,23 +5873,22 @@ impl Lower<'_, '_, '_> {
             let equal = matches!(op, BinOp::Eq | BinOp::Le | BinOp::Ge);
             return Some(self.b.ins().iconst(Type::I8, i64::from(equal)));
         }
-        if matches!(ty.kind(), TyKind::RawPtr(..)) && matches!(op, BinOp::Eq | BinOp::Ne) {
+        if matches!(ty.kind(), TyKind::RawPtr(..)) && is_fat(self.sigs, ty) {
             let left = self.operand(l);
             let right = self.operand(r);
-            assert_eq!(left.len(), right.len());
-            let mut equal = self.b.ins().icmp(IntCC::Eq, left[0], right[0]);
-            for (&a, &b) in left.iter().zip(&right).skip(1) {
-                let component = self.b.ins().icmp(IntCC::Eq, a, b);
-                equal = self.b.ins().and(equal, component);
-            }
-            return Some(if op == BinOp::Ne {
-                {
-                    let one = self.b.ins().iconst(Type::I8, 1);
-                    self.b.ins().xor(equal, one)
-                }
-            } else {
-                equal
-            });
+            let cc = match op {
+                BinOp::Eq => IntCC::Eq,
+                BinOp::Ne => IntCC::Ne,
+                BinOp::Lt => IntCC::Ult,
+                BinOp::Le => IntCC::Ule,
+                BinOp::Gt => IntCC::Ugt,
+                BinOp::Ge => IntCC::Uge,
+                _ => unreachable!("typed pointer comparison"),
+            };
+            let address_eq = self.b.ins().icmp(IntCC::Eq, left[0], right[0]);
+            let address_cmp = self.b.ins().icmp(cc, left[0], right[0]);
+            let metadata_cmp = self.b.ins().icmp(cc, left[1], right[1]);
+            return Some(self.b.ins().select(address_eq, metadata_cmp, address_cmp));
         }
         let a = self.scalar(l)?;
         let b = self.scalar(r)?;
@@ -5901,6 +6104,44 @@ impl Lower<'_, '_, '_> {
                     self.neon_intrinsic(*func, generic_args, args, dest, *target);
                     return;
                 }
+                if items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::ZeroedMaybeUninit)
+                {
+                    let (location, ty) = self.locate(dest);
+                    if let Location::Memory(address) = location {
+                        self.fill_memory(address, ty, 0);
+                    } else {
+                        let values = self.filled_leaves(ty, 0);
+                        self.write(dest, &values);
+                    }
+                    if let Some(target) = target {
+                        self.b.ins().jump(self.blocks[target.index()], &[]);
+                    } else {
+                        self.b.ins().trap();
+                    }
+                    return;
+                }
+                if let Some(
+                    intrinsic @ (flux_hir::Intrinsic::VaStart | flux_hir::Intrinsic::VaArg),
+                ) = items.functions[*func].intrinsic
+                {
+                    let (_, ty) = self.locate(dest);
+                    let values = if intrinsic == flux_hir::Intrinsic::VaStart {
+                        let list = self.new_slot(ty);
+                        self.b.ins().intrinsic(Intrinsic::VaStart, &[list]);
+                        self.load(Location::Memory(list), ty)
+                    } else {
+                        let list = self.scalar(&args[0]).expect("va_list receiver");
+                        let result = keel_type(ty).expect("C variadic arguments have scalar types");
+                        smallvec![self.b.ins().va_arg(result, list)]
+                    };
+                    self.write(dest, &values);
+                    if let Some(target) = target {
+                        self.b.ins().jump(self.blocks[target.index()], &[]);
+                    } else {
+                        self.b.ins().trap();
+                    }
+                    return;
+                }
                 if let Some(
                     intrinsic @ (flux_hir::Intrinsic::Copy
                     | flux_hir::Intrinsic::CopyNonoverlapping),
@@ -5922,6 +6163,63 @@ impl Lower<'_, '_, '_> {
                             .ins()
                             .intrinsic(operation, &[destination, source, bytes]);
                     }
+                    if let Some(target) = target {
+                        self.b.ins().jump(self.blocks[target.index()], &[]);
+                    } else {
+                        self.b.ins().trap();
+                    }
+                    return;
+                }
+                if items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::WriteBytes) {
+                    let size = self.ctx.layouts.of(generic_args[0]).size;
+                    if size != 0 {
+                        let destination = self.scalar(&args[0]).expect("fill destination pointer");
+                        let byte = self.scalar(&args[1]).expect("fill byte");
+                        let count = self.scalar(&args[2]).expect("fill count");
+                        let stride = self.b.ins().iconst(Type::I64, size as i64);
+                        let bytes = self.b.ins().imul(count, stride);
+                        self.b
+                            .ins()
+                            .intrinsic(Intrinsic::Memset, &[destination, byte, bytes]);
+                    }
+                    if let Some(target) = target {
+                        self.b.ins().jump(self.blocks[target.index()], &[]);
+                    } else {
+                        self.b.ins().trap();
+                    }
+                    return;
+                }
+                if items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::SpinLoop) {
+                    let hint = keel_ir::InlineAsm::new(crate::SPIN_LOOP_TEMPLATE, "", &[])
+                        .expect("valid spin-loop hint");
+                    self.b.ins().inline_asm(hint, &[]);
+                    if let Some(target) = target {
+                        self.b.ins().jump(self.blocks[target.index()], &[]);
+                    } else {
+                        self.b.ins().trap();
+                    }
+                    return;
+                }
+                if items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::BlackBox) {
+                    let ty = generic_args[0];
+                    let layout = self.ctx.layouts.of(ty);
+                    let values = self.operand(&args[0]);
+                    let result = if layout.size == 0 {
+                        let barrier = keel_ir::InlineAsm::new("", "~{memory}", &[])
+                            .expect("valid black box barrier");
+                        self.b.ins().inline_asm(barrier, &[]);
+                        values
+                    } else {
+                        // Pass the address to an opaque instruction and use
+                        // the post-barrier value, including for aggregates.
+                        let slot = self.aligned_slot(layout.size, layout.align);
+                        self.store(slot, ty, &values);
+                        let barrier = keel_ir::InlineAsm::new("", "r,~{memory}", &[])
+                            .expect("valid black box barrier");
+                        self.b.ins().inline_asm(barrier, &[slot]);
+                        self.load(Location::Memory(slot), ty)
+                    };
+                    self.write(dest, &result);
                     if let Some(target) = target {
                         self.b.ins().jump(self.blocks[target.index()], &[]);
                     } else {
@@ -6009,9 +6307,22 @@ impl Lower<'_, '_, '_> {
                         flags.volatile = true;
                         if intrinsic == flux_hir::Intrinsic::ReadVolatile {
                             let value = self.b.ins().load_with_flags(machine, address, flags);
-                            self.write(dest, &[value]);
+                            let result = if is_memory(self.sigs, ty) {
+                                let slot = self.aligned_slot(layout.size, layout.align);
+                                self.b.ins().store_with_flags(value, slot, aligned(machine));
+                                slot
+                            } else {
+                                value
+                            };
+                            self.write(dest, &[result]);
                         } else {
-                            let value = self.operand(&args[1])[0];
+                            let mut value = self.operand(&args[1])[0];
+                            if is_memory(self.sigs, ty) {
+                                value =
+                                    self.b
+                                        .ins()
+                                        .load_with_flags(machine, value, aligned(machine));
+                            }
                             self.b.ins().store_with_flags(value, address, flags);
                         }
                     } else {
@@ -6807,7 +7118,8 @@ impl Lower<'_, '_, '_> {
             let TyKind::Value(strategy) = generic_args[0].kind() else {
                 unreachable!("validated prefetch strategy")
             };
-            let id = match strategy.bits() {
+            // Baseline x86-64 uses the same locality hints for read and write prefetches.
+            let id = match strategy.bits() & 3 {
                 0 => Intrinsic::X86Prefetchnta,
                 1 => Intrinsic::X86Prefetcht2,
                 2 => Intrinsic::X86Prefetcht1,

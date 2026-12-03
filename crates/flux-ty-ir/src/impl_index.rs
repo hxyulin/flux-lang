@@ -137,6 +137,11 @@ impl ImplIndex {
         self.impls_with_head(items, t, head(ty))
     }
 
+    /// Whether an impl names this ADT as its outermost self type.
+    pub fn has_nominal_impl(&self, trait_: TraitId, strukt: StructId) -> bool {
+        self.by_head.contains_key(&(trait_, Head::Adt(strukt)))
+    }
+
     /// The `impl` blocks of `t` that may be for a type with constructor
     /// `head`, or for any type without one, in source order.
     pub fn impls_with_head<'s>(

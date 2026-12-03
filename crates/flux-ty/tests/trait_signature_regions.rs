@@ -171,6 +171,23 @@ fn required_outlives_are_checked_not_assumed() {
 }
 
 #[test]
+fn nested_iterator_projection_needs_its_input_to_outlive_the_borrow() {
+    for (bound, accepted) in [(": 'static", true), ("", false)] {
+        let source = format!(
+            "trait Component{bound} {{}}
+             trait Parent: Component {{ type Collection: Collection; }}
+             trait Collection {{ type Iter<'a>: Iterator<Item = u32> where Self: 'a; }}
+             type Source<'a, P> = <<P as Parent>::Collection as Collection>::Iter<'a>;
+             fn need<'a, P: Parent>(_: &'a ()) where Source<'a, P>: DoubleEndedIterator {{}}
+             fn main() {{}}"
+        );
+        oracle(&source, accepted);
+        let (_, _, messages) = resolve(&source);
+        assert_eq!(messages.is_empty(), accepted, "{source}: {messages:?}");
+    }
+}
+
+#[test]
 fn helper_maps_repeated_static_and_nested_type_regions() {
     let source = "trait Tr<'a, 'b: 'a, T: 'b> {} fn f<'x, 'y, T: 'y, N: Tr<'x, 'x, (&'y T, &'static i32)>>() where 'y: 'x {} fn main() {}";
     oracle(source, true);

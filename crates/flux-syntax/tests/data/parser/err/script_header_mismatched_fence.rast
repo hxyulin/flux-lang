@@ -1,0 +1,17 @@
+SOURCE_FILE@0..53
+  FRONTMATTER@0..39 "---cargo\n[dependencie ..."
+  WHITESPACE@39..40 "\n"
+  FN@40..52
+    FN_KW@40..42 "fn"
+    WHITESPACE@42..43 " "
+    NAME@43..47
+      IDENT@43..47 "main"
+    PARAM_LIST@47..49
+      L_PAREN@47..48 "("
+      R_PAREN@48..49 ")"
+    WHITESPACE@49..50 " "
+    BLOCK_EXPR@50..52
+      L_CURLY@50..51 "{"
+      R_CURLY@51..52 "}"
+  WHITESPACE@52..53 "\n"
+error 0..39: frontmatter close does not match the opening

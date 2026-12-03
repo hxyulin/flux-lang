@@ -284,3 +284,58 @@ fn missing_free_callback_metadata_fails_closed() {
         );
     }
 }
+
+#[test]
+fn stored_item_keeps_its_early_lifetimes() {
+    let source = r#"
+        struct Input<'source, 'config>(&'source str, &'config ());
+        fn parse<'source: 'config, 'config>(
+            input: &mut Input<'source, 'config>,
+        ) -> &'source str { input.0 }
+        fn run<'source: 'config, 'config, F>(
+            input: &mut Input<'source, 'config>,
+            mut parser: F,
+        ) -> &'source str
+        where F: for<'borrow> FnMut(&'borrow mut Input<'source, 'config>) -> &'source str
+        { parser(input) }
+        fn main() {
+            let parser = parse;
+            {
+                let first = String::from("first");
+                run(&mut Input(&first, &()), parser);
+            }
+            {
+                let second = String::from("second");
+                run(&mut Input(&second, &()), parser);
+            }
+        }
+    "#;
+    let dir = std::env::temp_dir().join(format!("flux-stored-early-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fixed_lifetimes.rs");
+    std::fs::write(&path, source).unwrap();
+    let rustc = Command::new("rustc")
+        .args(["--edition=2024", "--emit=metadata", "--out-dir"])
+        .arg(&dir)
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&rustc.stderr);
+    assert!(!rustc.status.success(), "{stderr}");
+    assert!(stderr.contains("`first` does not live long enough"), "{stderr}");
+
+    let (db, _, hir) = flux_hir::lower_text(&path, source);
+    assert!(db.syntax_errors().is_empty(), "{:?}", db.syntax_errors());
+    assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    let typed = flux_mir::check_file(&hir);
+    assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+    let mir = flux_mir::build_file(&hir, &typed);
+    assert!(
+        mir.diagnostics
+            .iter()
+            .any(|d| d.message == "`first` does not live long enough"),
+        "{:?}",
+        mir.diagnostics
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

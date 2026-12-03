@@ -11,6 +11,7 @@ use flux_ty::{
     ClosureOwner, GenericArgs, InferenceResult, IntTy, Mutability, Ty, TyKind, TypedFile,
 };
 
+use crate::imported::ImportedMir;
 use crate::{
     AggregateKind, AssertMessage, BasicBlock, BasicBlockData, BinOp, Body, CaptureUse, Constant,
     FileMir, Local, LocalDecl, LocalKind, Operand, Place, PlaceTy, ProjectionElem, Rvalue,
@@ -26,6 +27,77 @@ fn record_variant(target: RecordTarget, ty: Ty) -> Option<(StructId, u32)> {
             TyKind::Adt(adt, _) => Some((adt.strukt, 0)),
             _ => None,
         },
+    }
+}
+
+/// Proves that a constant spread's value carries no destructor work from
+/// its constructors. An opaque initializer, including a const call, keeps
+/// the ordinary drop check.
+fn const_value_is_dropless(
+    hir: &Hir,
+    typed: &TypedFile,
+    body: &flux_hir::Body,
+    types: &InferenceResult,
+    expr: ExprId,
+    active: &mut rustc_hash::FxHashSet<ConstId>,
+) -> bool {
+    let Some(&ty) = types.expr_types.get(expr) else {
+        return false;
+    };
+    if ty == Ty::ERROR {
+        return false;
+    }
+    if !flux_solve::traits::needs_drop(&hir.items, &typed.sigs, &[], ty) {
+        return true;
+    }
+    let TyKind::Adt(adt, _) = ty.kind() else {
+        return false;
+    };
+    if flux_solve::traits::drop_impl(&hir.items, &typed.sigs, adt.strukt).is_some() {
+        return false;
+    }
+    let mut input_is_dropless =
+        |input| const_value_is_dropless(hir, typed, body, types, input, active);
+    match body.exprs[expr] {
+        Expr::Path(Res::Struct(_) | Res::Variant(..)) => true,
+        Expr::Record {
+            fields,
+            spread: None,
+            ..
+        } => body.lists[fields]
+            .iter()
+            .all(|&(_, value)| input_is_dropless(value)),
+        Expr::Call { callee, args }
+            if matches!(
+                body.exprs[callee],
+                Expr::Path(Res::Struct(_) | Res::Variant(..))
+            ) =>
+        {
+            body.lists[args].iter().copied().all(input_is_dropless)
+        }
+        Expr::Block {
+            stmts,
+            tail: Some(tail),
+            ..
+        } if body.lists[stmts].is_empty() => input_is_dropless(tail),
+        Expr::Path(res @ (Res::Const(_) | Res::Assoc { .. })) => {
+            let konst = match (types.consts.get(expr), res) {
+                (Some(instance), _) => instance.konst,
+                (None, Res::Const(konst)) => konst,
+                _ => return false,
+            };
+            let (Some((body, _)), Some(types)) = (hir.const_body(konst), typed.consts.get(konst))
+            else {
+                return false;
+            };
+            if !active.insert(konst) {
+                return false;
+            }
+            let proven = const_value_is_dropless(hir, typed, body, types, body.root, active);
+            active.remove(&konst);
+            proven
+        }
+        _ => false,
     }
 }
 
@@ -223,6 +295,7 @@ fn build_and_check_file(
         &typed.sigs,
         imported.map_or(0, |i| i.source_counts().structs),
     );
+    let mut warnings = Vec::new();
     let check = |body: &Body, file, is_const, requirements: &crate::borrowck::Requirements| {
         let (found, own) = check_body(hir, typed, body, is_const, requirements);
         let found: Vec<_> = found
@@ -260,7 +333,7 @@ fn build_and_check_file(
                 .built(&hir.items, &typed.sigs, ClosureOwner::Const(id))
                 .expect("checked constant has MIR"),
             None => {
-                let mut built = Built::konst(hir, typed, id, strategy);
+                let mut built = Built::konst(hir, typed, id, strategy, imported);
                 built.check(hir, typed, hir.items.consts[id].loc.file, true);
                 built
             }
@@ -324,7 +397,7 @@ fn build_and_check_file(
                 };
                 built
             }
-            None => Built::function(hir, typed, id, strategy),
+            None => Built::function(hir, typed, id, strategy, imported),
         };
         let mut callees = built.body.callees();
         callees.extend(built.body.object_methods(&hir.items));
@@ -359,7 +432,7 @@ fn build_and_check_file(
     diagnostics.extend(crate::borrowck::check_signature_projection_requirements(
         &hir.items,
         &typed.sigs,
-        source.functions,
+        source,
     ));
     diagnostics.extend(crate::borrowck::check_adt_declarations(
         &hir.items,
@@ -485,24 +558,40 @@ fn build_and_check_file(
         // rustc lints associated constants even where they are unused.
         let linted = bodies
             .iter()
-            .map(|(id, body)| (hir.items.functions[id].loc.file, body))
+            .map(|(id, body)| (hir.items.functions[id].loc, body))
             .chain(
                 closures
                     .iter()
-                    .map(|((c, _), body)| (closure_loc(hir, c.owner).file, body)),
+                    .map(|((c, _), body)| (closure_loc(hir, c.owner), body)),
             )
             .chain(consts.iter().filter_map(|(id, body)| {
                 let data = &hir.items.consts[id];
-                data.owner.map(|_| (data.loc.file, body))
+                data.owner.map(|_| (data.loc, body))
             }));
-        for (file, body) in linted {
-            let found = crate::lint::check(body, &typed.sigs, &const_values);
-            diagnostics.extend(
-                found
-                    .into_iter()
-                    .map(|d| flux_hir::Diagnostic { file, ..d }),
-            );
+        for (loc, body) in linted {
+            crate::lint::check(body, &typed.sigs, &const_values, |name, mut diagnostic| {
+                use flux_hir::LintLevel;
+                diagnostic.file = loc.file;
+                match hir
+                    .items
+                    .lint_level_at(loc.module, loc.file, diagnostic.range, name)
+                {
+                    LintLevel::Allow => {}
+                    LintLevel::Expect => hir.items.fulfill_lint_expectation_at(
+                        loc.module,
+                        loc.file,
+                        diagnostic.range,
+                        name,
+                    ),
+                    LintLevel::Warn => warnings.push(diagnostic),
+                    LintLevel::Deny | LintLevel::Forbid => diagnostics.push(diagnostic),
+                }
+            });
         }
+        let (unfulfilled_errors, unfulfilled_warnings) =
+            hir.items.lint_expectation_diagnostics(crate::lint::NAMES);
+        diagnostics.extend(unfulfilled_errors);
+        warnings.extend(unfulfilled_warnings);
     }
     diagnostics.extend(crate::coroutine::check_recursive_layouts(
         hir,
@@ -510,6 +599,7 @@ fn build_and_check_file(
         &closures,
     ));
     flux_hir::Diagnostic::sort(&mut diagnostics);
+    flux_hir::Diagnostic::sort(&mut warnings);
     let mir = FileMir {
         panic_strategy: strategy,
         deferred_functions: Default::default(),
@@ -519,6 +609,7 @@ fn build_and_check_file(
         const_values,
         discriminants,
         diagnostics,
+        warnings,
         bugs,
     };
     // Code generation trusts the types of places: check them. The
@@ -711,7 +802,8 @@ fn check_clean_bodies_inner(
         {
             continue;
         }
-        let body = build(hir, typed, id);
+        let body =
+            build_function_with_imports(hir, typed, id, crate::PanicStrategy::Abort, imported);
         let file = data.loc.file;
         // Its closures first, for what they require of it.
         let mut found: Vec<ExprId> = result.closures.iter().map(|(e, _)| e).collect();
@@ -719,7 +811,14 @@ fn check_clean_bodies_inner(
         let mut requirements = crate::borrowck::Requirements::default();
         let mut errors = Vec::new();
         for expr in found {
-            let closure = build_closure(hir, typed, ClosureOwner::Function(id), expr);
+            let closure = build_closure_with_imports(
+                hir,
+                typed,
+                ClosureOwner::Function(id),
+                expr,
+                crate::PanicStrategy::Abort,
+                imported,
+            );
             let (found, required) = check_body(hir, typed, &closure, false, &requirements);
             errors.extend(found);
             requirements.insert(
@@ -765,7 +864,7 @@ fn check_clean_patterns(
                         .expect("checked constant has MIR")
                         .body
                 }
-                None => build_const(hir, typed, id),
+                None => build_const(hir, typed, id, imported),
             };
             queue.extend(body.callees());
             consts.insert(id, body);
@@ -785,7 +884,9 @@ fn check_clean_patterns(
                     .expect("it has a body")
                     .body
             }
-            None => build(hir, typed, id),
+            None => {
+                build_function_with_imports(hir, typed, id, crate::PanicStrategy::Abort, imported)
+            }
         };
         let mut callees = body.callees();
         callees.extend(body.object_methods(&hir.items));
@@ -836,16 +937,26 @@ fn check_patterns(
             return None;
         }
         fn pattern(
-            items: &ItemTree,
-            sigs: &flux_ty::Signatures,
+            evaluator: &mut crate::eval::Evaluator<'_>,
             value: crate::eval::Value,
             ty: Ty,
+            range: TextRange,
         ) -> Option<flux_ty::PatternConst> {
             use crate::eval::Value;
             use flux_ty::PatternConst;
+            let (items, sigs) = (evaluator.items, evaluator.sigs);
             let ty = flux_solve::traits::normalize(items, sigs, &[], ty);
             if !flux_ty::structural_pattern_type(items, sigs, ty) {
                 return None;
+            }
+            if let Some(element) = flux_ty::slice_pattern_element(ty) {
+                let values = evaluator.slice_pattern_elements(&value, ty, range).ok()??;
+                let fields = values
+                    .iter()
+                    .cloned()
+                    .map(|value| pattern(evaluator, value, element, range))
+                    .collect::<Option<Vec<_>>>()?;
+                return Some(PatternConst::Slice(fields));
             }
             Some(match value {
                 Value::Int { bits, ty } if ty.is_signed() => {
@@ -876,7 +987,7 @@ fn check_patterns(
                             .iter()
                             .cloned()
                             .zip(types)
-                            .map(|(v, t)| pattern(items, sigs, v, t))
+                            .map(|(v, t)| pattern(evaluator, v, t, range))
                             .collect::<Option<Vec<_>>>()?,
                     )
                 }
@@ -888,7 +999,7 @@ fn check_patterns(
                             .iter()
                             .cloned()
                             .zip(types)
-                            .map(|(v, &t)| pattern(items, sigs, v, t))
+                            .map(|(v, &t)| pattern(evaluator, v, t, range))
                             .collect::<Option<Vec<_>>>()?,
                     }
                 }
@@ -908,14 +1019,8 @@ fn check_patterns(
                 .ok()
                 .filter(|&valid| valid)
                 .map(|_| flux_ty::PatternConst::Str)
-        } else if ty == Ty::new(TyKind::Ref(Mutability::Not, Ty::slice(Ty::int(IntTy::U8)))) {
-            evaluator
-                .byte_slice_pattern(&value, items.consts[c.konst].def_range)
-                .ok()
-                .flatten()
-                .map(flux_ty::PatternConst::Bytes)
         } else {
-            pattern(items, &typed.sigs, value, ty)
+            pattern(&mut evaluator, value, ty, items.consts[c.konst].def_range)
         };
         if result.is_none() && !unsupported_patterns.contains(&c.konst) {
             unsupported_patterns.push(c.konst);
@@ -967,12 +1072,33 @@ fn check_body(
     Vec<flux_hir::Diagnostic>,
     crate::borrowck::ClosureRequirements,
 ) {
+    check_body_in(hir, typed, body, is_const, requirements, None)
+}
+
+fn check_body_in(
+    hir: &Hir,
+    typed: &TypedFile,
+    body: &Body,
+    is_const: bool,
+    requirements: &crate::borrowck::Requirements,
+    enclosing_function: Option<flux_hir::FunctionId>,
+) -> (
+    Vec<flux_hir::Diagnostic>,
+    crate::borrowck::ClosureRequirements,
+) {
     let mut found = body.init_errors.clone();
-    for body in &body.inline_constants {
-        found.extend(check_body(hir, typed, body, true, requirements).0);
+    for constant in &body.inline_constants {
+        let enclosing_function = body.owner.or(enclosing_function);
+        found.extend(check_body_in(hir, typed, constant, true, requirements, enclosing_function).0);
     }
     found.extend(crate::alignment::check(body, &hir.items, &typed.sigs));
-    let (errors, required) = crate::borrowck::check(body, &hir.items, &typed.sigs, requirements);
+    let (errors, required) = crate::borrowck::check_with_enclosing(
+        body,
+        &hir.items,
+        &typed.sigs,
+        requirements,
+        enclosing_function,
+    );
     found.extend(errors);
     if is_const {
         found.extend(crate::drops::check_const(body));
@@ -1009,13 +1135,15 @@ impl Built {
         typed: &TypedFile,
         konst: ConstId,
         strategy: crate::PanicStrategy,
+        imported: Option<&ImportedMir>,
     ) -> Built {
         Built::of(
-            build_const(hir, typed, konst),
+            build_const(hir, typed, konst, imported),
             hir,
             typed,
             ClosureOwner::Const(konst),
             strategy,
+            imported,
         )
     }
 
@@ -1025,9 +1153,17 @@ impl Built {
         typed: &TypedFile,
         function: FunctionId,
         strategy: crate::PanicStrategy,
+        imported: Option<&ImportedMir>,
     ) -> Built {
-        let body = build_with_panic_strategy(hir, typed, function, strategy);
-        Built::of(body, hir, typed, ClosureOwner::Function(function), strategy)
+        let body = build_function_with_imports(hir, typed, function, strategy, imported);
+        Built::of(
+            body,
+            hir,
+            typed,
+            ClosureOwner::Function(function),
+            strategy,
+            imported,
+        )
     }
 
     fn of(
@@ -1036,6 +1172,7 @@ impl Built {
         typed: &TypedFile,
         owner: ClosureOwner,
         strategy: crate::PanicStrategy,
+        imported: Option<&ImportedMir>,
     ) -> Built {
         let mut found: Vec<ExprId> = closure_types(typed, owner)
             .closures
@@ -1048,7 +1185,7 @@ impl Built {
             .map(|expr| BuiltClosure {
                 id: flux_ty::ClosureId { owner, expr },
                 kind: closure_types(typed, owner).closures[expr].kind,
-                body: build_closure_with_panic_strategy(hir, typed, owner, expr, strategy),
+                body: build_closure_with_imports(hir, typed, owner, expr, strategy, imported),
                 shims: if strategy == crate::PanicStrategy::Abort {
                     closure_shims(hir, typed, owner, expr)
                 } else {
@@ -1277,7 +1414,12 @@ fn is_generic_const(items: &flux_hir::ItemTree, id: ConstId) -> bool {
 
 /// Builds the MIR of constant `konst`'s value: a body without
 /// parameters returning it.
-pub fn build_const(hir: &Hir, typed: &TypedFile, konst: ConstId) -> Body {
+pub(crate) fn build_const(
+    hir: &Hir,
+    typed: &TypedFile,
+    konst: ConstId,
+    imported: Option<&ImportedMir>,
+) -> Body {
     let (body, source_map) = hir.const_body(konst).expect("constants built have values");
     let sig = flux_ty::FnSig {
         params: Box::default(),
@@ -1305,6 +1447,8 @@ pub fn build_const(hir: &Hir, typed: &TypedFile, konst: ConstId) -> Body {
         &typed.consts[konst],
         &sig,
         Item::Const(konst),
+        imported,
+        None,
     );
     built.constant_owner = Some(konst);
     built
@@ -1323,6 +1467,16 @@ pub fn build_with_panic_strategy(
     typed: &TypedFile,
     function: FunctionId,
     strategy: crate::PanicStrategy,
+) -> Body {
+    build_function_with_imports(hir, typed, function, strategy, None)
+}
+
+pub(crate) fn build_function_with_imports(
+    hir: &Hir,
+    typed: &TypedFile,
+    function: FunctionId,
+    strategy: crate::PanicStrategy,
+    imported: Option<&ImportedMir>,
 ) -> Body {
     let (body, source_map) = hir.body(function).expect("functions built have bodies");
     // Its associated types as its bounds and `impl` blocks say.
@@ -1356,6 +1510,8 @@ pub fn build_with_panic_strategy(
         &typed.bodies[function],
         sig,
         Item::Function(function, strategy),
+        imported,
+        None,
     );
     built.inherits_overflow_checks = data.inherits_overflow_checks;
     built
@@ -1370,14 +1526,6 @@ enum Item {
     Closure(ClosureOwner, ExprId, crate::PanicStrategy),
 }
 
-/// Builds the MIR of closure `expr` of `owner`'s body, as the method of
-/// its own kind's trait: `call(&self, args)`, `call_mut(&mut self,
-/// args)` or `call_once(self, args)`, with its parameters bound from
-/// the tuple `args` and what it captures read through `self`.
-pub fn build_closure(hir: &Hir, typed: &TypedFile, owner: ClosureOwner, expr: ExprId) -> Body {
-    build_closure_with_panic_strategy(hir, typed, owner, expr, crate::PanicStrategy::Abort)
-}
-
 /// Builds the closure's own call method with explicit exceptional cleanup.
 pub fn build_closure_with_panic_strategy(
     hir: &Hir,
@@ -1385,6 +1533,18 @@ pub fn build_closure_with_panic_strategy(
     owner: ClosureOwner,
     expr: ExprId,
     strategy: crate::PanicStrategy,
+) -> Body {
+    build_closure_with_imports(hir, typed, owner, expr, strategy, None)
+}
+
+/// Its captures are read through `self`, and its parameters bound from `args`.
+fn build_closure_with_imports(
+    hir: &Hir,
+    typed: &TypedFile,
+    owner: ClosureOwner,
+    expr: ExprId,
+    strategy: crate::PanicStrategy,
+    imported: Option<&ImportedMir>,
 ) -> Body {
     let (body, source_map) = closure_body(hir, owner);
     let types = closure_types(typed, owner);
@@ -1407,6 +1567,8 @@ pub fn build_closure_with_panic_strategy(
         types,
         &sig,
         Item::Closure(owner, expr, strategy),
+        imported,
+        None,
     )
 }
 
@@ -1641,6 +1803,7 @@ pub fn closure_shims_with_panic_strategy(
     shims
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_body(
     hir: &Hir,
     typed: &TypedFile,
@@ -1649,19 +1812,7 @@ fn build_body(
     types: &InferenceResult,
     sig: &flux_ty::FnSig,
     item: Item,
-) -> Body {
-    build_body_inner(hir, typed, body, source_map, types, sig, item, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_body_inner(
-    hir: &Hir,
-    typed: &TypedFile,
-    body: &flux_hir::Body,
-    source_map: &flux_hir::BodySourceMap,
-    types: &InferenceResult,
-    sig: &flux_ty::FnSig,
-    item: Item,
+    imported: Option<&ImportedMir>,
     inline_root: Option<ExprId>,
 ) -> Body {
     let module = match item {
@@ -1706,6 +1857,7 @@ fn build_body_inner(
     let mut b = Builder {
         hir,
         typed,
+        imported,
         panic_strategy: match item {
             Item::Function(_, strategy) | Item::Closure(_, _, strategy) => strategy,
             Item::Const(_) => crate::PanicStrategy::Abort,
@@ -1724,8 +1876,15 @@ fn build_body_inner(
         body,
         source_map,
         types,
-        in_const_closure: matches!(item, Item::Closure(ClosureOwner::Const(_), _, _)),
+        const_closure: match item {
+            Item::Closure(ClosureOwner::Const(konst), _, _) => Some(konst),
+            _ => None,
+        },
         const_initializer: inline_root.is_some() || matches!(item, Item::Const(_)),
+        const_context: inline_root.is_some()
+            || matches!(item, Item::Const(_))
+            || matches!(item, Item::Function(f, _) if hir.items.functions[f].is_const),
+        dropless_spreads: Default::default(),
         locals: Arena::new(),
         call_regions: ArenaMap::new(),
         item_callees: Default::default(),
@@ -1745,6 +1904,7 @@ fn build_body_inner(
         scopes: vec![Scope {
             kind: ScopeKind::Function,
             locals: Vec::new(),
+            bindings: Vec::new(),
         }],
         c_strings: Vec::new(),
         temporary_scope_override: None,
@@ -1804,6 +1964,10 @@ fn build_body_inner(
                 };
                 // What it captures, through `self`.
                 let info = &types.closures[expr];
+                if let Some((regions, range)) = &info.return_regions {
+                    b.region_annotations
+                        .push((Body::RETURN, regions.clone(), *range));
+                }
                 let this = Place::from(params[0]);
                 let env = match info.kind {
                     flux_ty::ClosureKind::FnOnce => this,
@@ -1898,24 +2062,18 @@ fn build_body_inner(
                     fixed_args: {
                         let mut fixed = Vec::new();
                         let mut next = 0;
-                        if let Expr::Closure { params, .. } = &body.exprs[expr] {
-                            for &pat in &body.lists[*params] {
-                                if let Some((ty, table)) = types.let_regions.get(pat) {
-                                    for (i, r) in table.iter().enumerate() {
-                                        if matches!(
-                                            r,
-                                            flux_ty::regions::Region::Static
-                                                | flux_ty::regions::Region::Param(_)
-                                        ) {
-                                            fixed.push(next + i as u32);
-                                        }
-                                    }
-                                    next += flux_ty::regions::slots(&hir.items, *ty) as u32;
+                        if !info.hinted
+                            && let Expr::Closure { params, .. } = &body.exprs[expr]
+                            && let TyKind::Tuple(inputs) = sig.params[1].kind()
+                        {
+                            for (&pat, &ty) in body.lists[*params].iter().zip(inputs) {
+                                let slots = flux_ty::regions::slots(&hir.items, ty) as u32;
+                                if let Some(context) = types.closure_context_regions.get(pat) {
+                                    fixed.extend(context.iter().map(|&index| next + index));
                                 } else {
-                                    next +=
-                                        flux_ty::regions::slots(&hir.items, types.pat_types[pat])
-                                            as u32;
+                                    fixed.extend(next..next + slots);
                                 }
+                                next += slots;
                             }
                         }
                         fixed
@@ -1972,6 +2130,13 @@ fn build_body_inner(
             "a type that is an error, without a diagnostic",
         ));
     }
+    let constant_owner = b.const_closure.filter(|_| {
+        b.operand_type_args.iter().any(|(_, args)| {
+            args.iter().any(|(_, row)| {
+                row.iter().any(|region| matches!(region, flux_ty::regions::Region::Param(_)))
+            })
+        })
+    });
     let mut built = Body {
         locals: b.locals,
         call_regions: b.call_regions,
@@ -1997,7 +2162,7 @@ fn build_body_inner(
                 Item::Const(_) | Item::Closure(ClosureOwner::Const(_), _, _) => None,
             }
         },
-        constant_owner: None,
+        constant_owner,
         promoted: b.promoted,
         inline_constants: b.inline_constants,
         bugs: b.bugs,
@@ -2022,7 +2187,15 @@ fn build_body_inner(
         Item::Function(f, _) => hir.items.functions[f].precise_live_drops,
         Item::Const(_) | Item::Closure(..) => false,
     };
-    crate::drops::elaborate(&mut built, &hir.items, &typed.sigs, &b.env, precise);
+    crate::drops::elaborate(
+        &mut built,
+        &hir.items,
+        &typed.sigs,
+        &b.env,
+        &b.projections,
+        precise,
+        &b.dropless_spreads,
+    );
     if b.panic_strategy == crate::PanicStrategy::Unwind {
         built.discard_unreachable();
     }
@@ -2108,6 +2281,8 @@ struct Scope {
     kind: ScopeKind,
     /// Each with where it was made: its binding, or its expression.
     locals: Vec<(Local, TextRange)>,
+    /// Bindings declared in this scope's copy of the source.
+    bindings: Vec<BindingId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2141,16 +2316,20 @@ struct Builder<'a> {
     unwind_resume: Option<BasicBlock>,
     hir: &'a Hir,
     typed: &'a TypedFile,
+    imported: Option<&'a ImportedMir>,
     items: &'a ItemTree,
     body: &'a flux_hir::Body,
     source_map: &'a flux_hir::BodySourceMap,
     types: &'a InferenceResult,
     // Function closures have parent region rows. Constant-owned closures
     // still lack an enclosing function namespace for written lifetime args.
-    in_const_closure: bool,
+    const_closure: Option<flux_hir::ConstId>,
     /// Initializers may retain immutable constant-call temporaries. Const fn
     /// bodies and closure bodies still follow ordinary temporary lifetimes.
     const_initializer: bool,
+    const_context: bool,
+    /// Temporary spread bases whose actual constructors have trivial drops.
+    dropless_spreads: rustc_hash::FxHashSet<Local>,
     locals: Arena<LocalDecl>,
     call_regions: ArenaMap<BasicBlockData, flux_ty::regions::TypeArgRegions>,
     item_callees: ArenaMap<BasicBlockData, Place>,
@@ -2396,12 +2575,21 @@ impl Builder<'_> {
         self.scopes.push(Scope {
             kind,
             locals: Vec::new(),
+            bindings: Vec::new(),
         });
         let result = f(self);
         let depth = self.scopes.len() - 1;
         self.leave_scopes(depth, true, range);
-        self.scopes.pop();
+        self.pop_scopes(depth);
         result
+    }
+
+    fn pop_scopes(&mut self, depth: usize) {
+        for scope in self.scopes.drain(depth..) {
+            for binding in scope.bindings {
+                self.binding_locals.remove(binding);
+            }
+        }
     }
 
     /// Drops `place` here.
@@ -2442,20 +2630,11 @@ impl Builder<'_> {
     }
 
     fn place_ty(&self, place: &Place) -> Ty {
-        let local_ty = PlaceTy::from(self.locals[place.local].ty);
-        let ty = place.projection.iter().fold(local_ty, |ty, &elem| {
-            let ty = ty.project(elem, &self.typed.sigs);
-            if ty.ty.has_aliases() {
-                let normalized = self.normalize(ty.ty);
-                PlaceTy {
-                    ty: normalized,
-                    ..ty
-                }
-            } else {
-                ty
-            }
-        });
-        ty.ty
+        PlaceTy::from(self.locals[place.local].ty).project_path(
+            &place.projection,
+            &self.typed.sigs,
+            |ty| self.normalize(ty),
+        )
     }
 
     /// Leaves the scopes from `depth` in, if the code is reachable:
@@ -2738,13 +2917,16 @@ impl Builder<'_> {
         (base, index): (ExprId, ExprId),
         instance: flux_ty::Instance,
     ) -> Place {
-        // IndexMut borrows its receiver implicitly. The literal empty array
-        // has the same promotable storage here as in an explicit `&mut []`.
-        let promoted = if self.items.functions[instance.function].name.as_str() == "index_mut"
-            && self.types.field_derefs.get(expr).copied().unwrap_or(0) == 0
+        // Promote the receiver's storage before indexing. The index and its
+        // bounds checks still evaluate at runtime.
+        let promoted = if self.types.field_derefs.get(expr).copied().unwrap_or(0) == 0
             && self.overloads_of(expr).is_empty()
         {
-            self.promoted_literal_place(base, Mutability::Mut)
+            if self.items.functions[instance.function].name.as_str() == "index_mut" {
+                self.promoted_literal_place(base, Mutability::Mut)
+            } else {
+                self.promoted_const_place(base)
+            }
         } else {
             None
         };
@@ -3280,7 +3462,10 @@ impl Builder<'_> {
     /// read-only storage. Retain the full allocation and its alignment;
     /// indexing still evaluates its ordinary bounds checks and trait call.
     fn promoted_const_place(&mut self, expr: ExprId) -> Option<Place> {
-        if self.types.const_arg_regions.get(expr).is_some() {
+        let written = self.types.const_arg_regions.get(expr);
+        if written.is_some_and(|rows| {
+            !matches!(rows.as_slice(), [(flux_ty::regions::IMPL_SELF_ARG, _)])
+        }) {
             return None;
         }
         match self.body.exprs[expr] {
@@ -3297,9 +3482,12 @@ impl Builder<'_> {
                 {
                     return None;
                 }
-                if !constant.args.is_empty() {
+                if !constant.args.is_empty() || written.is_some() {
                     let reference = Ty::new(TyKind::Ref(Mutability::Not, ty));
                     let pointer = self.temp(reference);
+                    if let Some(written) = written {
+                        self.operand_type_args.insert(pointer, written.clone());
+                    }
                     self.assign(
                         &pointer.into(),
                         Rvalue::Use(Operand::Const(Constant::ItemRef {
@@ -3401,19 +3589,15 @@ impl Builder<'_> {
         // A closure that captures nothing coerced to a pointer: to its
         // `call_once`, which takes nothing for it.
         if self.types.reified.get(expr).is_some()
-            && let TyKind::Closure(_, args) = self.own_ty(expr).kind()
-            && let Some(once) = flux_ty::fn_trait(self.items, flux_ty::ClosureKind::FnOnce)
-            && let Some(call_once) =
-                self.items.traits[once].function(self.items, Symbol::intern("call_once"))
+            && let Some(instance) = self.closure_pointer(self.own_ty(expr))
         {
             let closure = self.own_ty(expr);
             let item = self.temp(closure);
             self.lower_value(expr, &item.into());
             let ty = self.place_ty(dest);
-            let params = flux_ty::ClosureArgs::split(args).params();
             let pointer = Constant::Fn {
-                function: call_once,
-                args: Ty::list(&[closure, params]),
+                function: instance.function,
+                args: instance.args,
                 ty,
             };
             self.assign(dest, Rvalue::Use(Operand::Const(pointer)), self.range(expr));
@@ -3549,11 +3733,12 @@ impl Builder<'_> {
         self.read(local.into())
     }
 
-    /// Qualifies an immutable temporary for retention by a const/static
-    /// initializer. Keep evaluation in MIR: const calls still run and can fail.
+    /// Qualifies an immutable temporary for static storage. Const
+    /// initializers can evaluate calls. Implicit promotion requires a value
+    /// whose construction does not call user code.
     /// User locals, mutation, destructors and interior-mutable stored fields
     /// cannot acquire static storage through this path.
-    fn const_temporary(&self, expr: ExprId) -> bool {
+    fn const_temporary(&self, expr: ExprId, const_initializer: bool) -> bool {
         let mut expressions = vec![expr];
         let mut seen_exprs = rustc_hash::FxHashSet::default();
         let mut seen_types = rustc_hash::FxHashSet::default();
@@ -3575,7 +3760,30 @@ impl Builder<'_> {
                 .get(expr)
                 .copied()
                 .unwrap_or(Ty::ERROR);
-            let mut types = vec![ty];
+            let active_fields_are_written = const_initializer
+                && match self.body.exprs[expr] {
+                    Expr::Tuple(_) | Expr::Array(_) | Expr::Repeat { .. } => true,
+                    Expr::Record { spread: None, .. }
+                    | Expr::Path(Res::Struct(_) | Res::Variant(..)) => {
+                        matches!(ty.kind(), TyKind::Adt(adt, _) if !self.items.structs[adt.strukt].is_union)
+                    }
+                    Expr::Call { callee, .. } => matches!(
+                        self.body.exprs[callee],
+                        Expr::Path(Res::Struct(_) | Res::Variant(..))
+                    ),
+                    _ => false,
+                };
+            let mut types = Vec::new();
+            if active_fields_are_written {
+                // The expression walk qualifies each constructed field,
+                // including const call results. Inactive variants need no
+                // qualification, but the aggregate's own destructor does.
+                if ty == Ty::ERROR || !self.promotion_root_is_dropless_and_immutable(ty) {
+                    return false;
+                }
+            } else {
+                types.push(ty);
+            }
             while let Some(ty) = types.pop() {
                 if !seen_types.insert(ty) {
                     continue;
@@ -3606,9 +3814,26 @@ impl Builder<'_> {
                     _ => {}
                 }
             }
+            // An explicit const block evaluates its own body at compile time.
+            // Promotion only needs to qualify the value it produces.
+            if self.body.const_blocks.get(expr).is_some() {
+                continue;
+            }
             let args =
                 match &self.body.exprs[expr] {
-                    Expr::Literal(_) | Expr::Path(Res::Const(_) | Res::Assoc { .. }) => continue,
+                    Expr::Literal(_) | Expr::Path(Res::Const(_) | Res::ConstParam(_)) => continue,
+                    Expr::Path(res @ Res::Assoc { .. })
+                        if const_initializer || self.const_of(expr, *res).is_some() =>
+                    {
+                        continue;
+                    }
+                    Expr::Path(Res::Static(id))
+                        if const_initializer
+                            && !self.items.consts[*id].is_static_mut()
+                            && self.items.consts[*id].extern_symbol.is_none() =>
+                    {
+                        continue;
+                    }
                     Expr::Path(Res::Struct(id))
                         if self.items.structs[*id].variant(0).kind == StructKind::Unit =>
                     {
@@ -3620,24 +3845,38 @@ impl Builder<'_> {
                         continue;
                     }
                     Expr::Array(fields) | Expr::Tuple(fields) => *fields,
+                    Expr::Field { expr: base, .. }
+                        if self.types.field_derefs.get(expr).copied().unwrap_or(0) == 0 =>
+                    {
+                        expressions.push(*base);
+                        continue;
+                    }
+                    Expr::Record { fields, spread, .. } => {
+                        expressions
+                            .extend(self.body.lists[*fields].iter().map(|&(_, field)| field));
+                        expressions.extend(*spread);
+                        continue;
+                    }
                     Expr::Call { callee, args } => {
                         let constructor = matches!(
                             self.body.exprs[*callee],
                             Expr::Path(Res::Struct(_) | Res::Variant(..))
                         );
-                        if !constructor
-                            && !self.types.calls.get(*callee).is_some_and(|instance| {
+                        let const_call = const_initializer
+                            && self.types.calls.get(*callee).is_some_and(|instance| {
                                 self.items.functions[instance.function].is_const
-                            })
-                        {
+                            });
+                        if !constructor && !const_call {
                             return false;
                         }
                         *args
                     }
                     Expr::MethodCall { receiver, args, .. } => {
-                        if !self.types.calls.get(expr).is_some_and(|instance| {
-                            self.items.functions[instance.function].is_const
-                        }) {
+                        if !const_initializer
+                            || !self.types.calls.get(expr).is_some_and(|instance| {
+                                self.items.functions[instance.function].is_const
+                            })
+                        {
                             return false;
                         }
                         expressions.push(*receiver);
@@ -3675,11 +3914,15 @@ impl Builder<'_> {
                     {
                         continue;
                     }
-                    Expr::Unary { operand, .. } if self.types.overloads.get(expr).is_none() => {
+                    Expr::Unary { operand, .. }
+                        if const_initializer && self.types.overloads.get(expr).is_none() =>
+                    {
                         expressions.push(*operand);
                         continue;
                     }
-                    Expr::Binary { lhs, rhs, .. } if self.types.overloads.get(expr).is_none() => {
+                    Expr::Binary { lhs, rhs, .. }
+                        if const_initializer && self.types.overloads.get(expr).is_none() =>
+                    {
                         expressions.extend([*lhs, *rhs]);
                         continue;
                     }
@@ -3696,6 +3939,19 @@ impl Builder<'_> {
     /// runtime inputs, destructors and interior mutability keep local storage.
     fn promotable(&self, expr: ExprId) -> Option<crate::eval::Value> {
         self.promotable_in(self.body, self.types, expr, &mut Vec::new())
+    }
+
+    fn closure_pointer(&self, closure: Ty) -> Option<flux_ty::Instance> {
+        let TyKind::Closure(_, args) = closure.kind() else {
+            return None;
+        };
+        let once = flux_ty::fn_trait(self.items, flux_ty::ClosureKind::FnOnce)?;
+        let function = self.items.traits[once].function(self.items, Symbol::intern("call_once"))?;
+        let params = flux_ty::ClosureArgs::split(args).params();
+        Some(flux_ty::Instance {
+            function,
+            args: Ty::list(&[closure, params]),
+        })
     }
 
     /// Retain an immediate item's instantiation separately from its erased
@@ -3740,7 +3996,7 @@ impl Builder<'_> {
             self.item_reifications.insert(local, source);
         }
         let tables = written.cloned().unwrap_or_default();
-        if self.in_const_closure
+        if self.const_closure.is_some()
             && tables.iter().any(|(_, row)| {
                 row.iter()
                     .any(|r| matches!(r, flux_ty::regions::Region::Param(_)))
@@ -3772,6 +4028,11 @@ impl Builder<'_> {
                     let local = self.temp(ty);
                     self.assign(&local.into(), Rvalue::Use(pointer), self.range(expr));
                 }
+            } else if let Some(&ty) = self.types.reified.get(expr)
+                && matches!(self.body.exprs[expr], Expr::Closure { .. })
+            {
+                let local = self.temp(ty);
+                self.lower_into(expr, &local.into());
             } else {
                 // Only the pure expression forms admitted by promotable_in
                 // can reach this walk. Named constants check their own bodies.
@@ -3792,6 +4053,7 @@ impl Builder<'_> {
                         pending.push(*expr)
                     }
                     Expr::Index { base, index } => pending.extend([*base, *index]),
+                    Expr::Binary { lhs, rhs, .. } => pending.extend([*lhs, *rhs]),
                     Expr::Unary { operand, .. } => pending.push(*operand),
                     _ => {}
                 }
@@ -3816,6 +4078,12 @@ impl Builder<'_> {
         }
         let ty = types.expr_types.get(expr).copied().unwrap_or(Ty::ERROR);
         if types.reified.get(expr).is_some() {
+            if matches!(body.exprs[expr], Expr::Closure { .. })
+                && let TyKind::Closure(_, args) = ty.kind()
+                && flux_ty::ClosureArgs::split(args).upvars == Ty::UNIT
+            {
+                return self.closure_pointer(ty).map(Value::Function);
+            }
             if matches!(
                 body.exprs[expr],
                 Expr::Path(Res::Function(_) | Res::Assoc { .. })
@@ -3826,8 +4094,10 @@ impl Builder<'_> {
                     .regions
                     .fns
                     .get(def.function)
-                    .is_some_and(|r| r.owner == 0)
+                    .is_some()
             {
+                // Reification stores the address, even when the item's impl
+                // declares lifetimes. Check the instantiated pointer separately.
                 return Some(Value::Function(flux_ty::Instance {
                     function: def.function,
                     args: def.args,
@@ -3851,12 +4121,7 @@ impl Builder<'_> {
         // Qualify the active value recursively: another enum variant's
         // payload does not run a destructor or expose interior mutability.
         // An explicit destructor or an interior-mutable root still forbids it.
-        if let TyKind::Adt(adt, _) = ty.kind()
-            && (flux_solve::traits::drop_impl(self.items, &self.typed.sigs, adt.strukt).is_some()
-                || ["cell", "ref_cell", "unsafe_cell"]
-                    .iter()
-                    .any(|lang| flux_solve::is_lang_struct(self.items, adt.strukt, lang)))
-        {
+        if !self.promotion_root_is_dropless_and_immutable(ty) {
             return None;
         }
         match &body.exprs[expr] {
@@ -3882,18 +4147,10 @@ impl Builder<'_> {
                     }),
                     _ => None,
                 })?;
-                if !instance.args.is_empty()
-                    || active.contains(&instance.konst)
-                    || active.len() >= 128
-                {
+                if !instance.args.is_empty() {
                     return None;
                 }
-                let (constant, _) = self.hir.const_body(instance.konst)?;
-                let result = self.typed.consts.get(instance.konst)?;
-                active.push(instance.konst);
-                let value = self.promotable_in(constant, result, constant.root, active);
-                active.pop();
-                value
+                self.promotable_named_const(instance.konst, active)
             }
             Expr::Block {
                 stmts,
@@ -4041,6 +4298,22 @@ impl Builder<'_> {
             Expr::Literal(literal @ (Literal::Str(_) | Literal::ByteStr(_))) => {
                 Some(Value::Ref(std::sync::Arc::new(text_value(literal)?)))
             }
+            Expr::Binary {
+                op: BinaryOp::Arith(op),
+                lhs,
+                rhs,
+            } if matches!(ty.kind(), TyKind::Float(_)) && types.overloads.get(expr).is_none() => {
+                // Builtin float arithmetic cannot panic, including division
+                // by zero. Its operands must qualify independently.
+                let left = self.promotable_in(body, types, *lhs, active)?;
+                let right = self.promotable_in(body, types, *rhs, active)?;
+                let (Value::Float { ty: a, .. }, Value::Float { ty: b, .. }) = (&left, &right) else {
+                    return None;
+                };
+                (a == b)
+                    .then(|| crate::eval::binary(arithmetic_binop(*op), &left, &right).ok())
+                    .flatten()
+            }
             Expr::Unary {
                 op: UnaryOp::Neg,
                 operand,
@@ -4098,6 +4371,161 @@ impl Builder<'_> {
             }
             _ => None,
         }
+    }
+
+    fn promotable_named_const(
+        &self,
+        id: ConstId,
+        active: &mut Vec<ConstId>,
+    ) -> Option<crate::eval::Value> {
+        if active.len() >= 128 || active.contains(&id) {
+            return None;
+        }
+        active.push(id);
+        let value = match (self.hir.const_body(id), self.typed.consts.get(id)) {
+            (Some((body, _)), Some(types)) => self.promotable_in(body, types, body.root, active),
+            _ => self.promotable_imported_const(id, active),
+        };
+        active.pop();
+        value
+    }
+
+    /// A decoded constant's evaluated value alone cannot qualify it for
+    /// promotion. Require a straight-line initializer of literal construction
+    /// and previously qualified constant operands.
+    fn promotable_imported_const(
+        &self,
+        id: ConstId,
+        active: &mut Vec<ConstId>,
+    ) -> Option<crate::eval::Value> {
+        let imported = self.imported?;
+        let body = imported.konst(id)?;
+        let operand_ty = |operand: &Operand| match operand {
+            Operand::Copy(place) | Operand::Move(place) => body.locals[place.local].ty,
+            Operand::Const(constant) => constant.ty(),
+        };
+        let mut pure_operand = |operand: &Operand| match operand {
+            Operand::Copy(place) | Operand::Move(place) => place.projection.is_empty(),
+            Operand::Const(Constant::Item { id, args: [], .. }) => {
+                self.promotable_named_const(*id, active).is_some()
+            }
+            Operand::Const(constant) => matches!(
+                constant,
+                Constant::Float { .. }
+                    | Constant::Int { .. }
+                    | Constant::Bool(_)
+                    | Constant::Char(_)
+                    | Constant::Unit
+                    | Constant::CStr(_)
+                    | Constant::Promoted { .. }
+            ),
+        };
+        let mut block = Body::entry();
+        // A linear chain cannot visit more blocks than the body contains.
+        for _ in 0..body.blocks.len() {
+            let data = body.blocks.get(block)?;
+            for statement in &data.statements {
+                let pure = match &statement.kind {
+                    StatementKind::Assign(place, value) if place.projection.is_empty() => {
+                        match value {
+                            Rvalue::Use(operand) => pure_operand(operand),
+                            Rvalue::Cast(operand, target)
+                                if operand_ty(operand).as_int().is_some()
+                                    && target.as_int().is_some() =>
+                            {
+                                pure_operand(operand)
+                            }
+                            Rvalue::Aggregate(
+                                AggregateKind::Tuple
+                                | AggregateKind::Array(_)
+                                | AggregateKind::Struct(_)
+                                | AggregateKind::Variant(_, _),
+                                operands,
+                            ) => operands.iter().all(&mut pure_operand),
+                            _ => false,
+                        }
+                    }
+                    StatementKind::StorageDead(_) => true,
+                    _ => false,
+                };
+                if !pure {
+                    return None;
+                }
+            }
+            match data.terminator.kind {
+                TerminatorKind::Goto(next) => block = next,
+                TerminatorKind::Return => {
+                    let sigs = &self.typed.sigs;
+                    let value = imported
+                        .mir()
+                        .const_values
+                        .get_checked(id, &[], self.items, sigs)
+                        .ok()??;
+                    let ty = *sigs.consts.get(id)?;
+                    return self
+                        .promotion_payload_is_immutable_and_dropless(ty, value)
+                        .then(|| value.clone());
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn promotion_root_is_dropless_and_immutable(&self, ty: Ty) -> bool {
+        let TyKind::Adt(adt, _) = ty.kind() else {
+            return true;
+        };
+        flux_solve::traits::drop_impl(self.items, &self.typed.sigs, adt.strukt).is_none()
+            && !["cell", "ref_cell", "unsafe_cell"]
+                .iter()
+                .any(|lang| flux_solve::is_lang_struct(self.items, adt.strukt, lang))
+    }
+
+    fn promotion_payload_is_immutable_and_dropless(
+        &self,
+        ty: Ty,
+        value: &crate::eval::Value,
+    ) -> bool {
+        use crate::eval::Value;
+        use flux_solve::traits::{has_interior_mutability, needs_drop};
+
+        let sigs = &self.typed.sigs;
+        let ty = flux_solve::traits::normalize(self.items, sigs, &[], ty);
+        if ty.has_params() || ty.has_aliases() || ty.has_error() {
+            return false;
+        }
+        if !needs_drop(self.items, sigs, &[], ty) && !has_interior_mutability(self.items, sigs, ty)
+        {
+            return true;
+        }
+        if !self.promotion_root_is_dropless_and_immutable(ty) {
+            return false;
+        }
+        let (types, values) = match (ty.kind(), value) {
+            (
+                TyKind::Adt(adt, _),
+                Value::Variant {
+                    strukt,
+                    index,
+                    fields,
+                },
+            ) if adt.strukt == *strukt => (flux_solve::variant_fields(sigs, ty, *index), fields),
+            (TyKind::Array(element, _), Value::Aggregate(fields)) => {
+                return fields
+                    .iter()
+                    .all(|field| self.promotion_payload_is_immutable_and_dropless(element, field));
+            }
+            (_, Value::Aggregate(fields)) => (flux_solve::fields(sigs, ty), fields),
+            _ => return false,
+        };
+        types.is_some_and(|types| {
+            types.len() == values.len()
+                && types
+                    .iter()
+                    .zip(values.iter())
+                    .all(|(&ty, value)| self.promotion_payload_is_immutable_and_dropless(ty, value))
+        })
     }
 
     /// A shared borrow of a named constant retains its whole allocation,
@@ -4275,12 +4703,21 @@ impl Builder<'_> {
         }
     }
 
+    fn inline_parameters(&self) -> usize {
+        let owner = match self.item {
+            Item::Function(function, _) => ClosureOwner::Function(function),
+            Item::Const(constant) => ClosureOwner::Const(constant),
+            Item::Closure(owner, _, _) => owner,
+        };
+        crate::inline_consts::parameters(self.items, owner)
+    }
+
     /// Registers a closed inline constant for evaluation in each instance.
     fn closed_inline_constant(&mut self, expr: ExprId) -> Option<Operand> {
         if self.body.const_blocks.get(expr).is_none() || self.inline_root == Some(expr) {
             return None;
         }
-        self.register_inline_constant(expr, 0)
+        self.register_inline_constant(expr, self.inline_parameters())
     }
 
     fn register_inline_constant(&mut self, expr: ExprId, parameters: usize) -> Option<Operand> {
@@ -4289,7 +4726,7 @@ impl Builder<'_> {
             params: Box::default(),
             ret: ty,
         };
-        let constant = build_body_inner(
+        let constant = build_body(
             self.hir,
             self.typed,
             self.body,
@@ -4297,6 +4734,7 @@ impl Builder<'_> {
             self.types,
             &sig,
             self.item,
+            self.imported,
             Some(expr),
         );
         if !crate::inline_consts::closed(&constant, parameters)
@@ -4328,7 +4766,7 @@ impl Builder<'_> {
         dest: &Place,
     ) {
         let range = self.range(expr);
-        if self.in_const_closure
+        if self.const_closure.is_some()
             && regions
                 .iter()
                 .any(|r| matches!(r, flux_ty::regions::Region::Param(_)))
@@ -4361,16 +4799,22 @@ impl Builder<'_> {
     fn lower_value_as_is(&mut self, expr: ExprId, dest: &Place) {
         let range = self.range(expr);
         if let Some(rows) = self.types.const_arg_regions.get(expr) {
-            if self.in_const_closure
-                && rows.iter().any(|(_, row)| {
-                    row.iter()
-                        .any(|region| matches!(region, flux_ty::regions::Region::Param(_)))
-                })
-            {
-                self.errors.push(flux_hir::Diagnostic::new(
-                    range,
-                    "named lifetime arguments in constant closures are not supported yet",
-                ));
+            if let Some(konst) = self.const_closure {
+                let names = self.items.consts[konst]
+                    .owner
+                    .and_then(flux_hir::Owner::as_impl)
+                    .and_then(|owner| self.typed.sigs.regions.impls.get(owner))
+                    .map_or(0, |regions| regions.names.len());
+                if rows.iter().any(|(_, row)| {
+                    row.iter().any(|region| {
+                        matches!(region, flux_ty::regions::Region::Param(index) if *index as usize >= names)
+                    })
+                }) {
+                    self.errors.push(flux_hir::Diagnostic::new(
+                        range,
+                        "named lifetime arguments in constant closures are not supported yet",
+                    ));
+                }
             }
             let instance = self.types.consts[expr];
             let ty = self.own_ty(expr);
@@ -4432,11 +4876,37 @@ impl Builder<'_> {
                     .enumerate()
                 {
                     if register.input_only() {
-                        let input = if *register == flux_hir::AsmRegister::Const {
-                            self.closed_inline_constant(operand)
-                                .unwrap_or_else(|| self.lower_operand(operand))
-                        } else {
-                            self.lower_operand(operand)
+                        let input = match register {
+                            flux_hir::AsmRegister::Const if asm.options.naked => {
+                                let Item::Function(function, _) = self.item else {
+                                    unreachable!("naked assembly is in a function body");
+                                };
+                                let parameters = crate::inline_consts::parameters(
+                                    self.items,
+                                    ClosureOwner::Function(function),
+                                );
+                                self.register_inline_constant(operand, parameters)
+                                    .unwrap_or_else(|| self.lower_operand(operand))
+                            }
+                            flux_hir::AsmRegister::Const => self
+                                .closed_inline_constant(operand)
+                                .unwrap_or_else(|| self.lower_operand(operand)),
+                            flux_hir::AsmRegister::Sym => {
+                                let ty = self.own_ty(operand);
+                                Operand::Const(match (&body.exprs[operand], ty.kind()) {
+                                    (Expr::Path(Res::Static(id)), _) => Constant::Static {
+                                        id: *id,
+                                        ty: Ty::raw_ptr(Mutability::Not, ty),
+                                    },
+                                    (_, TyKind::FnDef(def)) => Constant::Fn {
+                                        function: def.function,
+                                        args: def.args,
+                                        ty: Ty::new(TyKind::FnPtr(def.sig)),
+                                    },
+                                    _ => unreachable!("naked assembly symbols were type checked"),
+                                })
+                            }
+                            _ => self.lower_operand(operand),
                         };
                         if *register == flux_hir::AsmRegister::Const
                             && !matches!(
@@ -4505,7 +4975,11 @@ impl Builder<'_> {
                     let value = Place::from(result).field(i as u32);
                     self.assign(place, Rvalue::Use(self.read(value)), range);
                 }
-                self.assign_unit(dest, range);
+                if asm.options.noreturn {
+                    self.terminate(TerminatorKind::Unreachable, range);
+                } else {
+                    self.assign_unit(dest, range);
+                }
             }
             Expr::Path(Res::Const(_) | Res::ConstParam(_)) => {
                 let operand = self.direct_operand(expr);
@@ -4645,17 +5119,15 @@ impl Builder<'_> {
                     self.assign(dest, Rvalue::Use(Operand::Const(constant)), range);
                     return;
                 }
-                // A named constant can contain a const call that eager
-                // qualification cannot evaluate. An array of such constants
-                // still promotes if none of its elements can drop or mutate.
+                // Inline constants and aggregate fields can require
+                // evaluation in this instance before promotion.
                 if !*mutable
                     && !self.const_initializer
-                    && let Expr::Array(fields) = body.exprs[*inner]
-                    && body.lists[fields].iter().all(|&element| {
-                        matches!(body.exprs[element], Expr::Path(res) if self.const_of(element, res).is_some())
-                    })
-                    && self.const_temporary(*inner)
-                    && let Some(constant) = self.register_inline_constant(expr, 0)
+                    && (body.const_blocks.get(*inner).is_some()
+                        || matches!(body.exprs[*inner], Expr::Array(_) | Expr::Tuple(_)))
+                    && self.const_temporary(*inner, false)
+                    && let Some(constant) =
+                        self.register_inline_constant(expr, self.inline_parameters())
                 {
                     self.assign(dest, Rvalue::Use(constant), range);
                     return;
@@ -4677,10 +5149,12 @@ impl Builder<'_> {
                             || match body.exprs[field] {
                                 Expr::Ref { mutable: false, expr } => {
                                     matches!(body.exprs[expr], Expr::Path(res) if self.const_of(expr, res).is_some())
-                                        && self.const_temporary(expr)
+                                        && self.const_temporary(expr, false)
                                 }
-                                Expr::Path(_) => self.types.reified.get(field).is_some()
-                                    && matches!(self.own_ty(field).kind(), TyKind::FnDef(_)),
+                                Expr::Path(res) => (self.types.reified.get(field).is_some()
+                                    && matches!(self.own_ty(field).kind(), TyKind::FnDef(_)))
+                                    || (self.const_of(field, res).is_some()
+                                        && self.const_temporary(field, false)),
                                 _ => false,
                             }
                     })
@@ -4697,7 +5171,7 @@ impl Builder<'_> {
                 let retain = self.const_initializer
                     && !*mutable
                     && promoted_place.is_none()
-                    && self.const_temporary(*inner);
+                    && self.const_temporary(*inner, true);
                 let saved_extension = self.extend_at;
                 if retain {
                     self.extend_at = Some((usize::MAX, 0));
@@ -5228,7 +5702,21 @@ impl Builder<'_> {
                 }
                 BinaryOp::Cmp(cmp) => {
                     let l = self.lower_operand(*lhs);
+                    // Reading an uninhabited operand cannot reach the comparison.
+                    // Keep the read for initialization checking and end the path.
+                    if self.value_ty(*lhs) == Ty::NEVER {
+                        if self.current.is_some() {
+                            self.terminate(TerminatorKind::Unreachable, self.range(*lhs));
+                        }
+                        return;
+                    }
                     let r = self.lower_operand(*rhs);
+                    if self.value_ty(*rhs) == Ty::NEVER {
+                        if self.current.is_some() {
+                            self.terminate(TerminatorKind::Unreachable, self.range(*rhs));
+                        }
+                        return;
+                    }
                     let op = match cmp {
                         CmpOp::Eq => BinOp::Eq,
                         CmpOp::Ne => BinOp::Ne,
@@ -5595,7 +6083,7 @@ impl Builder<'_> {
         let Some(tables) = self.types.call_regions.get(expr) else {
             return;
         };
-        if self.in_const_closure
+        if self.const_closure.is_some()
             && tables.iter().any(|(_, table)| {
                 table
                     .iter()
@@ -5755,8 +6243,22 @@ impl Builder<'_> {
             let operand = self.lower_operand(value);
             operands[self.struct_field(strukt, variant, name) as usize] = Some(operand);
         }
-        if let Some(base) = spread {
-            let base = self.lower_place(base);
+        if let Some(base_expr) = spread {
+            let base = self.lower_place(base_expr);
+            if self.const_context
+                && base.projection.is_empty()
+                && self.needs_drop(self.locals[base.local].ty)
+                && const_value_is_dropless(
+                    self.hir,
+                    self.typed,
+                    self.body,
+                    self.types,
+                    base_expr,
+                    &mut Default::default(),
+                )
+            {
+                self.dropless_spreads.insert(base.local);
+            }
             for (i, operand) in operands.iter_mut().enumerate() {
                 if operand.is_none() {
                     *operand = Some(self.read(base.field(i as u32)));
@@ -5861,7 +6363,8 @@ impl Builder<'_> {
         for _ in 0..self.types.pat_derefs.get(pat).copied().unwrap_or(0) {
             place = place.deref();
         }
-        match &self.body.pats[pat] {
+        let pattern = self.types.resolved_patterns.get(pat).unwrap_or(&self.body.pats[pat]);
+        match pattern {
             Pat::Bind { binding, sub } => {
                 let mut dest = Place::from(self.binding_locals[*binding]);
                 if self.types.pat_refs.get(pat).is_some() {
@@ -5940,6 +6443,7 @@ impl Builder<'_> {
                 }
             }
             Pat::Missing | Pat::Wild | Pat::Unit(..) | Pat::Expr(_) | Pat::Range { .. } => {}
+            Pat::ProjectedVariant { .. } => unreachable!("pattern checked before MIR lowering"),
         }
     }
 
@@ -6001,12 +6505,15 @@ impl Builder<'_> {
                 out.push(expr);
                 self.extended_operand(*inner, out);
             }
+            Expr::Array(_) | Expr::Tuple(_) | Expr::Record { .. } => {
+                self.extending_refs(expr, out);
+            }
             _ => {}
         }
     }
 
     fn extending_pattern(&self, pat: PatId) -> bool {
-        let pattern = &self.body.pats[pat];
+        let pattern = self.types.resolved_patterns.get(pat).unwrap_or(&self.body.pats[pat]);
         match pattern {
             Pat::Bind { binding, .. } => self.body.bindings[*binding].by_ref.is_some(),
             Pat::Tuple { .. }
@@ -6141,7 +6648,8 @@ impl Builder<'_> {
     /// Whether matching `pat` tests anything: which variant an enum
     /// holds, or what a value is.
     fn tests(&self, pat: PatId) -> bool {
-        match &self.body.pats[pat] {
+        let pattern = self.types.resolved_patterns.get(pat).unwrap_or(&self.body.pats[pat]);
+        match pattern {
             Pat::Expr(_) | Pat::Range { .. } | Pat::Or(_) => true,
             Pat::TupleStruct { strukt, .. } | Pat::Record { strukt, .. } | Pat::Unit(strukt, _)
                 if self.items.structs[*strukt].variant_count() > 1 =>
@@ -6159,34 +6667,73 @@ impl Builder<'_> {
         let mut bindings = Vec::new();
         self.binding_pats(pat, &mut bindings);
         for (binding, range) in bindings {
-            // A guard lowered once per way of matching declares its
-            // `let`'s bindings once.
-            if self.binding_locals.get(binding).is_some() {
-                continue;
-            }
-            let data = &self.body.bindings[binding];
-            let ty = self
-                .types
-                .binding_types
-                .get(binding)
-                .copied()
-                .unwrap_or(Ty::ERROR);
-            let local = self.locals.alloc(LocalDecl {
-                ty,
-                kind: LocalKind::User {
-                    name: data.name,
-                    mutable: data.mutable,
-                },
-            });
-            self.binding_locals.insert(binding, local);
-            self.binding_ranges.insert(binding, range);
             let scope = self
                 .scopes
                 .iter_mut()
                 .rev()
                 .find(|s| s.kind != ScopeKind::Temps)
                 .expect("bodies have a scope");
+            // Alternatives share the guard's let-chain bindings with the
+            // arm body, but each evaluates and cleans up its own guard.
+            let local = if let Some(&local) = self.binding_locals.get(binding) {
+                local
+            } else {
+                let data = &self.body.bindings[binding];
+                let ty = self
+                    .types
+                    .binding_types
+                    .get(binding)
+                    .copied()
+                    .unwrap_or(Ty::ERROR);
+                let local = self.locals.alloc(LocalDecl {
+                    ty,
+                    kind: LocalKind::User {
+                        name: data.name,
+                        mutable: data.mutable,
+                    },
+                });
+                self.binding_locals.insert(binding, local);
+                self.binding_ranges.insert(binding, range);
+                scope.bindings.push(binding);
+                local
+            };
             scope.locals.push((local, range));
+        }
+    }
+
+    /// Preserve the relative order of guard temporaries and shared bindings
+    /// when scheduling the arm's cleanup.
+    fn merge_guard_scopes(
+        &mut self,
+        first_binding: usize,
+        alternatives: Vec<Vec<(Local, TextRange)>>,
+    ) {
+        let scope = self.scopes.last_mut().expect("arm scope");
+        let bindings: Vec<_> = scope.bindings[first_binding..]
+            .iter()
+            .map(|&binding| (self.binding_locals[binding], self.binding_ranges[binding]))
+            .collect();
+        let mut between = vec![Vec::new(); bindings.len() + 1];
+        for locals in alternatives {
+            let mut next = 0;
+            for (local, range) in locals {
+                if bindings
+                    .get(next)
+                    .is_some_and(|&(binding, _)| binding == local)
+                {
+                    next += 1;
+                } else {
+                    between[next].push((local, range));
+                }
+            }
+            debug_assert_eq!(next, bindings.len());
+        }
+        for (mut temps, binding) in between
+            .into_iter()
+            .zip(bindings.into_iter().map(Some).chain([None]))
+        {
+            scope.locals.append(&mut temps);
+            scope.locals.extend(binding);
         }
     }
 
@@ -6226,7 +6773,9 @@ impl Builder<'_> {
             }]
         };
         let body = self.body;
-        match &body.pats[pat] {
+        let pattern = self.types.resolved_patterns.get(pat).unwrap_or(&body.pats[pat]);
+        match pattern {
+            Pat::ProjectedVariant { .. } => unreachable!("pattern checked before MIR lowering"),
             Pat::Missing | Pat::Wild => here(self),
             Pat::Bind { binding, sub } => {
                 let mut exits = match sub {
@@ -6311,7 +6860,8 @@ impl Builder<'_> {
                     if matches!(
                         ty.kind(),
                         TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..)
-                    ) {
+                    ) || flux_ty::slice_pattern_element(ty).is_some()
+                    {
                         let constant = self.temp(ty);
                         self.assign(&constant.into(), Rvalue::Use(value), range);
                         self.structural_constant_test(place, constant.into(), ty, fail, range);
@@ -6660,7 +7210,9 @@ impl Builder<'_> {
         fail: BasicBlock,
         range: TextRange,
     ) {
-        if let TyKind::Adt(adt, _) = ty.kind()
+        if let Some(element) = flux_ty::slice_pattern_element(ty) {
+            self.slice_constant_test(place, constant, element, fail, range);
+        } else if let TyKind::Adt(adt, _) = ty.kind()
             && self.items.structs[adt.strukt].is_enum()
         {
             let int = Ty::int(flux_ty::discriminant_ty(self.items, adt.strukt));
@@ -6741,6 +7293,75 @@ impl Builder<'_> {
         } else {
             self.compare(BinOp::Eq, place, Operand::Copy(constant), fail, range);
         }
+    }
+
+    /// Tests equal-length slices element by element, including at compile time.
+    fn slice_constant_test(
+        &mut self,
+        place: Place,
+        constant: Place,
+        element: Ty,
+        fail: BasicBlock,
+        range: TextRange,
+    ) {
+        let place = place.deref();
+        let constant = constant.deref();
+        let usize = Ty::int(IntTy::Usize);
+        let length = self.temp(usize);
+        let expected_length = self.temp(usize);
+        for (slice, len) in [(place.clone(), length), (constant.clone(), expected_length)] {
+            self.assign(
+                &len.into(),
+                Rvalue::Len {
+                    place: slice,
+                    borrows: false,
+                },
+                range,
+            );
+        }
+        self.compare(
+            BinOp::Eq,
+            length.into(),
+            Operand::Copy(expected_length.into()),
+            fail,
+            range,
+        );
+        let index = self.temp(usize);
+        self.assign(
+            &index.into(),
+            Rvalue::Use(Operand::Const(Constant::int(0, IntTy::Usize))),
+            range,
+        );
+        let next = self.new_block();
+        let done = self.new_block();
+        self.goto(next, range);
+        self.current = Some(next);
+        self.compare(
+            BinOp::Lt,
+            index.into(),
+            Operand::Copy(length.into()),
+            done,
+            range,
+        );
+        let elem = ProjectionElem::Index(index);
+        self.structural_constant_test(
+            place.project(elem),
+            constant.project(elem),
+            element,
+            fail,
+            range,
+        );
+        self.assign(
+            &index.into(),
+            Rvalue::BinaryOp(
+                BinOp::Add,
+                Operand::Copy(index.into()),
+                Operand::Const(Constant::int(1, IntTy::Usize)),
+            ),
+            range,
+        );
+        self.goto(next, range);
+        self.current = Some(done);
     }
 
     fn compare(
@@ -6876,6 +7497,8 @@ impl Builder<'_> {
             let next = self.new_block();
             self.scoped(ScopeKind::Block, range, |b| {
                 b.declare_bindings(arm.pat);
+                let first_guard_binding = b.scopes.last().expect("arm scope").bindings.len();
+                let mut guard_scopes = Vec::new();
                 let exits = b.test(arm.pat, place.clone(), next, at);
                 let body = b.new_block();
                 for exit in exits {
@@ -6927,6 +7550,7 @@ impl Builder<'_> {
                                 .map(|&(binding, _, _)| binding)
                                 .collect(),
                         });
+                        let guard_start = b.scopes.last().expect("arm scope").locals.len();
                         if b.has_let(guard) {
                             b.lower_condition(guard, pass, failed);
                         } else {
@@ -6949,12 +7573,17 @@ impl Builder<'_> {
                         // What the guard saw is bound again if another
                         // way of matching is tried.
                         b.current = Some(failed);
-                        let mut seen: Vec<BindingId> = now.iter().map(|&(b, _, _)| b).collect();
-                        b.condition_bindings(guard, &mut seen);
-                        for binding in &seen {
-                            let Some(&local) = b.binding_locals.get(*binding) else {
-                                continue;
-                            };
+                        let guard_end = b.scopes.last().expect("arm scope").locals.len();
+                        for i in (guard_start..guard_end).rev() {
+                            let (local, origin) = b.scopes.last().expect("arm scope").locals[i];
+                            b.end_local(local, origin, true, true, guard_range);
+                        }
+                        if guard_start != guard_end {
+                            let scope = b.scopes.last_mut().expect("arm scope");
+                            guard_scopes.push(scope.locals.split_off(guard_start));
+                        }
+                        for &(binding, _, _) in &now {
+                            let local = b.binding_locals[binding];
                             let block = b.block();
                             b.blocks[block.index()].0.push(Statement {
                                 kind: StatementKind::StorageDead(local),
@@ -6981,6 +7610,9 @@ impl Builder<'_> {
                         b.bind_all(&exit.binds, at);
                     }
                     b.goto(body, range);
+                }
+                if !guard_scopes.is_empty() {
+                    b.merge_guard_scopes(first_guard_binding, guard_scopes);
                 }
                 b.current = Some(body);
                 // Arm temporaries drop before its pattern bindings. In older
@@ -7028,7 +7660,8 @@ impl Builder<'_> {
             {
                 break;
             }
-            let value = match self.body.pats[arm.pat] {
+            let pattern = self.types.resolved_patterns.get(arm.pat).unwrap_or(&self.body.pats[arm.pat]);
+            let value = match *pattern {
                 Pat::Unit(strukt, variant) if variants == Some(strukt) => u128::from(variant),
                 Pat::TupleStruct {
                     strukt,
@@ -7105,22 +7738,6 @@ impl Builder<'_> {
         &arms[targets.len()..]
     }
 
-    /// The bindings of the `let`s of a condition.
-    fn condition_bindings(&self, cond: ExprId, out: &mut Vec<BindingId>) {
-        match self.body.exprs[cond] {
-            Expr::Let { pat, .. } => self.body.pat_bindings(pat, out),
-            Expr::Binary {
-                op: BinaryOp::Logic(LogicOp::And),
-                lhs,
-                rhs,
-            } => {
-                self.condition_bindings(lhs, out);
-                self.condition_bindings(rhs, out);
-            }
-            _ => {}
-        }
-    }
-
     /// Whether a condition is or has a `let`, in a chain of `&&`.
     fn has_let(&self, expr: ExprId) -> bool {
         match self.body.exprs[expr] {
@@ -7152,6 +7769,7 @@ impl Builder<'_> {
             self.scopes.push(Scope {
                 kind,
                 locals: Vec::new(),
+                bindings: Vec::new(),
             });
         }
         let then_block = self.new_block();
@@ -7175,9 +7793,7 @@ impl Builder<'_> {
         self.current = Some(leave);
         if !legacy {
             self.leave_scopes(depth, true, range);
-        }
-        if !legacy {
-            self.scopes.truncate(depth);
+            self.pop_scopes(depth);
         }
         match else_branch {
             Some(else_branch) => self.lower_into(else_branch, dest),
@@ -7185,8 +7801,8 @@ impl Builder<'_> {
         }
         if legacy {
             self.leave_scopes(depth, true, range);
+            self.pop_scopes(depth);
         }
-        self.scopes.truncate(depth);
         self.goto(join, range);
         self.current = Some(join);
     }
@@ -7404,18 +8020,7 @@ impl Builder<'_> {
 
     /// An arithmetic or bitwise operation, with the checks division needs.
     fn arith(&mut self, op: ArithOp, l: Operand, r: Operand, ty: Ty, range: TextRange) -> Rvalue {
-        let op = match op {
-            ArithOp::Add => BinOp::Add,
-            ArithOp::Sub => BinOp::Sub,
-            ArithOp::Mul => BinOp::Mul,
-            ArithOp::Div => BinOp::Div,
-            ArithOp::Rem => BinOp::Rem,
-            ArithOp::Shl => BinOp::Shl,
-            ArithOp::Shr => BinOp::Shr,
-            ArithOp::BitXor => BinOp::BitXor,
-            ArithOp::BitOr => BinOp::BitOr,
-            ArithOp::BitAnd => BinOp::BitAnd,
-        };
+        let op = arithmetic_binop(op);
         if let (BinOp::Div | BinOp::Rem, Some(int)) = (op, ty.as_int()) {
             self.check_division(op, &l, &r, int, range);
         }
@@ -7513,6 +8118,21 @@ impl Builder<'_> {
 
 /// The bytes of a string or byte string literal, as the value of the
 /// `str` or array they are: an aggregate of `u8`s.
+fn arithmetic_binop(op: ArithOp) -> BinOp {
+    match op {
+        ArithOp::Add => BinOp::Add,
+        ArithOp::Sub => BinOp::Sub,
+        ArithOp::Mul => BinOp::Mul,
+        ArithOp::Div => BinOp::Div,
+        ArithOp::Rem => BinOp::Rem,
+        ArithOp::Shl => BinOp::Shl,
+        ArithOp::Shr => BinOp::Shr,
+        ArithOp::BitXor => BinOp::BitXor,
+        ArithOp::BitOr => BinOp::BitOr,
+        ArithOp::BitAnd => BinOp::BitAnd,
+    }
+}
+
 fn text_value(literal: &Literal) -> Option<crate::eval::Value> {
     let bytes: &[u8] = match literal {
         Literal::Str(text) => text.as_bytes(),

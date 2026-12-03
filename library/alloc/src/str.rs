@@ -2,11 +2,31 @@
 
 pub use core::str::*;
 
+use crate::boxed::Box;
 use crate::string::String;
 
 mod lowercase;
 
+/// Converts an owned byte slice to an owned string slice without copying.
+/// # Safety
+/// The bytes must contain valid UTF-8.
+pub unsafe fn from_boxed_utf8_unchecked(bytes: Box<[u8]>) -> Box<str> {
+    // SAFETY: both layouts match, and the caller guarantees UTF-8 validity.
+    unsafe { Box::from_raw(Box::into_raw(bytes) as *mut str) }
+}
+
 impl str {
+    /// Converts the boxed string to a `String` without copying.
+    pub fn into_string(self: Box<Self>) -> String {
+        String::from(self)
+    }
+
+    /// Converts the boxed string to its UTF-8 bytes without copying.
+    pub fn into_boxed_bytes(self: Box<Self>) -> Box<[u8]> {
+        // SAFETY: str and [u8] use identical allocation layouts and metadata.
+        unsafe { Box::from_raw(Box::into_raw(self) as *mut [u8]) }
+    }
+
     /// Returns Unicode default lowercase, including contextual final sigma.
     pub fn to_lowercase(&self) -> String { lowercase::convert(self) }
 

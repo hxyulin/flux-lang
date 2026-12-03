@@ -66,10 +66,10 @@ fn pointer_coercion_paths_match_rustc() {
             None,
         ),
         (
-            "unclassified",
+            "const_predicate",
             "fn get<'a>(_: &'a i32) where [i32;1+1]:Copy{} fn main(){let _:fn(&i32)=get;}",
             true,
-            Some(METADATA),
+            None,
         ),
         (
             "named",

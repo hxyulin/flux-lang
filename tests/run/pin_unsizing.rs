@@ -26,7 +26,7 @@ impl Drop for Borrowed<'_> {
     fn drop(&mut self) { self.drops.set(self.drops.get() + 1); }
 }
 fn boxed<'a, F: Future<Output = &'a u32> + 'a>(value: F) -> Pin<Box<dyn Future<Output = &'a u32> + 'a>> {
-    Box::pin(value)
+    Some(value).map(|value| Box::pin(value) as _).unwrap()
 }
 trait Read { fn read(&self) -> u32; }
 trait Sub: Read {}
@@ -47,7 +47,7 @@ fn main() {
     }
     assert_eq!(drops.get(), 2);
     let concrete = Box::pin(make());
-    let _: Pin<Box<dyn Future<Output = &u32> + '_>> = concrete;
+    let _ = concrete as Pin<Box<dyn Future<Output = &u32> + '_>>;
     assert_eq!(drops.get(), 3);
     println!("drops {}", drops.get());
     let mut slice: Pin<Box<[u32]>> = Box::pin([1, 2, 3]);

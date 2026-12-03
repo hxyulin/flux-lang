@@ -237,6 +237,14 @@ fn compiler_probes_check_flux_capabilities_without_a_toolchain() {
     let version = invoke(&["--version"]);
     support::oracle::success(&version, "Flux probe version");
     assert!(version.stdout.starts_with(b"rustc 1.85.0 (fluxc "));
+    let verbose = invoke(&["-vV"]);
+    support::oracle::success(&verbose, "verbose Flux probe version");
+    assert!(verbose.stdout.starts_with(&version.stdout));
+    let verbose = String::from_utf8(verbose.stdout).unwrap();
+    assert!(verbose.lines().any(|line| line.starts_with("host: ")));
+    assert!(verbose.lines().any(|line| line == "release: 1.85.0"));
+    assert!(verbose.lines().any(|line| line == "commit-hash: unknown"));
+    assert!(verbose.lines().any(|line| line == "commit-date: unknown"));
     let normal = Command::new(env!("CARGO_BIN_EXE_fluxc"))
         .arg("--version")
         .env_remove("FLUX_COMPILER_PROBE")

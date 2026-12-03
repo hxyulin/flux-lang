@@ -21,7 +21,7 @@ use std::sync::{Arc, LazyLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use flux_arena::ArenaMap;
-use flux_hir::{ConstId, FunctionId, ItemTree};
+use flux_hir::{ConstId, FileId, FunctionId, ItemTree};
 use flux_syntax::TextRange;
 use flux_ty::{ConstInstance, GenericArgs, IntTy, Signatures, Ty, TyKind, subst_list};
 
@@ -32,6 +32,7 @@ use crate::{
 
 mod copy;
 mod frame_memory;
+mod zeroed;
 use frame_memory::FrameAllocation;
 
 /// A value computed at compile time.
@@ -40,11 +41,18 @@ pub enum Value {
     /// Unwritten typed storage. Ordinary payload markers stay inside live
     /// frame storage or an enclosing `MaybeUninit<T>` value.
     Uninit(Ty),
+    /// Uniformly initialized storage whose bytes have yet to be read as a value.
+    ByteFill {
+        ty: Ty,
+        byte: u8,
+    },
     /// An address in live evaluator-owned frame storage; never serialized.
     FramePointer {
         origin: LocalOrigin,
         ty: Ty,
         writable: bool,
+        /// Shared cell references can write only inside the cell.
+        write_bounds: Option<(u64, u64)>,
     },
     Float {
         bits: u64,
@@ -76,6 +84,8 @@ pub enum Value {
         field: u32,
         value: Arc<Value>,
     },
+    /// Fully initialized union bytes with no selected typed field.
+    UnionBytes(Arc<[u8]>),
     /// Variant `index` of enum `strukt`, its fields in order.
     Variant {
         strukt: flux_hir::StructId,
@@ -104,8 +114,8 @@ pub enum Value {
         source: Ty,
         target: Ty,
     },
-    /// An address within the same backing allocation, including its one-past
-    /// address. A slice view retains a length without replacing that allocation.
+    /// A byte displacement retaining the original allocation. Wrapping
+    /// arithmetic may leave the allocation until a later offset re-enters it.
     PointerOffset {
         pointer: Arc<Value>,
         source: Ty,
@@ -163,6 +173,9 @@ fn project_static_value(
     range: TextRange,
 ) -> Result<Value, EvalError> {
     for (index, projection) in path.iter().enumerate() {
+        if let Value::ByteFill { ty, byte } = value {
+            value = evaluator.expand_byte_fill(ty, byte, range)?;
+        }
         value = match (projection, value) {
             (
                 StaticProjection::Field(i),
@@ -174,7 +187,10 @@ fn project_static_value(
             (StaticProjection::Field(i), Value::Union { field, value }) if *i == field => {
                 (*value).clone()
             }
-            (StaticProjection::Field(field), value @ Value::Union { .. }) => {
+            (
+                StaticProjection::Field(field),
+                value @ (Value::Union { .. } | Value::UnionBytes(_)),
+            ) => {
                 let ty = static_path_type(evaluator.items, evaluator.sigs, base, &path[..index])
                     .ok_or_else(|| unsupported_view(range))?;
                 evaluator.read_union_field(&value, ty, *field, range)?
@@ -264,6 +280,43 @@ impl Value {
     /// Unit and fieldless aggregates share one empty allocation.
     pub fn unit() -> Self {
         Self::Aggregate(Self::empty_fields())
+    }
+
+    /// The record shared by constant and runtime `Location::caller`.
+    pub fn caller_location(path: &str, line: usize, column: usize) -> Self {
+        // The visible path omits the terminator. `file_as_c_str` uses the
+        // same allocation, including the terminator.
+        let len = path.len() as u64;
+        let bytes = path
+            .bytes()
+            .chain(std::iter::once(0))
+            .map(|byte| Self::Int {
+                bits: u128::from(byte),
+                ty: IntTy::U8,
+            })
+            .collect();
+        let source = Ty::new(TyKind::Ref(
+            flux_ty::Mutability::Not,
+            Ty::array(Ty::int(IntTy::U8), len + 1),
+        ));
+        let target = Ty::new(TyKind::Ref(flux_ty::Mutability::Not, Ty::new(TyKind::Str)));
+        Self::Aggregate(Arc::new([
+            Self::PointerOffset {
+                pointer: Arc::new(Self::Ref(Arc::new(Self::Aggregate(bytes)))),
+                source,
+                offset: 0,
+                target,
+                len: Some(len),
+            },
+            Self::Int {
+                bits: line as u128,
+                ty: IntTy::U32,
+            },
+            Self::Int {
+                bits: column as u128,
+                ty: IntTy::U32,
+            },
+        ]))
     }
 
     fn empty_fields() -> Arc<[Value]> {
@@ -380,6 +433,8 @@ pub struct Evaluator<'a> {
     pub failures: Vec<(ConstInstance, EvalError)>,
     /// The constants asked for that had no MIR, in order.
     pub unbuilt: Vec<ConstId>,
+    /// The callees asked for that had no MIR, in order.
+    pub(crate) unbuilt_functions: Vec<FunctionId>,
     steps: u64,
 }
 
@@ -407,6 +462,7 @@ impl<'a> Evaluator<'a> {
             switched: FxHashSet::default(),
             failures: Vec::new(),
             unbuilt: Vec::new(),
+            unbuilt_functions: Vec::new(),
             steps: 0,
             promoted: Vec::new(),
             inline_constants: Vec::new(),
@@ -471,9 +527,15 @@ impl<'a> Evaluator<'a> {
         self.inline_depth += 1;
         let result = self
             .switched(body)
-            .and_then(|()| self.run(body, Vec::new(), generics, self.inline_depth, true))
+            .and_then(|()| self.run(body, Vec::new(), generics, self.inline_depth, true, None))
             .and_then(|value| {
-                self.check_escaping_borrows(&value, body.locals[Body::RETURN].ty, range)?;
+                let ty = flux_solve::traits::normalize(
+                    self.items,
+                    self.sigs,
+                    &[],
+                    body.locals[Body::RETURN].ty.subst(generics),
+                );
+                self.check_escaping_borrows(&value, ty, range)?;
                 Ok(value)
             });
         self.inline_depth -= 1;
@@ -544,12 +606,13 @@ impl<'a> Evaluator<'a> {
         self.in_progress.push(c);
         let steps = self.steps;
         let view_nodes = self.view_nodes;
+        let unbuilt = self.unbuilt.len() + self.unbuilt_functions.len();
         self.steps = 0;
         self.view_nodes = 0;
         // A constant's own arithmetic is always checked.
         let result = self
             .switched(body)
-            .and_then(|()| self.run(body, Vec::new(), c.args, 0, true))
+            .and_then(|()| self.run(body, Vec::new(), c.args, 0, true, None))
             .and_then(|value| {
                 self.check_escaping_borrows(
                     &value,
@@ -567,7 +630,11 @@ impl<'a> Evaluator<'a> {
         {
             self.failures.push((c, e.clone()));
         }
-        self.values.insert(c, result.clone());
+        // A caller also needs to know which body is missing when it retries
+        // type-level evaluation with more signatures available.
+        if result.is_ok() || self.unbuilt.len() + self.unbuilt_functions.len() == unbuilt {
+            self.values.insert(c, result.clone());
+        }
         result
     }
 
@@ -788,6 +855,59 @@ impl<'a> Evaluator<'a> {
         })
     }
 
+    fn pointer_distance(
+        &mut self,
+        pointer: Value,
+        origin: Value,
+        pointee: Ty,
+        range: TextRange,
+    ) -> Result<i64, EvalError> {
+        let stride = self.view_layout(pointee, range)?;
+        if !stride.exact || stride.size == 0 || stride.size > i64::MAX as u64 {
+            return Err(error(
+                range,
+                "invalid layout for constant pointer distance".into(),
+            ));
+        }
+        let ty = Ty::raw_ptr(flux_ty::Mutability::Not, pointee);
+        let (pointer, source, offset) = self.pointer_origin(pointer, ty, range)?;
+        let (origin, _, base) = self.pointer_origin(origin, ty, range)?;
+        let same_allocation = match (&pointer, &origin) {
+            (Value::RawAddr(lhs), Value::RawAddr(rhs)) if lhs == rhs => return Ok(0),
+            (Value::Static(lhs), Value::Static(rhs)) => lhs == rhs,
+            (Value::Ref(lhs), Value::Ref(rhs))
+            | (Value::InteriorRef(lhs), Value::InteriorRef(rhs)) => Arc::ptr_eq(lhs, rhs),
+            (
+                Value::FramePointer { origin: lhs, .. } | Value::LocalRef { origin: lhs, .. },
+                Value::FramePointer { origin: rhs, .. } | Value::LocalRef { origin: rhs, .. },
+            ) => lhs.token == rhs.token,
+            _ => false,
+        };
+        if !same_allocation {
+            return Err(error(
+                range,
+                "constant pointer distance requires the same allocation".into(),
+            ));
+        }
+        let storage = self.allocation_type(&pointer, source, range)?;
+        let layout = self.view_layout(storage, range)?;
+        if !layout.exact || layout.size > i64::MAX as u64 || offset.max(base) > layout.size {
+            return Err(error(
+                range,
+                "constant pointer distance is out of bounds".into(),
+            ));
+        }
+        let bytes = offset as i64 - base as i64;
+        let stride = stride.size as i64;
+        if bytes % stride != 0 {
+            return Err(error(
+                range,
+                "constant pointer distance is not a whole number of elements".into(),
+            ));
+        }
+        Ok(bytes / stride)
+    }
+
     fn pointer_offset(
         &mut self,
         value: Value,
@@ -818,6 +938,7 @@ impl<'a> Evaluator<'a> {
         let offset = i128::from(current) + bytes;
         if !layout.exact
             || layout.size > i64::MAX as u64
+            || current > layout.size
             || offset < 0
             || offset > i128::from(layout.size)
         {
@@ -835,13 +956,47 @@ impl<'a> Evaluator<'a> {
         })
     }
 
-    /// Preserve metadata independently of the allocation displacement. The
-    /// ordinary offset path performs byte bounds and allocation-origin checks.
+    fn pointer_is_null(&mut self, mut value: &Value, range: TextRange) -> Option<bool> {
+        loop {
+            match value {
+                Value::RawAddr(address) => return Some(*address == 0),
+                Value::Ref(_)
+                | Value::InteriorRef(_)
+                | Value::Static(_)
+                | Value::StaticPart { .. }
+                | Value::FramePointer { .. }
+                | Value::LocalRef { .. } => return Some(false),
+                Value::PointerView { pointer, .. } | Value::DynPointer { pointer, .. } => {
+                    value = pointer;
+                }
+                Value::PointerOffset {
+                    pointer,
+                    source,
+                    offset,
+                    ..
+                } => {
+                    if *offset == 0 {
+                        value = pointer;
+                        continue;
+                    }
+                    // A wrapping offset outside its allocation has an address
+                    // that cannot be determined until the allocation is placed.
+                    let storage = self.allocation_type(pointer, *source, range).ok()?;
+                    let layout = self.view_layout(storage, range).ok()?;
+                    return (layout.exact && *offset <= layout.size).then_some(false);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Preserves metadata independently of the allocation displacement.
     fn pointer_byte_offset(
         &mut self,
         value: Value,
         pointer_ty: Ty,
         count: i128,
+        wrapping: bool,
         range: TextRange,
     ) -> Result<Value, EvalError> {
         if count == 0 {
@@ -858,6 +1013,7 @@ impl<'a> Evaluator<'a> {
                 (*pointer).clone(),
                 Ty::raw_ptr(mutable, concrete),
                 count,
+                wrapping,
                 range,
             )?;
             return Ok(Value::DynPointer {
@@ -873,7 +1029,8 @@ impl<'a> Evaluator<'a> {
                 pointer, source, ..
             } = value
             {
-                let shifted = self.pointer_byte_offset((*pointer).clone(), source, count, range)?;
+                let shifted =
+                    self.pointer_byte_offset((*pointer).clone(), source, count, wrapping, range)?;
                 return Ok(pointer_view(shifted, source, pointer_ty));
             }
             return Err(unsupported_view(range));
@@ -886,6 +1043,31 @@ impl<'a> Evaluator<'a> {
         } else {
             None
         };
+        if wrapping {
+            let (pointer, source, offset) = self.pointer_origin(value, pointer_ty, range)?;
+            let offset = offset.wrapping_add(count as u64);
+            if let Value::RawAddr(address) = pointer {
+                let pointer = Value::RawAddr(address.wrapping_add(offset));
+                return Ok(if len.is_some() {
+                    Value::PointerOffset {
+                        pointer: Arc::new(pointer),
+                        source,
+                        offset: 0,
+                        target: pointer_ty,
+                        len,
+                    }
+                } else {
+                    pointer
+                });
+            }
+            return Ok(Value::PointerOffset {
+                pointer: Arc::new(pointer),
+                source,
+                offset,
+                target: pointer_ty,
+                len,
+            });
+        }
         let bytes = Ty::raw_ptr(flux_ty::Mutability::Not, Ty::int(IntTy::U8));
         let shifted =
             self.pointer_offset(pointer_view(value, pointer_ty, bytes), bytes, count, range)?;
@@ -1162,6 +1344,15 @@ impl<'a> Evaluator<'a> {
         target: Ty,
         range: TextRange,
     ) -> Result<Value, EvalError> {
+        if let Value::PointerView {
+            pointer,
+            source,
+            target: view,
+        } = pointer
+        {
+            let target = if target == Ty::ERROR { *view } else { target };
+            return self.pointer_value(pointer, *source, target, range);
+        }
         if let Value::PointerOffset {
             pointer: base,
             source: allocation,
@@ -1485,13 +1676,33 @@ impl<'a> Evaluator<'a> {
             .checked_add(viewed.size)
             .filter(|&end| end <= stored.size)
             .ok_or_else(|| error(range, "constant pointer read is out of bounds".into()))?;
+        if let Value::ByteFill { byte, .. } = *value {
+            return self.decode_byte_fill(to, byte, range, depth);
+        }
         if offset == 0 && from == to {
             let mut value = self.read_marker(value.clone(), range)?;
-            self.materialize_zero_sized(&mut value, to, range)?;
+            self.materialize_storage(&mut value, to, range)?;
             self.initialized(&value, to, range)?;
             return Ok(value);
         }
+        if let Value::UnionBytes(bytes) = value {
+            let element = Ty::int(IntTy::U8);
+            let ty = Ty::array(element, bytes.len() as u64);
+            let value = Value::Aggregate(
+                bytes
+                    .iter()
+                    .map(|&byte| Value::Int {
+                        bits: u128::from(byte),
+                        ty: IntTy::U8,
+                    })
+                    .collect(),
+            );
+            return self.memory_value(&value, ty, offset, to, range, depth + 1);
+        }
         if let Value::Uninit(ty) = value {
+            if self.maybe_uninit(*ty) && viewed.size == 0 {
+                return self.zero_sized(to, range);
+            }
             let expanded = self.expand_storage(*ty, range)?;
             return self.memory_value(&expanded, from, offset, to, range, depth + 1);
         }
@@ -1506,24 +1717,6 @@ impl<'a> Evaluator<'a> {
                 }
             }
             return Ok(pointer_view(value.clone(), from, to));
-        }
-        if let TyKind::Adt(adt, _) = to.kind()
-            && self.sigs.unions.contains(&adt.strukt)
-        {
-            let fields =
-                flux_solve::fields(self.sigs, to).ok_or_else(|| unsupported_view(range))?;
-            for (field, &ty) in fields.iter().enumerate() {
-                if matches!(ty.kind(), TyKind::Array(element, _) if element == Ty::int(IntTy::U8))
-                    && self.view_layout(ty, range)?.size == viewed.size
-                {
-                    let value = self.memory_value(value, from, offset, ty, range, depth + 1)?;
-                    return Ok(Value::Union {
-                        field: field as u32,
-                        value: Arc::new(value),
-                    });
-                }
-            }
-            return Err(unsupported_view(range));
         }
         if let Value::Union { field, value } = value {
             let fields =
@@ -1658,6 +1851,43 @@ impl<'a> Evaluator<'a> {
                 }
             }
             _ => {}
+        }
+        if let TyKind::Adt(adt, _) = to.kind()
+            && self.sigs.unions.contains(&adt.strukt)
+        {
+            let fields =
+                flux_solve::fields(self.sigs, to).ok_or_else(|| unsupported_view(range))?;
+            for (field, &ty) in fields.iter().enumerate() {
+                if matches!(ty.kind(), TyKind::Array(element, _) if element == Ty::int(IntTy::U8))
+                    && self.view_layout(ty, range)?.size == viewed.size
+                {
+                    let value = self.memory_value(value, from, offset, ty, range, depth + 1)?;
+                    return Ok(Value::Union {
+                        field: field as u32,
+                        value: Arc::new(value),
+                    });
+                }
+            }
+            // A union can contain byte patterns that are invalid for every
+            // field. Validate a field only when the program reads it.
+            let element = Ty::int(IntTy::U8);
+            let ty = Ty::array(element, viewed.size);
+            let Value::Aggregate(bytes) =
+                self.memory_value(value, from, offset, ty, range, depth + 1)?
+            else {
+                return Err(unsupported_view(range));
+            };
+            let bytes = bytes
+                .iter()
+                .map(|value| match value {
+                    Value::Int {
+                        bits,
+                        ty: IntTy::U8,
+                    } => Ok(*bits as u8),
+                    _ => Err(unsupported_view(range)),
+                })
+                .collect::<Result<Arc<[_]>, _>>()?;
+            return Ok(Value::UnionBytes(bytes));
         }
         // Assemble a scalar only from individually initialized bytes. Reads
         // across padding or symbolic pointer relocations still fail.
@@ -1817,7 +2047,12 @@ impl<'a> Evaluator<'a> {
         range: TextRange,
     ) -> Result<(), EvalError> {
         let lang = |name| flux_solve::is_lang_struct(self.items, strukt, name);
-        if lang("non_null") && matches!(fields.first(), Some(Value::RawAddr(0))) {
+        if lang("non_null")
+            && fields
+                .first()
+                .and_then(|value| self.pointer_is_null(value, range))
+                == Some(true)
+        {
             return Err(error(range, "null pointer in `NonNull` constant".into()));
         }
         if (flux_ty::nonzero_integer(self.items, strukt).is_some() || lang("nonzero"))
@@ -2036,6 +2271,7 @@ impl<'a> Evaluator<'a> {
         let mut reader = |value: &Value, read, range| match read {
             ProjectionRead::Pointer(source, target) => match value {
                 Value::Uninit(ty) => self.expand_storage(*ty, range),
+                Value::ByteFill { ty, byte } => self.expand_byte_fill(*ty, *byte, range),
                 _ => self.pointer_value(value, source, target, range),
             },
             ProjectionRead::UnionField { field, remaining } => {
@@ -2071,6 +2307,13 @@ impl<'a> Evaluator<'a> {
         field: u32,
         range: TextRange,
     ) -> Result<Value, EvalError> {
+        let fields = flux_solve::fields(self.sigs, union).ok_or_else(|| unsupported_view(range))?;
+        let target = *fields
+            .get(field as usize)
+            .ok_or_else(|| unsupported_view(range))?;
+        if matches!(value, Value::UnionBytes(_)) {
+            return self.memory_value(value, union, 0, target, range, 0);
+        }
         let Value::Union {
             field: active,
             value,
@@ -2078,12 +2321,8 @@ impl<'a> Evaluator<'a> {
         else {
             return Err(unsupported_view(range));
         };
-        let fields = flux_solve::fields(self.sigs, union).ok_or_else(|| unsupported_view(range))?;
         let source = *fields
             .get(*active as usize)
-            .ok_or_else(|| unsupported_view(range))?;
-        let target = *fields
-            .get(field as usize)
             .ok_or_else(|| unsupported_view(range))?;
         if self.view_layout(source, range)?.size < self.view_layout(target, range)?.size {
             return Err(error(
@@ -2157,18 +2396,24 @@ impl<'a> Evaluator<'a> {
             return Err(error(range, "constant subslice is out of bounds".into()));
         }
         let (pointer, source, offset) = self.pointer_origin(value, source_ty, range)?;
-        if mutable && (start != end || matches!(pointer, Value::LocalRef { .. })) {
-            return Err(error(
-                range,
-                "mutable references in constants are not supported yet".into(),
-            ));
-        }
+        let size = self.view_layout(element, range)?.size;
         let delta = (start as u64)
-            .checked_mul(self.view_layout(element, range)?.size)
+            .checked_mul(size)
             .ok_or_else(|| unsupported_view(range))?;
         let offset = offset
             .checked_add(delta)
             .ok_or_else(|| unsupported_view(range))?;
+        if mutable && (start != end || matches!(pointer, Value::LocalRef { .. })) {
+            let bytes = ((end - start) as u64)
+                .checked_mul(size)
+                .ok_or_else(|| unsupported_view(range))?;
+            if Self::frame_write_origin(&pointer, offset, bytes).is_none() {
+                return Err(error(
+                    range,
+                    "mutable references in constants are not supported yet".into(),
+                ));
+            }
+        }
         let target = Ty::new(TyKind::Ref(
             if mutable {
                 flux_ty::Mutability::Mut
@@ -2190,9 +2435,8 @@ impl<'a> Evaluator<'a> {
         })
     }
 
-    /// Construct a slice only when the thin pointer retains an exact typed
-    /// array allocation. Keep allocation/frame identity; never invent storage
-    /// for an integer address or reinterpret unvalidated element bytes.
+    /// Attach length metadata to a raw pointer. Check allocation bounds and
+    /// reference validity only when actually constructing a reference.
     fn slice_from_pointer(
         &mut self,
         mut value: Value,
@@ -2201,6 +2445,16 @@ impl<'a> Evaluator<'a> {
         result_ty: Ty,
         range: TextRange,
     ) -> Result<Value, EvalError> {
+        if matches!(result_ty.kind(), TyKind::RawPtr(..)) {
+            let (pointer, source, offset) = self.pointer_origin(value, pointer_ty, range)?;
+            return Ok(Value::PointerOffset {
+                pointer: Arc::new(pointer),
+                source,
+                offset,
+                target: result_ty,
+                len: Some(len),
+            });
+        }
         let element = pointer_pointee(result_ty)
             .and_then(Ty::sequence_elem)
             .ok_or_else(|| unsupported_view(range))?;
@@ -2243,21 +2497,14 @@ impl<'a> Evaluator<'a> {
             if offset.checked_add(bytes).is_none_or(|end| end > size) {
                 return Err(error(range, "constant raw slice is out of bounds".into()));
             }
-            if mutable && (len != 0 || matches!(pointer, Value::LocalRef { .. })) {
-                let writable = match pointer {
-                    Value::FramePointer {
-                        origin,
-                        writable: true,
-                        ..
-                    } => origin.mutable && !self.frame_allocation(origin, range)?.frozen,
-                    _ => false,
-                };
-                if !writable {
-                    return Err(error(
-                        range,
-                        "constant mutable slices require writable local storage".into(),
-                    ));
-                }
+            if mutable
+                && (len != 0 || matches!(pointer, Value::LocalRef { .. }))
+                && Self::frame_write_origin(&pointer, offset, bytes).is_none()
+            {
+                return Err(error(
+                    range,
+                    "constant mutable slices require writable local storage".into(),
+                ));
             }
             let view = Value::PointerOffset {
                 pointer: Arc::new(pointer),
@@ -2495,6 +2742,16 @@ impl<'a> Evaluator<'a> {
 
     /// The layout of `ty`, with the discriminants of the enums it holds evaluated.
     fn layout_of(&mut self, ty: Ty, range: TextRange) -> Result<crate::layout::Layout, EvalError> {
+        let known = self.layout_discriminants(ty, range)?;
+        let layouts = crate::layout::Layouts::new(self.items, self.sigs, &known);
+        Ok((*layouts.of(ty)).clone())
+    }
+
+    fn layout_discriminants(
+        &mut self,
+        ty: Ty,
+        range: TextRange,
+    ) -> Result<crate::Discriminants, EvalError> {
         self.check_field_layout_dependency(ty, range)?;
         let mut enums = Vec::new();
         let mut stack = vec![ty];
@@ -2521,8 +2778,57 @@ impl<'a> Evaluator<'a> {
                 known.insert(strukt, values);
             }
         }
-        let layouts = crate::layout::Layouts::new(self.items, self.sigs, &known);
-        Ok((*layouts.of(ty)).clone())
+        Ok(known)
+    }
+
+    fn pointee_layout(
+        &mut self,
+        pointer: &Value,
+        pointer_ty: Ty,
+        range: TextRange,
+    ) -> Result<(u64, u64), EvalError> {
+        let mut ty = pointer_pointee(pointer_ty).ok_or_else(|| unsupported_view(range))?;
+        match self.sigs.metadata(ty) {
+            flux_ty::Metadata::Length => {
+                let len = self.slice_pointer_len(pointer, pointer_ty, range)?;
+                let known = self.layout_discriminants(ty, range)?;
+                let layouts = crate::layout::Layouts::new(self.items, self.sigs, &known);
+                let tail = self.sigs.structural_tail(ty);
+                if !layouts.of(ty).exact
+                    || matches!(tail.kind(), TyKind::Slice(element) if !layouts.of(element).exact)
+                {
+                    return Err(unsupported_view(range));
+                }
+                let (prefix, stride, align) = layouts
+                    .length_layout(ty)
+                    .ok_or_else(|| unsupported_view(range))?;
+                let size = len
+                    .checked_mul(stride)
+                    .and_then(|bytes| prefix.checked_add(bytes))
+                    .and_then(|bytes| bytes.checked_add(align - 1))
+                    .map(|bytes| bytes & !(align - 1))
+                    .filter(|&bytes| bytes <= i64::MAX as u64)
+                    .ok_or_else(|| error(range, "constant dynamic size overflows isize".into()))?;
+                return Ok((size, align));
+            }
+            flux_ty::Metadata::VTable if ty.is_dyn() => {
+                let mut pointer = pointer;
+                while let Value::PointerView { pointer: inner, .. } = pointer {
+                    pointer = inner;
+                }
+                let Value::DynPointer { concrete, .. } = pointer else {
+                    return Err(unsupported_view(range));
+                };
+                ty = *concrete;
+            }
+            flux_ty::Metadata::Thin => {}
+            _ => return Err(unsupported_view(range)),
+        }
+        let layout = self.view_layout(ty, range)?;
+        if !layout.exact {
+            return Err(unsupported_view(range));
+        }
+        Ok((layout.size, layout.align))
     }
 
     /// Every discriminant of enum `strukt`, as bits, evaluated: what
@@ -2579,6 +2885,7 @@ impl<'a> Evaluator<'a> {
         generics: GenericArgs,
         depth: u32,
         checked: bool,
+        caller_location: Option<(FileId, u32)>,
     ) -> Result<Value, EvalError> {
         self.promoted.push(&body.promoted);
         self.inline_constants.push(&body.inline_constants);
@@ -2591,7 +2898,7 @@ impl<'a> Evaluator<'a> {
         self.local_borrows
             .push(self.borrow_frames.pop().unwrap_or_default());
         self.frame_slots.push(Vec::new());
-        let result = self.run_body(body, &mut locals, generics, depth, checked);
+        let result = self.run_body(body, &mut locals, generics, depth, checked, caller_location);
         self.frame_slots.pop();
         self.promoted.pop();
         self.inline_constants.pop();
@@ -2616,6 +2923,7 @@ impl<'a> Evaluator<'a> {
         generics: GenericArgs,
         depth: u32,
         checked: bool,
+        caller_location: Option<(FileId, u32)>,
     ) -> Result<Value, EvalError> {
         let mut block = Body::entry();
         loop {
@@ -2674,11 +2982,13 @@ impl<'a> Evaluator<'a> {
                             return Err(error(range, "use of an uninitialized value".into()));
                         }
                         Value::Float { .. }
+                        | Value::ByteFill { .. }
                         | Value::Function(_)
                         | Value::DynPointer { .. }
                         | Value::Aggregate(_)
                         | Value::Variant { .. }
                         | Value::Union { .. }
+                        | Value::UnionBytes(_)
                         | Value::Static(_)
                         | Value::StaticPart { .. }
                         | Value::RawAddr(_)
@@ -2792,6 +3102,40 @@ impl<'a> Evaluator<'a> {
                         block = self.type_intrinsic(call, body, locals, dest, *target, range)?;
                         continue;
                     }
+                    if let Some(
+                        intrinsic @ (flux_hir::Intrinsic::SizeOfVal
+                        | flux_hir::Intrinsic::AlignOfVal),
+                    ) = self.items.functions[*func].intrinsic
+                        && let [pointer] = &args[..]
+                    {
+                        let pointer_ty = flux_solve::traits::normalize(
+                            self.items,
+                            self.sigs,
+                            &[],
+                            body.operand_ty(pointer, self.sigs).subst(generics),
+                        );
+                        let pointer = self.operand(body, locals, generics, pointer, range)?;
+                        let (size, align) = self.pointee_layout(&pointer, pointer_ty, range)?;
+                        let bits = if intrinsic == flux_hir::Intrinsic::SizeOfVal {
+                            size
+                        } else {
+                            align
+                        };
+                        self.frame_assign(
+                            body,
+                            locals,
+                            generics,
+                            dest,
+                            Value::Int {
+                                bits: u128::from(bits),
+                                ty: IntTy::Usize,
+                            },
+                            range,
+                        )?;
+                        block = target
+                            .ok_or_else(|| error(range, "entering unreachable code".into()))?;
+                        continue;
+                    }
                     if self.items.functions[*func].intrinsic
                         == Some(flux_hir::Intrinsic::DiscriminantValue)
                         && let [Operand::Copy(pointer) | Operand::Move(pointer)] = &args[..]
@@ -2825,8 +3169,10 @@ impl<'a> Evaluator<'a> {
                         } else {
                             0
                         };
-                        write(
+                        self.frame_assign(
+                            body,
                             locals,
+                            generics,
                             dest,
                             Value::Int {
                                 bits,
@@ -2843,16 +3189,41 @@ impl<'a> Evaluator<'a> {
                     {
                         return Err(error(range, "entering unreachable code".into()));
                     }
+                    if self.items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::BlackBox)
+                    {
+                        let value = self.operand(body, locals, generics, &args[0], range)?;
+                        self.frame_assign(body, locals, generics, dest, value, range)?;
+                        block = target
+                            .ok_or_else(|| error(range, "entering unreachable code".into()))?;
+                        continue;
+                    }
                     if self.items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::PtrIsNull)
                     {
                         let pointer = self.operand(body, locals, generics, &args[0], range)?;
-                        let null = pointer_is_null(&pointer).ok_or_else(|| {
+                        let null = self.pointer_is_null(&pointer, range).ok_or_else(|| {
                             error(
                                 range,
                                 "pointer nullness is unknown during const eval".into(),
                             )
                         })?;
-                        write(locals, dest, Value::Bool(null), range)?;
+                        self.frame_assign(body, locals, generics, dest, Value::Bool(null), range)?;
+                        block = target
+                            .ok_or_else(|| error(range, "entering unreachable code".into()))?;
+                        continue;
+                    }
+                    if self.items.functions[*func].intrinsic
+                        == Some(flux_hir::Intrinsic::PtrOffsetFrom)
+                        && let [pointer, origin] = &args[..]
+                    {
+                        let pointer = self.operand(body, locals, generics, pointer, range)?;
+                        let origin = self.operand(body, locals, generics, origin, range)?;
+                        let pointee = subst_list(generic_args, generics)[0];
+                        let distance = self.pointer_distance(pointer, origin, pointee, range)?;
+                        let result = Value::Int {
+                            bits: truncate(distance as u128, IntTy::Isize),
+                            ty: IntTy::Isize,
+                        };
+                        self.frame_assign(body, locals, generics, dest, result, range)?;
                         block = target
                             .ok_or_else(|| error(range, "entering unreachable code".into()))?;
                         continue;
@@ -2865,6 +3236,7 @@ impl<'a> Evaluator<'a> {
                                 | flux_hir::Intrinsic::PtrOffset
                                 | flux_hir::Intrinsic::PtrByteAdd
                                 | flux_hir::Intrinsic::PtrByteSub
+                                | flux_hir::Intrinsic::PtrWrappingByteOffset
                         )
                     ) && let [pointer, count] = &args[..]
                     {
@@ -2874,12 +3246,14 @@ impl<'a> Evaluator<'a> {
                         else {
                             return Err(unsupported_view(range));
                         };
-                        let count = if self.items.functions[*func].intrinsic
-                            == Some(flux_hir::Intrinsic::PtrOffset)
+                        let intrinsic = self.items.functions[*func].intrinsic;
+                        let wrapping =
+                            intrinsic == Some(flux_hir::Intrinsic::PtrWrappingByteOffset);
+                        let count = if wrapping || intrinsic == Some(flux_hir::Intrinsic::PtrOffset)
                         {
                             sign_extend(bits, ty)
                         } else if matches!(
-                            self.items.functions[*func].intrinsic,
+                            intrinsic,
                             Some(flux_hir::Intrinsic::PtrSub | flux_hir::Intrinsic::PtrByteSub)
                         ) {
                             -(bits as i128)
@@ -2892,11 +3266,15 @@ impl<'a> Evaluator<'a> {
                             &[],
                             body.operand_ty(pointer, self.sigs).subst(generics),
                         );
-                        let value = if matches!(
-                            self.items.functions[*func].intrinsic,
-                            Some(flux_hir::Intrinsic::PtrByteAdd | flux_hir::Intrinsic::PtrByteSub)
-                        ) {
-                            self.pointer_byte_offset(value, pointer_ty, count, range)?
+                        let value = if wrapping
+                            || matches!(
+                                intrinsic,
+                                Some(
+                                    flux_hir::Intrinsic::PtrByteAdd
+                                        | flux_hir::Intrinsic::PtrByteSub
+                                )
+                            ) {
+                            self.pointer_byte_offset(value, pointer_ty, count, wrapping, range)?
                         } else {
                             self.pointer_offset(value, pointer_ty, count, range)?
                         };
@@ -3070,6 +3448,33 @@ impl<'a> Evaluator<'a> {
                             .ok_or_else(|| error(range, "entering unreachable code".into()))?;
                         continue;
                     }
+                    if self.items.functions[*func].intrinsic
+                        == Some(flux_hir::Intrinsic::WriteBytes)
+                    {
+                        let destination = self.operand(body, locals, generics, &args[0], range)?;
+                        let Value::Int { bits: byte, .. } =
+                            self.operand(body, locals, generics, &args[1], range)?
+                        else {
+                            return Err(unsupported_view(range));
+                        };
+                        let Value::Int { bits: count, .. } =
+                            self.operand(body, locals, generics, &args[2], range)?
+                        else {
+                            return Err(unsupported_view(range));
+                        };
+                        let ty = flux_solve::traits::normalize(
+                            self.items,
+                            self.sigs,
+                            &[],
+                            subst_list(generic_args, generics)[0],
+                        );
+                        self.release_frame(locals);
+                        self.fill_storage(destination, ty, count as u64, byte as u8, range)?;
+                        self.frame_assign(body, locals, generics, dest, Value::unit(), range)?;
+                        block = target
+                            .ok_or_else(|| error(range, "entering unreachable code".into()))?;
+                        continue;
+                    }
                     if matches!(
                         self.items.functions[*func].intrinsic,
                         Some(
@@ -3110,16 +3515,29 @@ impl<'a> Evaluator<'a> {
                             None => return Err(error(range, "entering unreachable code".into())),
                         }
                     }
-                    if self.items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::Uninit) {
-                        let ty = body.place_ty(dest, self.sigs).subst(generics);
-                        if !matches!(ty.kind(), TyKind::Adt(adt, _) if flux_solve::is_lang_struct(self.items, adt.strukt, "maybe_uninit"))
-                        {
+                    if let Some(
+                        intrinsic @ (flux_hir::Intrinsic::Uninit
+                        | flux_hir::Intrinsic::ZeroedMaybeUninit),
+                    ) = self.items.functions[*func].intrinsic
+                    {
+                        let ty = flux_solve::traits::normalize(
+                            self.items,
+                            self.sigs,
+                            &[],
+                            body.place_ty(dest, self.sigs).subst(generics),
+                        );
+                        if !self.maybe_uninit(ty) {
                             return Err(error(
                                 range,
-                                "uninitialized constant storage requires `MaybeUninit`".into(),
+                                "constant storage intrinsic requires `MaybeUninit`".into(),
                             ));
                         }
-                        self.frame_assign(body, locals, generics, dest, Value::Uninit(ty), range)?;
+                        let value = if intrinsic == flux_hir::Intrinsic::Uninit {
+                            Value::Uninit(ty)
+                        } else {
+                            Value::ByteFill { ty, byte: 0 }
+                        };
+                        self.frame_assign(body, locals, generics, dest, value, range)?;
                         match target {
                             Some(next) => {
                                 block = *next;
@@ -3128,13 +3546,37 @@ impl<'a> Evaluator<'a> {
                             None => return Err(error(range, "entering unreachable code".into())),
                         }
                     }
-                    // Only code generation expands them.
+                    let call_site = || {
+                        caller_location.unwrap_or_else(|| {
+                            let file = body
+                                .owner
+                                .map(|id| self.items.functions[id].loc.file)
+                                .or_else(|| {
+                                    body.constant_owner.map(|id| self.items.consts[id].loc.file)
+                                });
+                            let offset =
+                                body.fn_spans.get(&block).copied().unwrap_or(range.start());
+                            (file.unwrap_or(FileId::UNKNOWN), offset)
+                        })
+                    };
+                    if self.items.functions[*func].intrinsic
+                        == Some(flux_hir::Intrinsic::CallerLocation)
+                    {
+                        let (file, offset) = call_site();
+                        let value = Value::Ref(Arc::new(self.location(file, offset)));
+                        self.frame_assign(body, locals, generics, dest, value, range)?;
+                        block = target
+                            .ok_or_else(|| error(range, "entering unreachable code".into()))?;
+                        continue;
+                    }
+                    // Only code generation expands the remaining intrinsics.
                     if self.items.functions[*func].intrinsic.is_some() {
                         return Err(error(
                             range,
                             "this operation is not supported in constants yet".to_owned(),
                         ));
                     }
+                    let location = call_site();
                     let mut values = self.arguments.pop().unwrap_or_default();
                     for arg in args {
                         match self.operand(body, locals, generics, arg, range) {
@@ -3151,7 +3593,7 @@ impl<'a> Evaluator<'a> {
                         args: Ty::list(&subst_list(generic_args, generics)),
                     };
                     self.release_frame(locals);
-                    let value = self.call(callee, values, depth, range, checked)?;
+                    let value = self.call(callee, values, depth, range, checked, location)?;
                     self.frame_assign(body, locals, generics, dest, value, range)?;
                     match target {
                         Some(target) => *target,
@@ -3186,7 +3628,7 @@ impl<'a> Evaluator<'a> {
                         .take()
                         .ok_or_else(|| error(range, "constant has no value".into()))?;
                     let ty = body.locals[Body::RETURN].ty.subst(generics);
-                    self.materialize_zero_sized(&mut value, ty, range)?;
+                    self.materialize_storage(&mut value, ty, range)?;
                     self.initialized(&value, ty, range)?;
                     return Ok(value);
                 }
@@ -3208,6 +3650,7 @@ impl<'a> Evaluator<'a> {
         depth: u32,
         range: TextRange,
         checked: bool,
+        location: (FileId, u32),
     ) -> Result<Value, EvalError> {
         let instance = flux_solve::traits::resolve_instance(self.items, self.sigs, instance);
         let func: FunctionId = instance.function;
@@ -3229,6 +3672,7 @@ impl<'a> Evaluator<'a> {
             None
         };
         let Some(callee) = callee else {
+            self.unbuilt_functions.push(func);
             return Err(error(
                 range,
                 "calling this function in constants is not supported yet".to_owned(),
@@ -3247,8 +3691,29 @@ impl<'a> Evaluator<'a> {
         // A function's own arithmetic follows `-C overflow-checks`, off in
         // flux, unless it inherits its caller's.
         let checked = checked && callee.inherits_overflow_checks;
-        self.run(callee, args, instance.args, depth + 1, checked)
-            .map_err(|e| at_call(e, range))
+        let caller_location = self.items.functions[func].track_caller.then_some(location);
+        self.run(
+            callee,
+            args,
+            instance.args,
+            depth + 1,
+            checked,
+            caller_location,
+        )
+        .map_err(|e| at_call(e, range))
+    }
+
+    fn location(&self, file: FileId, offset: u32) -> Value {
+        let (file, offset) = self.items.source_offset(file, offset);
+        let Some(source) = self.items.files.get(&file) else {
+            return Value::caller_location("", 1, 1);
+        };
+        let text = source.text();
+        let at = text.floor_char_boundary((offset as usize).min(text.len()));
+        let prefix = &text[..at];
+        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        Value::caller_location(&source.path.to_string_lossy(), line, column)
     }
 
     fn assert_message(
@@ -3358,16 +3823,13 @@ impl<'a> Evaluator<'a> {
         Ok(None)
     }
 
-    /// Read the validated elements of a named shared byte-slice pattern.
-    pub(crate) fn byte_slice_pattern(
+    /// Reads the validated elements of a named shared slice pattern.
+    pub(crate) fn slice_pattern_elements(
         &mut self,
         value: &Value,
+        ty: Ty,
         range: TextRange,
-    ) -> Result<Option<Vec<u8>>, EvalError> {
-        let ty = Ty::new(TyKind::Ref(
-            flux_ty::Mutability::Not,
-            Ty::slice(Ty::int(IntTy::U8)),
-        ));
+    ) -> Result<Option<Arc<[Value]>>, EvalError> {
         let viewed = match value {
             Value::PointerView {
                 pointer,
@@ -3376,19 +3838,10 @@ impl<'a> Evaluator<'a> {
             } => self.pointer_value(pointer, *source, *target, range)?,
             _ => self.pointer_value(value, ty, ty, range)?,
         };
-        let Value::Aggregate(fields) = viewed else {
-            return Ok(None);
-        };
-        Ok(fields
-            .iter()
-            .map(|value| match value {
-                Value::Int {
-                    bits,
-                    ty: IntTy::U8,
-                } => u8::try_from(*bits).ok(),
-                _ => None,
-            })
-            .collect())
+        match viewed {
+            Value::Aggregate(fields) => Ok(Some(fields)),
+            _ => Ok(None),
+        }
     }
 
     /// Validate the actual bytes behind an evaluated shared string pattern.
@@ -3545,10 +3998,18 @@ impl<'a> Evaluator<'a> {
                     ty: IntTy::U32,
                 }),
                 Constant::Unit | Constant::FnItem(_) => Ok(Value::unit()),
-                Constant::CStr(_) => Err(error(
-                    range,
-                    "C strings in constants are not supported yet".to_owned(),
-                )),
+                Constant::CStr(index) => {
+                    let bytes = body.c_strings[index as usize]
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(0))
+                        .map(|byte| Value::Int {
+                            bits: u128::from(byte),
+                            ty: IntTy::U8,
+                        })
+                        .collect();
+                    Ok(Value::Ref(Arc::new(Value::Aggregate(bytes))))
+                }
                 Constant::TyConst { value, ty } => {
                     match Constant::of_ty_const(value.subst(generics), ty) {
                         Constant::TyConst { .. } => Err(error(
@@ -3596,6 +4057,8 @@ impl<'a> Evaluator<'a> {
             | Value::PointerOffset { pointer, .. }
             | Value::DynPointer { pointer, .. } => self.promoted_layouts(pointer, range)?,
             Value::Uninit(_)
+            | Value::ByteFill { .. }
+            | Value::UnionBytes(_)
             | Value::Float { .. }
             | Value::Int { .. }
             | Value::Bool(_)
@@ -3801,6 +4264,11 @@ impl<'a> Evaluator<'a> {
                         body.locals[place.local].kind,
                         crate::LocalKind::User { .. } | crate::LocalKind::Param
                     )
+                || !*raw
+                    && place.projection.is_empty()
+                    && matches!(body.locals[place.local].kind, crate::LocalKind::User { .. })
+                    && self.interior_cell(body.locals[place.local].ty.subst(generics))
+                || self.reborrows_frame(body, locals, generics, place, range)
                 || locals
                     .get(place.local.index())
                     .and_then(Option::as_ref)
@@ -3826,16 +4294,18 @@ impl<'a> Evaluator<'a> {
                 ..
             } if *raw || *mutability == flux_ty::Mutability::Not => {
                 if place.projection.first() == Some(&ProjectionElem::Deref) {
-                    if place.projection.len() > 1
-                        && place.projection.last() == Some(&ProjectionElem::Deref)
-                    {
+                    let deref = place
+                        .projection
+                        .iter()
+                        .rposition(|p| *p == ProjectionElem::Deref)
+                        .expect("the place starts with a dereference");
+                    let projection = &place.projection[deref + 1..];
+                    let nested = if deref != 0 {
                         // A reference stored in a static/aggregate carries the
                         // referent's own allocation, independently of its container.
                         let mut pointer_place = place.clone();
-                        pointer_place.projection = place.projection[..place.projection.len() - 1]
-                            .to_vec()
-                            .into();
-                        let target = body.place_ty(&pointer_place, self.sigs).subst(generics);
+                        pointer_place.projection = place.projection[..deref].to_vec().into();
+                        let source = body.place_ty(&pointer_place, self.sigs).subst(generics);
                         let mut pointer = self.operand(
                             body,
                             locals,
@@ -3843,36 +4313,42 @@ impl<'a> Evaluator<'a> {
                             &Operand::Copy(pointer_place),
                             range,
                         )?;
-                        if *raw {
-                            mark_raw_origin(&mut pointer);
-                        } else {
-                            match &pointer {
-                                Value::PointerView {
-                                    pointer,
-                                    source,
-                                    target,
-                                } => {
-                                    self.pointer_value(pointer, *source, *target, range)?;
-                                }
-                                _ => {
-                                    self.pointer_value(&pointer, target, target, range)?;
+                        if projection.is_empty() {
+                            if *raw {
+                                mark_raw_origin(&mut pointer);
+                            } else {
+                                match &pointer {
+                                    Value::PointerView { pointer, source, target } => {
+                                        self.pointer_value(pointer, *source, *target, range)?;
+                                    }
+                                    _ => {
+                                        self.pointer_value(&pointer, source, source, range)?;
+                                    }
                                 }
                             }
+                            return Ok(pointer);
                         }
-                        return Ok(pointer);
-                    }
-                    if place.projection.len() > 1
-                        && !place.projection[1..].contains(&ProjectionElem::Deref)
-                        && let Some(Some(
+                        Some((pointer, source))
+                    } else {
+                        None
+                    };
+                    let (pointer, source) = match &nested {
+                        Some((pointer, source)) => (Some(pointer), *source),
+                        None => (
+                            locals.get(place.local.index()).and_then(Option::as_ref),
+                            body.locals[place.local].ty.subst(generics),
+                        ),
+                    };
+                    if !projection.is_empty()
+                        && let Some(
                             value @ (Value::Ref(_)
                             | Value::InteriorRef(_)
                             | Value::FramePointer { .. }
                             | Value::LocalRef { .. }
                             | Value::PointerView { .. }
                             | Value::PointerOffset { .. }),
-                        )) = locals.get(place.local.index())
+                        ) = pointer
                     {
-                        let source = body.locals[place.local].ty.subst(generics);
                         let pointee = body.place_ty(place, self.sigs).subst(generics);
                         let target = if *raw {
                             Ty::raw_ptr(*mutability, pointee)
@@ -3882,7 +4358,7 @@ impl<'a> Evaluator<'a> {
                         let value = self.projected_address(
                             value.clone(),
                             source,
-                            &place.projection[1..],
+                            projection,
                             locals,
                             target,
                             range,
@@ -3892,13 +4368,13 @@ impl<'a> Evaluator<'a> {
                         }
                         return Ok(value);
                     }
-                    if place.projection.len() == 1
-                        && let Some(Some(Value::DynPointer {
+                    if projection.is_empty()
+                        && let Some(Value::DynPointer {
                             pointer,
                             concrete,
                             object,
                             ..
-                        })) = locals.get(place.local.index())
+                        }) = pointer
                     {
                         return Ok(Value::DynPointer {
                             pointer: pointer.clone(),
@@ -3907,13 +4383,11 @@ impl<'a> Evaluator<'a> {
                             mutable: *mutability,
                         });
                     }
-                    if let Some(Some(
-                        value @ (Value::PointerView { .. } | Value::PointerOffset { .. }),
-                    )) = locals.get(place.local.index())
+                    if projection.is_empty()
+                        && let Some(
+                            value @ (Value::PointerView { .. } | Value::PointerOffset { .. }),
+                        ) = pointer
                     {
-                        if place.projection.len() != 1 {
-                            return Err(unsupported_view(range));
-                        }
                         if !*raw
                             && let Value::PointerView {
                                 pointer,
@@ -3929,7 +4403,7 @@ impl<'a> Evaluator<'a> {
                         let pointee = body.place_ty(place, self.sigs).subst(generics);
                         return Ok(pointer_view(
                             value.clone(),
-                            body.locals[place.local].ty.subst(generics),
+                            source,
                             if *raw {
                                 Ty::raw_ptr(*mutability, pointee)
                             } else {
@@ -3937,22 +4411,13 @@ impl<'a> Evaluator<'a> {
                             },
                         ));
                     }
-                    let origin = match locals.get(place.local.index()).and_then(Option::as_ref) {
+                    let origin = match pointer {
                         Some(Value::Static(id)) => Some((*id, Vec::new())),
                         Some(Value::StaticPart { id, path }) => Some((*id, path.to_vec())),
                         _ => None,
                     };
                     if let Some((id, mut path)) = origin {
-                        let root = Place {
-                            local: place.local,
-                            projection: vec![ProjectionElem::Deref].into(),
-                        };
-                        let view = flux_solve::traits::normalize(
-                            self.items,
-                            self.sigs,
-                            &[],
-                            body.place_ty(&root, self.sigs).subst(generics),
-                        );
+                        let view = self.projection_type(source, &[ProjectionElem::Deref]);
                         let stored =
                             static_path_type(self.items, self.sigs, self.sigs.consts[id], &path)
                                 .map(|ty| {
@@ -3964,7 +4429,7 @@ impl<'a> Evaluator<'a> {
                         if !compatible {
                             return Err(error(range, "reborrowing reinterpreted static pointers in constants is not supported yet".into()));
                         }
-                        for p in place.projection.iter().skip(1) {
+                        for p in projection {
                             path.push(match *p {
                                 ProjectionElem::Field(i) => StaticProjection::Field(i),
                                 ProjectionElem::Downcast(i) => StaticProjection::Downcast(i),
@@ -4051,6 +4516,9 @@ impl<'a> Evaluator<'a> {
                         .as_ref()
                         .ok_or_else(|| error(range, "use of an uninitialized value".into()))?;
                     let mut reader = |value: &Value, read, range| match read {
+                        ProjectionRead::Pointer(..) if let Value::ByteFill { ty, byte } = value => {
+                            self.expand_byte_fill(*ty, *byte, range)
+                        }
                         ProjectionRead::Pointer(source, target)
                             if matches!(
                                 value,
@@ -4408,10 +4876,12 @@ impl<'a> Evaluator<'a> {
                     Value::Int { bits, ty } => sign_extend(bits, ty) as u128,
                     Value::Bool(b) => u128::from(b),
                     Value::Function(_)
+                    | Value::ByteFill { .. }
                     | Value::DynPointer { .. }
                     | Value::Aggregate(_)
                     | Value::Variant { .. }
                     | Value::Union { .. }
+                    | Value::UnionBytes(_)
                     | Value::Static(_)
                     | Value::StaticPart { .. }
                     | Value::RawAddr(_)
@@ -4504,27 +4974,6 @@ fn pointer_pointee(ty: Ty) -> Option<Ty> {
     match ty.kind() {
         TyKind::Ref(_, pointee) | TyKind::RawPtr(_, pointee) => Some(pointee),
         _ => None,
-    }
-}
-
-fn pointer_is_null(mut value: &Value) -> Option<bool> {
-    loop {
-        match value {
-            Value::RawAddr(address) => return Some(*address == 0),
-            Value::Ref(_)
-            | Value::InteriorRef(_)
-            | Value::Static(_)
-            | Value::StaticPart { .. }
-            | Value::FramePointer { .. }
-            | Value::LocalRef { .. } => return Some(false),
-            Value::PointerView { pointer, .. } | Value::DynPointer { pointer, .. } => {
-                value = pointer;
-            }
-            // An offset view either points within or one past its allocation,
-            // or describes a raw slice with zero displacement.
-            Value::PointerOffset { pointer, .. } => value = pointer,
-            _ => return None,
-        }
     }
 }
 
@@ -4695,7 +5144,7 @@ fn project_with_reader(
                 Value::Aggregate(fields) | Value::Variant { fields, .. },
             ) => &fields[*i as usize],
             (ProjectionElem::Field(i), Value::Union { field, value }) if i == field => value,
-            (ProjectionElem::Field(field), Value::Union { .. }) => {
+            (ProjectionElem::Field(field), Value::Union { .. } | Value::UnionBytes(_)) => {
                 let field = reader(
                     value,
                     ProjectionRead::UnionField {
@@ -4739,7 +5188,7 @@ fn project_with_reader(
                     reader,
                 );
             }
-            (_, Value::Uninit(ty)) => {
+            (_, Value::Uninit(ty) | Value::ByteFill { ty, .. }) => {
                 let expanded = reader(value, ProjectionRead::Pointer(*ty, *ty), range)?;
                 return project_with_reader(
                     locals,
@@ -4859,6 +5308,7 @@ fn project_with_reader(
 }
 
 fn write(
+    evaluator: &mut Evaluator<'_>,
     locals: &mut [Option<Value>],
     place: &Place,
     new: Value,
@@ -4898,12 +5348,15 @@ fn write(
         .as_mut()
         .ok_or_else(|| error(range, "use of an uninitialized value".to_owned()))?;
     for (elem, &i) in place.projection.iter().zip(indices.iter()) {
+        if let Value::ByteFill { ty, byte } = *value {
+            *value = evaluator.expand_byte_fill(ty, byte, range)?;
+        }
         value = match (elem, value) {
             (
                 ProjectionElem::Field(i),
                 Value::Aggregate(fields) | Value::Variant { fields, .. },
             ) => &mut Arc::make_mut(fields)[*i as usize],
-            (ProjectionElem::Field(_), Value::Union { .. }) => {
+            (ProjectionElem::Field(_), Value::Union { .. } | Value::UnionBytes(_)) => {
                 return Err(error(
                     range,
                     "writing union fields in constants is not supported yet".into(),
@@ -5078,6 +5531,8 @@ pub fn wrapping_binary(op: BinOp, l: &Value, r: &Value) -> Result<Value, String>
 pub fn show(value: &Value) -> String {
     match *value {
         Value::Uninit(_) => "<uninit>".to_owned(),
+        Value::ByteFill { byte: 0, .. } => "<zeroed>".to_owned(),
+        Value::ByteFill { byte, .. } => format!("<filled with {byte:#04x}>"),
         Value::FramePointer { .. } => "<frame pointer>".to_owned(),
         Value::Float { bits, ty } => match ty {
             flux_ty::FloatTy::F32 => format!("{:?}_f32", f32::from_bits(bits as u32)),
@@ -5098,9 +5553,10 @@ pub fn show(value: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Function(_) => "{function}".to_owned(),
         Value::DynPointer { .. } => "{trait object}".to_owned(),
-        Value::Aggregate(_) | Value::Variant { .. } | Value::Union { .. } => {
-            "{aggregate}".to_owned()
-        }
+        Value::Aggregate(_)
+        | Value::Variant { .. }
+        | Value::Union { .. }
+        | Value::UnionBytes(_) => "{aggregate}".to_owned(),
         Value::Static(_) | Value::StaticPart { .. } => "{static}".to_owned(),
         Value::RawAddr(address) => format!("0x{address:x}"),
         Value::PointerOffset {
@@ -5341,7 +5797,19 @@ mod tests {
         assert!(Arc::ptr_eq(original, copy));
         let root = Place::from(crate::Local::from_raw(0));
         let place = root.index(crate::Local::from_raw(1)).field(0);
-        write(&mut locals, &place, int(9), TextRange::default()).unwrap();
+        let items = ItemTree::default();
+        let sigs = Signatures::default();
+        let functions = ArenaMap::default();
+        let consts = ArenaMap::default();
+        let mut evaluator = Evaluator::new(&items, &sigs, &functions, &consts, &|_| String::new());
+        write(
+            &mut evaluator,
+            &mut locals,
+            &place,
+            int(9),
+            TextRange::default(),
+        )
+        .unwrap();
         assert_eq!(read(&locals, &place, TextRange::default()).unwrap(), int(9));
         assert_eq!(
             project(&locals, &cached, &place.projection, TextRange::default()).unwrap(),

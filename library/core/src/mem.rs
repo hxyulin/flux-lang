@@ -2,6 +2,9 @@
 
 use crate::convert::{AsMut, AsRef};
 
+mod drop_guard;
+pub use drop_guard::DropGuard;
+
 /// Disposes of a value: moves it into a call that does nothing with it.
 pub fn drop<T>(_x: T) {}
 
@@ -69,12 +72,52 @@ pub const fn align_of<T>() -> usize {
 /// The size of the value `val` refers to: of a slice's elements, or of
 /// a trait object's type.
 pub const fn size_of_val<T: ?Sized>(val: &T) -> usize {
-    unsafe { crate::intrinsics::size_of_val(val as *const T) }
+    // SAFETY: the reference supplies valid metadata.
+    unsafe { size_of_val_raw(val) }
 }
 
 /// The alignment of the value `val` refers to.
 pub const fn align_of_val<T: ?Sized>(val: &T) -> usize {
-    unsafe { crate::intrinsics::align_of_val(val as *const T) }
+    // SAFETY: the reference supplies valid metadata.
+    unsafe { align_of_val_raw(val) }
+}
+
+/// The dynamic size described by the pointer's metadata.
+///
+/// # Safety
+/// For unsized values, the pointer must carry valid metadata and the size
+/// of the complete value must fit in `isize`. The address is not read.
+pub const unsafe fn size_of_val_raw<T: ?Sized>(val: *const T) -> usize {
+    unsafe { crate::intrinsics::size_of_val(val) }
+}
+
+/// The dynamic alignment described by the pointer's metadata.
+///
+/// # Safety
+/// For unsized values, the pointer must carry valid metadata and the size
+/// of the complete value must fit in `isize`. The address is not read.
+pub const unsafe fn align_of_val_raw<T: ?Sized>(val: *const T) -> usize {
+    unsafe { crate::intrinsics::align_of_val(val) }
+}
+
+#[deprecated(since = "1.2.0", note = "use `align_of` instead")]
+pub fn min_align_of<T>() -> usize {
+    align_of::<T>()
+}
+
+#[deprecated(since = "1.2.0", note = "use `align_of_val` instead")]
+pub fn min_align_of_val<T: ?Sized>(val: &T) -> usize {
+    align_of_val(val)
+}
+
+/// Constructs a value of an inhabited zero-sized type.
+///
+/// # Safety
+/// The caller must ensure `T` has size zero and can hold a value.
+pub const unsafe fn conjure_zst<T>() -> T {
+    assert!(size_of::<T>() == 0, "mem::conjure_zst invoked on a non-zero-sized type");
+    // SAFETY: an inhabited zero-sized value has no bytes to initialize.
+    unsafe { MaybeUninit::<T>::uninit().assume_init() }
 }
 
 /// A value that is not dropped: dropping a `ManuallyDrop<T>` does
@@ -178,16 +221,17 @@ pub unsafe fn uninitialized<T>() -> T {
 /// # Safety
 /// All-zero bytes must represent a valid initialized `T`. In particular,
 /// references, function pointers and nonzero integers do not permit zero.
-pub unsafe fn zeroed<T>() -> T {
+pub const unsafe fn zeroed<T>() -> T {
     // SAFETY: the caller guarantees the zeroed representation is valid.
     unsafe { MaybeUninit::<T>::zeroed().assume_init() }
 }
 
-/// Memory for a `T` that may not hold one yet: never dropped, and with
-/// no invalid values an enum around it could use, as rustc's union is.
+/// Memory for a `T` that may not hold one yet.
 #[lang = "maybe_uninit"]
-pub struct MaybeUninit<T> {
+#[repr(C)]
+pub union MaybeUninit<T> {
     value: ManuallyDrop<T>,
+    uninit: (),
 }
 
 impl<T: crate::marker::Copy> crate::clone::Clone for MaybeUninit<T> {
@@ -212,56 +256,78 @@ impl<T> MaybeUninit<T> {
         unsafe { crate::intrinsics::uninit() }
     }
 
-    /// Holding a `T` whose bytes are all zero.
-    pub fn zeroed() -> MaybeUninit<T> {
-        let mut u = MaybeUninit::uninit();
-        unsafe { crate::ptr::write_bytes(u.as_mut_ptr(), 0, 1) };
-        u
+    /// Zero-filled storage for a `T`. The bytes need not represent a valid `T`.
+    pub const fn zeroed() -> MaybeUninit<T> {
+        crate::intrinsics::zeroed_maybe_uninit()
     }
 
     /// Puts `val` in, without dropping what was there, and gives a
     /// reference to it.
     pub const fn write(&mut self, val: T) -> &mut T {
+        let pointer = self.as_mut_ptr();
+        // SAFETY: the union has room and alignment for T. The write initializes
+        // the payload before we create a reference to it.
         unsafe {
-            crate::intrinsics::write(&raw mut self.value.value, val);
+            crate::intrinsics::write(pointer, val);
+            &mut *pointer
         }
-        &mut self.value.value
     }
 
     /// A pointer to the value.
     pub const fn as_ptr(&self) -> *const T {
-        &raw const self.value.value
+        self as *const Self as *const T
     }
 
     /// A mutable pointer to the value.
     pub const fn as_mut_ptr(&mut self) -> *mut T {
-        &raw mut self.value.value
+        self as *mut Self as *mut T
     }
 
     /// The value, which must have been written.
     pub const unsafe fn assume_init(self) -> T {
-        ManuallyDrop::into_inner(self.value)
+        // SAFETY: the caller guarantees the payload is initialized.
+        unsafe { crate::intrinsics::read(self.as_ptr()) }
     }
 
     /// A copy of the value, which must have been written; the caller
     /// makes sure only one is dropped.
-    pub unsafe fn assume_init_read(&self) -> T {
-        unsafe { crate::intrinsics::read(&raw const self.value.value) }
+    pub const unsafe fn assume_init_read(&self) -> T {
+        // SAFETY: the caller guarantees the payload is initialized.
+        unsafe { crate::intrinsics::read(self.as_ptr()) }
     }
 
     /// A reference to the value, which must have been written.
-    pub unsafe fn assume_init_ref(&self) -> &T {
-        &self.value.value
+    pub const unsafe fn assume_init_ref(&self) -> &T {
+        // SAFETY: the caller guarantees the payload is initialized.
+        unsafe { &*self.as_ptr() }
     }
 
     /// A mutable reference to the value, which must have been written.
-    pub unsafe fn assume_init_mut(&mut self) -> &mut T {
-        &mut self.value.value
+    pub const unsafe fn assume_init_mut(&mut self) -> &mut T {
+        // SAFETY: the caller guarantees the payload is initialized.
+        unsafe { &mut *self.as_mut_ptr() }
     }
 
     /// Drops the value, which must have been written.
     pub unsafe fn assume_init_drop(&mut self) {
         unsafe { crate::ptr::drop_in_place(self.as_mut_ptr()) }
+    }
+}
+
+impl<T, const N: usize> From<[MaybeUninit<T>; N]> for MaybeUninit<[T; N]> {
+    fn from(values: [MaybeUninit<T>; N]) -> Self {
+        let pointer = &values as *const [MaybeUninit<T>; N];
+        // SAFETY: The arrays have identical layout. Neither type requires
+        // initialized elements, and dropping `values` cannot drop a T.
+        unsafe { crate::ptr::read(pointer.cast::<Self>()) }
+    }
+}
+
+impl<T, const N: usize> From<MaybeUninit<[T; N]>> for [MaybeUninit<T>; N] {
+    fn from(values: MaybeUninit<[T; N]>) -> Self {
+        // SAFETY: the arrays have identical layout. Both representations
+        // allow uninitialized elements, and neither drops a T.
+        unsafe { crate::ptr::read(values.as_ptr().cast::<Self>()) }
     }
 }
 

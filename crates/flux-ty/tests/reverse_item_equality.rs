@@ -8,6 +8,11 @@ fn independent_projection_answers_match_rustc() {
             true,
         ),
         (
+            "generic_result",
+            "fn first<I, T>(items: I) -> Option<(u8, T)> where I: IntoIterator, I::IntoIter: Iterator<Item = (u8, T)> { items.into_iter().next() }",
+            true,
+        ),
+        (
             "competing",
             "trait View{type Item;}trait Source{type X;type A:View<Item=Self::X>;type B:View<Item=Self::X>;}fn f<T:Source<A=I,B=J>,I:View<Item=u8>,J:View<Item=u16>>(x:T::X)->u8{x}",
             false,

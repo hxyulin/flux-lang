@@ -8,6 +8,16 @@ fn projected_headers_match_rustc() {
     std::fs::create_dir_all(&root).unwrap();
     for (name, source, accepted) in [
         (
+            "family_lifetimes_in_header",
+            "trait Family{type Buffer<'a>;}struct Refs<'a,'b>(&'a mut u32,&'b mut u32);impl<'a,'b>Family for Refs<'a,'b>{type Buffer<'c>=(&'b mut u32,&'c mut u32);}trait Base<X>{}trait Sub<X>:Base<X>{}impl<'a,'b>Base<<Refs<'a,'b>as Family>::Buffer<'a>>for Refs<'a,'b>{}impl<'a,'b>Sub<(&'b mut u32,&'a mut u32)>for Refs<'a,'b>{}",
+            true,
+        ),
+        (
+            "family_lifetimes_in_header_cannot_swap",
+            "trait Family{type Buffer<'a>;}struct Refs<'a,'b>(&'a mut u32,&'b mut u32);impl<'a,'b>Family for Refs<'a,'b>{type Buffer<'c>=(&'b mut u32,&'c mut u32);}trait Base<X>{}trait Sub<X>:Base<X>{}impl<'a,'b>Base<<Refs<'a,'b>as Family>::Buffer<'a>>for Refs<'a,'b>{}impl<'a,'b>Sub<(&'a mut u32,&'b mut u32)>for Refs<'a,'b>{}",
+            false,
+        ),
+        (
             "slice_offset_projection",
             "trait Offset<S=Self>{}trait Stream:Offset<Self::Checkpoint>{type Checkpoint;}struct Checkpoint<I,S>(I,core::marker::PhantomData<S>);impl<'a,T>Offset<<&'a[T]as Stream>::Checkpoint>for &'a[T]{}impl<'a,T>Stream for &'a[T]{type Checkpoint=Checkpoint<Self,Self>;}",
             true,

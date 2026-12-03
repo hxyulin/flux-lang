@@ -38,6 +38,18 @@ fn closure_result_origins_match_rustc() {
             false,
         ),
         (
+            "fixed_pointer_input_borrows_reference",
+            r#"
+            fn read(value: &'static u32) -> u32 { *value }
+            const READ: fn(&'static u32) -> u32 = read;
+            fn escape(value: &'static u32) -> impl FnOnce() -> u32 + 'static {
+                || READ(value)
+            }
+            fn main() {}
+            "#,
+            false,
+        ),
+        (
             "stored_nested_closure_escape",
             "struct Holder<F>(F);fn bad<'a>() -> impl Fn()->u32 + 'a{let local=7;let inner=||local;let outer=||inner();Holder(outer).0}fn main(){}",
             false,

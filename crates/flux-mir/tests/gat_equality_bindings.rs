@@ -38,6 +38,15 @@ fn gat_equality_bindings_match_rustc() {
  ("too_many_arguments",format!("{family}fn f<S:G<A<u32,u64>=u32>>(_:S){{}}fn main(){{}}"),false),
  ("wrong_const_kind","trait G{type A<const N:usize>;}fn f<S:G<A<false>=u32>>(_:S){}fn main(){}".into(),false),
  ("stricter_impl","trait G{type A<T>;}struct S;impl G for S{type A<T:Copy>=T;}fn main(){}".into(),false),
+ ("ranked_borrowed_output_escape","trait G{type A<'a>;}fn leak<'a,T:for<'x>G<A<'x>=&'x u32>>(x:T::A<'a>)->&'static u32{x}fn main(){}".into(),false),
+ ("ranked_static_implementation","trait G{type A<'a>;}struct S;impl G for S{type A<'a>=&'static u32;}fn get<'a,T:for<'x>G<A<'x>=&'x u32>>(x:T::A<'a>)->&'a u32{x}fn main(){let n=7;let _=get::<S>(&n);}".into(),false),
+ ("ranked_output_from_second_input","trait G{type A<'a,'b>;}struct S;impl G for S{type A<'a,'b>=&'b u32;}fn get<'a,'b,T:for<'x,'y>G<A<'x,'y>=&'x u32>>(x:T::A<'a,'b>)->&'a u32{x}fn main(){let n=7;let _=get::<S>(&n);}".into(),false),
+ ("fixed_family_static","trait G{type A<'a>;}fn f<S:G<A<'static>=u32>>(){}fn main(){}".into(),true),
+ ("fixed_family_borrowed","trait G{type A<'a>;}struct S;impl G for S{type A<'a>=&'a u32;}fn get<'a,T:G<A<'a>=&'a u32>>(x:T::A<'a>)->&'a u32{x}fn main(){let n=7;assert_eq!(*get::<S>(&n),7);}".into(),true),
+ ("fixed_family_wrong_input","trait G{type A<'a>;}fn get<'a,'b,T:G<A<'a>=u32>>(x:T::A<'b>)->u32{x}fn main(){}".into(),false),
+ ("fixed_family_wrong_impl","trait G{type A<'a>;}struct S;impl G for S{type A<'a>=&'static u32;}fn get<'a,T:G<A<'a>=&'a u32>>(x:T::A<'a>)->&'a u32{x}fn leak(n:&u32)->&u32{get::<S>(n)}fn main(){}".into(),false),
+ ("fixed_family_where_mismatch","trait G{type A<'a>;}trait Accept<T>{}fn f<'a,'b,T,B>()where T:G<A<'a>=u32>,B:Accept<T::A<'b>>{}fn main(){}".into(),false),
+ ("fixed_family_struct_mismatch","trait G{type A<'a>;}struct Wrap<'a,'b,T:G<A<'a>=u32>>{value:T::A<'b>,other:&'a ()}fn main(){}".into(),false),
  ]{
         if !cases::selected(name) {
             continue;
@@ -49,7 +58,7 @@ fn gat_equality_bindings_match_rustc() {
             .arg(&path).arg("-o").arg(root.join(format!("{name}.rmeta")))
             .output().unwrap();
         assert_eq!(oracle.status.success(), accepted, "{name}: {}", String::from_utf8_lossy(&oracle.stderr));
-        let borrow_rejection = matches!(name, "captured_escape" | "captured_mutable_invariance" | "swapped_capture_escape" | "swapped_producer_escape" | "required_static_capture");
+        let borrow_rejection = matches!(name, "captured_escape" | "captured_mutable_invariance" | "swapped_capture_escape" | "swapped_producer_escape" | "required_static_capture" | "ranked_borrowed_output_escape" | "ranked_static_implementation" | "ranked_output_from_second_input" | "fixed_family_wrong_input" | "fixed_family_wrong_impl");
         let (db, _, hir) = flux_hir::lower_text(&path, &source);
         let mut errors = db.syntax_errors();
         errors.extend(hir.diagnostics.clone());
@@ -78,10 +87,6 @@ fn lifetime_bearing_equalities_fail_explicitly() {
     ));
     std::fs::create_dir_all(&root).unwrap();
     for (name, source) in [
-        (
-            "family_lifetime",
-            "trait G{type A<'a>;}fn f<S:G<A<'static>=u32>>(){}fn main(){}",
-        ),
         (
             "written_reference",
             "trait G{type A<T>;}fn f<'a,S:G<A<&'a u32>=u32>>(){}fn main(){}",

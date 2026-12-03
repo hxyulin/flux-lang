@@ -928,7 +928,7 @@ static PROPERTIES: [(u32, u32, u8); 922] = [
     (0x3d000, 0x3fc3f, 3),
 ];
 
-pub(crate) fn has_property(c: char, mask: u8) -> bool {
+pub(crate) const fn has_property(c: char, mask: u8) -> bool {
     let code = c as u32;
     if code < 48 || code > 261183 { return false; }
     let mut low = 0;
@@ -2324,7 +2324,7 @@ static CASE_PROPERTIES: [(u32, u32, u8); 1374] = [
     (0x1f170, 0x1f189, 8),
 ];
 
-pub(crate) fn has_case_property(c: char, mask: u8) -> bool {
+pub(crate) const fn has_case_property(c: char, mask: u8) -> bool {
     let code = c as u32;
     if code < 65 || code > 127369 { return false; }
     let mut low = 0;

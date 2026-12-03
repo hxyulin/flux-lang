@@ -274,6 +274,18 @@ fn transmute_and_neon_contexts_match_rustc() {
             "unsafe{use core::arch::aarch64::*;let _=vget_lane_u64::<-1>(vreinterpret_u64_u8(vdup_n_u8(3)));}",
             false,
         ),
+        (
+            "interleaved_load_lane_out_of_range",
+            "use core::arch::aarch64::*;",
+            "let storage=[0u16;12];unsafe{let _=vld3_lane_u16::<4>(storage.as_ptr(),vld3_u16(storage.as_ptr()));}",
+            false,
+        ),
+        (
+            "interleaved_store_lane_negative",
+            "use core::arch::aarch64::*;",
+            "let mut storage=[0u8;32];unsafe{let vectors=vld2q_u8(storage.as_ptr());vst2q_lane_u8::<-1>(storage.as_mut_ptr(),vectors);}",
+            false,
+        ),
     ] {
         if !case_filter::selected(name) {
             continue;

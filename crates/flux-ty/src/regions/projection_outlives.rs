@@ -70,18 +70,7 @@ pub fn type_projection_outlives(
     if let Some(cached) = cached {
         return cached;
     }
-    let mut walk = ProjectionWalk {
-        items,
-        sigs,
-        active: Vec::new(),
-        projected: Default::default(),
-        visited: Default::default(),
-        complete: Default::default(),
-        out: Vec::new(),
-    };
-    if walk.visit(ty, row, &[]).is_none() {
-        walk.out.clear();
-    }
+    let out = ProjectionWalk::collect(items, sigs, ty, row, &[]);
     CACHE.with_borrow_mut(|cache| {
         let Some(cache) = cache.as_mut().filter(|cache| cache.matches(items, sigs)) else {
             return;
@@ -94,10 +83,22 @@ pub fn type_projection_outlives(
             .rows
             .entry(ty)
             .or_default()
-            .insert(row.into(), walk.out.clone());
+            .insert(row.into(), out.clone());
         cache.entries += 1;
     });
-    walk.out
+    out
+}
+
+/// The projection occurrences that an explicit bound on a stored type
+/// requires, including projections introduced by nominal fields.
+pub(super) fn stored_projection_outlives(
+    items: &ItemTree,
+    sigs: &Signatures,
+    ty: Ty,
+    row: &[Region],
+    bound: Region,
+) -> Vec<ProjectionOutlives> {
+    ProjectionWalk::collect(items, sigs, ty, row, &[bound])
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -117,7 +118,30 @@ struct ProjectionWalk<'a> {
     out: Vec<ProjectionOutlives>,
 }
 
-impl ProjectionWalk<'_> {
+impl<'a> ProjectionWalk<'a> {
+    fn collect(
+        items: &'a ItemTree,
+        sigs: &'a Signatures,
+        ty: Ty,
+        row: &[Region],
+        bounds: &[Region],
+    ) -> Vec<ProjectionOutlives> {
+        let mut walk = Self {
+            items,
+            sigs,
+            active: Vec::new(),
+            projected: Default::default(),
+            visited: Default::default(),
+            complete: Default::default(),
+            out: Vec::new(),
+        };
+        if walk.visit(ty, row, bounds).is_some() {
+            walk.out
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Returns the earliest ancestor that blocked a field expansion. An
     /// occurrence with no external cutoff can be reused on every path.
     fn visit(&mut self, ty: Ty, row: &[Region], bounds: &[Region]) -> Option<usize> {

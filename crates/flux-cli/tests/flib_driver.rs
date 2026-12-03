@@ -27,6 +27,195 @@ impl Scratch {
 }
 
 #[test]
+fn imported_family_equality_keeps_the_written_lifetime() {
+    let s = scratch();
+    let root = s.path();
+    std::fs::write(
+        root.join("family.rs"),
+        "pub trait Family { type Item<'a>; }\n\
+         pub fn get<'a, T: Family<Item<'a> = &'a u32>>(value: T::Item<'a>) -> &'a u32 { value }",
+    )
+    .unwrap();
+    s.command(&[
+        "build",
+        "family.rs",
+        "--crate-type=lib",
+        "-o",
+        "family.flib",
+    ]);
+    std::fs::remove_file(root.join("family.rs")).unwrap();
+
+    std::fs::write(
+        root.join("main.rs"),
+        "struct Borrow; impl family::Family for Borrow { type Item<'a> = &'a u32; }\n\
+         fn main() { let value = 42; println!(\"{}\", family::get::<Borrow>(&value)); }",
+    )
+    .unwrap();
+    s.command(&[
+        "build",
+        "main.rs",
+        "--extern",
+        "family=family.flib",
+        "-o",
+        "program",
+    ]);
+    let output = flib_support::run(&mut Command::new(root.join("program")), "family-run");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"42\n");
+
+    std::fs::write(
+        root.join("rejected.rs"),
+        "struct Static; impl family::Family for Static { type Item<'a> = &'static u32; }\n\
+         pub fn get(value: &u32) -> &u32 { family::get::<Static>(value) }",
+    )
+    .unwrap();
+    let output = flib_support::run(
+        Command::new(env!("CARGO_BIN_EXE_fluxc"))
+            .current_dir(root)
+            .args([
+                "build",
+                "rejected.rs",
+                "--crate-type=lib",
+                "--metadata-only",
+                "--extern",
+                "family=family.flib",
+            ]),
+        "family-rejected",
+    );
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && errors.contains("borrowed data escapes"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn imported_enum_constant_promotion_matches_rustc() {
+    let s = scratch();
+    let root = s.path();
+    std::fs::write(
+        root.join("values.rs"),
+        r#"
+pub struct DropField;
+impl Drop for DropField { fn drop(&mut self) {} }
+enum Tag { Literal = 10 }
+pub enum Text { Literal(u8, &'static str), Owned(String), Drop(DropField) }
+impl Text {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Literal(tag, text) if *tag == Tag::Literal as u8 => text,
+            Self::Owned(text) => text,
+            _ => "other",
+        }
+    }
+}
+const fn make_text() -> Text { Text::Literal(Tag::Literal as u8, "call") }
+pub const DIRECT: Text = Text::Literal(Tag::Literal as u8, "literal");
+pub const ALIAS: Text = DIRECT;
+pub const CALL: Text = make_text();
+pub const HAS_DROP: Text = Text::Drop(DropField);
+"#,
+    )
+    .unwrap();
+    let rustc_dep = flib_support::run(
+        Command::new("rustc").current_dir(root).args([
+            "--edition=2024",
+            "--crate-type=rlib",
+            "values.rs",
+        ]),
+        "promotion-rustc-dependency",
+    );
+    assert!(
+        rustc_dep.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rustc_dep.stderr)
+    );
+    s.command(&[
+        "build",
+        "values.rs",
+        "--crate-type=lib",
+        "-o",
+        "values.flib",
+    ]);
+    std::fs::remove_file(root.join("values.rs")).unwrap();
+
+    std::fs::write(
+        root.join("main.rs"),
+        "fn direct() -> &'static str { values::DIRECT.as_str() }\n\
+         fn alias() -> &'static values::Text { &values::ALIAS }\n\
+         fn main() { println!(\"{} {}\", direct(), alias().as_str()); }",
+    )
+    .unwrap();
+    let rustc_program = flib_support::run(
+        Command::new("rustc").current_dir(root).args([
+            "--edition=2024",
+            "main.rs",
+            "--extern",
+            "values=libvalues.rlib",
+            "-o",
+            "oracle",
+        ]),
+        "promotion-rustc-program",
+    );
+    assert!(
+        rustc_program.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rustc_program.stderr)
+    );
+    s.command(&[
+        "build",
+        "main.rs",
+        "--extern",
+        "values=values.flib",
+        "-o",
+        "program",
+    ]);
+    let expected = flib_support::run(&mut Command::new(root.join("oracle")), "promotion-oracle");
+    let actual = flib_support::run(&mut Command::new(root.join("program")), "promotion-flux");
+    assert!(expected.status.success() && actual.status.success());
+    assert_eq!(actual.stdout, expected.stdout);
+
+    for constant in ["CALL", "HAS_DROP"] {
+        std::fs::write(
+            root.join("rejected.rs"),
+            format!("pub fn get() -> &'static str {{ values::{constant}.as_str() }}"),
+        )
+        .unwrap();
+        let rustc = flib_support::run(
+            Command::new("rustc").current_dir(root).args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "rejected.rs",
+                "--extern",
+                "values=libvalues.rlib",
+            ]),
+            "promotion-rustc-rejected",
+        );
+        let flux = flib_support::run(
+            Command::new(env!("CARGO_BIN_EXE_fluxc"))
+                .current_dir(root)
+                .args([
+                    "build",
+                    "rejected.rs",
+                    "--crate-type=lib",
+                    "--metadata-only",
+                    "--extern",
+                    "values=values.flib",
+                ]),
+            "promotion-flux-rejected",
+        );
+        for result in [rustc, flux] {
+            let errors = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && errors.contains("referencing temporary value"),
+                "{constant}: {errors}"
+            );
+        }
+    }
+}
+
+#[test]
 fn final_link_supplies_generic_requirements_through_a_reexport() {
     use flux_cli::flib::{Archive, Metadata};
     use flux_hir::flib::{Decode, Decoder, digest};
@@ -191,6 +380,7 @@ fn unused_local_declarations_are_checked_against_imported_contracts() {
 #[repr(align(8))] pub struct Aligned(pub u64);
 pub trait Super {}
 pub trait Sub: Super {}
+pub trait Field<K> { type Type: ?Sized; }
 "#,
     )
     .unwrap();
@@ -221,6 +411,22 @@ pub trait Sub: Super {}
             "pub struct Local<'a>(&'a u32); impl dep::Super for Local<'static> {} impl<'a> dep::Sub for Local<'a> {}",
             false,
             "supertrait lifetime requirements",
+        ),
+        (
+            "sized_projection",
+            "pub struct Record<T>(T); pub struct Key;
+             impl<T> dep::Field<Key> for Record<T> { type Type = T; }
+             pub struct Storage<T>(std::mem::MaybeUninit<<Record<T> as dep::Field<Key>>::Type>);",
+            true,
+            "",
+        ),
+        (
+            "unsized_projection",
+            "pub struct Record<T>(T); pub struct Key;
+             impl<T> dep::Field<Key> for Record<T> { type Type = [T]; }
+             pub struct Storage<T>(std::mem::MaybeUninit<<Record<T> as dep::Field<Key>>::Type>);",
+            false,
+            "the size for values of type `[T]` cannot be known",
         ),
     ] {
         let file = format!("{name}.rs");

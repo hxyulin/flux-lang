@@ -4,6 +4,7 @@ use crate::io::{Error, ErrorKind, Read, Result, Write};
 use crate::os::fd::AsRawFd;
 use crate::os::unix::net::SocketAddr;
 use crate::path::Path;
+use crate::time::Duration;
 
 socket_owner!(UnixStream);
 socket_owner!(UnixListener);
@@ -46,18 +47,34 @@ impl UnixAddress {
                 "invalid Unix socket path",
             ));
         }
-        let len = if bytes.is_empty() {
-            2
-        } else {
-            3 + bytes.len() as u32
-        };
+        Ok(Self::pathname(bytes))
+    }
+
+    fn pathname(bytes: &[u8]) -> (Self, u32) {
+        // A full-width pathname returned by the kernel can omit the trailing
+        // NUL. Paths supplied by the caller reserve space for it in at().
+        let terminated = !bytes.is_empty() && bytes.len() < PATH_CAPACITY;
+        let len = 2 + bytes.len() as u32 + terminated as u32;
         let mut address = Self::empty();
         #[cfg(target_os = "macos")]
         {
             address.len = len as u8;
         }
         address.path[..bytes.len()].copy_from_slice(bytes);
-        Ok((address, len))
+        (address, len)
+    }
+
+    fn encode(address: &SocketAddr) -> (Self, u32) {
+        #[cfg(target_os = "linux")]
+        if let Some(name) = address.abstract_name() {
+            let mut address = Self::empty();
+            address.path[1..1 + name.len()].copy_from_slice(name);
+            return (address, 3 + name.len() as u32);
+        }
+        let bytes = address.as_pathname().map_or(&[][..], |path| {
+            path.as_os_str().as_encoded_bytes()
+        });
+        Self::pathname(bytes)
     }
 
     fn capacity() -> u32 {
@@ -82,14 +99,12 @@ impl UnixAddress {
     }
 }
 
-fn bind(fd: i32, path: &Path) -> Result<()> {
-    let (address, len) = UnixAddress::at(path)?;
+fn bind(fd: i32, (address, len): (UnixAddress, u32)) -> Result<()> {
     // SAFETY: the owner keeps fd live and this address has len initialized bytes.
     native::status(unsafe { native::bind(fd, address.as_ptr(), len) })
 }
 
-fn connect(fd: i32, path: &Path) -> Result<()> {
-    let (address, len) = UnixAddress::at(path)?;
+fn connect(fd: i32, (address, len): (UnixAddress, u32)) -> Result<()> {
     // SAFETY: the owner keeps fd live and this address has len initialized bytes.
     native::status(unsafe { native::connect(fd, address.as_ptr(), len) })
 }
@@ -135,13 +150,47 @@ socket_methods!(UnixStream);
 socket_methods!(UnixListener);
 socket_methods!(UnixDatagram);
 
+macro_rules! socket_timeouts {
+    ($name:ident) => {
+        impl $name {
+            pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+                native::set_timeout(self.as_raw_fd(), native::RECEIVE_TIMEOUT, timeout)
+            }
+
+            pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+                native::set_timeout(self.as_raw_fd(), native::SEND_TIMEOUT, timeout)
+            }
+
+            pub fn read_timeout(&self) -> Result<Option<Duration>> {
+                native::timeout(self.as_raw_fd(), native::RECEIVE_TIMEOUT)
+            }
+
+            pub fn write_timeout(&self) -> Result<Option<Duration>> {
+                native::timeout(self.as_raw_fd(), native::SEND_TIMEOUT)
+            }
+        }
+    };
+}
+
+socket_timeouts!(UnixStream);
+socket_timeouts!(UnixDatagram);
+
 impl UnixStream {
     /// Connects to a Unix-domain socket at `path`.
     pub fn connect<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::connect_native(UnixAddress::at(path.as_ref())?)
+    }
+
+    /// Connects to a Unix-domain socket at the supplied address.
+    pub fn connect_addr(address: &SocketAddr) -> Result<Self> {
+        Self::connect_native(UnixAddress::encode(address))
+    }
+
+    fn connect_native(address: (UnixAddress, u32)) -> Result<Self> {
         let stream = Self {
             file: native::socket_file(AF_UNIX, STREAM)?,
         };
-        connect(stream.as_raw_fd(), path.as_ref())?;
+        connect(stream.as_raw_fd(), address)?;
         Ok(stream)
     }
 
@@ -158,23 +207,26 @@ impl UnixStream {
 
     /// Shuts down the requested halves of the connection.
     pub fn shutdown(&self, how: crate::net::Shutdown) -> Result<()> {
-        let how = match how {
-            crate::net::Shutdown::Read => 0,
-            crate::net::Shutdown::Write => 1,
-            crate::net::Shutdown::Both => 2,
-        };
-        // SAFETY: the owned descriptor stays live and how is a native selector.
-        native::status(unsafe { native::shutdown(self.as_raw_fd(), how) })
+        native::shutdown_socket(self.as_raw_fd(), how)
     }
 }
 
 impl UnixListener {
     /// Binds and listens on the Unix-domain socket at `path`.
     pub fn bind<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::bind_native(UnixAddress::at(path.as_ref())?)
+    }
+
+    /// Binds and starts listening at the supplied address.
+    pub fn bind_addr(address: &SocketAddr) -> Result<Self> {
+        Self::bind_native(UnixAddress::encode(address))
+    }
+
+    fn bind_native(address: (UnixAddress, u32)) -> Result<Self> {
         let listener = Self {
             file: native::socket_file(AF_UNIX, STREAM)?,
         };
-        bind(listener.as_raw_fd(), path.as_ref())?;
+        bind(listener.as_raw_fd(), address)?;
         // SAFETY: the newly bound stream socket stays live.
         native::status(unsafe { native::listen(listener.as_raw_fd(), 128) })?;
         Ok(listener)
@@ -189,9 +241,47 @@ impl UnixListener {
             unsafe { native::accept_file(self.as_raw_fd(), address.as_mut_ptr(), &mut len) }?;
         Ok((UnixStream { file }, address.decode(len)))
     }
+
+    /// Iterates over streams accepted by this listener.
+    pub fn incoming(&self) -> Incoming<'_> {
+        Incoming { listener: self }
+    }
+}
+
+/// An iterator that accepts connections on a Unix listener.
+#[derive(Debug)]
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct Incoming<'a> {
+    listener: &'a UnixListener,
+}
+
+impl Iterator for Incoming<'_> {
+    type Item = Result<UnixStream>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(self.listener.accept().map(|(stream, _)| stream))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
+}
+
+impl<'a> IntoIterator for &'a UnixListener {
+    type Item = Result<UnixStream>;
+    type IntoIter = Incoming<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.incoming()
+    }
 }
 
 impl UnixDatagram {
+    /// Shuts down the requested halves of the connected socket.
+    pub fn shutdown(&self, how: crate::net::Shutdown) -> Result<()> {
+        native::shutdown_socket(self.as_raw_fd(), how)
+    }
+
     /// Creates a socket with no local address.
     pub fn unbound() -> Result<Self> {
         Ok(Self {
@@ -201,8 +291,17 @@ impl UnixDatagram {
 
     /// Binds a datagram socket to the given path.
     pub fn bind<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::bind_native(UnixAddress::at(path.as_ref())?)
+    }
+
+    /// Binds a datagram socket to the supplied address.
+    pub fn bind_addr(address: &SocketAddr) -> Result<Self> {
+        Self::bind_native(UnixAddress::encode(address))
+    }
+
+    fn bind_native(address: (UnixAddress, u32)) -> Result<Self> {
         let socket = Self::unbound()?;
-        bind(socket.as_raw_fd(), path.as_ref())?;
+        bind(socket.as_raw_fd(), address)?;
         Ok(socket)
     }
 
@@ -214,7 +313,12 @@ impl UnixDatagram {
 
     /// Selects the remote socket for subsequent sends and receives.
     pub fn connect<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        connect(self.as_raw_fd(), path.as_ref())
+        connect(self.as_raw_fd(), UnixAddress::at(path.as_ref())?)
+    }
+
+    /// Selects the destination implied by the supplied address.
+    pub fn connect_addr(&self, address: &SocketAddr) -> Result<()> {
+        connect(self.as_raw_fd(), UnixAddress::encode(address))
     }
 
     /// Returns the connected peer's address.
@@ -242,7 +346,15 @@ impl UnixDatagram {
 
     /// Sends a datagram to the given path.
     pub fn send_to<P: AsRef<Path>>(&self, buffer: &[u8], path: P) -> Result<usize> {
-        let (address, len) = UnixAddress::at(path.as_ref())?;
+        self.send_to_native(buffer, UnixAddress::at(path.as_ref())?)
+    }
+
+    /// Sends a datagram to the supplied address.
+    pub fn send_to_addr(&self, buffer: &[u8], address: &SocketAddr) -> Result<usize> {
+        self.send_to_native(buffer, UnixAddress::encode(address))
+    }
+
+    fn send_to_native(&self, buffer: &[u8], (address, len): (UnixAddress, u32)) -> Result<usize> {
         // SAFETY: the socket and both initialized input buffers stay live.
         native::byte_count(unsafe {
             native::sendto(

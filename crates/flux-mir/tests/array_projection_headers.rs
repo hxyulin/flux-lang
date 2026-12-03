@@ -39,6 +39,16 @@ fn array_projection_headers_match_rustc() {
             false,
         ),
         (
+            "projected_sibling_lifetime_mismatch",
+            "struct Pair<A, B>(A, B);
+             trait Checked {} impl<A: Array> Checked for Pair<A, A::Item> {}
+             fn checked<T: Checked>(value: T) -> T { value }
+             fn bad<'a, 'b>(first: &'a u8, second: &'b u8) -> &'a u8 {
+                 checked(Pair([first; 4], second)).0[0]
+             }",
+            false,
+        ),
+        (
             "missing_bound",
             "trait Read<T:?Sized>{} impl<A> Read<[A::Item]> for A{}",
             false,

@@ -567,6 +567,11 @@ fn generic_value<const N:usize>()->usize{const{N+1}}
         false,
     );
     compare(
+        "inline_constant_callback_requires_static",
+        "fn callback<T:'static>(){}fn bad<T>()->&'static fn(){&{let f:fn()=callback::<T>;f}}",
+        false,
+    );
+    compare(
         "inline_constant_overflow",
         "fn bad()->u8{const{let x=255u8;x+1}}",
         true,
@@ -614,6 +619,37 @@ trait Store<'a>{type Iter:Iterator<Item=&'a u8>+'a;}
 struct Map<'b,S>(&'b (),S);
 impl<'a,'b,S>IntoIterator for &'a Map<'b,S>where S:Store<'b>{type Item=&'a u8;type IntoIter=S::Iter;fn into_iter(self)->Self::IntoIter{loop{}}}
 "#,
+        false,
+    );
+}
+
+#[test]
+fn nested_opaque_output_retains_captures() {
+    let views = "fn views<'a>(xs:&'a[&'a[u8]])->impl Iterator<Item=impl AsRef<[u8]>+'a>+'a{xs.iter().copied()}";
+    compare(
+        "nested_opaque_item_retains_captures",
+        &format!(
+            "{views}fn first<'a>(xs:&'a[&'a[u8]])->impl AsRef<[u8]>+'a{{views(xs).next().unwrap()}}"
+        ),
+        true,
+    );
+    compare(
+        "nested_opaque_item_cannot_strengthen_lifetime",
+        &format!(
+            "{views}fn first(xs:&[&[u8]])->impl AsRef<[u8]>+'static{{views(xs).next().unwrap()}}"
+        ),
+        false,
+    );
+    compare(
+        "nested_opaque_item_cannot_escape_local_storage",
+        &format!(
+            "{views}fn first()->impl AsRef<[u8]>{{let local=[1];views(&[&local]).next().unwrap()}}"
+        ),
+        false,
+    );
+    compare(
+        "nested_opaque_item_requires_its_own_bound",
+        "fn values()->impl Iterator<Item=impl AsRef<[u8]>>{[7u8].into_iter()}",
         false,
     );
 }
@@ -1516,5 +1552,92 @@ fn byte_offsets_keep_constant_allocation_bounds() {
         "byte_one_past_and_back",
         "static DATA:[u8;2]=[1,2]; const GOOD:*const [u8]=unsafe{(&DATA as *const [u8]).byte_add(2).byte_sub(2)}; const LENGTH:usize=GOOD.len();",
         true,
+    );
+}
+
+#[test]
+fn associated_input_keeps_its_selected_lifetime() {
+    compare(
+        "associated_input_keeps_its_selected_lifetime",
+        r#"
+trait Event { type Trigger<'a>; }
+struct Added;
+impl Event for Added { type Trigger<'a> = &'a u8; }
+struct Input<'w, 't, E: Event>(&'w mut E::Trigger<'t>);
+trait Static {}
+impl<T: 'static> Static for T {}
+trait Adapt { type Arg: Static; }
+struct Observer<'a>(&'a u8);
+impl<'a> Adapt for Observer<'a> { type Arg = Input<'a, 'a, Added>; }
+"#,
+        false,
+    );
+}
+
+#[test]
+fn inline_constant_promotion_rejects_mutable_storage() {
+    compare(
+        "inline_cell_is_not_promoted",
+        "use std::cell::Cell; fn f() -> &'static Cell<u8> { &const { Cell::new(42) } }",
+        false,
+    );
+    compare(
+        "inline_destructor_is_not_promoted",
+        "struct Droppable; impl Drop for Droppable { fn drop(&mut self) {} } fn f() -> &'static Droppable { &const { Droppable } }",
+        false,
+    );
+}
+
+#[test]
+fn inherited_callable_bound_can_require_static_input() {
+    compare(
+        "static_inherited_call_rejects_local_input",
+        r#"
+trait Transform: Fn(&'static u32) -> u32 {}
+fn apply<F: Transform>(transform: F) -> u32 {
+    let value = 41;
+    transform(&value)
+}
+"#,
+        false,
+    );
+}
+
+#[test]
+fn array_length_inference_requires_a_body() {
+    compare(
+        "inferred_array_length_in_signature",
+        "fn bytes() -> [u8; _] { [42] }",
+        false,
+    );
+}
+
+#[test]
+fn transmute_cannot_equate_distinct_unsized_tails() {
+    compare(
+        "transmute_distinct_tails",
+        r#"
+struct Header<T: ?Sized>(u8, T);
+unsafe fn convert<T: ?Sized, U: ?Sized>(ptr: *const T) -> *const Header<U> {
+    unsafe { core::mem::transmute(ptr) }
+}
+"#,
+        false,
+    );
+}
+
+#[test]
+fn opaque_callable_output_keeps_the_ranked_input() {
+    compare(
+        "opaque_callable_cannot_replace_ranked_input",
+        r#"
+trait Choose { fn choose(self) -> impl FnMut(&u32) -> &u32; }
+struct Picker;
+fn constant(_: &u32) -> &'static u32 { &42 }
+impl Choose for Picker {
+    fn choose(self) -> impl FnMut(&u32) -> &'static u32 { constant }
+}
+"#,
+        false,
     );
 }

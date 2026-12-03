@@ -11,12 +11,23 @@ unsafe fn wide(a: __m256i) -> [u8; 32] {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse")]
+fn prefetch_write_hints() {
+    _mm_prefetch::<4>(core::ptr::null());
+    _mm_prefetch::<5>(core::ptr::null());
+    _mm_prefetch(core::ptr::null(), _MM_HINT_ET1);
+    _mm_prefetch::<_MM_HINT_ET0>(core::ptr::null());
+}
+
+#[cfg(target_arch = "x86_64")]
 fn main() {
     assert_eq!(std::mem::size_of::<__m128i>(), 16);
     assert_eq!(std::mem::align_of::<__m128i>(), 16);
     assert_eq!(std::mem::size_of::<__m256i>(), 32);
     assert_eq!(std::mem::align_of::<__m256i>(), 32);
     assert!(is_x86_feature_detected!("sse2"));
+    // SAFETY: x86-64 guarantees SSE.
+    unsafe { prefetch_write_hints() };
     let input = [
         0u8, 128, 255, 127, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
     ];

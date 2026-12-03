@@ -112,6 +112,33 @@ fn success(output: Output) -> Output {
 }
 
 #[test]
+fn generated_macro_host_uses_standard_types_and_variants() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "macros/src/lib.rs",
+        r#"
+use proc_macro::TokenStream;
+
+type Result<T> = ::std::result::Result<T, ()>;
+struct String;
+struct Vec;
+struct Ok;
+struct Err;
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    let result: Result<TokenStream> = ::std::result::Result::Ok("42".parse().unwrap());
+    let _ = (String, Vec, Ok, Err);
+    result.unwrap()
+}
+"#,
+    );
+    for native in [false, true] {
+        assert_eq!(success(fixture.run(native)).stdout, b"42\n");
+    }
+}
+
+#[test]
 fn flux_compiles_token_runtime_and_all_macro_kinds_without_rustc() {
     let fixture = Fixture::new();
     fixture.write("macros/src/lib.rs", r#"
@@ -146,6 +173,179 @@ pub fn unicode(_: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn flux_discovers_proc_macro_entries_generated_by_macro_rules() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "macros/src/lib.rs",
+        r#"
+use proc_macro::TokenStream;
+
+macro_rules! export_derive {
+    ($name:ident, $function:ident) => {
+        #[cfg_attr(proc_macro, proc_macro_derive($name, attributes(answer)))]
+        pub fn $function(_: TokenStream) -> TokenStream {
+            "impl S { fn value() -> u32 { 42 } }".parse().unwrap()
+        }
+    };
+}
+
+export_derive!(Value, derive_value);
+"#,
+    );
+    fixture.write(
+        "src/main.rs",
+        "#[derive(macros::Value)] #[answer] struct S;\nfn main() { println!(\"{}\", S::value()); }",
+    );
+    assert_eq!(success(fixture.run(true)).stdout, b"42\n");
+}
+
+#[test]
+fn native_macro_runner_has_its_own_entry_point() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "macros/src/lib.rs",
+        r#"
+#![no_main]
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn main(_: TokenStream) -> TokenStream {
+    "42".parse().unwrap()
+}
+"#,
+    );
+    fixture.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", macros::main!()); }",
+    );
+    assert_eq!(success(fixture.run(true)).stdout, b"42\n");
+}
+
+#[test]
+fn procedural_macro_reports_invocation_and_token_locations() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "macros/src/lib.rs",
+        r#"
+use proc_macro::{Span, TokenStream, TokenTree};
+
+#[proc_macro]
+pub fn answer(input: TokenStream) -> TokenStream {
+    let call = Span::call_site();
+    assert!(call.file().ends_with("src/main.rs"));
+    assert!(call.local_file().unwrap().ends_with("src/main.rs"));
+    let mut tokens = input.into_iter();
+    let ident = tokens.next().unwrap().span();
+    let TokenTree::Punct(punct) = tokens.next().unwrap() else { panic!() };
+    assert!(punct == '=' && '=' == punct);
+    format!("({}, {}, {}, {}, {}, {})",
+        call.line(), call.column(), call.end().line(),
+        ident.line(), ident.column(), punct.span().column()).parse().unwrap()
+}
+"#,
+    );
+    fixture.write(
+        "src/main.rs",
+        "fn main() {\n    let location = macros::answer!(\n        é == 'x'\n    );\n    println!(\"{:?}\", location);\n}\n",
+    );
+    for native in [false, true] {
+        assert_eq!(
+            success(fixture.run(native)).stdout,
+            b"(2, 20, 4, 3, 9, 11)\n"
+        );
+    }
+}
+
+#[test]
+fn native_macro_host_preserves_mixed_and_declarative_contexts() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "macros/src/lib.rs",
+        r#"
+use proc_macro::{Group, Span, TokenStream, TokenTree};
+
+#[proc_macro]
+pub fn forward(input: TokenStream) -> TokenStream {
+    input
+}
+
+fn tag(stream: TokenStream, next: &mut usize) -> TokenStream {
+    stream.into_iter().map(|token| match token {
+        TokenTree::Group(group) => {
+            Group::new(group.delimiter(), tag(group.stream(), next)).into()
+        }
+        TokenTree::Ident(mut ident) if ident.to_string() == "slot" => {
+            if *next != 1 {
+                ident.set_span(Span::mixed_site());
+            }
+            *next += 1;
+            ident.into()
+        }
+        _ => token,
+    }).collect()
+}
+
+#[proc_macro]
+pub fn mixed(_: TokenStream) -> TokenStream {
+    tag("{ let slot = 17; { let slot = 99; slot } }".parse().unwrap(), &mut 0)
+}
+"#,
+    );
+    fixture.write(
+        "src/main.rs",
+        r#"
+macro_rules! value {
+    () => {{
+        let number = 42;
+        macros::forward!(number)
+    }};
+}
+
+fn main() {
+    println!("{} {}", value!(), macros::mixed!());
+}
+"#,
+    );
+    for native in [false, true] {
+        assert_eq!(success(fixture.run(native)).stdout, b"42 17\n");
+    }
+}
+
+#[test]
+fn macro_exports_share_state_and_get_fresh_call_spans() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "macros/src/lib.rs",
+        r#"
+use proc_macro::{Span, TokenStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static FIRST_LINE: AtomicUsize = AtomicUsize::new(0);
+
+#[proc_macro]
+pub fn remember(_: TokenStream) -> TokenStream {
+    assert_eq!(FIRST_LINE.swap(Span::call_site().line(), Ordering::Relaxed), 0);
+    "()".parse().unwrap()
+}
+
+#[proc_macro]
+pub fn recall(_: TokenStream) -> TokenStream {
+    let first = FIRST_LINE.load(Ordering::Relaxed);
+    let current = Span::call_site().line();
+    format!("({first}, {current})").parse().unwrap()
+}
+"#,
+    );
+    fixture.write(
+        "src/main.rs",
+        "fn main() {\n    macros::remember!();\n    println!(\"{:?}\", macros::recall!());\n}\n",
+    );
+    for native in [false, true, true] {
+        assert_eq!(success(fixture.run(native)).stdout, b"(2, 3)\n");
+    }
+}
+
+#[test]
 fn native_hosts_reject_invalid_exports_and_unsupported_dependencies() {
     let fixture = Fixture::new();
     for (source, diagnostic) in [
@@ -155,6 +355,10 @@ fn native_hosts_reject_invalid_exports_and_unsupported_dependencies() {
         ),
         (
             "use proc_macro::TokenStream; pub fn ordinary() {} #[proc_macro] pub fn answer(_:TokenStream)->TokenStream { TokenStream::new() }",
+            "non-macro items",
+        ),
+        (
+            "macro_rules! make_item { () => { pub fn ordinary() {} } } make_item!();",
             "non-macro items",
         ),
         (

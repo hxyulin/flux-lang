@@ -19,11 +19,11 @@ use Result::{Err, Ok};
 impl<T, E> Result<T, E> {
     /// Iterates over the success value by shared reference.
     pub fn iter(&self) -> Iter<'_, T> {
-        Iter { inner: self.as_ref().ok().into_iter() }
+        Iter { inner: self.as_ref().ok() }
     }
     /// Iterates over the success value by exclusive reference.
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
-        IterMut { inner: self.as_mut().ok().into_iter() }
+        IterMut { inner: self.as_mut().ok() }
     }
     /// Borrows the payload of either variant.
     pub const fn as_ref(&self)->Result<&T,&E> {match self {Ok(value)=>Ok(value),Err(error)=>Err(error)}}
@@ -250,6 +250,14 @@ impl<T, E> Result<T, E> {
         }
     }
 
+    /// Applies `f` to the success value or constructs the output's default.
+    pub fn map_or_default<U: crate::default::Default, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Ok(value) => f(value),
+            Err(_) => U::default(),
+        }
+    }
+
     /// The value, or `Err(op(err))`.
     pub fn map_err<F, O: FnOnce(E) -> F>(self, op: O) -> Result<T, F> {
         match self {
@@ -294,10 +302,22 @@ impl<T: crate::clone::Clone, E: crate::clone::Clone> crate::clone::Clone for Res
 
 impl<T: crate::marker::Copy, E: crate::marker::Copy> crate::marker::Copy for Result<T, E> {}
 
+impl<T, E> Result<Result<T, E>, E> {
+    /// Combines the outer and inner results, retaining either error.
+    pub const fn flatten(self) -> Result<T, E> {
+        let slot = crate::mem::ManuallyDrop::new(self);
+        match slot.value {
+            Ok(inner) => inner,
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl<T, E> Result<crate::option::Option<T>, E> {
     /// Exchanges the Result and Option layers, retaining an error as Some(Err).
-    pub fn transpose(self) -> crate::option::Option<Result<T, E>> {
-        match self {
+    pub const fn transpose(self) -> crate::option::Option<Result<T, E>> {
+        let slot = crate::mem::ManuallyDrop::new(self);
+        match slot.value {
             Ok(crate::option::Option::Some(value)) => crate::option::Option::Some(Ok(value)),
             Ok(crate::option::Option::None) => crate::option::Option::None,
             Err(error) => crate::option::Option::Some(Err(error)),
@@ -306,6 +326,13 @@ impl<T, E> Result<crate::option::Option<T>, E> {
 }
 
 impl<T: Clone, E> Result<&T, E> {
+    /// Clones a successful borrowed value, preserving the owned error.
+    pub fn cloned(self) -> Result<T, E> {
+        match self { Ok(value) => Ok(value.clone()), Err(error) => Err(error) }
+    }
+}
+
+impl<T: Clone, E> Result<&mut T, E> {
     /// Clones a successful borrowed value, preserving the owned error.
     pub fn cloned(self) -> Result<T, E> {
         match self { Ok(value) => Ok(value.clone()), Err(error) => Err(error) }
@@ -362,65 +389,70 @@ impl<T: crate::cmp::Ord, E: crate::cmp::Ord> crate::cmp::Ord for Result<T, E> {
 
 impl<T: crate::marker::Copy, E> Result<&T, E> {
     /// Copies a successful borrowed value, preserving an owned error.
-    pub fn copied(self) -> Result<T, E> {
-        match self { Ok(value) => Ok(*value), Err(error) => Err(error) }
+    pub const fn copied(self) -> Result<T, E> {
+        let slot = crate::mem::ManuallyDrop::new(self);
+        match slot.value { Ok(value) => Ok(*value), Err(error) => Err(error) }
     }
 }
 impl<T: crate::marker::Copy, E> Result<&mut T, E> {
     /// Copies a successful exclusively borrowed value.
-    pub fn copied(self) -> Result<T, E> {
-        match self { Ok(value) => Ok(*value), Err(error) => Err(error) }
+    pub const fn copied(self) -> Result<T, E> {
+        let slot = crate::mem::ManuallyDrop::new(self);
+        match slot.value { Ok(value) => Ok(*value), Err(error) => Err(error) }
     }
 }
 
 /// An iterator over a Result success value.
-pub struct Iter<'a, T> { inner: crate::option::IntoIter<&'a T> }
+#[derive(Debug)]
+pub struct Iter<'a, T> { inner: Option<&'a T> }
 impl<'a, T> crate::clone::Clone for Iter<'a, T> {
     fn clone(&self) -> Self { Self { inner: self.inner.clone() } }
 }
 impl<'a, T> crate::iter::Iterator for Iter<'a, T> {
     type Item = &'a T;
-    fn next(&mut self) -> Option<Self::Item> { self.inner.next() }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+    fn next(&mut self) -> Option<Self::Item> { self.inner.take() }
+    fn size_hint(&self) -> (usize, Option<usize>) { let len = self.inner.is_some() as usize; (len, Some(len)) }
 }
 impl<'a, T> crate::iter::DoubleEndedIterator for Iter<'a, T> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back() }
+    fn next_back(&mut self) -> Option<Self::Item> { self.inner.take() }
 }
 impl<'a, T> crate::iter::ExactSizeIterator for Iter<'a, T> {}
 impl<'a, T> crate::iter::FusedIterator for Iter<'a, T> {}
 
 /// An iterator over a Result success value.
-pub struct IterMut<'a, T> { inner: crate::option::IntoIter<&'a mut T> }
+#[derive(Debug)]
+pub struct IterMut<'a, T> { inner: Option<&'a mut T> }
 impl<'a, T> crate::iter::Iterator for IterMut<'a, T> {
     type Item = &'a mut T;
-    fn next(&mut self) -> Option<Self::Item> { self.inner.next() }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+    fn next(&mut self) -> Option<Self::Item> { self.inner.take() }
+    fn size_hint(&self) -> (usize, Option<usize>) { let len = self.inner.is_some() as usize; (len, Some(len)) }
 }
 impl<'a, T> crate::iter::DoubleEndedIterator for IterMut<'a, T> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back() }
+    fn next_back(&mut self) -> Option<Self::Item> { self.inner.take() }
 }
 impl<'a, T> crate::iter::ExactSizeIterator for IterMut<'a, T> {}
 impl<'a, T> crate::iter::FusedIterator for IterMut<'a, T> {}
 
 /// An iterator over a Result success value.
-pub struct IntoIter<T> { inner: crate::option::IntoIter<T> }
+#[derive(Debug)]
+pub struct IntoIter<T> { inner: Option<T> }
 impl<T: crate::clone::Clone> crate::clone::Clone for IntoIter<T> {
     fn clone(&self) -> Self { Self { inner: self.inner.clone() } }
 }
 impl<T> crate::iter::Iterator for IntoIter<T> {
     type Item = T;
-    fn next(&mut self) -> Option<Self::Item> { self.inner.next() }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+    fn next(&mut self) -> Option<Self::Item> { self.inner.take() }
+    fn size_hint(&self) -> (usize, Option<usize>) { let len = self.inner.is_some() as usize; (len, Some(len)) }
 }
 impl<T> crate::iter::DoubleEndedIterator for IntoIter<T> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.inner.next_back() }
+    fn next_back(&mut self) -> Option<Self::Item> { self.inner.take() }
 }
 impl<T> crate::iter::ExactSizeIterator for IntoIter<T> {}
 impl<T> crate::iter::FusedIterator for IntoIter<T> {}
 impl<T, E> crate::iter::IntoIterator for Result<T, E> {
     type Item = T;
     type IntoIter = IntoIter<T>;
-    fn into_iter(self) -> Self::IntoIter { IntoIter { inner: self.ok().into_iter() } }
+    fn into_iter(self) -> Self::IntoIter { IntoIter { inner: self.ok() } }
 }
 impl<'a, T, E> crate::iter::IntoIterator for &'a Result<T, E> {
     type Item = &'a T;

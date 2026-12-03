@@ -178,6 +178,15 @@ pub(crate) fn compatible_source(text: &str) -> Cow<'_, str> {
             return Some(0xd503_30ff);
         }
         let (op, args) = line.split_once(char::is_whitespace)?;
+        if op == "hlt" {
+            let args = args.trim();
+            let immediate = args.strip_prefix('#').unwrap_or(args);
+            let immediate = match immediate.strip_prefix("0x") {
+                Some(hex) => u16::from_str_radix(hex, 16).ok()?,
+                None => immediate.parse::<u16>().ok()?,
+            };
+            return Some(0xd440_0000 | (u32::from(immediate) << 5));
+        }
         let (left, right) = args.trim().split_once(',')?;
         let (left, right) = (left.trim(), right.trim());
         match (op, left, right) {
@@ -188,9 +197,15 @@ pub(crate) fn compatible_source(text: &str) -> Cow<'_, str> {
             _ => None,
         }
     }
+    // Darwin's assembly spelling uses a power-of-two argument for .align.
+    fn alignment(line: &str) -> Option<&str> {
+        let args = line.trim_start().strip_prefix(".align")?;
+        args.starts_with(char::is_whitespace).then_some(args)
+    }
+
     if !text
         .lines()
-        .any(|line| redundant_lse(line) || encoding(line).is_some())
+        .any(|line| redundant_lse(line) || encoding(line).is_some() || alignment(line).is_some())
     {
         return Cow::Borrowed(text);
     }
@@ -205,6 +220,9 @@ pub(crate) fn compatible_source(text: &str) -> Cow<'_, str> {
             if line.ends_with('\n') {
                 out.push('\n');
             }
+        } else if let Some(args) = alignment(line) {
+            out.push_str(".p2align");
+            out.push_str(args);
         } else {
             out.push_str(line);
         }
@@ -219,14 +237,13 @@ mod tests {
     fn system_encodings_match_clang() {
         // clang -target arm64-apple-macos13 -march=armv8.5-a, checked
         // against the __text bytes for these instructions.
-        let source =
-            "mrs x0, DIT\nmrs x7, DIT\nmsr DIT, x0\nmsr DIT, x7\nmsr DIT, #0\nmsr DIT, #1\nsb\n";
+        let source = "mrs x0, DIT\nmrs x7, DIT\nmsr DIT, x0\nmsr DIT, x7\nmsr DIT, #0\nmsr DIT, #1\nsb\nhlt 0xf000\nhlt #3\n";
         assert_eq!(
             compatible_source(source),
-            ".long 0xd53b42a0\n.long 0xd53b42a7\n.long 0xd51b42a0\n.long 0xd51b42a7\n.long 0xd503405f\n.long 0xd503415f\n.long 0xd50330ff\n"
+            ".long 0xd53b42a0\n.long 0xd53b42a7\n.long 0xd51b42a0\n.long 0xd51b42a7\n.long 0xd503405f\n.long 0xd503415f\n.long 0xd50330ff\n.long 0xd45e0000\n.long 0xd4400060\n"
         );
         assert!(matches!(
-            compatible_source("sb:\nmsr dit, #2\nmrs w0, dit\n"),
+            compatible_source("sb:\nmsr dit, #2\nmrs w0, dit\nhlt #65536\n"),
             Cow::Borrowed(_)
         ));
     }

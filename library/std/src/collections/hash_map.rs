@@ -118,17 +118,32 @@ impl<K, V, S> HashMap<K, V, S> {
         }
     }
     pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut keep: F) {
-        for bucket in &mut self.buckets {
-            let remove = match bucket {
-                Bucket::Full(_, key, value) => !keep(key, value),
-                _ => false,
-            };
-            if remove {
-                let old = core::mem::replace(bucket, Bucket::Deleted);
-                self.len -= 1;
-                self.deleted += 1;
-                drop(old);
-            }
+        self.extract_if(|key, value| !keep(key, value))
+            .for_each(drop);
+    }
+    /// Lazily removes entries accepted by the predicate.
+    pub fn extract_if<F>(&mut self, pred: F) -> ExtractIf<'_, K, V, F>
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        ExtractIf {
+            state: self.extract_state(),
+            pred,
+        }
+    }
+    pub(super) fn extract_state(&mut self) -> ExtractState<'_, K, V> {
+        let remaining = self.len;
+        ExtractState {
+            table: self.entry_table(),
+            cursor: 0,
+            remaining,
+        }
+    }
+    fn entry_table(&mut self) -> EntryTable<'_, K, V> {
+        EntryTable {
+            buckets: &mut self.buckets,
+            len: &mut self.len,
+            deleted: &mut self.deleted,
         }
     }
     fn vacant(&self, hash: u64) -> usize {
@@ -193,12 +208,13 @@ impl<K, V, S> HashMap<K, V, S> {
         }
     }
     fn insert_vacant(&mut self, index: usize, hash: u64, key: K, value: V) -> &mut V {
-        EntryTable {
-            buckets: &mut self.buckets,
-            len: &mut self.len,
-            deleted: &mut self.deleted,
+        VacantEntry {
+            table: self.entry_table(),
+            index,
+            hash,
+            key,
         }
-        .insert(index, hash, key, value)
+        .insert(value)
     }
 }
 
@@ -211,13 +227,22 @@ impl<K, V, S: Default> Default for HashMap<K, V, S> {
 impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     /// Shrinks the table as far as its current entries allow.
     pub fn shrink_to_fit(&mut self) {
-        if self.len == 0 {
+        self.shrink_to(0);
+    }
+
+    /// Shrinks the table while retaining space for at least `min_capacity` entries.
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        let required = self.len.max(min_capacity);
+        if required >= self.capacity() {
+            return;
+        }
+        if required == 0 {
             self.buckets = Vec::new();
             self.deleted = 0;
             return;
         }
         let mut size = 8;
-        while size / 4 * 3 < self.len {
+        while size / 4 * 3 < required {
             size *= 2;
         }
         if size < self.buckets.len() {
@@ -270,6 +295,61 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
             _ => unreachable!(),
         }
     }
+    /// Returns mutable references to distinct values in the requested order.
+    ///
+    /// Panics if two keys refer to the same entry.
+    pub fn get_disjoint_mut<Q: ?Sized + Hash + Eq, const N: usize>(
+        &mut self,
+        keys: [&Q; N],
+    ) -> [Option<&mut V>; N]
+    where
+        K: Borrow<Q>,
+    {
+        let indices = self.indices(keys);
+        for (position, index) in indices.iter().enumerate() {
+            if index.is_some() && indices[..position].contains(index) {
+                panic!("duplicate keys found");
+            }
+        }
+        // SAFETY: the indices come from this table and every occupied index is distinct.
+        unsafe { self.values_at(indices) }
+    }
+    /// Returns mutable references to the requested values.
+    ///
+    /// # Safety
+    ///
+    /// No two keys may refer to the same entry.
+    pub unsafe fn get_disjoint_unchecked_mut<Q: ?Sized + Hash + Eq, const N: usize>(
+        &mut self,
+        keys: [&Q; N],
+    ) -> [Option<&mut V>; N]
+    where
+        K: Borrow<Q>,
+    {
+        let indices = self.indices(keys);
+        // SAFETY: the indices come from this table and the caller ensures uniqueness.
+        unsafe { self.values_at(indices) }
+    }
+    fn indices<Q: ?Sized + Hash + Eq, const N: usize>(&self, keys: [&Q; N]) -> [Option<usize>; N]
+    where
+        K: Borrow<Q>,
+    {
+        keys.map(|key| self.find(self.hash_builder.hash_one(key), key))
+    }
+    unsafe fn values_at<const N: usize>(
+        &mut self,
+        indices: [Option<usize>; N],
+    ) -> [Option<&mut V>; N] {
+        let buckets = self.buckets.as_mut_ptr();
+        indices.map(|index| {
+            let index = index?;
+            // SAFETY: each supplied index is occupied, in bounds and unique.
+            match unsafe { &mut *buckets.add(index) } {
+                Bucket::Full(_, _, value) => Some(value),
+                _ => unreachable!(),
+            }
+        })
+    }
     pub fn contains_key<Q: ?Sized + Hash + Eq>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -288,6 +368,18 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
         self.insert_vacant(index, hash, key, value);
         None
     }
+    pub(super) fn replace_key(&mut self, key: K, value: V) -> Option<K> {
+        let hash = self.hash_builder.hash_one(&key);
+        if let Some(index) = self.find(hash, &key)
+            && let Bucket::Full(_, stored, _) = &mut self.buckets[index]
+        {
+            return Some(core::mem::replace(stored, key));
+        }
+        self.reserve(1);
+        let index = self.vacant(hash);
+        self.insert_vacant(index, hash, key, value);
+        None
+    }
     pub fn remove<Q: ?Sized + Hash + Eq>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -299,33 +391,20 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
         K: Borrow<Q>,
     {
         let index = self.find(self.hash_builder.hash_one(key), key)?;
-        self.len -= 1;
-        self.deleted += 1;
-        match core::mem::replace(&mut self.buckets[index], Bucket::Deleted) {
-            Bucket::Full(_, key, value) => Some((key, value)),
-            _ => unreachable!(),
-        }
+        Some(self.entry_table().remove(index))
     }
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         let hash = self.hash_builder.hash_one(&key);
         if let Some(index) = self.find(hash, &key) {
             Entry::Occupied(OccupiedEntry {
-                table: EntryTable {
-                    buckets: &mut self.buckets,
-                    len: &mut self.len,
-                    deleted: &mut self.deleted,
-                },
+                table: self.entry_table(),
                 index,
             })
         } else {
             self.reserve(1);
             let index = self.vacant(hash);
             Entry::Vacant(VacantEntry {
-                table: EntryTable {
-                    buckets: &mut self.buckets,
-                    len: &mut self.len,
-                    deleted: &mut self.deleted,
-                },
+                table: self.entry_table(),
                 index,
                 hash,
                 key,
@@ -384,14 +463,18 @@ struct EntryTable<'a, K, V> {
     deleted: &'a mut usize,
 }
 impl<'a, K, V> EntryTable<'a, K, V> {
-    fn insert(self, index: usize, hash: u64, key: K, value: V) -> &'a mut V {
+    fn insert(&mut self, index: usize, hash: u64, key: K, value: V) {
         if matches!(self.buckets[index], Bucket::Deleted) {
             *self.deleted -= 1;
         }
         self.buckets[index] = Bucket::Full(hash, key, value);
         *self.len += 1;
-        match &mut self.buckets[index] {
-            Bucket::Full(_, _, value) => value,
+    }
+    fn remove(&mut self, index: usize) -> (K, V) {
+        *self.len -= 1;
+        *self.deleted += 1;
+        match core::mem::replace(&mut self.buckets[index], Bucket::Deleted) {
+            Bucket::Full(_, key, value) => (key, value),
             _ => unreachable!(),
         }
     }
@@ -411,6 +494,17 @@ pub struct VacantEntry<'a, K, V> {
     key: K,
 }
 impl<'a, K, V> Entry<'a, K, V> {
+    /// Sets the entry's value and returns the occupied entry.
+    pub fn insert_entry(self, value: V) -> OccupiedEntry<'a, K, V> {
+        match self {
+            Self::Occupied(mut entry) => {
+                entry.insert(value);
+                entry
+            }
+            Self::Vacant(entry) => entry.insert_entry(value),
+        }
+    }
+
     pub fn or_insert(self, default: V) -> &'a mut V {
         match self {
             Self::Occupied(entry) => entry.into_mut(),
@@ -480,13 +574,8 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
     pub fn insert(&mut self, value: V) -> V {
         core::mem::replace(self.get_mut(), value)
     }
-    pub fn remove_entry(self) -> (K, V) {
-        *self.table.len -= 1;
-        *self.table.deleted += 1;
-        match core::mem::replace(&mut self.table.buckets[self.index], Bucket::Deleted) {
-            Bucket::Full(_, key, value) => (key, value),
-            _ => unreachable!(),
-        }
+    pub fn remove_entry(mut self) -> (K, V) {
+        self.table.remove(self.index)
     }
     pub fn remove(self) -> V {
         self.remove_entry().1
@@ -500,13 +589,25 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
         self.key
     }
     pub fn insert(self, value: V) -> &'a mut V {
-        self.table.insert(self.index, self.hash, self.key, value)
+        self.insert_entry(value).into_mut()
+    }
+
+    /// Inserts a value and returns the newly occupied entry.
+    pub fn insert_entry(mut self, value: V) -> OccupiedEntry<'a, K, V> {
+        self.table.insert(self.index, self.hash, self.key, value);
+        OccupiedEntry {
+            table: self.table,
+            index: self.index,
+        }
     }
 }
 
 pub struct Iter<'a, K, V> {
     inner: slice::Iter<'a, Bucket<K, V>>,
     remaining: usize,
+}
+impl<K, V> Default for Iter<'_, K, V> {
+    fn default() -> Self { Self { inner: Default::default(), remaining: 0 } }
 }
 impl<'a, K, V> Clone for Iter<'a, K, V> {
     fn clone(&self) -> Self {
@@ -537,6 +638,9 @@ pub struct IterMut<'a, K, V> {
     inner: slice::IterMut<'a, Bucket<K, V>>,
     remaining: usize,
 }
+impl<K, V> Default for IterMut<'_, K, V> {
+    fn default() -> Self { Self { inner: Default::default(), remaining: 0 } }
+}
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
     fn next(&mut self) -> Option<Self::Item> {
@@ -557,6 +661,17 @@ impl<K, V> FusedIterator for IterMut<'_, K, V> {}
 pub struct IntoIter<K, V> {
     inner: VecIntoIter<Bucket<K, V>>,
     remaining: usize,
+}
+impl<K, V> IntoIter<K, V> {
+    pub(super) fn remaining_entries(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.inner.as_slice().iter().filter_map(|bucket| match bucket {
+            Bucket::Full(_, key, value) => Some((key, value)),
+            _ => None,
+        })
+    }
+}
+impl<K, V> Default for IntoIter<K, V> {
+    fn default() -> Self { Self { inner: Default::default(), remaining: 0 } }
 }
 impl<K, V> Iterator for IntoIter<K, V> {
     type Item = (K, V);
@@ -603,6 +718,9 @@ impl<'a, K, V, S> IntoIterator for &'a mut HashMap<K, V, S> {
 pub struct Keys<'a, K, V> {
     inner: Iter<'a, K, V>,
 }
+impl<K, V> Default for Keys<'_, K, V> {
+    fn default() -> Self { Self { inner: Default::default() } }
+}
 impl<K, V> Clone for Keys<'_, K, V> {
     fn clone(&self) -> Self {
         Self {
@@ -629,6 +747,9 @@ impl<K, V> FusedIterator for Keys<'_, K, V> {}
 pub struct Values<'a, K, V> {
     inner: Iter<'a, K, V>,
 }
+impl<K, V> Default for Values<'_, K, V> {
+    fn default() -> Self { Self { inner: Default::default() } }
+}
 impl<K, V> Clone for Values<'_, K, V> {
     fn clone(&self) -> Self {
         Self {
@@ -647,8 +768,16 @@ impl<'a, K, V> Iterator for Values<'a, K, V> {
 }
 impl<K, V> ExactSizeIterator for Values<'_, K, V> {}
 impl<K, V> FusedIterator for Values<'_, K, V> {}
+impl<K, V: core::fmt::Debug> core::fmt::Debug for Values<'_, K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
 pub struct ValuesMut<'a, K, V> {
     inner: IterMut<'a, K, V>,
+}
+impl<K, V> Default for ValuesMut<'_, K, V> {
+    fn default() -> Self { Self { inner: Default::default() } }
 }
 impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
     type Item = &'a mut V;
@@ -661,9 +790,22 @@ impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
 }
 impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
 impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
+impl<K, V: core::fmt::Debug> core::fmt::Debug for ValuesMut<'_, K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.inner.inner.as_slice().iter().filter_map(|bucket| match bucket {
+            Bucket::Full(_, _, value) => Some(value),
+            _ => None,
+        })).finish()
+    }
+}
 pub struct Drain<'a, K, V> {
     inner: IntoIter<K, V>,
     map: core::marker::PhantomData<&'a mut HashMap<K, V>>,
+}
+impl<K, V> Drain<'_, K, V> {
+    pub(super) fn remaining_entries(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.inner.remaining_entries()
+    }
 }
 impl<K, V> Iterator for Drain<'_, K, V> {
     type Item = (K, V);
@@ -676,8 +818,70 @@ impl<K, V> Iterator for Drain<'_, K, V> {
 }
 impl<K, V> ExactSizeIterator for Drain<'_, K, V> {}
 impl<K, V> FusedIterator for Drain<'_, K, V> {}
+
+pub(super) struct ExtractState<'a, K, V> {
+    table: EntryTable<'a, K, V>,
+    cursor: usize,
+    remaining: usize,
+}
+
+impl<K, V> ExtractState<'_, K, V> {
+    pub(super) fn next(&mut self, mut pred: impl FnMut(&K, &mut V) -> bool) -> Option<(K, V)> {
+        while self.remaining != 0 {
+            let index = self.cursor;
+            self.cursor += 1;
+            if let Bucket::Full(_, key, value) = &mut self.table.buckets[index] {
+                self.remaining -= 1;
+                if pred(key, value) {
+                    return Some(self.table.remove(index));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.remaining))
+    }
+}
+
+/// A lazy iterator removing selected entries of a hash map.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct ExtractIf<'a, K, V, F> {
+    state: ExtractState<'a, K, V>,
+    pred: F,
+}
+
+impl<K, V, F: FnMut(&K, &mut V) -> bool> Iterator for ExtractIf<'_, K, V, F> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.state.next(&mut self.pred)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.state.size_hint()
+    }
+}
+
+impl<K, V, F: FnMut(&K, &mut V) -> bool> FusedIterator for ExtractIf<'_, K, V, F> {}
+
+impl<K: core::fmt::Debug, V: core::fmt::Debug, F> core::fmt::Debug for ExtractIf<'_, K, V, F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtractIf").finish_non_exhaustive()
+    }
+}
+
 pub struct IntoKeys<K, V> {
     inner: IntoIter<K, V>,
+}
+impl<K, V> Default for IntoKeys<K, V> {
+    fn default() -> Self { Self { inner: Default::default() } }
+}
+impl<K: core::fmt::Debug, V> core::fmt::Debug for IntoKeys<K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.inner.remaining_entries().map(|(key, _)| key)).finish()
+    }
 }
 impl<K, V> Iterator for IntoKeys<K, V> {
     type Item = K;
@@ -692,6 +896,14 @@ impl<K, V> ExactSizeIterator for IntoKeys<K, V> {}
 impl<K, V> FusedIterator for IntoKeys<K, V> {}
 pub struct IntoValues<K, V> {
     inner: IntoIter<K, V>,
+}
+impl<K, V> Default for IntoValues<K, V> {
+    fn default() -> Self { Self { inner: Default::default() } }
+}
+impl<K, V: core::fmt::Debug> core::fmt::Debug for IntoValues<K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.inner.remaining_entries().map(|(_, value)| value)).finish()
+    }
 }
 impl<K, V> Iterator for IntoValues<K, V> {
     type Item = V;
@@ -753,12 +965,7 @@ impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for IterMut<'_, 
 }
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for IntoIter<K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list()
-            .entries(self.inner.as_slice().iter().filter_map(|b| match b {
-                Bucket::Full(_, k, v) => Some((k, v)),
-                _ => None,
-            }))
-            .finish()
+        f.debug_list().entries(self.remaining_entries()).finish()
     }
 }
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Drain<'_, K, V> {

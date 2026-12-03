@@ -24,6 +24,17 @@ impl f64 {
 macro_rules! float_impl {
     ($t:ty, $u:ty, $sign:expr, $exp:expr, $frac:expr, $max:expr, $minpos:expr, $epsilon:expr) => {
         impl $t {
+            /// Adds two values, allowing algebraic optimizations.
+            pub const fn algebraic_add(self, rhs: Self) -> Self { self + rhs }
+            /// Subtracts two values, allowing algebraic optimizations.
+            pub const fn algebraic_sub(self, rhs: Self) -> Self { self - rhs }
+            /// Multiplies two values, allowing algebraic optimizations.
+            pub const fn algebraic_mul(self, rhs: Self) -> Self { self * rhs }
+            /// Divides two values, allowing algebraic optimizations.
+            pub const fn algebraic_div(self, rhs: Self) -> Self { self / rhs }
+            /// Takes a floating-point remainder, allowing algebraic optimizations.
+            pub const fn algebraic_rem(self, rhs: Self) -> Self { self % rhs }
+
             /// Converts a finite float to an integer by truncating toward zero.
             ///
             /// # Safety
@@ -243,18 +254,14 @@ enum FloatFormat {
 
 fn format_float(
     bits: u64,
-    single: bool,
+    format: decimal::BinaryFormat,
     f: &mut crate::fmt::Formatter<'_>,
     style: FloatFormat,
 ) -> crate::fmt::Result {
-    let sign = if single { 1u64 << 31 } else { 1u64 << 63 };
+    let sign = format.sign();
     let positive = bits & sign == 0;
     let magnitude = bits & !sign;
-    let infinity = if single {
-        0x7f800000u64
-    } else {
-        0x7ff0000000000000u64
-    };
+    let infinity = format.infinity();
     if magnitude > infinity {
         return f.pad_float_nan();
     }
@@ -269,7 +276,7 @@ fn format_float(
     };
     if let Some(precision) = f.precision() {
         if let Some(marker) = marker {
-            let mut decimal = exact_decimal(magnitude, single);
+            let mut decimal = exact_decimal(magnitude, format);
             round_decimal(&mut decimal, precision.saturating_add(1));
             let exponent = if magnitude == 0 {
                 0
@@ -285,7 +292,7 @@ fn format_float(
                 f,
             );
         }
-        return fixed_float(bits, single, precision, f);
+        return fixed_float(positive, exact_decimal(magnitude, format), precision, f);
     }
     if magnitude == 0 {
         if let Some(marker) = marker {
@@ -293,7 +300,7 @@ fn format_float(
         }
         return f.pad_integral(positive, "", if debug { "0.0" } else { "0" });
     }
-    let (mut coefficient, exponent) = decimal::shortest(magnitude, single);
+    let (mut coefficient, exponent) = decimal::shortest(magnitude, format);
     let mut digits = [0u8; 20];
     let mut start = digits.len();
     while coefficient != 0 {
@@ -401,35 +408,30 @@ fn scientific_float(
 }
 
 macro_rules! float_format_impl {
-    ($t:ty, $single:literal, $trait:ident, $style:ident) => {
+    ($t:ty, $format:ident, $trait:ident, $style:ident) => {
         impl crate::fmt::$trait for $t {
             fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-                format_float(self.to_bits() as u64, $single, f, FloatFormat::$style)
+                format_float(self.to_bits() as u64, decimal::BinaryFormat::$format, f, FloatFormat::$style)
             }
         }
     };
 }
-float_format_impl!(f32, true, Debug, Debug);
-float_format_impl!(f64, false, Debug, Debug);
-float_format_impl!(f32, true, Display, Display);
-float_format_impl!(f64, false, Display, Display);
-float_format_impl!(f32, true, LowerExp, LowerExp);
-float_format_impl!(f64, false, LowerExp, LowerExp);
-float_format_impl!(f32, true, UpperExp, UpperExp);
-float_format_impl!(f64, false, UpperExp, UpperExp);
+float_format_impl!(f32, SINGLE, Debug, Debug);
+float_format_impl!(f64, DOUBLE, Debug, Debug);
+float_format_impl!(f32, SINGLE, Display, Display);
+float_format_impl!(f64, DOUBLE, Display, Display);
+float_format_impl!(f32, SINGLE, LowerExp, LowerExp);
+float_format_impl!(f64, DOUBLE, LowerExp, LowerExp);
+float_format_impl!(f32, SINGLE, UpperExp, UpperExp);
+float_format_impl!(f64, DOUBLE, UpperExp, UpperExp);
 
-fn exact_decimal(magnitude: u64, single: bool) -> DecimalSeq {
-    let fraction_bits = if single { 23u32 } else { 52 };
-    let power = (magnitude >> fraction_bits) & if single { 255 } else { 2047 };
-    let fraction = magnitude & ((1u64 << fraction_bits) - 1);
-    let mantissa = if power == 0 {
-        fraction
-    } else {
-        fraction | (1u64 << fraction_bits)
-    };
-    let exponent = (if power == 0 { 1 } else { power as i32 })
-        - if single { 127 } else { 1023 }
-        - fraction_bits as i32;
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn debug_f16(bits: u16, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+    format_float(bits as u64, decimal::BinaryFormat::HALF, f, FloatFormat::Debug)
+}
+
+fn exact_decimal(magnitude: u64, format: decimal::BinaryFormat) -> DecimalSeq {
+    let (mantissa, exponent, _) = format.decode(magnitude);
     decimal::binary(mantissa, exponent)
 }
 
@@ -464,13 +466,11 @@ fn round_decimal(decimal: &mut DecimalSeq, cutoff: usize) {
 }
 
 fn fixed_float(
-    bits: u64,
-    single: bool,
+    positive: bool,
+    mut d: DecimalSeq,
     precision: usize,
     f: &mut crate::fmt::Formatter<'_>,
 ) -> crate::fmt::Result {
-    let sign = if single { 1u64 << 31 } else { 1u64 << 63 };
-    let mut d = exact_decimal(bits & !sign, single);
     let cutoff = d.decimal_point as i128 + precision as i128;
     if cutoff < 0 {
         d.num_digits = 0;
@@ -512,7 +512,7 @@ fn fixed_float(
     }
     // SAFETY: only ASCII decimal digits and '.' were written.
     let text = unsafe { crate::str::from_utf8_unchecked(&buffer[..n]) };
-    pad_float(bits & sign == 0, text, precision - fractional, "", f)
+    pad_float(positive, text, precision - fractional, "", f)
 }
 fn pad_float(
     positive: bool,
@@ -618,7 +618,7 @@ macro_rules! float_bits_impl {
                 self
             }
             /// The IEEE 754 total order: negative NaN, -inf, ..., -0, +0, ..., inf, NaN.
-            pub const fn total_cmp(&self, other: &Self) -> Ordering {
+            pub fn total_cmp(&self, other: &Self) -> Ordering {
                 let mut left = self.to_bits() as $s;
                 let mut right = other.to_bits() as $s;
                 left ^= (((left >> $shift) as $u) >> 1) as $s;

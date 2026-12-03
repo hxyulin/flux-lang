@@ -365,19 +365,48 @@ fn compare(a:&DecimalSeq,b:&DecimalSeq)->i32 {
     }
     0
 }
+/// The parts of an IEEE binary format needed by decimal formatting.
+#[derive(Clone, Copy)]
+pub(super) struct BinaryFormat {
+    fraction_bits: u32,
+    exponent_bits: u32,
+    digits: i32,
+}
+
+impl BinaryFormat {
+    pub(super) const HALF: Self = Self { fraction_bits: 10, exponent_bits: 5, digits: 5 };
+    pub(super) const SINGLE: Self = Self { fraction_bits: 23, exponent_bits: 8, digits: 9 };
+    pub(super) const DOUBLE: Self = Self { fraction_bits: 52, exponent_bits: 11, digits: 17 };
+
+    pub(super) fn sign(self) -> u64 {
+        1 << (self.fraction_bits + self.exponent_bits)
+    }
+
+    pub(super) fn infinity(self) -> u64 {
+        self.sign() - (1 << self.fraction_bits)
+    }
+
+    // The last result marks a shorter interval below a normal power of two.
+    pub(super) fn decode(self, bits: u64) -> (u64, i32, bool) {
+        let hidden_bit = 1 << self.fraction_bits;
+        let fraction = bits & (hidden_bit - 1);
+        let power = (bits >> self.fraction_bits) as i32;
+        let mantissa = if power == 0 { fraction } else { fraction | hidden_bit };
+        let bias = (1 << (self.exponent_bits - 1)) - 1;
+        let exponent = power.max(1) - bias - self.fraction_bits as i32;
+        (mantissa, exponent, fraction == 0 && power > 1)
+    }
+}
+
 /// The shortest decimal inside the exact round-to-nearest-even interval.
-pub fn shortest(bits:u64,single:bool)->(u64,i32) {
-    let (fraction_bits,bias,exponent_mask)=if single {(23u32,127i32,255u64)} else {(52,1023,2047)};
-    let fraction=bits&((1u64<<fraction_bits)-1);
-    let power=(bits>>fraction_bits)&exponent_mask;
-    let mantissa=if power==0 {fraction} else {fraction|(1u64<<fraction_bits)};
-    let exponent=(if power==0 {1} else {power as i32})-bias-fraction_bits as i32;
+pub(super) fn shortest(bits: u64, format: BinaryFormat) -> (u64, i32) {
+    let (mantissa, exponent, closer_lower) = format.decode(bits);
     let exact=binary(mantissa,exponent);
-    let lower=binary(4*mantissa-if fraction==0 && power>1 {1} else {2},exponent-2);
+    let lower=binary(4*mantissa-if closer_lower {1} else {2},exponent-2);
     let upper=binary(4*mantissa+2,exponent-2);
     let inclusive=mantissa%2==0;
     let mut precision=1;
-    while precision<=if single {9} else {17} {
+    while precision<=format.digits {
         let mut rounding=exact.clone(); rounding.decimal_point=precision;
         let mut nearest=rounding.round();
         // Shortest formatting chooses the larger decimal magnitude at an

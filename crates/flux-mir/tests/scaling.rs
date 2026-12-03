@@ -196,7 +196,17 @@ fn shared_field_types_child() {
     for i in (0..depth).rev() {
         text.push_str(&format!("struct A{i}(A{}, A{});\n", i + 1, i + 1));
     }
-    text.push_str("static S: Option<A0> = None;\nfn main() { let _s = &S; }\n");
+    text.push_str("use core::marker::PhantomData;\nstruct B0<'a>(PhantomData<&'a u8>);\n");
+    for i in 1..=depth {
+        text.push_str(&format!(
+            "struct B{i}<'a>(B{}<'a>, B{}<'a>);\n",
+            i - 1,
+            i - 1
+        ));
+    }
+    text.push_str(&format!(
+        "fn take<'a>(_: B{depth}<'a>) {{}}\nstatic S: Option<A0> = None;\nfn main() {{ let _s = &S; }}\n"
+    ));
     build(&typed(text));
 }
 
@@ -221,5 +231,51 @@ fn nested_iterator_adapters_child() {
     let adapters = ".map(|x| x + 1)".repeat(n);
     build(&typed(format!(
         "fn total(n: u32) -> u32 {{ (0..n){adapters}.sum() }}\nfn main() {{ let _t = total(3); }}\n"
+    )));
+}
+
+/// A chain's associated output can require the same lifetime proof through
+/// several nested iterator impls.
+#[test]
+fn nested_iterator_projection_proofs() {
+    bounded(
+        "nested_iterator_projection_proofs_child",
+        16,
+        std::time::Duration::from_secs(20),
+    );
+}
+
+#[test]
+#[ignore = "run by nested_iterator_projection_proofs in a bounded subprocess"]
+fn nested_iterator_projection_proofs_child() {
+    let Some(n) = bounded_size() else {
+        return;
+    };
+    let params = (0..n)
+        .map(|i| format!("S{i}: Source"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let states = (0..n)
+        .map(|i| format!("S{i}::State"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bindings = (0..n)
+        .map(|i| format!("s{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let adapters: String = (0..n)
+        .map(|i| format!(".chain(S{i}::elements(s{i}))"))
+        .collect();
+    build(&typed(format!(
+        "struct Element<'a>(&'a u32);
+         trait Source {{
+             type State;
+             fn elements(state: &Self::State) -> impl Iterator<Item = Element<'_>>;
+         }}
+         fn chain<{params}>(state: &({states})) -> impl Iterator<Item = Element<'_>> {{
+             let ({bindings}) = state;
+             core::iter::empty(){adapters}
+         }}
+         fn main() {{}}"
     )));
 }

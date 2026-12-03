@@ -1,4 +1,4 @@
-//! Raw storage copies preserve typed payloads, uninitialized slots and addresses.
+//! Raw copies and fills operate on storage before it is read as typed values.
 use super::*;
 
 impl Evaluator<'_> {
@@ -34,6 +34,77 @@ impl Evaluator<'_> {
             return Ok(self.frame_allocation(*origin, range)?.value.clone());
         }
         self.pointer_value(source, source_ty, source_ty, range)
+    }
+
+    pub(super) fn fill_storage(
+        &mut self,
+        destination: Value,
+        element: Ty,
+        count: u64,
+        byte: u8,
+        range: TextRange,
+    ) -> Result<(), EvalError> {
+        let layout = self.view_layout(element, range)?;
+        if !layout.exact {
+            return Err(unsupported_view(range));
+        }
+        let bytes = count
+            .checked_mul(layout.size)
+            .filter(|&n| n <= i64::MAX as u64)
+            .ok_or_else(|| error(range, "constant write_bytes size overflows isize".into()))?;
+        let pointer = Ty::raw_ptr(flux_ty::Mutability::Mut, element);
+        let (destination, pointer, offset) = self.pointer_origin(destination, pointer, range)?;
+        if let Value::RawAddr(address) = destination
+            && bytes == 0 && address != 0 && address % layout.align == 0
+        {
+            return Ok(());
+        }
+        let ty = self.allocation_type(&destination, pointer, range)?;
+        let storage = self.view_layout(ty, range)?;
+        if !storage.exact || storage.align < layout.align || offset % layout.align != 0 {
+            return Err(error(range, "unaligned constant write_bytes".into()));
+        }
+        if offset.checked_add(bytes).is_none_or(|end| end > storage.size) {
+            return Err(error(range, "constant write_bytes is out of bounds".into()));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let origin = Self::frame_write_origin(&destination, offset, bytes).ok_or_else(|| {
+            error(range, "constant write_bytes requires mutable local storage".into())
+        })?;
+        if offset != 0 || bytes != storage.size {
+            self.charge_view(count, range)?;
+        }
+        let mut allocation = self.frame_memory.remove(&origin.token).expect("validated allocation");
+        let result = (|| {
+            if offset == 0 && bytes == storage.size {
+                allocation.value = Value::ByteFill { ty, byte };
+                return Ok(());
+            }
+            let value = if element == Ty::int(IntTy::U8) {
+                Value::Int { ty: IntTy::U8, bits: u128::from(byte) }
+            } else {
+                Value::ByteFill { ty: element, byte }
+            };
+            for i in 0..count {
+                self.write_memory(
+                    &mut allocation.value,
+                    ty,
+                    offset + i * layout.size,
+                    element,
+                    value.clone(),
+                    range,
+                    0,
+                )?;
+            }
+            Ok(())
+        })();
+        self.frame_memory.insert(origin.token, allocation);
+        if let Some(version) = self.snapshot_versions.get_mut(&origin.token) {
+            *version += 1;
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -98,24 +169,10 @@ impl Evaluator<'_> {
         if bytes == 0 {
             return Ok(());
         }
-        let Value::FramePointer {
-            origin,
-            writable: true,
-            ..
-        } = destination
-        else {
-            return Err(error(
-                range,
-                "constant copies require mutable local storage".into(),
-            ));
-        };
+        let origin = Self::frame_write_origin(&destination, destination_offset, bytes).ok_or_else(|| {
+            error(range, "constant copies require mutable local storage".into())
+        })?;
         let allocation = self.frame_allocation(origin, range)?;
-        if allocation.frozen || !origin.mutable {
-            return Err(error(
-                range,
-                "constant copies require mutable local storage".into(),
-            ));
-        }
         // Shared snapshots of projected locals retain the root token but not
         // their root-relative offset. Do not infer nonoverlap from that view's
         // offset until the evaluator has an allocation-relative address.
@@ -199,6 +256,9 @@ impl Evaluator<'_> {
         }
         if matches!(value, Value::Uninit(_)) {
             return Ok(Value::Uninit(to));
+        }
+        if let Value::ByteFill { byte, .. } = *value {
+            return Ok(Value::ByteFill { ty: to, byte });
         }
         let size = self.view_layout(to, range)?.size;
         if let Value::Aggregate(fields) = value {

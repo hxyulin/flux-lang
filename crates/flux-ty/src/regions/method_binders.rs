@@ -35,8 +35,23 @@ pub fn method_early_lifetimes(
     // uses before erasing the opaque placeholders for the ordinary walk.
     for opaque in &data.opaques {
         output.extend(opaque.lifetimes.iter().copied());
-        for bound in &opaque.bounds {
-            if !resolve::callback_path_lifetimes(&bound.path, &mut output) {
+        for written in &opaque.predicates {
+            for mut ty in [
+                written.ty.clone(),
+                TypeRef::Path(written.bound.path.clone()),
+            ] {
+                // An async opaque can contain another return opaque in its
+                // Future::Output equality. Its own declaration is visited
+                // separately, so keep only the surrounding lifetime uses.
+                erase_opaque_outputs(&mut ty);
+                if !resolve::callback_type_lifetimes(&ty, &mut output) {
+                    return None;
+                }
+            }
+        }
+        for written in &opaque.type_outlives {
+            output.push(written.lifetime);
+            if !resolve::callback_type_lifetimes(&written.ty, &mut output) {
                 return None;
             }
         }

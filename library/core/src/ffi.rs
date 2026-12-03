@@ -11,6 +11,17 @@ use crate::marker::Copy;
 use crate::option::Option::{self, None, Some};
 use crate::result::Result::{self, Err, Ok};
 
+#[cfg(any(
+    all(target_arch = "aarch64", target_vendor = "apple"),
+    all(target_arch = "x86_64", target_os = "linux"),
+))]
+mod va_list;
+#[cfg(any(
+    all(target_arch = "aarch64", target_vendor = "apple"),
+    all(target_arch = "x86_64", target_os = "linux"),
+))]
+pub use va_list::VaList;
+
 /// A borrowed C string, NUL-terminated: what `c"..."` gives, as
 /// `&'static CStr`. References carry a byte pointer and the length including
 /// the terminating NUL. `as_ptr` returns only the byte pointer.
@@ -32,6 +43,10 @@ pub enum FromBytesWithNulError {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FromBytesUntilNulError(());
 
+pub mod c_str {
+    pub use super::{CStr, FromBytesUntilNulError, FromBytesWithNulError};
+}
+
 impl fmt::Display for FromBytesWithNulError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -51,9 +66,9 @@ impl crate::error::Error for FromBytesUntilNulError {}
 impl CStr {
     /// Borrows a readable NUL-terminated C string. The caller must ensure the
     /// terminator lies within a live allocation for the returned lifetime.
-    pub unsafe fn from_ptr<'a>(pointer: *const c_char) -> &'a CStr {
+    pub const unsafe fn from_ptr<'a>(pointer: *const c_char) -> &'a CStr {
         // SAFETY: allocation validity and the terminating NUL are required by
-        // the caller. The intrinsic scans bytes and retains their length.
+        // the caller. The helper scans bytes and retains their length.
         unsafe { c_str_from_ptr(pointer as *const u8) }
     }
     /// The C string `bytes` is, which must end in its only NUL.
@@ -98,27 +113,31 @@ impl CStr {
     }
 
     /// Its length in bytes, without the NUL.
-    pub fn count_bytes(&self) -> usize {
-        crate::mem::size_of_val(self) - 1
+    pub const fn count_bytes(&self) -> usize {
+        self.to_bytes_with_nul().len() - 1
     }
 
     /// Whether it has no bytes before the NUL.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.count_bytes() == 0
     }
 
     /// Its bytes, without the NUL.
-    pub fn to_bytes(&self) -> &[u8] {
-        unsafe { slice_from_raw_parts(self.as_ptr() as *const u8, self.count_bytes()) }
+    pub const fn to_bytes(&self) -> &[u8] {
+        match self.to_bytes_with_nul() {
+            [bytes @ .., _] => bytes,
+            [] => &[],
+        }
     }
 
     /// Its bytes, with the NUL.
-    pub fn to_bytes_with_nul(&self) -> &[u8] {
-        unsafe { slice_from_raw_parts(self.as_ptr() as *const u8, self.count_bytes() + 1) }
+    pub const fn to_bytes_with_nul(&self) -> &[u8] {
+        // SAFETY: a CStr uses a byte slice's layout including the trailing NUL.
+        unsafe { &*(self as *const CStr as *const [u8]) }
     }
 
     /// Its bytes as a `str`, if they are UTF-8.
-    pub fn to_str(&self) -> Result<&str, crate::str::Utf8Error> {
+    pub const fn to_str(&self) -> Result<&str, crate::str::Utf8Error> {
         crate::str::from_utf8(self.to_bytes())
     }
 }
@@ -133,6 +152,31 @@ const fn nul_position(bytes: &[u8]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+impl AsRef<CStr> for CStr {
+    fn as_ref(&self) -> &CStr { self }
+}
+
+impl crate::ops::Index<crate::ops::RangeFrom<usize>> for CStr {
+    type Output = CStr;
+
+    #[track_caller]
+    fn index(&self, index: crate::ops::RangeFrom<usize>) -> &CStr {
+        let bytes = self.to_bytes_with_nul();
+        assert!(index.start < bytes.len(), "index out of bounds: the len is {} but the index is {}", bytes.len(), index.start);
+        // SAFETY: The nonempty suffix retains the only NUL at the end.
+        unsafe { CStr::from_bytes_with_nul_unchecked(&bytes[index.start..]) }
+    }
+}
+
+impl crate::ops::Index<crate::range::RangeFrom<usize>> for CStr {
+    type Output = CStr;
+
+    #[track_caller]
+    fn index(&self, index: crate::range::RangeFrom<usize>) -> &CStr {
+        &self[crate::ops::RangeFrom::from(index)]
+    }
 }
 
 /// Byte by byte, as rustc's derived impl compares their bytes.

@@ -1,6 +1,31 @@
 //! Inspect the probe's functions independently of reachable runtime atomics.
 use keel_ir::{Function, Module};
 
+pub fn operations_on(module: &Module, width: keel_ir::Type) -> Vec<&Function> {
+    use keel_ir::InstData;
+
+    let functions: Vec<_> = module
+        .functions
+        .iter()
+        .filter(|function| function.name.contains("6atomic7storage6Atomic"))
+        .filter(|function| {
+            function.layout_insts().any(|(_, inst)| match function.inst_data(inst) {
+                InstData::AtomicLoad { ty, .. } => *ty == width,
+                InstData::AtomicStore { value, .. } => function.value_type(*value) == width,
+                InstData::AtomicCas { args, .. } => function.value_type(args[1]) == width,
+                InstData::AtomicRmw { args, .. } => function.value_type(args[1]) == width,
+                _ => false,
+            })
+        })
+        .collect();
+    assert!(!functions.is_empty(), "no atomic operations on {width:?}");
+    functions
+}
+
+#[allow(
+    dead_code,
+    reason = "tests for ordinary bridge names use this selector"
+)]
 pub fn named_functions<'a>(module: &'a Module, name: &str) -> Vec<&'a Function> {
     let segment = format!("{}{name}", name.len());
     let functions: Vec<_> = module

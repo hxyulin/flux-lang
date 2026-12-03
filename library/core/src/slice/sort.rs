@@ -92,9 +92,10 @@ fn merge<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], mid: usize, is_less: &mut F) 
 }
 
 /// Rotates `v` left by `mid`: three reversals.
-pub(super) fn rotate<T>(v: &mut [T], mid: usize) {
-    v[..mid].reverse();
-    v[mid..].reverse();
+pub(super) const fn rotate<T>(v: &mut [T], mid: usize) {
+    let (left, right) = v.split_at_mut(mid);
+    left.reverse();
+    right.reverse();
     v.reverse();
 }
 

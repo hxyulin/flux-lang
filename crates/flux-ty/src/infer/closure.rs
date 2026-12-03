@@ -28,7 +28,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use flux_hir::{
-    BinaryOp, BindingId, Expr, ExprId, FunctionId, Pat, PatId, Res, Stmt, StructId, TypeRefId,
+    BinaryOp, BindingId, Expr, ExprId, FunctionId, Intrinsic, Pat, PatId, Res, Stmt, StructId,
+    TypeRefId,
 };
 use flux_intern::Symbol;
 use flux_syntax::TextRange;
@@ -97,6 +98,8 @@ pub struct ClosureInfo {
     pub kind: ClosureKind,
     /// In the order of the closure's fields.
     pub captures: Box<[Capture]>,
+    /// The lifetimes explicitly written on the closure's return type.
+    pub return_regions: Option<(Box<[crate::regions::Region]>, TextRange)>,
     /// Its signature follows from an expected callable contract (a call's
     /// bounds, function pointer, trait object, or opaque return). References in
     /// its parameter annotations use that contract's binders.
@@ -273,7 +276,12 @@ impl Ctx<'_> {
                 self.let_annotations.insert(pat, (written, ty));
             }
         }
-        let declared_ret = ret.map(|t| self.resolve_type_ref(t));
+        let declared_ret = ret.map(|written| {
+            let mut lifetimes = Vec::new();
+            crate::regions::lifetimes_in(&self.body.types[written], &mut lifetimes);
+            let named = lifetimes.iter().any(|lifetime| !lifetime.is_anonymous());
+            self.resolve_body_type(written, named, false)
+        });
         // A signature whose parameters did not fit says nothing more.
         let hinted_ret = hint
             .and_then(|h| h.ret)
@@ -387,7 +395,9 @@ impl Ctx<'_> {
         let mut kind: Option<ClosureKind> = None;
         let mut params = None;
         for p in predicates {
-            let Some(k) = crate::fn_trait_kind(items, p.trait_ref.trait_) else {
+            let Some(k) = crate::fn_trait_kind(items, p.trait_ref.trait_)
+                .or_else(|| flux_ty_ir::async_fn_trait_kind(items, p.trait_ref.trait_))
+            else {
                 continue;
             };
             let p = p.subst(args);
@@ -437,7 +447,9 @@ impl Ctx<'_> {
         let mut kind: Option<ClosureKind> = None;
         let mut params = None;
         for p in sig.predicates.iter() {
-            let Some(k) = crate::fn_trait_kind(items, p.trait_ref.trait_) else {
+            let Some(k) = crate::fn_trait_kind(items, p.trait_ref.trait_)
+                .or_else(|| flux_ty_ir::async_fn_trait_kind(items, p.trait_ref.trait_))
+            else {
                 continue;
             };
             kind = Some(kind.map_or(k, |old| old.min(k)));
@@ -542,7 +554,7 @@ impl Ctx<'_> {
     }
 
     /// An owning constructor still infers a sized payload, but a surrounding
-    /// unsizing coercion can tell a closure what arguments it must accept.
+    /// unsizing coercion can supply the signature of a closure or async block.
     pub(super) fn hint_unsizing_constructor(
         &mut self,
         expr: ExprId,
@@ -566,6 +578,38 @@ impl Ctx<'_> {
         let TyKind::Dynamic(object) = wanted.kind() else {
             return;
         };
+        let output = Symbol::intern("Output");
+        if self.items.traits[object.trait_]
+            .lang
+            .is_some_and(|lang| lang.as_str() == "future_trait")
+        {
+            let Some(ret) = object.assoc(output) else {
+                return;
+            };
+            for (&argument, &param) in args.iter().zip(params) {
+                if self.shallow(param) != self.shallow(actual) {
+                    continue;
+                }
+                let Expr::Call { callee, args } = self.body.exprs[self.blame(argument)] else {
+                    continue;
+                };
+                if let Expr::Path(Res::Function(function)) = self.body.exprs[callee]
+                    && self.items.functions[function].intrinsic == Some(Intrinsic::CoroutineNew)
+                    && let &[closure] = &self.body.lists[args]
+                {
+                    self.closure_hints.insert(
+                        closure,
+                        Hint {
+                            kind: ClosureKind::FnOnce,
+                            params: Ty::UNIT,
+                            ret: Some(ret),
+                            at: self.range(argument),
+                        },
+                    );
+                }
+            }
+            return;
+        }
         let direct = crate::fn_trait_kind(self.items, object.trait_);
         let Some((kind, inputs)) = direct.map(|kind| (kind, object.args)).or_else(|| {
             self.fn_bound(wanted)
@@ -576,7 +620,6 @@ impl Ctx<'_> {
         let [tupled] = inputs else {
             return;
         };
-        let output = Symbol::intern("Output");
         let ret = if direct.is_some() {
             object.assoc(output)
         } else {
@@ -619,8 +662,12 @@ impl Ctx<'_> {
         let Some(flux_hir::Owner::Trait(t)) = items.functions[function].owner else {
             return;
         };
-        if crate::fn_trait_kind(items, t).is_some() && !items.is_core(self.module) {
-            self.error(at, "use of unstable library feature `fn_traits`");
+        if !items.is_core(self.module) {
+            if crate::fn_trait_kind(items, t).is_some() {
+                self.error(at, "use of unstable library feature `fn_traits`");
+            } else if flux_ty_ir::async_fn_trait_kind(items, t).is_some() {
+                self.error(at, "use of unstable library feature `async_fn_traits`");
+            }
         }
     }
 
@@ -646,17 +693,17 @@ impl Ctx<'_> {
             TyKind::Dynamic(d) => flux_solve::traits::dyn_bounds(self.sigs, base, d),
             _ => Vec::new(),
         };
-        [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce]
-            .into_iter()
-            .find_map(|kind| {
-                let t = crate::fn_trait(items, kind)?;
-                let bound = self
-                    .param_env
-                    .iter()
-                    .chain(&own)
-                    .find(|p| p.trait_ref.trait_ == t && p.self_ty == base)?;
-                Some((kind, bound.trait_ref))
-            })
+        let kinds = [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce];
+        let find = |kind, t| {
+            let bound = self.param_env.iter().chain(&own).find(|p| {
+                p.trait_ref.trait_ == t && p.self_ty == base
+            })?;
+            Some((kind, bound.trait_ref))
+        };
+        kinds.into_iter().find_map(|kind| find(kind, crate::fn_trait(items, kind)?))
+            .or_else(|| kinds.into_iter().find_map(|kind| {
+                find(kind, flux_ty_ir::async_fn_trait(items, kind)?)
+            }))
     }
 
     /// A call of a value, `f(x)`: of a closure, or of a type parameter
@@ -694,6 +741,31 @@ impl Ctx<'_> {
                     base = self.known(base);
                     if let Some(found) = self.fn_bound(base) {
                         break Some(found);
+                    }
+                }
+                TyKind::Adt(..) if args.is_empty() => {
+                    // A concrete wrapper may implement the call directly.
+                    // Check its unit argument contract before dereferencing
+                    // to a closure that might only support a borrowed call.
+                    let args = Ty::list(&[Ty::UNIT]);
+                    let direct = [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce]
+                        .into_iter()
+                        .find_map(|kind| {
+                            let trait_ = crate::fn_trait(self.items, kind)?;
+                            self.probe(|cx| cx.may_hold(base, trait_, Some(args), 0))
+                                .then(|| (kind, TraitRef {
+                                    trait_,
+                                    name: self.items.traits[trait_].name,
+                                    args,
+                                }))
+                        });
+                    if let Some((kind, trait_ref)) = direct {
+                        self.register(
+                            trait_ref.with_self(base),
+                            range,
+                            super::solve::ObligationKind::Bound,
+                        );
+                        break Some((kind, trait_ref));
                     }
                 }
                 _ => {}
@@ -752,21 +824,32 @@ impl Ctx<'_> {
                     _ => &[],
                 };
                 self.check_value_call_args(callee, params, args);
-                self.record_fn_call(id, kind, base, tupled, derefs);
                 self.record_overloaded_derefs(id, &steps);
-                if kind == ClosureKind::FnMut && !steps.is_empty() {
-                    self.make_derefs_mutable(id, range);
-                }
-                let Some(once) = crate::fn_trait(items, ClosureKind::FnOnce) else {
+                self.record_fn_call(id, trait_ref.trait_, base, tupled, derefs);
+                let (output_trait, output_name) =
+                    if flux_ty_ir::async_fn_trait_kind(items, trait_ref.trait_).is_some() {
+                        if kind == ClosureKind::FnOnce {
+                            (flux_ty_ir::async_fn_trait(items, kind), "CallOnceFuture")
+                        } else {
+                            (
+                                flux_ty_ir::async_fn_trait(items, ClosureKind::FnMut),
+                                "CallRefFuture",
+                            )
+                        }
+                    } else {
+                        (crate::fn_trait(items, ClosureKind::FnOnce), "Output")
+                    };
+                let Some(output_trait) = output_trait else {
                     return Ty::ERROR;
                 };
-                let once = TraitRef {
-                    trait_: once,
-                    name: items.traits[once].name,
+                let output_trait = TraitRef {
+                    trait_: output_trait,
+                    name: items.traits[output_trait].name,
                     args: Ty::list(&[tupled]),
                 };
-                let output =
-                    flux_solve::traits::alias_of(self.items, once, base, Symbol::intern("Output"));
+                let output = flux_solve::traits::alias_of(
+                    items, output_trait, base, Symbol::intern(output_name),
+                );
                 self.normalize(Ty::alias(output), self.range(id))
             }
             TyKind::Closure(..) => {
@@ -820,21 +903,24 @@ impl Ctx<'_> {
     fn record_fn_call(
         &mut self,
         id: ExprId,
-        kind: ClosureKind,
+        trait_: flux_hir::TraitId,
         self_ty: Ty,
         tupled: Ty,
         derefs: u32,
     ) {
         let items = self.items;
-        let Some(t) = crate::fn_trait(items, kind) else {
-            return;
-        };
+        let async_kind = flux_ty_ir::async_fn_trait_kind(items, trait_);
+        let kind = async_kind.or_else(|| crate::fn_trait_kind(items, trait_))
+            .expect("a callable has a call trait");
         let (name, autoref) = match kind {
             ClosureKind::Fn => ("call", Some(Mutability::Not)),
             ClosureKind::FnMut => ("call_mut", Some(Mutability::Mut)),
             ClosureKind::FnOnce => ("call_once", None),
         };
-        let Some(function) = items.traits[t].function(items, Symbol::intern(name)) else {
+        let name = if async_kind.is_some() { Symbol::intern(&format!("async_{name}")) } else {
+            Symbol::intern(name)
+        };
+        let Some(function) = items.traits[trait_].function(items, name) else {
             return;
         };
         self.methods.insert(
@@ -847,6 +933,13 @@ impl Ctx<'_> {
             },
         );
         self.calls.insert(id, (function, vec![self_ty, tupled]));
+        if kind == ClosureKind::FnMut
+            && let Expr::Call { callee, .. } = self.body.exprs[id]
+        {
+            let range = self.range(callee);
+            self.make_derefs_mutable(id, range);
+            self.mutable_place(callee, false, range);
+        }
     }
 
     /// Callable trait arguments are type equalities. Expression coercions may
@@ -949,7 +1042,9 @@ impl Ctx<'_> {
             // Calls of it, now that its kind is known.
             for call in calls.remove(&closure.expr).unwrap_or_default() {
                 let params = parts.params();
-                self.record_fn_call(call.call, kind, call.closure, params, call.derefs);
+                if let Some(trait_) = crate::fn_trait(self.items, kind) {
+                    self.record_fn_call(call.call, trait_, call.closure, params, call.derefs);
+                }
             }
             for expected in required.remove(&closure.expr).unwrap_or_default() {
                 if kind > expected {
@@ -1005,8 +1100,33 @@ impl Ctx<'_> {
                 *use_kind = UseKind::Borrow(Mutability::Not);
             }
         }
+        if let Some(&is_move) = body.async_closure_bodies.get(closure.expr) {
+            let mut captures = found.iter().filter(|(place, _, _)| {
+                body.move_captures.get(place.0).is_none()
+            });
+            let lends = if is_move {
+                !captures.clone().any(|(_, use_kind, _)| *use_kind == UseKind::Move)
+                    && captures.any(|(place, _, _)| {
+                        // A dereference can use a copy of the shared reference
+                        // in the future without borrowing the closure's storage.
+                        place.1.first() != Some(&CaptureProj::Deref)
+                            || !matches!(self.known_binding_ty(place.0).kind(), TyKind::Ref(Mutability::Not, _))
+                    })
+            } else {
+                captures.any(|(_, use_kind, _)| {
+                    matches!(use_kind, UseKind::Borrow(Mutability::Mut) | UseKind::Unique | UseKind::Assign)
+                })
+            };
+            if lends {
+                self.async_once_only.insert(closure.expr);
+            }
+        }
         // The kind, from how the places are used.
-        let mut kind = if matches!(
+        // The outer async closure constructs its coroutine with captured
+        // values. Consuming that closure lets the future take those values.
+        let once_only = matches!(body.exprs[*closure_body], Expr::Call { args, .. }
+            if matches!(&body.lists[args], [future] if self.async_once_only.contains(future)));
+        let mut kind = if once_only || matches!(
             body.exprs[closure.expr],
             Expr::Closure { is_async: true, .. }
         ) {
@@ -1049,7 +1169,8 @@ impl Ctx<'_> {
                 UseKind::Borrow(m) => CaptureMode::ByRef(m),
                 UseKind::Assign => CaptureMode::ByRef(Mutability::Mut),
             };
-            let (place, mode) = self.truncate_capture(place, mode, closure.is_move);
+            let move_capture = closure.is_move || body.move_captures.get(place.0).is_some();
+            let (place, mode) = self.truncate_capture(place, mode, move_capture);
             let assigned = use_kind == UseKind::Assign;
             captures.insert((place, mode, range, assigned), |(binding, projection)| {
                 matches!(
@@ -1074,6 +1195,7 @@ impl Ctx<'_> {
             })
             .collect();
         ClosureInfo {
+            return_regions: None,
             ty: closure.ty,
             kind,
             captures,
@@ -1696,7 +1818,9 @@ impl Ctx<'_> {
         let derefs = self.pat_derefs.get(pat).copied().unwrap_or(0);
         proj.extend((0..derefs).map(|_| CaptureProj::Deref));
         let place = (binding, proj);
-        match &body.pats[pat] {
+        let resolved = self.resolved_patterns.get(pat).cloned();
+        match resolved.as_ref().unwrap_or(&body.pats[pat]) {
+            Pat::ProjectedVariant { .. } => unreachable!("pattern checked before capture analysis"),
             Pat::Missing | Pat::Wild => {}
             Pat::Bind { sub, .. } => {
                 self.bind_use(pat, place.clone(), range, uses);
@@ -1817,7 +1941,8 @@ impl Ctx<'_> {
     fn walk_pat_whole(&mut self, pat: PatId, place: &Place, uses: &mut Uses<'_>) {
         let body = self.body;
         let range = self.source_map.pats.get(pat).copied().unwrap_or_default();
-        match &body.pats[pat] {
+        let resolved = self.resolved_patterns.get(pat).cloned();
+        match resolved.as_ref().unwrap_or(&body.pats[pat]) {
             Pat::Missing | Pat::Wild => {}
             Pat::Bind { binding, sub } => {
                 let kind = match self.pat_refs.get(pat) {

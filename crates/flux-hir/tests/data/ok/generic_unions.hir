@@ -2,11 +2,11 @@ union Bits<T> where T: Copy { byte: T, word: u64, enabled: [u64; 2] }
 
 impl<T> $crate0::marker::Copy for Bits<T> where T: Copy, T: $crate0::marker::Copy;
 
-impl<T> $crate0::clone::Clone for Bits<T> where T: Copy, T: $crate0::clone::Clone;
+impl<T> $crate0::clone::Clone for Bits<T> where T: Copy, T: $crate0::clone::Clone, T: $crate0::marker::Copy;
 
 fn main() -> () {}
 
 fn <Bits<T> as $crate0::clone::Clone>::clone(self@0: &Self) -> Self {
-    Bits { byte: Clone::clone((&self@0.byte)), word: Clone::clone((&self@0.word)), enabled: Clone::clone((&self@0.enabled)) }
+    (*self@0)
 }
 

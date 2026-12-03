@@ -70,6 +70,13 @@ fn loaded_std_graph_matches_rustc() {
     let fake = rust_library(&dir, "fake", bare_code, None);
     for (name, decl, body, dependency, accepts) in [
         ("unused", "", "", "dep", false),
+        (
+            "unloaded_inherent_trait_fallback",
+            "trait Math{fn sqrt(self)->f64;fn floor(self)->f64;}impl Math for f64{fn sqrt(self)->f64{self+1.0}fn floor(self)->f64{self-1.0}}",
+            "let _=f64::sqrt(x)+f64::floor(x);",
+            "dep",
+            true,
+        ),
         ("old_unused", "", "", "dep", false),
         ("old_extern", "extern crate dep;", "", "dep", true),
         (

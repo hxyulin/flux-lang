@@ -157,7 +157,7 @@ fn inferred(_1: *const u8) -> bool {
 
     bb0: {
         _2 = copy _1;
-        _3 = const 0_i32 as *const u8;
+        _3 = const 0_usize as *const u8;
         _0 = Eq(copy _2, copy _3);
         return;
     }

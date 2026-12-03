@@ -25,15 +25,29 @@ fn all(hash: &mut u64, text: &str) {
     digest(hash, &check::<SocketAddrV6>(text));
 }
 const LOCAL: Ipv6Addr = Ipv6Addr::LOCALHOST;
-const V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+const V4: Ipv4Addr = Ipv4Addr::from_octets([192, 0, 2, 1]);
 const MAPPED: Ipv6Addr = V4.to_ipv6_mapped();
+const LINK_LOCAL: Ipv6Addr = Ipv6Addr::from_segments([0xfebf, 0, 0, 0, 0, 0, 0, 1]);
 fn main() {
+    assert_eq!((Ipv4Addr::BITS, Ipv6Addr::BITS), (32, 128));
+    assert!(V4.is_documentation());
+    assert!(Ipv4Addr::new(198, 51, 100, 0).is_documentation());
+    assert!(!Ipv4Addr::new(198, 51, 101, 0).is_documentation());
+    assert!(LINK_LOCAL.is_unicast_link_local());
+    assert!(!Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0).is_unicast_link_local());
+    assert!(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0).is_unique_local());
+    assert!(!Ipv6Addr::new(0xfe00, 0, 0, 0, 0, 0, 0, 0).is_unique_local());
     assert_eq!(
         LOCAL.octets(),
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
     );
     assert_eq!(MAPPED.to_string(), "::ffff:192.0.2.1");
     assert_eq!(MAPPED.to_ipv4_mapped(), Some(V4));
+    assert_eq!(MAPPED.to_canonical(), IpAddr::V4(V4));
+    assert_eq!(
+        Ipv6Addr::from_octets(LOCAL.octets()).to_canonical(),
+        IpAddr::V6(LOCAL)
+    );
     assert_eq!(IpAddr::V6(MAPPED).to_canonical(), IpAddr::V4(V4));
     assert_eq!(Ipv4Addr::from(u32::from(V4)), V4);
     assert_eq!(Ipv6Addr::from(u128::from(MAPPED)), MAPPED);

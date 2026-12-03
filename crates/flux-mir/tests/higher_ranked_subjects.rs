@@ -126,3 +126,19 @@ fn subject_does_not_extend_argument() {
         false,
     );
 }
+
+#[test]
+fn borrowed_callable_cannot_require_static_input() {
+    compare(
+        "borrowed_callable_static_input",
+        r#"
+fn require<F>(_: F)
+where
+    for<'a> &'a mut F: FnMut(&'a u32),
+{}
+fn fixed(_: &'static u32) {}
+fn call() { require(fixed); }
+"#,
+        false,
+    );
+}

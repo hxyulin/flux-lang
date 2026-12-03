@@ -44,53 +44,22 @@ impl core::fmt::Debug for RandomState {
 }
 
 /// SipHash-1-3. The algorithm is an implementation detail of this library.
-#[derive(Clone)]
-pub struct DefaultHasher {
-    v0: u64, v1: u64, v2: u64, v3: u64,
-    tail: u64, tail_len: u32, length: u64,
-}
+#[derive(Clone, Debug)]
+pub struct DefaultHasher(core::hash::SipHasher13);
+
 impl DefaultHasher {
     pub fn new() -> Self { Self::with_keys(0, 0) }
+
     fn with_keys(k0: u64, k1: u64) -> Self {
-        Self {
-            v0: k0 ^ 0x736f6d6570736575, v1: k1 ^ 0x646f72616e646f6d,
-            v2: k0 ^ 0x6c7967656e657261, v3: k1 ^ 0x7465646279746573,
-            tail: 0, tail_len: 0, length: 0,
-        }
-    }
-    fn round(&mut self) {
-        self.v0 = self.v0.wrapping_add(self.v1);
-        self.v1 = self.v1.rotate_left(13); self.v1 ^= self.v0; self.v0 = self.v0.rotate_left(32);
-        self.v2 = self.v2.wrapping_add(self.v3);
-        self.v3 = self.v3.rotate_left(16); self.v3 ^= self.v2;
-        self.v0 = self.v0.wrapping_add(self.v3);
-        self.v3 = self.v3.rotate_left(21); self.v3 ^= self.v0;
-        self.v2 = self.v2.wrapping_add(self.v1);
-        self.v1 = self.v1.rotate_left(17); self.v1 ^= self.v2; self.v2 = self.v2.rotate_left(32);
-    }
-    fn compress(&mut self, word: u64) {
-        self.v3 ^= word; self.round(); self.v0 ^= word;
+        Self(core::hash::SipHasher13::new_with_keys(k0, k1))
     }
 }
+
 impl Default for DefaultHasher {
     fn default() -> Self { Self::new() }
 }
+
 impl Hasher for DefaultHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        self.length = self.length.wrapping_add(bytes.len() as u64);
-        for &byte in bytes {
-            self.tail |= (byte as u64) << (self.tail_len * 8);
-            self.tail_len += 1;
-            if self.tail_len == 8 {
-                self.compress(self.tail); self.tail = 0; self.tail_len = 0;
-            }
-        }
-    }
-    fn finish(&self) -> u64 {
-        let mut state = self.clone();
-        state.compress(self.tail | ((self.length & 0xff) << 56));
-        state.v2 ^= 0xff;
-        state.round(); state.round(); state.round();
-        state.v0 ^ state.v1 ^ state.v2 ^ state.v3
-    }
+    fn write(&mut self, bytes: &[u8]) { self.0.write(bytes); }
+    fn finish(&self) -> u64 { self.0.finish() }
 }

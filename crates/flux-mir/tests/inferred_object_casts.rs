@@ -99,6 +99,16 @@ fn contextual_object_casts_match_rustc() {
             "fn f(x:&mut u32)->&u32{let shared=x as _;*x+=1;shared}fn main(){}",
             false,
         ),
+        (
+            "inferred_callable_cannot_return_input_borrow",
+            "fn main() { let id: &mut dyn FnMut(&str) -> _ = &mut |s| s; println!(\"{}\", id(\"text\")); }",
+            false,
+        ),
+        (
+            "inferred_callable_cannot_extend_capture_lifetime",
+            "fn escape(value: &str) -> &'static str { let out: &mut dyn FnMut(&str) -> _ = &mut |_| value; out(\"fixed\") } fn main() {}",
+            false,
+        ),
     ] {
         let path = root.join(format!("{name}.rs"));
         std::fs::write(&path, source).unwrap();

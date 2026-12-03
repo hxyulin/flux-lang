@@ -142,7 +142,10 @@ fn discharge(
             diagnostics.push(Diagnostic {
                 file,
                 range: goal.range,
-                message: format!("the trait bound `{}` is not satisfied", goal.root),
+                message: match goal.root {
+                    Some(root) => format!("the trait bound `{root}` is not satisfied"),
+                    None => "return type does not satisfy trait method bounds".to_owned(),
+                },
             });
         }
         !holds
@@ -205,10 +208,15 @@ fn collect(
                             typed,
                             id,
                             crate::PanicStrategy::Abort,
+                            imported,
                         ),
-                        ClosureOwner::Const(id) => {
-                            crate::build::Built::konst(hir, typed, id, crate::PanicStrategy::Abort)
-                        }
+                        ClosureOwner::Const(id) => crate::build::Built::konst(
+                            hir,
+                            typed,
+                            id,
+                            crate::PanicStrategy::Abort,
+                            imported,
+                        ),
                     })
             };
             let Some(built) = built else {

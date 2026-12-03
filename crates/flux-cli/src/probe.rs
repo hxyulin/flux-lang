@@ -27,12 +27,13 @@ struct Probe {
 
 pub(crate) fn run() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() == 1 && args[0] == "--version" {
-        // Build scripts parse rustc's release prefix to select stable APIs.
-        // This is the edition-2024 baseline for this probe protocol, not
-        // a claim that Flux implements all language features in that release.
-        println!("rustc 1.85.0 (fluxc {})", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
+    if let [flag] = args.as_slice() {
+        if flag == "-vV" || flag == "-Vv" {
+            return finish(print_version(true));
+        }
+        if flag == "--version" || flag == "-V" {
+            return finish(print_version(false));
+        }
     }
     if args.len() == 2 && args[0] == "--print" && args[1] == "cfg" {
         return finish(crate::target::cfg(true).map(|cfg| {
@@ -42,6 +43,17 @@ pub(crate) fn run() -> ExitCode {
         }));
     }
     finish(compile(Probe::parse()))
+}
+
+fn print_version(verbose: bool) -> Result<(), String> {
+    // Build scripts use the edition-2024 baseline to select stable APIs.
+    const BASELINE: &str = "1.85.0";
+    println!("rustc {BASELINE} (fluxc {})", env!("CARGO_PKG_VERSION"));
+    if verbose {
+        let host = crate::target::host()?;
+        println!("commit-hash: unknown\ncommit-date: unknown\nhost: {host}\nrelease: {BASELINE}");
+    }
+    Ok(())
 }
 
 fn finish(result: Result<(), String>) -> ExitCode {

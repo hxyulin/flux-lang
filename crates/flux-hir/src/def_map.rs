@@ -260,6 +260,18 @@ impl ItemTree {
                 message: "`c_void` variants are not supported yet".into(),
             });
         }
+        // Rust permits stable item paths through this module. Naming the
+        // module itself, including as the target of a glob, is feature-gated.
+        if let Resolved::Def(Def::Module(module)) = resolved
+            && self.modules[module].name.as_str() == "intrinsics"
+            && self.is_std(module)
+            && !self.is_std(from)
+        {
+            return Err(ResolveError::Failed {
+                at: At::Segment(path.segments.len().saturating_sub(1)),
+                message: "use of unstable library feature `core_intrinsics`".into(),
+            });
+        }
         match private {
             Some((segment, message)) => Err(ResolveError::Private {
                 segment,
@@ -317,8 +329,13 @@ impl ItemTree {
                     let root = self.module_of(self.modules[from].krate);
                     let first = segments.first().copied();
                     let own = &self.crates[self.modules[from].krate.0 as usize];
+                    // A macro can bring a 2015 path into a newer crate. The
+                    // path still starts at the root, whose extern prelude
+                    // comes from the crate where the macro is used.
                     let implicit = first.filter(|&name| {
-                        name == sym::std && !own.no_std || name == sym::core && own.no_std
+                        self.edition(from) != flux_syntax::Edition::E2015
+                            || name == sym::std && !own.no_std
+                            || name == sym::core && own.no_std
                     });
                     if let Some(name) = implicit
                         && self.scope_binding(root, name, Ns::Types).is_none()
@@ -442,7 +459,10 @@ impl ItemTree {
                 && target.name == sym::core
                 && (crate::macros::CORE_STD_MACROS.contains(&name.as_str())
                     || (module == target.root
-                        && matches!(binding.def,Def::Macro(id) if matches!(self.macros[id].kind,crate::MacroKind::Builtin(crate::Builtin::Asm)))))
+                        && matches!(binding.def, Def::Macro(id) if matches!(
+                            self.macros[id].kind,
+                            crate::MacroKind::Builtin(crate::Builtin::Asm | crate::Builtin::NakedAsm)
+                        ))))
                 && !source.is_core
                 && self.modules[source.root].file != crate::FileId::std_root()
             {
@@ -567,6 +587,12 @@ impl ItemTree {
         let (vis, resolved) = match item {
             AssocItem::Function(f) => {
                 let data = &self.functions[f];
+                // A no_std crate can use a trait method with the name of a
+                // primitive std method. Type checking knows whether std has
+                // actually been loaded by the caller.
+                if matches!(target, ImplTarget::Primitive(_)) && self.is_std(data.loc.module) {
+                    return Ok(Resolved::TypeRelative(index));
+                }
                 (data.loc.vis, Resolved::Assoc(f))
             }
             AssocItem::Const(c) => (self.consts[c].loc.vis, Resolved::AssocConst(c)),
@@ -1435,6 +1461,7 @@ fn report_unresolved(items: &mut ItemTree, index: usize) {
                 "not supported",
                 "ambiguous",
                 "list of imported crates",
+                "unstable library feature",
             ]
             .iter()
             .any(|w| message.contains(w));

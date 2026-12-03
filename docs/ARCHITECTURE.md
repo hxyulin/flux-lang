@@ -665,7 +665,7 @@ contain types:
   out-of-range literal.
 - `!` coerces to any type rather than unifying with it, so
   `if c { 1 } else { return }` is an integer. A variable that only `!`
-  flows into falls back to `!` (edition 2024's never-type fallback).
+  flows into falls back to `!` in every edition, as of Rust 1.100.
 - Checks that need final types run after inference: literal ranges
   (rustc's deny-by-default `overflowing_literals`), the operand types of
   operators, casts, and unary `-` on unsigned types.

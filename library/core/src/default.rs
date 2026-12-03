@@ -1,5 +1,7 @@
 //! Default values: `T::default()`.
 
+pub use crate::__derive_Default as Default;
+
 /// Types with a default value. `#[derive(Default)]` on a struct makes
 /// each field's default; on an enum, the variant marked `#[default]`.
 /// Arrays of up to 32 elements whose elements have one have one too,
@@ -27,6 +29,12 @@ impl Default for bool { fn default() -> bool { false } }
 impl Default for () { fn default() -> () { () } }
 impl Default for char { fn default() -> char { '\x00' } }
 impl Default for &str { fn default() -> Self { "" } }
+impl Default for &mut str {
+    fn default() -> Self {
+        // SAFETY: an empty slice is valid UTF-8.
+        unsafe { crate::str::from_utf8_unchecked_mut(&mut []) }
+    }
+}
 impl<T> Default for &[T] { fn default() -> Self { &[] } }
 impl<T> Default for &mut [T] { fn default() -> Self { &mut [] } }
 

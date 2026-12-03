@@ -23,6 +23,21 @@ fn coroutine_storage_outlives_controls_match_rustc() {
             false,
         ),
         (
+            "awaited_future_produced_inside",
+            "use std::{future::Future,pin::Pin};fn start<F,T>(make:F)->Pin<Box<dyn Future<Output=u32>+Send>>where F:FnOnce()->T+Send+'static,T:Future<Output=u32>+Send{Box::pin(async move{make().await})}fn main(){}",
+            true,
+        ),
+        (
+            "awaited_future_captured",
+            "use std::{future::Future,pin::Pin};fn start<T:Future<Output=u32>+Send>(future:T)->Pin<Box<dyn Future<Output=u32>+Send>>{Box::pin(async move{future.await})}fn main(){}",
+            false,
+        ),
+        (
+            "borrowed_output_captured",
+            "use std::{future::Future,pin::Pin};fn start<'a>(value:&'a u32)->Pin<Box<dyn Future<Output=&'a u32>+'static>>{Box::pin(async move{value})}fn main(){}",
+            false,
+        ),
+        (
             "await_argument_temporary",
             "async fn length(value:&String)->usize{std::future::ready(()).await;value.len()}async fn forward()->usize{length(&String::from(\"kept\")).await}fn main(){}",
             true,

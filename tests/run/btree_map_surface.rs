@@ -70,6 +70,11 @@ fn main() {
     let removed = names.remove_entry("beta").unwrap();
     assert_eq!(removed.0, "beta");
     assert!(names.is_empty());
+    let small = BTreeMap::from([(1, 2), (3, 4), (5, 6)]);
+    let mut range = small.range(1..=5);
+    assert_eq!(range.next(), Some((&1, &2)));
+    assert_eq!(format!("{range:?}"), "[(3, 4), (5, 6)]");
+    assert_eq!(range.next_back(), Some((&5, &6)));
 
     let mut left = BTreeMap::from([(1, f64::NAN)]);
     let right = BTreeMap::from([(2, 0.0)]);

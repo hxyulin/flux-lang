@@ -35,6 +35,9 @@ keyword, so identifiers and macros named `union` still work. Visibilities: `pub`
 where clauses; higher-ranked `for<'a>` bounds; `?Sized`; parenthesized
 `Fn(A) -> B` bounds; associated type arguments (`Item = T`, `Item: Bound`,
 `Item<'a> = T`); `use<..>` precise capturing.
+Associated type trait bounds on supertraits are implied by the subtrait.
+Flux currently requires these bounds to have no lifetime arguments or
+outlives predicates.
 
 **Types:** paths (with generic arguments and qualified `<T as Trait>::X`
 forms), references, raw pointers, arrays, slices, tuples, `!`, `_`, function
@@ -105,7 +108,9 @@ reported as "not supported yet":
   `unsafe extern "C"` blocks of function declarations, including
   C-variadic ones (`fn printf(format: *const i8, ...) -> i32;`), and foreign
   statics. Foreign static accesses require unsafe code; taking a raw address
-  does not read the static. Literal `link_name` preserves the imported symbol.
+  does not read the static. `link_name` selects the imported symbol and can
+  use macros that expand to a string literal. Macros in an extern block
+  expand to foreign declarations with that block's ABI.
   `unsafe extern "Rust"` blocks use Flux's Rust calling convention for
   externally linked functions supplied by Flux, including calls through Rust
   function pointers.
@@ -140,8 +145,8 @@ reported as "not supported yet":
   `[u8; Container::<u32>::CAP]`, or a const parameter), slices
   and `str` behind
   pointers (`&[T]`, `&mut [T]`, `&str`, `*const [u8]`),
-  `core::ffi::CStr` behind a reference, and `_` inside bodies (`let p:
-  Pair<_> = ...`).
+  `core::ffi::CStr` behind a reference, and `_` for types and array lengths
+  inside bodies (`let p: Pair<_> = ...`, `let bytes: [u8; _] = ...`).
 - **Expressions:** literals: integer, floating point, boolean, byte (`b'a'`), `char`
   (`'a'`, `'\u{1F600}'`), string (`"..."`, `r#"..."#`), byte string
   (`b"..."`, `br"..."`) and C string (`c"..."`, `cr"..."`), with their
@@ -222,9 +227,10 @@ callable in constants.
   `all`, `any`, `not`, `debug_assertions`, `panic = "abort"`, `unix`,
   `windows`, and the target's `target_os`, `target_family`, `target_arch`,
   `target_pointer_width`, `target_endian` and `target_vendor`. The fixed
-  backend baseline currently recognizes `target_feature = "neon"` on AArch64 and
-  `"fxsr"`, `"sse"`, `"sse2"` on x86-64. Other feature predicates are false;
-  flags used to build Flux do not change this configuration. `test`,
+  backend baseline recognizes `"neon"`, `"aes"`, `"sha2"`, and `"sha3"` as
+  target features on Apple AArch64 and `"fxsr"`, `"sse"`, and `"sse2"` on
+  x86-64. Other feature predicates are false. Flags used to build Flux do
+  not change this configuration. `test`,
   features and unknown predicates are false; there are no build flags or
   test builds yet. In ordinary builds, `#[test]` removes free functions before
   collecting their names, signatures, bodies or local macros. Invalid attribute
@@ -264,8 +270,9 @@ that C functions take. `core` gives `CStr` rustc's `PartialEq` (with
 `CStr` and `&CStr`), `Eq`, `PartialOrd` and `Ord`, which compare its
 bytes, and `count_bytes`, `is_empty`, `to_bytes`, `to_bytes_with_nul`,
 `to_str`, `from_bytes_with_nul` and `from_bytes_until_nul` (with
-`FromBytesWithNulError` and `FromBytesUntilNulError`), which are not
-`const` yet, as rustc's are. References and raw pointers to `CStr` carry
+`FromBytesWithNulError` and `FromBytesUntilNulError`) as const methods.
+C string literals can initialize constants and statics.
+References and raw pointers to `CStr` carry
 the data address and the byte length including NUL. Their layout, optional
 reference niche, and dynamic size/alignment match rustc. As in rustc, arguments after a variadic
 function's `...` must be at least 32 bits wide or pointers (raw
@@ -308,7 +315,8 @@ ranges of bytes (`&s[1..4]`, which panics, as rustc's does, unless they
 are within the string and at character boundaries, and `get`, which
 gives `None` there) and the methods that give parts of it: `split_at`,
 `trim`, `trim_start`, `trim_end`, `lines` and `split_whitespace`, with
-`char::encode_utf8`. Its searching methods take rustc's patterns: a
+`char::encode_utf8`. `[u8]::utf8_chunks` yields valid text with the invalid byte
+sequence that follows each span. String searches accept rustc's patterns: a
 `&str` (an empty one matching at every character boundary), a `char`, a
 `[char; N]`, `&[char; N]` or `&[char]` (any of its characters), or a
 closure or function `FnMut(char) -> bool` (the characters it is `true`
@@ -406,7 +414,7 @@ overrides that), `panic!`, `unreachable!`,
 `todo!`, `unimplemented!`, `matches!`, `format_args!`, `write!`,
 `writeln!`, `concat!`, `stringify!`, `line!`, `column!`, `file!`,
 `module_path!`, `cfg!` (`debug_assertions`, `panic`, the target's
-`target_os` and the like) and `compile_error!`, and `std`'s `print!`,
+`target_os` and the like), `cfg_select!` and `compile_error!`, and `std`'s `print!`,
 `println!`, `eprint!`, `eprintln!` and `dbg!`, which programs see as
 rustc's see them in `std`'s prelude, by name or as `std::println!`
 (not `core::println!`). Format strings are read and checked as rustc
@@ -905,7 +913,9 @@ of the enum or matching on it, even in a `const fn` it calls, needs
 them all. So is
 arithmetic in ordinary code that rustc can tell overflows, such as
 `let x: u8 = 255; x + 1` (its deny-by-default `arithmetic_overflow`
-lint), even with overflow checks off.
+lint), even with overflow checks off. Scoped lint attributes control
+`arithmetic_overflow` and `unconditional_panic`. The corresponding runtime
+checks and constant-evaluation errors still apply when these lints are allowed.
 
 Items declared in a block are visible throughout it, before their
 declaration too, and in the blocks inside it, where they shadow outer
@@ -927,6 +937,10 @@ When a join infers the type arguments of free function items, Flux can
 retain their fixed regions alongside the signature's per-call regions.
 The items must have matching region layouts, and their bounds are checked
 when the pointer is formed. Closure captures retain the pointer's regions.
+A function pointer parameter can borrow a callable trait object with
+independently elided input lifetimes, such as `&mut dyn FnMut(&[u8])`.
+Coercing a captureless closure to a function pointer can promote the pointer
+with the other fields of a borrowed aggregate.
 An `unsafe fn` coerces only to an `unsafe fn` pointer. Functions and
 function pointers may use the `Rust`, `C`, `C-unwind`, `system` and
 `system-unwind` ABIs, and `efiapi` on aarch64. Each ABI is a distinct
@@ -1091,6 +1105,9 @@ and `BorrowMutError` also implement Debug),
 From and Debug. It is Send when T is Send and is never Sync. Initializer panics
 do not publish a value; reentrant initialization panics without replacing the
 inner initializer's value. Flux runtime panics abort.
+`core::cell::LazyCell<T, F>` supports const construction, shared and mutable
+forcing, noninitializing access, Default, From and Debug. An initializer runs
+at most once. A panic poisons the cell, and later attempts to force it panic.
 `core::cell::UnsafeCell<T: ?Sized>` supports runtime `get` and `get_mut`,
 including slice/str payloads. Const `new` and runtime `into_inner` require sized
 payloads. It preserves payload size/alignment,
@@ -1102,7 +1119,7 @@ borrow support. Structural unsizing preserves slice metadata.
 unsigned integer atomics from 8 through 64 bits, machine words, booleans and thin
 pointers. Construction and unsafe `from_ptr` views are const. Runtime operations
 include load/store, exclusive get_mut/into_inner, strong/weak compare-exchange,
-swap and fetch_update. Integer atomics additionally provide wrapping add/sub,
+swap, `fetch_update`, `try_update`, and `update`. Integer atomics additionally provide wrapping add/sub,
 bitwise and/or/xor/nand, and signed or unsigned min/max. Booleans provide the
 bitwise updates. Pointer CAS retains pointer-typed values; fat pointer atomics
 remain unsupported.
@@ -1172,7 +1189,7 @@ traits of `core::ops` with `Drop`, `Deref` and `DerefMut` (implemented
 for references), `core::cmp::{PartialEq, Eq,
 PartialOrd, Ord, Ordering, max, min}`, `core::option::Option` and
 `core::result::Result`, `core::char` (`from_u32`, `from_digit`),
-`core::str` (`from_utf8`, `Utf8Error`, `Chars`, `CharIndices`,
+`core::str` (`from_utf8`, `Utf8Error`, `Utf8Chunk`, `Utf8Chunks`, `Chars`, `CharIndices`,
 `Bytes`), `core::ffi` (`CStr`, `FromBytesWithNulError`,
 `FromBytesUntilNulError`, `c_char`, `c_int` and C's other integer
 types) (`Sized`, `Copy`, `Clone`, `Drop`, `PartialEq`,
@@ -1463,10 +1480,12 @@ contracts. Generic callers keep the output opaque; concrete instances select the
 implementation before revealing its hidden type. Output-equality inputs that carry their
 own region slots remain unsupported. Explicit outlives promises are checked
 conservatively against the implementation's captured slots.
-`impl Trait` nested in an opaque type's bounds or in bounds' generic arguments
-(`T: Iterator<Item = impl Copy>`) is not supported yet; elsewhere it is rustc's E0562 ("`impl
-Trait` is not allowed in field types", ...), or E0658 in type aliases
-and associated types.
+An opaque associated output such as `-> impl Iterator<Item = impl Copy>` has
+its own hidden type and lifetime captures. The compiler checks the output's
+bounds when selecting the iterator's actual `Item`. Rust rejects `impl Trait`
+inside a positional argument of another `impl Trait` or in the inputs or return
+of a parenthesized `Fn` bound. Field types, type aliases and associated type
+definitions retain their unsupported diagnostics.
 
 References may be anywhere a value may: parameters, return values
 (`fn first(&self) -> &T`, `Option<&T>`), fields of structs and enums
@@ -1853,21 +1872,23 @@ and function values retain the modern signature and its safety rules.
 Unions support signed/unsigned integers, floats, char, bool, tuples, function
 pointers, thin raw pointers, fixed arrays, concrete Copy structs, enums and nested unions whose stored fields
 recursively contain only those types, with default/`repr(C)`
-layout, Copy/Clone and whole-value moves. Fields share storage at offset
+layout, explicit alignment, Copy/Clone and whole-value moves. Fields share storage at offset
 zero; size is the largest field size rounded to maximum alignment, and no
 field niche is reused. Field reads/references require unsafe code, writes
 require an initialized mutable union, and borrows of different fields overlap.
 Copy/Clone copy storage without reading inactive fields or calling field Clone
-implementations; fields have no implicit destructors. Union type and const
+implementations. A derived Eq checks each field's Eq bound at compile time.
+Fields have no implicit destructors. Union type and const
 parameters are supported. Copy is checked under the declaration's bounds.
 `ManuallyDrop<T>` fields may hold non-Copy values without running destructors.
 Construction relates the active field's lifetimes to the union's generic
 arguments, including borrowed values passed as type parameters.
 Thin raw pointers are storage boundaries; their pointees need not be Copy.
-Pointers whose types retain lifetime slots, including pointers to references,
-and wide pointers remain unsupported. Direct stored-reference field declarations,
-patterns, other derives and representation hints, and field reinitialization after
-a move remain unsupported. Whole-value assignment can initialize or reinitialize a
+The pointee may retain lifetime arguments. Copy aggregates may carry lifetime
+arguments and zero-sized PhantomData fields. Sized associated types get their
+layout when the union is instantiated. Wide pointers, non-static stored-reference
+field declarations, patterns, other derives and representation hints, and field
+reinitialization after a move remain unsupported. Whole-value assignment can initialize or reinitialize a
 union. Constants can construct and carry union values. Reads of another field
 use the initialized field's storage and validate the destination type.
 Field writes during constant evaluation remain unsupported. Type-only size and
@@ -1940,7 +1961,9 @@ creates storage without an initialized payload, including in arrays and nested
 static cells. Metadata preserves this state; emitted storage may use zero bytes
 without treating them as an initialized `T`. Extracting or reinterpreting an
 uninitialized payload during constant evaluation is rejected, except inhabited
-zero-sized payloads, which require no initialized bytes. Const `write` and
+zero-sized payloads, which require no initialized bytes. Const
+`MaybeUninit::zeroed` fills the storage with zeros and checks validity when a
+typed read interprets the payload. Const `write` and
 `as_mut_ptr`, plus raw-pointer `read` and `write`, operate on live local storage.
 Const callees and pointer aliases observe the same allocation. Typed writes may
 initialize whole values, array elements or struct fields in any order; unwritten
@@ -2040,9 +2063,10 @@ synchronization follow the bounded APIs described above.
   lexer to mark candidate identifiers first, as it does for `union` and
   `dyn` (`&raw const` needs none: only there may `const` or `mut` follow
   an identifier).
-- Negative impls (`impl !Send for T`), `box` patterns, `yield` and `gen`
+- Negative impls (`impl !Send for T`), `yield` and `gen`
   blocks, `try` blocks.
-- Shebang lines and frontmatter.
+- Cargo single-file package execution. The source parser preserves shebang
+  lines and frontmatter as trivia.
 - Validation that rustc does after parsing: escape sequences in literals
   outside bodies (lowering checks those in bodies and constants),
   suffixes, attribute placement, `let` outside conditions.
@@ -2136,6 +2160,8 @@ non-Unicode arguments; it remains neither Send nor Sync.
 The bounded `process::Command` interface supports spawning, inherited/explicit
 environments, working directories, owned stdio pipes, simultaneous stdout/stderr
 capture, exit status and Unix signals on arm64 macOS and glibc x86-64 Linux.
+Child pipe handles can borrow their file descriptor, transfer it as a raw
+descriptor, and convert to and from `OwnedFd`.
 Linux reports ENOEXEC for executable files without a shebang; Darwin supports
 its shell fallback. Pipe writes preserve the parent's SIGPIPE policy and children
 restore SIGPIPE's default disposition. Channels support unbounded, bounded and
@@ -2249,9 +2275,10 @@ write the object lifetime explicitly in that case.
 Shared borrows of immutable statics may appear inside promoted arrays and enum
 values, including cyclic static graphs. The promoted reference retains the
 static allocation's address. Non-generic free functions and defined statics
-accept `no_mangle`. Edition 2024 requires the `unsafe(no_mangle)` spelling.
-These definitions are retained even when only native code references their
-symbol.
+accept `no_mangle`. Defined functions without type or const parameters and
+defined statics accept `export_name`. Edition 2024 requires the `unsafe(...)`
+spelling for both attributes. The compiler retains these definitions when
+only native code references their symbols.
 
 Inline assembly also accepts tied `inlateout` operands, `lateout` places and
 integer `const` operands written as literals, constant paths, const parameters,
@@ -2323,11 +2350,10 @@ and adjacent-group splitting with double-ended iteration.
 
 ### Nightly syntax parsing
 
-The parser preserves specialization's `default fn` and `default impl`, and
-`box` patterns. This covers inactive specialization modules and nightly test
-files in the source corpus. Active specialization and box patterns report
-unsupported-feature diagnostics during HIR lowering; their semantics are not
-implemented. `default` remains an identifier outside its qualifier position.
+The parser preserves specialization's `default fn` and `default impl`, including
+in inactive modules. HIR lowering reports active specialization as unsupported.
+`default` remains an identifier outside its qualifier position. The parser
+preserves the syntax of removed `box` patterns and reports them as errors.
 
 
 ## Selected registry compatibility

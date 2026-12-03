@@ -5,6 +5,14 @@ fn main() {
         assert_eq!(std::mem::size_of::<T>(), size);
         assert_eq!(std::mem::align_of::<T>(), align);
     }
+    check::<float16x4_t>(8, 8);
+    check::<float16x8_t>(16, 16);
+    check::<float16x4x2_t>(16, 8);
+    check::<float16x4x3_t>(24, 8);
+    check::<float16x4x4_t>(32, 8);
+    check::<float16x8x2_t>(32, 16);
+    check::<float16x8x3_t>(48, 16);
+    check::<float16x8x4_t>(64, 16);
     check::<float32x2_t>(8, 8);
     check::<float32x4_t>(16, 16);
     check::<float64x1_t>(8, 8);

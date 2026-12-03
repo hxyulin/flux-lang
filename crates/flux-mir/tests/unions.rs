@@ -87,8 +87,8 @@ fn union_rejections() {
             "union fields must implement Copy",
         ),
         (
-            "#[repr(align(16))] union U { a: u32 } fn main() {}",
-            "union alignment hints are not supported yet",
+            "#[repr(C, packed, align(16))] union U { a: u32 } fn main() {}",
+            "packed unions cannot have an alignment hint",
         ),
         (
             "#[derive(Debug)] union U { a: u32 } fn main() {}",
@@ -96,7 +96,11 @@ fn union_rejections() {
         ),
         (
             "#[derive(Clone)] union U { a: u32 } fn main() {}",
-            "union Clone without Copy",
+            "cannot move out of `*self`",
+        ),
+        (
+            "#[derive(Clone, Copy)] struct Field(u8); #[derive(Clone, Copy, Eq)] union U { a: Field } impl PartialEq for U { fn eq(&self, _: &Self) -> bool { true } } fn main() {}",
+            "the trait bound `Field: Eq` is not satisfied",
         ),
         (
             "union U { a: u32 } fn main() { let u = U { a: 1 }; unsafe { let U { a } = u; } }",
@@ -135,6 +139,9 @@ fn supported_aggregate_unions() {
         "#[derive(Copy, Clone)] struct S<T> { a: T } type A = S<[u8; 16]>; union U { a: A } fn main() { let u = U { a: S { a: [2; 16] } }; let _ = unsafe { u.a.a[3] }; }",
         "#[derive(Copy, Clone)] struct S(u32, u32); union U { a: S, b: S } fn main() { let mut u = U { a: S(1, 2) }; unsafe { let a = &mut u.a.0; let b = &mut u.a.1; *a = 3; *b = 4; } }",
         "#[derive(Copy, Clone)] struct S(u32); union U { a: S, #[cfg(any())] absent: Missing } fn main() { let _ = U { a: S(1) }; }",
+        "#[derive(Clone)] union U<T: Copy> { a: T } impl<T: Copy> Copy for U<T> {} fn main() { let value = U { a: 47 }; let _ = value.clone(); }",
+        include_str!("../../../tests/run/aligned_union_derives.rs"),
+        include_str!("../../../tests/run/union_lifetime_members.rs"),
     ] {
         let found = errors(text);
         assert!(found.is_empty(), "{text}: {found:?}");
@@ -280,7 +287,7 @@ fn concrete_copy_union_fields_match_rustc_boundary() {
         (
             "union U { marker: core::marker::PhantomData<&'static u8> } fn main() {}",
             true,
-            Some("this union field type is not supported yet"),
+            None,
         ),
         ("union U { pair: (u32, bool) } fn main() {}", true, None),
         ("union U { pointer: *const u8 } fn main() {}", true, None),
@@ -302,7 +309,17 @@ fn concrete_copy_union_fields_match_rustc_boundary() {
         (
             "union U { pointer: *const &'static u8 } fn main() {}",
             true,
-            Some("this union field type is not supported yet"),
+            None,
+        ),
+        (
+            "union U<'a> { pointer: *const &'a u8 } fn escape<'a>(source: *const &'a u8) -> U<'static> { U { pointer: source } } fn main() {}",
+            false,
+            Some("lifetime may not live long enough"),
+        ),
+        (
+            "struct S<'a>(core::marker::PhantomData<&'a u8>); impl Copy for S<'_> {} impl Clone for S<'_> { fn clone(&self) -> Self { *self } } union U<'a> { field: S<'a> } fn escape<'a>(source: S<'a>) -> U<'static> { U { field: source } } fn main() {}",
+            false,
+            Some("lifetime may not live long enough"),
         ),
         (
             "union U { call: fn() -> &'static u8 } fn main() {}",

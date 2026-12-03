@@ -35,6 +35,7 @@ pub(crate) fn check_body(
     body: &Body,
     source_map: &BodySourceMap,
     pat_types: &ArenaMap<Pat, Ty>,
+    resolved_patterns: &ArenaMap<Pat, Pat>,
     pat_derefs: &ArenaMap<Pat, u32>,
     expr_types: &ArenaMap<Expr, Ty>,
     consts: &ArenaMap<Expr, crate::PatternConst>,
@@ -46,6 +47,7 @@ pub(crate) fn check_body(
         sigs,
         body,
         pat_types,
+        resolved_patterns,
         pat_derefs,
         consts,
         diagnostics: mode_errors
@@ -307,6 +309,7 @@ struct Cx<'a> {
     sigs: &'a Signatures,
     body: &'a Body,
     pat_types: &'a ArenaMap<Pat, Ty>,
+    resolved_patterns: &'a ArenaMap<Pat, Pat>,
     pat_derefs: &'a ArenaMap<Pat, u32>,
     consts: &'a ArenaMap<Expr, crate::PatternConst>,
     diagnostics: Vec<Diagnostic>,
@@ -496,7 +499,9 @@ impl Cx<'_> {
 
     fn lower(&self, pat: PatId) -> DPat {
         let ty = self.pat_types.get(pat).copied().unwrap_or(Ty::ERROR);
-        let inner = match &self.body.pats[pat] {
+        let pattern = self.resolved_patterns.get(pat).unwrap_or(&self.body.pats[pat]);
+        let inner = match pattern {
+            Pat::ProjectedVariant { .. } => unreachable!("pattern checked before exhaustiveness"),
             Pat::Missing | Pat::Wild | Pat::Bind { sub: None, .. } => DPat::Wild,
             Pat::Bind { sub: Some(sub), .. } => self.lower(*sub),
             Pat::Tuple { pats, rest } => {
@@ -649,21 +654,19 @@ impl Cx<'_> {
     fn constant(&self, value: &crate::PatternConst, ty: Ty) -> DPat {
         match value {
             crate::PatternConst::Str => DPat::Ctor(Ctor::Single, vec![DPat::Or(Vec::new())]),
-            crate::PatternConst::Bytes(bytes) => DPat::Ctor(
-                Ctor::Single,
-                vec![DPat::Ctor(
-                    Ctor::Slice(SliceKind::Fixed(bytes.len() as u32)),
-                    bytes
-                        .iter()
-                        .map(|&value| {
-                            self.constant(
-                                &crate::PatternConst::Scalar(i128::from(value)),
-                                Ty::int(crate::IntTy::U8),
-                            )
-                        })
-                        .collect(),
-                )],
-            ),
+            crate::PatternConst::Slice(values) => {
+                let element = crate::slice_pattern_element(ty).expect("a shared slice");
+                DPat::Ctor(
+                    Ctor::Single,
+                    vec![DPat::Ctor(
+                        Ctor::Slice(SliceKind::Fixed(values.len() as u32)),
+                        values
+                            .iter()
+                            .map(|value| self.constant(value, element))
+                            .collect(),
+                    )],
+                )
+            }
             crate::PatternConst::Float(bits) => {
                 match ty.as_float().and_then(|float| float_rank(float, *bits)) {
                     Some(rank) => DPat::Ctor(Ctor::Range(rank, rank), Vec::new()),

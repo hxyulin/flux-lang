@@ -83,6 +83,7 @@ fn empty_mir() -> flux_mir::FileMir {
         const_values: Default::default(),
         discriminants: Default::default(),
         diagnostics: Vec::new(),
+        warnings: Vec::new(),
         bugs: Vec::new(),
     }
 }

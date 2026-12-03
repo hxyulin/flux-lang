@@ -204,6 +204,18 @@ pub fn current_dir() -> crate::io::Result<crate::path::PathBuf> {
     }
 }
 
+/// Changes this process's working directory.
+pub fn set_current_dir<P: AsRef<crate::path::Path>>(path: P) -> crate::io::Result<()> {
+    unsafe extern "C" { fn chdir(path: *const u8) -> i32; }
+    let path = crate::fs::c_path(path.as_ref())?;
+    // SAFETY: path is a NUL-terminated byte string that lives through the call.
+    if unsafe { chdir(path.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(crate::io::Error::last_os_error())
+    }
+}
+
 /// An owned snapshot of this process's command-line arguments.
 /// Like Rust's ArgsOs, the iterator is neither Send nor Sync.
 pub struct ArgsOs { inner: crate::alloc_crate::vec::IntoIter<OsString>, marker: core::marker::PhantomData<*mut ()> }

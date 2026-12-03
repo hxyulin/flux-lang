@@ -25,6 +25,19 @@ async fn number() -> u8 { 42 }
 async fn identity<T>(value: T) -> T { Yield(true).await; value }
 async fn borrowed<'a, T>(value: &'a T) -> &'a T { Yield(true).await; value }
 async fn opaque() -> impl Iterator<Item = u32> { core::iter::once(42u32) }
+
+struct Text<'a>(&'a str);
+
+async fn text_length(value: impl Into<Text<'_>>) -> usize {
+    Yield(true).await;
+    value.into().0.len()
+}
+
+async fn reference_length(value: impl Into<&str>) -> usize {
+    Yield(true).await;
+    value.into().len()
+}
+
 async fn early(value: u32) -> Result<u32, u32> {
     Yield(true).await;
     let value = if value == 0 { Err(7u32) } else { Ok(value) }?;
@@ -40,6 +53,22 @@ trait Manual { async fn value() -> u32; }
 impl Manual for S { fn value() -> impl Future<Output = u32> { async { 42 } } }
 trait Explicit { fn explicit() -> impl Future<Output = u32>; }
 impl Explicit for S { async fn explicit() -> u32 { 42 } }
+trait SendableFuture: Future + Send {}
+impl<T: Future + Send> SendableFuture for T {}
+
+trait SendFuture {
+    fn declared_async(value: &u32) -> impl Future<Output = u32> + Send;
+    fn returned_async(value: &u32) -> impl Future<Output = u32> + Send;
+    fn wrapped(value: &u32) -> impl SendableFuture<Output = u32> + '_;
+}
+impl SendFuture for S {
+    async fn declared_async(value: &u32) -> u32 { Yield(true).await; *value }
+    fn returned_async(value: &u32) -> impl Future<Output = u32> { async move { Yield(true).await; *value } }
+    async fn wrapped(value: &u32) -> u32 {
+        Yield(true).await;
+        *value
+    }
+}
 trait Read {
     async fn read(&self) -> u32;
     async fn incremented(&self) -> u32 { self.read().await + 1 }
@@ -80,6 +109,12 @@ fn main() {
     run(construct_only());
     assert_eq!(run(S::value()), 42);
     assert_eq!(run(S::explicit()), 42);
+    let left = 19;
+    let right = 23;
+    assert_eq!(run(S::declared_async(&left)) + run(S::returned_async(&right)), 42);
+    let word = String::from("borrowed");
+    println!("{}", run(text_length(Text(&word))) + run(reference_length(word.as_str())));
+    println!("{}", run(S::wrapped(&right)));
     assert_eq!(run(identity(String::from("owned"))), "owned");
     let n = 7;
     assert_eq!(*run(borrowed(&n)), 7);

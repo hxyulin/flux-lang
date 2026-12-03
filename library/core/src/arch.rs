@@ -8,11 +8,38 @@ macro_rules! asm {
 }
 pub use crate::asm;
 
+/// Assembly placed alongside the crate's native definitions.
+#[rustc_builtin_macro]
+#[macro_export]
+macro_rules! global_asm {
+    ($($t:tt)*) => {};
+}
+pub use crate::global_asm;
+
+/// The entire body of a naked function, assembled without a prologue or epilogue.
+#[rustc_builtin_macro]
+#[macro_export]
+macro_rules! naked_asm {
+    ($($t:tt)*) => {};
+}
+pub use crate::naked_asm;
+
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64 {
+    /// A NEON vector with four half-precision lanes.
+    #[allow(non_camel_case_types)]
+    #[repr(C, align(8))]
+    #[derive(Clone, Copy)]
+    pub struct float16x4_t(pub(crate) [u16; 4]);
+
+    /// A NEON vector with eight half-precision lanes.
+    #[allow(non_camel_case_types)]
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    pub struct float16x8_t(pub(crate) [u16; 8]);
 
     /// A NEON vector with 2 f32 lanes.
     #[allow(non_camel_case_types)]
@@ -97,11 +124,17 @@ pub mod aarch64 {
             /// Consecutive NEON vectors in lane order.
             #[allow(non_camel_case_types)]
             #[repr(C)]
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, Debug)]
             pub struct $name($(pub $vector),+);
         };
     }
 
+    neon_tuple!(float16x4x2_t, float16x4_t, float16x4_t);
+    neon_tuple!(float16x4x3_t, float16x4_t, float16x4_t, float16x4_t);
+    neon_tuple!(float16x4x4_t, float16x4_t, float16x4_t, float16x4_t, float16x4_t);
+    neon_tuple!(float16x8x2_t, float16x8_t, float16x8_t);
+    neon_tuple!(float16x8x3_t, float16x8_t, float16x8_t, float16x8_t);
+    neon_tuple!(float16x8x4_t, float16x8_t, float16x8_t, float16x8_t, float16x8_t);
     neon_tuple!(float32x2x2_t, float32x2_t, float32x2_t);
     neon_tuple!(float32x2x3_t, float32x2_t, float32x2_t, float32x2_t);
     neon_tuple!(float32x2x4_t, float32x2_t, float32x2_t, float32x2_t, float32x2_t);
@@ -159,121 +192,121 @@ pub mod aarch64 {
     /// 2 NEON int8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct int8x8x2_t(pub int8x8_t, pub int8x8_t);
 
     /// 3 NEON int8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct int8x8x3_t(pub int8x8_t, pub int8x8_t, pub int8x8_t);
 
     /// 4 NEON int8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct int8x8x4_t(pub int8x8_t, pub int8x8_t, pub int8x8_t, pub int8x8_t);
 
     /// 2 NEON int8x16 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct int8x16x2_t(pub int8x16_t, pub int8x16_t);
 
     /// 3 NEON int8x16 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct int8x16x3_t(pub int8x16_t, pub int8x16_t, pub int8x16_t);
 
     /// 4 NEON int8x16 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct int8x16x4_t(pub int8x16_t, pub int8x16_t, pub int8x16_t, pub int8x16_t);
 
     /// 2 NEON uint8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint8x8x2_t(pub uint8x8_t, pub uint8x8_t);
 
     /// 3 NEON uint8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint8x8x3_t(pub uint8x8_t, pub uint8x8_t, pub uint8x8_t);
 
     /// 4 NEON uint8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint8x8x4_t(pub uint8x8_t, pub uint8x8_t, pub uint8x8_t, pub uint8x8_t);
 
     /// 3 NEON uint8x16 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint8x16x3_t(pub uint8x16_t, pub uint8x16_t, pub uint8x16_t);
 
     /// 4 NEON uint8x16 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint8x16x4_t(pub uint8x16_t, pub uint8x16_t, pub uint8x16_t, pub uint8x16_t);
 
     /// 2 NEON poly8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct poly8x8x2_t(pub poly8x8_t, pub poly8x8_t);
 
     /// 3 NEON poly8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct poly8x8x3_t(pub poly8x8_t, pub poly8x8_t, pub poly8x8_t);
 
     /// 4 NEON poly8x8 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct poly8x8x4_t(pub poly8x8_t, pub poly8x8_t, pub poly8x8_t, pub poly8x8_t);
 
     /// 2 NEON poly8x16 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct poly8x16x2_t(pub poly8x16_t, pub poly8x16_t);
 
     /// 3 NEON poly8x16 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct poly8x16x3_t(pub poly8x16_t, pub poly8x16_t, pub poly8x16_t);
 
     /// 4 NEON poly8x16 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct poly8x16x4_t(pub poly8x16_t, pub poly8x16_t, pub poly8x16_t, pub poly8x16_t);
 
     /// 2 NEON uint16x4 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint16x4x2_t(pub uint16x4_t, pub uint16x4_t);
 
     /// 3 NEON uint16x4 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint16x4x3_t(pub uint16x4_t, pub uint16x4_t, pub uint16x4_t);
 
     /// 4 NEON uint16x4 vectors in lane order.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint16x4x4_t(pub uint16x4_t, pub uint16x4_t, pub uint16x4_t, pub uint16x4_t);
 
     /// 16 i8 lanes with the native NEON size and alignment.
@@ -450,19 +483,6 @@ pub mod aarch64 {
             i += 1;
         }
         int32x4_t(result)
-    }
-
-    /// Looks up byte indices, returning zero for indices outside the table.
-    #[target_feature(enable = "neon")]
-    pub fn vqtbl1q_u8(table: uint8x16_t, indices: uint8x16_t) -> uint8x16_t {
-        let mut result = [0u8; 16];
-        let mut i = 0;
-        while i < 16 {
-            let index = indices.0[i] as usize;
-            result[i] = if index < 16 { table.0[index] } else { 0 };
-            i += 1;
-        }
-        uint8x16_t(result)
     }
 
     /// Reinterprets lane bits without changing them.
@@ -673,7 +693,7 @@ pub mod aarch64 {
     }
 
     /// Reinterprets a polynomial product as two unsigned doubleword lanes.
-    #[target_feature(enable = "neon")]
+    #[target_feature(enable = "neon,aes")]
     pub fn vreinterpretq_u64_p128(value: u128) -> uint64x2_t {
         uint64x2_t([value as u64, (value >> 64) as u64])
     }
@@ -704,6 +724,56 @@ pub mod aarch64 {
         (result.0[0] as u128) | ((result.0[1] as u128) << 64)
     }
 
+    /// Applies an AES encryption round without mixing columns.
+    #[target_feature(enable = "aes")]
+    pub fn vaeseq_u8(mut state: uint8x16_t, key: uint8x16_t) -> uint8x16_t {
+        // SAFETY: the caller enables AES, and the instruction uses only its input registers.
+        unsafe {
+            crate::arch::asm!("aese {state}.16b, {key}.16b",
+                state = inout(vreg) state, key = in(vreg) key,
+                options(pure, nomem, nostack, preserves_flags));
+        }
+        state
+    }
+
+    /// Applies an AES decryption round without mixing columns.
+    #[target_feature(enable = "aes")]
+    pub fn vaesdq_u8(mut state: uint8x16_t, key: uint8x16_t) -> uint8x16_t {
+        // SAFETY: the caller enables AES, and the instruction uses only its input registers.
+        unsafe {
+            crate::arch::asm!("aesd {state}.16b, {key}.16b",
+                state = inout(vreg) state, key = in(vreg) key,
+                options(pure, nomem, nostack, preserves_flags));
+        }
+        state
+    }
+
+    /// Mixes the columns of an AES state.
+    #[target_feature(enable = "aes")]
+    pub fn vaesmcq_u8(state: uint8x16_t) -> uint8x16_t {
+        let result;
+        // SAFETY: the caller enables AES, and the instruction uses only its input register.
+        unsafe {
+            crate::arch::asm!("aesmc {out}.16b, {state}.16b",
+                out = lateout(vreg) result, state = in(vreg) state,
+                options(pure, nomem, nostack, preserves_flags));
+        }
+        result
+    }
+
+    /// Applies the inverse AES column mixing transform.
+    #[target_feature(enable = "aes")]
+    pub fn vaesimcq_u8(state: uint8x16_t) -> uint8x16_t {
+        let result;
+        // SAFETY: the caller enables AES, and the instruction uses only its input register.
+        unsafe {
+            crate::arch::asm!("aesimc {out}.16b, {state}.16b",
+                out = lateout(vreg) result, state = in(vreg) state,
+                options(pure, nomem, nostack, preserves_flags));
+        }
+        result
+    }
+
     /// Adds corresponding lanes modulo 2^32.
     #[target_feature(enable = "neon")]
     pub fn vaddq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
@@ -719,6 +789,33 @@ pub mod aarch64 {
     #[target_feature(enable = "neon")]
     pub fn vaddq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
         uint64x2_t([a.0[0].wrapping_add(b.0[0]), a.0[1].wrapping_add(b.0[1])])
+    }
+
+    /// Duplicates a scalar into both unsigned word lanes.
+    #[target_feature(enable = "neon")]
+    pub fn vmov_n_u32(value: u32) -> uint32x2_t {
+        uint32x2_t([value; 2])
+    }
+
+    /// Keeps the low 32 bits of each unsigned doubleword lane.
+    #[target_feature(enable = "neon")]
+    pub fn vmovn_u64(value: uint64x2_t) -> uint32x2_t {
+        uint32x2_t([value.0[0] as u32, value.0[1] as u32])
+    }
+
+    /// Multiplies two unsigned words per vector and adds their widened products.
+    #[target_feature(enable = "neon")]
+    pub fn vmlal_u32(acc: uint64x2_t, lhs: uint32x2_t, rhs: uint32x2_t) -> uint64x2_t {
+        uint64x2_t([
+            acc.0[0].wrapping_add(lhs.0[0] as u64 * rhs.0[0] as u64),
+            acc.0[1].wrapping_add(lhs.0[1] as u64 * rhs.0[1] as u64),
+        ])
+    }
+
+    /// Multiplies the upper unsigned word lanes and adds their widened products.
+    #[target_feature(enable = "neon")]
+    pub fn vmlal_high_u32(acc: uint64x2_t, lhs: uint32x4_t, rhs: uint32x4_t) -> uint64x2_t {
+        vmlal_u32(acc, uint32x2_t([lhs.0[2], lhs.0[3]]), uint32x2_t([rhs.0[2], rhs.0[3]]))
     }
 
     /// Subtracts corresponding signed lanes modulo 2^32.
@@ -843,23 +940,28 @@ pub mod aarch64 {
         unsafe { *(&a as *const uint8x16_t as *const uint32x4_t) }
     }
 
-    macro_rules! reinterpret128 {
+    macro_rules! neon_reinterpret {
         ($name:ident, $from:ty, $to:ty) => {
-            /// Preserves the vector's sixteen bytes with a different lane width.
-            #[target_feature(enable = "neon")]
+            neon_reinterpret!($name, $from, $to, "neon");
+        };
+        ($name:ident, $from:ty, $to:ty, $features:literal) => {
+            /// Reinterprets the value's bits as a different NEON type.
+            #[target_feature(enable = $features)]
             pub fn $name(value: $from) -> $to {
-                // SAFETY: both vectors have the same size and alignment, and
-                // every destination lane bit pattern is valid.
+                // SAFETY: both types have the same size and every destination
+                // bit pattern is valid.
                 unsafe { crate::mem::transmute(value) }
             }
         };
     }
-    reinterpret128!(vreinterpretq_u32_u64, uint64x2_t, uint32x4_t);
-    reinterpret128!(vreinterpretq_u64_u32, uint32x4_t, uint64x2_t);
-    reinterpret128!(vreinterpretq_u8_u32, uint32x4_t, uint8x16_t);
-    reinterpret128!(vreinterpretq_u32_u16, uint16x8_t, uint32x4_t);
-    reinterpret128!(vreinterpretq_u8_u16, uint16x8_t, uint8x16_t);
-    reinterpret128!(vreinterpretq_u16_u32, uint32x4_t, uint16x8_t);
+    neon_reinterpret!(vreinterpretq_u32_u64, uint64x2_t, uint32x4_t);
+    neon_reinterpret!(vreinterpretq_u64_u32, uint32x4_t, uint64x2_t);
+    neon_reinterpret!(vreinterpretq_u8_u32, uint32x4_t, uint8x16_t);
+    neon_reinterpret!(vreinterpretq_u32_u16, uint16x8_t, uint32x4_t);
+    neon_reinterpret!(vreinterpretq_u8_u16, uint16x8_t, uint8x16_t);
+    neon_reinterpret!(vreinterpretq_u16_u32, uint32x4_t, uint16x8_t);
+    neon_reinterpret!(vreinterpretq_s32_s16, int16x8_t, int32x4_t);
+    neon_reinterpret!(vreinterpretq_u64_s64, int64x2_t, uint64x2_t);
 
     /// Reverses halfword lanes within each word.
     #[target_feature(enable = "neon")]
@@ -1015,6 +1117,7 @@ pub mod aarch64 {
     #[rustc_legacy_const_generics(2)]
     #[target_feature(enable = "neon")]
     pub fn vextq_u8<const N: i32>(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+        const { assert!(N >= 0 && N < 16); }
         let mut lanes = [0; 16];
         let mut i = 0;
         while i < 16 {
@@ -1029,6 +1132,7 @@ pub mod aarch64 {
     #[rustc_legacy_const_generics(2)]
     #[target_feature(enable = "neon")]
     pub fn vextq_u32<const N: i32>(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        const { assert!(N >= 0 && N < 4); }
         let mut lanes = [0; 4];
         let mut i = 0;
         while i < 4 {
@@ -1047,6 +1151,82 @@ pub mod aarch64 {
         // including when this wrapper is reified as a function pointer.
         let first = __neon_vgetq_lane_u64::<N>(a);
         uint64x2_t([first, if N == 0 { a.0[1] } else { b.0[0] }])
+    }
+
+    enum Sha1Round {
+        Choose,
+        Parity,
+        Majority,
+    }
+
+    fn sha1_rounds(
+        state: uint32x4_t,
+        mut e: u32,
+        words: uint32x4_t,
+        round: Sha1Round,
+    ) -> uint32x4_t {
+        let [mut a, mut b, mut c, mut d] = state.0;
+        for word in words.0 {
+            let select = match round {
+                Sha1Round::Choose => (b & c) | (!b & d),
+                Sha1Round::Parity => b ^ c ^ d,
+                Sha1Round::Majority => (b & c) | (b & d) | (c & d),
+            };
+            let next = a.rotate_left(5).wrapping_add(select).wrapping_add(e).wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_right(2);
+            b = a;
+            a = next;
+        }
+        uint32x4_t([a, b, c, d])
+    }
+
+    /// Produces the next SHA-1 e value after four rounds.
+    #[target_feature(enable = "sha2")]
+    pub fn vsha1h_u32(value: u32) -> u32 {
+        value.rotate_right(2)
+    }
+
+    /// Runs four SHA-1 rounds using the choose function.
+    #[target_feature(enable = "sha2")]
+    pub fn vsha1cq_u32(state: uint32x4_t, e: u32, words: uint32x4_t) -> uint32x4_t {
+        sha1_rounds(state, e, words, Sha1Round::Choose)
+    }
+
+    /// Runs four SHA-1 rounds using the parity function.
+    #[target_feature(enable = "sha2")]
+    pub fn vsha1pq_u32(state: uint32x4_t, e: u32, words: uint32x4_t) -> uint32x4_t {
+        sha1_rounds(state, e, words, Sha1Round::Parity)
+    }
+
+    /// Runs four SHA-1 rounds using the majority function.
+    #[target_feature(enable = "sha2")]
+    pub fn vsha1mq_u32(state: uint32x4_t, e: u32, words: uint32x4_t) -> uint32x4_t {
+        sha1_rounds(state, e, words, Sha1Round::Majority)
+    }
+
+    /// Combines the first three vectors of SHA-1 message words.
+    #[target_feature(enable = "sha2")]
+    pub fn vsha1su0q_u32(a: uint32x4_t, b: uint32x4_t, c: uint32x4_t) -> uint32x4_t {
+        uint32x4_t([
+            a.0[0] ^ a.0[2] ^ c.0[0],
+            a.0[1] ^ a.0[3] ^ c.0[1],
+            a.0[2] ^ b.0[0] ^ c.0[2],
+            a.0[3] ^ b.0[1] ^ c.0[3],
+        ])
+    }
+
+    /// Combines the last vector and rotates the next four message words.
+    #[target_feature(enable = "sha2")]
+    pub fn vsha1su1q_u32(partial: uint32x4_t, last: uint32x4_t) -> uint32x4_t {
+        let first = (partial.0[0] ^ last.0[1]).rotate_left(1);
+        uint32x4_t([
+            first,
+            (partial.0[1] ^ last.0[2]).rotate_left(1),
+            (partial.0[2] ^ last.0[3]).rotate_left(1),
+            (partial.0[3] ^ first).rotate_left(1),
+        ])
     }
 
     // These scalar implementations preserve the Arm SHA instruction results,
@@ -1230,6 +1410,12 @@ pub mod aarch64 {
     #[derive(Clone, Copy)]
     pub struct uint64x1_t(pub(crate) [u64; 1]);
 
+    /// Combines the low and high unsigned doubleword lanes.
+    #[target_feature(enable = "neon")]
+    pub fn vcombine_u64(low: uint64x1_t, high: uint64x1_t) -> uint64x2_t {
+        uint64x2_t([low.0[0], high.0[0]])
+    }
+
     /// Reads eight bytes without an alignment requirement.
     pub unsafe fn vld1_u8(ptr: *const u8) -> uint8x8_t {
         unsafe { __neon_vld1_u8(ptr) }
@@ -1307,7 +1493,7 @@ pub mod aarch64 {
     /// Two consecutive sixteen-byte vectors.
     #[allow(non_camel_case_types)]
     #[repr(C)]
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     pub struct uint8x16x2_t(pub uint8x16_t, pub uint8x16_t);
 
     /// Reads thirty-two readable bytes without an alignment requirement.
@@ -1405,65 +1591,58 @@ pub mod aarch64 {
         loop {}
     }
 
-    impl crate::fmt::Debug for uint8x16_t {
-        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-            let mut tuple = f.debug_tuple("uint8x16_t");
-            let mut i = 0;
-            while i < 16 {
-                tuple.field(&self.0[i]);
-                i += 1;
+    macro_rules! debug_lanes {
+        ($vector:ident $(, $half:ident)?) => {
+            impl crate::fmt::Debug for $vector {
+                fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+                    let mut tuple = f.debug_tuple(stringify!($vector));
+                    for value in &self.0 {
+                        debug_lanes!(@field tuple, value $(, $half)?);
+                    }
+                    tuple.finish()
+                }
             }
-            tuple.finish()
+        };
+        (@field $tuple:ident, $value:ident) => { $tuple.field($value) };
+        (@field $tuple:ident, $value:ident, $half:ident) => { $tuple.field(&$half(*$value)) };
+    }
+
+    struct HalfLane(u16);
+
+    impl crate::fmt::Debug for HalfLane {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            crate::float::debug_f16(self.0, f)
         }
     }
 
-    impl crate::fmt::Debug for uint16x8_t {
-        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-            let mut tuple = f.debug_tuple("uint16x8_t");
-            let mut i = 0;
-            while i < 8 {
-                tuple.field(&self.0[i]);
-                i += 1;
-            }
-            tuple.finish()
-        }
-    }
-
-    impl crate::fmt::Debug for uint64x2_t {
-        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-            let mut tuple = f.debug_tuple("uint64x2_t");
-            let mut i = 0;
-            while i < 2 {
-                tuple.field(&self.0[i]);
-                i += 1;
-            }
-            tuple.finish()
-        }
-    }
-
-    impl crate::fmt::Debug for uint8x8_t {
-        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-            let mut tuple = f.debug_tuple("uint8x8_t");
-            let mut i = 0;
-            while i < 8 {
-                tuple.field(&self.0[i]);
-                i += 1;
-            }
-            tuple.finish()
-        }
-    }
-
-    impl crate::fmt::Debug for uint64x1_t {
-        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-            let mut tuple = f.debug_tuple("uint64x1_t");
-            let mut i = 0;
-            while i < 1 {
-                tuple.field(&self.0[i]);
-                i += 1;
-            }
-            tuple.finish()
-        }
-    }
+    debug_lanes!(float16x4_t, HalfLane);
+    debug_lanes!(float16x8_t, HalfLane);
+    debug_lanes!(float32x2_t);
+    debug_lanes!(float32x4_t);
+    debug_lanes!(float64x1_t);
+    debug_lanes!(float64x2_t);
+    debug_lanes!(int16x4_t);
+    debug_lanes!(int64x1_t);
+    debug_lanes!(int64x2_t);
+    debug_lanes!(poly8x8_t);
+    debug_lanes!(poly8x16_t);
+    debug_lanes!(poly16x4_t);
+    debug_lanes!(poly16x8_t);
+    debug_lanes!(poly64x1_t);
+    debug_lanes!(poly64x2_t);
+    debug_lanes!(int8x16_t);
+    debug_lanes!(int16x8_t);
+    debug_lanes!(int32x2_t);
+    debug_lanes!(int32x4_t);
+    debug_lanes!(uint16x4_t);
+    debug_lanes!(uint32x2_t);
+    debug_lanes!(uint8x16_t);
+    debug_lanes!(uint16x8_t);
+    debug_lanes!(uint64x2_t);
+    debug_lanes!(uint32x4_t);
+    debug_lanes!(uint8x8_t);
+    debug_lanes!(int8x8_t);
+    debug_lanes!(uint64x1_t);
 
     // Public wrappers remain callable when reified as unsafe function pointers.
     #[rustc_intrinsic]
@@ -1541,6 +1720,85 @@ pub mod aarch64 {
     unsigned_lanes!(uint16x8_t, u16, 8, vdupq_n_u16, vcgtq_u16, vceqq_u16, vandq_u16, vsubq_u16, vaddvq_u16);
     unsigned_lanes!(uint32x4_t, u32, 4, vdupq_n_u32, vcgtq_u32, vceqq_u32, vandq_u32, vsubq_u32, vaddvq_u32);
     unsigned_lanes!(uint64x2_t, u64, 2, vdupq_n_u64, vcgtq_u64, vceqq_u64, vandq_u64, vsubq_u64, vaddvq_u64);
+
+    macro_rules! signed_vector_binary {
+        ($name:ident, $vector:ident, $count:expr, $left:ident, $right:ident, $value:expr) => {
+            #[target_feature(enable = "neon")]
+            pub fn $name(a: $vector, b: $vector) -> $vector {
+                let mut lanes = a.0;
+                for i in 0..$count {
+                    let $left = lanes[i];
+                    let $right = b.0[i];
+                    lanes[i] = $value;
+                }
+                $vector(lanes)
+            }
+        };
+    }
+    signed_vector_binary!(vaddq_s8, int8x16_t, 16, a, b, a.wrapping_add(b));
+    signed_vector_binary!(vsubq_s8, int8x16_t, 16, a, b, a.wrapping_sub(b));
+    signed_vector_binary!(vaddq_s64, int64x2_t, 2, a, b, a.wrapping_add(b));
+    signed_vector_binary!(vsubq_s64, int64x2_t, 2, a, b, a.wrapping_sub(b));
+    signed_vector_binary!(vandq_s8, int8x16_t, 16, a, b, a & b);
+    signed_vector_binary!(vandq_s16, int16x8_t, 8, a, b, a & b);
+    signed_vector_binary!(vandq_s32, int32x4_t, 4, a, b, a & b);
+    signed_vector_binary!(vandq_s64, int64x2_t, 2, a, b, a & b);
+    signed_vector_binary!(vorrq_s8, int8x16_t, 16, a, b, a | b);
+    signed_vector_binary!(vorrq_s16, int16x8_t, 8, a, b, a | b);
+    signed_vector_binary!(vorrq_s64, int64x2_t, 2, a, b, a | b);
+    signed_vector_binary!(veorq_s8, int8x16_t, 16, a, b, a ^ b);
+    signed_vector_binary!(veorq_s16, int16x8_t, 8, a, b, a ^ b);
+    signed_vector_binary!(veorq_s32, int32x4_t, 4, a, b, a ^ b);
+    signed_vector_binary!(veorq_s64, int64x2_t, 2, a, b, a ^ b);
+
+    macro_rules! signed_vector_select {
+        ($name:ident, $mask:ident, $vector:ident, $lane:ty, $count:expr) => {
+            /// Selects each bit from a when the mask bit is one, and from b otherwise.
+            #[target_feature(enable = "neon")]
+            pub fn $name(mask: $mask, a: $vector, b: $vector) -> $vector {
+                let mut lanes = a.0;
+                for i in 0..$count {
+                    let mask = mask.0[i] as $lane;
+                    lanes[i] = (mask & lanes[i]) | (!mask & b.0[i]);
+                }
+                $vector(lanes)
+            }
+        };
+    }
+    signed_vector_select!(vbslq_s8, uint8x16_t, int8x16_t, i8, 16);
+    signed_vector_select!(vbslq_s16, uint16x8_t, int16x8_t, i16, 8);
+    signed_vector_select!(vbslq_s32, uint32x4_t, int32x4_t, i32, 4);
+    signed_vector_select!(vbslq_s64, uint64x2_t, int64x2_t, i64, 2);
+
+    /// Compares each lane for equality and returns the corresponding mask.
+    #[target_feature(enable = "neon")]
+    pub fn vceqq_s64(a: int64x2_t, b: int64x2_t) -> uint64x2_t {
+        vceqq_u64(vreinterpretq_u64_s64(a), vreinterpretq_u64_s64(b))
+    }
+
+    /// Adds the halfword lanes with wrapping arithmetic.
+    #[target_feature(enable = "neon")]
+    pub fn vaddvq_s16(value: int16x8_t) -> i16 {
+        let mut total = 0i16;
+        for lane in value.0 {
+            total = total.wrapping_add(lane);
+        }
+        total
+    }
+
+    /// Interleaves the even and odd halfword lanes into separate vectors.
+    #[target_feature(enable = "neon")]
+    pub fn vtrnq_s16(a: int16x8_t, b: int16x8_t) -> int16x8x2_t {
+        let mut even = [0; 8];
+        let mut odd = [0; 8];
+        for i in 0..4 {
+            even[2 * i] = a.0[2 * i];
+            even[2 * i + 1] = b.0[2 * i];
+            odd[2 * i] = a.0[2 * i + 1];
+            odd[2 * i + 1] = b.0[2 * i + 1];
+        }
+        int16x8x2_t(int16x8_t(even), int16x8_t(odd))
+    }
 
     /// Reads four halfwords without requiring pointer alignment.
     ///
@@ -1635,9 +1893,10 @@ pub mod aarch64 {
     // Keep the instruction and operand types visible at each definition. The
     // compiler handles the vector register moves at the Rust call boundary.
     macro_rules! neon_unary {
-        ($name:ident, $input:ty, $output:ty, $instruction:literal) => {
+        ($name:ident, $input:ty, $output:ty, $instruction:literal $(, $feature:literal)?) => {
             #[inline]
             #[target_feature(enable = "neon")]
+            $(#[target_feature(enable = $feature)])?
             pub fn $name(value: $input) -> $output {
                 let result;
                 // SAFETY: the instruction uses only the given SIMD registers.
@@ -1651,9 +1910,10 @@ pub mod aarch64 {
     }
 
     macro_rules! neon_binary {
-        ($name:ident, $left:ty, $right:ty, $output:ty, $instruction:literal) => {
+        ($name:ident, $left:ty, $right:ty, $output:ty, $instruction:literal $(, $feature:literal)?) => {
             #[inline]
             #[target_feature(enable = "neon")]
+            $(#[target_feature(enable = $feature)])?
             pub fn $name(a: $left, b: $right) -> $output {
                 let result;
                 // SAFETY: the instruction reads both operands before writing
@@ -1667,6 +1927,15 @@ pub mod aarch64 {
         };
     }
 
+    neon_unary!(vrecpeq_f32, float32x4_t, float32x4_t, "frecpe {0:v}.4s, {1:v}.4s");
+    neon_binary!(vrecpsq_f32, float32x4_t, float32x4_t, float32x4_t,
+                 "frecps {0:v}.4s, {1:v}.4s, {2:v}.4s");
+    neon_unary!(vrsqrteq_f32, float32x4_t, float32x4_t, "frsqrte {0:v}.4s, {1:v}.4s");
+    neon_binary!(vrsqrtsq_f32, float32x4_t, float32x4_t, float32x4_t,
+                 "frsqrts {0:v}.4s, {1:v}.4s, {2:v}.4s");
+    neon_binary!(vcleq_u16, uint16x8_t, uint16x8_t, uint16x8_t,
+                 "cmhs {0:v}.8h, {2:v}.8h, {1:v}.8h");
+
     neon_binary!(vcgeq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
                  "cmhs {0:v}.4s, {1:v}.4s, {2:v}.4s");
     neon_binary!(vcleq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
@@ -1678,27 +1947,39 @@ pub mod aarch64 {
     neon_binary!(vuzp2q_u32, uint32x4_t, uint32x4_t, uint32x4_t,
                  "uzp2 {0:v}.4s, {1:v}.4s, {2:v}.4s");
 
-    macro_rules! vector_pair {
-        ($pair:ident, $vector:ty) => {
-            /// Two consecutive vectors.
-            #[allow(non_camel_case_types)]
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            pub struct $pair(pub $vector, pub $vector);
-        };
-    }
+    neon_tuple!(int16x8x2_t, int16x8_t, int16x8_t);
+    neon_tuple!(int32x4x2_t, int32x4_t, int32x4_t);
+    neon_tuple!(uint16x8x2_t, uint16x8_t, uint16x8_t);
+    neon_tuple!(uint32x4x2_t, uint32x4_t, uint32x4_t);
 
-    vector_pair!(int16x8x2_t, int16x8_t);
-    vector_pair!(int32x4x2_t, int32x4_t);
-    vector_pair!(uint16x8x2_t, uint16x8_t);
-    vector_pair!(uint32x4x2_t, uint32x4_t);
-
+    mod neon_arithmetic;
+    mod neon_convert;
+    mod neon_extended;
     mod neon_f32;
     mod neon_f64;
     mod neon_integer;
     mod neon_lanes;
+    mod neon_memory;
+    mod neon_multiply;
+    mod neon_reductions;
+    mod neon_reinterpret;
+    mod neon_shift;
+    mod neon_table;
+    mod neon_variable;
+    mod neon_widen;
+    pub use self::neon_arithmetic::*;
+    pub use self::neon_convert::*;
+    pub use self::neon_extended::*;
     pub use self::neon_f32::*;
     pub use self::neon_f64::*;
     pub use self::neon_integer::*;
     pub use self::neon_lanes::*;
+    pub use self::neon_memory::*;
+    pub use self::neon_multiply::*;
+    pub use self::neon_reductions::*;
+    pub use self::neon_reinterpret::*;
+    pub use self::neon_shift::*;
+    pub use self::neon_table::*;
+    pub use self::neon_variable::*;
+    pub use self::neon_widen::*;
 }

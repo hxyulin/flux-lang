@@ -19,7 +19,7 @@ mod range;
 mod try_trait;
 
 pub use deref::{Deref, DerefMut};
-pub use function::{Fn, FnMut, FnOnce};
+pub use function::{AsyncFn, AsyncFnMut, AsyncFnOnce, Fn, FnMut, FnOnce};
 pub use index::{Index, IndexMut};
 pub use range::{
     Bound, Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive,

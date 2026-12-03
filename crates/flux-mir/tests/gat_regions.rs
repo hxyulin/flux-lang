@@ -19,6 +19,31 @@ fn associated_family_regions_match_rustc() {
             true,
         ),
         (
+            "gat_alias_owner_default_projection",
+            include_str!("../../../tests/run/gat_alias_owner_default_projection.rs"),
+            true,
+        ),
+        (
+            "default_projection_does_not_extend_local_borrow",
+            r#"
+trait Kind { type Out; }
+trait Lend<T: Kind, C = <T as Kind>::Out> {
+    type Ref<'a> where Self: 'a;
+    fn get(&self) -> Self::Ref<'_>;
+}
+impl Kind for u32 { type Out = u8; }
+impl Lend<u32> for u32 {
+    type Ref<'a> = &'a u32;
+    fn get(&self) -> Self::Ref<'_> {
+        let local = *self + 1;
+        &local
+    }
+}
+fn main() {}
+"#,
+            false,
+        ),
+        (
             "generic_escape",
             "trait L{type Ref<'a> where Self:'a;fn get<'a>(&'a self)->Self::Ref<'a>;}fn bad<T:L>(x:&T)->T::Ref<'static>{x.get()}fn main(){}",
             false,

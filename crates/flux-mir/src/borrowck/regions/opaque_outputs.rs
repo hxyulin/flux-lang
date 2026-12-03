@@ -1,6 +1,112 @@
 //! Opaque associated equalities use their original declaring bound occurrence.
 use super::*;
 
+pub(super) struct OpaqueInstantiation {
+    pub args: Vec<Ty>,
+    pub rows: Vec<Vec<Var>>,
+    pub lifetimes: Vec<Var>,
+}
+
+impl Cx<'_> {
+    pub(super) fn opaque_instantiation(
+        &self,
+        opaque: flux_ty::OpaqueTy,
+        own: &[Var],
+        value: (Ty, &[Var]),
+    ) -> Option<OpaqueInstantiation> {
+        let owner = self.sigs.regions.fns.get(opaque.function)?;
+        let decl = owner.opaques.get(opaque.index as usize)?;
+        let mut at = decl.captures.len();
+        let mut rows = Vec::with_capacity(opaque.args.len() + 1);
+        for &arg in opaque.args {
+            let count = flux_ty::regions::slots(self.items, arg);
+            rows.push(own.get(at..at + count)?.to_vec());
+            at += count;
+        }
+        if at != own.len() {
+            return None;
+        }
+        rows.push(value.1.to_vec());
+        let mut args = opaque.args.to_vec();
+        args.push(value.0);
+        let mut lifetimes = vec![STATIC; owner.names.len()];
+        for (index, &capture) in decl.captures.iter().enumerate() {
+            if let Region::Param(slot) = capture {
+                *lifetimes.get_mut(slot as usize)? = *own.get(index)?;
+            }
+        }
+        Some(OpaqueInstantiation {
+            args,
+            rows,
+            lifetimes,
+        })
+    }
+
+    pub(super) fn opaque_projection_root<'r>(
+        &self,
+        mut ty: Ty,
+        mut row: &'r [Var],
+    ) -> Option<(flux_ty::OpaqueTy, &'r [Var])> {
+        if !matches!(ty.kind(), TyKind::Alias(_)) {
+            return None;
+        }
+        while let TyKind::Alias(alias) = ty.kind() {
+            ty = alias.self_ty();
+            let start = alias.owner_lifetimes as usize;
+            row = row.get(start..start + flux_ty::regions::slots(self.items, ty))?;
+        }
+        let TyKind::Opaque(opaque) = ty.kind() else {
+            return None;
+        };
+        Some((opaque, row))
+    }
+
+    pub(super) fn opaque_projection_outlives(&self, ty: Ty, row: &[Var]) -> Option<Vec<Var>> {
+        let (opaque, own) = self.opaque_projection_root(ty, row)?;
+        let owner = self.sigs.regions.fns.get(opaque.function)?;
+        let decl = owner.opaques.get(opaque.index as usize)?;
+        if decl.projection_bounds.is_empty() || !self.opaque_bound_metadata(opaque) {
+            return None;
+        }
+        let instance = self.opaque_instantiation(opaque, own, (Ty::opaque(opaque), own))?;
+        let map = |region| match region {
+            Region::Static => Some(STATIC),
+            Region::Param(i) => instance.lifetimes.get(i as usize).copied(),
+            Region::Late(_) | Region::Erased => None,
+        };
+        let mut sources = Vec::new();
+        for bound in &decl.projection_bounds {
+            if bound.ty.subst(&instance.args) != ty {
+                continue;
+            }
+            let mut inputs = Vec::new();
+            flux_ty::regions::instantiate(
+                self.items,
+                bound.ty,
+                &bound.regions,
+                &mut { map },
+                &|index| {
+                    instance
+                        .rows
+                        .get(index as usize)
+                        .into_iter()
+                        .flat_map(|row| row.iter().copied())
+                        .map(Some)
+                        .collect()
+                },
+                &mut inputs,
+            );
+            if let Some(inputs) = inputs.into_iter().collect::<Option<Vec<_>>>()
+                && self.projection_inputs_equal(&inputs, row)
+                && let Some(target) = map(bound.target)
+            {
+                sources.push(target);
+            }
+        }
+        Some(sources)
+    }
+}
+
 struct OutputDomain {
     owner: Vec<Var>,
     inputs: Vec<Vec<Var>>,
@@ -9,6 +115,47 @@ struct OutputDomain {
 }
 
 impl Cx<'_> {
+    pub(super) fn opaque_inherited_output(
+        &mut self,
+        alias: AliasTy,
+        inputs: &[Vec<Var>],
+    ) -> Option<Vec<Var>> {
+        if alias.owner_lifetimes != 0
+            || alias.family_lifetimes != 0
+            || !alias.family_args.is_empty()
+        {
+            return None;
+        }
+        let ([ty], [own]) = (alias.args, inputs) else {
+            return None;
+        };
+        let TyKind::Opaque(opaque) = ty.kind() else {
+            return None;
+        };
+        let expected = self.normalize(Ty::alias(alias));
+        if expected == Ty::alias(alias) || expected.has_error() || self.family_depth >= 16 {
+            return None;
+        }
+        self.family_depth += 1;
+        let result = self
+            .opaque_bound_goals(opaque, own)
+            .and_then(|goals| self.inherited_projection_from_goals(alias, expected, &goals));
+        self.family_depth -= 1;
+        result
+    }
+
+    pub(super) fn opaque_declares_equality(&self, alias: AliasTy) -> Option<flux_ty::OpaqueTy> {
+        let TyKind::Opaque(opaque) = alias.args.first()?.kind() else {
+            return None;
+        };
+        let sig = self.sigs.opaques.get(opaque.function)?.get(opaque.index as usize)?;
+        let args = flux_solve::traits::opaque_args(opaque);
+        sig.projections
+            .iter()
+            .any(|projection| projection.subst(&args).alias == alias)
+            .then_some(opaque)
+    }
+
     pub(super) fn opaque_equality_output(
         &mut self,
         opaque: flux_ty::OpaqueTy,
@@ -55,7 +202,7 @@ impl Cx<'_> {
         // cannot select between Read<'a>::Out and Read<'b>::Out.
         let mut origins = Vec::new();
         for (bound_index, &origin) in sig.bound_origins.iter().enumerate() {
-            let bound = written.bounds.get(origin as usize)?;
+            let bound = &written.predicates.get(origin as usize)?.bound;
             let last = bound.path.segments.len().saturating_sub(1);
             for binding in bound
                 .path
@@ -90,7 +237,7 @@ impl Cx<'_> {
             let owners = (|| {
                 let original = self.impl_region_goal_with_inputs(
                     bound.predicate,
-                    &[],
+                    &bound.subject,
                     &bound.regions,
                     &lifetimes,
                     &args,
@@ -98,6 +245,7 @@ impl Cx<'_> {
                     None,
                     false,
                     Some(&env),
+                    None,
                 )?;
                 let mut owners = Vec::new();
                 self.impl_super_goals(original, &mut owners, 0)
@@ -250,6 +398,17 @@ mod tests {
     }
     #[test]
     fn ranked_opaque_queries_close_the_original_universal_relation() {
+        let check_known = |cx: &Cx<'_>| {
+            assert_eq!(cx.known_edges.offsets.len(), cx.universal.len() + 1);
+            for (index, &(var, _)) in cx.universal.iter().enumerate() {
+                assert_eq!(cx.universal_of[&var], index as u32);
+                assert!(cx.known(0, index as u32));
+                assert!(cx.known(index as u32, index as u32));
+                if index != 0 {
+                    assert!(!cx.known(index as u32, 0));
+                }
+            }
+        };
         let (_, _, hir) =
             flux_hir::lower_text("main.rs", "fn make()->impl Fn(&u32)->u32{|v|*v}fn main(){}");
         let typed = crate::check_file(&hir);
@@ -278,19 +437,13 @@ mod tests {
         cx.prove(goal, &[vec![], vec![input]], &[], TextRange::default(), 0);
         assert!(cx.errors.is_empty(), "{:?}", cx.errors);
         assert!(cx.universal.len() > 1);
-        assert_eq!(cx.known.len(), cx.universal.len() * cx.universal.len());
-        for (index, &(var, _)) in cx.universal.iter().enumerate() {
-            assert_eq!(cx.universal_of[&var], index as u32);
-        }
+        check_known(&cx);
         let before = cx.universal.len();
         assert_eq!(
             cx.opaque_equality_output(opaque, alias, &[], &[vec![], vec![input]]),
             Some(vec![])
         );
         assert!(cx.universal.len() > before);
-        assert_eq!(cx.known.len(), cx.universal.len() * cx.universal.len());
-        for (index, &(var, _)) in cx.universal.iter().enumerate() {
-            assert_eq!(cx.universal_of[&var], index as u32);
-        }
+        check_known(&cx);
     }
 }

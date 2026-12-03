@@ -28,6 +28,31 @@ fn default_alias_regions_match_rustc() {
             false,
         ),
         (
+            "function_pointer_default",
+            "type Out<'a,T=&'a str>=Result<T,()>;fn keep(x:&str)->Out<'_>{Ok(x)}fn main(){let f:for<'a> fn(&'a str)->Out<'a>=keep;let x=String::from(\"local\");assert_eq!(f(&x),Ok(\"local\"));}",
+            true,
+        ),
+        (
+            "function_pointer_default_escape",
+            "type Out<'a,T=&'a str>=Result<T,()>;fn keep(x:&str)->Out<'_>{Ok(x)}fn bad()->&'static str{let f:for<'a> fn(&'a str)->Out<'a>=keep;let x=String::from(\"local\");f(&x).unwrap()}fn main(){}",
+            false,
+        ),
+        (
+            "associated_call_infers_struct_argument",
+            "struct Tag<T=&'static u32>(T);impl<T>Tag<T>{fn hold(f:impl FnOnce()->T)->Self{Self(f())}}fn keep<'a>(x:&'a u32)->Tag<&'a u32>{Tag::hold(||x)}fn main(){}",
+            true,
+        ),
+        (
+            "associated_call_infers_alias_argument",
+            "struct Tag<T>(T);type Alias<T=&'static u32>=Tag<T>;impl<T>Tag<T>{fn hold(f:impl FnOnce()->T)->Self{Self(f())}}fn keep<'a>(x:&'a u32)->Tag<&'a u32>{Alias::hold(||x)}fn main(){}",
+            true,
+        ),
+        (
+            "qualified_associated_call_applies_default",
+            "struct Tag<T=&'static u32>(T);impl<T>Tag<T>{fn hold(f:impl FnOnce()->T)->Self{Self(f())}}fn keep<'a>(x:&'a u32)->Tag<&'a u32>{<Tag>::hold(||x)}fn main(){}",
+            false,
+        ),
+        (
             "mutable",
             "type A<'a,T=&'a mut u32>=(T,);fn keep<'a>(x:&'a mut u32)->A<'a>{(x,)}fn main(){}",
             true,

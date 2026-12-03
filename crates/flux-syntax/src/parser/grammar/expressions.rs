@@ -144,14 +144,33 @@ pub(super) fn stmt(p: &mut Parser<'_>) {
         return;
     }
     let m = p.start();
-    let has_attrs = p.at(T![#]);
+    let mut has_attrs = p.at(T![#]);
     attributes::outer_attrs(p);
+    let captured = p.input.is_stmt_paren(p.pos);
+    if captured {
+        p.bump(T!['(']);
+        if p.eat(T![;]) {
+            p.expect(T![')']);
+            m.abandon(p);
+            return;
+        }
+        has_attrs |= p.at(T![#]);
+        attributes::outer_attrs(p);
+    }
     if p.at(T![let]) {
-        let_stmt(p, m);
+        let_stmt_with(p, m, !captured);
+        if captured {
+            p.expect(T![')']);
+        }
         return;
     }
     let m = match items::opt_item(p, m) {
-        Ok(()) => return,
+        Ok(()) => {
+            if captured {
+                p.expect(T![')']);
+            }
+            return;
+        }
         Err(m) => m,
     };
     if !p.at_ts(EXPR_FIRST) {
@@ -172,6 +191,9 @@ pub(super) fn stmt(p: &mut Parser<'_>) {
         }
         return;
     };
+    if captured {
+        p.expect(T![')']);
+    }
     if p.at_block_end() {
         if has_attrs {
             expr.extend_to(p, m);
@@ -180,15 +202,10 @@ pub(super) fn stmt(p: &mut Parser<'_>) {
         }
         return;
     }
-    if !p.eat(T![;]) && blocklike == BlockLike::NotBlock && !p.at_block_end() {
+    if !p.eat(T![;]) && !captured && blocklike == BlockLike::NotBlock && !p.at_block_end() {
         p.error("expected `;`");
     }
     m.complete(p, EXPR_STMT);
-}
-
-/// `let pattern: Type = init else { diverge };`.
-fn let_stmt(p: &mut Parser<'_>, m: Marker) {
-    let_stmt_with(p, m, true);
 }
 
 /// A `let` statement, whose `;` a statement fragment (`$s:stmt`) leaves out.
@@ -220,8 +237,17 @@ fn let_stmt_with(p: &mut Parser<'_>, m: Marker, semicolon: bool) {
     m.complete(p, LET_STMT);
 }
 
-/// A statement without its `;`, as a macro's `$s:stmt` matches.
+/// A macro's `$s:stmt` matches an empty statement or a statement without its terminator.
 pub(super) fn stmt_fragment(p: &mut Parser<'_>) {
+    if p.input.is_stmt_paren(p.pos) {
+        p.bump(T!['(']);
+        stmt_fragment(p);
+        p.expect(T![')']);
+        return;
+    }
+    if p.eat(T![;]) {
+        return;
+    }
     let m = p.start();
     attributes::outer_attrs(p);
     if p.at(T![let]) {
@@ -446,7 +472,9 @@ fn lhs(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, BlockLik
 fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
     loop {
         lhs = match p.current() {
-            T!['('] => {
+            // A forwarded expression is an operand. Its invisible delimiters
+            // cannot also supply the surrounding call's argument list.
+            T!['('] if !p.input.is_invisible_paren(p.pos) => {
                 let m = lhs.precede(p);
                 arg_list(p);
                 m.complete(p, CALL_EXPR)
@@ -477,10 +505,13 @@ fn dot_expr(p: &mut Parser<'_>, lhs: CompletedMarker) -> CompletedMarker {
             p.bump(T![await]);
             m.complete(p, AWAIT_EXPR)
         }
-        IDENT if p.nth(1) == T!['('] || p.nth_at(1, T![::]) => {
+        IDENT
+            if p.nth(1) == T!['('] && !p.input.is_invisible_paren(p.pos + 1)
+                || p.nth_at(1, T![::]) =>
+        {
             name_ref(p);
             paths::opt_turbofish(p);
-            if p.at(T!['(']) {
+            if p.at(T!['(']) && !p.input.is_invisible_paren(p.pos) {
                 arg_list(p);
             } else {
                 p.error("expected `(`");
@@ -508,6 +539,12 @@ fn arg_list(p: &mut Parser<'_>) {
 
 fn atom_expr(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, BlockLike)> {
     use BlockLike::*;
+    if p.input.is_stmt_paren(p.pos) {
+        let m = p.start();
+        p.error("expected an expression, found a statement fragment");
+        stmt_fragment(p);
+        return Some((m.complete(p, ERROR), NotBlock));
+    }
     if p.at_ts(LITERAL_FIRST) {
         let m = p.start();
         p.bump_any();

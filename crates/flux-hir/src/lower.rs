@@ -16,6 +16,7 @@ use crate::body::TypeRefId;
 use crate::body::{
     Binding, BindingId, Body, BodyLists, BodySourceMap, Expr, ExprId, Literal, LoopSource,
     MatchArm, Pat, PatId, PathGenerics, RecordTarget, Res, SegmentArgs, Stmt,
+    VariantPatternFields,
 };
 use crate::def_map::{Def, Ns, ResolveError, Resolved};
 use crate::item_tree::{GenericArgs, PathAnchor, lower_generic_args, lower_generic_path};
@@ -55,6 +56,11 @@ enum PatSite {
     Let,
     Param,
     Match,
+}
+
+enum PatternVariant {
+    Nominal(StructId, u32),
+    Projected(TypeRefId, Symbol),
 }
 
 /// A lowered body with its source map and diagnostics.
@@ -141,6 +147,7 @@ pub fn lower_body<'a>(
         item_start: data.item_range.start(),
     });
     let mut params = Vec::new();
+    let mut variadic = None;
     if let Some(list) = f.param_list() {
         if let Some(param) = list.self_param().filter(|_| data.has_self) {
             let binding = ctx.bindings.alloc(Binding {
@@ -160,6 +167,12 @@ pub fn lower_body<'a>(
         for param in list.params() {
             // Signature collection already reported malformed cfg attributes.
             if !crate::item_tree::item_enabled(param.syntax(), &mut Vec::new()) {
+                continue;
+            }
+            if param.dot3_token().is_some() {
+                if data.is_variadic {
+                    variadic = Some(param);
+                }
                 continue;
             }
             if let Some(pat @ ast::Pat::OrPat(_)) = param.pat() {
@@ -224,12 +237,48 @@ pub fn lower_body<'a>(
         Some(block) => {
             if data.is_async {
                 ctx.lower_async_function(block, &mut params)
+            } else if let Some(param) = variadic {
+                ctx.lower_variadic_function(block, param)
             } else {
                 ctx.lower_block(block)
             }
         }
         None => ctx.alloc_expr(Expr::Missing, f.syntax().text_range()),
     };
+    if data.is_naked {
+        for &param in &params {
+            let allowed = match ctx.pats[param] {
+                Pat::Wild | Pat::Missing => true,
+                Pat::Bind { binding, sub: None } => {
+                    let b = &ctx.bindings[binding];
+                    !b.mutable && b.by_ref.is_none()
+                }
+                _ => false,
+            };
+            if !allowed {
+                ctx.error(
+                    ctx.source_map.pats.get(param).copied().unwrap_or(data.sig_range),
+                    "patterns not allowed in naked function parameters",
+                );
+            }
+        }
+        let mut sole = root;
+        while let Expr::Block { stmts, tail, .. } = ctx.exprs[sole] {
+            sole = match (&ctx.lists[stmts], tail) {
+                ([], Some(expr)) => expr,
+                ([Stmt::Expr { expr, .. }], None) => *expr,
+                _ => break,
+            };
+        }
+        if !matches!(&ctx.exprs[sole], Expr::InlineAsm(asm) if asm.options.naked)
+            && !matches!(ctx.exprs[sole], Expr::Missing)
+        {
+            ctx.error(
+                f.body().map_or(data.item_range, |body| body.syntax().text_range()),
+                "naked function bodies must contain a single `naked_asm!` invocation",
+            );
+        }
+    }
     ctx.finish(params, root)
 }
 
@@ -400,6 +449,46 @@ fn derived_body(
                 all.unwrap_or_else(|| ctx.alloc_expr(Expr::Literal(Literal::Bool(true)), whole));
             (Vec::new(), Some(tail))
         }
+        Derive::Eq if s.is_union => {
+            // Prove the field bounds without reading an inactive field.
+            let stmts = s
+                .fields
+                .iter()
+                .map(|field| {
+                    let at = field.def_range;
+                    let ty = ctx.alloc_type(TypeRef::Path(Path {
+                        edition: None,
+                        bare_trait_object: None,
+                        anchor: PathAnchor::DefinitionCrate(crate::CrateId(0)),
+                        qself: None,
+                        segments: ["cmp", "AssertParamIsEq"].map(Symbol::intern).into(),
+                        ranges: Box::default(),
+                        anchor_ranges: Box::default(),
+                        args: Box::new([
+                            None,
+                            Some(crate::GenericArgs {
+                                range: at,
+                                types: Box::new([field.ty.clone()]),
+                                ranges: Box::new([at]),
+                                bounds: Box::default(),
+                                lifetimes: Box::default(),
+                                bindings: Box::default(),
+                                parenthesized: false,
+                                bound_lifetimes: Box::default(),
+                            }),
+                        ]),
+                    }));
+                    ctx.source_map.types.insert(ty, at);
+                    Stmt::Let {
+                        pat: ctx.alloc_pat(Pat::Wild, at),
+                        ty: Some(ty),
+                        init: None,
+                        else_branch: None,
+                    }
+                })
+                .collect();
+            (stmts, None)
+        }
         Derive::Eq => {
             let stmts = s
                 .fields
@@ -419,7 +508,7 @@ fn derived_body(
             // `{ assert_param_is_clone(&self.a); ..; *self }`
             let res = assert_param_is_clone(items, data.loc.module);
             let mut stmts = Vec::new();
-            // Integer union fields are validated separately. Never borrow inactive fields.
+            // Copy the union as a whole so no inactive field is borrowed.
             for f in s.fields.iter().filter(|_| !s.is_union) {
                 let at = f.def_range;
                 let place = field_of(&mut ctx, bindings[0], f);
@@ -2003,6 +2092,8 @@ struct Ctx<'a> {
     block_modules: ArenaMap<Expr, ModuleId>,
     /// [`Body::const_blocks`].
     const_blocks: ArenaMap<Expr, ()>,
+    move_captures: ArenaMap<Binding, ()>,
+    async_closure_bodies: ArenaMap<Expr, bool>,
     items: &'a ItemTree,
     owner: Option<Owner>,
     /// Lowering a function in an `impl` block, where `Self` means its
@@ -2123,6 +2214,8 @@ impl<'a> Ctx<'a> {
             place: None,
             block_modules: ArenaMap::new(),
             const_blocks: ArenaMap::new(),
+            move_captures: ArenaMap::new(),
+            async_closure_bodies: ArenaMap::new(),
             items,
             owner,
             module,
@@ -2200,6 +2293,8 @@ impl<'a> Ctx<'a> {
                 root,
                 block_modules: self.block_modules,
                 const_blocks: self.const_blocks,
+                move_captures: self.move_captures,
+                async_closure_bodies: self.async_closure_bodies,
             },
             source_map: self.source_map,
             diagnostics: self.diagnostics,
@@ -2305,16 +2400,9 @@ impl<'a> Ctx<'a> {
     /// The file the body is written in, not an expansion's.
     fn real_file(&self) -> FileId {
         self.expansion_file
+            .or(self.place.map(|place| place.file))
             .map(|file| self.items.real_file(file))
-            .unwrap_or_else(|| {
-                self.place.map_or(FileId::UNKNOWN, |p| {
-                    self.items
-                        .expansion_files
-                        .get(&p.file)
-                        .copied()
-                        .unwrap_or(p.file)
-                })
-            })
+            .unwrap_or(FileId::UNKNOWN)
     }
 
     /// Expands the macro call `node` as `fragment`, reporting why not if
@@ -2536,6 +2624,12 @@ impl<'a> Ctx<'a> {
                 self.alloc_expr(Expr::Missing, range)
             }
         } else if let Some(asm) = asm {
+            if asm.options.naked
+                && !self.place.and_then(|p| p.function)
+                    .is_some_and(|f| self.items.functions[f].is_naked)
+            {
+                self.error(range, "`naked_asm!` can only be used in naked functions");
+            }
             if let Some(ast::Expr::TupleExpr(tuple)) = expr {
                 let mut fields = tuple.fields();
                 let mut outputs = Vec::new();
@@ -2655,7 +2749,9 @@ impl<'a> Ctx<'a> {
             && !semicolon
             && m.token_tree()
                 .is_some_and(|tt| tt.l_curly_token().is_none());
-        let tail = self.lower_stmts(root.syntax(), root.tail_expr());
+        // A macro invoked as a statement can forward a final macro that
+        // emits items, even if that inner call has no semicolon.
+        let tail = self.lower_stmts(root.syntax(), root.tail_expr(), self.macro_tail_is_expr);
         self.macro_tail_is_expr = outer_tail;
         self.leave_expansion(expansion);
         match tail {
@@ -2939,8 +3035,12 @@ impl<'a> Ctx<'a> {
                     );
                 }
                 if bin.op_kind() == Some(BinaryOp::Assign(None))
-                    && let Some(lhs @ (ast::Expr::TupleExpr(_) | ast::Expr::ArrayExpr(_))) =
-                        bin.lhs().map(crate::item_tree::const_expr_root)
+                    && let Some(
+                        lhs @ (ast::Expr::TupleExpr(_)
+                        | ast::Expr::ArrayExpr(_)
+                        | ast::Expr::CallExpr(_)
+                        | ast::Expr::RecordExpr(_)),
+                    ) = bin.lhs().map(crate::item_tree::const_expr_root)
                 {
                     return self.lower_destructuring_assignment(lhs, bin.rhs(), range);
                 }
@@ -3142,13 +3242,40 @@ impl<'a> Ctx<'a> {
     }
 
     /// Evaluate and destructure the complete RHS before evaluating assignees.
-    /// The annotation forces a tuple or array value before pattern binding.
+    /// Tuple and array annotations fix the value's shape before pattern binding.
     fn lower_destructuring_assignment(
         &mut self,
         lhs: ast::Expr<'_>,
         rhs: Option<ast::Expr<'_>>,
         range: TextRange,
     ) -> ExprId {
+        fn bind_place(
+            ctx: &mut Ctx<'_>,
+            lhs: ExprId,
+            range: TextRange,
+            assignments: &mut Vec<Stmt>,
+        ) -> PatId {
+            let binding = ctx.bindings.alloc(Binding {
+                name: Symbol::intern("__assignment_value"),
+                mutable: false,
+                by_ref: None,
+            });
+            let rhs = ctx.alloc_expr(Expr::Path(Res::Local(binding)), range);
+            let expr = ctx.alloc_expr(
+                Expr::Binary {
+                    op: BinaryOp::Assign(None),
+                    lhs,
+                    rhs,
+                },
+                range,
+            );
+            assignments.push(Stmt::Expr {
+                expr,
+                has_semicolon: true,
+            });
+            ctx.alloc_pat(Pat::Bind { binding, sub: None }, range)
+        }
+
         fn pattern(
             ctx: &mut Ctx<'_>,
             expr: ast::Expr<'_>,
@@ -3218,6 +3345,117 @@ impl<'a> Ctx<'a> {
                     ctx.error(range, "invalid left-hand side of assignment");
                     (ctx.alloc_pat(Pat::Missing, range), TypeRef::Infer)
                 }
+                ast::Expr::CallExpr(call) => {
+                    let path = match call.expr() {
+                        Some(ast::Expr::PathExpr(path)) => path.path(),
+                        _ => None,
+                    };
+                    let target = path.and_then(|path| ctx.resolve_struct(Some(path), range, false));
+                    let Some((strukt, variant, written)) = target else {
+                        ctx.error(range, "invalid left-hand side of assignment");
+                        return (ctx.alloc_pat(Pat::Missing, range), TypeRef::Infer);
+                    };
+                    let data = ctx.items.structs[strukt].variant(variant);
+                    if data.kind != StructKind::Tuple
+                        || ctx
+                            .items
+                            .externally_non_exhaustive_variant(strukt, variant, ctx.module)
+                    {
+                        ctx.error(range, "expected tuple struct or tuple variant");
+                        return (ctx.alloc_pat(Pat::Missing, range), TypeRef::Infer);
+                    }
+                    ctx.check_constructor_privacy(strukt, path, range);
+                    let mut fields = Vec::new();
+                    let mut rest = None;
+                    for field in call.arg_list().into_iter().flat_map(|args| args.args()) {
+                        if matches!(&field, ast::Expr::RangeExpr(dots)
+                            if dots.op_kind() == Some(ast::RangeOp::Exclusive)
+                                && dots.start().is_none() && dots.end().is_none())
+                        {
+                            if rest.replace(fields.len() as u32).is_some() {
+                                ctx.error(
+                                    field.syntax().text_range(),
+                                    "`..` can only be used once per tuple struct assignment",
+                                );
+                            }
+                        } else {
+                            fields.push(pattern(ctx, field, assignments).0);
+                        }
+                    }
+                    let pats = ctx.lists.alloc(fields);
+                    let pat = ctx.alloc_pat(
+                        Pat::TupleStruct {
+                            strukt,
+                            variant,
+                            pats,
+                            rest,
+                        },
+                        range,
+                    );
+                    ctx.pat_generics(pat, &written, path, range);
+                    (pat, TypeRef::Infer)
+                }
+                ast::Expr::RecordExpr(record) => {
+                    let Some((target, path)) = ctx.resolve_pattern_variant(record.path(), true)
+                    else {
+                        return (ctx.alloc_pat(Pat::Missing, range), TypeRef::Infer);
+                    };
+                    if matches!(target, PatternVariant::Nominal(strukt, _) if ctx.items.structs[strukt].is_union)
+                    {
+                        ctx.error(range, "union patterns are not supported yet");
+                        return (ctx.alloc_pat(Pat::Missing, range), TypeRef::Infer);
+                    }
+                    let mut fields = Vec::new();
+                    let mut ranges = Vec::new();
+                    let mut rest = false;
+                    if let Some(list) = record.record_expr_field_list() {
+                        rest = list.dot2_token().is_some();
+                        if let Some(base) = list.spread() {
+                            ctx.error(base.syntax().text_range(), "invalid left-hand side of assignment");
+                        }
+                        for field in list.fields() {
+                            if !crate::item_tree::item_enabled(field.syntax(), &mut ctx.diagnostics) {
+                                continue;
+                            }
+                            check_attrs(field.attrs(), &mut ctx.diagnostics);
+                            let Some(name) = field.name_ref() else {
+                                continue;
+                            };
+                            let symbol = Symbol::intern(name.text());
+                            let at = name.syntax().text_range();
+                            let pat = if let Some(expr) = field.expr() {
+                                pattern(ctx, expr, assignments).0
+                            } else {
+                                ctx.path_ctxt = name.syntax().ctxt();
+                                let res = ctx.resolve_name(symbol, at);
+                                let lhs = ctx.alloc_expr(Expr::Path(res), at);
+                                let pat = bind_place(ctx, lhs, at, assignments);
+                                ctx.source_map.assignment_patterns.insert(pat, ());
+                                pat
+                            };
+                            fields.push((symbol, pat));
+                            ranges.push((at, field.syntax().text_range()));
+                        }
+                    }
+                    let fields = ctx.lists.alloc(fields);
+                    let pat = match target {
+                        PatternVariant::Nominal(strukt, variant) => Pat::Record {
+                            strukt,
+                            variant,
+                            fields,
+                            rest,
+                        },
+                        PatternVariant::Projected(owner, name) => Pat::ProjectedVariant {
+                            owner,
+                            name,
+                            fields: VariantPatternFields::Record { fields, rest },
+                        },
+                    };
+                    let pat = ctx.alloc_pat(pat, range);
+                    ctx.source_map.pat_fields.insert(pat, ranges);
+                    ctx.pat_generics(pat, &path, record.path(), range);
+                    (pat, TypeRef::Infer)
+                }
                 ast::Expr::UnderscoreExpr(_) => (ctx.alloc_pat(Pat::Wild, range), TypeRef::Infer),
                 ast::Expr::RangeExpr(_) => {
                     ctx.unsupported(range, "rest patterns in destructuring assignments");
@@ -3229,28 +3467,7 @@ impl<'a> Ctx<'a> {
                 },
                 place => {
                     let lhs = ctx.lower_expr(place);
-                    let binding = ctx.bindings.alloc(Binding {
-                        name: Symbol::intern("__assignment_value"),
-                        mutable: false,
-                        by_ref: None,
-                    });
-                    let rhs = ctx.alloc_expr(Expr::Path(Res::Local(binding)), range);
-                    let expr = ctx.alloc_expr(
-                        Expr::Binary {
-                            op: BinaryOp::Assign(None),
-                            lhs,
-                            rhs,
-                        },
-                        range,
-                    );
-                    assignments.push(Stmt::Expr {
-                        expr,
-                        has_semicolon: true,
-                    });
-                    (
-                        ctx.alloc_pat(Pat::Bind { binding, sub: None }, range),
-                        TypeRef::Infer,
-                    )
+                    (bind_place(ctx, lhs, range, assignments), TypeRef::Infer)
                 }
             };
             ctx.source_map.assignment_patterns.insert(pat, ());
@@ -3328,41 +3545,56 @@ impl<'a> Ctx<'a> {
         // never use the legacy convention.
         if matches!(call.expr(), Some(ast::Expr::PathExpr(_)))
             && let Expr::Path(Res::Function(function)) = self.exprs[callee]
-            && let Some(position) = self.items.functions[function].legacy_const_generic
+            && !self.items.functions[function]
+                .legacy_const_generics
+                .is_empty()
             && self
                 .generic_args
                 .get(callee)
                 .and_then(|g| g.item.as_ref())
                 .is_none()
         {
-            let mut source_args: Vec<_> = call
+            let function = &self.items.functions[function];
+            let positions = function.legacy_const_generics.clone();
+            let source_args: Vec<_> = call
                 .arg_list()
                 .into_iter()
                 .flat_map(|list| list.args())
                 .filter(|expr| crate::item_tree::item_enabled(expr.syntax(), &mut self.diagnostics))
                 .collect();
-            if source_args.len() == self.items.functions[function].params.len() + 1 {
-                let constant = source_args.remove(position as usize);
-                let value = self.lower_legacy_const_arg(constant);
-                let at = constant.syntax().text_range();
-                let ty = self.alloc_type(TypeRef::Const(value));
-                self.source_map.types.insert(ty, at);
+            let legacy = source_args.len() == function.params.len() + positions.len();
+            if legacy {
+                let mut range = source_args[positions[0] as usize].syntax().text_range();
+                let mut types = Vec::with_capacity(positions.len());
+                for &position in &positions {
+                    let constant = source_args[position as usize];
+                    let value = self.lower_legacy_const_arg(constant);
+                    let at = constant.syntax().text_range();
+                    let ty = self.alloc_type(TypeRef::Const(value));
+                    self.source_map.types.insert(ty, at);
+                    types.push(ty);
+                    range =
+                        TextRange::new(range.start().min(at.start()), range.end().max(at.end()));
+                }
                 let segment = self.source_map.exprs[callee];
                 self.generic_args.insert(
                     callee,
                     PathGenerics {
                         item: Some(SegmentArgs {
                             segment,
-                            range: at,
+                            range,
                             lifetimes: Box::new([]),
-                            types: Box::new([ty]),
+                            types: types.into_boxed_slice(),
                         }),
                         ..PathGenerics::default()
                     },
                 );
             }
             let start = self.expr_scratch.len();
-            for arg in source_args {
+            for (i, arg) in source_args.into_iter().enumerate() {
+                if legacy && positions.contains(&(i as u32)) {
+                    continue;
+                }
                 let arg = self.lower_expr(arg);
                 self.expr_scratch.push(arg);
             }
@@ -3656,7 +3888,13 @@ impl<'a> Ctx<'a> {
                     && !self
                         .self_struct()
                         .is_some_and(|id| self.items.structs[id].variant_named(name).is_some())
-                    && self.self_associated_struct(name).is_none()
+                    && (self.self_associated_struct(name).is_none()
+                        || self.owner.and_then(Owner::as_impl).is_some_and(|imp| {
+                            self.items.impls[imp]
+                                .types
+                                .iter()
+                                .any(|ty| ty.name == name && !ty.generics.lifetimes.is_empty())
+                        }))
             } else {
                 self.generics.contains(&prefix)
             };
@@ -3665,6 +3903,17 @@ impl<'a> Ctx<'a> {
                 self.source_map.types.insert(ty, range);
                 return Some(RecordTarget::Associated(ty));
             }
+        }
+        if let Ok(Resolved::Def(Def::TypeAlias(alias))) =
+            self.items.resolve(self.module, path, Ns::Types)
+            && matches!(&self.items.type_aliases[alias].ty,
+                TypeRef::Path(rhs) if rhs.qself.as_ref().is_some_and(|q| q.trait_.is_some()))
+        {
+            // The alias expands to an associated type, so selecting its
+            // struct requires the compiler's trait and type arguments.
+            let ty = self.alloc_type(TypeRef::Path(path.clone()));
+            self.source_map.types.insert(ty, range);
+            return Some(RecordTarget::Associated(ty));
         }
         self.resolve_struct_path(path, range, true)
             .map(|(strukt, variant)| RecordTarget::Nominal(strukt, variant))
@@ -3804,6 +4053,29 @@ impl<'a> Ctx<'a> {
         Some((strukt, variant, path))
     }
 
+    fn resolve_pattern_variant(
+        &mut self,
+        node: Option<ast::Path<'_>>,
+        record: bool,
+    ) -> Option<(PatternVariant, Path)> {
+        let node = node?;
+        let range = node.syntax().text_range();
+        let path = self.lower_body_path(node)?;
+        path.reject_bindings(&mut self.diagnostics);
+        if let Ok(Resolved::TypeRelative(last)) = self.items.resolve(self.module, &path, Ns::Values)
+            && last + 1 == path.segments.len()
+            && let Some(owner) = self.alias_prefix(&path, last, range)
+        {
+            if let Some(args) = path.args(last) {
+                self.error(args.range, "generic arguments are not allowed on this variant");
+            }
+            let name = path.segments[last];
+            return Some((PatternVariant::Projected(owner, name), path));
+        }
+        let (strukt, variant) = self.resolve_struct_path(&path, range, record)?;
+        Some((PatternVariant::Nominal(strukt, variant), path))
+    }
+
     /// The struct, or the enum and variant, a path in a struct
     /// expression or pattern (with braces if `record`) names.
     fn resolve_struct_path(
@@ -3895,7 +4167,12 @@ impl<'a> Ctx<'a> {
                 return None;
             }
         }
-        if path.anchor == PathAnchor::Plain && self.generics.contains(&path.segments[0]) {
+        // An unqualified tuple constructor is in the value namespace. A
+        // generic type parameter with the same name cannot shadow it.
+        if path.anchor == PathAnchor::Plain
+            && (record || path.segments.len() > 1)
+            && self.generics.contains(&path.segments[0])
+        {
             let message = match path.segments.len() {
                 1 => format!(
                     "expected struct, variant or union type, found type parameter `{}`",
@@ -4084,8 +4361,7 @@ impl<'a> Ctx<'a> {
         self.alloc_expr(Expr::Call { callee, args }, range)
     }
 
-    fn lower_async_function(&mut self, block: ast::BlockExpr<'_>, params: &mut [PatId]) -> ExprId {
-        let range = block.syntax().text_range();
+    fn async_parameter_bindings(&mut self, params: &mut [PatId], range: TextRange) -> Vec<Stmt> {
         let mut statements = Vec::new();
         for (index, original) in params.iter_mut().enumerate() {
             let at = self
@@ -4100,6 +4376,7 @@ impl<'a> Ctx<'a> {
                 mutable: false,
                 by_ref: None,
             });
+            self.move_captures.insert(raw, ());
             let value = self.alloc_expr(Expr::Path(Res::Local(raw)), at);
             let held = self.bindings.alloc(Binding {
                 name,
@@ -4136,11 +4413,28 @@ impl<'a> Ctx<'a> {
                 at,
             );
         }
+        statements
+    }
+
+    fn lower_async_function(&mut self, block: ast::BlockExpr<'_>, params: &mut [PatId]) -> ExprId {
+        let range = block.syntax().text_range();
+        let statements = self.async_parameter_bindings(params, range);
         let saved_async = std::mem::replace(&mut self.in_async, true);
         let saved_closure = std::mem::replace(&mut self.in_closure, true);
         let body = self.lower_block_inner(block);
         self.in_async = saved_async;
         self.in_closure = saved_closure;
+        self.async_future(statements, body, None, None, range)
+    }
+
+    fn async_future(
+        &mut self,
+        statements: Vec<Stmt>,
+        body: ExprId,
+        ret: Option<TypeRefId>,
+        closure_move: Option<bool>,
+        range: TextRange,
+    ) -> ExprId {
         let stmts = self.lists.alloc(statements);
         let body = self.alloc_expr(
             Expr::Block {
@@ -4156,14 +4450,54 @@ impl<'a> Ctx<'a> {
             Expr::Closure {
                 params,
                 param_types,
-                ret: None,
+                ret,
                 body,
-                is_move: true,
+                is_move: closure_move.unwrap_or(true),
                 is_async: true,
             },
             range,
         );
+        if let Some(is_move) = closure_move {
+            self.async_closure_bodies.insert(closure, is_move);
+        }
         self.coroutine_call("coroutine_new", closure, range)
+    }
+
+    fn lower_variadic_function(&mut self, block: ast::BlockExpr<'_>, param: ast::Param<'_>) -> ExprId {
+        let range = param.syntax().text_range();
+        let start = self.items.lang_fns[&Symbol::intern("va_start")];
+        // The compiler-owned local ties the cursor to this invocation. Its
+        // borrow prevents returning the cursor or otherwise letting it escape.
+        let scope = self.bindings.alloc(Binding {
+            name: Symbol::intern("__va_scope"),
+            mutable: true,
+            by_ref: None,
+        });
+        let scope_pat = self.alloc_pat(Pat::Bind { binding: scope, sub: None }, range);
+        let empty = self.lists.alloc([]);
+        let scope_init = self.alloc_expr(Expr::Tuple(empty), range);
+        let local = self.alloc_expr(Expr::Path(Res::Local(scope)), range);
+        let lifetime = self.alloc_expr(Expr::Ref { mutable: true, expr: local }, range);
+        let callee = self.alloc_expr(Expr::Path(Res::Function(start)), range);
+        let args = self.lists.alloc([lifetime]);
+        let call = self.alloc_expr(Expr::Call { callee, args }, range);
+        let stmts = self.lists.alloc([]);
+        let init = self.alloc_expr(Expr::Block { stmts, tail: Some(call), is_unsafe: true }, range);
+        let checkpoint = self.scopes.len();
+        let pat = self.lower_top_pat(param.pat(), param.syntax(), PatSite::Let);
+        let duplicates: Vec<_> = self.scopes.names_shadowing(0, checkpoint).collect();
+        for name in duplicates {
+            self.error(
+                range,
+                format!("identifier `{name}` is bound more than once in this parameter list"),
+            );
+        }
+        let body = self.lower_block(block);
+        let stmts = self.lists.alloc([
+            Stmt::Let { pat: scope_pat, ty: None, init: Some(scope_init), else_branch: None },
+            Stmt::Let { pat, ty: None, init: Some(init), else_branch: None },
+        ]);
+        self.alloc_expr(Expr::Block { stmts, tail: Some(body), is_unsafe: false }, range)
     }
 
     fn lower_block(&mut self, block: ast::BlockExpr<'_>) -> ExprId {
@@ -4247,7 +4581,7 @@ impl<'a> Ctx<'a> {
         let macros = self.local_macros.len();
         let stmts_start = self.stmt_scratch.len();
         let outer_tail = std::mem::replace(&mut self.macro_tail_is_expr, false);
-        let tail = self.lower_stmts(syntax, block.tail_expr()).tail();
+        let tail = self.lower_stmts(syntax, block.tail_expr(), true).tail();
         self.macro_tail_is_expr = outer_tail;
         self.local_macros.truncate(macros);
         self.item_scopes.truncate(item_scopes);
@@ -4289,6 +4623,7 @@ impl<'a> Ctx<'a> {
         &mut self,
         syntax: SyntaxNode<'t>,
         tail: Option<ast::Expr<'t>>,
+        tail_requires_expression: bool,
     ) -> StmtExpansion {
         // Cfg removal precedes tail selection. Keep items and bare `;`
         // tokens as barriers, even though neither produces a HIR statement.
@@ -4427,7 +4762,7 @@ impl<'a> Ctx<'a> {
             let expansion = match tail {
                 ast::Expr::MacroExpr(m) => {
                     self.check_attrs(m.syntax());
-                    self.lower_macro_stmts(m, false, true)
+                    self.lower_macro_stmts(m, false, tail_requires_expression)
                 }
                 expr => StmtExpansion::Expr(self.lower_expr(expr)),
             };
@@ -4894,14 +5229,12 @@ impl<'a> Ctx<'a> {
     fn lower_closure(&mut self, closure: ast::ClosureExpr<'_>) -> ExprId {
         let syntax = closure.syntax();
         let range = syntax.text_range();
-        if let Some(token) = closure.async_token() {
-            self.unsupported(token.text_range(), "`async` closures");
-            return self.alloc_expr(Expr::Missing, range);
-        }
+        let is_async = closure.async_token().is_some();
+        let is_move = closure.move_token().is_some();
         let scope = self.scopes.len();
         let loops = std::mem::take(&mut self.loops);
         let in_closure = std::mem::replace(&mut self.in_closure, true);
-        let in_async = std::mem::replace(&mut self.in_async, false);
+        let in_async = std::mem::replace(&mut self.in_async, is_async);
         let params_start = self.pat_scratch.len();
         let types_start = self.param_type_scratch.len();
         for param in closure.param_list().into_iter().flat_map(|l| l.params()) {
@@ -4947,16 +5280,24 @@ impl<'a> Ctx<'a> {
         self.loops = loops;
         self.in_closure = in_closure;
         self.in_async = in_async;
+        let (params, body, ret) = if is_async {
+            let mut params: Vec<_> = self.pat_scratch.drain(params_start..).collect();
+            let statements = self.async_parameter_bindings(&mut params, range);
+            let body = self.async_future(statements, body, ret, Some(is_move), range);
+            (self.lists.alloc(params), body, None)
+        } else {
+            (self.lists.alloc(self.pat_scratch.drain(params_start..)), body, ret)
+        };
         alloc_expr!(
             self,
             Expr::Closure {
-                params: self.lists.alloc(self.pat_scratch.drain(params_start..)),
+                params,
                 param_types: self
                     .lists
                     .alloc(self.param_type_scratch.drain(types_start..)),
                 ret,
                 body,
-                is_move: closure.move_token().is_some(),
+                is_move,
                 is_async: false,
             },
             range,
@@ -5080,7 +5421,7 @@ impl<'a> Ctx<'a> {
         if self_type {
             generics.get_or_insert_default().self_type = true;
         }
-        if path.qself.is_some() && matches!(res, Res::Assoc { .. }) {
+        if path.qself.is_some() && path.segments.len() == 1 && matches!(res, Res::Assoc { .. }) {
             generics.get_or_insert_default().qualified = true;
         }
         // `<T as Tr<A>>::f`: the trait's arguments.
@@ -5704,13 +6045,26 @@ impl<'a> Ctx<'a> {
                 Pat::Tuple { pats, rest }
             }
             ast::Pat::TupleStructPat(tuple) => {
-                let target = self.resolve_struct(tuple.path(), range, false);
-                if let Some((strukt, _, _)) = target {
-                    self.check_constructor_privacy(strukt, tuple.path(), range);
+                let target = self.resolve_pattern_variant(tuple.path(), false);
+                if let Some((PatternVariant::Nominal(strukt, _), _)) = target.as_ref() {
+                    self.check_constructor_privacy(*strukt, tuple.path(), range);
                 }
                 let (pats, rest) = self.lower_tuple_fields(tuple.fields(), site);
-                let Some((strukt, variant, path)) = target else {
+                let Some((target, path)) = target else {
                     return self.alloc_pat(Pat::Missing, range);
+                };
+                let (strukt, variant) = match target {
+                    PatternVariant::Nominal(strukt, variant) => (strukt, variant),
+                    PatternVariant::Projected(owner, name) => {
+                        return self.alloc_pat(
+                            Pat::ProjectedVariant {
+                                owner,
+                                name,
+                                fields: VariantPatternFields::Tuple { pats, rest },
+                            },
+                            range,
+                        );
+                    }
                 };
                 if self
                     .items
@@ -5808,7 +6162,7 @@ impl<'a> Ctx<'a> {
             ast::Pat::RangePat(range_pat) => self.lower_range_pat(range_pat),
             ast::Pat::OrPat(or) => self.lower_or_pat(or, site),
             ast::Pat::BoxPat(_) => {
-                self.error(range, "box patterns are not supported yet");
+                self.error(range, "box patterns have been removed");
                 Pat::Missing
             }
             ast::Pat::RefPat(r) => {
@@ -6343,7 +6697,7 @@ impl<'a> Ctx<'a> {
     /// `S { a, b: x, .. }` or `E::V { a, .. }`
     fn lower_record_pat(&mut self, record: ast::RecordPat<'_>, site: PatSite) -> PatId {
         let range = record.syntax().text_range();
-        let target = self.resolve_struct(record.path(), range, true);
+        let target = self.resolve_pattern_variant(record.path(), true);
         let fields_start = self.pat_field_scratch.len();
         let ranges_start = self.pat_field_range_scratch.len();
         let mut rest = false;
@@ -6383,29 +6737,32 @@ impl<'a> Ctx<'a> {
                     .push((name_range, field.syntax().text_range()));
             }
         }
-        let Some((strukt, variant, path)) = target else {
+        let Some((target, path)) = target else {
             self.pat_field_scratch.truncate(fields_start);
             self.pat_field_range_scratch.truncate(ranges_start);
             return self.alloc_pat(Pat::Missing, range);
         };
-        if self.items.structs[strukt].is_union {
+        if matches!(target, PatternVariant::Nominal(strukt, _) if self.items.structs[strukt].is_union) {
             self.pat_field_scratch.truncate(fields_start);
             self.pat_field_range_scratch.truncate(ranges_start);
             self.error(range, "union patterns are not supported yet");
             return self.alloc_pat(Pat::Missing, range);
         }
-        let id = alloc_pat!(
-            self,
-            Pat::Record {
+        let fields = self.lists.alloc(self.pat_field_scratch.drain(fields_start..));
+        let pattern = match target {
+            PatternVariant::Nominal(strukt, variant) => Pat::Record {
                 strukt,
                 variant,
-                fields: self
-                    .lists
-                    .alloc(self.pat_field_scratch.drain(fields_start..)),
+                fields,
                 rest,
             },
-            range,
-        );
+            PatternVariant::Projected(owner, name) => Pat::ProjectedVariant {
+                owner,
+                name,
+                fields: VariantPatternFields::Record { fields, rest },
+            },
+        };
+        let id = self.alloc_pat(pattern, range);
         self.source_map
             .pat_fields
             .insert(id, self.pat_field_range_scratch.drain(ranges_start..));

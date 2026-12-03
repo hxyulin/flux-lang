@@ -3,17 +3,23 @@ use crate::{FnPtrRegions, FnRegion, Ty, TyKind};
 use flux_hir::{ImplId, ItemTree, LifetimeRef, ModuleId, Path, TypeRef};
 use flux_intern::Symbol;
 use flux_syntax::TextRange;
+use rustc_hash::FxHashMap;
+use std::rc::Rc;
 
 pub(crate) struct Description {
     pub regions: &'static FnPtrRegions,
     pub free: Vec<LifetimeRef>,
     pub captures: Vec<(TypeRef, Ty)>,
+    constraining_free: Vec<u32>,
 }
 
+type NestedDescriptions = FxHashMap<(TypeRef, crate::FnSigTy), Rc<Description>>;
+
 #[derive(Clone, Copy)]
-pub(crate) struct Scope {
+pub(crate) struct Scope<'a> {
     pub module: ModuleId,
     pub self_impl: Option<ImplId>,
+    pub defaults: Option<&'a crate::traits::TraitDefaults>,
 }
 
 pub(crate) fn projection_impl<'a>(
@@ -31,13 +37,15 @@ pub(crate) fn projection_impl<'a>(
 
 struct Builder<'a> {
     items: &'a ItemTree,
-    scope: Scope,
+    scope: Scope<'a>,
     names: Vec<(Symbol, Option<u32>)>,
     bound: u32,
     free: Vec<LifetimeRef>,
     captures: Vec<(TypeRef, Ty)>,
     projections: Vec<(crate::AliasTy, Vec<FnRegion>)>,
     inputs: Vec<FnRegion>,
+    nested_constraints: Vec<FnRegion>,
+    nested: &'a mut NestedDescriptions,
     output: bool,
     enclosing: Option<FnRegion>,
     elision_only: bool,
@@ -47,12 +55,38 @@ struct Builder<'a> {
 
 pub(crate) fn describe(
     items: &ItemTree,
-    scope: Scope,
+    scope: Scope<'_>,
     names: &[Symbol],
     params: &[TypeRef],
     ret: &TypeRef,
     signature: crate::FnSigTy,
     errors: &mut Vec<(TextRange, String)>,
+) -> Description {
+    describe_with_nested(
+        items,
+        scope,
+        names,
+        params,
+        ret,
+        signature,
+        errors,
+        &mut NestedDescriptions::default(),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares nested recipes across the two walks"
+)]
+fn describe_with_nested(
+    items: &ItemTree,
+    scope: Scope<'_>,
+    names: &[Symbol],
+    params: &[TypeRef],
+    ret: &TypeRef,
+    signature: crate::FnSigTy,
+    errors: &mut Vec<(TextRange, String)>,
+    nested: &mut NestedDescriptions,
 ) -> Description {
     for (i, name) in names.iter().enumerate() {
         if names[..i].contains(name) {
@@ -71,6 +105,8 @@ pub(crate) fn describe(
         captures: Vec::new(),
         projections: Vec::new(),
         inputs: Vec::new(),
+        nested_constraints: Vec::new(),
+        nested,
         output: false,
         enclosing: None,
         elision_only: false,
@@ -91,28 +127,44 @@ pub(crate) fn describe(
         rows.push(row);
     }
     cx.output = true;
+    // Nested pointers can constrain named lifetimes but supply no candidates
+    // for elision in the enclosing pointer.
+    let nested_input_count = cx.nested_constraints.len();
+    let output_candidates = if signature.regions.is_some_and(|r| r.free != 0) {
+        cx.elision_regions(ret, signature.ret())
+    } else {
+        Vec::new()
+    };
     rows.push(cx.walk(ret, signature.ret()));
     fn unconstrained(
         region: FnRegion,
         projections: &[(crate::AliasTy, Vec<FnRegion>)],
         inputs: &[FnRegion],
+        nested_inputs: &[FnRegion],
         depth: u32,
     ) -> bool {
         if depth > 64 {
             return true;
         }
         match region {
-            FnRegion::Bound(_) => !inputs.contains(&region),
+            FnRegion::Bound(_) => !inputs.contains(&region) && !nested_inputs.contains(&region),
             FnRegion::Projection(i) => projections.get(i as usize).is_none_or(|(_, row)| {
                 row.iter()
-                    .any(|&r| unconstrained(r, projections, inputs, depth + 1))
+                    .any(|&r| unconstrained(r, projections, inputs, nested_inputs, depth + 1))
             }),
             _ => false,
         }
     }
     if rows.last().is_some_and(|row| {
-        row.iter()
-            .any(|&r| unconstrained(r, &cx.projections, &cx.inputs, 0))
+        row.iter().any(|&r| {
+            unconstrained(
+                r,
+                &cx.projections,
+                &cx.inputs,
+                &cx.nested_constraints[..nested_input_count],
+                0,
+            )
+        })
     }) {
         cx.errors.push((
             TextRange::default(),
@@ -131,6 +183,16 @@ pub(crate) fn describe(
         regions,
         free: cx.free,
         captures: cx.captures,
+        constraining_free: cx
+            .inputs
+            .into_iter()
+            .chain(output_candidates)
+            .chain(cx.nested_constraints)
+            .filter_map(|region| match region {
+                FnRegion::Free(i) => Some(i),
+                _ => None,
+            })
+            .collect(),
     }
 }
 
@@ -200,7 +262,7 @@ impl Builder<'_> {
         let def = &self.items.type_aliases[id];
         let want = def.generics.lifetimes.len();
         let mut errors = Vec::new();
-        let table = crate::regions::alias_regions(self.items, id, &mut errors);
+        let table = crate::regions::alias_regions(self.items, id, self.scope.defaults, &mut errors);
         let alias_ty = table.ty?;
         if !errors.is_empty()
             || table.regions.iter().any(|r| match *r {
@@ -237,6 +299,7 @@ impl Builder<'_> {
         }
         let mut resolved = Vec::new();
         arguments(alias_ty, ty, &mut resolved);
+        let resolved_args: Vec<_> = resolved.iter().map(|arg| arg.unwrap_or(Ty::ERROR)).collect();
         let mut types = Vec::new();
         for i in 0..def.generics.params.len() {
             let Some(arg) = resolved.get(i).copied().flatten() else {
@@ -253,7 +316,14 @@ impl Builder<'_> {
                 {
                     types.push(Vec::new())
                 }
-                None => return None,
+                None => types.push(self.default_argument(
+                    def.loc.module,
+                    &def.generics,
+                    &resolved_args,
+                    i,
+                    &lifetimes,
+                    &types,
+                )?),
             }
         }
         let mut map = |r: Region| match r {
@@ -357,12 +427,15 @@ impl Builder<'_> {
         Some(vec![FnRegion::Projection(index as u32)])
     }
 
+    fn needs_capture(&self, ty: Ty) -> bool {
+        ty.has_params()
+            || ty.has_infer()
+            || ty.has_aliases()
+            || crate::regions::slots(self.items, ty) != 0
+    }
+
     fn capture(&mut self, written: &TypeRef, ty: Ty) -> Vec<FnRegion> {
-        if !ty.has_params()
-            && !ty.has_infer()
-            && !ty.has_aliases()
-            && crate::regions::slots(self.items, ty) == 0
-        {
+        if !self.needs_capture(ty) {
             return Vec::new();
         }
         // Repeated occurrences of one type parameter share its stored regions.
@@ -380,7 +453,52 @@ impl Builder<'_> {
         vec![FnRegion::Type(index as u32)]
     }
 
-    fn elision_regions(&self, written: &TypeRef, ty: Ty) -> Vec<FnRegion> {
+    fn default_argument(
+        &self,
+        module: flux_hir::ModuleId,
+        generics: &flux_hir::Generics,
+        args: &[Ty],
+        index: usize,
+        lifetimes: &[FnRegion],
+        types: &[Vec<FnRegion>],
+    ) -> Option<Vec<FnRegion>> {
+        use crate::regions::Region;
+        let param = generics.params.get(index)?;
+        let (written, range) = param.default.as_ref()?;
+        if param.is_const() {
+            return None;
+        }
+        let mut errors = Vec::new();
+        let (generic, table, _) = crate::regions::default_region_recipe(
+            self.items,
+            module,
+            generics,
+            written,
+            *range,
+            crate::TypeScope::default(),
+            &mut errors,
+        );
+        if !errors.is_empty()
+            || generic.subst(&args[..index]) != args[index]
+            || table.iter().any(|region| match *region {
+                Region::Static => false,
+                Region::Param(i) => i as usize >= lifetimes.len(),
+                Region::Erased | Region::Late(_) => true,
+            })
+        {
+            return None;
+        }
+        let mut map = |region| match region {
+            Region::Param(i) => lifetimes[i as usize],
+            _ => FnRegion::Static,
+        };
+        let source = |i: u32| types.get(i as usize).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        crate::regions::instantiate(self.items, generic, &table, &mut map, &source, &mut out);
+        Some(out)
+    }
+
+    fn elision_regions(&mut self, written: &TypeRef, ty: Ty) -> Vec<FnRegion> {
         let mut errors = Vec::new();
         let mut view = Builder {
             items: self.items,
@@ -391,6 +509,8 @@ impl Builder<'_> {
             captures: self.captures.clone(),
             projections: self.projections.clone(),
             inputs: self.inputs.clone(),
+            nested_constraints: Vec::new(),
+            nested: self.nested,
             output: self.output,
             enclosing: self.enclosing,
             elision_only: true,
@@ -404,11 +524,11 @@ impl Builder<'_> {
         // Only an immediately enclosing reference supplies the default object
         // lifetime. Containers establish a new defaulting context.
         let enclosing = self.enclosing.take();
-        if self.scope.self_impl.is_some()
-            && let TypeRef::Path(path) = written
+        if let TypeRef::Path(path) = written
             && path.as_name() == Some(flux_intern::kw::SelfUpper)
         {
-            // Self carries the impl header's regions outside this binder.
+            // Self carries the enclosing item's regions outside this binder.
+            // A pointer stored in the type itself captures them too.
             return self.capture(written, ty);
         }
         if let TypeRef::Path(path) = written
@@ -456,11 +576,37 @@ impl Builder<'_> {
                 };
                 let mut row: Vec<_> = region.into_iter().collect();
                 if crate::fn_trait_kind(self.items, dynamic.trait_).is_some() {
-                    if dynamic
-                        .args
-                        .iter()
-                        .chain(dynamic.assoc_tys)
-                        .any(|&ty| ty.has_params() || crate::regions::slots(self.items, ty) != 0)
+                    if let Some(callable) = dynamic.callable
+                        && let Some(written) = d.bounds.iter().find_map(|bound| {
+                            (self.items.resolve_trait(self.scope.module, bound).0
+                                == Some(dynamic.trait_))
+                            .then(|| {
+                                crate::objects::callable_type_ref(
+                                    &bound.path,
+                                    &bound.bound_lifetimes,
+                                )
+                            })
+                            .flatten()
+                        })
+                    {
+                        // A callable's argument and result rows belong to its
+                        // own signature, like those of a nested pointer.
+                        row.extend(self.walk(&written, callable));
+                        return row;
+                    }
+                    // Parenthesized call traits with only independent bound
+                    // input regions have no recipe and add no outer slots.
+                    let bound_inputs = dynamic.callable.is_none()
+                        && d.bounds.iter().any(|bound| {
+                            bound
+                                .path
+                                .args(bound.path.segments.len().saturating_sub(1))
+                                .is_some_and(|args| args.parenthesized)
+                        });
+                    if !bound_inputs
+                        && dynamic.args.iter().chain(dynamic.assoc_tys).any(|&ty| {
+                            ty.has_params() || crate::regions::slots(self.items, ty) != 0
+                        })
                     {
                         self.errors.push((TextRange::default(),
                             "callable trait object argument regions inside function pointers are not supported yet".into()));
@@ -518,40 +664,94 @@ impl Builder<'_> {
                 Vec::new()
             }
             (TypeRef::Path(path), TyKind::Adt(adt, args)) => {
-                let root = self.items.structs[adt.strukt].generics.lifetimes.len();
+                let def = &self.items.structs[adt.strukt];
+                let root = def.generics.lifetimes.len();
                 let last = path.segments.len().saturating_sub(1);
                 let written_args = path.args(last);
+                let has_omitted = written_args.map_or(0, |a| a.types.len()) < args.len();
                 let mut row = Vec::new();
                 for i in 0..root {
                     let lifetime = written_args.and_then(|a| a.lifetimes.get(i)).copied();
                     row.push(self.lifetime(lifetime, path.range(last, TextRange::default())));
                 }
+                let mut types = Vec::new();
                 for (i, &arg) in args.iter().enumerate() {
-                    if let Some(written) = written_args.and_then(|a| a.types.get(i)) {
-                        row.extend(self.walk(written, arg));
+                    let regions = if let Some(written) = written_args.and_then(|a| a.types.get(i)) {
+                        self.walk(written, arg)
+                    } else if self.elision_only || !self.needs_capture(arg) {
+                        // An omitted type argument supplies no input elision candidates.
+                        Vec::new()
+                    } else if let Some(regions) = self.default_argument(
+                        def.loc.module,
+                        &def.generics,
+                        args,
+                        i,
+                        &row[..root],
+                        &types,
+                    )
+                    {
+                        regions
                     } else {
-                        // The default's source lifetime recipe is not the
-                        // caller's. Region-free defaults need no such mapping.
                         if crate::regions::slots(self.items, arg) != 0 {
                             self.errors.push((path.range(last, TextRange::default()),
                                 "region-bearing defaults inside function pointers are not supported yet".into()));
                         }
-                        row.extend(self.capture(written, arg));
+                        self.capture(written, arg)
+                    };
+                    row.extend_from_slice(&regions);
+                    if has_omitted {
+                        types.push(regions);
                     }
                 }
                 row
             }
-            (TypeRef::FnPtr { .. }, TyKind::FnPtr(sig)) => {
-                // Capture the nested pointer as one type group. Its own
-                // recipe retains generic type regions after substitution.
-                // Written free lifetimes still need binder remapping.
-                if sig.regions.is_some_and(|r| r.free != 0) {
-                    self.errors.push((
-                        TextRange::default(),
-                        "captured regions in nested function pointers are not supported yet".into(),
-                    ));
+            (
+                TypeRef::FnPtr {
+                    bound_lifetimes,
+                    params,
+                    ret,
+                    ..
+                },
+                TyKind::FnPtr(sig),
+            ) => {
+                if sig.regions.is_none_or(|r| r.free == 0) {
+                    // Preserve the group used to substitute generic regions.
+                    return self.capture(written, ty);
                 }
-                self.capture(written, ty)
+                // Reuse the recipe between the elision and region walks. The
+                // inner signature has already been checked by type resolution.
+                let key = (written.clone(), sig);
+                let nested = if let Some(description) = self.nested.get(&key) {
+                    Rc::clone(description)
+                } else {
+                    let description = Rc::new(describe_with_nested(
+                        self.items,
+                        self.scope,
+                        bound_lifetimes,
+                        params,
+                        ret,
+                        sig,
+                        &mut Vec::new(),
+                        self.nested,
+                    ));
+                    self.nested.insert(key, Rc::clone(&description));
+                    description
+                };
+                let mut row: Vec<_> = nested
+                    .free
+                    .iter()
+                    .map(|&lifetime| self.lifetime(Some(lifetime), lifetime.range))
+                    .collect();
+                if self.elision_only {
+                    // Allocate the same indices as the region walk.
+                    return Vec::new();
+                }
+                self.nested_constraints
+                    .extend(nested.constraining_free.iter().map(|&i| row[i as usize]));
+                for (written, ty) in &nested.captures {
+                    row.extend(self.capture(written, *ty));
+                }
+                row
             }
             _ => self.capture(written, ty),
         }
@@ -667,6 +867,17 @@ pub fn variances(
                 TyKind::Tuple(types) => {
                     for &ty in types {
                         self.go(ty, row, at, variance)?;
+                    }
+                }
+                TyKind::FnPtr(sig) => {
+                    if let Some(regions) = sig.regions {
+                        let (free, types) = variances(self.items, self.sigs, sig)?;
+                        for inner in free {
+                            self.slot(row, at, variance.xform(inner))?;
+                        }
+                        for (&ty, inner) in regions.types.iter().zip(types) {
+                            self.go(ty, row, at, variance.xform(inner))?;
+                        }
                     }
                 }
                 TyKind::Dynamic(object) => {

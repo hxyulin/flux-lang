@@ -1,4 +1,4 @@
-//! Only complete Send/Sync cycles are coinductive; every leaf still holds.
+//! Complete auto-trait cycles are coinductive. Every leaf still has to hold.
 #[path = "../../../tests/support/cases.rs"]
 #[allow(dead_code, reason = "oracle uses case selection only")]
 mod case_filter;
@@ -103,6 +103,22 @@ fn recursive_auto_traits_match_rustc() {
         (
             "unsafe_cell_leaf",
             "struct N(Option<Box<N>>,std::cell::UnsafeCell<u32>);fn need<T:Sync>(){}fn main(){need::<N>();}",
+            false,
+        ),
+        (
+            "recursive_unwind_safety",
+            include_str!("../../../tests/run/recursive_unwind_safety.rs"),
+            true,
+        ),
+        (
+            "recursive_unwind_safety_requires_safe_leaf",
+            r#"
+            use std::{cell::Cell, panic::UnwindSafe};
+            struct Node(*mut Node, Cell<u32>);
+            fn require<F: FnOnce() -> bool + UnwindSafe>(callback: F) -> bool { callback() }
+            fn is_null(pointer: *mut Node) -> bool { require(|| pointer.is_null()) }
+            fn main() {}
+            "#,
             false,
         ),
         (

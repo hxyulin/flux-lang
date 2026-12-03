@@ -9,6 +9,12 @@ fn place<'a>(values: &'a mut [u32; 2], calls: &Cell<u32>, index: usize) -> &'a m
     &mut values[index]
 }
 fn values() -> (u32, u32) { println!("rhs"); (7, 11) }
+
+struct Parsed<'a, T>(&'a [u8], T);
+fn parse_byte(input: &[u8]) -> Parsed<'_, u8> {
+    Parsed(&input[1..], input[0])
+}
+
 fn main() {
     let (mut a, mut b) = (1, 2);
     (a, b) = (b, a);
@@ -26,4 +32,11 @@ fn main() {
     let mut uninitialized;
     (_, uninitialized) = (9, 13);
     println!("{uninitialized}");
+
+    let mut input = &b"ab"[..];
+    let first;
+    let second;
+    Parsed(input, first) = parse_byte(input);
+    Parsed(.., second) = parse_byte(input);
+    println!("{first} {second}");
 }

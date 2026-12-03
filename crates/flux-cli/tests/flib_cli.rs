@@ -90,6 +90,191 @@ fn erroneous_library_does_not_write_an_artifact() {
 }
 
 #[test]
+fn projected_field_drop_survives_library_round_trip() {
+    let scratch = scratch();
+    let dir = scratch.path();
+    std::fs::write(
+        dir.join("graph.rs"),
+        r#"
+pub struct Entry;
+impl Drop for Entry {
+    fn drop(&mut self) { println!("drop"); }
+}
+pub struct Graph { pub entries: Vec<Entry> }
+pub trait Node { type Data; }
+pub struct Config<T: Node> { pub data: T::Data }
+impl<T: Node<Data = Graph>> Config<T> {
+    pub fn clear(&mut self) { self.data.entries = Vec::new(); }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.rs"),
+        r#"
+use graph::{Config, Entry, Graph, Node};
+struct Model;
+impl Node for Model { type Data = Graph; }
+fn main() {
+    let mut config = Config::<Model> { data: Graph { entries: vec![Entry] } };
+    config.clear();
+    assert!(config.data.entries.is_empty());
+    println!("cleared");
+}
+"#,
+    )
+    .unwrap();
+    for args in [
+        ["build", "graph.rs", "--crate-type", "lib", "-o", "graph.flib"],
+        ["build", "main.rs", "--extern", "graph=graph.flib", "-o", "program"],
+    ] {
+        let result = flib_support::run(
+            Command::new(env!("CARGO_BIN_EXE_fluxc"))
+                .current_dir(dir)
+                .args(args),
+            "projected field drop",
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let result = flib_support::run(&mut Command::new(dir.join("program")), "run");
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"drop\ncleared\n");
+}
+
+#[test]
+fn upstream_sized_bound_rules_out_auto_trait_overlap() {
+    let scratch = scratch();
+    let dir = scratch.path();
+    std::fs::write(
+        dir.join("main.rs"),
+        r#"
+use provider::{Guard, Select};
+
+#[derive(Default)]
+struct Handle<T: Default>(T);
+
+impl<T: Default> Unpin for Handle<T> where for<'a> [()]: Guard {}
+impl<T: Default> Select for Handle<T> {
+    fn select() -> u32 { 2 }
+}
+
+fn main() { println!("{}", Handle::<u8>::select()); }
+"#,
+    )
+    .unwrap();
+    for (guard, expect_overlap) in [
+        ("pub trait Guard: Sized {}", false),
+        ("pub trait Guard {}", true),
+    ] {
+        std::fs::write(
+            dir.join("provider.rs"),
+            format!(
+                "{guard}\n{}",
+                r#"
+pub trait Select { fn select() -> u32; }
+impl<T: Default + Unpin> Select for T {
+    fn select() -> u32 { 1 }
+}
+"#,
+            ),
+        )
+        .unwrap();
+        let provider = flib_support::run(
+            Command::new(env!("CARGO_BIN_EXE_fluxc")).current_dir(dir).args([
+                "build",
+                "provider.rs",
+                "--crate-type",
+                "lib",
+                "-o",
+                "provider.flib",
+            ]),
+            "build coherence provider",
+        );
+        assert!(
+            provider.status.success(),
+            "{}",
+            String::from_utf8_lossy(&provider.stderr)
+        );
+        let consumer = flib_support::run(
+            Command::new(env!("CARGO_BIN_EXE_fluxc")).current_dir(dir).args([
+                "build",
+                "main.rs",
+                "--extern",
+                "provider=provider.flib",
+                "-o",
+                "program",
+            ]),
+            "build coherence consumer",
+        );
+        let stderr = String::from_utf8_lossy(&consumer.stderr);
+        if expect_overlap {
+            assert!(!consumer.status.success());
+            assert!(stderr.contains("conflicting implementations"), "{stderr}");
+        } else {
+            assert!(consumer.status.success(), "{stderr}");
+            let result = flib_support::run(&mut Command::new(dir.join("program")), "run");
+            assert!(result.status.success());
+            assert_eq!(result.stdout, b"2\n");
+        }
+    }
+}
+
+#[test]
+fn opaque_associated_bounds_survive_library_round_trip() {
+    let scratch = scratch();
+    let dir = scratch.path();
+    std::fs::write(
+        dir.join("provider.rs"),
+        r#"
+use std::fmt::Display;
+pub trait Get { type Item; fn get(self) -> Self::Item; }
+struct Getter<'a>(&'a str);
+impl<'a> Get for Getter<'a> {
+    type Item = &'a str;
+    fn get(self) -> Self::Item { self.0 }
+}
+pub fn getter<'a>(text: &'a str) -> impl Get<Item: Display + 'a> { Getter(text) }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.rs"),
+        r#"
+use provider::Get;
+fn render<'a>(text: &'a str) -> impl std::fmt::Display + 'a { provider::getter(text).get() }
+fn main() {
+    let text = String::from("opaque across crate");
+    println!("{}", render(&text));
+}
+"#,
+    )
+    .unwrap();
+    for args in [
+        ["build", "provider.rs", "--crate-type", "lib", "-o", "provider.flib"],
+        ["build", "main.rs", "--extern", "provider=provider.flib", "-o", "program"],
+    ] {
+        let result = flib_support::run(
+            Command::new(env!("CARGO_BIN_EXE_fluxc"))
+                .current_dir(dir)
+                .args(args),
+            "build opaque associated bounds",
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let result = flib_support::run(&mut Command::new(dir.join("program")), "run");
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"opaque across crate\n");
+}
+
+#[test]
 fn metadata_only_dependencies_support_checking_and_reject_native_linking() {
     let s = scratch();
     std::fs::write(

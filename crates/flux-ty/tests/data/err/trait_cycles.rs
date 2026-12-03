@@ -27,3 +27,9 @@ trait I: H {}
 trait User: A {}
 
 fn main() {}
+
+trait Base {
+    type Item;
+}
+
+trait RecursiveOutput: Base<Item: RecursiveOutput> {}

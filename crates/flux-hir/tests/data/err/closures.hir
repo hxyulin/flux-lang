@@ -24,7 +24,9 @@ fn labels() -> () {
 
 fn params(f@0: i32) -> () {
     let c@3 = |x@1: i32, x@2: i32| x@2;
-    let d@4 = <missing>;
+    let d@4 = || __coroutine_new(async || {
+        1
+    });
 }
 
 fn main() -> () {}
@@ -35,4 +37,3 @@ error 255..260: `break` inside of a closure
 error 317..319: use of undeclared label `'b`
 error 355..357: use of undeclared label `'a`
 error 409..410: identifier `x` is bound more than once in this parameter list
-error 432..437: `async` closures are not supported yet

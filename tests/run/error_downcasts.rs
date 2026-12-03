@@ -46,4 +46,21 @@ fn main() {
     e.downcast_mut::<First>().unwrap().0 = 9;
     println!("{}", e.downcast_ref::<First>().unwrap());
     print_source(&Wrapped(First(12)));
+
+    use std::io::{Error, ErrorKind};
+    let error = Error::new(ErrorKind::InvalidData, First(25));
+    let error = error.downcast::<Other>().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    println!("{}", error.downcast::<First>().unwrap());
+    let error = Error::from_raw_os_error(2);
+    assert_eq!(error.downcast::<First>().unwrap_err().raw_os_error(), Some(2));
+
+    use core::cell::{BorrowError, BorrowMutError, RefCell};
+    let cell = RefCell::new(1);
+    let guard = cell.borrow_mut();
+    let borrow_error = Error::other(cell.try_borrow().unwrap_err());
+    let borrow_mut_error = Error::other(cell.try_borrow_mut().unwrap_err());
+    drop(guard);
+    assert!(borrow_error.downcast::<BorrowError>().is_ok());
+    assert!(borrow_mut_error.downcast::<BorrowMutError>().is_ok());
 }

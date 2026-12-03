@@ -49,6 +49,7 @@ impl Path {
     }
     pub fn as_os_str(&self) -> &OsStr { &self.inner }
     pub fn as_mut_os_str(&mut self) -> &mut OsStr { &mut self.inner }
+    pub fn is_empty(&self) -> bool { self.inner.is_empty() }
     pub fn to_str(&self) -> Option<&str> { self.inner.to_str() }
     pub fn to_string_lossy(&self) -> crate::alloc_crate::borrow::Cow<'_, str> { self.inner.to_string_lossy() }
     pub fn to_path_buf(&self) -> PathBuf { PathBuf { inner: self.inner.to_os_string() } }
@@ -160,6 +161,9 @@ impl Path {
         }
         Ok(Path::new(OsStr::from_unix_bytes(&bytes[start..end])))
     }
+    pub fn trim_prefix<P: AsRef<Path>>(&self, base: P) -> &Path {
+        self.strip_prefix(base).unwrap_or(self)
+    }
     pub fn starts_with<P: AsRef<Path>>(&self, base: P) -> bool { self.strip_prefix(base).is_ok() }
     pub fn join<P: AsRef<Path>>(&self, path: P) -> PathBuf {
         let mut result = self.to_path_buf(); result.push(path); result
@@ -257,6 +261,9 @@ impl PathBuf {
     pub const fn new() -> Self { Self { inner:OsString::new() } }
     pub fn as_path(&self) -> &Path { Path::new(&self.inner) }
     pub fn into_os_string(self) -> OsString { self.inner }
+    pub fn into_string(self) -> Result<String, PathBuf> {
+        self.inner.into_string().map_err(PathBuf::from)
+    }
     /// Changes the final filename's extension, returning false without a filename.
     ///
     /// # Panics
@@ -348,10 +355,6 @@ impl AsRef<OsStr> for PathBuf { fn as_ref(&self) -> &OsStr { self.inner.as_os_st
 impl Clone for crate::alloc_crate::boxed::Box<Path> {
     fn clone(&self) -> Self { self.to_path_buf().into_boxed_path() }
 }
-impl PartialEq<Path> for PathBuf { fn eq(&self, other: &Path) -> bool { self.as_path() == other } }
-impl PartialEq<PathBuf> for Path { fn eq(&self, other: &PathBuf) -> bool { self == other.as_path() } }
-impl PartialEq<&Path> for PathBuf { fn eq(&self, other: &&Path) -> bool { self.as_path() == *other } }
-impl PartialEq<PathBuf> for &Path { fn eq(&self, other: &PathBuf) -> bool { *self == other.as_path() } }
 impl<T: ?Sized + AsRef<OsStr>> From<&T> for PathBuf { fn from(value: &T) -> Self { Self { inner: value.as_ref().to_os_string() } } }
 impl From<String> for PathBuf { fn from(value: String) -> Self { Self { inner: OsString::from(value) } } }
 impl From<OsString> for PathBuf { fn from(value: OsString) -> Self { Self { inner: value } } }
@@ -476,7 +479,7 @@ pub enum Component<'a> {
     Normal(&'a OsStr),
 }
 impl<'a> Component<'a> {
-    pub fn as_os_str(&self) -> &'a OsStr {
+    pub fn as_os_str(self) -> &'a OsStr {
         match self {
             Component::Prefix(prefix) => prefix.as_os_str(),
             Component::RootDir => OsStr::new("/"),
@@ -611,9 +614,17 @@ impl From<&Path> for Rc<Path> {
 impl From<PathBuf> for Rc<Path> {
     fn from(value: PathBuf) -> Rc<Path> { Rc::from(value.as_path()) }
 }
+
+macro_rules! copy_borrowed_path {
+    ($($owner:ident),+) => { $(
+        impl From<&mut Path> for $owner<Path> {
+            fn from(value: &mut Path) -> Self { Self::from(&*value) }
+        }
+    )+ };
+}
+copy_borrowed_path!(Box, Rc, Arc);
+
 impl AsRef<Path> for Cow<'_, OsStr> { fn as_ref(&self) -> &Path { Path::new(self) } }
-impl PartialEq<OsStr> for Path { fn eq(&self, other: &OsStr) -> bool { self == Path::new(other) } }
-impl PartialEq<Path> for OsStr { fn eq(&self, other: &Path) -> bool { Path::new(self) == other } }
 
 impl core::ops::DerefMut for PathBuf {
     fn deref_mut(&mut self)->&mut Path {
@@ -624,8 +635,62 @@ impl core::ops::DerefMut for PathBuf {
 }
 impl PartialEq<&Path> for Path {fn eq(&self,other:&&Path)->bool{self==*other}}
 impl PartialEq<Path> for &Path {fn eq(&self,other:&Path)->bool{*self==other}}
-impl<'a> PartialEq<Cow<'a,Path>> for Path {fn eq(&self,other:&Cow<'a,Path>)->bool{self==other.as_ref()}}
-impl<'a> PartialEq<Path> for Cow<'a,Path> {fn eq(&self,other:&Path)->bool{self.as_ref()==other}}
+
+macro_rules! path_equality {
+    ($left:ty, $right:ty) => {
+        impl PartialEq<$right> for $left {
+            fn eq(&self, other: &$right) -> bool {
+                AsRef::<Path>::as_ref(self).cmp(AsRef::<Path>::as_ref(other)) == Ordering::Equal
+            }
+        }
+    };
+}
+
+macro_rules! path_comparison {
+    ($left:ty, $right:ty) => {
+        path_comparison!(@ordered $left, $right);
+        path_comparison!(@ordered $right, $left);
+    };
+    (@ordered $left:ty, $right:ty) => {
+        path_equality!($left, $right);
+
+        impl PartialOrd<$right> for $left {
+            fn partial_cmp(&self, other: &$right) -> Option<Ordering> {
+                Some(AsRef::<Path>::as_ref(self).cmp(AsRef::<Path>::as_ref(other)))
+            }
+        }
+    };
+}
+
+path_comparison!(PathBuf, Path);
+path_comparison!(PathBuf, &Path);
+path_comparison!(Cow<'_, Path>, Path);
+path_comparison!(Cow<'_, Path>, &Path);
+path_comparison!(Cow<'_, Path>, PathBuf);
+
+path_comparison!(PathBuf, OsStr);
+path_comparison!(PathBuf, &OsStr);
+path_comparison!(PathBuf, Cow<'_, OsStr>);
+path_comparison!(PathBuf, OsString);
+path_comparison!(Path, OsStr);
+path_comparison!(Path, &OsStr);
+path_comparison!(Path, Cow<'_, OsStr>);
+path_comparison!(Path, OsString);
+path_comparison!(&Path, OsStr);
+path_comparison!(&Path, Cow<'_, OsStr>);
+path_comparison!(&Path, OsString);
+path_comparison!(Cow<'_, Path>, OsStr);
+path_comparison!(Cow<'_, Path>, &OsStr);
+path_comparison!(Cow<'_, Path>, OsString);
+
+path_equality!(Path, str);
+path_equality!(str, Path);
+path_equality!(Path, String);
+path_equality!(String, Path);
+path_equality!(PathBuf, str);
+path_equality!(str, PathBuf);
+path_equality!(PathBuf, String);
+path_equality!(String, PathBuf);
 
 /// Makes a Unix path absolute without resolving symlinks or parent components.
 pub fn absolute<P:AsRef<Path>>(path:P)->crate::io::Result<PathBuf>{

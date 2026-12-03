@@ -53,7 +53,15 @@ fn panicking_drops_preserve_collection_counts() {
         map.clear();
         assert!(map.is_empty());
         map.insert(99, Owner(&panic));
+        assert_eq!(map.replace_key(99, Owner(&panic)), Some(99));
         assert!(map.contains_key(&99));
+        let mut drain = map.drain();
+        assert_eq!(
+            drain.remaining_entries().next().map(|(&key, _)| key),
+            Some(99)
+        );
+        drop(drain.next());
+        assert!(drain.remaining_entries().next().is_none());
     }
 }
 

@@ -312,7 +312,7 @@ impl Ctx<'_> {
         // An undo log rather than a copy of every variable: most probes
         // change a few, in bodies with thousands.
         let (vars, undo) = (self.vars.len(), self.undo.len());
-        let floor = std::mem::replace(&mut self.undo_floor, vars);
+        let floor = self.undo_floor.replace(vars);
         let projections = self.projections.len();
         let deferred_auto_traits = self.deferred_auto_traits.len();
         let result = f(self);
@@ -335,6 +335,7 @@ impl Ctx<'_> {
         // Keep the depth: recursive requirements must still reach the existing
         // overflow diagnostic, and successes near the limit are not proofs.
         let mut expanded = FxHashSet::default();
+        let mut closed_auto_proof = None;
         let mut pending = std::mem::take(&mut self.obligation_scratch);
         loop {
             let mut progress = self.select_projections();
@@ -424,6 +425,22 @@ impl Ctx<'_> {
                         // A bound that needs itself, or ever larger types,
                         // overflows, as in rustc.
                         if ob.depth > 128 && !nested.is_empty() {
+                            // The path can use up its budget before reaching
+                            // a closed auto-trait leaf with a short proof.
+                            if auto_trait
+                                && stable
+                                && ob.const_output.is_none()
+                                && closed_auto_proof
+                                    .get_or_insert_with(|| {
+                                        flux_solve::traits::RigidSolver::new(
+                                            self.items, self.sigs, &[], &[], &[],
+                                        )
+                                    })
+                                    .evaluate(pred)
+                                    == flux_solve::traits::Evaluation::Proven
+                            {
+                                continue;
+                            }
                             let root = self.describe_predicate(ob.root);
                             self.error(
                                 ob.range,
@@ -493,7 +510,9 @@ impl Ctx<'_> {
                         .then_some(Ty::alias(alias))
                 })
                 .or_else(|| {
-                    (!self.has_unknown(Ty::alias(alias)))
+                    // A diverging input still needs its later constraints.
+                    // Its fallback has not selected an associated type yet.
+                    (!Ty::alias(alias).has_infer())
                         .then(|| self.normalize(Ty::alias(alias), p.range))
                 });
             match found {
@@ -544,7 +563,7 @@ impl Ctx<'_> {
     /// Relating occurrences of that family can infer its remaining arguments.
     fn keeps_family_projection(&mut self, alias: AliasTy) -> bool {
         !alias.family_args.is_empty()
-            && alias.args.iter().all(|&arg| !self.has_unknown(arg))
+            && alias.args.iter().all(|arg| !arg.has_infer())
             && (matches!(
                 alias.args[0].kind(),
                 TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_)
@@ -598,7 +617,7 @@ impl Ctx<'_> {
                 let unknown = args
                     .iter()
                     .chain(alias.family_args)
-                    .any(|&a| self.has_unknown(a));
+                    .any(|arg| arg.has_infer());
                 // A known type that does not implement the trait
                 // (reported where it is written).
                 if !unknown
@@ -671,6 +690,9 @@ impl Ctx<'_> {
             return None;
         }
         let target = Ty::alias(alias);
+        let receiver = self.known(alias.args[0]);
+        let mut caller_match = None;
+        let mut shared_output = false;
         let mut candidates = self.env_projections.clone();
         match self.shallow(alias.args[0]).kind() {
             TyKind::Alias(outer) => {
@@ -713,15 +735,59 @@ impl Ctx<'_> {
                     &self.env_projections,
                     &self.unsized_params,
                 );
-                key.map_args(|ty| proof.normalize_ty(ty, None))
+                let canonical = key.map_args(|ty| proof.normalize_ty(ty, None));
+                // A caller equality can turn an implied output into its
+                // own input, as with IntoIter::Item after IntoIter becomes I.
+                // Check this with the written equalities before rewriting.
+                if canonical != key
+                    && p.ty.has_aliases()
+                    && flux_solve::traits::RigidSolver::new(
+                        self.items,
+                        self.sigs,
+                        &self.param_env,
+                        &self.caller_projections,
+                        &self.unsized_params,
+                    )
+                    .normalize_ty(p.ty, Some(canonical))
+                        == Ty::alias(canonical)
+                {
+                    continue;
+                }
+                canonical
             } else {
                 key
             };
-            let matched = self.probe(|cx| cx.unify(Ty::alias(key), target));
-            if matched {
+            // A caller equality on one receiver cannot fix unknown parts of
+            // a different receiver. Argument inference may select an impl
+            // for that type with an entirely different associated output.
+            if receiver.has_infer() && key.args[0] != receiver {
+                continue;
+            }
+            if !self.probe(|cx| cx.unify(Ty::alias(key), target)) {
+                continue;
+            }
+            if !target.has_infer() {
                 self.unify(Ty::alias(key), target);
                 return Some(p.ty);
             }
+            // Two caller bounds can give the same output for different
+            // input types. Keep the inputs open for the call arguments.
+            if let Some((first_key, output)) = caller_match {
+                if key != first_key {
+                    if p.ty != output || p.ty.has_infer() {
+                        return None;
+                    }
+                    shared_output = true;
+                }
+            } else {
+                caller_match = Some((key, p.ty));
+            }
+        }
+        if let Some((key, output)) = caller_match {
+            if !shared_output {
+                self.unify(Ty::alias(key), target);
+            }
+            return Some(output);
         }
         // An associated-type declaration can constrain this output on the
         // right side: T::IntoIter::Item = T::Item. When IntoIter is I and
@@ -753,7 +819,6 @@ impl Ctx<'_> {
                 .map(|p| proof.normalize_ty(Ty::alias(p.alias), None))
                 .collect();
             if let Some(&answer) = answers.first()
-                && !answer.has_params()
                 && !answer.has_aliases()
                 && !answer.has_infer()
                 && !answer.has_error()
@@ -811,7 +876,8 @@ impl Ctx<'_> {
             && bounds
                 .into_iter()
                 .any(|p| self.probe(|cx| cx.unify_predicates(p, pred)))
-            && flux_solve::traits::select_definite_impl(self.items, self.sigs, pred).is_none()
+            && (matches!(self_ty.kind(), TyKind::Opaque(_))
+                || flux_solve::traits::select_definite_impl(self.items, self.sigs, pred).is_none())
         {
             return None;
         }
@@ -839,6 +905,20 @@ impl Ctx<'_> {
         let projections = self.sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
         if projections.is_empty() {
             return;
+        }
+        let mut args = args;
+        // Normalizing a projection can select the same impl through its
+        // output and through its bounds (for example a chain's Item).
+        // Keep one copy of its equalities after the arguments are known.
+        // Probes roll back their pending equalities and inference variables.
+        if self.undo_floor.is_none() && self.stable_solver_env() {
+            let known = crate::ty::map_list(args, |ty| self.known(ty));
+            if known.iter().all(|ty| !ty.has_infer() && !ty.has_error()) {
+                if !self.registered_impl_projections.insert((imp, known)) {
+                    return;
+                }
+                args = known;
+            }
         }
         for &p in projections {
             self.register_projection(p.subst(args), TextRange::default());
@@ -1344,6 +1424,20 @@ impl Ctx<'_> {
                     && args.first().is_some_and(|capture| matches!(capture.kind(), TyKind::Infer(_))))
     }
 
+    pub(super) fn unique_trait_argument(&mut self, goal: Predicate, argument: Ty) -> Option<Ty> {
+        let mut output = None;
+        self.probe(|cx| {
+            if matches!(cx.select_predicate(goal, None), Selection::Met(_)) {
+                let chosen = cx.known(argument);
+                if !chosen.has_infer() && !chosen.has_error() {
+                    output = Some(chosen);
+                }
+            }
+            output.is_some()
+        });
+        output
+    }
+
     fn select_predicate(&mut self, pred: Predicate, const_output: Option<Ty>) -> Selection {
         #[cfg(test)]
         tests::step();
@@ -1368,12 +1462,18 @@ impl Ctx<'_> {
         }
         // Every type is sized but slices, `str`, a trait's `Self` and
         // `?Sized` parameters, unless a bound says they are.
-        if self.items.traits[t].lang == Some(flux_intern::sym::sized) {
+        let lang = self.items.traits[t].lang;
+        if lang == Some(flux_intern::sym::sized) {
             return if self.is_unsized(self_ty) {
                 Selection::Unmet
             } else {
                 Selection::Met(Vec::new())
             };
+        }
+        // All possible types of a numeric inference variable are Copy. A
+        // caller bound on one integer or float must not pick its type.
+        if lang == Some(flux_intern::sym::copy) && matches!(self_ty.kind(), TyKind::Infer(_)) {
+            return Selection::Met(Vec::new());
         }
         if flux_solve::traits::is_builtin_trait(self.items, t, self_ty) {
             return Selection::Met(Vec::new());
@@ -1426,14 +1526,21 @@ impl Ctx<'_> {
             .collect();
         if bounds.len() > 1 {
             let caller = self.caller_projections.clone();
+            let receiver = self.known(pred.self_ty);
             let mut keys = FxHashSet::default();
             bounds.retain(|p| {
                 // Equal caller-proven input keys describe one membership,
                 // even when written as P<u8> and P<U::X>. Keep the raw
                 // candidate for the independent source/RHS proof below.
                 // Inference variables cannot establish this equivalence.
+                let self_ty = self.caller_proof_key(&caller, p.self_ty);
+                let self_ty = if self.caller_receiver_matches(self_ty, receiver) {
+                    receiver
+                } else {
+                    self_ty
+                };
                 let key = Predicate {
-                    self_ty: self.caller_proof_key(&caller, p.self_ty),
+                    self_ty,
                     trait_ref: TraitRef {
                         args: crate::ty::map_list(p.trait_ref.args, |ty| {
                             self.caller_proof_key(&caller, ty)
@@ -1498,15 +1605,67 @@ impl Ctx<'_> {
                     let Some(args) = cx.unify_impl(imp, pred) else {
                         return false;
                     };
+                    cx.infer_impl_projection_outputs(imp, &args);
                     let nested = cx.sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
-                    nested.iter().all(|p| {
-                        let p = cx.normalize_predicate(p.subst(&args), TextRange::default());
-                        let args: Vec<Ty> = p.trait_ref.args.to_vec();
-                        cx.may_hold(p.self_ty, p.trait_ref.trait_, Some(&args), 1)
-                    }) && cx.impl_projection_bounds_possible(imp, &args)
+                    nested
+                        .iter()
+                        .all(|p| cx.seed_callable_impl_inputs(p.subst(&args)))
+                        && nested.iter().all(|p| {
+                            let p = cx.normalize_predicate(p.subst(&args), TextRange::default());
+                            let args: Vec<Ty> = p.trait_ref.args.to_vec();
+                            cx.may_hold(p.self_ty, p.trait_ref.trait_, Some(&args), 1)
+                        })
+                        && cx.impl_projection_bounds_possible(imp, &args)
                 })
             })
             .collect()
+    }
+
+    /// Within a candidate probe, a known callable fixes the input tuple of
+    /// its Fn bound. Other bounds can then rule out that tuple's types even
+    /// when they preceded the Fn bound in the source.
+    fn seed_callable_impl_inputs(&mut self, bound: Predicate) -> bool {
+        let trait_ = bound.trait_ref.trait_;
+        if crate::fn_trait_kind(self.items, trait_).is_none() {
+            return true;
+        }
+        let Some(&input) = bound.trait_ref.args.first() else {
+            return true;
+        };
+        let input = self.known(input);
+        if input.has_aliases() {
+            return true;
+        }
+        let mut callable = self.shallow(bound.self_ty);
+        while let TyKind::Ref(_, inner) = callable.kind() {
+            callable = self.shallow(inner);
+        }
+        let goal = match callable.kind() {
+            TyKind::Closure(_, args) => flux_solve::traits::closure_goal(self.items, trait_, args),
+            TyKind::Opaque(opaque) => {
+                let mut inputs = flux_solve::traits::opaque_bounds(self.sigs, opaque)
+                    .into_iter()
+                    .filter(|p| p.self_ty == callable && p.trait_ref.trait_ == trait_)
+                    .filter_map(|p| p.trait_ref.args.first().copied());
+                // The declared callable bound can distinguish candidates
+                // whose argument tuples have the same length.
+                let Some(params) = inputs.next() else {
+                    return true;
+                };
+                return !inputs.all(|other| other == params)
+                    || self.unify_callable_types(input, params);
+            }
+            _ => match flux_solve::traits::fn_goal(self.items, trait_, callable) {
+                Some(goal) => goal,
+                None => return true,
+            },
+        };
+        match goal {
+            flux_solve::traits::ClosureGoal::Fn(_, params) => {
+                self.unify_callable_types(input, params)
+            }
+            _ => true,
+        }
     }
 
     fn unify_predicates(&mut self, a: Predicate, b: Predicate) -> bool {
@@ -1546,11 +1705,32 @@ impl Ctx<'_> {
                 &self.env_projections,
                 written,
             );
+            // Caller proofs can establish a second spelling of an already
+            // known receiver. Keep unconstrained lookups on the ordinary
+            // normalization path so they do not commit to a new receiver.
+            if output != wanted && self.caller_receiver_matches(written, wanted) {
+                return wanted;
+            }
             if !output.has_error() {
                 return output;
             }
         }
         written
+    }
+
+    fn caller_receiver_matches(&self, written: Ty, wanted: Ty) -> bool {
+        if written == wanted || wanted.has_infer() || !written.has_aliases() {
+            return false;
+        }
+        flux_solve::traits::RigidSolver::new(
+            self.items,
+            self.sigs,
+            &self.param_env,
+            &self.env_projections,
+            &self.unsized_params,
+        )
+        .normalize_ty(written, None)
+            == wanted
     }
 
     fn unify_caller_predicate(&mut self, mut bound: Predicate, goal: Predicate) -> bool {
@@ -1630,6 +1810,11 @@ impl Ctx<'_> {
         else {
             return None;
         };
+        // A malformed header is diagnosed where it is written. Its error
+        // types must not make an otherwise valid impl appear ambiguous.
+        if self_ty.has_error() || trait_ref.args.iter().any(|ty| ty.has_error()) {
+            return None;
+        }
         let count = self.items.impls[imp].generics.len();
         let vars: Vec<Ty> = (0..count)
             .map(|_| self.new_var(false, TextRange::default()))
@@ -1687,14 +1872,52 @@ impl Ctx<'_> {
         })
     }
 
-    /// A closed associated-type mismatch rules out the candidate. Keep it
-    /// possible if either side still needs inference or proof.
+    /// A known projection can determine an otherwise unconstrained impl
+    /// parameter before its nested trait bounds are probed.
+    fn infer_impl_projection_outputs(&mut self, imp: ImplId, args: &[Ty]) {
+        let projections = self.sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
+        for &projection in projections {
+            let args = crate::ty::map_list(args, |ty| self.known(ty));
+            let projection = projection.subst(args);
+            if !matches!(self.shallow(projection.ty).kind(), TyKind::Infer(_))
+                || projection
+                    .alias
+                    .template_args()
+                    .iter()
+                    .any(|ty| ty.has_infer() || ty.has_error())
+            {
+                continue;
+            }
+            let proof = flux_solve::traits::RigidSolver::new(
+                self.items,
+                self.sigs,
+                &self.param_env,
+                &self.env_projections,
+                &self.unsized_params,
+            );
+            let goal = flux_solve::traits::alias_predicate(projection.alias);
+            if proof.holds(goal, &mut Vec::new()) {
+                let output = proof.normalize_ty(Ty::alias(projection.alias), None);
+                if !output.has_infer() && !output.has_error() {
+                    self.unify(projection.ty, output);
+                }
+            }
+        }
+    }
+
+    /// An associated-type mismatch can rule out a candidate after resolving
+    /// its output under the caller's bounds, including for rigid parameters.
     fn impl_projection_bounds_possible(&mut self, imp: ImplId, args: &[Ty]) -> bool {
         let projections = self.sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
         if projections.is_empty() {
             return true;
         }
         let args = crate::ty::map_list(args, |ty| self.known(ty));
+        let cacheable = args.iter().all(|&ty| stable_goal_type(ty)) && self.stable_solver_env();
+        if cacheable && let Some(&possible) = self.definite_impl_projection_checks.get(&(imp, args))
+        {
+            return possible;
+        }
         let proof = flux_solve::traits::RigidSolver::new(
             self.items,
             self.sigs,
@@ -1702,6 +1925,7 @@ impl Ctx<'_> {
             &self.env_projections,
             &self.unsized_params,
         );
+        let mut complete = true;
         let mismatches: Vec<_> = projections
             .iter()
             .filter_map(|projection| {
@@ -1711,20 +1935,33 @@ impl Ctx<'_> {
                     .args
                     .iter()
                     .chain(projection.alias.family_args)
-                    .copied()
-                    .all(stable_goal_type)
+                    .all(|ty| {
+                        !ty.has_infer() && !ty.has_aliases() && !ty.has_opaques() && !ty.has_error()
+                    })
                 {
+                    complete = false;
+                    return None;
+                }
+                let right = proof.normalize_rhs(projection);
+                if !stable_goal_type(right) {
+                    complete = false;
                     return None;
                 }
                 let left = proof.normalize_ty(Ty::alias(projection.alias), None);
-                let right = proof.normalize_rhs(projection);
-                (stable_goal_type(left) && stable_goal_type(right) && left != right)
-                    .then_some((left, right))
+                let stable = stable_goal_type(left);
+                complete &= stable;
+                (stable && left != right).then_some((left, right))
             })
             .collect();
-        mismatches
+        let possible = mismatches
             .into_iter()
-            .all(|(left, right)| self.probe(|cx| cx.unify(left, right)))
+            .all(|(left, right)| self.probe(|cx| cx.unify(left, right)));
+        // Unknown or cut-off projections remain possible during a probe,
+        // but only a complete check or a concrete mismatch can be reused.
+        if cacheable && (complete || !possible) {
+            self.definite_impl_projection_checks.insert((imp, args), possible);
+        }
+        possible
     }
 
     /// Whether `ty` may implement `t`: through a bound in scope, or an
@@ -1986,18 +2223,23 @@ impl Ctx<'_> {
                 if !check_bounds {
                     return true;
                 }
+                cx.infer_impl_projection_outputs(imp, &vars);
                 let nested = cx.sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
-                nested.iter().all(|p| {
-                    let p = cx.normalize_predicate(p.subst(&vars), TextRange::default());
-                    let args: Vec<Ty> = p.trait_ref.args.to_vec();
-                    cx.may_hold_cached(
-                        p.self_ty,
-                        p.trait_ref.trait_,
-                        Some(&args),
-                        depth + 1,
-                        proven,
-                    )
-                }) && cx.impl_projection_bounds_possible(imp, &vars)
+                nested
+                    .iter()
+                    .all(|p| cx.seed_callable_impl_inputs(p.subst(&vars)))
+                    && nested.iter().all(|p| {
+                        let p = cx.normalize_predicate(p.subst(&vars), TextRange::default());
+                        let args: Vec<Ty> = p.trait_ref.args.to_vec();
+                        cx.may_hold_cached(
+                            p.self_ty,
+                            p.trait_ref.trait_,
+                            Some(&args),
+                            depth + 1,
+                            proven,
+                        )
+                    })
+                    && cx.impl_projection_bounds_possible(imp, &vars)
             })
         })
     }
@@ -2092,12 +2334,21 @@ impl Ctx<'_> {
         };
         let mut found: Vec<(AssocItem, Option<TraitRef>)> = Vec::new();
         if ty.has_params() || matches!(ty.kind(), TyKind::Opaque(_) | TyKind::Dynamic(_)) {
-            let alias_bounds = self.alias_bounds(ty);
+            let mut alias_bounds = self.alias_bounds(ty);
             let known = self.known(ty);
-            for p in self.param_env.clone().into_iter().chain(alias_bounds) {
-                if (p.self_ty == ty || p.self_ty == known)
-                    && let Some(f) = wanted(p.trait_ref.trait_)
-                {
+            let matches_receiver = |p: &Predicate| p.self_ty == ty || p.self_ty == known;
+            let caller_bounds = self.param_env.iter().copied().filter(matches_receiver);
+            if matches!(known.kind(), TyKind::Alias(_)) {
+                // A caller's bound on a projection takes precedence over
+                // the declaration's bound for the same trait.
+                alias_bounds.retain(|declared| {
+                    !caller_bounds
+                        .clone()
+                        .any(|caller| caller.trait_ref.trait_ == declared.trait_ref.trait_)
+                });
+            }
+            for p in caller_bounds.chain(alias_bounds.into_iter().filter(matches_receiver)) {
+                if let Some(f) = wanted(p.trait_ref.trait_) {
                     // Bounds expose methods without an import on a type
                     // parameter or an object's principal/supertraits. Bounds
                     // on projections, opaque types and generic aggregates
@@ -2144,7 +2395,18 @@ impl Ctx<'_> {
             if found.iter().any(|(g, _)| *g == f) {
                 continue;
             }
-            if self.may_implement(ty, t) {
+            // An omitted argument in `Inner::default()` can come from
+            // the expected return type. Keep a trait with a compatible
+            // caller bound even when no concrete impl exists to find yet.
+            if self.may_implement(ty, t)
+                || (!methods
+                    && ty.has_infer()
+                    && (0..self.param_env.len()).any(|index| {
+                        let bound = self.param_env[index];
+                        bound.trait_ref.trait_ == t
+                            && self.can_unify(self.caller_receiver(bound.self_ty, ty), ty)
+                    }))
+            {
                 found.push((f, None));
             }
         }
@@ -2467,10 +2729,19 @@ impl Ctx<'_> {
         infer_missing: bool,
     ) -> Ty {
         let items = self.items;
+        let omitted_types = |path: &flux_hir::Path| {
+            path.args(path.segments.len().saturating_sub(1))
+                .is_none_or(|args| {
+                    args.types.is_empty()
+                        && args.bindings.is_empty()
+                        && args.bounds.is_empty()
+                        && !args.parenthesized
+                })
+        };
         if infer_missing
             && let flux_hir::TypeRef::Path(path) = &self.body.types[ty]
             && path.qself.is_none()
-            && path.args(path.segments.len().saturating_sub(1)).is_none()
+            && omitted_types(path)
             && let Ok(flux_hir::def_map::Resolved::Def(flux_hir::def_map::Def::Struct(s))) =
                 items.resolve(self.module, path, flux_hir::def_map::Ns::Types)
             && !items.structs[s].generics.is_empty()
@@ -2478,12 +2749,14 @@ impl Ctx<'_> {
             let origin = self.source_map.types.get(ty).copied().unwrap_or_default();
             let count = items.structs[s].generics.len();
             let args: Vec<Ty> = (0..count).map(|_| self.new_var(false, origin)).collect();
-            return Ty::adt(s, items.structs[s].name, &args);
+            let resolved = Ty::adt(s, items.structs[s].name, &args);
+            self.check_written_lifetimes(ty, resolved, false, argument);
+            return resolved;
         }
         if infer_missing
             && let flux_hir::TypeRef::Path(path) = &self.body.types[ty]
             && path.qself.is_none()
-            && path.args(path.segments.len().saturating_sub(1)).is_none()
+            && omitted_types(path)
             && let Ok(flux_hir::def_map::Resolved::Def(flux_hir::def_map::Def::TypeAlias(alias))) =
                 items.resolve(self.module, path, flux_hir::def_map::Ns::Types)
             && !items.type_aliases[alias].generics.is_empty()
@@ -2498,13 +2771,15 @@ impl Ctx<'_> {
                 Some(&self.sigs.trait_defaults),
                 &mut Vec::new(),
             );
-            return template.subst(&args);
+            let resolved = template.subst(&args);
+            self.check_written_lifetimes(ty, resolved, false, argument);
+            return resolved;
         }
         // The written type is recorded as the selected trait method's Self
         // argument, or an inherent method's `impl` self type, after
         // inference, alongside written turbofish types; other uses report
         // its named lifetimes then.
-        self.resolve_body_type(
+        self.resolve_body_type_with(
             ty,
             false,
             argument
@@ -2512,6 +2787,7 @@ impl Ctx<'_> {
                     self.body.types[ty],
                     flux_hir::TypeRef::Ref { .. } | flux_hir::TypeRef::Path(_)
                 ),
+            argument && infer_missing,
         )
     }
 
@@ -2795,6 +3071,35 @@ pub(super) mod tests {
                 work.set(Some(count + 1));
             }
         });
+    }
+
+    #[test]
+    fn nested_iterator_equalities_share_selected_impl_requirements() {
+        let mut expression = "std::iter::empty()".to_owned();
+        for _ in 0..14 {
+            expression.push_str(".chain(element())");
+        }
+        let source = format!(
+            "fn element() -> impl Iterator<Item = u32> {{ std::iter::once(7) }}
+             fn iter() -> impl Iterator<Item = u32> {{ {expression} }}"
+        );
+        let (_, _, hir) = flux_hir::lower_text("chain.rs", &source);
+        assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+        let (sigs, errors) = crate::signatures(&hir.items);
+        assert!(errors.is_empty(), "{errors:?}");
+        let (function, (body, source_map)) = hir
+            .bodies
+            .iter()
+            .find(|(id, _)| hir.items.functions[*id].name.as_str() == "iter")
+            .unwrap();
+        IMPL_MATCH_WORK.with(|work| work.set(Some(0)));
+        let result = crate::infer_body(&hir.items, &sigs, function, body, source_map);
+        let count = IMPL_MATCH_WORK.with(|work| work.replace(None).unwrap());
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(
+            count < 4_000,
+            "nested iterator equalities searched {count} impl headers"
+        );
     }
 
     #[test]

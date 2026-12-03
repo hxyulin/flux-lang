@@ -107,8 +107,8 @@ fn unsupported_c_shapes_fail_before_machine_code() {
             "struct Inner(u64,u64);#[repr(transparent)]struct Bad(Inner);unsafe extern \"C\"{fn take(x:Bad);}fn main(){}",
         ),
         (
-            "generic_fat_reference",
-            "extern \"C\" fn identity<T>(x:T)->T{x}fn main(){let n=[7u64;2];let _=identity(&n[..]);}",
+            "generic_trait_object_reference",
+            "trait Trait{} impl Trait for u8{} extern \"C\" fn identity<T>(x:T)->T{x}fn main(){let n:&dyn Trait=&7u8;let _=identity(n);}",
         ),
         (
             "neon_vector",

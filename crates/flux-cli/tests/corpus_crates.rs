@@ -468,6 +468,15 @@ fn tokio_util_default_graph_matches_rustc() {
 }
 
 #[test]
+fn tokio_full_features_match_rustc() {
+    compare_registry_feature_dependencies(
+        "tokio-full",
+        include_str!("../../../tests/corpus/features/tokio.rs"),
+        &[("tokio", "1.54.1", &["full"])],
+    );
+}
+
+#[test]
 fn chrono_default_graph_matches_rustc() {
     compare_registry(
         "chrono",

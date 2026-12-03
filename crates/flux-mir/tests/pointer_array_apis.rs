@@ -71,6 +71,31 @@ fn pointer_array_contracts_match_rustc() {
             true,
         ),
         (
+            "raw_slice_longer_than_allocation",
+            r###"static A:[u16;1]=[2];const S:*const[u16]=core::ptr::slice_from_raw_parts(A.as_ptr(),4);const N:usize=unsafe{core::mem::size_of_val_raw(S)};fn main(){assert_eq!(N,8);}"###,
+            true,
+        ),
+        (
+            "raw_slice_null_reference",
+            r###"const P:*const[u8]=core::ptr::slice_from_raw_parts(core::ptr::null(),2);const S:&[u8]=unsafe{&*P};fn main(){let _=S;}"###,
+            false,
+        ),
+        (
+            "raw_slice_null_non_null",
+            r###"use core::ptr::{self, NonNull};const P:NonNull<[u8]>=unsafe{NonNull::new_unchecked(ptr::slice_from_raw_parts_mut(ptr::null_mut(),2))};fn main(){let _=P;}"###,
+            false,
+        ),
+        (
+            "pointer_distance_distinct_allocations",
+            r###"static A:u16=2;static B:u16=2;const N:isize=unsafe{(&raw const A).offset_from(&raw const B)};fn main(){let _=N;}"###,
+            false,
+        ),
+        (
+            "pointer_distance_fractional_elements",
+            r###"static A:[u16;2]=[2,3];const N:isize=unsafe{A.as_ptr().byte_add(1).offset_from(A.as_ptr())};fn main(){let _=N;}"###,
+            false,
+        ),
+        (
             "promoted_shared",
             r###"const S:&[u8]=unsafe{core::slice::from_raw_parts([2u8,3,5].as_ptr(),2)};fn main(){assert_eq!(S,&[2,3]);}"###,
             true,

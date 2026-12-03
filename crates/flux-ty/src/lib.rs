@@ -61,14 +61,15 @@ use rustc_hash::FxHashMap;
 
 pub use flux_ty_ir::{
     AdtId, AliasTy, ArgTys, Builtins, ClosureArgs, ClosureId, ClosureKind, ClosureOwner,
-    ConstInstance, DynTy, FloatTy, FnDefTy, FnProjection, FnPtrRegions, FnRegion, FnSig, FnSigTy,
-    GenericArgs, InferVar, Instance, IntTy, LenValues, Metadata, Mutability, OpaqueSig, OpaqueTy,
-    ParamTy, Signatures, Ty, TyKind, fn_trait, fn_trait_kind, params_of, subst_list, symbol_list,
+    ConstInstance, DeferredAutoTrait, DynTy, FloatTy, FnDefTy, FnProjection, FnPtrRegions,
+    FnRegion, FnSig, FnSigTy, GenericArgs, InferVar, Instance, IntTy, LenValues, Metadata,
+    Mutability, OpaqueSig, OpaqueTy, ParamTy, Signatures, Ty, TyKind, async_fn_trait_kind, fn_trait,
+    fn_trait_kind, is_call_trait, params_of, subst_list, symbol_list,
 };
 use flux_ty_ir::{impl_index, in_scope, mentions_param, overlap, ty};
 pub use infer::{
-    BuiltinMethod, Capture, CaptureMode, CaptureProj, ClosureInfo, DeferredAutoTrait,
-    InferenceResult, Method, OverloadedDeref, c_char_ptr, c_str_ref, infer_body, infer_const,
+    BuiltinMethod, Capture, CaptureMode, CaptureProj, ClosureInfo, InferenceResult, Method,
+    OverloadedDeref, c_char_ptr, c_str_ref, infer_body, infer_const,
 };
 pub use traits::{Predicate, Projection, TraitRef, TraitSig};
 
@@ -142,7 +143,7 @@ fn uses_param(ty: Ty, index: u32) -> bool {
         TyKind::Tuple(list) | TyKind::Adt(_, list) | TyKind::Closure(_, list) => {
             list.iter().any(|&t| uses_param(t, index))
         }
-        TyKind::FnPtr(_) => ty.children().any(|t| uses_param(t, index)),
+        TyKind::FnPtr(_) | TyKind::Dynamic(_) => ty.children().any(|t| uses_param(t, index)),
         _ => mentions_param(ty, index),
     }
 }
@@ -161,19 +162,21 @@ fn opaque_sigs(
     let count = scope.generics.len() as u32;
     let mut out = Vec::new();
     for decl in function.opaques.iter() {
-        let this = Ty::param(count, decl.name);
+        let scope = TypeScope {
+            opaque_self: Some(Ty::param(count, decl.name)),
+            ..scope
+        };
         let mut predicates = Vec::new();
         let mut projections = Vec::new();
         let mut bound_origins = Vec::new();
-        for (origin, b) in decl.bounds.iter().enumerate() {
+        for (origin, written) in decl.predicates.iter().enumerate() {
+            let self_ty = resolve_type(items, module, &written.ty, scope, written.ty_range, errors);
             if let Some((trait_ref, bindings)) =
-                traits::resolve_bound(items, module, b, this, scope, errors)
+                traits::resolve_bound(items, module, &written.bound, self_ty, scope, errors)
+                && self_ty != Ty::ERROR
             {
                 bound_origins.push(origin as u32);
-                predicates.push(Predicate {
-                    self_ty: this,
-                    trait_ref,
-                });
+                predicates.push(trait_ref.with_self(self_ty));
                 projections.extend(bindings);
             }
         }
@@ -403,12 +406,13 @@ fn impl_type(
         generics: &generics,
         consts: &consts,
         signature_of: Some("implementations"),
+        defaults: Some(&sigs.trait_defaults),
         lens,
         ..TypeScope::default()
     };
     // The impl header may project through its own generic bounds, as in
     // `impl<A: Array> Trait for [A::Item]`. The later signature pass checks
-    // these predicates completely once trait defaults and supertraits exist.
+    // these predicates completely with the resolved Self in scope.
     let preliminary = resolve_predicates(
         items,
         sigs,
@@ -504,6 +508,27 @@ pub fn check_main(items: &ItemTree, sigs: &Signatures) -> Option<Diagnostic> {
     let krate = items.main_crate();
     let root = items.module_of(krate);
     let data = &items.crates[krate.0 as usize];
+    if items.uses_native_entry(krate) {
+        if data.no_std && !items.std_available(root) {
+            let dispatch = Symbol::intern("__flux_dispatch_panic");
+            let count = items.functions.values().filter(|function| {
+                function.link_name == Some(dispatch)
+                    && !function.is_extern
+                    && !items.is_core(function.loc.module)
+            }).count();
+            if count != 1 {
+                let message = if count == 0 {
+                    "`#[panic_handler]` function required, but not found"
+                } else {
+                    "multiple `#[panic_handler]` functions found"
+                };
+                let mut diagnostic = Diagnostic::new(TextRange::empty(0), message);
+                diagnostic.file = items.modules[root].file;
+                return Some(diagnostic);
+            }
+        }
+        return None;
+    }
     if data.no_std && !items.std_available(root) {
         return Some(Diagnostic {
             file: items.modules[root].file,
@@ -1084,6 +1109,26 @@ fn check(
             sigs.hidden.insert((id, i as u32), ty);
         }
     }
+    for (id, goal) in std::mem::take(&mut sigs.pending_impl_return_auto_traits) {
+        let proof = flux_solve::traits::RigidSolver::new(
+            items,
+            &sigs,
+            &goal.caller_bounds,
+            &goal.caller_projections,
+            &goal.unsized_params,
+        );
+        if !proof.holds(goal.predicate, &mut Vec::new()) {
+            if let Some(body) = bodies.get_mut(id) {
+                body.deferred_auto_traits.push(goal);
+            } else {
+                diagnostics.push(Diagnostic {
+                    file: items.functions[id].loc.file,
+                    range: goal.range,
+                    message: "return type does not satisfy trait method bounds".to_owned(),
+                });
+            }
+        }
+    }
     fn recursive_opaque(sigs: &Signatures, ty: Ty, target: (FunctionId, u32)) -> bool {
         let mut pending = vec![ty];
         let mut seen = rustc_hash::FxHashSet::default();
@@ -1143,7 +1188,8 @@ fn check(
         items.resolve_diagnostic(diagnostic);
     }
     Diagnostic::sort(&mut diagnostics);
-    let (expectation_errors, mut warnings) = items.overflow_expectation_diagnostics();
+    let (expectation_errors, mut warnings) =
+        items.lint_expectation_diagnostics(&["overflowing_literals"]);
     diagnostics.extend(expectation_errors.into_iter().map(|mut d| {
         items.resolve_diagnostic(&mut d);
         d
@@ -1195,8 +1241,8 @@ pub enum PatternConst {
     /// An evaluated shared string. Its contents are compared in MIR; a finite
     /// set of strings cannot exhaust the string domain.
     Str,
-    /// Exact elements of a shared byte-slice constant pattern.
-    Bytes(Vec<u8>),
+    /// Exact elements of a shared slice constant pattern.
+    Slice(Vec<PatternConst>),
     Scalar(i128),
     Float(u64),
     Aggregate(Vec<PatternConst>),
@@ -1206,10 +1252,21 @@ pub enum PatternConst {
     },
 }
 
+/// The element of a shared slice pattern. The element itself must be structural.
+pub fn slice_pattern_element(ty: Ty) -> Option<Ty> {
+    let TyKind::Ref(Mutability::Not, pointee) = ty.kind() else {
+        return None;
+    };
+    match pointee.kind() {
+        TyKind::Slice(element) => Some(element),
+        _ => None,
+    }
+}
+
 /// Whether a constant of `ty` can be matched structurally. ADTs require
 /// derived PartialEq; a handwritten equality method cannot define patterns.
-/// Enum payloads are checked against the evaluated active variant; references
-/// remain outside this subset. Thin raw-pointer values are checked after
+/// Enum payloads are checked against the evaluated active variant. Shared
+/// slices require structural elements. Thin raw-pointer values are checked after
 /// evaluation; only integer-address values can define structural patterns.
 pub fn structural_pattern_type(items: &ItemTree, sigs: &Signatures, ty: Ty) -> bool {
     fn check(items: &ItemTree, sigs: &Signatures, ty: Ty, depth: u32) -> bool {
@@ -1219,11 +1276,16 @@ pub fn structural_pattern_type(items: &ItemTree, sigs: &Signatures, ty: Ty) -> b
         match ty.kind() {
             TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char | TyKind::Error => true,
             TyKind::RawPtr(_, pointee) => !sigs.is_unsized(pointee),
+            TyKind::Ref(..) => slice_pattern_element(ty)
+                .is_some_and(|element| check(items, sigs, element, depth + 1)),
             TyKind::Tuple(fields) => fields.iter().all(|&t| check(items, sigs, t, depth + 1)),
             TyKind::Array(elem, len) => {
                 len.as_usize().is_some() && check(items, sigs, elem, depth + 1)
             }
             TyKind::Adt(adt, _) => {
+                if flux_solve::is_lang_struct(items, adt.strukt, "phantom_data") {
+                    return true;
+                }
                 !items.structs[adt.strukt].is_union
                     && items
                         .functions
@@ -1310,6 +1372,7 @@ pub fn check_deferred_patterns(
             body,
             source_map,
             &result.pat_types,
+            &result.resolved_patterns,
             &result.pat_derefs,
             &result.expr_types,
             &values,
@@ -1482,14 +1545,19 @@ fn supported_union_field(
     checked.insert(ty, false);
     let supported = match ty.kind() {
         TyKind::Param(_) => true,
+        // A sized, abstract associated type gets its layout when the union
+        // is instantiated, just as an ordinary type parameter does.
+        TyKind::Alias(alias) if regions::slots(items, ty) == 0 => items.traits[alias.trait_]
+            .types
+            .iter()
+            .any(|member| member.name == alias.name && !member.maybe_unsized),
         TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char => true,
         TyKind::Tuple(fields) => fields
             .iter()
             .all(|&field| supported_union_field(items, sigs, field, checked, depth + 1)),
-        // A raw pointer stores only its address. Pointee fields may be
-        // recursive and need no expansion; metadata and region slots still
-        // have to fit the region-free representation of this union subset.
-        TyKind::RawPtr(_, pointee) => regions::slots(items, ty) == 0 && !sigs.is_unsized(pointee),
+        // A thin raw pointer stores only its address. Its pointee can be
+        // recursive, while borrow checking still uses its declared regions.
+        TyKind::RawPtr(_, pointee) => !sigs.is_unsized(pointee),
         // Function pointers carry no borrowed value. Their parameter references
         // are late-bound; signature resolution rejects named lifetimes and
         // reference returns that would require tracking regions in the pointer.
@@ -1499,6 +1567,8 @@ fn supported_union_field(
             (len.as_usize().is_some() || len.has_params())
                 && supported_union_field(items, sigs, elem, checked, depth + 1)
         }
+        // PhantomData has no storage, even when its argument carries a region.
+        TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "phantom_data") => true,
         // NonNull stores its raw pointer, including when the pointee is an
         // associated type. Apply the same metadata and region checks as for
         // a raw pointer field, without treating the pointee as stored data.
@@ -1510,14 +1580,10 @@ fn supported_union_field(
             })
         }
         TyKind::Adt(adt, args) => {
-            // Region slots also occur in type arguments, even when they are
-            // phantom. Check these with the same memoized traversal rather
-            // than expanding a shared generic type's region slots repeatedly.
-            items.structs[adt.strukt].generics.lifetimes.is_empty()
-                && args.iter().all(|&arg| {
-                    matches!(arg.kind(), TyKind::Value(_))
-                        || supported_union_field(items, sigs, arg, checked, depth + 1)
-                })
+            args.iter().all(|&arg| {
+                matches!(arg.kind(), TyKind::Value(_))
+                    || supported_union_field(items, sigs, arg, checked, depth + 1)
+            })
                 && flux_solve::contents(sigs, ty).is_some_and(|fields| {
                     fields.iter().enumerate().all(|(i, &field)| {
                         supported_union_member(

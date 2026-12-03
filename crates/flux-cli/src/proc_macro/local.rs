@@ -1,5 +1,8 @@
 //! Builds isolated macro hosts with Flux's token API, using rustc as a bootstrap compiler.
 
+mod session;
+pub(super) use session::Catalog;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,24 +95,24 @@ pub fn build_host(
 {transformed}
 extern crate proc_macro as __flux_proc_macro;
 fn main() {{
-    __flux_proc_macro::__flux_enter_host();
-    let result = std::panic::catch_unwind(|| -> Result<(), String> {{
-        let args: Vec<_> = std::env::args_os().collect();
-        if args.len()!=5 {{return Err("expected macro name and protocol paths".into());}}
-        let read = |path: &std::ffi::OsStr| -> Result<__flux_proc_macro::TokenStream,String> {{
-            let bytes=std::fs::read(path).map_err(|e|e.to_string())?;
-            __flux_proc_macro::TokenStream::from_wire(&bytes).map_err(|e|e.to_string())
-        }};
-        let attribute=read(&args[2])?;
-        let input=read(&args[3])?;
-        let _ = (&attribute, &input);
-        let output: __flux_proc_macro::TokenStream=match args[1].to_str().ok_or("invalid macro name")? {{
-            {arms}
-            _=>return Err("unknown procedural macro".into()),
-        }};
-        std::fs::write(&args[4],output.to_wire()).map_err(|e|e.to_string())
+    let result = ::std::panic::catch_unwind(|| {{
+        __flux_proc_macro::__flux_serve(|name, attribute, input| {{
+            let _ = (&attribute, &input);
+            let output = match name {{
+                {arms}
+                _=>return ::std::result::Result::Err("unknown procedural macro".into()),
+            }};
+            ::std::result::Result::Ok(output)
+        }})
     }});
-    match result {{Ok(Ok(()))=>{{}},Ok(Err(e))=>{{eprintln!("{{e}}");std::process::exit(1);}},Err(_)=>std::process::exit(1)}}
+    match result {{
+        ::std::result::Result::Ok(::std::result::Result::Ok(())) => {{}},
+        ::std::result::Result::Ok(::std::result::Result::Err(e)) => {{
+            ::std::eprintln!("{{e}}");
+            ::std::process::exit(1);
+        }},
+        ::std::result::Result::Err(_) => ::std::process::exit(1),
+    }}
 }}
 "#
     );
@@ -173,8 +176,6 @@ pub struct Export {
 
 pub struct PreparedSource {
     pub text: String,
-    /// Physical root bytes used to generate the wrapper.
-    pub original: String,
     pub exports: Vec<Export>,
     pub path: PathBuf,
     pub mirror: PathBuf,
@@ -185,15 +186,14 @@ pub fn prepare_source(source: &Path, output: &Path) -> Result<PreparedSource, St
     prepare_source_with_cfg(source, output, &host_cfg()?)
 }
 
-pub fn prepare_source_with_cfg(
+fn prepare_source_with_cfg(
     source: &Path,
     output: &Path,
     cfg: &HashSet<String>,
 ) -> Result<PreparedSource, String> {
     let text = std::fs::read_to_string(source)
         .map_err(|e| format!("cannot read procedural macro source: {e}"))?;
-    let original_text = text;
-    let (text, exports) = transform(&original_text, cfg)?;
+    let (text, exports) = transform(&text, cfg)?;
     let mirror = output.join("sources");
     let parent = source
         .parent()
@@ -244,7 +244,6 @@ pub fn prepare_source_with_cfg(
     }
     Ok(PreparedSource {
         text,
-        original: original_text,
         exports,
         path,
         mirror,
@@ -368,27 +367,6 @@ fn expand_attribute(
     Ok(())
 }
 
-pub fn item_enabled(
-    node: flux_syntax::SyntaxNode<'_>,
-    cfg: &HashSet<String>,
-) -> Result<bool, String> {
-    let mut attributes = Vec::new();
-    for attr in node.children().filter_map(ast::Attr::cast) {
-        expand_attribute(attribute_tokens(attr)?, cfg, &mut attributes, 0)?;
-    }
-    for tokens in attributes {
-        if matches!(tokens.first(), Some(TokenTree::Ident(name)) if name == "cfg") {
-            let [_, TokenTree::Group(group)] = tokens.as_slice() else {
-                return Err("expected cfg predicate".into());
-            };
-            if !predicate(&group.stream().into_iter().collect::<Vec<_>>(), cfg)? {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
 fn transform(text: &str, cfg: &HashSet<String>) -> Result<(String, Vec<Export>), String> {
     let parse = flux_syntax::parse_source_file(text);
     if !parse.errors().is_empty() {
@@ -430,103 +408,11 @@ fn transform(text: &str, cfg: &HashSet<String>) -> Result<(String, Vec<Export>),
         for (attr, expanded) in attributes {
             let mut retained = Vec::new();
             for tokens in expanded {
-                let Some(TokenTree::Ident(name)) = tokens.first() else {
-                    retained.push(tokens);
-                    continue;
-                };
-                let kind = match name.to_string().as_str() {
-                    "proc_macro" => ProcMacroKind::Function,
-                    "proc_macro_attribute" => ProcMacroKind::Attribute,
-                    "proc_macro_derive" => ProcMacroKind::Derive,
-                    _ => {
-                        retained.push(tokens);
-                        continue;
-                    }
-                };
-                if kind != ProcMacroKind::Derive && tokens.len() != 1 {
-                    return Err("procedural macro entry attributes do not accept arguments".into());
-                }
-                let function = function
-                    .name()
-                    .ok_or("expected a procedural macro function name")?
-                    .text()
-                    .to_owned();
-                let (name, helpers) = if kind == ProcMacroKind::Derive {
-                    if tokens.len() != 2 {
-                        return Err("expected derive arguments".into());
-                    }
-                    let Some(TokenTree::Group(args)) = tokens.get(1) else {
-                        return Err("expected derive arguments".into());
-                    };
-                    if args.delimiter() != Delimiter::Parenthesis {
-                        return Err("expected parenthesized derive arguments".into());
-                    }
-                    let mut args = args.stream().into_iter();
-                    let Some(TokenTree::Ident(name)) = args.next() else {
-                        return Err("expected derive name".into());
-                    };
-                    if flux_syntax::LexedStr::with_edition(&name.to_string(), Edition::E2024)
-                        .kind(0)
-                        != flux_syntax::SyntaxKind::IDENT
-                    {
-                        return Err("expected a derive identifier".into());
-                    }
-                    let mut helpers = Vec::new();
-                    let comma = |token: &TokenTree| matches!(token, TokenTree::Punct(p) if p.as_char() == ',');
-                    let rest: Vec<_> = args.collect();
-                    if !rest.is_empty() {
-                        if !comma(&rest[0]) {
-                            return Err("expected `,` after derive name".into());
-                        }
-                        if rest.len() > 1 {
-                            let helper = match &rest[1..] {
-                                [TokenTree::Ident(name), TokenTree::Group(group)]
-                                    if name == "attributes" =>
-                                {
-                                    group
-                                }
-                                [TokenTree::Ident(name), TokenTree::Group(group), trailing]
-                                    if name == "attributes" && comma(trailing) =>
-                                {
-                                    group
-                                }
-                                _ => return Err("expected derive helper attributes".into()),
-                            };
-                            if helper.delimiter() != Delimiter::Parenthesis {
-                                return Err("expected parenthesized helper attributes".into());
-                            }
-                            let mut want_name = true;
-                            for token in helper.stream() {
-                                match token {
-                                    TokenTree::Ident(ident) if want_name => {
-                                        if flux_syntax::LexedStr::with_edition(
-                                            &ident.to_string(),
-                                            Edition::E2024,
-                                        )
-                                        .kind(0)
-                                            != flux_syntax::SyntaxKind::IDENT
-                                        {
-                                            return Err("expected a helper identifier".into());
-                                        }
-                                        helpers.push(ident.to_string());
-                                        want_name = false;
-                                    }
-                                    token if !want_name && comma(&token) => want_name = true,
-                                    _ => return Err("expected comma-separated helper names".into()),
-                                }
-                            }
-                        }
-                    }
-                    (name.to_string(), helpers)
+                if let Some(export) = macro_export(function, &tokens)? {
+                    exports.push(export);
                 } else {
-                    (function.clone(), Vec::new())
-                };
-                exports.push(Export {
-                    name,
-                    function,
-                    kind,
-                    helpers,
-                });
+                    retained.push(tokens);
+                }
             }
             let mut replacement = retained
                 .into_iter()
@@ -553,6 +439,116 @@ fn transform(text: &str, cfg: &HashSet<String>) -> Result<(String, Vec<Export>),
     Ok((transformed, exports))
 }
 
+pub(crate) fn function_exports(
+    function: ast::Fn<'_>,
+    cfg: &HashSet<String>,
+) -> Result<Vec<Export>, String> {
+    let mut attributes = Vec::new();
+    for attr in function.attrs() {
+        expand_attribute(attribute_tokens(attr)?, cfg, &mut attributes, 0)?;
+    }
+    let mut exports = Vec::new();
+    for tokens in attributes {
+        if let Some(export) = macro_export(function, &tokens)? {
+            exports.push(export);
+        }
+    }
+    Ok(exports)
+}
+
+fn macro_export(function: ast::Fn<'_>, tokens: &[TokenTree]) -> Result<Option<Export>, String> {
+    let Some(TokenTree::Ident(name)) = tokens.first() else {
+        return Ok(None);
+    };
+    let kind = match name.to_string().as_str() {
+        "proc_macro" => ProcMacroKind::Function,
+        "proc_macro_attribute" => ProcMacroKind::Attribute,
+        "proc_macro_derive" => ProcMacroKind::Derive,
+        _ => return Ok(None),
+    };
+    if kind != ProcMacroKind::Derive && tokens.len() != 1 {
+        return Err("procedural macro entry attributes do not accept arguments".into());
+    }
+    let function = function
+        .name()
+        .ok_or("expected a procedural macro function name")?
+        .text()
+        .to_owned();
+    let (name, helpers) = if kind == ProcMacroKind::Derive {
+        if tokens.len() != 2 {
+            return Err("expected derive arguments".into());
+        }
+        let Some(TokenTree::Group(args)) = tokens.get(1) else {
+            return Err("expected derive arguments".into());
+        };
+        if args.delimiter() != Delimiter::Parenthesis {
+            return Err("expected parenthesized derive arguments".into());
+        }
+        let mut args = args.stream().into_iter();
+        let Some(TokenTree::Ident(name)) = args.next() else {
+            return Err("expected derive name".into());
+        };
+        if flux_syntax::LexedStr::with_edition(&name.to_string(), Edition::E2024).kind(0)
+            != flux_syntax::SyntaxKind::IDENT
+        {
+            return Err("expected a derive identifier".into());
+        }
+        let mut helpers = Vec::new();
+        let comma = |token: &TokenTree| matches!(token, TokenTree::Punct(p) if p.as_char() == ',');
+        let rest: Vec<_> = args.collect();
+        if !rest.is_empty() {
+            if !comma(&rest[0]) {
+                return Err("expected `,` after derive name".into());
+            }
+            if rest.len() > 1 {
+                let helper = match &rest[1..] {
+                    [TokenTree::Ident(name), TokenTree::Group(group)] if name == "attributes" => {
+                        group
+                    }
+                    [TokenTree::Ident(name), TokenTree::Group(group), trailing]
+                        if name == "attributes" && comma(trailing) =>
+                    {
+                        group
+                    }
+                    _ => return Err("expected derive helper attributes".into()),
+                };
+                if helper.delimiter() != Delimiter::Parenthesis {
+                    return Err("expected parenthesized helper attributes".into());
+                }
+                let mut want_name = true;
+                for token in helper.stream() {
+                    match token {
+                        TokenTree::Ident(ident) if want_name => {
+                            if flux_syntax::LexedStr::with_edition(
+                                &ident.to_string(),
+                                Edition::E2024,
+                            )
+                            .kind(0)
+                                != flux_syntax::SyntaxKind::IDENT
+                            {
+                                return Err("expected a helper identifier".into());
+                            }
+                            helpers.push(ident.to_string());
+                            want_name = false;
+                        }
+                        token if !want_name && comma(&token) => want_name = true,
+                        _ => return Err("expected comma-separated helper names".into()),
+                    }
+                }
+            }
+        }
+        (name.to_string(), helpers)
+    } else {
+        (function.clone(), Vec::new())
+    };
+    Ok(Some(Export {
+        name,
+        function,
+        kind,
+        helpers,
+    }))
+}
+
 /// Registers a local executable through HIR's shared host-expander interface.
 pub fn descriptors(executable: &Path, exports: Vec<Export>) -> Vec<ProcMacro> {
     let identity = super::flib::HostIdentity::local(executable).ok();
@@ -560,6 +556,7 @@ pub fn descriptors(executable: &Path, exports: Vec<Export>) -> Vec<ProcMacro> {
         || executable.to_owned(),
         |identity| identity.local_path().to_owned(),
     );
+    let catalog = Arc::new(Catalog::default());
     exports
         .into_iter()
         .map(|export| ProcMacro {
@@ -570,6 +567,7 @@ pub fn descriptors(executable: &Path, exports: Vec<Export>) -> Vec<ProcMacro> {
                 identity: identity.clone(),
                 executable: executable.clone(),
                 name: export.name,
+                catalog: Some(catalog.clone()),
             }),
         })
         .collect()
@@ -580,16 +578,19 @@ struct LocalHost {
     executable: PathBuf,
     name: String,
     identity: Option<super::flib::HostIdentity>,
+    catalog: Option<Arc<Catalog>>,
 }
 
 pub(super) fn restore_host(
     identity: super::flib::HostIdentity,
     name: String,
+    catalog: Option<Arc<Catalog>>,
 ) -> Arc<dyn ProcMacroExpander> {
     Arc::new(LocalHost {
         executable: identity.local_path().to_owned(),
         name,
         identity: Some(identity),
+        catalog,
     })
 }
 impl ProcMacroExpander for LocalHost {
@@ -600,30 +601,59 @@ impl ProcMacroExpander for LocalHost {
         if let Some(identity) = &self.identity {
             identity.verify()?;
         }
-        if invocation
-            .tokens
-            .iter()
-            .chain(invocation.attributes.iter().flatten())
-            .any(|token| token.origin.ctxt != 0)
-        {
-            return Err(
-                "proc-macro inputs with non-root macro_rules hygiene are not supported yet".into(),
-            );
-        }
         let body = input_tokens(&invocation.tokens)?;
         let attributes = input_tokens(invocation.attributes.as_deref().unwrap_or_default())?;
-        let output = execute(
-            &self.executable,
-            &self.name,
-            attributes,
-            body,
-            &invocation,
-            std::time::Duration::from_secs(60),
-        )?;
+        let output = if let Some(catalog) = &self.catalog {
+            catalog.expand(
+                &self.executable,
+                &self.name,
+                &attributes,
+                &body,
+                &invocation,
+            )?
+        } else {
+            execute(
+                &self.executable,
+                &self.name,
+                attributes,
+                body,
+                &invocation,
+                std::time::Duration::from_secs(60),
+            )?
+        };
         if let Some(identity) = &self.identity {
             identity.verify()?;
         }
         output_tokens(output, &invocation)
+    }
+}
+
+#[derive(Debug)]
+struct ExchangeDirectory(PathBuf);
+
+impl ExchangeDirectory {
+    fn create() -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "flux-local-proc-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory)
+            .map_err(|error| format!("cannot create procedural macro request: {error}"))?;
+        let mut exchange = Self(directory);
+        exchange.0 = exchange
+            .0
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        Ok(exchange)
+    }
+}
+
+impl Drop for ExchangeDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -635,28 +665,15 @@ fn execute(
     invocation: &ProcMacroInput,
     timeout: std::time::Duration,
 ) -> Result<TokenStream, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    struct Files(PathBuf);
-    impl Drop for Files {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let dir = std::env::temp_dir().join(format!(
-        "flux-local-proc-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&dir)
-        .map_err(|e| format!("cannot create procedural macro request: {e}"))?;
-    let files = Files(dir);
+    let files = ExchangeDirectory::create()?;
     let attr = files.0.join("attribute");
     let source = files.0.join("input");
     let output = files.0.join("output");
+    let snapshot = files.0.join("source");
     std::fs::write(&attr, attributes.to_wire())
         .and_then(|()| std::fs::write(&source, input.to_wire()))
+        .and_then(|()| std::fs::write(&snapshot, invocation.source.text()))
         .map_err(|e| format!("cannot write procedural macro request: {e}"))?;
     let mut child = Command::new(executable)
         .arg(name)
@@ -669,6 +686,21 @@ fn execute(
         .env("FLUX_PROC_MACRO_ATTRIBUTE", &attr)
         .env("FLUX_PROC_MACRO_INPUT", &source)
         .env("FLUX_PROC_MACRO_OUTPUT", &output)
+        .env("FLUX_PROC_MACRO_SOURCE", &snapshot)
+        .env("FLUX_PROC_MACRO_SOURCE_PATH", &invocation.source.path)
+        .env(
+            "FLUX_PROC_MACRO_MIXED_CONTEXT",
+            invocation.mixed_context.to_string(),
+        )
+        .env(
+            "FLUX_PROC_MACRO_SOURCE_COORDINATES",
+            format!(
+                "{} {} {}",
+                invocation.range_base,
+                invocation.call.start(),
+                invocation.call.end()
+            ),
+        )
         .spawn()
         .map_err(|e| format!("cannot run procedural macro: {e}"))?;
     let start = Instant::now();
@@ -689,7 +721,11 @@ fn execute(
     if !status.success() {
         return Err(format!("procedural macro `{name}` failed ({status})"));
     }
-    if std::fs::metadata(&output)
+    read_output(&output)
+}
+
+fn read_output(output: &Path) -> Result<TokenStream, String> {
+    if std::fs::metadata(output)
         .map_err(|e| format!("cannot read procedural macro output: {e}"))?
         .len()
         > 64 * 1024 * 1024
@@ -702,7 +738,11 @@ fn execute(
 }
 
 fn token_span(token: &ProcMacroToken) -> Span {
-    Span::new(token.origin.range.start(), token.origin.range.end())
+    Span::with_context(
+        token.origin.range.start(),
+        token.origin.range.end(),
+        token.origin.ctxt,
+    )
 }
 fn identifier(text: &str, span: Span) -> Result<Ident, String> {
     let raw = text.strip_prefix("r#");
@@ -758,9 +798,10 @@ fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
                     delimiter
                 };
                 let mut group = Group::new(delimiter, stream);
-                group.set_span(Span::new(
+                group.set_span(Span::with_context(
                     token.origin.range.start(),
                     tokens[cursor.saturating_sub(1)].origin.range.end(),
+                    token.origin.ctxt,
                 ));
                 output.push(TokenTree::Group(group));
             } else if is_close(token.kind) {
@@ -793,7 +834,11 @@ fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
                         );
                     }
                     text.push_str(&next.text);
-                    span = Span::new(token.origin.range.start(), next.origin.range.end());
+                    span = Span::with_context(
+                        token.origin.range.start(),
+                        next.origin.range.end(),
+                        token.origin.ctxt,
+                    );
                     *cursor += 1;
                 }
                 let mut literal = Literal::from_str(&text).map_err(|e| e.to_string())?;
@@ -855,7 +900,7 @@ fn output_tokens(
                 invocation.call
             },
             group: TokenOrigin::SYNTHETIC,
-            ctxt: 0,
+            ctxt: span.context(),
         };
         if text == "'" {
             out.push(ProcMacroToken {
@@ -973,6 +1018,7 @@ fn output_tokens(
             previous.text.push_str(&token.text);
             previous.kind = SyntaxKind::LIFETIME_IDENT;
             previous.joint = token.joint;
+            previous.origin.ctxt = token.origin.ctxt;
         } else {
             joined.push(token);
         }
@@ -981,17 +1027,24 @@ fn output_tokens(
         return Err("unpaired lifetime punctuation from local macro".into());
     }
     let mut origins = std::collections::HashMap::new();
+    let mut contexts = HashSet::from([0, invocation.mixed_context]);
     for token in invocation
         .tokens
         .iter()
         .chain(invocation.attributes.iter().flatten())
     {
+        contexts.insert(token.origin.ctxt);
         origins
-            .entry((token.origin.range, token.text.as_str()))
+            .entry((token.origin.range, token.text.as_str(), token.origin.ctxt))
             .or_insert(token);
     }
     for token in &mut joined {
-        if let Some(original) = origins.get(&(token.origin.range, token.text.as_str())) {
+        if !contexts.contains(&token.origin.ctxt) {
+            return Err("unknown source context from local procedural macro".into());
+        }
+        if let Some(original) =
+            origins.get(&(token.origin.range, token.text.as_str(), token.origin.ctxt))
+        {
             token.origin = original.origin;
             token.edition = original.edition;
         }
@@ -1043,6 +1096,7 @@ mod tests {
                 .collect();
             ProcMacroInput {
                 invocation_crate: 1,
+                invocation_index: 0,
                 tokens,
                 attributes: None,
                 source: db.shared(root),
@@ -1140,26 +1194,41 @@ use proc_macro::TokenStream;
         invocation
             .environment
             .insert("PID_FILE".into(), pid_file.to_str().unwrap().into());
-        let error = execute(
-            &script,
-            "hang",
-            TokenStream::new(),
-            TokenStream::new(),
-            &invocation,
-            // The shell needs time to start and write the PID we check below.
-            std::time::Duration::from_secs(2),
-        )
-        .unwrap_err();
-        assert!(error.contains("timed out"), "{error}");
-        let pid = std::fs::read_to_string(pid_file).unwrap();
-        assert!(
-            !Command::new("/bin/kill")
-                .args(["-0", pid.trim()])
-                .output()
-                .unwrap()
-                .status
-                .success(),
-            "timed-out host still exists"
-        );
+        // The shell needs time to start and write the PID we check below.
+        let timeout = std::time::Duration::from_secs(2);
+        for persistent in [false, true] {
+            let error = if persistent {
+                let mut host = session::Session::start(&script, &invocation).unwrap();
+                host.expand(
+                    "hang",
+                    &TokenStream::new(),
+                    &TokenStream::new(),
+                    &invocation,
+                    timeout,
+                )
+            } else {
+                execute(
+                    &script,
+                    "hang",
+                    TokenStream::new(),
+                    TokenStream::new(),
+                    &invocation,
+                    timeout,
+                )
+            }
+            .unwrap_err();
+            assert!(error.contains("timed out"), "{error}");
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            assert!(
+                !Command::new("/bin/kill")
+                    .args(["-0", pid.trim()])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "timed-out host still exists"
+            );
+            std::fs::remove_file(&pid_file).unwrap();
+        }
     }
 }

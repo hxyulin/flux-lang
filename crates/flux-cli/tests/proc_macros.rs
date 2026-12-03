@@ -18,6 +18,15 @@ use proc_macro::{TokenStream,TokenTree};
 static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
 #[proc_macro] pub fn counter(_:TokenStream)->TokenStream {COUNT.fetch_add(1,std::sync::atomic::Ordering::SeqCst).to_string().parse().unwrap()}
 #[proc_macro] pub fn identity(input:TokenStream)->TokenStream {input}
+#[proc_macro] pub fn generated_core(_:TokenStream)->TokenStream {
+    "fn generated() -> usize { ::core::mem::size_of::<u64>() }".parse().unwrap()
+}
+#[proc_macro] pub fn ungrouped(_:TokenStream)->TokenStream {
+    let group = proc_macro::Group::new(proc_macro::Delimiter::None, "1u32 + 2".parse().unwrap());
+    let mut output = TokenStream::from(TokenTree::Group(group));
+    output.extend("* 3".parse::<TokenStream>().unwrap());
+    output
+}
 #[proc_macro] pub fn size_of_type(input:TokenStream)->TokenStream {
     let mut tokens = input.into_iter();
     let Some(TokenTree::Group(ty)) = tokens.next() else { panic!("expected a grouped type") };
@@ -81,6 +90,12 @@ pub fn configured_enum(input: TokenStream) -> TokenStream {
     "impl Status { fn available() -> Self { Self::Available(17) } }".parse().unwrap()
 }
 
+#[proc_macro_derive(CheckDefault, attributes(default))]
+pub fn check_default(input: TokenStream) -> TokenStream {
+    assert!(input.to_string().contains("default"));
+    TokenStream::new()
+}
+
 macro_rules! declare_generated {
     ($bang:ident, $attribute:ident, $derive:ident, $helper:ident) => {
         #[proc_macro] pub fn $bang(input:TokenStream)->TokenStream {input}
@@ -113,6 +128,16 @@ enum Status {
     Available(#[cfg_attr(all(), answer)] u32),
     #[cfg_attr(all(), cfg(any()))]
     Unavailable(MissingType),
+}
+#[derive(Default, host::CheckDefault)]
+enum DefaultStatus {
+    #[default]
+    Ready,
+}
+#[derive(core::default::Default, host::CheckDefault)]
+enum ConfiguredDefault {
+    #[cfg_attr(all(), default)]
+    Ready,
 }
 #[add(29)] fn original()->usize{13}
 id!(fn generated()->usize{17});
@@ -161,11 +186,15 @@ mod inherited_attribute {
     pub fn block_value() -> u32 { nested::block_value() }
 }
 fn main(){
+    assert!(matches!(DefaultStatus::default(), DefaultStatus::Ready));
+    assert!(matches!(ConfiguredDefault::default(), ConfiguredDefault::Ready));
+    assert_eq!(legacy_host::through_external!(), 83usize);
     assert_eq!(inherited_attribute::value(),37);
     assert_eq!(inherited_attribute::block_value(),37);
     let qualified=Qualified(37); assert_eq!(qualified.clone().0,37);
     assert_eq!(forwarded_local!(17),17);
     assert_eq!(anonymous(&3,7),7);
+    assert_eq!(host::ungrouped!(),7);
     assert_eq!(later_consumer::Late::value(),29);
     assert_eq!(later_consumer::derived(),42);
     assert_eq!(later_consumer::attributed(),47);
@@ -201,7 +230,7 @@ fn native_macros_match_rustc() {
     write(
         &root,
         "Cargo.toml",
-        "[workspace]\nmembers=[\"app\",\"host\"]\nresolver=\"3\"\n",
+        "[workspace]\nmembers=[\"app\",\"host\",\"legacy-host\"]\nresolver=\"3\"\n",
     );
     write(
         &root,
@@ -211,8 +240,24 @@ fn native_macros_match_rustc() {
     write(&root, "host/src/lib.rs", MACROS);
     write(
         &root,
+        "legacy-host/Cargo.toml",
+        "[package]\nname=\"legacy-host\"\nversion=\"0.1.0\"\nedition=\"2015\"\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        &root,
+        "legacy-host/src/lib.rs",
+        r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn through_external(_: TokenStream) -> TokenStream {
+    "::host::identity!(83usize)".parse().unwrap()
+}
+"#,
+    );
+    write(
+        &root,
         "app/Cargo.toml",
-        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nhost={path=\"../host\"}\n",
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nhost={path=\"../host\"}\nlegacy-host={path=\"../legacy-host\"}\n",
     );
     write(
         &root,
@@ -599,17 +644,27 @@ fn direct_expansion_contracts_match_rustc() {
             "#![no_std] fn value(x:f64)->f64{host::identity!(x).sqrt()}fn main(){}",
             false,
         ),
+        (
+            "edition2015_generated_path",
+            "#[macro_use] extern crate host; generated_core!(); fn main() { assert_eq!(generated(), 8); }",
+            true,
+        ),
+        (
+            "edition2015_forwarded_path",
+            "#[macro_use] extern crate host; identity! { fn main() { let _ = ::core::mem::size_of::<u64>(); } }",
+            false,
+        ),
     ] {
         let file = root.join(format!("{name}.rs"));
         std::fs::write(&file, text).unwrap();
+        let (edition, edition_arg) = if name.starts_with("edition2015_") {
+            (flux_syntax::Edition::E2015, "--edition=2015")
+        } else {
+            (flux_syntax::Edition::E2024, "--edition=2024")
+        };
         let output = run(
             Command::new("rustc")
-                .args([
-                    "--edition=2024",
-                    "--crate-type=lib",
-                    "--emit=metadata",
-                    "--extern",
-                ])
+                .args([edition_arg, "--crate-type=lib", "--emit=metadata", "--extern"])
                 .arg(format!("host={}", dylib.display()))
                 .arg(&file)
                 .arg("-o")
@@ -625,7 +680,7 @@ fn direct_expansion_contracts_match_rustc() {
         );
         let mut db = SourceDb::new();
         let host = db.add_proc_macro_crate(dylib.clone(), exports.clone());
-        let main = db.load(&file).unwrap();
+        let main = db.load_with_edition(&file, edition).unwrap();
         db.set_crate_directory(main, root.clone()).unwrap();
         let hir = flux_hir::lower_sources(
             &mut db,

@@ -41,6 +41,10 @@ pub struct Body {
     /// The blocks written `const { .. }`: inline constants, evaluated as
     /// constants are (rustc's), which see no locals around them.
     pub const_blocks: ArenaMap<Expr, ()>,
+    /// Parameter bindings owned by the future that runs an async body.
+    pub move_captures: ArenaMap<Binding, ()>,
+    /// Coroutines constructed by async closures, with their written move mode.
+    pub async_closure_bodies: ArenaMap<Expr, bool>,
 }
 
 /// Where each node of a [`Body`] came from. Desugared nodes map to the
@@ -259,6 +263,9 @@ pub enum AsmRegister {
     Fixed(Symbol),
     InputFixed(Symbol),
     OutputFixed(Symbol),
+    LateOutputFixed(Symbol),
+    /// A reference to a function or static symbol in naked assembly.
+    Sym,
 }
 
 impl AsmRegister {
@@ -271,6 +278,7 @@ impl AsmRegister {
                 | Self::InputXmmReg
                 | Self::InputFixed(_)
                 | Self::Const
+                | Self::Sym
         )
     }
 
@@ -282,12 +290,16 @@ impl AsmRegister {
                 | Self::OutputRegByte
                 | Self::OutputXmmReg
                 | Self::OutputFixed(_)
+                | Self::LateOutputFixed(_)
         )
     }
 
     pub const fn fixed(self) -> Option<Symbol> {
         match self {
-            Self::Fixed(name) | Self::InputFixed(name) | Self::OutputFixed(name) => Some(name),
+            Self::Fixed(name)
+            | Self::InputFixed(name)
+            | Self::OutputFixed(name)
+            | Self::LateOutputFixed(name) => Some(name),
             _ => None,
         }
     }
@@ -297,9 +309,13 @@ impl AsmRegister {
             Self::Reg | Self::InputReg | Self::OutputReg => Self::Reg,
             Self::Vreg | Self::InputVreg | Self::OutputVreg => Self::Vreg,
             Self::Const => Self::Const,
+            Self::Sym => Self::Sym,
             Self::RegByte | Self::InputRegByte | Self::OutputRegByte => Self::RegByte,
             Self::XmmReg | Self::InputXmmReg | Self::OutputXmmReg => Self::XmmReg,
-            Self::Fixed(name) | Self::InputFixed(name) | Self::OutputFixed(name) => {
+            Self::Fixed(name)
+            | Self::InputFixed(name)
+            | Self::OutputFixed(name)
+            | Self::LateOutputFixed(name) => {
                 if name.as_str().starts_with("xmm") {
                     Self::XmmReg
                 } else if name.as_str().starts_with('v') {
@@ -325,6 +341,8 @@ pub struct AsmOptions {
     pub preserves_flags: bool,
     pub nostack: bool,
     pub pure: bool,
+    pub noreturn: bool,
+    pub naked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -500,6 +518,12 @@ pub enum Pat {
     },
     /// A unit struct, `U`, or a unit variant, `E::A`.
     Unit(StructId, u32),
+    /// A variant of an enum whose type alias needs projection normalization.
+    ProjectedVariant {
+        owner: TypeRefId,
+        name: Symbol,
+        fields: VariantPatternFields,
+    },
     /// A value to compare with, as an expression: a literal (`1`, `-1`,
     /// `true`) or a path to a constant (`N`, `i32::MAX`, `Self::N`).
     Expr(ExprId),
@@ -524,13 +548,31 @@ pub enum Pat {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariantPatternFields {
+    Tuple {
+        pats: SliceId<PatId>,
+        rest: Option<u32>,
+    },
+    Record {
+        fields: SliceId<(Symbol, PatId)>,
+        rest: bool,
+    },
+}
+
 impl Pat {
     /// The patterns directly inside this one, in source order, without allocation.
     pub fn children<'a>(&'a self, lists: &'a BodyLists) -> impl Iterator<Item = PatId> + 'a {
         let empty_pats: &[PatId] = &[];
         let empty_fields: &[(Symbol, PatId)] = &[];
         let (pats, middle, suffix, fields) = match self {
-            Pat::Tuple { pats, .. } | Pat::TupleStruct { pats, .. } | Pat::Or(pats) => {
+            Pat::Tuple { pats, .. }
+            | Pat::TupleStruct { pats, .. }
+            | Pat::ProjectedVariant {
+                fields: VariantPatternFields::Tuple { pats, .. },
+                ..
+            }
+            | Pat::Or(pats) => {
                 (&lists[*pats], None, empty_pats, empty_fields)
             }
             Pat::Slice {
@@ -538,7 +580,11 @@ impl Pat {
                 slice,
                 suffix,
             } => (&lists[*prefix], *slice, &lists[*suffix], empty_fields),
-            Pat::Record { fields, .. } => (empty_pats, None, empty_pats, &lists[*fields]),
+            Pat::Record { fields, .. }
+            | Pat::ProjectedVariant {
+                fields: VariantPatternFields::Record { fields, .. },
+                ..
+            } => (empty_pats, None, empty_pats, &lists[*fields]),
             Pat::Bind { sub, .. } => (empty_pats, *sub, empty_pats, empty_fields),
             Pat::Ref { pat, .. } => (empty_pats, Some(*pat), empty_pats, empty_fields),
             Pat::Missing | Pat::Wild | Pat::Unit(..) | Pat::Expr(_) | Pat::Range { .. } => {

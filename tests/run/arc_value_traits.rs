@@ -1,4 +1,5 @@
 use std::hash::{Hash, Hasher};
+use std::marker::PhantomPinned;
 use std::sync::Arc;
 
 #[derive(PartialEq, Eq, Hash)]
@@ -27,5 +28,13 @@ fn main() {
     let b: Arc<[u32]> = Arc::new([1u32, 2, 3]);
     assert!(a == b);
     assert_eq!(digest(&a), digest(&b));
+
+    struct Value(u8, PhantomPinned);
+    let pinned = Arc::pin(Value(47, PhantomPinned));
+    let clone = pinned.clone();
+    assert!(std::ptr::eq(pinned.as_ref().get_ref(), clone.as_ref().get_ref()));
+    drop(pinned);
+    assert_eq!(clone.0, 47);
+
     println!("arc value traits {} {}", digest(&first), a.len());
 }

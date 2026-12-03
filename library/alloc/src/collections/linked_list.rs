@@ -1,5 +1,7 @@
 //! An owning doubly linked list with constant-time endpoint operations.
 use crate::boxed::Box;
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
 use core::ptr;
@@ -35,6 +37,10 @@ impl<T> LinkedList<T> {
         self.len == 0
     }
     pub fn push_front(&mut self, element: T) {
+        self.push_front_mut(element);
+    }
+    /// Prepends an element and returns a mutable reference to it.
+    pub fn push_front_mut(&mut self, element: T) -> &mut T {
         let len = self.len.checked_add(1).expect("capacity overflow");
         let node = Box::into_raw(Box::new(Node {
             element,
@@ -51,8 +57,14 @@ impl<T> LinkedList<T> {
         }
         self.head = node;
         self.len = len;
+        // SAFETY: this list owns the new node and is exclusively borrowed.
+        unsafe { &mut (*node).element }
     }
     pub fn push_back(&mut self, element: T) {
+        self.push_back_mut(element);
+    }
+    /// Appends an element and returns a mutable reference to it.
+    pub fn push_back_mut(&mut self, element: T) -> &mut T {
         let len = self.len.checked_add(1).expect("capacity overflow");
         let node = Box::into_raw(Box::new(Node {
             element,
@@ -69,42 +81,46 @@ impl<T> LinkedList<T> {
         }
         self.tail = node;
         self.len = len;
+        // SAFETY: this list owns the new node and is exclusively borrowed.
+        unsafe { &mut (*node).element }
     }
     pub fn pop_front(&mut self) -> Option<T> {
         if self.is_empty() {
             return None;
         }
         let node = self.head;
-        // SAFETY: node is live and owned. Unlink it before transferring its
-        // element; rebuilding its Box releases exactly that allocation.
-        unsafe {
-            self.head = (*node).next;
-            self.len -= 1;
-            if self.head.is_null() {
-                self.tail = ptr::null_mut();
-            } else {
-                (*self.head).prev = ptr::null_mut();
-            }
-            let boxed = Box::from_raw(node);
-            Some(boxed.element)
-        }
+        // SAFETY: the nonempty list owns this node.
+        Some(unsafe { self.remove_node(node) })
     }
     pub fn pop_back(&mut self) -> Option<T> {
         if self.is_empty() {
             return None;
         }
         let node = self.tail;
-        // SAFETY: this is the symmetric unlink/ownership transfer to pop_front.
+        // SAFETY: the nonempty list owns this node.
+        Some(unsafe { self.remove_node(node) })
+    }
+
+    // node must be linked in this list and exclusively owned by this borrow.
+    unsafe fn remove_node(&mut self, node: *mut Node<T>) -> T {
+        // SAFETY: the caller identifies one live node. Its links refer to
+        // live neighbors or to the null endpoint sentinels.
         unsafe {
-            self.tail = (*node).prev;
-            self.len -= 1;
-            if self.tail.is_null() {
-                self.head = ptr::null_mut();
+            let prev = (*node).prev;
+            let next = (*node).next;
+            if prev.is_null() {
+                self.head = next;
             } else {
-                (*self.tail).next = ptr::null_mut();
+                (*prev).next = next;
             }
+            if next.is_null() {
+                self.tail = prev;
+            } else {
+                (*next).prev = prev;
+            }
+            self.len -= 1;
             let boxed = Box::from_raw(node);
-            Some(boxed.element)
+            boxed.element
         }
     }
     pub fn front(&self) -> Option<&T> {
@@ -217,6 +233,58 @@ impl<T> LinkedList<T> {
             marker: PhantomData,
         }
     }
+
+    /// Checks whether the list contains an element equal to `value`.
+    pub fn contains(&self, value: &T) -> bool where T: PartialEq {
+        self.iter().any(|element| element == value)
+    }
+
+    /// Visits elements from the front, removing and yielding accepted elements.
+    pub fn extract_if<'a, F>(&'a mut self, pred: F) -> ExtractIf<'a, T, F>
+    where F: FnMut(&mut T) -> bool + 'a {
+        let next = self.head;
+        let remaining = self.len;
+        ExtractIf { list: self, next, remaining, pred }
+    }
+}
+
+/// A lazy iterator removing selected elements of a linked list.
+#[must_use = "iterators are lazy and do nothing unless consumed"]
+pub struct ExtractIf<'a, T: 'a, F: 'a> {
+    list: &'a mut LinkedList<T>,
+    next: *mut Node<T>,
+    remaining: usize,
+    pred: F,
+}
+
+impl<T, F: FnMut(&mut T) -> bool> Iterator for ExtractIf<'_, T, F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        while !self.next.is_null() {
+            let node = self.next;
+            // SAFETY: the list owns the current node. Advancing before
+            // invoking pred leaves the cursor usable if pred unwinds.
+            unsafe {
+                self.next = (*node).next;
+                self.remaining -= 1;
+                if (self.pred)(&mut (*node).element) {
+                    return Some(self.list.remove_node(node));
+                }
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(self.remaining)) }
+}
+
+impl<T: core::fmt::Debug, F> core::fmt::Debug for ExtractIf<'_, T, F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SAFETY: a nonnull cursor points to a node still owned by list.
+        let peek = unsafe { self.next.as_ref().map(|node| &node.element) };
+        f.debug_struct("ExtractIf").field("peek", &peek).finish_non_exhaustive()
+    }
 }
 struct DropGuard<'a, T>(&'a mut LinkedList<T>);
 impl<T> Drop for DropGuard<'_, T> {
@@ -244,6 +312,34 @@ impl<T: Clone> Clone for LinkedList<T> {
         self.iter().cloned().collect()
     }
 }
+impl<T: PartialEq> PartialEq for LinkedList<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+
+    fn ne(&self, other: &Self) -> bool {
+        self.len != other.len || self.iter().ne(other.iter())
+    }
+}
+impl<T: Eq> Eq for LinkedList<T> {}
+impl<T: PartialOrd> PartialOrd for LinkedList<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.iter().partial_cmp(other.iter())
+    }
+}
+impl<T: Ord> Ord for LinkedList<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.iter().cmp(other.iter())
+    }
+}
+impl<T: Hash> Hash for LinkedList<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_length_prefix(self.len);
+        for item in self {
+            item.hash(state);
+        }
+    }
+}
 impl<T: core::fmt::Debug> core::fmt::Debug for LinkedList<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
@@ -268,8 +364,17 @@ impl<T, const N: usize> From<[T; N]> for LinkedList<T> {
         values.into_iter().collect()
     }
 }
+#[derive(Clone)]
 pub struct IntoIter<T> {
     list: LinkedList<T>,
+}
+impl<T: core::fmt::Debug> core::fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.list).finish()
+    }
+}
+impl<T> Default for IntoIter<T> {
+    fn default() -> Self { Self { list: LinkedList::new() } }
 }
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
@@ -303,6 +408,28 @@ pub struct Iter<'a, T> {
     tail: *mut Node<T>,
     len: usize,
     marker: PhantomData<&'a T>,
+}
+impl<T> Default for Iter<'_, T> {
+    fn default() -> Self {
+        Self { head: ptr::null_mut(), tail: ptr::null_mut(), len: 0, marker: PhantomData }
+    }
+}
+
+impl<T: core::panic::RefUnwindSafe> core::panic::RefUnwindSafe for Iter<'_, T> {}
+impl<T: core::panic::RefUnwindSafe> core::panic::UnwindSafe for Iter<'_, T> {}
+
+struct Remaining<'a, T>(Iter<'a, T>);
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Remaining<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.0.clone()).finish()
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Iter<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Iter").field(&Remaining(self.clone())).field(&self.len).finish()
+    }
 }
 impl<'a, T> Clone for Iter<'a, T> {
     fn clone(&self) -> Self {
@@ -364,6 +491,21 @@ pub struct IterMut<'a, T> {
     tail: *mut Node<T>,
     len: usize,
     marker: PhantomData<&'a mut T>,
+}
+impl<T> Default for IterMut<'_, T> {
+    fn default() -> Self {
+        Self { head: ptr::null_mut(), tail: ptr::null_mut(), len: 0, marker: PhantomData }
+    }
+}
+
+impl<T: core::panic::RefUnwindSafe> core::panic::RefUnwindSafe for IterMut<'_, T> {}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for IterMut<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Shared inspection visits only the remaining nodes while self is borrowed.
+        let remaining = Iter { head: self.head, tail: self.tail, len: self.len, marker: PhantomData };
+        f.debug_tuple("IterMut").field(&Remaining(remaining)).field(&self.len).finish()
+    }
 }
 impl<'a, T> Iterator for IterMut<'a, T> {
     type Item = &'a mut T;

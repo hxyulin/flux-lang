@@ -27,6 +27,18 @@ where
     Some(value).map(|value| value.into()).unwrap()
 }
 struct Wrap<T>(T);
+
+struct Defaulted<T>(Wrap<T>);
+
+impl<T> Default for Defaulted<T>
+where
+    Wrap<T>: Default,
+{
+    fn default() -> Self {
+        Defaulted(Wrap::default())
+    }
+}
+
 impl<'a, T: Get<'a>> Wrap<T> {
     fn run(self) -> &'a u32 {
         Some(self.0).map(|value| value.get()).unwrap()

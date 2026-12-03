@@ -1,5 +1,5 @@
 //! Buffered input and bounded/byte-at-a-time reader adapters.
-use super::{Error, ErrorKind, Read, Result};
+use super::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
 use crate::alloc_crate::boxed::Box;
 use crate::alloc_crate::string::String;
 use crate::alloc_crate::vec::Vec;
@@ -203,6 +203,8 @@ impl<R: Read> BufReader<R> {
             inner,
         }
     }
+}
+impl<R> BufReader<R> {
     pub fn into_inner(self) -> R {
         self.inner
     }
@@ -220,12 +222,64 @@ impl<R: ?Sized> BufReader<R> {
     pub fn capacity(&self) -> usize {
         self.buffer.len()
     }
+
+    fn discard_buffer(&mut self) {
+        self.position = 0;
+        self.filled = 0;
+    }
 }
+
+impl<R: Seek + ?Sized> BufReader<R> {
+    /// Seeks relative to the logical position, keeping buffered data when possible.
+    pub fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        if let Some(position) = (self.position as i64).checked_add(offset)
+            && position >= 0
+            && position as usize <= self.filled
+        {
+            self.position = position as usize;
+            return Ok(());
+        }
+        self.seek(SeekFrom::Current(offset)).map(|_| ())
+    }
+}
+
+impl<R: Seek + ?Sized> Seek for BufReader<R> {
+    fn seek(&mut self, origin: SeekFrom) -> Result<u64> {
+        let origin = match origin {
+            SeekFrom::Current(offset) => {
+                let unread = (self.filled - self.position) as i64;
+                match offset.checked_sub(unread) {
+                    Some(offset) => SeekFrom::Current(offset),
+                    None => {
+                        self.inner.seek(SeekFrom::Current(-unread))?;
+                        self.discard_buffer();
+                        SeekFrom::Current(offset)
+                    }
+                }
+            }
+            other => other,
+        };
+        let position = self.inner.seek(origin)?;
+        self.discard_buffer();
+        Ok(position)
+    }
+
+    fn stream_position(&mut self) -> Result<u64> {
+        let inner = self.inner.stream_position()?;
+        Ok(inner
+            .checked_sub((self.filled - self.position) as u64)
+            .expect("overflow when computing current position"))
+    }
+
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        BufReader::seek_relative(self, offset)
+    }
+}
+
 impl<R: Read + ?Sized> Read for BufReader<R> {
     fn read(&mut self, output: &mut [u8]) -> Result<usize> {
         if self.position == self.filled && output.len() >= self.buffer.len() {
-            self.position = 0;
-            self.filled = 0;
+            self.discard_buffer();
             return self.inner.read(output);
         }
         let available = self.fill_buf()?;
@@ -240,8 +294,7 @@ impl<R: Read + ?Sized> BufRead for BufReader<R> {
         if self.position == self.filled {
             // Invalidate consumed bytes before a fallible refill, so an error
             // cannot make old input visible again on the following call.
-            self.position = 0;
-            self.filled = 0;
+            self.discard_buffer();
             self.filled = self.inner.read(&mut self.buffer)?;
         }
         Ok(&self.buffer[self.position..self.filled])

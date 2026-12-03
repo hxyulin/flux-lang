@@ -1,8 +1,9 @@
 //! Non-atomic shared ownership with separately typed payload metadata.
-use crate::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use crate::alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error};
 use crate::vec::Vec;
 use core::cell::Cell;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::ptr::{self, NonNull};
 
@@ -60,6 +61,79 @@ fn increment(counter: &Cell<usize>) {
 }
 
 impl<T> Rc<T> {
+    /// Allocates storage and gives `init` a weak handle before publishing T.
+    /// Upgrading that handle during the initializer returns `None`.
+    pub fn new_cyclic<F>(init: F) -> Self
+    where
+        F: FnOnce(&Weak<T>) -> T,
+    {
+        let raw = allocate_with(Layout::new::<T>(), 0, false);
+        // SAFETY: allocation returned an aligned, nonnull payload address and
+        // initialized a header with one weak count.
+        let (data, header) = unsafe {
+            let data = NonNull::new_unchecked(raw as *mut T);
+            (data, header_of(data.as_ptr()))
+        };
+        let weak = Weak {
+            ptr: Some(header),
+            data,
+            owner: PhantomData,
+        };
+        let value = init(&weak);
+        // SAFETY: no upgrade can succeed until we publish the strong count.
+        // On unwind from init the weak handle alone governs allocation cleanup.
+        unsafe {
+            ptr::write(data.as_ptr(), value);
+            (*header.as_ptr()).strong.set(1);
+        }
+        core::mem::forget(weak);
+        Self {
+            data,
+            owner: PhantomData,
+        }
+    }
+
+    /// Allocates space for one value without initializing it.
+    pub fn new_uninit() -> Rc<MaybeUninit<T>> {
+        Self::allocate_uninit(false)
+    }
+
+    /// Allocates space for one value and fills it with zero bytes.
+    pub fn new_zeroed() -> Rc<MaybeUninit<T>> {
+        Self::allocate_uninit(true)
+    }
+
+    fn allocate_uninit(zeroed: bool) -> Rc<MaybeUninit<T>> {
+        let raw = allocate_with(Layout::new::<T>(), 1, zeroed);
+        // SAFETY: MaybeUninit has the payload layout and permits uninitialized bytes.
+        let data = unsafe { NonNull::new_unchecked(raw as *mut MaybeUninit<T>) };
+        Rc {
+            data,
+            owner: PhantomData,
+        }
+    }
+
+    /// Maps the shared value and reuses the allocation when uniquely owned
+    /// and the output layout matches.
+    pub fn map<U>(mut this: Self, f: impl FnOnce(&T) -> U) -> Rc<U> {
+        if Layout::new::<T>() == Layout::new::<U>() && Self::get_mut(&mut this).is_some() {
+            let data = Self::into_raw(this);
+            // SAFETY: the only strong owner transferred its count. No weak
+            // handles can access the payload. An uninitialized output guard
+            // keeps the allocation owned even if f unwinds.
+            unsafe {
+                let value = ptr::read(data);
+                let mut output = Rc::from_raw(data.cast::<MaybeUninit<U>>());
+                output.data.as_mut().write(f(&value));
+                output.assume_init()
+            }
+        } else {
+            let value = f(&*this);
+            drop(this);
+            Rc::new(value)
+        }
+    }
+
     pub fn new(value: T) -> Rc<T> {
         let raw = allocate(Layout::new::<T>());
         // SAFETY: fresh aligned storage is initialized before publication.
@@ -71,6 +145,13 @@ impl<T> Rc<T> {
                 owner: PhantomData,
             }
         }
+    }
+
+    /// Allocates the value and pins it in place.
+    pub fn pin(value: T) -> core::pin::Pin<Rc<T>> {
+        // SAFETY: a fresh Rc keeps its value in one allocation and there
+        // are no other owners that could move the value out.
+        unsafe { core::pin::Pin::new_unchecked(Rc::new(value)) }
     }
 
     pub fn try_unwrap(this: Rc<T>) -> Result<T, Rc<T>> {
@@ -88,6 +169,11 @@ impl<T> Rc<T> {
             drop(Release { ptr: header });
             Ok(value)
         }
+    }
+
+    /// Consumes this owner, returning the payload if it was the last strong owner.
+    pub fn into_inner(this: Self) -> Option<T> {
+        Self::try_unwrap(this).ok()
     }
 }
 
@@ -206,8 +292,8 @@ impl Drop for Release {
         }
     }
 }
-impl<T: ?Sized> Drop for Rc<T> {
-    fn drop(&mut self) {
+impl<T: ?Sized> Rc<T> {
+    fn release_strong(&mut self) {
         // SAFETY: self owns one count. Only its final owner destroys T; the
         // allocation stays live until the release guard is dropped afterward.
         unsafe {
@@ -222,7 +308,27 @@ impl<T: ?Sized> Drop for Rc<T> {
     }
 }
 
+// SAFETY: releasing the count only uses the header and runs T's destructor.
+// The ownership marker preserves the lifetime obligations of that destructor.
+#[cfg(not(test))]
+unsafe impl<#[may_dangle] T: ?Sized> Drop for Rc<T> {
+    fn drop(&mut self) {
+        self.release_strong();
+    }
+}
+
+#[cfg(test)]
+impl<T: ?Sized> Drop for Rc<T> {
+    fn drop(&mut self) {
+        self.release_strong();
+    }
+}
+
 fn allocate(payload: Layout) -> *mut u8 {
+    allocate_with(payload, 1, false)
+}
+
+fn allocate_with(payload: Layout, strong: usize, zeroed: bool) -> *mut u8 {
     let header = Layout::new::<Header>();
     let align = header.align().max(payload.align());
     let padded = match header.size().checked_add(payload.align() - 1) {
@@ -241,7 +347,11 @@ fn allocate(payload: Layout) -> *mut u8 {
     // SAFETY: a nonempty header ensures nonzero allocation size. The checked
     // offset aligns the payload and the layout covers both header and payload.
     unsafe {
-        let base = alloc(layout);
+        let base = if zeroed {
+            alloc_zeroed(layout)
+        } else {
+            alloc(layout)
+        };
         if base.is_null() {
             handle_alloc_error(layout);
         }
@@ -249,12 +359,69 @@ fn allocate(payload: Layout) -> *mut u8 {
         ptr::write(
             ptr,
             Header {
-                strong: Cell::new(1),
+                strong: Cell::new(strong),
                 weak: Cell::new(1),
                 layout,
             },
         );
         base.add(offset)
+    }
+}
+
+impl<T> Rc<MaybeUninit<T>> {
+    /// Reinterprets this allocation as one initialized value.
+    ///
+    /// # Safety
+    /// The value must be initialized and valid for T.
+    pub unsafe fn assume_init(self) -> Rc<T> {
+        let data = self.data.cast::<T>();
+        core::mem::forget(self);
+        Rc {
+            data,
+            owner: PhantomData,
+        }
+    }
+}
+
+impl<T> Rc<[T]> {
+    /// Allocates a slice of uninitialized elements.
+    pub fn new_uninit_slice(len: usize) -> Rc<[MaybeUninit<T>]> {
+        Self::allocate_uninit_slice(len, false)
+    }
+
+    /// Allocates a slice and fills its element storage with zero bytes.
+    pub fn new_zeroed_slice(len: usize) -> Rc<[MaybeUninit<T>]> {
+        Self::allocate_uninit_slice(len, true)
+    }
+
+    fn allocate_uninit_slice(len: usize, zeroed: bool) -> Rc<[MaybeUninit<T>]> {
+        let layout = match Layout::array::<T>(len) {
+            Ok(layout) => layout,
+            Err(_) => handle_alloc_error(Layout::new::<Header>()),
+        };
+        let raw = allocate_with(layout, 1, zeroed);
+        // SAFETY: we allocated aligned storage for len MaybeUninit elements.
+        let data = unsafe { NonNull::new_unchecked(raw as *mut MaybeUninit<T>) };
+        let data = NonNull::slice_from_raw_parts(data, len);
+        Rc {
+            data,
+            owner: PhantomData,
+        }
+    }
+}
+
+impl<T> Rc<[MaybeUninit<T>]> {
+    /// Reinterprets this allocation as a slice of initialized values.
+    ///
+    /// # Safety
+    /// Each element must be initialized and valid for T.
+    pub unsafe fn assume_init(self) -> Rc<[T]> {
+        let data = NonNull::slice_from_raw_parts(self.data.cast::<T>(), self.data.len());
+        core::mem::forget(self);
+        Rc {
+            data,
+            owner: PhantomData,
+        }
     }
 }
 
@@ -288,6 +455,20 @@ impl<T> Default for Rc<[T]> {
 impl<T: Clone> From<&[T]> for Rc<[T]> {
     fn from(values: &[T]) -> Self {
         values.to_vec().into()
+    }
+}
+
+impl<T, const N: usize> TryFrom<Rc<[T]>> for Rc<[T; N]> {
+    type Error = Rc<[T]>;
+
+    fn try_from(value: Rc<[T]>) -> Result<Self, Self::Error> {
+        if value.len() != N {
+            return Err(value);
+        }
+        // The array has the same payload layout. Transfer the strong handle
+        // without changing its allocation or reference count.
+        let value = core::mem::ManuallyDrop::new(value);
+        Ok(Self { data: value.data.cast(), owner: PhantomData })
     }
 }
 
@@ -440,6 +621,13 @@ impl<T> FromIterator<T> for Rc<[T]> {
 impl<T: Default> Default for Rc<T> {
     fn default() -> Self {
         Rc::new(T::default())
+    }
+}
+
+impl<T: ?Sized> Default for core::pin::Pin<Rc<T>> where Rc<T>: Default {
+    fn default() -> Self {
+        // SAFETY: This pins the allocation created by Rc::default.
+        unsafe { core::pin::Pin::new_unchecked(Rc::<T>::default()) }
     }
 }
 impl Default for Rc<str> {

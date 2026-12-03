@@ -71,6 +71,21 @@ pub(crate) fn is_closed_region_free(items: &ItemTree, ty: Ty) -> bool {
             .all(|child| is_closed_region_free(items, child))
 }
 
+/// A function item can carry type arguments with regions. Its const arguments
+/// are stored as the same parameter kind in the type IR but carry no regions.
+pub fn function_item_type_args(
+    items: &ItemTree,
+    def: crate::FnDefTy,
+) -> impl Iterator<Item = Ty> + '_ {
+    let function = &items.functions[def.function];
+    let self_arg = usize::from(matches!(function.owner, Some(flux_hir::Owner::Trait(_))));
+    let owner = items.owner_generics(function.owner).into_iter().flat_map(|g| &g.params);
+    let consts = std::iter::repeat_n(false, self_arg)
+        .chain(owner.chain(&function.generics.params).map(flux_hir::GenericParam::is_const))
+        .chain(std::iter::repeat(false));
+    def.args.iter().copied().zip(consts).filter_map(|(arg, konst)| (!konst).then_some(arg))
+}
+
 pub(crate) const BODY_PROJECTION_LIFETIMES: &str =
     "lifetimes in associated type annotations are not supported yet";
 
@@ -169,6 +184,8 @@ pub(crate) struct Walker<'a> {
     pub late_names: Vec<(Symbol, u32)>,
     /// What `Self` is, if it has slots.
     pub self_regions: Option<&'a [Region]>,
+    /// Projection inputs from the impl header that defines `Self`.
+    pub self_selections: &'a [ProjectionSelection],
     /// In a trait's `impl` block's methods, the slots of its associated
     /// types, which `Self::Out` resolves to.
     pub self_types: &'a [(Symbol, Box<[Region]>)],
@@ -183,6 +200,8 @@ pub(crate) struct Walker<'a> {
     pub signatures: Option<&'a Signatures>,
     /// Original caller equalities, before concrete impl selection.
     pub caller_projections: &'a [crate::Projection],
+    /// Lifetime bounds available when selecting a written projection.
+    pub caller_outlives: &'a [Outlives<Region>],
     /// A qualified body root retains the original inference variables until
     /// they are solved. Consume it before walking nested projection inputs.
     pub inferred_root_alias: Option<crate::AliasTy>,
@@ -190,6 +209,8 @@ pub(crate) struct Walker<'a> {
     pub selected_inputs: Vec<(crate::AliasTy, Box<[Region]>)>,
     /// Use expression and local type rules, including inference for elided rows.
     pub body: bool,
+    /// An unqualified associated value path infers an unwritten owner type.
+    pub infer_root_type_arguments: bool,
     /// Omitted object bounds in expression type spellings are inferred.
     /// Alias declarations and generic defaults keep their declaration defaults.
     pub infer_objects: bool,
@@ -213,6 +234,7 @@ pub(crate) struct Walker<'a> {
     projection_owners: Vec<ProjectionOwner>,
     /// An impl/trait's own trait arguments have already been resolved in its header.
     pub self_projection_owner: Option<(flux_hir::TraitId, Box<[Region]>)>,
+    self_projection_args: Option<ProjectionArgumentRows<'a>>,
     /// The region of the reference whose pointee is being walked, if
     /// that is what is: a trait object's lifetime bound there.
     ref_region: Option<Region>,
@@ -233,6 +255,74 @@ struct ProjectionOwner {
     bound: flux_hir::Bound,
 }
 
+#[derive(Clone, Copy)]
+struct ProjectionArgumentRows<'a> {
+    types: &'static [Ty],
+    rows: &'a [Box<[Region]>],
+}
+
+fn inherited_region_selections(
+    selections: &[ProjectionSelection],
+) -> impl Iterator<Item = ProjectionSelection> + '_ {
+    // The impl declaration already proves region-free selections. Only
+    // occurrences with inputs need to carry their rows into the signature.
+    selections
+        .iter()
+        .filter(|selection| {
+            !selection.lifetimes.is_empty() || selection.args.iter().any(|row| !row.is_empty())
+        })
+        .cloned()
+        .map(|mut selection| {
+            selection.qualified = false;
+            selection
+        })
+}
+
+pub(crate) fn default_region_recipe(
+    items: &ItemTree,
+    module: ModuleId,
+    params: &flux_hir::Generics,
+    written: &TypeRef,
+    range: TextRange,
+    outer: TypeScope<'_>,
+    errors: &mut Vec<(TextRange, String)>,
+) -> (Ty, Box<[Region]>, Vec<ProjectionSelection>) {
+    let generics = crate::generic_names(items, None, params);
+    let consts = crate::generic_consts(items, module, None, params);
+    let scope = TypeScope {
+        generics: &generics,
+        consts: &consts,
+        defaults: outer.defaults,
+        lens: outer.lens,
+        struct_fields: outer.struct_fields,
+        ..TypeScope::default()
+    };
+    let generic = crate::resolve_type(items, module, written, scope, range, &mut Vec::new());
+    let (regions, selections) =
+        written_default_regions(items, module, params, written, generic, scope, errors);
+    (generic, regions, selections)
+}
+
+fn written_default_regions(
+    items: &ItemTree,
+    module: ModuleId,
+    params: &flux_hir::Generics,
+    written: &TypeRef,
+    generic: Ty,
+    scope: TypeScope<'_>,
+    errors: &mut Vec<(TextRange, String)>,
+) -> (Box<[Region]>, Vec<ProjectionSelection>) {
+    let names = params.lifetimes.iter().map(|l| Some(l.name)).collect();
+    let mut walker = Walker::new(items, module, names);
+    walker.scope = scope;
+    walker.add_projection_bounds(params);
+    walker.selections = Some(Vec::new());
+    walker.expand_alias_selections = true;
+    let table = walker.regions(written, generic);
+    errors.append(&mut walker.errors);
+    (table, walker.selections.take().unwrap_or_default())
+}
+
 impl<'a> Walker<'a> {
     pub fn new(items: &'a ItemTree, module: ModuleId, names: Vec<Option<Symbol>>) -> Self {
         Walker {
@@ -241,6 +331,7 @@ impl<'a> Walker<'a> {
             names,
             late_names: Vec::new(),
             self_regions: None,
+            self_selections: &[],
             self_types: &[],
             self_type_selections: &[],
             unmapped_self_types: &[],
@@ -248,9 +339,11 @@ impl<'a> Walker<'a> {
             scope: TypeScope::default(),
             signatures: None,
             caller_projections: &[],
+            caller_outlives: &[],
             inferred_root_alias: None,
             selected_inputs: Vec::new(),
             body: false,
+            infer_root_type_arguments: false,
             infer_objects: false,
             elided: Elided::Is(Region::Erased),
             in_impl_header: false,
@@ -262,6 +355,7 @@ impl<'a> Walker<'a> {
             expand_alias_selections: false,
             projection_owners: Vec::new(),
             self_projection_owner: None,
+            self_projection_args: None,
             ref_region: None,
             inherited_projection_stack: Vec::new(),
             elision_only: false,
@@ -490,6 +584,10 @@ impl<'a> Walker<'a> {
                         slots(self.items, Ty::new(TyKind::FnPtr(signature))),
                     ));
                 }
+            } else {
+                for &output in object.assoc_tys {
+                    out.extend(std::iter::repeat_n(Region::Erased, slots(self.items, output)));
+                }
             }
             return;
         }
@@ -578,6 +676,7 @@ impl<'a> Walker<'a> {
             crate::fn_regions::Scope {
                 module: self.module,
                 self_impl: self.scope.self_impl,
+                defaults: self.scope.defaults,
             },
             names,
             params,
@@ -594,6 +693,9 @@ impl<'a> Walker<'a> {
     }
 
     fn path(&mut self, path: &Path, ty: Ty, out: &mut Vec<Region>) {
+        let infer_arguments = std::mem::take(&mut self.infer_root_type_arguments)
+            && path.qself.is_none()
+            && path.args(path.segments.len().saturating_sub(1)).is_none();
         // A named alias can resolve to a projection whose input row grows
         // after substitution. Walk the alias arguments in its own declaration
         // scope, rather than interpret its spelling as a qualified projection.
@@ -610,7 +712,7 @@ impl<'a> Walker<'a> {
                 _ => None,
             };
             if let Some(id) = alias {
-                self.alias(path, id, ty, out);
+                self.alias(path, id, ty, infer_arguments, out);
                 return;
             }
         }
@@ -705,10 +807,21 @@ impl<'a> Walker<'a> {
             {
                 let mut inputs = Vec::new();
                 self.projection_inputs(path, alias, &mut inputs);
+                let closed = || {
+                    selected::closed_projection(
+                        self.items,
+                        sigs,
+                        alias,
+                        &inputs,
+                        ty,
+                        self.scope,
+                        self.caller_outlives,
+                    )
+                };
                 let row = if self.body && is_closed_region_free(self.items, ty) {
-                    selected::closed_projection(self.items, sigs, alias, &inputs, ty)
+                    closed()
                 } else {
-                    selected::projection(self.items, sigs, alias, &inputs)
+                    selected::projection(self.items, sigs, alias, &inputs).or_else(closed)
                 };
                 if let Some(row) = row {
                     self.selected_inputs.push((alias, inputs.into()));
@@ -874,6 +987,15 @@ impl<'a> Walker<'a> {
             if !self.elision_only || path.qself.is_some() {
                 out.extend_from_slice(regions);
             }
+            if self.scope.self_types.contains(&(name, ty))
+                && let Some(selections) = &mut self.selections
+                && let Some((_, associated)) =
+                    self.self_type_selections.iter().find(|(n, _)| *n == name)
+            {
+                // The spelling expands to the associated definition, which
+                // also supplies the input rows for its nested projections.
+                selections.extend(inherited_region_selections(associated));
+            }
             return;
         }
         if path.qself.is_none()
@@ -911,6 +1033,9 @@ impl<'a> Walker<'a> {
                 if let Some(regions) = self.self_regions {
                     out.extend_from_slice(regions);
                 }
+                if let Some(selections) = &mut self.selections {
+                    selections.extend(inherited_region_selections(self.self_selections));
+                }
             }
             Resolved::Def(Def::Struct(id)) => {
                 let def = &self.items.structs[id];
@@ -932,17 +1057,18 @@ impl<'a> Walker<'a> {
                                 &lifetimes,
                                 &mut regions,
                             );
-                        } else if let Some((written, range)) =
-                            def.generics.params.get(i).and_then(|p| p.default.as_ref())
+                        } else if !infer_arguments
+                            && let Some(default) =
+                                def.generics.params.get(i).and_then(|p| p.default.as_ref())
                             && !def.generics.params[i].is_const()
                         {
                             regions = self.default_regions(
                                 def.loc.module,
                                 &def.generics,
-                                written,
-                                *range,
+                                default,
                                 &lifetimes,
                                 &type_regions,
+                                Some(&types[..i]),
                             );
                         }
                         regions.resize(slots(self.items, t), Region::Erased);
@@ -951,7 +1077,7 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
-            Resolved::Def(Def::TypeAlias(id)) => self.alias(path, id, ty, out),
+            Resolved::Def(Def::TypeAlias(id)) => self.alias(path, id, ty, infer_arguments, out),
             _ => self.check_args(path),
         }
     }
@@ -1267,14 +1393,21 @@ impl<'a> Walker<'a> {
             ));
         }
         let self_regions = out[self_start..].to_vec();
+        let header_args = self
+            .self_projection_args
+            .filter(|args| reuse_self_owner && args.types == &alias.args[1..]);
         for (index, &ty) in alias.args.iter().skip(1).enumerate() {
-            if let Some((module, written)) = owner_path.as_ref().and_then(|(module, path)| {
-                let written = path
-                    .args(path.segments.len().saturating_sub(1))?
-                    .types
-                    .get(index)?;
-                Some((*module, written))
-            }) {
+            if let Some(row) = header_args.and_then(|args| args.rows.get(index)) {
+                out.extend(row.iter().copied());
+            } else if let Some((module, written)) =
+                owner_path.as_ref().and_then(|(module, path)| {
+                    let written = path
+                        .args(path.segments.len().saturating_sub(1))?
+                        .types
+                        .get(index)?;
+                    Some((*module, written))
+                })
+            {
                 self.in_module(module, |walker| walker.walk(written, ty, out));
             } else if owner_path.is_some()
                 && ty == self_ty
@@ -1307,6 +1440,19 @@ impl<'a> Walker<'a> {
                 out.extend(std::iter::repeat_n(Region::Erased, slots(self.items, ty)));
             }
         }
+    }
+
+    fn set_impl_projection_owner(
+        &mut self,
+        trait_ref: crate::TraitRef,
+        lifetimes: &[Region],
+        args: &'a [Box<[Region]>],
+    ) {
+        self.self_projection_owner = Some((trait_ref.trait_, lifetimes.into()));
+        self.self_projection_args = Some(ProjectionArgumentRows {
+            types: trait_ref.args,
+            rows: args,
+        });
     }
 
     fn inherited_projection_inputs(
@@ -1516,41 +1662,91 @@ impl<'a> Walker<'a> {
         &mut self,
         module: ModuleId,
         params: &flux_hir::Generics,
-        written: &TypeRef,
-        range: TextRange,
+        (written, range): &(TypeRef, TextRange),
         lifetimes: &[Region],
         types: &[Vec<Region>],
+        actual: Option<&[Ty]>,
     ) -> Vec<Region> {
-        let names = params.lifetimes.iter().map(|l| Some(l.name)).collect();
-        let generics = crate::generic_names(self.items, None, params);
-        let consts = crate::generic_consts(self.items, module, None, params);
-        let scope = TypeScope {
-            generics: &generics,
-            consts: &consts,
-            defaults: self.scope.defaults,
-            lens: self.scope.lens,
-            struct_fields: self.scope.struct_fields,
-            ..TypeScope::default()
-        };
-        let generic =
-            crate::resolve_type(self.items, module, written, scope, range, &mut Vec::new());
-        let mut walker = Walker::new(self.items, module, names);
-        walker.scope = scope;
-        let table = walker.regions(written, generic);
-        self.errors.append(&mut walker.errors);
+        let recipe = default_region_recipe(
+            self.items,
+            module,
+            params,
+            written,
+            *range,
+            self.scope,
+            &mut self.errors,
+        );
+        self.instantiate_default_regions(recipe, lifetimes, types, actual)
+    }
+
+    fn instantiate_default_regions(
+        &mut self,
+        (generic, table, selections): (Ty, Box<[Region]>, Vec<ProjectionSelection>),
+        lifetimes: &[Region],
+        types: &[impl AsRef<[Region]>],
+        actual: Option<&[Ty]>,
+    ) -> Vec<Region> {
         let mut map = |r| match r {
             Region::Param(i) => lifetimes.get(i as usize).copied().unwrap_or(Region::Erased),
             r => r,
         };
-        let args = |j: u32| types.get(j as usize).cloned().unwrap_or_default();
+        let args = |j: u32| {
+            types
+                .get(j as usize)
+                .map_or_else(Vec::new, |row| row.as_ref().to_vec())
+        };
         let mut out = Vec::new();
         instantiate(self.items, generic, &table, &mut map, &args, &mut out);
+        if let Some(actual) = actual {
+            self.append_substituted_selections(selections, actual, &mut map, &args);
+        }
         out
+    }
+
+    fn append_substituted_selections(
+        &mut self,
+        selections: Vec<ProjectionSelection>,
+        actual: &[Ty],
+        map: &mut impl FnMut(Region) -> Region,
+        args: &impl Fn(u32) -> Vec<Region>,
+    ) {
+        let Some(target) = &mut self.selections else {
+            return;
+        };
+        for mut selection in selections {
+            let rows = selection
+                .alias
+                .args
+                .iter()
+                .zip(&selection.args)
+                .map(|(&ty, row)| {
+                    let mut mapped = Vec::new();
+                    instantiate(self.items, ty, row, map, args, &mut mapped);
+                    mapped.into_boxed_slice()
+                })
+                .collect();
+            for lifetime in &mut selection.lifetimes {
+                *lifetime = map(*lifetime);
+            }
+            selection.alias = selection.alias.map_args(|ty| ty.subst(actual));
+            selection.args = rows;
+            // The alias or default supplied the spelling. Replay these rows as
+            // declaration proofs without consuming a written projection.
+            selection.qualified = false;
+            target.push(selection);
+        }
     }
 
     /// Type alias `id` named by `path`: its slots with its parameters'
     /// substituted.
-    fn alias(&mut self, path: &Path, id: TypeAliasId, ty: Ty, out: &mut Vec<Region>) {
+    fn alias(
+        &mut self,
+        path: &Path,
+        id: TypeAliasId,
+        ty: Ty,
+        infer_arguments: bool,
+        out: &mut Vec<Region>,
+    ) {
         let def = &self.items.type_aliases[id];
         let last = path.segments.len().saturating_sub(1);
         let mut lifetimes = Vec::new();
@@ -1560,25 +1756,11 @@ impl<'a> Walker<'a> {
             def.generics.lifetimes.len(),
             &mut lifetimes,
         );
-        let table = alias_regions_in(self.items, id, &mut self.errors, self.body);
+        let table = alias_regions_in(self.items, id, self.scope.defaults, &mut self.errors, self.body);
         let Some(alias_ty) = table.ty else { return };
         // Match against the resolved instance rather than resolving `_` again:
         // an inferred argument's slots must precede the alias's later slots.
-        fn arguments(generic: Ty, instance: Ty, out: &mut Vec<Option<Ty>>) {
-            if let TyKind::Param(p) = generic.kind() {
-                let i = p.index as usize;
-                if out.len() <= i {
-                    out.resize(i + 1, None);
-                }
-                out[i] = Some(instance);
-            } else {
-                for (g, t) in generic.children().zip(instance.children()) {
-                    arguments(g, t, out);
-                }
-            }
-        }
-        let mut resolved = Vec::new();
-        arguments(alias_ty, ty, &mut resolved);
+        let resolved = type_alias_arguments(alias_ty, ty);
         let mut types: Vec<Vec<Region>> = Vec::new();
         for (i, param) in def.generics.params.iter().enumerate() {
             let mut regions = Vec::new();
@@ -1597,16 +1779,23 @@ impl<'a> Walker<'a> {
                     )
                 });
                 self.type_argument_regions(written, t, &def.generics, i, &lifetimes, &mut regions);
+            } else if infer_arguments {
+                if let Some(Some(actual)) = resolved.get(i) {
+                    regions.resize(slots(self.items, *actual), Region::Erased);
+                }
             } else if !param.is_const()
-                && let Some((written, range)) = &param.default
+                && let Some(default) = &param.default
             {
+                let actual = resolved
+                    .get(..i)
+                    .and_then(|args| args.iter().copied().collect::<Option<Vec<_>>>());
                 regions = self.default_regions(
                     def.loc.module,
                     &def.generics,
-                    written,
-                    *range,
+                    default,
                     &lifetimes,
                     &types,
+                    actual.as_deref(),
                 );
             }
             types.push(regions);
@@ -1631,6 +1820,7 @@ impl<'a> Walker<'a> {
             );
             nested.scope = TypeScope {
                 generics: &names,
+                defaults: self.scope.defaults,
                 signature_of: Some("type aliases"),
                 ..TypeScope::default()
             };
@@ -1670,31 +1860,31 @@ impl<'a> Walker<'a> {
                         }
                         actual
                     };
-                for mut selection in selections {
-                    let mut rows = Vec::new();
-                    for (&ty, row) in selection.alias.args.iter().zip(selection.args.iter()) {
-                        let mut mapped = Vec::new();
-                        instantiate(self.items, ty, row, &mut map, &args, &mut mapped);
-                        rows.push(mapped.into_boxed_slice());
-                    }
-                    for lifetime in &mut selection.lifetimes {
-                        *lifetime = map(*lifetime);
-                    }
-                    selection.alias = selection.alias.map_args(|ty| ty.subst(&actual));
-                    selection.args = rows.into();
-                    if self.qualified_legacy_selections {
-                        // The alias definition supplies declaration proofs.
-                        // Its spelling did not occur in the method signature.
-                        selection.qualified = false;
-                    }
-                    if let Some(selections) = self.selections.as_mut() {
-                        selections.push(selection);
-                    }
-                }
+                self.append_substituted_selections(selections, &actual, &mut map, &args);
             }
         }
         instantiate(self.items, alias_ty, &table.regions, &mut map, &args, out);
     }
+}
+
+/// Recover the resolved parameters of an expanded type alias from its shape.
+fn type_alias_arguments(template: Ty, instance: Ty) -> Vec<Option<Ty>> {
+    fn bind(template: Ty, instance: Ty, out: &mut Vec<Option<Ty>>) {
+        if let TyKind::Param(param) = template.kind() {
+            let index = param.index as usize;
+            if out.len() <= index {
+                out.resize(index + 1, None);
+            }
+            out[index] = Some(instance);
+        } else {
+            for (pattern, actual) in template.children().zip(instance.children()) {
+                bind(pattern, actual, out);
+            }
+        }
+    }
+    let mut args = Vec::new();
+    bind(template, instance, &mut args);
+    args
 }
 
 /// Type alias `id`'s type and slots in terms of its parameters, with the
@@ -1702,14 +1892,16 @@ impl<'a> Walker<'a> {
 pub(crate) fn alias_regions(
     items: &ItemTree,
     id: TypeAliasId,
+    defaults: Option<&crate::traits::TraitDefaults>,
     errors: &mut Vec<(TextRange, String)>,
 ) -> AliasRegions {
-    alias_regions_in(items, id, errors, false)
+    alias_regions_in(items, id, defaults, errors, false)
 }
 
 fn alias_regions_in(
     items: &ItemTree,
     id: TypeAliasId,
+    defaults: Option<&crate::traits::TraitDefaults>,
     errors: &mut Vec<(TextRange, String)>,
     body: bool,
 ) -> AliasRegions {
@@ -1730,6 +1922,7 @@ fn alias_regions_in(
     let generics: Vec<Symbol> = def.generics.params.iter().map(|p| p.name).collect();
     let scope = TypeScope {
         generics: &generics,
+        defaults,
         signature_of: Some("type aliases"),
         ..TypeScope::default()
     };
@@ -1972,6 +2165,15 @@ pub(crate) fn own_names(generics: &Generics) -> impl Iterator<Item = LifetimeNam
     })
 }
 
+pub fn trait_requires_static_self(sigs: &Signatures, trait_: flux_hir::TraitId) -> bool {
+    sigs.regions.traits.get(trait_).is_some_and(|contract| {
+        contract.outlives.iter().any(|requirement| {
+            matches!(requirement, Outlives::Type(ty, Region::Static)
+                if matches!(ty.kind(), TyKind::Param(param) if param.index == 0))
+        })
+    })
+}
+
 /// Requirements for a well-formed trait reference, in its caller's regions.
 /// This instantiates the declaration's bounds (including `Self` at type slot
 /// zero) and checks the types supplied as arguments. These are obligations,
@@ -1984,6 +2186,17 @@ pub fn trait_requirements(
     self_regions: &[Region],
     regions: &TraitRefRegions,
 ) -> Option<Vec<Outlives<Region>>> {
+    trait_requirements_with_input_count(items, sigs, predicate, self_regions, regions)
+        .map(|(requirements, _)| requirements)
+}
+
+fn trait_requirements_with_input_count(
+    items: &ItemTree,
+    sigs: &Signatures,
+    predicate: &crate::Predicate,
+    self_regions: &[Region],
+    regions: &TraitRefRegions,
+) -> Option<(Vec<Outlives<Region>>, usize)> {
     let trait_ref = predicate.trait_ref;
     let declaration = sigs.regions.traits.get(trait_ref.trait_)?;
     let types: Vec<Ty> = std::iter::once(predicate.self_ty)
@@ -2013,9 +2226,16 @@ pub fn trait_requirements(
     for (&ty, table) in types.iter().zip(&tables) {
         implied_outlives_with_static(items, sigs, ty, table, Some(Region::Static), &mut out);
     }
+    out.retain(|p| !matches!(p, Outlives::Region(a, b) if a == b));
+    let inputs = out.len();
     for bound in &declaration.outlives {
         match *bound {
-            Outlives::Region(a, b) => out.push(Outlives::Region(map(a), map(b))),
+            Outlives::Region(a, b) => {
+                let (a, b) = (map(a), map(b));
+                if a != b {
+                    out.push(Outlives::Region(a, b));
+                }
+            }
             Outlives::Type(ty, b) => {
                 let b = map(b);
                 let mut table = Vec::new();
@@ -2027,7 +2247,12 @@ pub fn trait_requirements(
                     &|i| tables.get(i as usize).map_or(Vec::new(), |r| r.to_vec()),
                     &mut table,
                 );
-                out.extend(table.into_iter().map(|a| Outlives::Region(a, b)));
+                out.extend(
+                    table
+                        .into_iter()
+                        .filter(|&a| a != b)
+                        .map(|a| Outlives::Region(a, b)),
+                );
                 // Rust decides nominal outlives bounds from the type's
                 // arguments. A projection used only in a field is not an
                 // extra obligation on the impl header.
@@ -2037,8 +2262,7 @@ pub fn trait_requirements(
             }
         }
     }
-    out.retain(|p| !matches!(p, Outlives::Region(a, b) if a == b));
-    Some(out)
+    Some((out, inputs))
 }
 
 /// What a well-formed `ty`, with slots `regions`, implies its lifetimes
@@ -2064,7 +2288,32 @@ pub fn implied_outlives_with_static<R: Copy + PartialEq>(
     out: &mut Vec<Outlives<R>>,
 ) {
     let mut next = 0;
-    implied_at(items, sigs, ty, regions, &mut next, static_region, out);
+    let context = ImpliedRegions {
+        static_region,
+        quantified: None,
+    };
+    implied_at(items, sigs, ty, regions, &mut next, context, out);
+}
+
+#[derive(Clone, Copy)]
+struct ImpliedRegions<R> {
+    static_region: Option<R>,
+    quantified: Option<R>,
+}
+
+impl<R: Copy + PartialEq> ImpliedRegions<R> {
+    fn contains_quantified(self, row: &[R]) -> bool {
+        self.quantified.is_some_and(|region| row.contains(&region))
+    }
+
+    fn type_contains_quantified(self, ty: Ty, ranges: &[(usize, usize)], regions: &[R]) -> bool {
+        self.quantified.is_some_and(|region| {
+            ranges.iter().enumerate().any(|(index, &(start, end))| {
+                crate::mentions_param(ty, index as u32)
+                    && regions[start.min(regions.len())..end.min(regions.len())].contains(&region)
+            })
+        })
+    }
 }
 
 /// Projection rows describe selection inputs, not references stored in the
@@ -2102,7 +2351,7 @@ fn stored_regions<R: Copy>(items: &ItemTree, ty: Ty, regions: &[R]) -> Vec<R> {
                 }
             }
             TyKind::FnDef(def) => {
-                *next += def.owner_lifetimes as usize;
+                *next += def.fixed_region_count();
                 for &arg in def.args {
                     visit(items, arg, row, next, out);
                 }
@@ -2126,7 +2375,7 @@ fn implied_at<R: Copy + PartialEq>(
     ty: Ty,
     regions: &[R],
     next: &mut usize,
-    static_region: Option<R>,
+    context: ImpliedRegions<R>,
     out: &mut Vec<Outlives<R>>,
 ) {
     match ty.kind() {
@@ -2134,9 +2383,15 @@ fn implied_at<R: Copy + PartialEq>(
             let Some(&r) = regions.get(*next) else { return };
             *next += 1;
             let start = *next;
-            implied_at(items, sigs, inner, regions, next, static_region, out);
+            implied_at(items, sigs, inner, regions, next, context, out);
+            let inner_regions = &regions[start..*next];
+            // `Inner: r` is one predicate. A quantified lifetime anywhere
+            // in it keeps the predicate inside the pointer's binder.
+            if context.quantified == Some(r) || context.contains_quantified(inner_regions) {
+                return;
+            }
             // Everything in the pointee outlives the reference.
-            for inner_r in stored_regions(items, inner, &regions[start..*next]) {
+            for inner_r in stored_regions(items, inner, inner_regions) {
                 if inner_r != r {
                     out.push(Outlives::Region(inner_r, r));
                 }
@@ -2144,11 +2399,11 @@ fn implied_at<R: Copy + PartialEq>(
             outlives_params(items, sigs, inner, r, out);
         }
         TyKind::RawPtr(_, t) | TyKind::Array(t, _) | TyKind::Slice(t) => {
-            implied_at(items, sigs, t, regions, next, static_region, out)
+            implied_at(items, sigs, t, regions, next, context, out)
         }
         TyKind::Tuple(list) => {
             for &t in list {
-                implied_at(items, sigs, t, regions, next, static_region, out);
+                implied_at(items, sigs, t, regions, next, context, out);
             }
         }
         TyKind::Alias(alias) if has_projection_inputs(items, alias) => {
@@ -2157,45 +2412,39 @@ fn implied_at<R: Copy + PartialEq>(
             let mut arg_ranges = Vec::new();
             for &ty in alias.args {
                 let start = *next;
-                implied_at(items, sigs, ty, regions, next, static_region, out);
+                implied_at(items, sigs, ty, regions, next, context, out);
                 arg_ranges.push((start, *next));
             }
             let family = *next;
             *next += alias.family_lifetimes as usize;
             for &ty in alias.family_args {
                 let start = *next;
-                implied_at(items, sigs, ty, regions, next, static_region, out);
+                implied_at(items, sigs, ty, regions, next, context, out);
                 arg_ranges.push((start, *next));
             }
-            // A selected projection must prove its applicability before it
-            // normalizes. Only an abstract family contributes implied facts;
-            // its eventual caller must establish those prerequisites.
-            if flux_solve::traits::select_impl(
-                items,
-                sigs,
-                crate::Predicate {
-                    self_ty: alias.args[0],
-                    trait_ref: crate::TraitRef {
-                        trait_: alias.trait_,
-                        name: alias.trait_name,
-                        args: &alias.args[1..],
-                    },
-                },
-            )
-            .is_some()
-            {
-                return;
-            }
-            let Some(decl) = sigs.regions.traits.get(alias.trait_).and_then(|t| {
-                t.families
-                    .iter()
-                    .find(|(name, _)| *name == alias.name)
-                    .map(|(_, f)| f)
-            }) else {
+            let Some(trait_regions) = sigs.regions.traits.get(alias.trait_) else {
                 return;
             };
+            // A selected family must prove its own applicability before it
+            // normalizes. Its trait's requirements still apply to every
+            // well-formed occurrence of the projection.
+            let family_bounds = trait_regions
+                .families
+                .iter()
+                .find(|(name, _)| *name == alias.name)
+                .map_or(&[][..], |(_, family)| family.outlives.as_ref());
+            if trait_regions.outlives.is_empty() && family_bounds.is_empty() {
+                return;
+            }
+            let abstract_family = !family_bounds.is_empty()
+                && flux_solve::traits::select_impl(
+                    items,
+                    sigs,
+                    flux_solve::traits::alias_predicate(alias),
+                )
+                .is_none();
             let lifetime = |r: Region| match r {
-                Region::Static => static_region,
+                Region::Static => context.static_region,
                 Region::Param(i) if i < alias.owner_lifetimes => {
                     regions.get(owner + i as usize).copied()
                 }
@@ -2205,10 +2454,12 @@ fn implied_at<R: Copy + PartialEq>(
                 _ => None,
             };
             let args = alias.template_args();
-            // A projection in a well-formed signature carries its family's
-            // prerequisites just as an ADT carries its declared field bounds.
-            for prerequisite in &decl.outlives {
-                match *prerequisite {
+            let bounds = trait_regions.outlives.iter().map(|bound| (bound, false));
+            let family_bounds = family_bounds.iter().filter(|_| abstract_family);
+            // A projection in a well-formed signature carries its trait and
+            // family prerequisites, which the eventual caller must establish.
+            for (&prerequisite, family_bound) in bounds.chain(family_bounds.map(|b| (b, true))) {
+                match prerequisite {
                     Outlives::Region(a, b) => {
                         if let (Some(a), Some(b)) = (lifetime(a), lifetime(b))
                             && a != b
@@ -2218,6 +2469,9 @@ fn implied_at<R: Copy + PartialEq>(
                     }
                     Outlives::Type(ty, b) => {
                         let Some(b) = lifetime(b) else { continue };
+                        if context.type_contains_quantified(ty, &arg_ranges, regions) {
+                            continue;
+                        }
                         if let TyKind::Param(param) = ty.kind()
                             && let Some(&(start, end)) = arg_ranges.get(param.index as usize)
                         {
@@ -2231,7 +2485,12 @@ fn implied_at<R: Copy + PartialEq>(
                                 }
                             }
                         }
-                        outlives_params(items, sigs, ty.subst(&args), b, out);
+                        let ty = ty.subst(&args);
+                        out.extend(
+                            type_outlives_components(items, sigs, ty, family_bound)
+                                .into_iter()
+                                .map(|ty| Outlives::Type(ty, b)),
+                        );
                     }
                 }
             }
@@ -2243,7 +2502,7 @@ fn implied_at<R: Copy + PartialEq>(
             let mut arg_ranges = Vec::new();
             for &t in args {
                 let from = *next;
-                implied_at(items, sigs, t, regions, next, static_region, out);
+                implied_at(items, sigs, t, regions, next, context, out);
                 arg_ranges.push((from, *next));
             }
             let Some(def) = sigs.regions.structs.get(adt.strukt) else {
@@ -2251,7 +2510,7 @@ fn implied_at<R: Copy + PartialEq>(
             };
             let lifetime = |r: Region| match r {
                 Region::Param(i) => regions.get(start + i as usize).copied(),
-                Region::Static => static_region,
+                Region::Static => context.static_region,
                 _ => None,
             };
             for p in def.outlives.iter() {
@@ -2265,6 +2524,9 @@ fn implied_at<R: Copy + PartialEq>(
                     }
                     Outlives::Type(t, b) => {
                         let Some(b) = lifetime(b) else { continue };
+                        if context.type_contains_quantified(t, &arg_ranges, regions) {
+                            continue;
+                        }
                         let TyKind::Param(p) = t.kind() else {
                             // A well-formed ADT also carries declared and
                             // field-implied projection contracts, e.g.
@@ -2298,13 +2560,13 @@ fn implied_at<R: Copy + PartialEq>(
             ClosureArgs::split(args).upvars,
             regions,
             next,
-            static_region,
+            context,
             out,
         ),
         TyKind::Opaque(opaque) => {
             *next += opaque.lifetimes as usize;
             for &t in opaque.args {
-                implied_at(items, sigs, t, regions, next, static_region, out);
+                implied_at(items, sigs, t, regions, next, context, out);
             }
         }
         TyKind::Dynamic(object) => {
@@ -2313,7 +2575,7 @@ fn implied_at<R: Copy + PartialEq>(
             // Well-formed occurrences of an object inherit a principal's
             // static Self contract. This is an occurrence obligation/assumption,
             // not a property of its erased Ty or of a free lifetime by itself.
-            if let (Some(bound), Some(static_region)) = (bound, static_region)
+            if let (Some(bound), Some(static_region)) = (bound, context.static_region)
                 && sigs
                     .regions
                     .traits
@@ -2330,19 +2592,73 @@ fn implied_at<R: Copy + PartialEq>(
                 out.push(Outlives::Region(bound, static_region));
             }
             for ty in object_region_types(items, object) {
-                implied_at(items, sigs, ty, regions, next, static_region, out);
+                implied_at(items, sigs, ty, regions, next, context, out);
             }
         }
         TyKind::FnPtr(sig) => {
             if let Some(r) = sig.regions {
+                let start = *next;
                 *next += r.free as usize;
                 for &ty in r.types {
-                    implied_at(items, sigs, ty, regions, next, static_region, out);
+                    implied_at(items, sigs, ty, regions, next, context, out);
+                }
+                if let Some(own) = regions.get(start..*next) {
+                    implied_fn_pointer(items, sigs, sig, own, context, out);
                 }
             }
         }
         _ => {}
     }
+}
+
+fn implied_fn_pointer<R: Copy + PartialEq>(
+    items: &ItemTree,
+    sigs: &Signatures,
+    sig: crate::FnSigTy,
+    own: &[R],
+    context: ImpliedRegions<R>,
+    out: &mut Vec<Outlives<R>>,
+) {
+    let Some(recipe) = sig.regions else { return };
+    // Index the enclosing regions separately from the pointer's quantified
+    // slots. An index lets nested pointers reuse this same traversal.
+    const QUANTIFIED: usize = usize::MAX;
+    const STATIC: usize = usize::MAX - 1;
+    let free: Vec<_> = own
+        .iter()
+        .enumerate()
+        .map(|(index, &region)| {
+            if context.quantified == Some(region) {
+                QUANTIFIED
+            } else {
+                index
+            }
+        })
+        .collect();
+    let bound = vec![QUANTIFIED; recipe.bound as usize];
+    let Some(rows) = instantiate_fn_pointer(items, sig, &free, &bound, STATIC) else {
+        return;
+    };
+    let pointer_context = ImpliedRegions {
+        static_region: Some(STATIC),
+        quantified: Some(QUANTIFIED),
+    };
+    let mut implied = Vec::new();
+    for (&ty, row) in sig.inputs_output.iter().zip(&rows) {
+        implied_at(items, sigs, ty, row, &mut 0, pointer_context, &mut implied);
+    }
+    let map = |region| match region {
+        STATIC => context.static_region,
+        QUANTIFIED => None,
+        index => own.get(index).copied(),
+    };
+    out.extend(implied.into_iter().filter_map(|bound| match bound {
+        Outlives::Region(a, b) => {
+            let (a, b) = (map(a)?, map(b)?);
+            (a != b).then_some(Outlives::Region(a, b))
+        }
+        Outlives::Type(ty, region) => Some(Outlives::Type(ty, map(region)?)),
+    }));
 }
 
 /// `T: r` for each parameter and associated type in `ty`.
@@ -2532,7 +2848,7 @@ fn type_outlives_components(
                 }
                 TyKind::FnDef(def) => {
                     // Even a zero-sized function item captures its substitutions.
-                    for &arg in def.args {
+                    for arg in function_item_type_args(items, def) {
                         Self::extend(&mut blocked, self.visit(arg));
                     }
                 }
@@ -2548,20 +2864,12 @@ fn type_outlives_components(
                 TyKind::Array(elem, _) => return self.visit(elem),
                 TyKind::Adt(adt, args)
                     if flux_solve::is_lang_struct(items, adt.strukt, "coroutine")
-                        && let Some(&closure_ty) = args.first()
-                        && let TyKind::Closure(id, closure_args) = closure_ty.kind()
-                        && let Some(stored) = sigs.coroutine_witnesses.get(&id)
-                        && stored.iter().all(|ty| {
-                            slots(items, ty.subst(ClosureArgs::split(closure_args).parent)) == 0
-                        }) =>
+                        && let Some(&capture) = args.first() =>
                 {
-                    // The captures and suspension storage hold the future's
-                    // values. Its output type is only a marker.
-                    let closure = ClosureArgs::split(closure_args);
-                    blocked = self.visit(closure.upvars);
-                    for &ty in *stored {
-                        Self::extend(&mut blocked, self.visit(ty.subst(closure.parent)));
-                    }
+                    // Async blocks receive no resume value. Their outlives
+                    // components are the captures, even when locals survive
+                    // suspension or the future's output has a shorter lifetime.
+                    return self.visit(capture);
                 }
                 TyKind::Adt(..) if is_closed_nominal(items, ty) => {}
                 TyKind::Adt(adt, args) => {
@@ -2657,31 +2965,14 @@ pub(crate) fn check_trait_admission(
     }
 }
 
-/// Explicit calls can fix these free-function binders: every named lifetime
-/// has a written outlives bound, and the signature adds no elided binders.
+/// Slots that explicit lifetime arguments can fix at a call. Owner lifetimes
+/// and elided input borrows have their own sources.
 pub fn named_call_lifetimes(
     items: &ItemTree,
     sigs: &Signatures,
     function: flux_hir::FunctionId,
-) -> Option<u32> {
-    let data = &items.functions[function];
-    let regions = sigs.regions.fns.get(function)?;
-    let names = &data.generics.lifetimes;
-    if data.owner.is_some()
-        || regions.owner != 0
-        || regions.names.len() != names.len()
-        || names.iter().zip(&regions.names).any(|(written, stored)| {
-            stored.name != Some(written.name) || stored.range != written.range
-        })
-        || names.iter().any(|name| {
-            !data
-                .generics
-                .outlives
-                .iter()
-                .any(|bound| bound.longer.name == name.name || bound.shorter.name == name.name)
-        })
-    {
-        return None;
-    }
-    Some(names.len() as u32)
+) -> Option<Vec<u32>> {
+    let slots = method_early_lifetimes(items, sigs, function)?;
+    let declared = items.functions[function].generics.lifetimes.len();
+    (declared != 0 && slots.len() == declared).then_some(slots)
 }

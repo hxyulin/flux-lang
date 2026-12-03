@@ -4,6 +4,7 @@ use crate::alloc_crate::vec::Vec;
 use crate::ffi::{CString, OsStr, OsString};
 use crate::fs::File;
 use crate::io::{self, Error, ErrorKind, Read, Write};
+use crate::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::{Path, PathBuf};
 use core::ffi::{c_char, c_void};
 
@@ -49,10 +50,18 @@ mod native {
         pub fn fork() -> i32;
         pub fn dup2(source: i32, target: i32) -> i32;
         pub fn chdir(path: *const c_char) -> i32;
+        pub fn setuid(uid: u32) -> i32;
+        pub fn setgid(gid: u32) -> i32;
+        #[cfg(target_os = "macos")]
+        pub fn setgroups(count: i32, groups: *const u32) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn setgroups(count: usize, groups: *const u32) -> i32;
+        pub fn setpgid(pid: i32, group: i32) -> i32;
         pub fn execve(path: *const c_char, arguments: *const *mut c_char, environment: *const *mut c_char) -> i32;
         pub fn signal(signal: i32, handler: usize) -> usize;
         pub fn read(fd: i32, buffer: *mut c_void, count: usize) -> isize;
         pub fn write(fd: i32, buffer: *const c_void, count: usize) -> isize;
+        pub fn writev(fd: i32, buffers: *const crate::io::IoSlice<'_>, count: i32) -> isize;
         pub fn _exit(status: i32) -> !;
         pub fn poll(descriptors: *mut PollFd, count: PollCount, timeout: i32) -> i32;
         pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
@@ -86,7 +95,7 @@ fn c_string(value: &OsStr) -> io::Result<CString> {
 }
 
 /// The native wait status of a child process.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExitStatus(i32);
 impl ExitStatus {
     pub fn success(&self) -> bool { self.0 == 0 }
@@ -161,7 +170,7 @@ impl core::fmt::Debug for Output {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.debug_struct("Output").field("status", &self.status).field("stdout", &DebugBytes(&self.stdout)).field("stderr", &DebugBytes(&self.stderr)).finish() }
 }
 
-enum Stream { Inherit, Null, Pipe, File(File) }
+enum Stream { Inherit, Null, Pipe, File(File), StandardFd(RawFd) }
 /// The child endpoint configuration for a standard stream.
 pub struct Stdio { stream: Stream }
 impl Stdio {
@@ -170,12 +179,60 @@ impl Stdio {
     pub fn piped() -> Self { Self { stream: Stream::Pipe } }
 }
 impl From<File> for Stdio { fn from(file: File) -> Self { Self { stream: Stream::File(file) } } }
-pub struct ChildStdin { file: File }
+impl FromRawFd for Stdio {
+    unsafe fn from_raw_fd(fd: RawFd) -> Self {
+        // SAFETY: the caller transfers ownership of a valid descriptor.
+        Self::from(unsafe { File::from_raw_fd(fd) })
+    }
+}
+impl From<OwnedFd> for Stdio {
+    fn from(fd: OwnedFd) -> Self {
+        Self::from(File::from(fd))
+    }
+}
+impl From<io::PipeReader> for Stdio {
+    fn from(reader: io::PipeReader) -> Self { Self::from(OwnedFd::from(reader)) }
+}
+impl From<io::PipeWriter> for Stdio {
+    fn from(writer: io::PipeWriter) -> Self { Self::from(OwnedFd::from(writer)) }
+}
+impl From<io::Stdout> for Stdio {
+    fn from(stream: io::Stdout) -> Self { Self { stream: Stream::StandardFd(stream.as_raw_fd()) } }
+}
+impl From<io::Stderr> for Stdio {
+    fn from(stream: io::Stderr) -> Self { Self { stream: Stream::StandardFd(stream.as_raw_fd()) } }
+}
+pub struct ChildStdin {
+    file: File,
+    #[cfg(target_os = "macos")]
+    write_lock: crate::sync::Mutex<()>,
+}
 pub struct ChildStdout { file: File }
 pub struct ChildStderr { file: File }
-impl From<ChildStdin> for Stdio { fn from(pipe: ChildStdin) -> Self { Self::from(pipe.file) } }
-impl From<ChildStdout> for Stdio { fn from(pipe: ChildStdout) -> Self { Self::from(pipe.file) } }
-impl From<ChildStderr> for Stdio { fn from(pipe: ChildStderr) -> Self { Self::from(pipe.file) } }
+
+macro_rules! child_pipe_conversions {
+    ($pipe:ident, $from_file:expr) => {
+        impl From<$pipe> for Stdio {
+            fn from(pipe: $pipe) -> Self { Self::from(pipe.file) }
+        }
+        impl AsRawFd for $pipe {
+            fn as_raw_fd(&self) -> RawFd { self.file.as_raw_fd() }
+        }
+        impl IntoRawFd for $pipe {
+            fn into_raw_fd(self) -> RawFd { self.file.into_raw_fd() }
+        }
+        impl From<$pipe> for OwnedFd {
+            fn from(pipe: $pipe) -> Self { pipe.file.into() }
+        }
+        impl From<OwnedFd> for $pipe {
+            fn from(fd: OwnedFd) -> Self { ($from_file)(fd.into()) }
+        }
+    };
+}
+child_pipe_conversions!(ChildStdin, ChildStdin::from_file);
+child_pipe_conversions!(ChildStdout, |file| ChildStdout { file });
+child_pipe_conversions!(ChildStderr, |file| ChildStderr { file });
+
 #[cfg(target_os = "linux")]
 fn sigpipe_set() -> io::Result<native::SignalSet> {
     let mut signals = [0u64; 16];
@@ -189,7 +246,7 @@ fn sigpipe_set() -> io::Result<native::SignalSet> {
 }
 
 #[cfg(target_os = "linux")]
-fn write_pipe(file: &mut File, bytes: &[u8]) -> io::Result<usize> {
+fn without_sigpipe(write: impl FnOnce() -> io::Result<usize>) -> io::Result<usize> {
     let signals = sigpipe_set()?;
     let mut previous = [0u64; 16];
     // SAFETY: block SIGPIPE only on this thread and retain its original mask.
@@ -199,7 +256,7 @@ fn write_pipe(file: &mut File, bytes: &[u8]) -> io::Result<usize> {
         // SAFETY: pending has the complete native sigset_t layout.
         if unsafe { native::sigpending(&mut pending) } < 0 { return Err(Error::last_os_error()); }
         let was_pending = pending[0] & (1 << 12) != 0;
-        let result = file.write(bytes);
+        let result = write();
         if !was_pending && result.as_ref().is_err_and(|error| error.kind() == ErrorKind::BrokenPipe) {
             let zero = native::Timespec { secs: 0, nanos: 0 };
             loop {
@@ -216,34 +273,63 @@ fn write_pipe(file: &mut File, bytes: &[u8]) -> io::Result<usize> {
     result
 }
 
-impl Write for ChildStdin {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl ChildStdin {
+    fn from_file(file: File) -> Self {
+        Self {
+            file,
+            #[cfg(target_os = "macos")]
+            write_lock: crate::sync::Mutex::new(()),
+        }
+    }
+
+    fn write_shared(&self, write: impl FnOnce() -> io::Result<usize>) -> io::Result<usize> {
         #[cfg(target_os = "macos")]
         {
+            let _guard = self.write_lock.lock().unwrap_or_else(|error| error.into_inner());
             let descriptor = self.file.raw_fd();
             // SAFETY: Darwin's descriptor-local flags suppress SIGPIPE only for
-            // this exclusive write. Restore the flag before an endpoint can be
+            // this serialized write. Restore the flag before an endpoint can be
             // transferred to another child's stdout, which must retain SIGPIPE.
             let previous = unsafe { native::fcntl(descriptor, 74) };
             if previous < 0 { return Err(Error::last_os_error()); }
             // SAFETY: descriptor remains live and exclusively owned by this handle.
             if unsafe { native::fcntl(descriptor, 73, 1i32) } < 0 { return Err(Error::last_os_error()); }
-            let result = self.file.write(bytes);
+            let result = write();
             // SAFETY: this restores the exact original descriptor-local policy.
             if unsafe { native::fcntl(descriptor, 73, previous) } < 0 && result.is_ok() { return Err(Error::last_os_error()); }
             result
         }
         #[cfg(target_os = "linux")]
-        { write_pipe(&mut self.file, bytes) }
+        { without_sigpipe(write) }
     }
+}
 
-    fn flush(&mut self) -> io::Result<()> { self.file.flush() }
+impl Write for ChildStdin {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { (&*self).write(bytes) }
+    fn write_vectored(&mut self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        (&*self).write_vectored(buffers)
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+impl Write for &ChildStdin {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_shared(|| (&self.file).write(bytes))
+    }
+    fn write_vectored(&mut self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.write_shared(|| {
+            // Darwin and Linux accept at most 1024 vectors. IoSlice has the
+            // native iovec layout and keeps each buffer alive during the call.
+            let count = buffers.len().min(1024) as i32;
+            // SAFETY: the descriptor and all buffers remain live for writev.
+            let result = unsafe { native::writev(self.file.raw_fd(), buffers.as_ptr(), count) };
+            if result < 0 { Err(Error::last_os_error()) } else { Ok(result as usize) }
+        })
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 impl Read for ChildStdout { fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> { self.file.read(bytes) } }
 impl Read for ChildStderr { fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> { self.file.read(bytes) } }
-impl crate::os::unix::io::AsRawFd for ChildStdin { fn as_raw_fd(&self) -> i32 { self.file.raw_fd() } }
-impl crate::os::unix::io::AsRawFd for ChildStdout { fn as_raw_fd(&self) -> i32 { self.file.raw_fd() } }
-impl crate::os::unix::io::AsRawFd for ChildStderr { fn as_raw_fd(&self) -> i32 { self.file.raw_fd() } }
 
 /// A running child. Dropping the handle closes its pipes but does not wait or kill.
 pub struct Child { pub stdin: Option<ChildStdin>, pub stdout: Option<ChildStdout>, pub stderr: Option<ChildStderr>, pid: i32, status: Option<ExitStatus> }
@@ -329,16 +415,27 @@ impl<'a> ExactSizeIterator for CommandEnvs<'a> { fn len(&self) -> usize { self.i
 
 /// A reusable child-process description. Environment changes never mutate the parent.
 pub struct Command {
-    program: OsString, arguments: Vec<OsString>, environment: BTreeMap<OsString, Option<OsString>>, clear_environment: bool,
+    program: OsString,
+    argument_zero: Option<OsString>,
+    arguments: Vec<OsString>, environment: BTreeMap<OsString, Option<OsString>>, clear_environment: bool,
     directory: Option<PathBuf>, stdin: Option<Stdio>, stdout: Option<Stdio>, stderr: Option<Stdio>,
+    user_id: Option<u32>,
+    group_id: Option<u32>,
+    process_group: Option<i32>,
     before_exec: Vec<crate::boxed::Box<dyn FnMut() -> io::Result<()> + Send + Sync>>,
+}
+
+enum Launch {
+    Spawn,
+    Capture,
+    Exec,
 }
 
 struct CommandArgv<'a>(&'a Command);
 impl core::fmt::Debug for CommandArgv<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut list = f.debug_list();
-        list.entry(&self.0.program);
+        list.entry(&self.0.argument_zero());
         for arg in &self.0.arguments { list.entry(arg); }
         list.finish()
     }
@@ -379,13 +476,43 @@ impl core::fmt::Debug for Command {
         for (key, value) in &self.environment {
             if let Some(value) = value { core::write!(f, "{}={value:?} ", key.to_string_lossy())?; }
         }
-        core::fmt::Debug::fmt(&self.program, f)?;
+        if let Some(arg0) = &self.argument_zero {
+            core::write!(f, "[{:?}] {arg0:?}", self.program)?;
+        } else {
+            core::fmt::Debug::fmt(&self.program, f)?;
+        }
         for arg in &self.arguments { core::write!(f, " {arg:?}")?; }
         Ok(())
     }
 }
 impl Command {
-    pub fn new<S: AsRef<OsStr>>(program: S) -> Self { Self { program: program.as_ref().to_os_string(), arguments: Vec::new(), environment: BTreeMap::new(), clear_environment: false, directory: None, stdin: None, stdout: None, stderr: None, before_exec: Vec::new() } }
+    pub fn new<S: AsRef<OsStr>>(program: S) -> Self {
+        Self {
+            program: program.as_ref().to_os_string(),
+            argument_zero: None,
+            arguments: Vec::new(),
+            environment: BTreeMap::new(),
+            clear_environment: false,
+            directory: None,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            user_id: None,
+            group_id: None,
+            process_group: None,
+            before_exec: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_arg0(&mut self, arg: &OsStr) -> &mut Self {
+        self.argument_zero = Some(arg.to_os_string());
+        self
+    }
+
+    fn argument_zero(&self) -> &OsStr {
+        self.argument_zero.as_deref().unwrap_or(self.program.as_os_str())
+    }
+
     pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self { self.arguments.push(arg.as_ref().to_os_string()); self }
     pub fn args<I, S>(&mut self, args: I) -> &mut Self where I: IntoIterator<Item = S>, S: AsRef<OsStr> { for arg in args { self.arg(arg); } self }
     pub fn env<K: AsRef<OsStr>, V: AsRef<OsStr>>(&mut self, key: K, value: V) -> &mut Self { self.environment.insert(key.as_ref().to_os_string(), Some(value.as_ref().to_os_string())); self }
@@ -402,18 +529,37 @@ impl Command {
     /// The explicit environment changes, sorted by name: `None` marks a removal.
     pub fn get_envs(&self) -> CommandEnvs<'_> { CommandEnvs { inner: self.environment.iter() } }
     pub fn get_current_dir(&self) -> Option<&Path> { self.directory.as_deref() }
-    pub fn spawn(&mut self) -> io::Result<Child> { self.spawn_inner(false) }
+    pub fn spawn(&mut self) -> io::Result<Child> { self.spawn_inner(Launch::Spawn) }
     pub fn status(&mut self) -> io::Result<ExitStatus> { self.spawn()?.wait() }
-    pub fn output(&mut self) -> io::Result<Output> { self.spawn_inner(true)?.wait_with_output() }
+    pub fn output(&mut self) -> io::Result<Output> { self.spawn_inner(Launch::Capture)?.wait_with_output() }
+
+    pub(crate) fn set_uid(&mut self, uid: u32) -> &mut Self {
+        self.user_id = Some(uid);
+        self
+    }
+
+    pub(crate) fn set_gid(&mut self, gid: u32) -> &mut Self {
+        self.group_id = Some(gid);
+        self
+    }
+
+    pub(crate) fn set_process_group(&mut self, group: i32) -> &mut Self {
+        self.process_group = Some(group);
+        self
+    }
+
+    pub(crate) fn exec_current_process(&mut self) -> io::Error {
+        self.spawn_inner(Launch::Exec).err().unwrap()
+    }
 
     /// Registers a child-side hook. The caller must make it async-signal-safe.
-    pub(crate) unsafe fn before_exec<F>(&mut self, callback: F) -> &mut Self
+    pub(crate) unsafe fn push_pre_exec<F>(&mut self, callback: F) -> &mut Self
     where F: FnMut() -> io::Result<()> + Send + Sync + 'static {
         self.before_exec.push(crate::boxed::Box::new(callback));
         self
     }
 
-    fn spawn_with_callbacks(&mut self, programs: &[CString], arguments: &[*mut c_char], environment: &[*mut c_char], cwd: Option<&CString>, streams: [&Option<File>; 3], search: bool) -> io::Result<i32> {
+    fn fork_exec(&mut self, programs: &[CString], arguments: &[*mut c_char], environment: &[*mut c_char], cwd: Option<&CString>, streams: [&Option<File>; 3], search: bool, replace: bool) -> io::Result<i32> {
         // Prepare all owned buffers before fork. The child uses libc calls and
         // caller-supplied hooks, then execs or exits without running destructors.
         let mut shell_arguments = Vec::new();
@@ -424,62 +570,17 @@ impl Command {
             argv.extend_from_slice(&arguments[1..]);
             shell_arguments.push(argv);
         }
+        if replace {
+            return Err(self.exec_prepared(programs, arguments, environment, cwd, streams, search, &shell_arguments));
+        }
         let (mut read, write) = pipe_pair()?;
         // SAFETY: no Rust runtime operations are performed in the child except
         // the hooks whose caller guarantees async-signal-safety.
         let pid = unsafe { native::fork() };
         if pid < 0 { return Err(Error::last_os_error()); }
         if pid == 0 {
-            let mut code = 0;
-            for (target, file) in streams.iter().enumerate() {
-                if let Some(file) = file {
-                    // SAFETY: each stream owns a live descriptor above stderr.
-                    if unsafe { native::dup2(file.raw_fd(), target as i32) } < 0 {
-                        code = Error::last_os_error().raw_os_error().unwrap_or(22);
-                        break;
-                    }
-                }
-            }
-            if code == 0 {
-                if let Some(cwd) = cwd {
-                    // SAFETY: the parent prepared this live NUL-terminated path.
-                    if unsafe { native::chdir(cwd.as_ptr()) } != 0 { code = Error::last_os_error().raw_os_error().unwrap_or(22); }
-                }
-            }
-            if code == 0 {
-                // SAFETY: SIG_DFL is zero on supported Unix hosts. Child programs
-                // receive the same default SIGPIPE policy as posix_spawn.
-                if unsafe { native::signal(13, 0) } == usize::MAX { code = Error::last_os_error().raw_os_error().unwrap_or(22); }
-            }
-            let mut hook_failed = false;
-            if code == 0 {
-                for callback in &mut self.before_exec {
-                    if let Err(error) = callback() {
-                        code = error.raw_os_error().unwrap_or(22);
-                        hook_failed = true;
-                        break;
-                    }
-                }
-            }
-            if code == 0 && !hook_failed {
-                let mut denied = false;
-                for (index, program) in programs.iter().enumerate() {
-                    // SAFETY: all strings and terminated pointer lists were
-                    // prepared before fork and remain live through execve.
-                    unsafe { native::execve(program.as_ptr(), arguments.as_ptr(), environment.as_ptr()); }
-                    code = Error::last_os_error().raw_os_error().unwrap_or(22);
-                    if code == 8 {
-                        // SAFETY: shell argv was prepared before fork and is
-                        // terminated by the original argument list's null.
-                        unsafe { native::execve(c"/bin/sh".as_ptr(), shell_arguments[index].as_ptr(), environment.as_ptr()); }
-                        code = Error::last_os_error().raw_os_error().unwrap_or(22);
-                        break;
-                    }
-                    if !search || (code != 2 && code != 20 && code != 13) { break; }
-                    denied |= code == 13;
-                }
-                if search && denied && (code == 2 || code == 20) { code = 13; }
-            }
+            let error = self.exec_prepared(programs, arguments, environment, cwd, streams, search, &shell_arguments);
+            let code = error.raw_os_error().unwrap_or(22);
             let bytes = code.to_ne_bytes();
             let mut sent = 0;
             while sent < bytes.len() {
@@ -520,6 +621,72 @@ impl Command {
         Err(Error::from_raw_os_error(if received == bytes.len() { i32::from_ne_bytes(bytes) } else { 5 }))
     }
 
+    fn exec_prepared(
+        &mut self,
+        programs: &[CString],
+        arguments: &[*mut c_char],
+        environment: &[*mut c_char],
+        cwd: Option<&CString>,
+        streams: [&Option<File>; 3],
+        search: bool,
+        shell_arguments: &[Vec<*mut c_char>],
+    ) -> io::Error {
+        for (target, file) in streams.iter().enumerate() {
+            if let Some(file) = file {
+                // SAFETY: the source is open and target is a standard descriptor.
+                if unsafe { native::dup2(file.raw_fd(), target as i32) } < 0 {
+                    return Error::last_os_error();
+                }
+            }
+        }
+        if let Some(gid) = self.group_id {
+            // SAFETY: setgid takes a value and validates the credentials.
+            if unsafe { native::setgid(gid) } != 0 { return Error::last_os_error(); }
+        }
+        if let Some(uid) = self.user_id {
+            // SAFETY: a zero count requires no group memory. Clear inherited
+            // supplementary groups before changing the user when permitted.
+            if unsafe { native::setgroups(0, core::ptr::null()) } != 0 {
+                let error = Error::last_os_error();
+                if error.raw_os_error() != Some(1) { return error; }
+            }
+            // SAFETY: setuid takes a value and validates the credentials.
+            if unsafe { native::setuid(uid) } != 0 { return Error::last_os_error(); }
+        }
+        if let Some(cwd) = cwd {
+            // SAFETY: this path is live and NUL-terminated.
+            if unsafe { native::chdir(cwd.as_ptr()) } != 0 { return Error::last_os_error(); }
+        }
+        if let Some(group) = self.process_group {
+            // SAFETY: zero selects the calling process. The OS validates group.
+            if unsafe { native::setpgid(0, group) } != 0 { return Error::last_os_error(); }
+        }
+        // SAFETY: SIG_DFL is zero on supported Unix hosts.
+        if unsafe { native::signal(13, 0) } == usize::MAX { return Error::last_os_error(); }
+        for callback in &mut self.before_exec {
+            if let Err(error) = callback() { return error; }
+        }
+
+        let mut denied = false;
+        for (index, program) in programs.iter().enumerate() {
+            // SAFETY: both pointer arrays terminate with a null and all
+            // pointers remain backed by live NUL-terminated strings.
+            unsafe { native::execve(program.as_ptr(), arguments.as_ptr(), environment.as_ptr()); }
+            let error = Error::last_os_error();
+            match error.raw_os_error() {
+                Some(8) => {
+                    // SAFETY: this argument list meets the same contract as argv.
+                    unsafe { native::execve(c"/bin/sh".as_ptr(), shell_arguments[index].as_ptr(), environment.as_ptr()); }
+                    return Error::last_os_error();
+                }
+                Some(13) if search => denied = true,
+                Some(2 | 20) if search => {},
+                _ => return error,
+            }
+        }
+        Error::from_raw_os_error(if denied { 13 } else { 2 })
+    }
+
     fn resolved_directory(&self) -> io::Result<PathBuf> {
         match &self.directory {
             Some(path) if path.is_absolute() => Ok(path.clone()),
@@ -528,8 +695,10 @@ impl Command {
         }
     }
 
-    fn spawn_inner(&mut self, capture: bool) -> io::Result<Child> {
+    fn spawn_inner(&mut self, launch: Launch) -> io::Result<Child> {
         if self.program.as_encoded_bytes().is_empty() { return Err(Error::from_raw_os_error(2)); }
+        let capture = matches!(launch, Launch::Capture);
+        let replace = matches!(launch, Launch::Exec);
         let mut environment = BTreeMap::new();
         if !self.clear_environment { environment.extend(crate::env::vars_os()); }
         for (key, value) in &self.environment {
@@ -541,23 +710,13 @@ impl Command {
             environment_strings.push(CString::new(bytes).map_err(|_| Error::from(ErrorKind::InvalidInput))?);
         }
         let mut environment_pointers: Vec<*mut c_char> = environment_strings.iter().map(|value| value.as_bytes_with_nul().as_ptr() as *mut c_char).collect(); environment_pointers.push(core::ptr::null_mut());
-        let mut argument_strings = Vec::new(); argument_strings.push(c_string(&self.program)?);
+        let mut argument_strings = Vec::new(); argument_strings.push(c_string(self.argument_zero())?);
         for argument in &self.arguments { argument_strings.push(c_string(argument)?); }
         let mut argument_pointers: Vec<*mut c_char> = argument_strings.iter().map(|value| value.as_bytes_with_nul().as_ptr() as *mut c_char).collect(); argument_pointers.push(core::ptr::null_mut());
         let cwd = self.directory.as_deref().map(|path| c_string(path.as_os_str())).transpose()?;
         let (input, parent_input) = prepare_stream(self.stdin.as_ref(), capture, false)?;
         let (output, parent_output) = prepare_stream(self.stdout.as_ref(), capture, true)?;
         let (error, parent_error) = prepare_stream(self.stderr.as_ref(), capture, true)?;
-        let mut actions = Actions::new()?;
-        for (target, file) in [(0, &input), (1, &output), (2, &error)] {
-            if let Some(file) = file { actions.duplicate(file.raw_fd(), target)?; }
-            else {
-                // SAFETY: F_GETFD queries only this process's descriptor table.
-                if unsafe { native::fcntl(target, 1) } >= 0 { actions.inherit(target)?; }
-            }
-        }
-        if let Some(cwd) = &cwd { actions.chdir(cwd)?; }
-        let attributes = Attributes::new()?;
         let mut paths = Vec::new();
         let search_path = !self.program.as_encoded_bytes().contains(&b'/');
         if !search_path {
@@ -572,11 +731,23 @@ impl Command {
                 paths.push((executable, script));
             }
         }
-        if !self.before_exec.is_empty() {
+        if replace || !self.before_exec.is_empty() || self.user_id.is_some()
+            || self.group_id.is_some() || self.process_group.is_some()
+        {
             let programs: Vec<CString> = paths.iter().map(|(path, _)| c_string(path.as_os_str())).collect::<io::Result<_>>()?;
-            let pid = self.spawn_with_callbacks(&programs, &argument_pointers, &environment_pointers, cwd.as_ref(), [&input, &output, &error], search_path)?;
-            return Ok(Child { stdin: parent_input.map(|file| ChildStdin { file }), stdout: parent_output.map(|file| ChildStdout { file }), stderr: parent_error.map(|file| ChildStderr { file }), pid, status: None });
+            let pid = self.fork_exec(&programs, &argument_pointers, &environment_pointers, cwd.as_ref(), [&input, &output, &error], search_path, replace)?;
+            return Ok(Child { stdin: parent_input.map(ChildStdin::from_file), stdout: parent_output.map(|file| ChildStdout { file }), stderr: parent_error.map(|file| ChildStderr { file }), pid, status: None });
         }
+        let mut actions = Actions::new()?;
+        for (target, file) in [(0, &input), (1, &output), (2, &error)] {
+            if let Some(file) = file { actions.duplicate(file.raw_fd(), target)?; }
+            else {
+                // SAFETY: F_GETFD queries only this process's descriptor table.
+                if unsafe { native::fcntl(target, 1) } >= 0 { actions.inherit(target)?; }
+            }
+        }
+        if let Some(cwd) = &cwd { actions.chdir(cwd)?; }
+        let attributes = Attributes::new()?;
         let mut denied = false;
         for (path, script) in paths {
             let program = c_string(path.as_os_str())?;
@@ -598,7 +769,7 @@ impl Command {
                 code = unsafe { native::posix_spawn(&mut pid, c"/bin/sh".as_ptr(), &actions.0, &attributes.0, shell_arguments.as_ptr(), environment_pointers.as_ptr()) };
                 if code != 0 { return Err(Error::from_raw_os_error(code)); }
             }
-            if code == 0 { return Ok(Child { stdin: parent_input.map(|file| ChildStdin { file }), stdout: parent_output.map(|file| ChildStdout { file }), stderr: parent_error.map(|file| ChildStderr { file }), pid, status: None }); }
+            if code == 0 { return Ok(Child { stdin: parent_input.map(ChildStdin::from_file), stdout: parent_output.map(|file| ChildStdout { file }), stderr: parent_error.map(|file| ChildStderr { file }), pid, status: None }); }
             if !search_path { return Err(Error::from_raw_os_error(code)); }
             if code == 13 { denied = true; } else if code != 2 && code != 20 { return Err(Error::from_raw_os_error(code)); }
         }
@@ -607,9 +778,13 @@ impl Command {
 }
 
 fn normalize_file(file: File) -> io::Result<File> {
+    duplicate_file(file.raw_fd())
+}
+
+fn duplicate_file(source: RawFd) -> io::Result<File> {
     // SAFETY: F_DUPFD_CLOEXEC atomically creates a distinct owned descriptor
     // above the standard streams, with close-on-exec set from its creation.
-    let descriptor = unsafe { native::fcntl(file.raw_fd(), native::DUPLICATE_CLOEXEC, 3i32) };
+    let descriptor = unsafe { native::fcntl(source, native::DUPLICATE_CLOEXEC, 3i32) };
     if descriptor < 0 { Err(Error::last_os_error()) } else {
         // SAFETY: successful fcntl transferred a new unique descriptor to us.
         Ok(unsafe { File::from_raw_fd_unchecked(descriptor) })
@@ -624,7 +799,8 @@ fn prepare_stream(stream: Option<&Stdio>, capture: bool, output: bool) -> io::Re
     match &stream.unwrap_or(&default).stream {
         Stream::Inherit => Ok((None, None)),
         Stream::Null => Ok((Some(normalize_file(File::options().read(!output).write(output).open("/dev/null")?)?), None)),
-        Stream::File(file) => Ok((Some(normalize_file(file.try_clone()?)?), None)),
+        Stream::File(file) => Ok((Some(duplicate_file(file.raw_fd())?), None)),
+        Stream::StandardFd(file) => Ok((Some(duplicate_file(*file)?), None)),
         Stream::Pipe => {
             let (read, write) = pipe_pair()?;
             if output { Ok((Some(write), Some(read))) } else {

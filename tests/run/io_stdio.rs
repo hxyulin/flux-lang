@@ -154,7 +154,7 @@ fn main() {
         assert_eq!(pipe(fds.as_mut_ptr()), 0);
     }
     let mut writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    writer.write_all("é\nrest".as_bytes()).unwrap();
+    writer.write_all("é\nrest\r\nremaining\n".as_bytes()).unwrap();
     drop(writer);
     let old = unsafe { dup(0) };
     unsafe {
@@ -169,15 +169,17 @@ fn main() {
         let mut input = io::stdin().lock();
         assert!(!input.is_terminal());
         assert_eq!(input.as_raw_fd(), 0);
-        assert_eq!(input.fill_buf().unwrap(), b"rest");
+        assert_eq!(input.fill_buf().unwrap(), b"rest\r\nremaining\n");
         input.consume(1);
     }
     let mut rest = Vec::new();
     (&io::stdin()).take(2).read_to_end(&mut rest).unwrap();
     assert_eq!(rest, b"es");
+    assert_eq!(io::stdin().lines().next().unwrap().unwrap(), "t");
     let mut tail = String::new();
     io::stdin().read_to_string(&mut tail).unwrap();
-    assert_eq!(tail, "t");
+    assert_eq!(tail, "remaining\n");
+    assert!(io::stdin().lines().next().is_none());
     unsafe {
         assert_eq!(dup2(old, 0), 0);
         close(old);

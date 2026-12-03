@@ -26,13 +26,13 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashSet;
 
 use flux_hir::{Diagnostic, ItemTree};
-use flux_ty::{Predicate, Signatures, Ty, TyKind};
+use flux_ty::{Predicate, Projection, Signatures, Ty, TyKind};
 
 use crate::init::{
     EntryStates, Event, MovePaths, State, analyze, statement_events, terminator_events,
 };
 use crate::{
-    BasicBlock, BasicBlockData, Body, Constant, Local, LocalDecl, LocalKind, Operand, Place,
+    BasicBlock, BasicBlockData, Body, Constant, Local, LocalDecl, LocalKind, Operand, Place, PlaceTy,
     ProjectionElem, Rvalue, Statement, StatementKind, Terminator, TerminatorKind,
 };
 
@@ -54,7 +54,9 @@ pub(crate) fn elaborate(
     items: &ItemTree,
     sigs: &Signatures,
     env: &[Predicate],
+    projections: &[Projection],
     precise: bool,
+    dropless_spreads: &FxHashSet<Local>,
 ) {
     let unwinding = body.has_unwind();
     // Constant evaluation reports a panic without unwinding. Cleanup-only
@@ -70,8 +72,15 @@ pub(crate) fn elaborate(
         }
         reached
     });
-    let const_reachable =
-        |block: BasicBlock| normal.as_ref().is_none_or(|reached| reached[block.index()]);
+    let checks_const_drop = |block: BasicBlock, place: &Place| {
+        normal.as_ref().is_none_or(|reached| reached[block.index()])
+            && (place.has_deref() || !dropless_spreads.contains(&place.local))
+    };
+    let place_ty = |body: &Body, place: &Place| {
+        PlaceTy::from(body.locals[place.local].ty).project_path(&place.projection, sigs, |ty| {
+            flux_solve::traits::normalize_with_memberships(items, sigs, projections, env, ty)
+        })
+    };
     let mut roots = FxHashSet::default();
     for data in body.blocks.values() {
         if let TerminatorKind::Drop { place, .. } = &data.terminator.kind
@@ -85,10 +94,9 @@ pub(crate) fn elaborate(
         body.live_drops = body
             .blocks
             .iter()
-            .filter(|(block, _)| const_reachable(*block))
-            .filter_map(|(_, data)| match &data.terminator.kind {
-                TerminatorKind::Drop { place, .. } => {
-                    Some((data.terminator.range, body.place_ty(place, sigs)))
+            .filter_map(|(block, data)| match &data.terminator.kind {
+                TerminatorKind::Drop { place, .. } if checks_const_drop(block, place) => {
+                    Some((data.terminator.range, place_ty(body, place)))
                 }
                 _ => None,
             })
@@ -117,9 +125,10 @@ pub(crate) fn elaborate(
         let TerminatorKind::Drop { place, .. } = &data.terminator.kind else {
             continue;
         };
-        let live = (data.terminator.range, body.place_ty(place, sigs));
+        let ty = place_ty(body, place);
+        let live = (data.terminator.range, ty);
         let Some((path, false)) = paths.find(place) else {
-            if const_reachable(block) {
+            if checks_const_drop(block, place) {
                 body.live_drops.push(live);
             }
             continue;
@@ -131,13 +140,12 @@ pub(crate) fn elaborate(
                     paths.apply(&mut state, &event, true);
                 }
             }
-            if const_reachable(block)
+            if checks_const_drop(block, place)
                 && !precise
                 && paths.subtree(path).any(|p| state.maybe_held[p])
             {
                 body.live_drops.push(live);
             }
-            let ty = body.place_ty(place, sigs);
             let mut open = Open {
                 body,
                 block,
@@ -152,7 +160,7 @@ pub(crate) fn elaborate(
                 variants: Vec::new(),
             };
             open.drop(path, place.clone(), ty);
-            if const_reachable(block) && precise && !steps.is_empty() {
+            if checks_const_drop(block, place) && precise && !steps.is_empty() {
                 body.live_drops.push(live);
             }
         }

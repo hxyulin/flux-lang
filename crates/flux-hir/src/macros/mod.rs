@@ -441,7 +441,11 @@ pub(crate) fn resolve<'a, L>(
             .get(&(k, name))
             .copied()
             .filter(|&id| {
-                k == krate || !matches!(items.macros[id].kind, MacroKind::Builtin(Builtin::Asm))
+                k == krate
+                    || !matches!(
+                        items.macros[id].kind,
+                        MacroKind::Builtin(Builtin::Asm | Builtin::GlobalAsm | Builtin::NakedAsm)
+                    )
             })
     };
     // A macro by path, through the def map: what modules export or import.
@@ -904,7 +908,7 @@ fn expand_at_depth(
                 } else {
                     call_range
                 };
-                let range = if t.origin.is_type_fragment() {
+                let range = if t.origin.is_type_fragment() || t.origin.is_expr_fragment() {
                     TextRange::empty(range.start())
                 } else {
                     range
@@ -969,7 +973,8 @@ fn expand_at_depth(
                     .first()
                     .is_some_and(|token| token.kind == SyntaxKind::STRING);
             let eager;
-            let inner = if builtin == Builtin::Asm && inner.iter().any(|token| token.kind == T![!])
+            let inner = if matches!(builtin, Builtin::Asm | Builtin::NakedAsm)
+                && inner.iter().any(|token| token.kind == T![!])
             {
                 eager = eager_arguments(inner, site, diagnostics, depth + 1, Eager::AsmTemplates)?;
                 &eager[..]
@@ -1121,7 +1126,7 @@ fn expand_at_depth(
                     }
                 };
             }
-            match builtin::expand(builtin, &cx) {
+            match builtin::expand(builtin, &cx, fragment) {
                 Ok((out, layout)) => {
                     asm = layout.map(Arc::new);
                     out
@@ -1203,6 +1208,78 @@ pub(crate) fn expand_attribute_value(
     eager_arguments(&tokens, site, diagnostics, 0, Eager::All)
 }
 
+/// Eagerly loads the text of a global assembly item.
+pub(crate) fn global_assembly(
+    node: flux_syntax::SyntaxNode<'_>,
+    site: &CallSite<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<String> {
+    let tree = node.children().find_map(ast::TokenTree::cast)?;
+    let mut tokens = Vec::new();
+    tokens_of(tree.syntax(), &mut tokens);
+    let [_, inner @ .., _] = tokens.as_slice() else {
+        return None;
+    };
+    let expanded = eager_arguments(inner, site, diagnostics, 0, Eager::AsmTemplates)?;
+    let mut tokens = expanded.as_slice();
+    let mut templates = Vec::new();
+    let mut raw = false;
+    let fail = |diagnostics: &mut Vec<_>, message| {
+        diagnostics.push(Diagnostic::new(node.text_range(), message));
+    };
+    while let Some((head, tail)) = tokens.split_first() {
+        if head.kind == SyntaxKind::STRING {
+            let template = crate::literal::unescape_str(head.text.as_str())
+                .map_err(|message| diagnostics.push(Diagnostic::new(head.range(), message)))
+                .ok()?;
+            templates.push(template);
+            tokens = match tail {
+                [] => break,
+                [comma, remaining @ ..] if comma.kind == T![,] => remaining,
+                _ => {
+                    fail(diagnostics, "expected a comma after the assembly template");
+                    return None;
+                }
+            };
+        } else if matches!(tokens, [options, open, name, close] | [options, open, name, close, _]
+            if options.text.as_str() == "options" && open.kind == T!['(']
+                && name.text.as_str() == "raw" && close.kind == T![')']
+                && tokens.get(4).is_none_or(|last| last.kind == T![,]))
+        {
+            raw = true;
+            break;
+        } else {
+            fail(
+                diagnostics,
+                "global assembly operands or options are not supported yet",
+            );
+            return None;
+        }
+    }
+    if templates.is_empty() {
+        fail(diagnostics, "expected an assembly template");
+        return None;
+    }
+    if !raw {
+        for template in &mut templates {
+            let mut output = String::new();
+            let mut chars = template.chars();
+            while let Some(c) = chars.next() {
+                if matches!(c, '{' | '}') && chars.next() != Some(c) {
+                    fail(
+                        diagnostics,
+                        "global assembly template operands are not supported yet",
+                    );
+                    return None;
+                }
+                output.push(c);
+            }
+            *template = output;
+        }
+    }
+    Some(templates.join("\n"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Eager {
     First,
@@ -1256,8 +1333,8 @@ fn eager_arguments(
             && !inner.is_empty()
             && open.kind == T!['(']
             && close.kind == T![')']
-            && open.origin.range.is_empty()
-            && close.origin.range.is_empty()
+            && open.origin.is_expr_fragment()
+            && close.origin.is_expr_fragment()
             && inner.iter().try_fold(0u32, |depth, t| match t.kind {
                 T!['('] => Some(depth + 1),
                 T![')'] => depth.checked_sub(1),
@@ -1410,7 +1487,7 @@ pub(crate) fn expand_proc(
     contexts: &mut Vec<(u32, u32)>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Vec<Tok>> {
-    site.items.crates[site.krate.0 as usize].observe_input();
+    let invocation_index = site.items.crates[site.krate.0 as usize].observe_macro_invocation();
     let source = site.items.files.get(&site.real_file)?.clone();
     let to_host = |tokens: &[Tok]| {
         tokens
@@ -1448,6 +1525,7 @@ pub(crate) fn expand_proc(
     };
     let result = host.expander.expand_with_tracking(crate::ProcMacroInput {
         invocation_crate: site.krate.0,
+        invocation_index,
         tokens: to_host(tokens),
         attributes: attributes.map(to_host),
         range_base: source.range_base,

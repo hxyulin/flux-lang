@@ -8,17 +8,19 @@ use crate::ops::{Deref, DerefMut};
 pub struct Pin<Ptr> { pointer: Ptr }
 
 impl<Ptr: Deref> Pin<Ptr> {
-    pub fn new(pointer: Ptr) -> Self where Ptr::Target: Unpin {
+    pub const fn new(pointer: Ptr) -> Self where Ptr::Target: Unpin {
         // SAFETY: Unpin permits moving the target at any time.
         unsafe { Self::new_unchecked(pointer) }
     }
     /// # Safety
     /// The pointer must keep its target pinned until the target is dropped.
     pub const unsafe fn new_unchecked(pointer: Ptr) -> Self { Self { pointer } }
-    pub fn into_inner(pin: Self) -> Ptr where Ptr::Target: Unpin { pin.pointer }
+    #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
+    pub const fn into_inner(pin: Self) -> Ptr where Ptr::Target: Unpin { pin.pointer }
     /// # Safety
     /// The target must remain pinned until it is dropped, even after this call.
-    pub unsafe fn into_inner_unchecked(pin: Self) -> Ptr { pin.pointer }
+    #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
+    pub const unsafe fn into_inner_unchecked(pin: Self) -> Ptr { pin.pointer }
     pub fn as_ref(&self) -> Pin<&Ptr::Target> {
         // SAFETY: this shared reborrow cannot move the pinned target.
         unsafe { Pin::new_unchecked(&*self.pointer) }
@@ -50,11 +52,11 @@ impl<'a,T:?Sized> Pin<&'a T> {
     }
 }
 impl<'a,T:?Sized> Pin<&'a mut T> {
-    pub fn get_mut(self) -> &'a mut T where T:Unpin { self.pointer }
+    pub const fn get_mut(self) -> &'a mut T where T:Unpin { self.pointer }
     /// # Safety
     /// The target must not be moved through the returned reference.
     pub const unsafe fn get_unchecked_mut(self) -> &'a mut T { self.pointer }
-    pub fn into_ref(self) -> Pin<&'a T> {
+    pub const fn into_ref(self) -> Pin<&'a T> {
         // SAFETY: weakening exclusivity cannot move the pinned value.
         unsafe { Pin::new_unchecked(self.pointer) }
     }
@@ -65,6 +67,20 @@ impl<'a,T:?Sized> Pin<&'a mut T> {
     where F:FnOnce(&mut T)->&mut U {
         // SAFETY: the caller supplies the projection's pinning contract.
         unsafe { Pin::new_unchecked(f(self.pointer)) }
+    }
+}
+impl<T: ?Sized> Pin<&'static T> {
+    /// Pins a value borrowed for the rest of the program.
+    pub const fn static_ref(reference: &'static T) -> Self {
+        // SAFETY: the static borrow prevents the value from being moved.
+        unsafe { Self::new_unchecked(reference) }
+    }
+}
+impl<T: ?Sized> Pin<&'static mut T> {
+    /// Pins a value exclusively borrowed for the rest of the program.
+    pub const fn static_mut(reference: &'static mut T) -> Self {
+        // SAFETY: the static borrow prevents moving the value after this pin.
+        unsafe { Self::new_unchecked(reference) }
     }
 }
 impl<Ptr:Deref> Deref for Pin<Ptr> {

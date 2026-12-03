@@ -1,9 +1,8 @@
 //! Sized shared ownership boundaries and the unchanged source consumer gate.
-#[path = "../../../tests/support/cases.rs"]
-#[allow(dead_code, reason = "oracle uses case selection only")]
-mod case_filter;
+mod support;
 use std::path::Path;
 use std::process::Command;
+use support::cases as case_filter;
 
 fn rustc_metadata(file: &Path, output: &Path) -> std::process::Output {
     Command::new("rustc")
@@ -109,7 +108,7 @@ fn uniqueness_and_weak_dissociation_match_rustc() {
 fn make_mut_preserves_ownership_when_clone_or_allocation_panics() {
     let dir = std::env::temp_dir().join(format!("flux-arc-clone-panic-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let library = include_str!("../../../library/alloc/src/sync.rs")
+    let library = support::stable_drop_impls(include_str!("../../../library/alloc/src/sync.rs"))
         .replace("mod box_conversion;", "")
         .replace("#[lang = \"arc\"]\n", "")
         .replace("use crate::alloc::", "use std::alloc::")
@@ -630,7 +629,7 @@ fn checked_counter_limits_abort_without_wrapping() {
     // production debug API. Counts are exaggerated while exclusively owned;
     // this can only leak ownership, not permit premature destruction.
     // An ordinary test module must not claim the trusted alloc lang item.
-    let library = include_str!("../../../library/alloc/src/sync.rs")
+    let library = support::stable_drop_impls(include_str!("../../../library/alloc/src/sync.rs"))
         .replace("mod box_conversion;", "")
         .replace("#[lang = \"arc\"]\n", "")
         .replace("use crate::alloc::", "use std::alloc::")

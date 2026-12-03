@@ -55,6 +55,8 @@ impl Convention {
             && let Some(scalar) = c_scalar(sigs, layouts, ty)
         {
             Argument::Scalar(scalar)
+        } else if self.is_c() && sysv_va_list(sigs, ty) {
+            Argument::Indirect
         } else if self.is_c() && c_aggregate(ty) {
             let layout = c_value_layout(sigs, layouts, ty)
                 .expect("C ABI preflight checked the parameter layout");
@@ -127,12 +129,14 @@ fn c_layout(sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Option<Layout> {
     }
     let layout = if let Some(scalar) = c_scalar(sigs, layouts, ty) {
         Layout::Scalar(keel_type(scalar)?)
+    } else if let Some(payload) = maybe_uninit_payload(sigs, ty) {
+        c_layout(sigs, layouts, payload)?
     } else {
         match ty.kind() {
-            // Rustc classifies raw slice/string pointers as a C aggregate,
+            // Rustc classifies slice and string pointers as a C aggregate,
             // rather than two independent scalar parameters. Keel applies the
             // target's aggregate register and stack rules to this layout.
-            TyKind::RawPtr(..) if c_sequence_pointer(ty) => {
+            TyKind::Ref(..) | TyKind::RawPtr(..) if c_sequence_pointer(ty) => {
                 Layout::Struct(vec![Layout::Scalar(Type::Ptr), Layout::Scalar(Type::I64)])
             }
             TyKind::Tuple([]) | TyKind::Never => Layout::Struct(Vec::new()),
@@ -166,22 +170,59 @@ fn c_layout(sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Option<Layout> {
     (layout.checked_size()? == actual.size && layout.align() == actual.align).then_some(layout)
 }
 
-/// Describe the bytes of a top-level aggregate that always crosses the call
-/// in memory. Packed fields can prevent a natural Keel layout even when both
-/// supported ABIs copy the whole value. Above 64 bytes the value also exceeds
-/// AArch64's largest homogeneous vector aggregate.
+/// Use a natural byte carrier when the native ABI classifies the whole
+/// aggregate by size and alignment alone.
 fn c_value_layout(sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Option<Layout> {
+    if sysv_va_list(sigs, ty) {
+        let actual = layouts.of(ty);
+        return Some(bytes_layout(actual.size, actual.align));
+    }
     c_layout(sigs, layouts, ty).or_else(|| {
         let actual = layouts.of(ty);
+        // Above 64 bytes both native targets pass the aggregate in memory.
+        // On AArch64, a non-homogeneous aggregate can use this carrier at
+        // any size. Vectors are excluded by C ABI admission, and four f64
+        // members are the largest admitted homogeneous aggregate.
+        let byte_class = actual.size > 64
+            || (cfg!(target_arch = "aarch64")
+                && (actual.size > 32 || c_has_non_float_member(sigs, layouts, ty)));
         (c_aggregate(ty)
             && !is_fat(sigs, ty)
             && actual.exact
-            && actual.size > 64
+            && byte_class
             && matches!(actual.align, 1 | 2 | 4 | 8)
             && actual.size.is_multiple_of(actual.align)
             && u32::try_from(actual.size / actual.align).is_ok())
         .then(|| bytes_layout(actual.size, actual.align))
     })
+}
+
+fn sysv_va_list(sigs: &Signatures, ty: Ty) -> bool {
+    // C's one-element va_list array decays to a pointer on x86-64 SysV.
+    // Rust arguments continue to use the ordinary value representation.
+    cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        && matches!(ty.kind(), TyKind::Adt(adt, _) if sigs.builtins.va_list == Some(adt.strukt))
+}
+
+fn c_has_non_float_member(sigs: &Signatures, layouts: &Layouts, ty: Ty) -> bool {
+    if layouts.of(ty).size == 0 {
+        return false;
+    }
+    if let Some(value) = c_scalar(sigs, layouts, ty).or_else(|| maybe_uninit_payload(sigs, ty))
+        && value != ty
+    {
+        return c_has_non_float_member(sigs, layouts, value);
+    }
+    match ty.kind() {
+        TyKind::Float(_) => false,
+        TyKind::Array(elem, _) => c_has_non_float_member(sigs, layouts, elem),
+        TyKind::Adt(..) => flux_solve::fields(sigs, ty).is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|&field| c_has_non_float_member(sigs, layouts, field))
+        }),
+        _ => keel_type(ty).is_some() || c_sequence_pointer(ty),
+    }
 }
 
 /// Physical scalar representation of admitted enum shapes. Source enum leaves
@@ -195,7 +236,8 @@ fn c_scalar_at(sigs: &Signatures, layouts: &Layouts, ty: Ty, depth: u32) -> Opti
     if depth >= 64 {
         return None;
     }
-    if let Some(payload) = layouts.transparent_field(ty) {
+    if let Some(payload) = maybe_uninit_payload(sigs, ty).or_else(|| layouts.transparent_field(ty))
+    {
         if is_fat(sigs, payload) {
             return None;
         }
@@ -252,8 +294,19 @@ fn c_scalar_at(sigs: &Signatures, layouts: &Layouts, ty: Ty, depth: u32) -> Opti
     (layout.size() == actual.size && layout.align() == actual.align).then_some(scalar)
 }
 
+/// `MaybeUninit<T>` has T's ABI while permitting uninitialized bytes.
+fn maybe_uninit_payload(sigs: &Signatures, ty: Ty) -> Option<Ty> {
+    match ty.kind() {
+        TyKind::Adt(adt, [payload]) if sigs.builtins.maybe_uninit == Some(adt.strukt) => {
+            Some(*payload)
+        }
+        _ => None,
+    }
+}
+
 fn c_sequence_pointer(ty: Ty) -> bool {
-    matches!(ty.kind(), TyKind::RawPtr(_, pointee) if matches!(pointee.kind(), TyKind::Slice(_) | TyKind::Str))
+    matches!(ty.kind(), TyKind::Ref(_, pointee) | TyKind::RawPtr(_, pointee)
+        if matches!(pointee.kind(), TyKind::Slice(_) | TyKind::Str))
 }
 
 fn c_aggregate(ty: Ty) -> bool {
@@ -290,16 +343,19 @@ pub(super) fn c_signature(
 }
 
 fn c_admitted(items: &flux_hir::ItemTree, sigs: &Signatures, layouts: &Layouts, ty: Ty) -> bool {
+    if sysv_va_list(sigs, ty) {
+        return true;
+    }
+    if let Some(payload) = maybe_uninit_payload(sigs, ty) {
+        return c_admitted(items, sigs, layouts, payload);
+    }
     match ty.kind() {
         TyKind::Adt(adt, _) => {
             let data = &items.structs[adt.strukt];
             // The core SIMD wrappers represent vectors, whose C register
             // classification differs from an integer struct of the same size.
-            let vector = items.is_core(data.loc.module)
-                && matches!(
-                    items.modules[data.loc.module].name.as_str(),
-                    "aarch64" | "x86_64"
-                );
+            let vector = items.is_core_arch_module(data.loc.module, "aarch64")
+                || items.is_core_arch_module(data.loc.module, "x86_64");
             if let Some(variants) = flux_solve::variants(sigs, ty) {
                 return c_scalar(sigs, layouts, ty).is_some()
                     && ((variants.iter().any(|v| !v.is_empty())
@@ -318,7 +374,7 @@ fn c_admitted(items: &flux_hir::ItemTree, sigs: &Signatures, layouts: &Layouts, 
             }
             data.repr_c
                 && !vector
-                && !sigs.unions.contains(&adt.strukt)
+                && (cfg!(target_arch = "aarch64") || !sigs.unions.contains(&adt.strukt))
                 && flux_solve::variants(sigs, ty).is_none()
                 && flux_solve::fields(sigs, ty).is_some_and(|fields| {
                     fields

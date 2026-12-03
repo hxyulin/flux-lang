@@ -21,6 +21,50 @@ fn encode(items: &ItemTree, krate: CrateId) -> Vec<u8> {
 }
 
 #[test]
+fn repeated_native_link_requirements_keep_their_order_and_kind() {
+    let mut source = SourceDb::new();
+    let file = source.add(
+        "links.rs",
+        r#"
+            #[link(name = "first", kind = "static")]
+            unsafe extern "C" {}
+            #[link(name = "first", kind = "dylib")]
+            unsafe extern "C" {}
+            #[link(name = "second", kind = "static")]
+            unsafe extern "C" {}
+        "#,
+    );
+    let hir = flux_hir::lower(&mut source, file, Symbol::intern("links"));
+    assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    let owner = hir.items.main_crate();
+    let bytes = encode(&hir.items, owner);
+
+    let mut db = SourceDb::new();
+    let mut items = flux_hir::Core::get().items.clone();
+    let mut ids = IdMap::strict();
+    for index in 0..owner.0 {
+        let dep = CrateId(index);
+        CrateIndices::collect(&items, dep)
+            .add_decode_mapping(&mut ids, dep, index + 1)
+            .unwrap();
+    }
+    for _ in 0..3 {
+        let mut decoder = Decoder::with_ids(&bytes, ids.clone());
+        read_items(&mut items, &mut db, &mut decoder).unwrap();
+        decoder.finish().unwrap();
+    }
+    let links: Vec<_> = items
+        .native_libraries
+        .iter()
+        .map(|library| (library.name.as_str(), library.kind))
+        .collect();
+    use flux_hir::NativeKind::{Dylib, Static};
+    assert!(links.ends_with(&[("first", Static), ("first", Dylib), ("second", Static)]));
+    assert_eq!(links.iter().filter(|(name, _)| *name == "first").count(), 2);
+    assert_eq!(links.iter().filter(|(name, _)| *name == "second").count(), 1);
+}
+
+#[test]
 fn dependency_hir_decodes_before_its_referenced_crate_is_appended() {
     let mut source = SourceDb::new();
     let a = source.add("a.rs", "pub struct Record(pub u32);");
@@ -113,6 +157,26 @@ fn decode_mappings_match_the_inverse_and_reject_missing_ids() {
             assert!(decoder.get(IdKind::Const, slot << 24).is_err());
         }
     }
+}
+
+#[test]
+fn packed_dependencies_use_the_same_width_for_every_slot() {
+    use flux_hir::flib::IdKind;
+
+    let mut encoder = IdMap::for_dependencies(600).unwrap();
+    let mut decoder = IdMap::for_dependencies(600).unwrap();
+    for (slot, functions) in [(0, vec![1]), (513, vec![31, 40]), (4, vec![20, 17])] {
+        let indices = CrateIndices { functions, ..CrateIndices::default() };
+        indices.add_mapping(&mut encoder, CrateId(slot), slot).unwrap();
+        indices.add_decode_mapping(&mut decoder, CrateId(slot), slot).unwrap();
+    }
+    for function in [1, 17, 20, 31, 40] {
+        let wire = encoder.get(IdKind::Function, function).unwrap();
+        assert_eq!(decoder.get(IdKind::Function, wire).unwrap(), function);
+        assert_eq!(decoder.inverse().unwrap().get(IdKind::Function, function), Ok(wire));
+    }
+    assert_eq!(decoder.get(IdKind::Crate, 513), Ok(513));
+    assert!(decoder.get(IdKind::Crate, 512).is_err());
 }
 
 #[test]
@@ -1181,7 +1245,36 @@ fn multiple_import_only_expansions_keep_their_source_files() {
     let hir = flux_hir::lower(&mut db, root, Symbol::intern("imports"));
     assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
     let owner = hir.items.main_crate();
-    encode(&hir.items, owner);
+    let bytes = encode(&hir.items, owner);
+
+    let mut db = SourceDb::new();
+    let mut items = flux_hir::Core::get().items.clone();
+    db.add("padding.rs", "struct Padding;");
+    let mut ids = IdMap::strict();
+    for index in 0..owner.0 {
+        let dep = CrateId(index);
+        CrateIndices::collect(&items, dep)
+            .add_decode_mapping(&mut ids, dep, index + 1)
+            .unwrap();
+    }
+    let mut decoder = Decoder::with_ids(&bytes, ids);
+    let (loaded, indices) = read_items(&mut items, &mut db, &mut decoder).unwrap();
+    decoder.finish().unwrap();
+    let loaded_root = items.modules[items.module_of(loaded)].file;
+    assert_ne!(loaded_root, root);
+    let expansions: Vec<_> = indices
+        .files
+        .iter()
+        .copied()
+        .map(flux_hir::FileId)
+        .filter(|&id| id != loaded_root)
+        .collect();
+    assert_eq!(expansions.len(), 2);
+    for expansion in expansions {
+        assert_eq!(db.real_file(expansion), loaded_root);
+        assert_eq!(items.real_file(expansion), loaded_root);
+    }
+    assert_eq!(encode(&items, loaded), bytes);
 }
 
 #[test]

@@ -128,7 +128,7 @@ impl PopLayout {
         let TyKind::Adt(_, args) = vector.kind() else {
             return None;
         };
-        let [element] = args else {
+        let [element, _allocator] = args else {
             return None;
         };
         let elt = ctx.layouts.of(*element);

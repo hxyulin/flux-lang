@@ -7,13 +7,10 @@
 
 use crate::clone::Clone;
 use crate::cmp::{Eq, PartialEq};
+use crate::default::Default;
 use crate::marker::{Copy, FnPtr};
 use crate::mem::{ManuallyDrop, align_of, size_of};
 use crate::option::Option::{self, None, Some};
-
-unsafe extern "C" {
-    fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8;
-}
 
 /// `&raw const $place`: a `*const` pointer to a place, made without a
 /// reference to it.
@@ -44,7 +41,24 @@ pub const fn null_mut<T>() -> *mut T {
     0 as *mut T
 }
 
+impl<T> Default for *const T {
+    fn default() -> Self {
+        null()
+    }
+}
+
+impl<T> Default for *mut T {
+    fn default() -> Self {
+        null_mut()
+    }
+}
+
 /// Creates a pointer from an address without provenance.
+pub const fn without_provenance<T>(addr: usize) -> *const T {
+    addr as *const T
+}
+
+/// Creates a mutable pointer from an address without provenance.
 pub const fn without_provenance_mut<T>(addr: usize) -> *mut T {
     addr as *mut T
 }
@@ -60,6 +74,11 @@ pub const fn with_exposed_provenance_mut<T>(addr: usize) -> *mut T {
 }
 
 /// Returns a non-null, aligned pointer without provenance.
+pub const fn dangling<T>() -> *const T {
+    without_provenance(align_of::<T>())
+}
+
+/// Returns a non-null, aligned mutable pointer without provenance.
 pub const fn dangling_mut<T>() -> *mut T {
     NonNull::<T>::dangling().as_ptr()
 }
@@ -122,11 +141,11 @@ pub const unsafe fn write<T>(dst: *mut T, value: T) {
 /// Writes an initialized value without requiring pointer alignment.
 /// The destination must be valid for writes of the entire value. Existing
 /// contents are overwritten without being dropped.
-pub unsafe fn write_unaligned<T>(dst: *mut T, value: T) {
+pub const unsafe fn write_unaligned<T>(dst: *mut T, value: T) {
     let value = ManuallyDrop::new(value);
     // SAFETY: value is initialized local storage. Byte copying imposes no
     // alignment on dst, whose validity and ownership are the caller's contract.
-    unsafe { copy_nonoverlapping(&*value as *const T as *const u8, dst as *mut u8, size_of::<T>()); }
+    unsafe { copy_nonoverlapping((&raw const value.value).cast::<u8>(), dst.cast::<u8>(), size_of::<T>()); }
 }
 
 /// Reads without allowing the compiler to remove or merge the access. The
@@ -164,10 +183,12 @@ pub const unsafe fn copy_nonoverlapping<T>(src: *const T, dst: *mut T, count: us
 }
 
 /// Sets `count` values' bytes at `dst` to `value`.
-pub unsafe fn write_bytes<T>(dst: *mut T, value: u8, count: usize) {
-    unsafe {
-        memset(dst as *mut u8, value as i32, count * size_of::<T>());
-    }
+/// # Safety
+/// `dst` must be aligned and valid for writes of `count` elements. A filled
+/// element must contain a valid `T` before it can be read as one.
+pub const unsafe fn write_bytes<T>(dst: *mut T, value: u8, count: usize) {
+    // SAFETY: the caller guarantees alignment and writable storage.
+    unsafe { crate::intrinsics::write_bytes(dst, value, count) }
 }
 
 /// Swaps the values at `x` and `y`, which may be the same.
@@ -182,7 +203,7 @@ pub const unsafe fn swap<T>(x: *mut T, y: *mut T) {
 }
 
 /// Swaps `count` initialized values between disjoint, aligned regions.
-pub unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
+pub const unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
     let mut i = 0;
     while i < count {
         unsafe {
@@ -195,7 +216,7 @@ pub unsafe fn swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) {
 }
 
 /// Puts `src` at `dst`, giving back what was there.
-pub unsafe fn replace<T>(dst: *mut T, src: T) -> T {
+pub const unsafe fn replace<T>(dst: *mut T, src: T) -> T {
     unsafe {
         let old = read(dst);
         write(dst, src);
@@ -216,6 +237,37 @@ pub fn __with_metadata_of<T: ?Sized>(data: *mut u8, metadata: *const T) -> *mut 
 }
 
 impl<T: ?Sized> *const T {
+    /// Offsets the data address by `count` bytes, preserving metadata.
+    /// # Safety
+    /// The byte displacement must remain in the allocation or at its end.
+    pub const unsafe fn byte_offset(self, count: isize) -> Self {
+        // SAFETY: the caller supplies the byte allocation bounds.
+        unsafe {
+            if count < 0 {
+                self.byte_sub(count.unsigned_abs())
+            } else {
+                self.byte_add(count as usize)
+            }
+        }
+    }
+
+    /// Returns the signed byte distance from `origin`, ignoring metadata.
+    /// # Safety
+    /// The data addresses must be equal or belong to the same allocation.
+    pub const unsafe fn byte_offset_from<U: ?Sized>(self, origin: *const U) -> isize {
+        // SAFETY: the caller supplies the same-allocation guarantee.
+        unsafe { self.cast::<u8>().offset_from(origin.cast::<u8>()) }
+    }
+
+    /// Returns the nonnegative byte distance from `origin`, ignoring metadata.
+    /// # Safety
+    /// The pointers must meet `byte_offset_from`'s requirements, and `self`
+    /// must be at or after `origin`.
+    pub const unsafe fn byte_offset_from_unsigned<U: ?Sized>(self, origin: *const U) -> usize {
+        // SAFETY: the caller guarantees the distance is valid and nonnegative.
+        unsafe { self.cast::<u8>().offset_from_unsigned(origin.cast::<u8>()) }
+    }
+
     /// Replaces the data address while retaining pointer metadata.
     pub fn with_addr(self,address:usize)->Self {
         crate::intrinsics::ptr_with_addr(self as *const T,address) as *const T
@@ -243,13 +295,26 @@ impl<T: ?Sized> *const T {
         self as *const u8 as usize
     }
 
+    /// Returns the data address and exposes its provenance for reconstruction.
+    pub fn expose_provenance(self) -> usize {
+        self.cast::<()>() as usize
+    }
+
     /// A reference to the value, or `None` for a null pointer.
-    pub unsafe fn as_ref<'a>(self) -> Option<&'a T> {
+    pub const unsafe fn as_ref<'a>(self) -> Option<&'a T> {
         if self.is_null() {
             None
         } else {
             unsafe { Some(&*self) }
         }
+    }
+
+    /// Borrows the pointee for the caller-chosen lifetime.
+    /// # Safety
+    /// The pointer must be valid for a shared reference for that lifetime.
+    pub const unsafe fn as_ref_unchecked<'a>(self) -> &'a T {
+        // SAFETY: the caller supplies the reference validity guarantee.
+        unsafe { &*self }
     }
 }
 
@@ -262,8 +327,8 @@ impl<T: ?Sized> *const T {
         unsafe {crate::intrinsics::ptr_byte_add(self as *const T,count) as *const T}
     }
     /// Offsets the data address by count bytes with wrapping arithmetic.
-    pub fn wrapping_byte_add(self,count:usize)->*const T {
-        self.with_addr(self.addr().wrapping_add(count))
+    pub const fn wrapping_byte_add(self, count: usize) -> Self {
+        self.wrapping_byte_offset(count as isize)
     }
 
     /// Offsets the data address by count bytes.
@@ -274,10 +339,14 @@ impl<T: ?Sized> *const T {
         unsafe {crate::intrinsics::ptr_byte_sub(self as *const T,count) as *const T}
     }
     /// Offsets the data address by count bytes with wrapping arithmetic.
-    pub fn wrapping_byte_sub(self,count:usize)->*const T {
-        self.with_addr(self.addr().wrapping_sub(count))
+    pub const fn wrapping_byte_sub(self, count: usize) -> Self {
+        self.wrapping_byte_offset((count as isize).wrapping_neg())
     }
 
+    /// Offsets the data address by `count` bytes, wrapping and preserving metadata.
+    pub const fn wrapping_byte_offset(self, count: isize) -> Self {
+        crate::intrinsics::ptr_wrapping_byte_offset(self, count)
+    }
 }
 
 impl<T> *const T {
@@ -290,7 +359,7 @@ impl<T> *const T {
     /// # Safety
     /// Both pointers must belong to the same allocation, with self at or after
     /// origin and an isize-sized, whole-element displacement. T must not be ZST.
-    pub unsafe fn offset_from_unsigned(self,origin:*const T)->usize {
+    pub const unsafe fn offset_from_unsigned(self,origin:*const T)->usize {
         // SAFETY: the caller supplies the shared allocation and element bounds.
         let distance=unsafe {self.offset_from(origin)};
         assert!(distance>=0,"unsigned pointer distance must be nonnegative");
@@ -338,24 +407,27 @@ impl<T> *const T {
     }
 
     /// [`Self::add`], for any `count`.
-    pub fn wrapping_add(self, count: usize) -> *const T {
-        (self as usize).wrapping_add(count.wrapping_mul(size_of::<T>())) as *const T
+    pub const fn wrapping_add(self, count: usize) -> *const T {
+        self.wrapping_byte_add(count.wrapping_mul(size_of::<T>()))
     }
 
     /// [`Self::sub`], for any `count`.
-    pub fn wrapping_sub(self, count: usize) -> *const T {
-        (self as usize).wrapping_sub(count.wrapping_mul(size_of::<T>())) as *const T
+    pub const fn wrapping_sub(self, count: usize) -> *const T {
+        self.wrapping_byte_sub(count.wrapping_mul(size_of::<T>()))
     }
 
     /// Offsets by `count` elements, wrapping the address space.
     /// The result need not be in bounds; accessing it still requires validity.
-    pub fn wrapping_offset(self, count: isize) -> *const T {
+    pub const fn wrapping_offset(self, count: isize) -> *const T {
         self.wrapping_add(count as usize)
     }
 
     /// How many values `origin` is before the pointer.
-    pub unsafe fn offset_from(self, origin: *const T) -> isize {
-        ((self as usize).wrapping_sub(origin as usize) as isize) / (size_of::<T>() as isize)
+    pub const unsafe fn offset_from(self, origin: *const T) -> isize {
+        let size = size_of::<T>();
+        assert!(size != 0 && size <= isize::MAX as usize);
+        // SAFETY: the caller guarantees matching provenance and a whole-element displacement.
+        unsafe { crate::intrinsics::ptr_offset_from(self, origin) }
     }
 
     /// Reads the value the pointer points to.
@@ -389,6 +461,31 @@ impl<T> *const T {
 }
 
 impl<T: ?Sized> *mut T {
+    /// Offsets the data address by `count` bytes, preserving metadata.
+    /// # Safety
+    /// The byte displacement must remain in the allocation or at its end.
+    pub const unsafe fn byte_offset(self, count: isize) -> Self {
+        // SAFETY: the caller supplies the byte allocation bounds.
+        unsafe { self.cast_const().byte_offset(count).cast_mut() }
+    }
+
+    /// Returns the signed byte distance from `origin`, ignoring metadata.
+    /// # Safety
+    /// The data addresses must be equal or belong to the same allocation.
+    pub const unsafe fn byte_offset_from<U: ?Sized>(self, origin: *const U) -> isize {
+        // SAFETY: the caller supplies the same-allocation guarantee.
+        unsafe { self.cast_const().byte_offset_from(origin) }
+    }
+
+    /// Returns the nonnegative byte distance from `origin`, ignoring metadata.
+    /// # Safety
+    /// The pointers must meet `byte_offset_from`'s requirements, and `self`
+    /// must be at or after `origin`.
+    pub const unsafe fn byte_offset_from_unsigned<U: ?Sized>(self, origin: *mut U) -> usize {
+        // SAFETY: the caller guarantees the distance is valid and nonnegative.
+        unsafe { self.cast_const().byte_offset_from_unsigned(origin.cast_const()) }
+    }
+
     /// Drops the value the pointer points to.
     /// # Safety
     /// The pointee must be valid for dropping, as `ptr::drop_in_place` requires.
@@ -423,8 +520,13 @@ impl<T: ?Sized> *mut T {
         self as *const u8 as usize
     }
 
+    /// Returns the data address and exposes its provenance for reconstruction.
+    pub fn expose_provenance(self) -> usize {
+        self.cast_const().expose_provenance()
+    }
+
     /// A reference to the value, or `None` for a null pointer.
-    pub unsafe fn as_ref<'a>(self) -> Option<&'a T> {
+    pub const unsafe fn as_ref<'a>(self) -> Option<&'a T> {
         if self.is_null() {
             None
         } else {
@@ -433,12 +535,28 @@ impl<T: ?Sized> *mut T {
     }
 
     /// A mutable reference to the value, or `None` for a null pointer.
-    pub unsafe fn as_mut<'a>(self) -> Option<&'a mut T> {
+    pub const unsafe fn as_mut<'a>(self) -> Option<&'a mut T> {
         if self.is_null() {
             None
         } else {
             unsafe { Some(&mut *self) }
         }
+    }
+
+    /// Borrows the pointee for the caller-chosen lifetime.
+    /// # Safety
+    /// The pointer must be valid for a shared reference for that lifetime.
+    pub const unsafe fn as_ref_unchecked<'a>(self) -> &'a T {
+        // SAFETY: the caller supplies the reference validity guarantee.
+        unsafe { &*self }
+    }
+
+    /// Mutably borrows the pointee for the caller-chosen lifetime.
+    /// # Safety
+    /// The pointer must be valid for an exclusive reference for that lifetime.
+    pub const unsafe fn as_mut_unchecked<'a>(self) -> &'a mut T {
+        // SAFETY: the caller supplies the reference validity guarantee.
+        unsafe { &mut *self }
     }
 }
 
@@ -451,8 +569,8 @@ impl<T: ?Sized> *mut T {
         unsafe {crate::intrinsics::ptr_byte_add(self as *const T,count) as *mut T}
     }
     /// Offsets the data address by count bytes with wrapping arithmetic.
-    pub fn wrapping_byte_add(self,count:usize)->*mut T {
-        self.with_addr(self.addr().wrapping_add(count))
+    pub const fn wrapping_byte_add(self, count: usize) -> Self {
+        self.cast_const().wrapping_byte_add(count).cast_mut()
     }
 
     /// Offsets the data address by count bytes.
@@ -463,10 +581,14 @@ impl<T: ?Sized> *mut T {
         unsafe {crate::intrinsics::ptr_byte_sub(self as *const T,count) as *mut T}
     }
     /// Offsets the data address by count bytes with wrapping arithmetic.
-    pub fn wrapping_byte_sub(self,count:usize)->*mut T {
-        self.with_addr(self.addr().wrapping_sub(count))
+    pub const fn wrapping_byte_sub(self, count: usize) -> Self {
+        self.cast_const().wrapping_byte_sub(count).cast_mut()
     }
 
+    /// Offsets the data address by `count` bytes, wrapping and preserving metadata.
+    pub const fn wrapping_byte_offset(self, count: isize) -> Self {
+        self.cast_const().wrapping_byte_offset(count).cast_mut()
+    }
 }
 
 impl<T> *mut T {
@@ -479,11 +601,9 @@ impl<T> *mut T {
     /// # Safety
     /// Both pointers must belong to the same allocation, with self at or after
     /// origin and an isize-sized, whole-element displacement. T must not be ZST.
-    pub unsafe fn offset_from_unsigned(self,origin:*const T)->usize {
-        // SAFETY: the caller supplies the shared allocation and element bounds.
-        let distance=unsafe {self.offset_from(origin)};
-        assert!(distance>=0,"unsigned pointer distance must be nonnegative");
-        distance as usize
+    pub const unsafe fn offset_from_unsigned(self,origin:*const T)->usize {
+        // SAFETY: the caller guarantees the distance is valid and nonnegative.
+        unsafe { self.cast_const().offset_from_unsigned(origin) }
     }
 
     /// The element offset needed to reach `align`, or `usize::MAX` if
@@ -524,24 +644,25 @@ impl<T> *mut T {
     }
 
     /// [`Self::add`], for any `count`.
-    pub fn wrapping_add(self, count: usize) -> *mut T {
-        (self as usize).wrapping_add(count.wrapping_mul(size_of::<T>())) as *mut T
+    pub const fn wrapping_add(self, count: usize) -> *mut T {
+        self.cast_const().wrapping_add(count).cast_mut()
     }
 
     /// [`Self::sub`], for any `count`.
-    pub fn wrapping_sub(self, count: usize) -> *mut T {
-        (self as usize).wrapping_sub(count.wrapping_mul(size_of::<T>())) as *mut T
+    pub const fn wrapping_sub(self, count: usize) -> *mut T {
+        self.cast_const().wrapping_sub(count).cast_mut()
     }
 
     /// Offsets by `count` elements, wrapping the address space.
     /// The result need not be in bounds; accessing it still requires validity.
-    pub fn wrapping_offset(self, count: isize) -> *mut T {
-        self.wrapping_add(count as usize)
+    pub const fn wrapping_offset(self, count: isize) -> *mut T {
+        self.cast_const().wrapping_offset(count).cast_mut()
     }
 
     /// How many values `origin` is before the pointer.
-    pub unsafe fn offset_from(self, origin: *const T) -> isize {
-        ((self as usize).wrapping_sub(origin as usize) as isize) / (size_of::<T>() as isize)
+    pub const unsafe fn offset_from(self, origin: *const T) -> isize {
+        // SAFETY: the caller guarantees matching provenance and a whole-element displacement.
+        unsafe { self.cast_const().offset_from(origin) }
     }
 
     /// Reads the value the pointer points to.
@@ -563,23 +684,23 @@ impl<T> *mut T {
 
     /// Writes an initialized value without requiring pointer alignment.
     /// See [`write_unaligned`] for the validity and ownership contract.
-    pub unsafe fn write_unaligned(self, value: T) {
+    pub const unsafe fn write_unaligned(self, value: T) {
         unsafe { write_unaligned(self, value) }
     }
 
     /// Puts `src` where the pointer points, giving back what was there.
-    pub unsafe fn replace(self, src: T) -> T {
+    pub const unsafe fn replace(self, src: T) -> T {
         unsafe { replace(self, src) }
     }
 
     /// Swaps the values at the pointer and `with`.
-    pub unsafe fn swap(self, with: *mut T) {
+    pub const unsafe fn swap(self, with: *mut T) {
         unsafe { swap(self, with) }
     }
 
 
     /// Sets `count` values' bytes to `value`.
-    pub unsafe fn write_bytes(self, value: u8, count: usize) {
+    pub const unsafe fn write_bytes(self, value: u8, count: usize) {
         unsafe { write_bytes(self, value, count) }
     }
 
@@ -664,6 +785,45 @@ pub struct NonNull<T: ?Sized> {
 }
 
 impl<T: ?Sized> NonNull<T> {
+    /// Offsets the data address by `count` bytes, preserving metadata.
+    /// # Safety
+    /// The byte displacement must remain in the allocation or at its end.
+    pub const unsafe fn byte_offset(self, count: isize) -> Self {
+        // SAFETY: a valid in-allocation offset preserves non-nullness.
+        unsafe { Self::new_unchecked(self.as_ptr().byte_offset(count)) }
+    }
+
+    /// Returns the signed byte distance from `origin`, ignoring metadata.
+    /// # Safety
+    /// The data addresses must be equal or belong to the same allocation.
+    pub const unsafe fn byte_offset_from<U: ?Sized>(self, origin: NonNull<U>) -> isize {
+        // SAFETY: the caller supplies the same-allocation guarantee.
+        unsafe { self.pointer.byte_offset_from(origin.pointer) }
+    }
+
+    /// Returns the nonnegative byte distance from `origin`, ignoring metadata.
+    /// # Safety
+    /// The pointers must meet `byte_offset_from`'s requirements, and `self`
+    /// must be at or after `origin`.
+    pub const unsafe fn byte_offset_from_unsigned<U: ?Sized>(self, origin: NonNull<U>) -> usize {
+        // SAFETY: the caller guarantees the distance is valid and nonnegative.
+        unsafe { self.pointer.byte_offset_from_unsigned(origin.pointer) }
+    }
+
+    /// Drops the pointee without deallocating its storage.
+    /// # Safety
+    /// The pointee must be valid for dropping, as `ptr::drop_in_place` requires.
+    pub unsafe fn drop_in_place(self) {
+        // SAFETY: the caller supplies the requirements for `ptr::drop_in_place`.
+        unsafe { drop_in_place(self.as_ptr()) }
+    }
+
+    /// Returns the nonzero data address and exposes its provenance.
+    pub fn expose_provenance(self) -> crate::num::NonZeroUsize {
+        // SAFETY: NonNull guarantees its data address is nonzero.
+        unsafe { crate::num::NonZeroUsize::new_unchecked(self.pointer.expose_provenance()) }
+    }
+
     /// Offsets the pointer by count bytes.
     /// # Safety
     /// The displacement must fit isize and stay in the same allocation.
@@ -713,6 +873,17 @@ impl<T: ?Sized> NonNull<T> {
         }
     }
 
+    /// Builds a pointer from a shared reference. Writing through this pointer
+    /// still requires interior mutability.
+    pub const fn from_ref(reference: &T) -> Self {
+        Self { pointer: reference as *const T }
+    }
+
+    /// Builds a pointer from a mutable reference.
+    pub const fn from_mut(reference: &mut T) -> Self {
+        Self { pointer: reference as *mut T as *const T }
+    }
+
     /// The pointer.
     #[inline(always)]
     pub const fn as_ptr(self) -> *mut T {
@@ -721,12 +892,12 @@ impl<T: ?Sized> NonNull<T> {
 
     /// A reference to the value it points to, which must be valid for
     /// as long as the reference is used.
-    pub unsafe fn as_ref<'a>(&self) -> &'a T {
+    pub const unsafe fn as_ref<'a>(&self) -> &'a T {
         unsafe { &*self.pointer }
     }
 
     /// A mutable reference to the value it points to.
-    pub unsafe fn as_mut<'a>(&mut self) -> &'a mut T {
+    pub const unsafe fn as_mut<'a>(&mut self) -> &'a mut T {
         unsafe { &mut *(self.pointer as *mut T) }
     }
 
@@ -746,18 +917,43 @@ impl<T> NonNull<T> {
         }
     }
 
+    /// Creates a pointer using previously exposed provenance.
+    pub fn with_exposed_provenance(addr: crate::num::NonZeroUsize) -> Self {
+        Self { pointer: with_exposed_provenance(addr.get()) }
+    }
+
+    /// Whether the address is aligned for a value of type `T`.
+    pub fn is_aligned(self) -> bool {
+        self.pointer.is_aligned()
+    }
+
+    /// The element offset needed to reach `align`, or `usize::MAX` if impossible.
+    #[track_caller]
+    pub fn align_offset(self, align: usize) -> usize {
+        self.pointer.align_offset(align)
+    }
+
+    /// Returns the signed element distance from `origin`.
+    /// # Safety
+    /// The pointers must be equal or belong to the same allocation, with an
+    /// isize-sized displacement consisting of whole nonzero-sized elements.
+    pub const unsafe fn offset_from(self, origin: Self) -> isize {
+        // SAFETY: the caller guarantees matching provenance and whole elements.
+        unsafe { self.pointer.offset_from(origin.pointer) }
+    }
+
     /// The nonnegative element distance from origin.
     /// # Safety
     /// The pointers must share an allocation, self must not precede origin,
     /// and the displacement must fit isize and whole nonzero-sized elements.
-    pub unsafe fn offset_from_unsigned(self,origin:Self)->usize {
+    pub const unsafe fn offset_from_unsigned(self,origin:Self)->usize {
         // SAFETY: forwarded caller guarantees.
         unsafe {self.pointer.offset_from_unsigned(origin.pointer)}
     }
     /// Replaces the initialized value without dropping the old value.
     /// # Safety
     /// The pointer must be valid and aligned for reading and writing T.
-    pub unsafe fn replace(self,value:T)->T {
+    pub const unsafe fn replace(self,value:T)->T {
         // SAFETY: forwarded caller guarantees.
         unsafe {replace(self.as_ptr(),value)}
     }
@@ -775,11 +971,27 @@ impl<T> NonNull<T> {
         // SAFETY: forwarded caller guarantees.
         unsafe {copy_nonoverlapping(self.pointer,dest.as_ptr(),count);}
     }
+
+    /// Copies `count` elements from `src`, permitting overlap.
+    /// # Safety
+    /// Both ranges must be valid and aligned for `count` elements.
+    pub const unsafe fn copy_from(self, src: Self, count: usize) {
+        // SAFETY: the caller supplies both valid ranges.
+        unsafe { src.copy_to(self, count) }
+    }
+
+    /// Copies `count` elements from a disjoint source range.
+    /// # Safety
+    /// Both ranges must be valid, aligned, and disjoint for `count` elements.
+    pub const unsafe fn copy_from_nonoverlapping(self, src: Self, count: usize) {
+        // SAFETY: the caller supplies valid disjoint ranges.
+        unsafe { src.copy_to_nonoverlapping(self, count) }
+    }
     /// Fills count elements with the specified byte pattern.
     /// # Safety
     /// The pointer must be valid and aligned for writing count elements. The
     /// pattern must be a valid T before a resulting element is read.
-    pub unsafe fn write_bytes(self,value:u8,count:usize) {
+    pub const unsafe fn write_bytes(self,value:u8,count:usize) {
         // SAFETY: forwarded caller guarantees.
         unsafe {write_bytes(self.as_ptr(),value,count);}
     }
@@ -803,14 +1015,70 @@ impl<T> NonNull<T> {
         }
     }
 
+    /// Offsets the pointer by `count` elements in either direction.
+    /// # Safety
+    /// The byte displacement must fit isize and stay within the allocation or at its end.
+    pub const unsafe fn offset(self, count: isize) -> Self {
+        // SAFETY: a valid in-allocation offset preserves non-nullness.
+        unsafe { Self::new_unchecked(self.as_ptr().offset(count)) }
+    }
+
+    /// Returns a pointer `count` elements before this one.
+    /// # Safety
+    /// The byte displacement must fit isize and stay within the allocation or at its end.
+    pub const unsafe fn sub(self, count: usize) -> Self {
+        // SAFETY: a valid in-allocation offset preserves non-nullness.
+        unsafe { Self::new_unchecked(self.as_ptr().sub(count)) }
+    }
+
     /// Reads the value it points to.
     pub const unsafe fn read(self) -> T {
         unsafe { read(self.pointer) }
     }
 
+    /// Reads an initialized pointee without requiring alignment.
+    /// # Safety
+    /// The pointee must be readable and valid for `T`. Use and drop ownership only once.
+    pub const unsafe fn read_unaligned(self) -> T {
+        // SAFETY: the caller supplies a valid readable pointee.
+        unsafe { read_unaligned(self.pointer) }
+    }
+
+    /// Reads an initialized pointee with a volatile access.
+    /// # Safety
+    /// The pointee must satisfy the requirements of `ptr::read_volatile`.
+    pub unsafe fn read_volatile(self) -> T {
+        // SAFETY: the caller supplies the requirements for `ptr::read_volatile`.
+        unsafe { read_volatile(self.pointer) }
+    }
+
     /// Writes `value` where it points, without dropping what was there.
     pub const unsafe fn write(self, value: T) {
         unsafe { write(self.pointer as *mut T, value) }
+    }
+
+    /// Writes a value without requiring alignment or dropping the previous value.
+    /// # Safety
+    /// The pointer must be valid for writes of `T`.
+    pub const unsafe fn write_unaligned(self, value: T) {
+        // SAFETY: the caller supplies valid storage for the write.
+        unsafe { write_unaligned(self.as_ptr(), value) }
+    }
+
+    /// Writes a value with a volatile access, without dropping the previous value.
+    /// # Safety
+    /// The pointee must satisfy the requirements of `ptr::write_volatile`.
+    pub unsafe fn write_volatile(self, value: T) {
+        // SAFETY: the caller supplies the requirements for `ptr::write_volatile`.
+        unsafe { write_volatile(self.as_ptr(), value) }
+    }
+
+    /// Swaps two initialized pointees, permitting overlap.
+    /// # Safety
+    /// Both pointers must be aligned and valid for reads and writes of `T`.
+    pub const unsafe fn swap(self, other: Self) {
+        // SAFETY: the caller supplies valid read and write access to both places.
+        unsafe { swap(self.as_ptr(), other.as_ptr()) }
     }
 }
 
@@ -824,17 +1092,13 @@ impl<T: ?Sized> Copy for NonNull<T> {}
 
 impl<T: ?Sized> crate::convert::From<&T> for NonNull<T> {
     fn from(value: &T) -> NonNull<T> {
-        NonNull {
-            pointer: value as *const T,
-        }
+        Self::from_ref(value)
     }
 }
 
 impl<T: ?Sized> crate::convert::From<&mut T> for NonNull<T> {
     fn from(value: &mut T) -> NonNull<T> {
-        NonNull {
-            pointer: value as *mut T as *const T,
-        }
+        Self::from_mut(value)
     }
 }
 
@@ -842,11 +1106,29 @@ impl<T> *const [T] {
     pub const fn len(self) -> usize {
         crate::intrinsics::raw_slice_len(self)
     }
+
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the data pointer as an array pointer if the length is `N`.
+    pub const fn as_array<const N: usize>(self) -> Option<*const [T; N]> {
+        if self.len() == N { Some(self.cast::<[T; N]>()) } else { None }
+    }
 }
 
 impl<T> *mut [T] {
     pub const fn len(self) -> usize {
         crate::intrinsics::raw_slice_len(self as *const [T])
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the data pointer as a mutable array pointer if the length is `N`.
+    pub const fn as_mut_array<const N: usize>(self) -> Option<*mut [T; N]> {
+        if self.len() == N { Some(self.cast::<[T; N]>()) } else { None }
     }
 }
 
@@ -858,6 +1140,11 @@ impl<T> NonNull<[T]> {
     /// The number of elements in the slice, without accessing its contents.
     pub const fn len(self) -> usize {
         crate::intrinsics::raw_slice_len(self.pointer)
+    }
+
+    /// Whether the stored slice length is zero.
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
     }
 }
 

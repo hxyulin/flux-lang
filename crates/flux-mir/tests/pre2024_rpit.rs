@@ -39,6 +39,16 @@ fn implicit_and_precise_captures_match_rustc() {
             [true, true, true],
         ),
         (
+            "elided_trait_bound_lifetime",
+            "trait Captures<'a>{}impl<'a,T:?Sized> Captures<'a> for T{}struct S([u32;2]);impl S{fn iter(&self,_other:&u32)->impl Iterator<Item=&u32>+Captures{self.0.iter()}}fn main(){let s=S([1,2]);let i={let other=3;s.iter(&other)};assert_eq!(i.copied().sum::<u32>(),3);}",
+            [true, true, false],
+        ),
+        (
+            "ambiguous_trait_bound_lifetime",
+            "trait Captures<'a>{}impl<'a,T:?Sized> Captures<'a> for T{}fn f(a:&u32,b:&u32)->impl Copy+Captures{(*a,*b)}fn main(){}",
+            [false, false, false],
+        ),
+        (
             "receiver_independence",
             "struct S<'a>{xs:&'a[u32]}impl<'a>S<'a>{fn iter(&self)->impl Iterator<Item=&'a u32>{self.xs.iter()}}fn main(){let data=[1];let s=S{xs:&data};let mut it=s.iter();drop(s);assert_eq!(it.next(),Some(&1));}",
             [true, true, false],

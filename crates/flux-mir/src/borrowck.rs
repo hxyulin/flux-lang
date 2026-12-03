@@ -50,6 +50,16 @@ pub fn check(
     sigs: &Signatures,
     requirements: &Requirements,
 ) -> (Vec<Diagnostic>, ClosureRequirements) {
+    check_with_enclosing(body, items, sigs, requirements, None)
+}
+
+pub(crate) fn check_with_enclosing(
+    body: &Body,
+    items: &ItemTree,
+    sigs: &Signatures,
+    requirements: &Requirements,
+    enclosing_function: Option<flux_hir::FunctionId>,
+) -> (Vec<Diagnostic>, ClosureRequirements) {
     let loans = collect_loans(body);
     let infos: Vec<regions::LoanInfo<'_>> = loans
         .iter()
@@ -59,7 +69,7 @@ pub fn check(
             statement: loan.statement,
         })
         .collect();
-    let mut regions = regions::infer(body, items, sigs, &infos, requirements);
+    let mut regions = regions::infer(body, items, sigs, &infos, requirements, enclosing_function);
     // The loans of each local's places, and those made into each local.
     let borrowed = regions::Adjacency::new(
         body.locals.len(),
@@ -795,12 +805,7 @@ impl Checker<'_> {
             let borrowed = self.borrowed;
             let dead = borrowed[place.local.index()].iter().find(|&&id| {
                 self.is_live(id as usize, live)
-                    && overlaps(
-                        self.body,
-                        self.sigs,
-                        place,
-                        &self.loans[id as usize].0.place,
-                    )
+                    && self.drop_overlaps(place, &self.loans[id as usize].0.place)
             });
             if let Some(&id) = dead {
                 self.dead(id as usize, range);
@@ -848,6 +853,31 @@ impl Checker<'_> {
             }
         }
         self.write(dest, live, range);
+    }
+
+    fn drop_overlaps(&self, dropped: &Place, borrowed: &Place) -> bool {
+        if !overlaps(self.body, self.sigs, dropped, borrowed) {
+            return false;
+        }
+        let start = dropped.projection.len();
+        let Some(deref) = (start..borrowed.projection.len())
+            .find(|&i| borrowed.projection[i] == ProjectionElem::Deref)
+        else {
+            return true;
+        };
+        // Drop glue follows owned fields, including Box contents. It can
+        // reach through a borrowed field only via a user destructor.
+        (start..deref).any(|i| {
+            if borrowed.projection[i] == ProjectionElem::BoxDeref {
+                return false;
+            }
+            let prefix = Place {
+                local: borrowed.local,
+                projection: borrowed.projection.prefix(i),
+            };
+            matches!(self.body.place_ty(&prefix, self.sigs).kind(), TyKind::Adt(adt, _)
+                if flux_solve::traits::drop_impl(self.items, self.sigs, adt.strukt).is_some())
+        })
     }
 
     /// Loan `id` is in scope where what it borrows dies, at `range`:

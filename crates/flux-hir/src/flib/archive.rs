@@ -492,10 +492,12 @@ impl DecodedItems {
         for &index in &indices.files {
             let mut file = FileId(index);
             let mut seen = std::collections::BTreeSet::new();
-            while let Some(&parent) = expansions
-                .get(&file)
-                .or_else(|| items.expansion_files.get(&file))
-            {
+            while let Some(parent) = expansions.get(&file).copied().or_else(|| {
+                items
+                    .files
+                    .get(&file)
+                    .and_then(|source| source.expansion_of)
+            }) {
                 if !valid_file(parent) || !seen.insert(file) {
                     return Err(Error("invalid expansion source ancestry"));
                 }
@@ -535,7 +537,14 @@ impl DecodedItems {
         items.exported_macros.extend(exported);
         items.block_modules.extend(blocks);
         items.anon_consts.extend(anonymous);
-        items.native_libraries.extend(native);
+        // Archives include transitive link requirements, so the same library
+        // can arrive through several dependencies. Keep the first link order.
+        if !native.is_empty() {
+            let mut seen: rustc_hash::FxHashSet<_> = items.native_libraries.iter().copied().collect();
+            items
+                .native_libraries
+                .extend(native.into_iter().filter(|library| seen.insert(*library)));
+        }
         for &index in &indices.traits {
             let id = Idx::from_raw(index);
             for &function in &items.traits[id].functions {
@@ -564,9 +573,6 @@ impl DecodedItems {
             let expansion = expansions.get(&file).copied();
             let base = db.file(file).range_base;
             db.set_metadata_origin(file, base, expansion);
-            if let Some(origin) = expansion {
-                items.expansion_files.insert(file, origin);
-            }
             items.insert_file(file, Arc::new(db.file(file).clone()));
         }
         items

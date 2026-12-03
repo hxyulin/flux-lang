@@ -33,6 +33,10 @@ const fn direct() -> &'static [u16; 2] {
 }
 static DIRECT: &[u16; 2] = direct();
 
+fn split_prefix(end: usize, mid: usize) -> (&'static [u16], &'static [u16]) {
+    ROOT.array[..end].split_at(mid)
+}
+
 fn main() {
     assert_eq!(TABLE, STATIC_TABLE);
     assert_eq!(returned(), TABLE[0].2);
@@ -45,6 +49,9 @@ fn main() {
     assert_eq!(direct().as_ptr() as usize % 128, 6);
     assert_eq!(DIRECT.as_ptr() as usize % 128, 6);
     assert_eq!(DIRECT[1], 1027);
+    let (left, right) = split_prefix(DIRECT.len(), 1);
+    assert_eq!(left, [11]);
+    assert_eq!(right, [1027]);
     let mut sum = 0usize;
     for &(tag, children, attributes) in TABLE {
         sum += tag as usize + children as usize;

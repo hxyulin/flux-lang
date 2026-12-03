@@ -168,9 +168,9 @@ fn host_panic_cleanup_preserves_initialized_ring() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = repo.join(format!("out/vec-deque-host/{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    // Stable rustc cannot accept internal dropck/trusted-length markers or
-    // slice::range. Strip the markers and use the driver's checked range
-    // adapter; ownership, element movement and cleanup bodies stay unchanged.
+    // Stable rustc requires adapters for internal markers, slice range
+    // checking and Hasher::write_length_prefix. The host driver exercises
+    // ownership and cleanup. Native comparisons cover hashing.
     // Native/contract cases separately check Flux's bounds and drop admission.
     let source = std::fs::read_to_string(repo.join("library/alloc/src/collections/vec_deque.rs"))
         .unwrap()
@@ -179,6 +179,10 @@ fn host_panic_cleanup_preserves_initialized_ring() {
             "impl<T> Drop for VecDeque<T>",
         )
         .replace("    const __TRUSTED_LEN: bool = true;\n", "")
+        .replace(
+            "state.write_length_prefix(self.len)",
+            "state.write_usize(self.len)",
+        )
         .replace(
             "core::slice::range(range, ..len)",
             "crate::checked_range(range, len)",
@@ -189,11 +193,20 @@ fn host_panic_cleanup_preserves_initialized_ring() {
         );
     let actual = root.join("ring.rs");
     std::fs::write(&actual, source).unwrap();
+    let raw_vec = std::fs::read_to_string(repo.join("library/alloc/src/raw_vec.rs"))
+        .unwrap()
+        .replace(
+            "unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawVec<T, A>",
+            "impl<T, A: Allocator> Drop for RawVec<T, A>",
+        );
+    let actual_raw_vec = root.join("raw_vec.rs");
+    std::fs::write(&actual_raw_vec, raw_vec).unwrap();
     let driver = root.join("panic.rs");
     std::fs::write(
         &driver,
         include_str!("fixtures/vec_deque/panic.rs.txt")
-            .replace("__SOURCE__", actual.to_str().unwrap()),
+            .replace("__SOURCE__", actual.to_str().unwrap())
+            .replace("__RAW_VEC__", actual_raw_vec.to_str().unwrap()),
     )
     .unwrap();
     for optimized in [false, true] {

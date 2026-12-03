@@ -10,16 +10,33 @@ pub const fn identity<T>(x: T) -> T {
 }
 
 /// The error of a conversion that cannot fail: a type without values.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-pub enum Infallible {}
+pub type Infallible = !;
 
-impl crate::fmt::Display for Infallible {
-    fn fmt(&self, _: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-        match *self {}
-    }
+impl Copy for ! {}
+impl Clone for ! {
+    fn clone(&self) -> Self { *self }
 }
 
-impl crate::error::Error for Infallible {}
+impl PartialEq for ! {
+    fn eq(&self, _: &Self) -> bool { *self }
+}
+impl Eq for ! {}
+impl PartialOrd for ! {
+    fn partial_cmp(&self, _: &Self) -> Option<crate::cmp::Ordering> { *self }
+}
+impl Ord for ! {
+    fn cmp(&self, _: &Self) -> crate::cmp::Ordering { *self }
+}
+impl crate::hash::Hash for ! {
+    fn hash<H: crate::hash::Hasher>(&self, _: &mut H) { *self }
+}
+
+impl<T: ?Sized> AsRef<T> for ! {
+    fn as_ref(&self) -> &T { *self }
+}
+impl<T: ?Sized> AsMut<T> for ! {
+    fn as_mut(&mut self) -> &mut T { *self }
+}
 
 
 /// Conversion from a `T`, which cannot fail. `?` converts the error of a
@@ -249,6 +266,34 @@ impl TryFrom<char> for u16 {
         if code <= 0xFFFF { Ok(code as u16) } else { Err(crate::char::TryFromCharError(())) }
     }
 }
+
+impl TryFrom<char> for usize {
+    type Error = crate::char::TryFromCharError;
+
+    fn try_from(value: char) -> Result<Self, Self::Error> {
+        usize::try_from(value as u32).map_err(|_| crate::char::TryFromCharError(()))
+    }
+}
+
+macro_rules! integer_to_bool {
+    ($value:ident, $error:expr; $($int:ty),+) => {$(
+        impl TryFrom<$int> for bool {
+            type Error = TryFromIntError;
+
+            fn try_from($value: $int) -> Result<bool, TryFromIntError> {
+                match $value {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => Err(TryFromIntError($error)),
+                }
+            }
+        }
+    )+};
+}
+
+integer_to_bool!(value, IntErrorKind::PosOverflow; u8, u16, u32, u64, u128);
+integer_to_bool!(value, if value < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow };
+    i8, i16, i32, i64, i128);
 
 // The integer conversions that may lose information, as rustc has them:
 // the value if the target type holds it, else `TryFromIntError`. Those

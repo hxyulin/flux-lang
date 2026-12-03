@@ -76,7 +76,7 @@ impl LibraryMir {
         }
         let mut consts = ArenaMap::new();
         for (id, _) in hir.const_bodies() {
-            let mut built = Built::konst(hir, &typed, id, strategy);
+            let mut built = Built::konst(hir, &typed, id, strategy, None);
             built.check(hir, &typed, hir.items.consts[id].loc.file, true);
             built.validate(hir, &typed, ClosureOwner::Const(id));
             consts.insert(id, built);
@@ -117,7 +117,7 @@ impl LibraryMir {
                 typed.sigs.hidden.insert((function, i as u32), ty);
             }
             let data = &hir.items.functions[function];
-            let mut built = Built::function(hir, &typed, function, self.strategy);
+            let mut built = Built::function(hir, &typed, function, self.strategy, None);
             built.check(hir, &typed, data.loc.file, data.is_const);
             built.validate(hir, &typed, ClosureOwner::Function(function));
             typed.bodies.remove(function);

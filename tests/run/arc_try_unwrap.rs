@@ -37,6 +37,14 @@ fn main() {
     drop(value);
     drop(Arc::try_unwrap(Arc::new(Zst)).ok().unwrap());
     assert_eq!(DROPS.load(SeqCst), 3);
+    let text = Arc::new(String::from("owned"));
+    let pointer = text.as_ptr();
+    let other = text.clone();
+    let cloned = Arc::unwrap_or_clone(text);
+    assert_eq!(cloned, *other);
+    assert_ne!(cloned.as_ptr(), pointer);
+    let moved = Arc::unwrap_or_clone(other);
+    assert_eq!(moved.as_ptr(), pointer);
     for index in 0..64 {
         let value = Arc::new(Owner(index));
         let weak = Arc::downgrade(&value);

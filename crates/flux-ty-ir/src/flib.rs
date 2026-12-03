@@ -78,14 +78,20 @@ record!(TraitSig {
     defaults,
     type_bounds,
     implied,
-    header_projections
+    header_projections,
+    projected_supertraits
 });
 record!(OpaqueSig {
     bound_origins,
     predicates,
     projections
 });
-record!(Builtins { sized, auto_traits });
+record!(Builtins {
+    sized,
+    auto_traits,
+    maybe_uninit,
+    va_list
+});
 record!(LifetimeName { name, range });
 record!(FnRegions {
     names,
@@ -94,6 +100,7 @@ record!(FnRegions {
     ret,
     selected_inputs,
     outlives,
+    projection_bounds,
     has_bounds,
     callback_binder,
     bound_selfs,
@@ -105,11 +112,13 @@ record!(OpaqueRegions {
     bounds,
     captures,
     outlives,
+    projection_bounds,
     projections
 });
 record!(OpaqueBoundRegions {
     origin,
     predicate,
+    subject,
     regions
 });
 record!(StructRegions {
@@ -123,6 +132,7 @@ record!(StructRegions {
     outlives
 });
 record!(TraitRefRegions {
+    associated_inputs,
     bound,
     lifetimes,
     args
@@ -359,6 +369,7 @@ impl Encode for FnDefTy {
         self.name.encode(e)?;
         self.args.encode(e)?;
         self.owner_lifetimes.encode(e)?;
+        self.early_lifetimes.encode(e)?;
         self.sig.encode(e)?;
         Ok(())
     }
@@ -370,6 +381,7 @@ impl Decode for FnDefTy {
             name: Decode::decode(d)?,
             args: Ty::list(&Vec::<Ty>::decode(d)?),
             owner_lifetimes: Decode::decode(d)?,
+            early_lifetimes: Decode::decode(d)?,
             sig: Decode::decode(d)?,
         })
     }
@@ -1384,6 +1396,7 @@ mod type_form_tests {
                 name,
                 args,
                 owner_lifetimes: 1,
+                early_lifetimes: 2,
                 sig,
             })),
             Ty::new(TyKind::FnPtr(sig)),

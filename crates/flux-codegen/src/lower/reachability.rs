@@ -1841,6 +1841,7 @@ mod tests {
                 name: flux_intern::Symbol::intern("callback"),
                 args: &[],
                 owner_lifetimes: 0,
+                early_lifetimes: 0,
                 sig: flux_ty::FnSigTy::new(&[], Ty::UNIT, false),
             }))
         };

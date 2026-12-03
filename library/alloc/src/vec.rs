@@ -10,6 +10,7 @@ use core::ops::{Deref, DerefMut, Index, IndexMut};
 use core::ptr;
 use core::slice::SliceIndex;
 
+use crate::alloc::{Allocator, AllocatorNightly, Global};
 use crate::raw_vec::RawVec;
 
 /// Whether `T` is `Copy`, a constant once `T` is known: the copying
@@ -20,40 +21,49 @@ pub(crate) fn is_copy<T>() -> bool {
     loop {}
 }
 
-pub struct Vec<T> {
-    buf: RawVec<T>,
+pub struct Vec<T, A: Allocator = Global> {
+    buf: RawVec<T, A>,
     len: usize,
 }
 
 // SAFETY: the vector owns its allocation and transfers its elements with it.
-unsafe impl<T: Send> Send for Vec<T> {}
+unsafe impl<T: Send, A: Allocator + Send> Send for Vec<T, A> {}
 // SAFETY: shared access exposes only shared references to the owned elements.
-unsafe impl<T: Sync> Sync for Vec<T> {}
+unsafe impl<T: Sync, A: Allocator + Sync> Sync for Vec<T, A> {}
 
 impl<T> Vec<T> {
     /// An empty vector, which allocates nothing until it is pushed to.
     pub const fn new() -> Vec<T> {
-        Vec {
-            buf: RawVec::new(),
-            len: 0,
-        }
+        Self { buf: RawVec::new(), len: 0 }
     }
 
     /// An empty vector with room for exactly `capacity` elements.
     pub fn with_capacity(capacity: usize) -> Vec<T> {
-        Vec {
-            buf: RawVec::with_capacity(capacity),
-            len: 0,
-        }
+        Self::with_capacity_in(capacity, Global)
     }
 
     /// The vector whose `length` elements are at `ptr`, in memory
     /// allocated for `capacity` of them.
     pub unsafe fn from_raw_parts(ptr: *mut T, length: usize, capacity: usize) -> Vec<T> {
-        Vec {
-            buf: unsafe { RawVec::from_raw_parts(ptr, capacity) },
-            len: length,
+        // SAFETY: the caller transfers a block belonging to Global.
+        unsafe { Self::from_raw_parts_in(ptr, length, capacity, Global) }
+    }
+
+    /// Rebuilds an owning vector from its non-null pointer, length and capacity.
+    /// # Safety
+    /// The arguments must meet the requirements of `Vec::from_raw_parts`.
+    pub unsafe fn from_parts(ptr: ptr::NonNull<T>, length: usize, capacity: usize) -> Self {
+        // SAFETY: the caller guarantees the vector ownership and layout invariants.
+        unsafe { Self::from_raw_parts(ptr.as_ptr(), length, capacity) }
+    }
+
+    /// Creates a vector by calling `make` for each index in increasing order.
+    pub fn from_fn<F: FnMut(usize) -> T>(length: usize, mut make: F) -> Self {
+        let mut values = Self::with_capacity(length);
+        for index in 0..length {
+            values.push(make(index));
         }
+        values
     }
 
     /// `vec![a, b, c]`: the array's elements, with room for them alone.
@@ -70,25 +80,86 @@ impl<T> Vec<T> {
     }
 
     /// Transfers the allocation, initialized length and capacity to the caller.
-    pub fn into_raw_parts(self) -> (*mut T,usize,usize) {
-        let mut values=ManuallyDrop::new(self);
-        (values.as_mut_ptr(),values.len,values.capacity())
+    pub fn into_raw_parts(self) -> (*mut T, usize, usize) {
+        let (pointer, len, capacity, _) = self.into_raw_parts_with_allocator();
+        (pointer, len, capacity)
     }
 
-    /// The elements as a boxed slice, the room past them given back.
-    pub fn into_boxed_slice(mut self) -> crate::boxed::Box<[T]> {
-        self.shrink_to_fit();
-        let me = ManuallyDrop::new(self);
-        let len = me.len;
-        let ptr = me.buf.ptr();
-        unsafe {
-            let slice: &mut [T] = core::slice::from_raw_parts_mut(ptr, len);
-            crate::boxed::Box::from_raw(slice as *mut [T])
+    /// Returns the allocation's non-null pointer, length, and capacity.
+    pub fn into_parts(self) -> (ptr::NonNull<T>, usize, usize) {
+        let (pointer, len, capacity, _) = self.into_parts_with_allocator();
+        (pointer, len, capacity)
+    }
+
+}
+
+impl<T, A: Allocator> Vec<T, A> {
+    /// Creates an empty vector using the given allocator.
+    pub fn new_in(allocator: A) -> Self {
+        Self { buf: RawVec::new_in(allocator), len: 0 }
+    }
+
+    /// Creates an empty vector with room for at least `capacity` elements.
+    pub fn with_capacity_in(capacity: usize, allocator: A) -> Self {
+        Self { buf: RawVec::with_capacity_in(capacity, allocator), len: 0 }
+    }
+
+    /// Rebuilds a vector, taking ownership of its elements and allocation.
+    ///
+    /// # Safety
+    ///
+    /// The pointer, length and capacity must meet the requirements of
+    /// `Vec::from_raw_parts`. The allocation must belong to `allocator`.
+    pub unsafe fn from_raw_parts_in(ptr: *mut T, length: usize, capacity: usize, allocator: A) -> Self {
+        Self {
+            // SAFETY: the caller supplies the layout and transfers allocation ownership.
+            buf: unsafe { RawVec::from_raw_parts_in(ptr, capacity, allocator) },
+            len: length,
         }
     }
 
+    /// Rebuilds a vector from a non-null pointer and its allocator.
+    ///
+    /// # Safety
+    ///
+    /// The arguments must satisfy `Vec::from_raw_parts_in`'s requirements.
+    pub unsafe fn from_parts_in(ptr: ptr::NonNull<T>, length: usize, capacity: usize, allocator: A) -> Self {
+        // SAFETY: the caller supplies the layout and transfers allocation ownership.
+        unsafe { Self::from_raw_parts_in(ptr.as_ptr(), length, capacity, allocator) }
+    }
+
+    /// Returns the allocator used by this vector.
+    pub fn allocator(&self) -> &A {
+        self.buf.allocator()
+    }
+
+    /// Returns the allocation, length, capacity, and allocator to the caller.
+    pub fn into_raw_parts_with_allocator(self) -> (*mut T, usize, usize, A) {
+        let values = ManuallyDrop::new(self);
+        // SAFETY: ManuallyDrop prevents the vector and allocator from dropping.
+        // The caller takes ownership of both.
+        let allocator = unsafe { ptr::read(values.allocator()) };
+        (values.buf.ptr(), values.len, values.capacity(), allocator)
+    }
+
+    /// Returns the non-null pointer, length, capacity, and allocator.
+    pub fn into_parts_with_allocator(self) -> (ptr::NonNull<T>, usize, usize, A) {
+        let (pointer, len, capacity, allocator) = self.into_raw_parts_with_allocator();
+        // SAFETY: a Vec always stores a non-null pointer, including when empty.
+        (unsafe { ptr::NonNull::new_unchecked(pointer) }, len, capacity, allocator)
+    }
+
+    /// The elements as a boxed slice, the room past them given back.
+    pub fn into_boxed_slice(mut self) -> crate::boxed::Box<[T], A> {
+        self.shrink_to_fit();
+        let (pointer, len, _, allocator) = self.into_raw_parts_with_allocator();
+        let slice = core::ptr::slice_from_raw_parts_mut(pointer, len);
+        // SAFETY: the allocation now has the slice's layout and belongs to allocator.
+        unsafe { crate::boxed::Box::from_raw_in(slice, allocator) }
+    }
+
     /// How many elements it has room for without allocating.
-    pub fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         self.buf.capacity()
     }
 
@@ -148,8 +219,9 @@ impl<T> Vec<T> {
     }
 
     #[inline(always)]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self
+    pub const fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: the exclusive vector borrow covers its initialized prefix.
+        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
     }
 
     #[inline(always)]
@@ -158,7 +230,7 @@ impl<T> Vec<T> {
     }
 
     #[inline(always)]
-    pub fn as_mut_ptr(&mut self) -> *mut T {
+    pub const fn as_mut_ptr(&mut self) -> *mut T {
         self.buf.ptr()
     }
 
@@ -202,6 +274,14 @@ impl<T> Vec<T> {
         }
     }
 
+    /// Inserts a value and returns an exclusive reference to it.
+    #[track_caller]
+    #[must_use]
+    pub fn insert_mut(&mut self, index: usize, element: T) -> &mut T {
+        self.insert(index, element);
+        &mut self[index]
+    }
+
     /// Removes the element at `index`, moving those after it back.
     #[track_caller]
     pub fn remove(&mut self, index: usize) -> T {
@@ -238,13 +318,13 @@ impl<T> Vec<T> {
     /// # Panics
     /// Panics if the range is reversed or outside the vector.
     #[track_caller]
-    pub fn extract_if<R, F>(&mut self, range: R, filter: F) -> ExtractIf<'_, T, F>
-    where R: core::ops::RangeBounds<usize>, F: FnMut(&mut T) -> bool {
+    pub fn extract_if<R, F>(&mut self, range: R, filter: F) -> ExtractIf<'_, T, F, A>
+    where A: AllocatorNightly, R: core::ops::RangeBounds<usize>, F: FnMut(&mut T) -> bool {
         let core::ops::Range { start, end } = core::slice::range(range, ..self.len);
         self.extract_if_range(start, end, filter)
     }
 
-    fn extract_if_range<F>(&mut self, start: usize, end: usize, filter: F) -> ExtractIf<'_, T, F>
+    fn extract_if_range<F>(&mut self, start: usize, end: usize, filter: F) -> ExtractIf<'_, T, F, A>
     where F: FnMut(&mut T) -> bool {
         let original = self.len;
         self.len = 0;
@@ -290,7 +370,11 @@ impl<T> Vec<T> {
     }
 
     /// Moves `other`'s elements to the end of this one.
-    pub fn append(&mut self, other: &mut Vec<T>) {
+    pub fn append(&mut self, other: &mut Self) {
+        self.append_from(other);
+    }
+
+    fn append_from<B: Allocator>(&mut self, other: &mut Vec<T, B>) {
         let count = other.len;
         self.reserve(count);
         unsafe {
@@ -304,7 +388,8 @@ impl<T> Vec<T> {
     /// those it does not give are dropped with it, and the elements
     /// after the range moved back.
     #[track_caller]
-    pub fn drain<R: core::ops::RangeBounds<usize>>(&mut self, range: R) -> Drain<'_, T> {
+    pub fn drain<R: core::ops::RangeBounds<usize>>(&mut self, range: R) -> Drain<'_, T, A>
+    where A: AllocatorNightly {
         let len = self.len;
         let core::ops::Range { start, end } = core::slice::range(range, ..len);
         self.len = start;
@@ -321,10 +406,10 @@ impl<T> Vec<T> {
     /// replacement during its destruction. Detached storage keeps this
     /// bounded implementation safe across iterator and element panics.
     #[track_caller]
-    pub fn splice<R, I>(&mut self, range: R, replace_with: I) -> Splice<'_, I::IntoIter>
-    where R: core::ops::RangeBounds<usize>, I: IntoIterator<Item = T> {
+    pub fn splice<R, I>(&mut self, range: R, replace_with: I) -> Splice<'_, I::IntoIter, A>
+    where A: AllocatorNightly, R: core::ops::RangeBounds<usize>, I: IntoIterator<Item = T> {
         let core::ops::Range { start, end } = core::slice::range(range, ..self.len);
-        let mut removed = self.split_off(start);
+        let mut removed = self.split_off_in(start, Global);
         let mut tail = removed.split_off(end - start);
         let mut guard = RestoreSpliceTail { vec: self, tail: &mut tail, armed: true };
         let replace_with = replace_with.into_iter();
@@ -348,13 +433,21 @@ impl<T> Vec<T> {
 
     /// Splits off the elements from `at` on into a new vector.
     #[track_caller]
-    pub fn split_off(&mut self, at: usize) -> Vec<T> {
+    pub fn split_off(&mut self, at: usize) -> Self
+    where
+        A: Clone,
+    {
         let len = self.len;
         if at > len {
             panic!("`at` split index (is {at}) should be <= len (is {len})");
         }
-        let other_len = len - at;
-        let mut other = Vec::with_capacity(other_len);
+        self.split_off_in(at, self.allocator().clone())
+    }
+
+    #[track_caller]
+    fn split_off_in<B: Allocator>(&mut self, at: usize, allocator: B) -> Vec<T, B> {
+        let other_len = self.len - at;
+        let mut other = Vec::with_capacity_in(other_len, allocator);
         unsafe {
             self.set_len(at);
             ptr::copy_nonoverlapping(self.as_ptr().add(at), other.as_mut_ptr(), other_len);
@@ -530,7 +623,7 @@ impl<T> Vec<T> {
     }
 }
 
-impl<T> Vec<T> {
+impl<T, A: Allocator> Vec<T, A> {
     /// Adds the items of an iterator whose `size_hint` is exact, with
     /// room made for all of them first, as rustc's `extend_trusted`.
     fn extend_trusted<I: Iterator<Item = T>>(&mut self, iterator: I) {
@@ -591,7 +684,7 @@ impl<T> FromIterator<T> for Vec<T> {
     }
 }
 
-impl<T> Extend<T> for Vec<T> {
+impl<T, A: Allocator> Extend<T> for Vec<T, A> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         let iterator = iter.into_iter();
         if core::iter::trusted_len(&iterator) {
@@ -602,14 +695,19 @@ impl<T> Extend<T> for Vec<T> {
     }
 }
 
-impl<'a, T: Copy + 'a> Extend<&'a T> for Vec<T> {
+impl<'a, T: Copy + 'a, A: Allocator> Extend<&'a T> for Vec<T, A> {
     fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
         self.extend(iter.into_iter().copied());
     }
 }
 
-struct RetainGuard<'a, T> { vec: &'a mut Vec<T>, original: usize, processed: usize, deleted: usize }
-impl<T> Drop for RetainGuard<'_, T> {
+struct RetainGuard<'a, T, A: Allocator> {
+    vec: &'a mut Vec<T, A>,
+    original: usize,
+    processed: usize,
+    deleted: usize,
+}
+impl<T, A: Allocator> Drop for RetainGuard<'_, T, A> {
     fn drop(&mut self) {
         if self.deleted != 0 && self.processed != self.original {
             // SAFETY: the tail was never moved, and copy permits overlap.
@@ -624,13 +722,19 @@ impl<T> Drop for RetainGuard<'_, T> {
 }
 
 /// The values lazily removed by [`Vec::extract_if`].
-pub struct ExtractIf<'a, T, F> {
-    state: RetainGuard<'a, T>,
+pub struct ExtractIf<'a, T, F, A: Allocator = Global> {
+    state: RetainGuard<'a, T, A>,
     end: usize,
     filter: F,
 }
 
-impl<T, F: FnMut(&mut T) -> bool> Iterator for ExtractIf<'_, T, F> {
+impl<T, F, A: Allocator> Drop for ExtractIf<'_, T, F, A> {
+    fn drop(&mut self) {
+        // The retain guard restores the unvisited elements on drop.
+    }
+}
+
+impl<T, F: FnMut(&mut T) -> bool, A: Allocator> Iterator for ExtractIf<'_, T, F, A> {
     type Item = T;
 
     fn next(&mut self) -> Option<T> {
@@ -661,7 +765,7 @@ impl<T, F: FnMut(&mut T) -> bool> Iterator for ExtractIf<'_, T, F> {
     }
 }
 
-impl<T: core::fmt::Debug, F> core::fmt::Debug for ExtractIf<'_, T, F> {
+impl<T: core::fmt::Debug, F, A: Allocator> core::fmt::Debug for ExtractIf<'_, T, F, A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let base = self.state.vec.as_ptr();
         // SAFETY: the compacted prefix and unvisited tail are initialized.
@@ -681,7 +785,7 @@ impl<T: core::fmt::Debug, F> core::fmt::Debug for ExtractIf<'_, T, F> {
 }
 
 /// Drops the values at `base` from `start` to `end`, in order.
-unsafe fn drop_range<T>(base: *mut T, start: usize, end: usize) {
+pub(crate) unsafe fn drop_range<T>(base: *mut T, start: usize, end: usize) {
     if !core::mem::needs_drop::<T>() {
         return;
     }
@@ -700,13 +804,13 @@ pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
 }
 
 // SAFETY: the destructor only accesses T by dropping owned initialized elements.
-unsafe impl<#[may_dangle] T> Drop for Vec<T> {
+unsafe impl<#[may_dangle] T, A: Allocator> Drop for Vec<T, A> {
     fn drop(&mut self) {
         unsafe { drop_range(self.as_mut_ptr(), 0, self.len) };
     }
 }
 
-impl<T> Deref for Vec<T> {
+impl<T, A: Allocator> Deref for Vec<T, A> {
     type Target = [T];
 
     #[inline(always)]
@@ -715,14 +819,14 @@ impl<T> Deref for Vec<T> {
     }
 }
 
-impl<T> DerefMut for Vec<T> {
+impl<T, A: Allocator> DerefMut for Vec<T, A> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [T] {
         unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
     }
 }
 
-impl<T, I: SliceIndex<[T]>> Index<I> for Vec<T> {
+impl<T, I: SliceIndex<[T]>, A: Allocator> Index<I> for Vec<T, A> {
     type Output = I::Output;
 
     #[track_caller]
@@ -731,16 +835,38 @@ impl<T, I: SliceIndex<[T]>> Index<I> for Vec<T> {
     }
 }
 
-impl<T, I: SliceIndex<[T]>> IndexMut<I> for Vec<T> {
+impl<T, I: SliceIndex<[T]>, A: Allocator> IndexMut<I> for Vec<T, A> {
     #[track_caller]
     fn index_mut(&mut self, index: I) -> &mut I::Output {
         SliceIndex::index_mut(index, self.as_mut_slice())
     }
 }
 
-impl<T: Clone> Clone for Vec<T> {
-    fn clone(&self) -> Vec<T> {
-        self.as_slice().to_vec()
+impl<T, const N: usize, A: Allocator> Vec<[T; N], A> {
+    /// Flattens the arrays into the same allocation in element order.
+    #[track_caller]
+    pub fn into_flattened(self) -> Vec<T, A> {
+        let len = self.len().checked_mul(N).expect("the product of vec len and N shouldn't overflow");
+        let capacity = if size_of::<T>() == 0 { usize::MAX } else { self.capacity() * N };
+        let (ptr, _, _, allocator) = self.into_raw_parts_with_allocator();
+        // SAFETY: arrays are consecutive T values with T's alignment. The
+        // allocation is unchanged and every element remains owned exactly once.
+        unsafe { Vec::from_raw_parts_in(ptr.cast(), len, capacity, allocator) }
+    }
+}
+
+impl<T: Clone, A: Allocator + Clone> Clone for Vec<T, A> {
+    fn clone(&self) -> Self {
+        let mut copy = Self::with_capacity_in(self.len(), self.allocator().clone());
+        copy.extend_from_slice(self);
+        copy
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.truncate(source.len());
+        let common = self.len();
+        self.as_mut_slice().clone_from_slice(&source[..common]);
+        self.extend_from_slice(&source[common..]);
     }
 }
 
@@ -750,82 +876,88 @@ impl<T> Default for Vec<T> {
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for Vec<T> {
+impl<T: fmt::Debug, A: Allocator> fmt::Debug for Vec<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_slice(), f)
     }
 }
 
-impl<T> core::borrow::Borrow<[T]> for Vec<T> {
+impl<T, A: Allocator> core::borrow::Borrow<[T]> for Vec<T, A> {
     fn borrow(&self) -> &[T] {
         self
     }
 }
 
-impl<T> core::borrow::BorrowMut<[T]> for Vec<T> {
+impl<T, A: Allocator> core::borrow::BorrowMut<[T]> for Vec<T, A> {
     fn borrow_mut(&mut self) -> &mut [T] {
         self
     }
 }
 
-impl<T: PartialEq<U>, U> PartialEq<Vec<U>> for Vec<T> {
-    fn eq(&self, other: &Vec<U>) -> bool {
+impl<T: PartialEq<U>, U, A: Allocator, B: Allocator> PartialEq<Vec<U, B>> for Vec<T, A> {
+    fn eq(&self, other: &Vec<U, B>) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<T: PartialEq<U>, U> PartialEq<[U]> for Vec<T> {
+impl<T: PartialEq<U>, U, A: Allocator> PartialEq<[U]> for Vec<T, A> {
     fn eq(&self, other: &[U]) -> bool {
         self.as_slice() == other
     }
 }
 
-impl<'a, T: PartialEq<U>, U> PartialEq<&'a [U]> for Vec<T> {
+impl<T: PartialEq<U>, U: Clone, A: Allocator> PartialEq<crate::borrow::Cow<'_, [U]>> for Vec<T, A> {
+    fn eq(&self, other: &crate::borrow::Cow<'_, [U]>) -> bool {
+        self.as_slice() == &**other
+    }
+}
+
+impl<'a, T: PartialEq<U>, U, A: Allocator> PartialEq<&'a [U]> for Vec<T, A> {
     fn eq(&self, other: &&'a [U]) -> bool {
         self.as_slice() == *other
     }
 }
 
-impl<'a, T: PartialEq<U>, U> PartialEq<&'a mut [U]> for Vec<T> {
+impl<'a, T: PartialEq<U>, U, A: Allocator> PartialEq<&'a mut [U]> for Vec<T, A> {
     fn eq(&self, other: &&'a mut [U]) -> bool {
         self.as_slice() == &**other
     }
 }
 
-impl<T: PartialEq<U>, U, const N: usize> PartialEq<[U; N]> for Vec<T> {
+impl<T: PartialEq<U>, U, const N: usize, A: Allocator> PartialEq<[U; N]> for Vec<T, A> {
     fn eq(&self, other: &[U; N]) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<'a, T: PartialEq<U>, U, const N: usize> PartialEq<&'a [U; N]> for Vec<T> {
+impl<'a, T: PartialEq<U>, U, const N: usize, A: Allocator> PartialEq<&'a [U; N]> for Vec<T, A> {
     fn eq(&self, other: &&'a [U; N]) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<'a, T: PartialEq<U>, U> PartialEq<Vec<U>> for &'a [T] {
-    fn eq(&self, other: &Vec<U>) -> bool {
+impl<'a, T: PartialEq<U>, U, A: Allocator> PartialEq<Vec<U, A>> for &'a [T] {
+    fn eq(&self, other: &Vec<U, A>) -> bool {
         *self == other.as_slice()
     }
 }
 
-impl<'a, T: PartialEq<U>, U> PartialEq<Vec<U>> for &'a mut [T] {
-    fn eq(&self, other: &Vec<U>) -> bool {
+impl<'a, T: PartialEq<U>, U, A: Allocator> PartialEq<Vec<U, A>> for &'a mut [T] {
+    fn eq(&self, other: &Vec<U, A>) -> bool {
         **self == *other.as_slice()
     }
 }
 
-impl<T: PartialEq<U>, U> PartialEq<Vec<U>> for [T] {
-    fn eq(&self, other: &Vec<U>) -> bool {
+impl<T: PartialEq<U>, U, A: Allocator> PartialEq<Vec<U, A>> for [T] {
+    fn eq(&self, other: &Vec<U, A>) -> bool {
         self == other.as_slice()
     }
 }
 
-impl<T: Eq> Eq for Vec<T> {}
+impl<T: Eq, A: Allocator> Eq for Vec<T, A> {}
 
-impl<T: PartialOrd> PartialOrd for Vec<T> {
-    fn partial_cmp(&self, other: &Vec<T>) -> Option<Ordering> {
+impl<T: PartialOrd, A: Allocator> PartialOrd for Vec<T, A> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         // Element by element, as slices compare.
         let (a, b) = (self.as_slice(), other.as_slice());
         let n = if a.len() < b.len() { a.len() } else { b.len() };
@@ -839,8 +971,8 @@ impl<T: PartialOrd> PartialOrd for Vec<T> {
     }
 }
 
-impl<T: Ord> Ord for Vec<T> {
-    fn cmp(&self, other: &Vec<T>) -> Ordering {
+impl<T: Ord, A: Allocator> Ord for Vec<T, A> {
+    fn cmp(&self, other: &Self) -> Ordering {
         self.as_slice().cmp(other.as_slice())
     }
 }
@@ -851,17 +983,35 @@ impl<T: Clone> From<&[T]> for Vec<T> {
     }
 }
 
+impl<T: Clone> From<&mut [T]> for Vec<T> {
+    fn from(slice: &mut [T]) -> Self {
+        slice.to_vec()
+    }
+}
+
+impl<T: Clone, const N: usize> From<&[T; N]> for Vec<T> {
+    fn from(array: &[T; N]) -> Self {
+        array[..].to_vec()
+    }
+}
+
+impl<T: Clone, const N: usize> From<&mut [T; N]> for Vec<T> {
+    fn from(array: &mut [T; N]) -> Self {
+        array[..].to_vec()
+    }
+}
+
 impl<T, const N: usize> From<[T; N]> for Vec<T> {
     fn from(array: [T; N]) -> Vec<T> {
         Vec::__from_array(array)
     }
 }
 
-impl<T> IntoIterator for Vec<T> {
+impl<T, A: Allocator> IntoIterator for Vec<T, A> {
     type Item = T;
-    type IntoIter = IntoIter<T>;
+    type IntoIter = IntoIter<T, A>;
 
-    fn into_iter(self) -> IntoIter<T> {
+    fn into_iter(self) -> Self::IntoIter {
         let me = ManuallyDrop::new(self);
         let buf = unsafe { ptr::read(&me.buf) };
         IntoIter {
@@ -872,7 +1022,7 @@ impl<T> IntoIterator for Vec<T> {
     }
 }
 
-impl<'a, T> IntoIterator for &'a Vec<T> {
+impl<'a, T, A: Allocator> IntoIterator for &'a Vec<T, A> {
     type Item = &'a T;
     type IntoIter = core::slice::Iter<'a, T>;
 
@@ -881,7 +1031,7 @@ impl<'a, T> IntoIterator for &'a Vec<T> {
     }
 }
 
-impl<'a, T> IntoIterator for &'a mut Vec<T> {
+impl<'a, T, A: Allocator> IntoIterator for &'a mut Vec<T, A> {
     type Item = &'a mut T;
     type IntoIter = core::slice::IterMut<'a, T>;
 
@@ -891,35 +1041,48 @@ impl<'a, T> IntoIterator for &'a mut Vec<T> {
 }
 
 /// [`Vec::drain`]'s iterator.
-pub struct Splice<'a, I: Iterator + 'a> {
-    vec: &'a mut Vec<I::Item>,
+pub struct Splice<'a, I: Iterator + 'a, A: Allocator = Global> {
+    vec: &'a mut Vec<I::Item, A>,
     removed: IntoIter<I::Item>,
     tail: Vec<I::Item>,
     replace_with: I,
 }
-impl<I: Iterator> Iterator for Splice<'_, I> {
+impl<I: Iterator, A: Allocator> Iterator for Splice<'_, I, A> {
     type Item = I::Item;
     fn next(&mut self) -> Option<I::Item> { self.removed.next() }
     fn size_hint(&self) -> (usize, Option<usize>) { self.removed.size_hint() }
 }
-impl<I: Iterator> DoubleEndedIterator for Splice<'_, I> {
+impl<I: Iterator, A: Allocator> DoubleEndedIterator for Splice<'_, I, A> {
     fn next_back(&mut self) -> Option<I::Item> { self.removed.next_back() }
 }
-impl<I: Iterator> ExactSizeIterator for Splice<'_, I> {}
-struct RestoreSpliceTail<'a, T> { vec: &'a mut Vec<T>, tail: &'a mut Vec<T>, armed: bool }
-impl<T> Drop for RestoreSpliceTail<'_, T> {
-    fn drop(&mut self) { if self.armed { self.vec.append(self.tail); } }
+impl<I: Iterator, A: Allocator> ExactSizeIterator for Splice<'_, I, A> {}
+struct RestoreSpliceTail<'a, T, A: Allocator> {
+    vec: &'a mut Vec<T, A>,
+    tail: &'a mut Vec<T>,
+    armed: bool,
 }
-impl<I: Iterator> Drop for Splice<'_, I> {
+impl<T, A: Allocator> Drop for RestoreSpliceTail<'_, T, A> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.vec.append_from(self.tail);
+        }
+    }
+}
+impl<I: Iterator, A: Allocator> Drop for Splice<'_, I, A> {
     fn drop(&mut self) {
         let guard = RestoreSpliceTail { vec: self.vec, tail: &mut self.tail, armed: true };
         for value in self.removed.by_ref() { drop(value); }
-        for value in self.replace_with.by_ref() { guard.vec.push(value); }
+        for value in self.replace_with.by_ref() {
+            // Retain enough capacity to restore the tail during unwinding.
+            let additional = guard.tail.len().checked_add(1).expect("capacity overflow");
+            guard.vec.reserve(additional);
+            guard.vec.push(value);
+        }
     }
 }
 
-pub struct Drain<'a, T> {
-    vec: &'a mut Vec<T>,
+pub struct Drain<'a, T, A: Allocator = Global> {
+    vec: &'a mut Vec<T, A>,
     /// The next element it gives, and one past the last.
     start: usize,
     end: usize,
@@ -928,7 +1091,7 @@ pub struct Drain<'a, T> {
     tail_len: usize,
 }
 
-impl<T> Drain<'_, T> {
+impl<T, A: Allocator> Drain<'_, T, A> {
     /// The elements not given yet.
     pub fn as_slice(&self) -> &[T] {
         unsafe {
@@ -937,7 +1100,13 @@ impl<T> Drain<'_, T> {
     }
 }
 
-impl<T> Iterator for Drain<'_, T> {
+impl<T, A: Allocator> AsRef<[T]> for Drain<'_, T, A> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, A: Allocator> Iterator for Drain<'_, T, A> {
     type Item = T;
     const __TRUSTED_LEN: bool = true;
 
@@ -956,7 +1125,7 @@ impl<T> Iterator for Drain<'_, T> {
     }
 }
 
-impl<T> DoubleEndedIterator for Drain<'_, T> {
+impl<T, A: Allocator> DoubleEndedIterator for Drain<'_, T, A> {
     fn next_back(&mut self) -> Option<T> {
         if self.start == self.end {
             return None;
@@ -966,10 +1135,10 @@ impl<T> DoubleEndedIterator for Drain<'_, T> {
     }
 }
 
-impl<T> ExactSizeIterator for Drain<'_, T> {}
-impl<T> core::iter::FusedIterator for Drain<'_, T> {}
+impl<T, A: Allocator> ExactSizeIterator for Drain<'_, T, A> {}
+impl<T, A: Allocator> core::iter::FusedIterator for Drain<'_, T, A> {}
 
-impl<T> Drop for Drain<'_, T> {
+impl<T, A: Allocator> Drop for Drain<'_, T, A> {
     /// The elements not given, in order, then the tail moved back.
     fn drop(&mut self) {
         let guard = DrainTail { vec: self.vec, start: self.tail_start, len: self.tail_len };
@@ -978,8 +1147,8 @@ impl<T> Drop for Drain<'_, T> {
     }
 }
 
-struct DrainTail<'a, T> { vec: &'a mut Vec<T>, start: usize, len: usize }
-impl<T> Drop for DrainTail<'_, T> {
+struct DrainTail<'a, T, A: Allocator> { vec: &'a mut Vec<T, A>, start: usize, len: usize }
+impl<T, A: Allocator> Drop for DrainTail<'_, T, A> {
     fn drop(&mut self) {
         if self.len != 0 {
             let destination = self.vec.len;
@@ -998,25 +1167,31 @@ impl<T> Drop for DrainTail<'_, T> {
 
 /// A vector's elements, moved out one by one from either end; those
 /// not taken are dropped with it, and its memory freed.
-pub struct IntoIter<T> {
-    buf: RawVec<T>,
+pub struct IntoIter<T, A: Allocator = Global> {
+    buf: RawVec<T, A>,
     start: usize,
     end: usize,
 }
 
 // SAFETY: the iterator exclusively owns its allocation and remaining elements.
-unsafe impl<T: Send> Send for IntoIter<T> {}
+unsafe impl<T: Send, A: Allocator + Send> Send for IntoIter<T, A> {}
 // SAFETY: shared access exposes only shared references to remaining elements.
-unsafe impl<T: Sync> Sync for IntoIter<T> {}
+unsafe impl<T: Sync, A: Allocator + Sync> Sync for IntoIter<T, A> {}
 
-impl<T> IntoIter<T> {
+impl<T, A: Allocator> IntoIter<T, A> {
     /// The elements not taken yet.
     pub fn as_slice(&self) -> &[T] {
         unsafe { core::slice::from_raw_parts(self.buf.ptr().add(self.start), self.end - self.start) }
     }
 }
 
-impl<T> IntoIter<T> {
+impl<T, A: Allocator> AsRef<[T]> for IntoIter<T, A> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, A: Allocator> IntoIter<T, A> {
     /// A unique view of the elements that have not been yielded.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: only this iterator owns the remaining initialized interval.
@@ -1028,16 +1203,20 @@ impl<T> Default for IntoIter<T> {
         Vec::new().into_iter()
     }
 }
-impl<T: Clone> Clone for IntoIter<T> {
-    fn clone(&self) -> Self { self.as_slice().to_vec().into_iter() }
+impl<T: Clone, A: Allocator + Clone> Clone for IntoIter<T, A> {
+    fn clone(&self) -> Self {
+        let mut values = Vec::with_capacity_in(self.len(), self.buf.allocator().clone());
+        values.extend_from_slice(self.as_slice());
+        values.into_iter()
+    }
 }
-impl<T: fmt::Debug> fmt::Debug for IntoIter<T> {
+impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
     }
 }
 
-impl<T> Iterator for IntoIter<T> {
+impl<T, A: Allocator> Iterator for IntoIter<T, A> {
     type Item = T;
     const __TRUSTED_LEN: bool = true;
 
@@ -1056,7 +1235,7 @@ impl<T> Iterator for IntoIter<T> {
     }
 }
 
-impl<T> DoubleEndedIterator for IntoIter<T> {
+impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
     fn next_back(&mut self) -> Option<T> {
         if self.start == self.end {
             return None;
@@ -1066,37 +1245,37 @@ impl<T> DoubleEndedIterator for IntoIter<T> {
     }
 }
 
-impl<T> ExactSizeIterator for IntoIter<T> {}
-impl<T> core::iter::FusedIterator for IntoIter<T> {}
+impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {}
+impl<T, A: Allocator> core::iter::FusedIterator for IntoIter<T, A> {}
 
 // SAFETY: only the owned initialized interval is dropped; no other T is read.
-unsafe impl<#[may_dangle] T> Drop for IntoIter<T> {
+unsafe impl<#[may_dangle] T, A: Allocator> Drop for IntoIter<T, A> {
     fn drop(&mut self) {
         unsafe { drop_range(self.buf.ptr(), self.start, self.end) };
     }
 }
 
-impl<T: core::hash::Hash> core::hash::Hash for Vec<T> {
+impl<T: core::hash::Hash, A: Allocator> core::hash::Hash for Vec<T, A> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         core::hash::Hash::hash(self.as_slice(), state);
     }
 }
 
-impl<T> AsRef<Vec<T>> for Vec<T> {
-    fn as_ref(&self) -> &Vec<T> { self }
+impl<T, A: Allocator> AsRef<Vec<T, A>> for Vec<T, A> {
+    fn as_ref(&self) -> &Self { self }
 }
 
-impl<T> AsMut<Vec<T>> for Vec<T> {
-    fn as_mut(&mut self) -> &mut Vec<T> { self }
+impl<T, A: Allocator> AsMut<Vec<T, A>> for Vec<T, A> {
+    fn as_mut(&mut self) -> &mut Self { self }
 }
 
-impl<T> AsRef<[T]> for Vec<T> {
+impl<T, A: Allocator> AsRef<[T]> for Vec<T, A> {
     fn as_ref(&self) -> &[T] { self.as_slice() }
 }
 
-impl<T, const N: usize> TryFrom<Vec<T>> for [T; N] {
-    type Error = Vec<T>;
-    fn try_from(mut values: Vec<T>) -> Result<Self, Vec<T>> {
+impl<T, const N: usize, A: Allocator> TryFrom<Vec<T, A>> for [T; N] {
+    type Error = Vec<T, A>;
+    fn try_from(mut values: Vec<T, A>) -> Result<Self, Self::Error> {
         if values.len() != N { return Err(values); }
         // SAFETY: the allocation contains N initialized elements and has the
         // array's element alignment. The vector relinquishes their ownership
@@ -1114,12 +1293,12 @@ impl From<&str> for Vec<u8> {
     fn from(value: &str) -> Self { value.as_bytes().to_vec() }
 }
 
-impl<T: core::panic::UnwindSafe> core::panic::UnwindSafe for Vec<T> {}
-impl<T: core::panic::RefUnwindSafe> core::panic::RefUnwindSafe for Vec<T> {}
-impl<T: core::panic::UnwindSafe> core::panic::UnwindSafe for IntoIter<T> {}
-impl<T: core::panic::RefUnwindSafe> core::panic::RefUnwindSafe for IntoIter<T> {}
+impl<T: core::panic::UnwindSafe, A: Allocator + core::panic::UnwindSafe> core::panic::UnwindSafe for Vec<T, A> {}
+impl<T: core::panic::RefUnwindSafe, A: Allocator + core::panic::RefUnwindSafe> core::panic::RefUnwindSafe for Vec<T, A> {}
+impl<T: core::panic::UnwindSafe, A: Allocator + core::panic::UnwindSafe> core::panic::UnwindSafe for IntoIter<T, A> {}
+impl<T: core::panic::RefUnwindSafe, A: Allocator + core::panic::RefUnwindSafe> core::panic::RefUnwindSafe for IntoIter<T, A> {}
 
-impl<T> AsMut<[T]> for Vec<T> {fn as_mut(&mut self)->&mut [T]{self.as_mut_slice()}}
-impl<T:core::fmt::Debug> core::fmt::Debug for Drain<'_,T>{
+impl<T, A: Allocator> AsMut<[T]> for Vec<T, A> {fn as_mut(&mut self)->&mut [T]{self.as_mut_slice()}}
+impl<T:core::fmt::Debug, A: Allocator> core::fmt::Debug for Drain<'_,T, A>{
  fn fmt(&self,f:&mut core::fmt::Formatter<'_>)->core::fmt::Result{f.debug_tuple("Drain").field(&self.as_slice()).finish()}
 }

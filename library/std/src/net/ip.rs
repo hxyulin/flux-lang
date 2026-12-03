@@ -1,9 +1,10 @@
 //! TCP and UDP sockets backed by the native IPv4 and IPv6 interfaces.
-use super::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, native};
+use super::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, native};
 use super::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use crate::fs::File;
 use crate::io::{Error, ErrorKind, Read, Result, Write};
 use crate::os::fd::AsRawFd;
+use crate::time::Duration;
 
 const AF_INET: i32 = 2;
 #[cfg(target_os = "macos")]
@@ -12,6 +13,52 @@ const AF_INET6: i32 = 30;
 const AF_INET6: i32 = 10;
 const STREAM: i32 = 1;
 const DATAGRAM: i32 = 2;
+const IPPROTO_IP: i32 = 0;
+const IPPROTO_TCP: i32 = 6;
+const IPPROTO_IPV6: i32 = 41;
+const TCP_NODELAY: i32 = 1;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const TCP_QUICKACK: i32 = 12;
+#[cfg(target_os = "macos")]
+const IP_TTL: i32 = 4;
+#[cfg(target_os = "linux")]
+const IP_TTL: i32 = 2;
+#[cfg(target_os = "macos")]
+const SO_BROADCAST: i32 = 0x20;
+#[cfg(target_os = "linux")]
+const SO_BROADCAST: i32 = 6;
+#[cfg(target_os = "macos")]
+const IP_MULTICAST_TTL: i32 = 10;
+#[cfg(target_os = "linux")]
+const IP_MULTICAST_TTL: i32 = 33;
+#[cfg(target_os = "macos")]
+const IP_MULTICAST_LOOP: i32 = 11;
+#[cfg(target_os = "linux")]
+const IP_MULTICAST_LOOP: i32 = 34;
+#[cfg(target_os = "macos")]
+const IP_ADD_MEMBERSHIP: i32 = 12;
+#[cfg(target_os = "linux")]
+const IP_ADD_MEMBERSHIP: i32 = 35;
+#[cfg(target_os = "macos")]
+const IP_DROP_MEMBERSHIP: i32 = 13;
+#[cfg(target_os = "linux")]
+const IP_DROP_MEMBERSHIP: i32 = 36;
+#[cfg(target_os = "macos")]
+const IPV6_MULTICAST_LOOP: i32 = 11;
+#[cfg(target_os = "linux")]
+const IPV6_MULTICAST_LOOP: i32 = 19;
+#[cfg(target_os = "macos")]
+const IPV6_JOIN_GROUP: i32 = 12;
+#[cfg(target_os = "linux")]
+const IPV6_JOIN_GROUP: i32 = 20;
+#[cfg(target_os = "macos")]
+const IPV6_LEAVE_GROUP: i32 = 13;
+#[cfg(target_os = "linux")]
+const IPV6_LEAVE_GROUP: i32 = 21;
+#[cfg(target_os = "macos")]
+const IPV6_ONLY: i32 = 27;
+#[cfg(target_os = "linux")]
+const IPV6_ONLY: i32 = 26;
 const INET_LEN: usize = 16;
 const INET6_LEN: usize = 28;
 
@@ -155,6 +202,16 @@ macro_rules! ip_socket {
             pub fn set_nonblocking(&self, nonblocking: bool) -> Result<()> {
                 native::set_nonblocking(self.as_raw_fd(), nonblocking)
             }
+
+            /// Sets the IP time-to-live value.
+            pub fn set_ttl(&self, ttl: u32) -> Result<()> {
+                native::set_int_option(self.as_raw_fd(), IPPROTO_IP, IP_TTL, ttl as i32)
+            }
+
+            /// Returns the IP time-to-live value.
+            pub fn ttl(&self) -> Result<u32> {
+                Ok(native::get_int_option(self.as_raw_fd(), IPPROTO_IP, IP_TTL)? as u32)
+            }
         }
         impl core::fmt::Debug for $name {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -189,7 +246,62 @@ impl TcpListener {
             unsafe { native::accept_file(self.as_raw_fd(), address.0.as_mut_ptr(), &mut len) }?;
         Ok((TcpStream { file }, address.decode(len)?))
     }
+
+    /// Accepts successive connections on this listener.
+    pub fn incoming(&self) -> Incoming<'_> {
+        Incoming { listener: self }
+    }
+
+    #[deprecated(since = "1.16.0", note = "this option can only be set before the socket is bound")]
+    pub fn set_only_v6(&self, only_v6: bool) -> Result<()> {
+        native::set_int_option(self.as_raw_fd(), IPPROTO_IPV6, IPV6_ONLY, only_v6 as i32)
+    }
+
+    #[deprecated(since = "1.16.0", note = "this option can only be set before the socket is bound")]
+    pub fn only_v6(&self) -> Result<bool> {
+        Ok(native::get_int_option(self.as_raw_fd(), IPPROTO_IPV6, IPV6_ONLY)? != 0)
+    }
 }
+
+/// An iterator over future connections accepted by a TCP listener.
+#[derive(Debug)]
+pub struct Incoming<'a> {
+    listener: &'a TcpListener,
+}
+
+impl Iterator for Incoming<'_> {
+    type Item = Result<TcpStream>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(self.listener.accept().map(|(stream, _)| stream))
+    }
+}
+
+impl core::iter::FusedIterator for Incoming<'_> {}
+
+macro_rules! socket_timeouts {
+    ($socket:ident) => {
+        impl $socket {
+            pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+                native::set_timeout(self.as_raw_fd(), native::RECEIVE_TIMEOUT, timeout)
+            }
+
+            pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+                native::set_timeout(self.as_raw_fd(), native::SEND_TIMEOUT, timeout)
+            }
+
+            pub fn read_timeout(&self) -> Result<Option<Duration>> {
+                native::timeout(self.as_raw_fd(), native::RECEIVE_TIMEOUT)
+            }
+
+            pub fn write_timeout(&self) -> Result<Option<Duration>> {
+                native::timeout(self.as_raw_fd(), native::SEND_TIMEOUT)
+            }
+        }
+    };
+}
+socket_timeouts!(TcpStream);
+socket_timeouts!(UdpSocket);
 
 impl TcpStream {
     /// Connects to the first resolved address that accepts the connection.
@@ -202,35 +314,61 @@ impl TcpStream {
         })
     }
 
+    /// Connects to a socket address within the supplied duration.
+    pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(native::zero_timeout());
+        }
+        let (family, _, _) = Address::encode(*addr);
+        let file = native::socket_file(family, STREAM)?;
+        let fd = file.as_raw_fd();
+        native::set_nonblocking(fd, true)?;
+        let connected = connect(fd, *addr);
+        native::set_nonblocking(fd, false)?;
+        match connected {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(native::IN_PROGRESS) => {
+                native::wait_for_connect(fd, timeout)?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Self { file })
+    }
+
     /// Returns the connected peer's address.
     pub fn peer_addr(&self) -> Result<SocketAddr> {
         socket_addr(self.as_raw_fd(), true)
     }
 
-    /// Reads and clears the socket's pending error.
-    pub fn take_error(&self) -> Result<Option<Error>> {
-        #[cfg(target_os = "macos")]
-        let (level, option) = (0xffff, 0x1007);
-        #[cfg(target_os = "linux")]
-        let (level, option) = (1, 4);
-        let mut code = 0i32;
-        let mut len = core::mem::size_of::<i32>() as u32;
-        // SAFETY: SO_ERROR writes a native int into code. Both outputs and the socket are live.
-        native::status(unsafe {
-            native::getsockopt(
-                self.as_raw_fd(),
-                level,
-                option,
-                (&mut code as *mut i32).cast(),
-                &mut len,
-            )
-        })?;
-        Ok((code != 0).then(|| Error::from_raw_os_error(code)))
+    /// Shuts down the requested halves of the connection.
+    pub fn shutdown(&self, how: Shutdown) -> Result<()> {
+        native::shutdown_socket(self.as_raw_fd(), how)
+    }
+
+    /// Sets whether TCP sends small writes without waiting to coalesce them.
+    pub fn set_nodelay(&self, nodelay: bool) -> Result<()> {
+        native::set_int_option(self.as_raw_fd(), IPPROTO_TCP, TCP_NODELAY, nodelay as i32)
+    }
+
+    /// Returns the TCP_NODELAY setting.
+    pub fn nodelay(&self) -> Result<bool> {
+        Ok(native::get_int_option(self.as_raw_fd(), IPPROTO_TCP, TCP_NODELAY)? != 0)
     }
 
     /// Reads bytes without advancing the receive queue.
     pub fn peek(&self, buf: &mut [u8]) -> Result<usize> {
         receive(self.as_raw_fd(), buf, native::PEEK)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl crate::os::linux::net::TcpStreamExt for TcpStream {
+    fn set_quickack(&self, quickack: bool) -> Result<()> {
+        native::set_int_option(self.as_raw_fd(), IPPROTO_TCP, TCP_QUICKACK, quickack as i32)
+    }
+
+    fn quickack(&self) -> Result<bool> {
+        Ok(native::get_int_option(self.as_raw_fd(), IPPROTO_TCP, TCP_QUICKACK)? != 0)
     }
 }
 
@@ -261,7 +399,97 @@ impl Write for TcpStream {
     }
 }
 
+fn set_ipv4_multicast_option(fd: i32, option: i32, value: u8) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    return native::set_option(fd, IPPROTO_IP, option, &[value]);
+    #[cfg(target_os = "linux")]
+    return native::set_int_option(fd, IPPROTO_IP, option, value as i32);
+}
+
+fn ipv4_multicast_option(fd: i32, option: i32) -> Result<u32> {
+    #[cfg(target_os = "macos")]
+    let value = native::get_option::<1>(fd, IPPROTO_IP, option)?[0] as u32;
+    #[cfg(target_os = "linux")]
+    let value = native::get_int_option(fd, IPPROTO_IP, option)? as u32;
+    Ok(value)
+}
+
 impl UdpSocket {
+    /// Allows the socket to send broadcast datagrams.
+    pub fn set_broadcast(&self, broadcast: bool) -> Result<()> {
+        native::set_int_option(self.as_raw_fd(), native::SOL_SOCKET, SO_BROADCAST, broadcast as i32)
+    }
+
+    /// Returns whether broadcast datagrams may be sent.
+    pub fn broadcast(&self) -> Result<bool> {
+        Ok(native::get_int_option(self.as_raw_fd(), native::SOL_SOCKET, SO_BROADCAST)? != 0)
+    }
+
+    /// Sets whether IPv4 multicast datagrams are delivered to local listeners.
+    pub fn set_multicast_loop_v4(&self, enabled: bool) -> Result<()> {
+        set_ipv4_multicast_option(self.as_raw_fd(), IP_MULTICAST_LOOP, enabled as u8)
+    }
+
+    /// Returns whether IPv4 multicast datagrams are delivered locally.
+    pub fn multicast_loop_v4(&self) -> Result<bool> {
+        Ok(ipv4_multicast_option(self.as_raw_fd(), IP_MULTICAST_LOOP)? != 0)
+    }
+
+    /// Sets the IPv4 multicast time-to-live value.
+    pub fn set_multicast_ttl_v4(&self, ttl: u32) -> Result<()> {
+        let ttl = u8::try_from(ttl).map_err(|_| Error::from(ErrorKind::InvalidInput))?;
+        set_ipv4_multicast_option(self.as_raw_fd(), IP_MULTICAST_TTL, ttl)
+    }
+
+    /// Returns the IPv4 multicast time-to-live value.
+    pub fn multicast_ttl_v4(&self) -> Result<u32> {
+        ipv4_multicast_option(self.as_raw_fd(), IP_MULTICAST_TTL)
+    }
+
+    /// Sets whether IPv6 multicast datagrams are delivered to local listeners.
+    pub fn set_multicast_loop_v6(&self, enabled: bool) -> Result<()> {
+        native::set_int_option(self.as_raw_fd(), IPPROTO_IPV6, IPV6_MULTICAST_LOOP, enabled as i32)
+    }
+
+    /// Returns whether IPv6 multicast datagrams are delivered locally.
+    pub fn multicast_loop_v6(&self) -> Result<bool> {
+        Ok(native::get_int_option(self.as_raw_fd(), IPPROTO_IPV6, IPV6_MULTICAST_LOOP)? != 0)
+    }
+
+    /// Joins the IPv4 multicast group on the selected interface.
+    pub fn join_multicast_v4(&self, group: &Ipv4Addr, interface: &Ipv4Addr) -> Result<()> {
+        self.multicast_v4_membership(IP_ADD_MEMBERSHIP, group, interface)
+    }
+
+    /// Leaves the IPv4 multicast group on the selected interface.
+    pub fn leave_multicast_v4(&self, group: &Ipv4Addr, interface: &Ipv4Addr) -> Result<()> {
+        self.multicast_v4_membership(IP_DROP_MEMBERSHIP, group, interface)
+    }
+
+    fn multicast_v4_membership(&self, option: i32, group: &Ipv4Addr, interface: &Ipv4Addr) -> Result<()> {
+        let mut request = [0; 8];
+        request[..4].copy_from_slice(&group.octets());
+        request[4..].copy_from_slice(&interface.octets());
+        native::set_option(self.as_raw_fd(), IPPROTO_IP, option, &request)
+    }
+
+    /// Joins the IPv6 multicast group on the selected interface index.
+    pub fn join_multicast_v6(&self, group: &Ipv6Addr, interface: u32) -> Result<()> {
+        self.multicast_v6_membership(IPV6_JOIN_GROUP, group, interface)
+    }
+
+    /// Leaves the IPv6 multicast group on the selected interface index.
+    pub fn leave_multicast_v6(&self, group: &Ipv6Addr, interface: u32) -> Result<()> {
+        self.multicast_v6_membership(IPV6_LEAVE_GROUP, group, interface)
+    }
+
+    fn multicast_v6_membership(&self, option: i32, group: &Ipv6Addr, interface: u32) -> Result<()> {
+        let mut request = [0; 20];
+        request[..16].copy_from_slice(&group.octets());
+        request[16..].copy_from_slice(&interface.to_ne_bytes());
+        native::set_option(self.as_raw_fd(), IPPROTO_IPV6, option, &request)
+    }
+
     /// Binds a UDP socket to the first address that succeeds.
     pub fn bind<A: ToSocketAddrs>(addresses: A) -> Result<Self> {
         try_addresses(addresses, |addr| {

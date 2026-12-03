@@ -140,18 +140,19 @@ fn family_contract(
         walker.add_projection_bounds(generics);
     }
     walker.add_projection_bounds(generics);
-    walker.self_projection_owner = match owner {
-        flux_hir::Owner::Trait(id) => Some((
-            id,
-            (0..owner_names.len() as u32).map(Region::Param).collect(),
-        )),
-        flux_hir::Owner::Impl(id) => sigs.impl_traits.get(id).and_then(|tr| {
-            sigs.regions
-                .impls
-                .get(id)
-                .map(|r| (tr.trait_, r.trait_lifetimes.clone()))
-        }),
-    };
+    match owner {
+        flux_hir::Owner::Trait(id) => {
+            walker.self_projection_owner = Some((
+                id,
+                (0..owner_names.len() as u32).map(Region::Param).collect(),
+            ));
+        }
+        flux_hir::Owner::Impl(id) => {
+            if let (Some(&tr), Some(r)) = (sigs.impl_traits.get(id), sigs.regions.impls.get(id)) {
+                walker.set_impl_projection_owner(tr, &r.trait_lifetimes, &r.trait_args);
+            }
+        }
+    }
     walker.elided = Elided::Missing(None);
     let mut outlives = Vec::new();
     for predicate in &generics.outlives {
@@ -172,6 +173,17 @@ fn family_contract(
             errors,
         );
         if has_projection_outlives_inputs(items, ty) {
+            if r != Region::Erased
+                && let TyKind::Alias(alias) = ty.kind()
+            {
+                let before = walker.errors.len();
+                let row = walker.regions(&predicate.ty, ty);
+                if walker.errors.len() == before
+                    && projection_guarantees_outlives(items, sigs, alias, &row, r)
+                {
+                    continue;
+                }
+            }
             errors.push((
                 predicate.ty_range,
                 "associated family projection outlives subjects are not supported yet".into(),
@@ -232,10 +244,12 @@ fn family_contract(
                     )
                 })
                 .collect();
+            let associated_inputs = associated_binding_inputs(&mut walker, args);
             walker.late_names = outer;
             (
                 *bound,
                 TraitRefRegions {
+                    associated_inputs,
                     bound: written.bound_lifetimes.len() as u32,
                     lifetimes: lifetimes.into(),
                     args: rows,
@@ -291,8 +305,24 @@ fn family_contract(
     }
 }
 
-/// Reconstruct an ordinary associated output without using its saved region rows.
-pub(super) fn ordinary_associated_contract(
+fn associated_binding_inputs(
+    walker: &mut Walker<'_>,
+    args: Option<&flux_hir::GenericArgs>,
+) -> Box<[Box<[Region]>]> {
+    let bindings = args.map_or(&[][..], |args| &args.bindings);
+    if bindings.iter().all(|binding| {
+        binding.args.as_ref().is_none_or(|args| args.lifetimes.is_empty())
+    }) {
+        return Box::default();
+    }
+    bindings.iter().map(|binding| {
+        binding.args.as_ref().into_iter().flat_map(|args| &args.lifetimes)
+            .map(|&lifetime| walker.named(lifetime)).collect()
+    }).collect()
+}
+
+/// Reconstruct an associated output with type-only parameters.
+pub(super) fn associated_output_contract(
     items: &ItemTree,
     sigs: &Signatures,
     owner: flux_hir::TraitId,
@@ -309,18 +339,19 @@ pub(super) fn ordinary_associated_contract(
         .map(|(_, schema)| schema)?;
     if schema.owner_params != 1 + data.generics.params.len() as u32
         || schema.lifetimes != 0
-        || !schema.params.is_empty()
-        || !schema.predicates.is_empty()
+        || schema.params.len() != family.generics.params.len()
+        || schema.params.iter().any(Option::is_some)
         || !schema.projections.is_empty()
     {
         return None;
     }
 
     if !family.generics.lifetimes.is_empty()
-        || !family.generics.params.is_empty()
-        || !family.generics.predicates.is_empty()
+        || family.generics.params.iter().any(|param| param.is_const() || param.default.is_some())
         || !family.generics.outlives.is_empty()
-        || !family.generics.type_outlives.is_empty()
+        || family.generics.type_outlives.iter().any(|bound| {
+            !matches!(&bound.ty, TypeRef::Path(path) if path.as_name() == Some(kw::SelfUpper))
+        })
     {
         return None;
     }
@@ -330,21 +361,48 @@ pub(super) fn ordinary_associated_contract(
     let predicate = flux_solve::traits::trait_self_predicate(items, owner);
     let bounds =
         flux_solve::traits::owner_predicates(items, sigs, Some(flux_hir::Owner::Trait(owner)));
+    let unsized_params = flux_solve::unsized_params(
+        items,
+        Some(flux_hir::Owner::Trait(owner)),
+        &family.generics,
+    );
     let scope = TypeScope {
         self_ty: Some(self_ty),
         generics: &names,
         bounds: &bounds,
+        unsized_params: &unsized_params,
         defaults: Some(&sigs.trait_defaults),
         struct_fields: Some(&sigs.structs),
         ..TypeScope::default()
     };
-    let alias = Ty::alias(flux_solve::traits::alias_of(
+    let mut errors = Vec::new();
+    let prerequisites =
+        crate::resolve_predicates(items, sigs, data.loc.module, &family.generics, scope, &mut errors);
+    if prerequisites.predicates.as_slice() != schema.predicates.as_ref()
+        || !prerequisites.projections.is_empty()
+    {
+        return None;
+    }
+    let environment = flux_solve::traits::elaborate(
+        sigs,
+        &bounds.iter().chain(&prerequisites.predicates).copied().collect::<Vec<_>>(),
+    );
+    let scope = TypeScope {
+        bounds: &environment,
+        in_associated_output_bound: true,
+        ..scope
+    };
+    let mut alias = flux_solve::traits::alias_of(
         items,
         predicate.trait_ref,
         self_ty,
         name,
-    ));
-    let mut errors = Vec::new();
+    );
+    let family_args: Vec<_> = family.generics.params.iter().enumerate().map(|(index, param)| {
+        Ty::param(schema.owner_params + index as u32, param.name)
+    }).collect();
+    alias.family_args = Ty::list(&family_args);
+    let alias = Ty::alias(alias);
     let mut traits = Vec::new();
     let mut projections = Vec::new();
     for bound in &family.bounds {
@@ -364,7 +422,7 @@ pub(super) fn ordinary_associated_contract(
                 .map(|(binding, projection)| (binding, args, projection, index)),
         );
     }
-    let contract = family_contract(
+    let mut contract = family_contract(
         items,
         sigs,
         data.loc.module,
@@ -377,9 +435,10 @@ pub(super) fn ordinary_associated_contract(
         &family.lifetime_bounds,
         &traits,
         &projections,
-        None,
+        Some(schema),
         &mut errors,
     );
+    add_implicit_family_sized(items, sigs, family, &mut contract);
     errors.is_empty().then(|| {
         (
             contract,
@@ -387,6 +446,24 @@ pub(super) fn ordinary_associated_contract(
             projections.into_iter().map(|(_, _, p, _)| p).collect(),
         )
     })
+}
+
+fn add_implicit_family_sized(
+    items: &ItemTree,
+    sigs: &Signatures,
+    family: &flux_hir::TraitType,
+    contract: &mut FamilyRegions,
+) {
+    if let Some(sized) = sigs.builtins.sized
+        && !family.maybe_unsized
+        && (!family.generics.lifetimes.is_empty() || !family.generics.params.is_empty())
+        && !contract.output_traits.iter().any(|(bound, _)| bound.trait_ == sized)
+    {
+        let bound = crate::TraitRef { trait_: sized, name: items.traits[sized].name, args: &[] };
+        let mut traits = std::mem::take(&mut contract.output_traits).into_vec();
+        traits.push((bound, TraitRefRegions::default()));
+        contract.output_traits = traits.into();
+    }
 }
 
 fn resolve_trait_families(
@@ -410,18 +487,7 @@ fn resolve_trait_families(
                 bindings.zip(implied).map(|((binding,args,index),projection)|(binding,args,projection,index)).collect()
             } else { Vec::new() };
             let mut contract = family_contract(items,sigs,data.loc.module,flux_hir::Owner::Trait(id),owner_names,&family.generics,Ty::param(0,kw::SelfUpper),None,None,&family.lifetime_bounds,&output,&projections,schema,&mut list);
-            // Generic associated outputs are Sized unless explicitly relaxed.
-            if let Some(sized) = sigs.builtins.sized
-                && !family.maybe_unsized
-                && (!family.generics.lifetimes.is_empty() || !family.generics.params.is_empty())
-            {
-                let mut bounds = contract.output_traits.into_vec();
-                let bound = crate::TraitRef { trait_: sized, name: items.traits[sized].name, args: &[] };
-                if !bounds.iter().any(|(existing, _)| *existing == bound) {
-                    bounds.push((bound, TraitRefRegions::default()));
-                }
-                contract.output_traits = bounds.into();
-            }
+            add_implicit_family_sized(items, sigs, family, &mut contract);
             (family.name, contract)
         }).collect();
         sigs.regions.traits.get_mut(id).unwrap().families = families;
@@ -815,9 +881,20 @@ pub(crate) fn resolve_regions(
             items,
             t.loc.module,
             &t.generics,
-            t.supertraits.iter(),
+            std::iter::empty(),
             items.is_core(t.loc.module),
             !t.generics.lifetimes.is_empty() || method_checked_projection_arguments(t),
+            &mut list,
+        );
+        // Direct supertraits have occurrence rows even when their owner
+        // declares no lifetime parameters or methods.
+        check_bounds(
+            items,
+            t.loc.module,
+            &Generics::default(),
+            t.supertraits.iter(),
+            items.is_core(t.loc.module),
+            true,
             &mut list,
         );
         for ty in &t.types {
@@ -885,12 +962,14 @@ pub(crate) fn resolve_regions(
         let Some(&ty) = sigs.consts.get(id) else {
             continue;
         };
+        let impl_regions = konst
+            .owner
+            .and_then(flux_hir::Owner::as_impl)
+            .and_then(|imp| sigs.regions.impls.get(imp));
         let names: Vec<Option<Symbol>> = match konst.owner {
-            Some(flux_hir::Owner::Impl(imp)) => sigs
-                .regions
-                .impls
-                .get(imp)
-                .map_or(Vec::new(), |r| r.names.iter().map(|n| n.name).collect()),
+            Some(flux_hir::Owner::Impl(_)) => {
+                impl_regions.map_or(Vec::new(), |r| r.names.iter().map(|n| n.name).collect())
+            }
             Some(flux_hir::Owner::Trait(owner)) => sigs
                 .regions
                 .traits
@@ -899,7 +978,9 @@ pub(crate) fn resolve_regions(
             _ => Vec::new(),
         };
         let mut walker = Walker::new(items, konst.loc.module, names);
+        walker.scope.defaults = Some(&sigs.trait_defaults);
         walker.elided = Elided::Is(Region::Static);
+        walker.self_regions = impl_regions.map(|regions| regions.self_ty.as_ref());
         let regions = walker.regions(&konst.ty, ty);
         push(
             &mut errors,
@@ -911,7 +992,7 @@ pub(crate) fn resolve_regions(
     // Type aliases: their own errors.
     for (id, alias) in items.type_aliases.iter().skip(from.type_aliases as usize) {
         let mut list = Vec::new();
-        alias_regions(items, id, &mut list);
+        alias_regions(items, id, Some(&sigs.trait_defaults), &mut list);
         push(&mut errors, alias.loc.file, list);
     }
     reported.extend(
@@ -943,6 +1024,7 @@ fn structs(
         walker.self_regions = Some(&identity);
         walker.scope = TypeScope {
             generics: &generics,
+            defaults: Some(&sigs.trait_defaults),
             signature_of: Some("structs"),
             ..TypeScope::default()
         };
@@ -973,6 +1055,27 @@ fn structs(
             sigs.struct_projections.get(id).map_or(&[][..], |p| p),
             &mut list,
         );
+        let fixed = fixed_family_equalities(
+            &s.generics,
+            sigs.struct_projections
+                .get(id)
+                .map_or(&[][..], |projections| projections),
+            &bound_traits,
+        );
+        if !fixed.is_empty() {
+            let assumptions = fixed_family_outlives(&s.generics, &names);
+            for ((field, &ty), row) in crate::all_fields(s)
+                .zip(sigs.structs[id].iter())
+                .zip(&fields)
+            {
+                if !fixed_family_occurrences(items, ty, row, &fixed, &assumptions) {
+                    list.push((
+                        field.range,
+                        "associated family arguments do not match the equality bound".into(),
+                    ));
+                }
+            }
+        }
         dedup(&mut list);
         errors.extend(list.into_iter().map(|(r, m)| (s.loc.file, r, m)));
         let count = s.generics.lifetimes.len() + s.generics.params.len();
@@ -1042,23 +1145,42 @@ fn structs_selected(
         if fields == old {
             continue;
         }
-        let names = s.generics.lifetimes.iter().map(|l| Some(l.name)).collect();
+        let names: Vec<_> = s.generics.lifetimes.iter().map(|l| Some(l.name)).collect();
         let identity: Vec<_> = (0..s.generics.lifetimes.len() as u32)
             .map(Region::Param)
             .collect();
         let generics: Vec<_> = s.generics.params.iter().map(|p| p.name).collect();
         let consts = crate::generic_consts(items, s.loc.module, None, &s.generics);
         let bounds = sigs.struct_predicates.get(id).map_or(&[][..], |p| p);
-        let mut walker = Walker::new(items, s.loc.module, names);
-        walker.signatures = Some(sigs);
-        walker.self_regions = Some(&identity);
-        walker.scope = TypeScope {
+        let unsized_params = flux_solve::unsized_params(items, None, &s.generics);
+        let scope = TypeScope {
             self_ty: Some(Ty::adt(id, s.name, &crate::params_of(&s.generics, 0))),
             generics: &generics,
             consts: &consts,
             bounds,
+            unsized_params: &unsized_params,
             ..TypeScope::default()
         };
+        // Field selections can use explicit header bounds. Inferring these
+        // assumptions from the fields would let a projection justify itself.
+        let mut outlives = Vec::new();
+        bounds_outlives(
+            items,
+            sigs,
+            s.loc.module,
+            &s.generics,
+            &names,
+            scope,
+            Some(&identity),
+            &mut outlives,
+            None,
+            &mut Vec::new(),
+        );
+        let mut walker = Walker::new(items, s.loc.module, names);
+        walker.signatures = Some(sigs);
+        walker.self_regions = Some(&identity);
+        walker.scope = scope;
+        walker.caller_outlives = &outlives;
         walker.elided = Elided::Missing(None);
         let rows = crate::all_fields(s)
             .zip(fields)
@@ -1217,6 +1339,7 @@ fn impls(items: &ItemTree, sigs: &mut Signatures, from: flux_hir::ItemCounts, er
         let mut walker = Walker::new(items, imp.module, names);
         walker.scope = TypeScope {
             generics: &generics,
+            defaults: Some(&sigs.trait_defaults),
             signature_of: Some("implementations"),
             ..TypeScope::default()
         };
@@ -1224,7 +1347,10 @@ fn impls(items: &ItemTree, sigs: &mut Signatures, from: flux_hir::ItemCounts, er
         walker.elided = Elided::Fresh;
         walker.in_impl_header = true;
         walker.selections = Some(Vec::new());
+        walker.expand_alias_selections = true;
         let self_regions = walker.regions(&imp.self_ty, self_ty);
+        walker.self_regions = Some(&self_regions);
+        walker.scope.self_ty = Some(self_ty);
         let mut header_selections = vec![walker.selections.take().unwrap().into_boxed_slice()];
         let trait_ref = sigs.impl_traits.get(id).copied();
         let mut trait_args: Vec<Box<[Region]>> = Vec::new();
@@ -1243,21 +1369,34 @@ fn impls(items: &ItemTree, sigs: &mut Signatures, from: flux_hir::ItemCounts, er
                     .filter(|w| !w.parenthesized)
                     .and_then(|w| w.types.get(i))
                 {
+                    Some(TypeRef::Path(path)) if path.as_name() == Some(kw::SelfUpper) => {
+                        walker.selections = Some(header_selections[0].to_vec());
+                        self_regions.clone()
+                    }
                     Some(t) => walker.regions(t, arg),
                     None if arg == self_ty && trait_default_self(items, trait_ref.trait_, i) => {
                         walker.selections = Some(header_selections[0].to_vec());
                         self_regions.clone()
                     }
-                    None => {
-                        if slots(items, arg) != 0 {
-                            walker.errors.push((
-                                bound.range,
-                                "lifetimes in default trait type arguments are not supported yet"
-                                    .to_owned(),
-                            ));
-                        }
+                    None if slots(items, arg) != 0 => {
+                        walker.errors.push((
+                            bound.range,
+                            "lifetimes in default trait type arguments are not supported yet"
+                                .to_owned(),
+                        ));
                         vec![Region::Erased; slots(items, arg)].into()
                     }
+                    None if arg.has_aliases() => impl_trait_default_regions(
+                        &mut walker,
+                        sigs,
+                        trait_ref,
+                        i,
+                        (self_ty, &self_regions),
+                        &trait_lifetimes,
+                        &trait_args,
+                    )
+                    .unwrap_or_default(),
+                    None => Box::default(),
                 };
                 trait_args.push(regions);
                 header_selections.push(walker.selections.take().unwrap().into_boxed_slice());
@@ -1271,10 +1410,10 @@ fn impls(items: &ItemTree, sigs: &mut Signatures, from: flux_hir::ItemCounts, er
                 .map(|&range| LifetimeName { name: None, range }),
         );
         walker.names = all_names.iter().map(|n| n.name).collect();
-        walker.self_regions = Some(&self_regions);
-        walker.scope.self_ty = Some(self_ty);
         walker.scope.self_impl = Some(id);
-        walker.self_projection_owner = trait_ref.map(|tr| (tr.trait_, trait_lifetimes.clone()));
+        if let Some(tr) = trait_ref {
+            walker.set_impl_projection_owner(tr, &trait_lifetimes, &trait_args);
+        }
         walker.elided = Elided::Missing(None);
         walker.in_impl_header = false;
         let mut type_selections = Vec::new();
@@ -1293,6 +1432,7 @@ fn impls(items: &ItemTree, sigs: &mut Signatures, from: flux_hir::ItemCounts, er
                 (t.name, regions)
             })
             .collect();
+        walker.expand_alias_selections = false;
         let mut list = std::mem::take(&mut walker.errors);
         // rustc's E0207: an associated type may name only lifetimes the
         // header or the bounds' associated types decide.
@@ -1418,6 +1558,68 @@ fn impls(items: &ItemTree, sigs: &mut Signatures, from: flux_hir::ItemCounts, er
     }
 }
 
+/// Rebuild a trait default's occurrence in the impl header. Its projection
+/// selections can be needed even when the selected type has no region slots.
+fn impl_trait_default_regions(
+    walker: &mut Walker<'_>,
+    sigs: &Signatures,
+    trait_ref: crate::TraitRef,
+    index: usize,
+    (self_ty, self_regions): (Ty, &[Region]),
+    lifetimes: &[Region],
+    trait_args: &[Box<[Region]>],
+) -> Option<Box<[Region]>> {
+    let items = walker.items;
+    let trait_ = trait_ref.trait_;
+    let def = &items.traits[trait_];
+    let param = def.generics.params.get(index)?;
+    let (written, _) = param.default.as_ref()?;
+    let generic = sigs.trait_defaults.get(trait_)?.get(index).copied()??;
+    if param.is_const() || generic.has_error() {
+        return None;
+    }
+    let actual: Vec<_> = std::iter::once(self_ty)
+        .chain(trait_ref.args[..index].iter().copied())
+        .collect();
+    if generic.subst(&actual) != trait_ref.args[index] {
+        return None;
+    }
+    let owner = Some(flux_hir::Owner::Trait(trait_));
+    let own = Generics::default();
+    let generics = crate::generic_names(items, owner, &own);
+    let consts = crate::generic_consts(items, def.loc.module, owner, &own);
+    let scope = TypeScope {
+        generics: &generics,
+        consts: &consts,
+        self_ty: Some(Ty::param(0, kw::SelfUpper)),
+        defaults: Some(&sigs.trait_defaults),
+        bounds: sigs.trait_predicates.get(trait_).map_or(&[], |p| p),
+        ..TypeScope::default()
+    };
+    let (table, selections) = written_default_regions(
+        items,
+        def.loc.module,
+        &def.generics,
+        written,
+        generic,
+        scope,
+        &mut walker.errors,
+    );
+    let rows: Vec<_> = std::iter::once(self_regions)
+        .chain(trait_args.iter().map(Box::as_ref))
+        .collect();
+    Some(
+        walker
+            .instantiate_default_regions(
+                (generic, table, selections),
+                lifetimes,
+                &rows,
+                Some(&actual),
+            )
+            .into(),
+    )
+}
+
 /// A bound may refer to a projection whose impl is declared later in the
 /// crate. Check the header once all impl occurrence rows are available.
 fn check_impl_header_wf(
@@ -1446,6 +1648,7 @@ fn check_impl_header_wf(
         );
         if let (Some(&trait_ref), Some(bound)) = (sigs.impl_traits.get(id), &imp.trait_ref) {
             let regions = TraitRefRegions {
+                associated_inputs: Box::default(),
                 bound: 0,
                 lifetimes: block.trait_lifetimes.clone(),
                 args: block.trait_args.clone(),
@@ -1521,8 +1724,7 @@ fn inherited_self_regions(
         .map(Into::into)
 }
 
-/// Reconstruct the represented contract of a safe trait method with one
-/// owner lifetime, type-only locals and no associated/opaque signature types.
+/// Reconstruct a trait method's represented signature and lifetime contract.
 /// Admission compares this independent result with every stored table.
 pub(super) fn safe_method_contract(
     items: &ItemTree,
@@ -1552,6 +1754,7 @@ pub(super) fn safe_method_contract(
     };
     let scope = TypeScope {
         self_ty: Some(self_ty),
+        function: Some(id),
         generics: &names,
         consts: &consts,
         bounds: &owner_bounds,
@@ -1580,7 +1783,7 @@ pub(super) fn safe_method_contract(
         bounds: &environment,
         ..scope
     };
-    let signature = crate::FnSig {
+    let mut signature = crate::FnSig {
         params: function
             .params
             .iter()
@@ -1665,6 +1868,20 @@ pub(super) fn safe_method_contract(
     } else {
         Elided::Missing(None)
     };
+    let mut opaque_sigs = crate::opaque_sigs(items, function, scope, &mut errors);
+    let opaques = opaque_regions(id, function, sigs, &mut opaque_sigs, &mut walker);
+    if sigs.opaques.get(id).map_or(&[][..], |sigs| sigs) != opaque_sigs.as_ref() {
+        return None;
+    }
+    if !opaques.is_empty() {
+        signature.ret = signature.ret.map_opaques(&mut |opaque| {
+            let lifetimes = match opaques.get(opaque.index as usize) {
+                Some(regions) if opaque.function == id => regions.captures.len() as u32,
+                _ => opaque.lifetimes,
+            };
+            Ty::opaque(crate::OpaqueTy { lifetimes, ..opaque })
+        });
+    }
     walker.selections = capture_selections.then(Vec::new);
     let ret = walker.regions(&function.ret, signature.ret);
     if let Some(selections) = walker.selections.take() {
@@ -1684,6 +1901,7 @@ pub(super) fn safe_method_contract(
     errors.append(&mut walker.errors);
     let region_names: Vec<_> = all_names.iter().map(|name| name.name).collect();
     let mut outlives = trait_outlives_contract(items, sigs, owner)?.to_vec();
+    assume_trait_method_outlives(items, sigs, owner, &mut outlives);
     bounds_outlives(
         items,
         sigs,
@@ -1746,13 +1964,14 @@ pub(super) fn safe_method_contract(
         ret,
         selected_inputs: selected_inputs.into(),
         outlives: outlives.into(),
+        projection_bounds: Box::default(),
         has_bounds: !function.generics.outlives.is_empty()
             || !function.generics.type_outlives.is_empty(),
         callback_binder: CallbackBinder::Unclassified,
         bound_selfs,
         bound_traits,
         projections,
-        opaques: Box::default(),
+        opaques: opaques.into(),
     };
     regions.callback_binder = callback_binder(items, sigs, id, &regions);
     Some((signature, regions, bounds))
@@ -1841,12 +2060,12 @@ pub fn function_bound_projection_selections(
     if let Some(flux_hir::Owner::Impl(owner)) = data.owner {
         let rows = sigs.regions.impls.get(owner)?;
         walker.self_regions = Some(&rows.self_ty);
+        walker.self_selections = rows.header_selections.first().map_or(&[], |row| row);
         walker.self_types = &rows.types;
         walker.self_type_selections = &rows.type_selections;
-        walker.self_projection_owner = sigs
-            .impl_traits
-            .get(owner)
-            .map(|tr| (tr.trait_, rows.trait_lifetimes.clone()));
+        if let Some(&tr) = sigs.impl_traits.get(owner) {
+            walker.set_impl_projection_owner(tr, &rows.trait_lifetimes, &rows.trait_args);
+        }
     }
     if let Some(flux_hir::Owner::Trait(owner)) = data.owner {
         walker.self_projection_owner =
@@ -1870,6 +2089,7 @@ pub fn function_bound_projection_selections(
             }
             let single = Generics {
                 predicates: vec![written.clone()].into(),
+                outlives: group.outlives.clone(),
                 ..Generics::default()
             };
             let raw = crate::traits::resolve_predicates(
@@ -1981,10 +2201,12 @@ fn functions(
     from: flux_hir::ItemCounts,
     errors: &mut Errors,
 ) {
+    let mut trait_owner_outlives = rustc_hash::FxHashMap::default();
     for (id, function) in items.functions.iter().skip(from.functions as usize) {
         let mut owner_names: Vec<LifetimeName> = Vec::new();
         let mut owner_outlives: Vec<Outlives<Region>> = Vec::new();
         let mut self_regions: Option<Box<[Region]>> = None;
+        let mut self_selections = &[][..];
         let mut self_types: Box<[(Symbol, Box<[Region]>)]> = Box::default();
         let mut self_type_selections = &[][..];
         if let Some(flux_hir::Owner::Impl(imp)) = function.owner
@@ -1993,6 +2215,7 @@ fn functions(
             owner_names = r.names.to_vec();
             owner_outlives = r.outlives.to_vec();
             self_regions = Some(r.self_ty.clone());
+            self_selections = r.header_selections.first().map_or(&[], |row| row);
             self_types = r.types.clone();
             self_type_selections = &r.type_selections;
         }
@@ -2000,7 +2223,14 @@ fn functions(
             && let Some(r) = sigs.regions.traits.get(trait_)
         {
             owner_names = r.names.to_vec();
-            owner_outlives = r.outlives.to_vec();
+            owner_outlives = trait_owner_outlives
+                .entry(trait_)
+                .or_insert_with(|| {
+                    let mut outlives = r.outlives.to_vec();
+                    assume_trait_method_outlives(items, sigs, trait_, &mut outlives);
+                    outlives
+                })
+                .clone();
         }
         // Own associated definitions already have tables in this impl's
         // lifetime namespace. Inherited definitions must be mapped from the
@@ -2121,6 +2351,7 @@ fn functions(
         let resolved_bounds = flux_solve::traits::predicates_of(items, sigs, id);
         let mut walker = Walker::new(items, function.loc.module, names);
         walker.self_regions = self_regions.as_deref();
+        walker.self_selections = self_selections;
         walker.self_types = &self_types;
         walker.self_type_selections = self_type_selections;
         walker.unmapped_self_types = &unmapped_self_types;
@@ -2132,22 +2363,25 @@ fn functions(
             self_types: resolved_self_types,
             bounds: &resolved_bounds,
             generics: &generics,
+            defaults: Some(&sigs.trait_defaults),
             signature_of: Some("functions"),
             ..TypeScope::default()
         };
-        walker.self_projection_owner = match function.owner {
+        match function.owner {
             Some(flux_hir::Owner::Trait(owner)) => {
                 walker.add_trait_projection_bounds(owner);
-                Some((owner, (0..owner_count).map(Region::Param).collect()))
+                walker.self_projection_owner =
+                    Some((owner, (0..owner_count).map(Region::Param).collect()));
             }
-            Some(flux_hir::Owner::Impl(owner)) => sigs.impl_traits.get(owner).and_then(|tr| {
-                sigs.regions
-                    .impls
-                    .get(owner)
-                    .map(|r| (tr.trait_, r.trait_lifetimes.clone()))
-            }),
-            None => None,
-        };
+            Some(flux_hir::Owner::Impl(owner)) => {
+                if let (Some(&tr), Some(rows)) =
+                    (sigs.impl_traits.get(owner), sigs.regions.impls.get(owner))
+                {
+                    walker.set_impl_projection_owner(tr, &rows.trait_lifetimes, &rows.trait_args);
+                }
+            }
+            None => {}
+        }
         if let Some(flux_hir::Owner::Impl(owner)) = function.owner
             && let (Some(self_ty), Some(trait_), Some(bound)) = (
                 self_ty,
@@ -2229,9 +2463,10 @@ fn functions(
                 Elided::Missing(Some(elision_help(&per_param, named)))
             }
         };
-        let opaque_sigs = sigs.opaques.get(id).cloned().unwrap_or_default();
-        let opaques = opaque_regions(function, &opaque_sigs, &mut walker);
+        let mut opaque_sigs = sigs.opaques.get(id).cloned().unwrap_or_default();
+        let opaques = opaque_regions(id, function, sigs, &mut opaque_sigs, &mut walker);
         if !opaques.is_empty() {
+            sigs.opaques.insert(id, opaque_sigs);
             // Its opaque types' slots are what they capture.
             sig_ret = sig_ret.map_opaques(&mut |o| {
                 let lifetimes = match opaques.get(o.index as usize) {
@@ -2243,7 +2478,6 @@ fn functions(
             if let Some(sig) = sigs.fns.get_mut(id) {
                 sig.ret = sig_ret;
             }
-            walker.opaque_captures = opaques.iter().map(|o| o.captures.clone()).collect();
         }
         walker.selections = capture_selections.then(Vec::new);
         let ret = walker.regions(&function.ret, sig_ret);
@@ -2271,6 +2505,15 @@ fn functions(
             &mut list,
         );
         let mut outlives = owner_outlives;
+        let mut projection_bounds = Vec::new();
+        // Trait methods also require a comparison with the bounds on the
+        // trait declaration. Free functions and inherent methods need only
+        // the ordinary body and call checks.
+        let standalone = function.owner.is_none_or(|owner| {
+            owner
+                .as_impl()
+                .is_some_and(|id| items.impls[id].trait_.is_none())
+        });
         bounds_outlives(
             items,
             sigs,
@@ -2280,7 +2523,7 @@ fn functions(
             walker.scope,
             self_regions.as_deref(),
             &mut outlives,
-            None,
+            standalone.then_some(&mut projection_bounds),
             &mut list,
         );
         for (&ty, regions) in sig_params.iter().zip(params.iter()) {
@@ -2336,6 +2579,7 @@ fn functions(
             ret,
             selected_inputs: selected_inputs.into(),
             outlives: outlives.into(),
+            projection_bounds: projection_bounds.into(),
             has_bounds: !function.generics.outlives.is_empty()
                 || !function.generics.type_outlives.is_empty(),
             callback_binder: CallbackBinder::Unclassified,
@@ -2615,8 +2859,8 @@ pub(super) fn callback_type_lifetimes(ty: &TypeRef, out: &mut Vec<LifetimeRef>) 
     }
 }
 
-/// Anonymous constant bodies have no signature lifetime occurrence table.
-/// Do not silently certify predicates containing one as independent.
+/// Find lifetime arguments on constant paths. Anonymous constants are
+/// separate items and cannot name the enclosing signature's parameters.
 fn callback_const_lifetimes(c: &flux_hir::ArrayLen, out: &mut Vec<LifetimeRef>) -> bool {
     match &c.kind {
         flux_hir::ArrayLenKind::Path(p) => callback_path_lifetimes(p, out),
@@ -2624,8 +2868,9 @@ fn callback_const_lifetimes(c: &flux_hir::ArrayLen, out: &mut Vec<LifetimeRef>) 
         | flux_hir::ArrayLenKind::NegLit { .. }
         | flux_hir::ArrayLenKind::Const(_)
         | flux_hir::ArrayLenKind::Bool(_)
-        | flux_hir::ArrayLenKind::Char(_) => true,
-        flux_hir::ArrayLenKind::Anon(..) | flux_hir::ArrayLenKind::Error => false,
+        | flux_hir::ArrayLenKind::Char(_)
+        | flux_hir::ArrayLenKind::Anon(..) => true,
+        flux_hir::ArrayLenKind::Infer | flux_hir::ArrayLenKind::Error => false,
     }
 }
 
@@ -2835,6 +3080,10 @@ fn bound_regions_with_walker(
     walker: &mut Walker<'_>,
     output_elision: Option<Elided>,
 ) -> (Tables, Box<[TraitRefRegions]>, Tables) {
+    let output_region = match output_elision.as_ref() {
+        Some(Elided::Is(region)) => Some(*region),
+        _ => None,
+    };
     walker.elided = output_elision.unwrap_or(Elided::NotAllowed);
     let written = &generics.predicates;
     // Resolution omits invalid predicates. Their remaining projection rows
@@ -2862,10 +3111,18 @@ fn bound_regions_with_walker(
             .zip(predicates)
             .map(|(w, p)| {
                 let bound_scope=enter_bound_binder(walker,&w.bound);
+                let outer_count = w.bound.bound_lifetimes.len() as u32;
                 let last = w.bound.path.segments.len().saturating_sub(1);
                 let args = w.bound.path.args(last);
                 let mut lifetimes = Vec::new();
-                walker.trait_lifetimes(&w.bound.path, p.trait_ref.trait_, false, &mut lifetimes);
+                if let Some(region) = output_region
+                    && args.is_none_or(|a| a.lifetimes.is_empty())
+                {
+                    let count = items.traits[p.trait_ref.trait_].generics.lifetimes.len();
+                    lifetimes.resize(count, region);
+                } else {
+                    walker.trait_lifetimes(&w.bound.path, p.trait_ref.trait_, false, &mut lifetimes);
+                }
                 let lifetimes = lifetimes.into();
                 let fresh = walker.fresh.len();
                 let outer = if args.is_some_and(|a| a.parenthesized) {
@@ -2904,7 +3161,7 @@ fn bound_regions_with_walker(
                             if let Region::Param(index) = *region
                                 && index as usize >= first_fresh {
                                 let first = *positions.entry(index).or_insert(position as u32);
-                                *region = Region::Late(first);
+                                *region = Region::Late(outer_count + first);
                             }
                         }
                     }
@@ -2912,9 +3169,19 @@ fn bound_regions_with_walker(
                     walker.elided = outer;
                 }
                 if let Some(names) = late_names { walker.late_names = names; }
+                let associated_inputs = associated_binding_inputs(walker, args);
                 walker.late_names=bound_scope;
+                let bound = if outer_count == 0 {
+                    0
+                } else {
+                    types.iter().flatten().filter_map(|region| match region {
+                        Region::Late(index) => index.checked_add(1),
+                        _ => None,
+                    }).max().unwrap_or(outer_count).max(outer_count)
+                };
                 TraitRefRegions {
-                    bound: w.bound.bound_lifetimes.len() as u32,
+                    associated_inputs,
+                    bound,
                     lifetimes,
                     args: types.into(),
                 }
@@ -2959,6 +3226,7 @@ fn bound_regions_with_walker(
     let bindings = written_projection_bindings(generics);
     let mut tables: Vec<Box<[Region]>> = Vec::with_capacity(projections.len());
     let mut table_owners = Vec::with_capacity(projections.len());
+    let mut table_family_inputs = Vec::with_capacity(projections.len());
     for ((b, args, bound, index), p) in bindings.zip(projections) {
         if b.name != p.alias.name {
             errors.append(&mut walker.errors);
@@ -2968,7 +3236,8 @@ fn bound_regions_with_walker(
         if let Some(input) = traits.get(index)
             && input.bound != 0
             && table.iter().any(|region| {
-                matches!(region, Region::Late(_))
+                // Whole-family equalities also bind the family arguments.
+                matches!(region, Region::Late(i) if *i >= p.alias.family_lifetimes)
                     && !selfs[index]
                         .iter()
                         .chain(input.lifetimes.iter())
@@ -2981,12 +3250,18 @@ fn bound_regions_with_walker(
                 "associated type binding references a lifetime absent from trait inputs".into(),
             ));
         }
-        let normalize_occurrence = |input: usize, output: &[Region]| {
+        let family_index = table_owners.iter().filter(|&&owner| owner == index).count();
+        let family = traits[index]
+            .associated_inputs
+            .get(family_index)
+            .map_or(&[][..], |row| &**row);
+        let normalize_occurrence = |input: usize, family: &[Region], output: &[Region]| {
             let mut binders = rustc_hash::FxHashMap::default();
             selfs[input]
                 .iter()
                 .chain(traits[input].lifetimes.iter())
                 .chain(traits[input].args.iter().flatten())
+                .chain(family)
                 .chain(output)
                 .map(|&r| match r {
                     Region::Late(i) => {
@@ -2999,10 +3274,16 @@ fn bound_regions_with_walker(
         };
         // Preserve the source predicate index for every binding, including
         // several bindings on one predicate.
-        for ((known, row), &owner) in projections.iter().zip(&tables).zip(&table_owners) {
+        for (((known, row), &owner), &known_family) in projections
+            .iter()
+            .zip(&tables)
+            .zip(&table_owners)
+            .zip(&table_family_inputs)
+        {
             if known.alias == p.alias
-                && known.ty == p.ty
-                && normalize_occurrence(owner, row) != normalize_occurrence(index, &table)
+                && (known.ty == p.ty || p.alias.family_lifetimes != 0)
+                && normalize_occurrence(owner, known_family, row)
+                    != normalize_occurrence(index, family, &table)
             {
                 errors.push((
                     b.ty_range,
@@ -3011,14 +3292,140 @@ fn bound_regions_with_walker(
             }
         }
         table_owners.push(index);
+        table_family_inputs.push(family);
         tables.push(table);
     }
     if tables.len() != projections.len() {
         errors.append(&mut walker.errors);
         return (selfs, traits, Box::default());
     }
+    let fixed = fixed_family_equalities(generics, projections, &traits);
+    if !fixed.is_empty() {
+        let assumptions = fixed_family_outlives(generics, &walker.names);
+        for (index, (predicate, regions)) in predicates.iter().zip(&traits).enumerate() {
+            let exact = |ty, row| fixed_family_occurrences(items, ty, row, &fixed, &assumptions);
+            if !exact(predicate.self_ty, &selfs[index])
+                || predicate
+                    .trait_ref
+                    .args
+                    .iter()
+                    .zip(&regions.args)
+                    .any(|(&ty, row)| !exact(ty, row))
+            {
+                errors.push((
+                    written[index].bound.range,
+                    "associated family arguments do not match the equality bound".into(),
+                ));
+            }
+        }
+    }
     errors.append(&mut walker.errors);
     (selfs, traits, tables.into())
+}
+
+fn fixed_family_equalities<'a>(
+    generics: &Generics,
+    projections: &[crate::Projection],
+    traits: &'a [TraitRefRegions],
+) -> Vec<(crate::AliasTy, &'a [Region])> {
+    if !projections
+        .iter()
+        .any(|projection| projection.alias.family_lifetimes != 0)
+    {
+        return Vec::new();
+    }
+    let mut counts = vec![0; traits.len()];
+    written_projection_bindings(generics)
+        .zip(projections)
+        .filter_map(|((_, _, _, owner), projection)| {
+            let index = counts.get_mut(owner)?;
+            let position = *index;
+            *index += 1;
+            let rows = traits.get(owner)?;
+            let family = rows.associated_inputs.get(position)?;
+            (!family.is_empty() && rows.bound == 0).then_some((projection.alias, family.as_ref()))
+        })
+        .collect()
+}
+
+fn fixed_family_outlives(generics: &Generics, names: &[Option<Symbol>]) -> Vec<Outlives<Region>> {
+    let name = |lifetime: flux_hir::LifetimeRef| {
+        if lifetime.is_static() {
+            Some(Region::Static)
+        } else {
+            names
+                .iter()
+                .position(|&name| name == Some(lifetime.name))
+                .map(|index| Region::Param(index as u32))
+        }
+    };
+    generics
+        .outlives
+        .iter()
+        .filter_map(|bound| Some(Outlives::Region(name(bound.longer)?, name(bound.shorter)?)))
+        .collect()
+}
+
+fn fixed_family_occurrences(
+    items: &ItemTree,
+    ty: Ty,
+    row: &[Region],
+    equalities: &[(crate::AliasTy, &[Region])],
+    assumptions: &[Outlives<Region>],
+) -> bool {
+    if !ty.has_aliases() {
+        return true;
+    }
+    let parts = |start: usize, types: &[Ty]| {
+        let mut at = start;
+        types.iter().all(|&ty| {
+            let end = at + slots(items, ty);
+            let exact = row.get(at..end).is_some_and(|row| {
+                fixed_family_occurrences(items, ty, row, equalities, assumptions)
+            });
+            at = end;
+            exact
+        })
+    };
+    match ty.kind() {
+        TyKind::Alias(alias) if has_projection_inputs(items, alias) => {
+            let owner = alias.owner_lifetimes as usize;
+            let family = owner + alias.args.iter().map(|&ty| slots(items, ty)).sum::<usize>();
+            let after_family = family + alias.family_lifetimes as usize;
+            if let Some((_, expected)) = equalities.iter().find(|(known, _)| *known == alias)
+                && !row.get(family..after_family).is_some_and(|actual| {
+                    actual.len() == expected.len()
+                        && actual.iter().zip(*expected).all(|(&actual, &expected)| {
+                            actual == expected
+                                || (outlives_known(Outlives::Region(actual, expected), assumptions)
+                                    && outlives_known(
+                                        Outlives::Region(expected, actual),
+                                        assumptions,
+                                    ))
+                        })
+                })
+            {
+                return false;
+            }
+            parts(owner, alias.args) && parts(after_family, alias.family_args)
+        }
+        TyKind::Alias(_) => true,
+        TyKind::Ref(_, inner) => parts(1, &[inner]),
+        TyKind::RawPtr(_, inner) | TyKind::Slice(inner) | TyKind::Array(inner, _) => {
+            parts(0, &[inner])
+        }
+        TyKind::Tuple(types) => parts(0, types),
+        TyKind::Adt(adt, args) => parts(items.structs[adt.strukt].generics.lifetimes.len(), args),
+        TyKind::Dynamic(object) => parts(
+            object_own_slots(items, object),
+            &object_region_types(items, object).collect::<Vec<_>>(),
+        ),
+        TyKind::Opaque(opaque) => parts(opaque.lifetimes as usize, opaque.args),
+        TyKind::FnPtr(signature) => signature
+            .regions
+            .is_none_or(|regions| parts(regions.free as usize, regions.types)),
+        _ => true,
+    }
 }
 
 fn written_projection_bindings(
@@ -3058,12 +3465,14 @@ fn check_trait_wf(
     at: TextRange,
     errors: &mut Vec<(TextRange, String)>,
 ) {
-    let Some(requirements) = trait_requirements(items, sigs, predicate, self_regions, regions)
+    let Some((requirements, input_count)) =
+        trait_requirements_with_input_count(items, sigs, predicate, self_regions, regions)
     else {
         errors.push((at, "cannot resolve trait lifetime requirements".to_owned()));
         return;
     };
-    for requirement in requirements {
+    let mut projection_occurrences = None;
+    for (index, requirement) in requirements.into_iter().enumerate() {
         // A concrete associated type can satisfy the bound without a written
         // assumption. Only normalize types with no region slots: otherwise
         // selection must also reconstruct the output's lifetime mapping.
@@ -3143,15 +3552,105 @@ fn check_trait_wf(
             }
             _ => false,
         };
-        if !outlives_known(requirement, assumptions) && !concrete && !declared_static {
-            let message = match requirement {
-                Outlives::Region(..) => "lifetime bound not satisfied",
-                Outlives::Type(..) => "type does not fulfill the required lifetime",
+        if outlives_known(requirement, assumptions) || concrete || declared_static {
+            continue;
+        }
+        if let Outlives::Type(ty, region) = requirement
+            && matches!(ty.kind(), TyKind::Alias(_))
+        {
+            let proof = |row: &[Region]| {
+                projection_inputs_outlive(items, sigs, env, ty, row, region, assumptions)
             };
-            if !errors.iter().any(|(r, m)| *r == at && m == message) {
-                errors.push((at, message.to_owned()));
+            if slots(items, ty) == 0 {
+                if proof(&[]) {
+                    continue;
+                }
+            } else if index < input_count {
+                let occurrences = projection_occurrences.get_or_insert_with(|| {
+                    std::iter::once((predicate.self_ty, self_regions))
+                        .chain(
+                            predicate
+                                .trait_ref
+                                .args
+                                .iter()
+                                .copied()
+                                .zip(regions.args.iter().map(|row| row.as_ref())),
+                        )
+                        .flat_map(|(ty, row)| type_projection_outlives(items, sigs, ty, row))
+                        .collect::<Vec<_>>()
+                });
+                let mut matching = occurrences
+                    .iter()
+                    .filter(|o| o.ty == ty && o.target == region)
+                    .peekable();
+                if matching.peek().is_some() && matching.all(|o| proof(&o.regions)) {
+                    continue;
+                }
             }
         }
+        let message = match requirement {
+            Outlives::Region(..) => "lifetime bound not satisfied",
+            Outlives::Type(..) => "type does not fulfill the required lifetime",
+        };
+        if !errors.iter().any(|(r, m)| *r == at && m == message) {
+            errors.push((at, message.to_owned()));
+        }
+    }
+}
+
+/// An abstract projection outlives a region if each input independently does.
+/// Check the occurrence's actual rows and then its region-free type inputs.
+fn projection_inputs_outlive(
+    items: &ItemTree,
+    sigs: &Signatures,
+    env: &[crate::Predicate],
+    ty: Ty,
+    row: &[Region],
+    region: Region,
+    assumptions: &[Outlives<Region>],
+) -> bool {
+    if row.len() != slots(items, ty)
+        || row.iter().any(|&r| {
+            r == Region::Erased || !outlives_known(Outlives::Region(r, region), assumptions)
+        })
+    {
+        return false;
+    }
+    let mut pending = vec![ty];
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) || outlives_known(Outlives::Type(ty, region), assumptions) {
+            continue;
+        }
+        let TyKind::Alias(alias) = ty.kind() else {
+            return false;
+        };
+        if !flux_solve::traits::in_env(sigs, env, flux_solve::traits::alias_predicate(alias)) {
+            return false;
+        }
+        for &arg in alias.args.iter().chain(alias.family_args) {
+            if slots(items, arg) != 0 || arg.has_error() || arg.has_infer() {
+                return false;
+            }
+            pending.extend(outlives_type_components(items, sigs, arg));
+        }
+    }
+    true
+}
+
+/// A method's region contract includes the trait's bounds on its type parameters.
+fn assume_trait_method_outlives(
+    items: &ItemTree,
+    sigs: &Signatures,
+    trait_: flux_hir::TraitId,
+    outlives: &mut Vec<Outlives<Region>>,
+) {
+    let predicates = sigs.trait_predicates.get(trait_).map_or(&[][..], |p| p);
+    if !predicates.is_empty()
+        && let Some((_, bounds, _)) = trait_bound_regions(items, sigs, trait_)
+        && predicates.len() == bounds.len()
+    {
+        assume_bound_self_outlives(items, sigs, predicates, &bounds, outlives);
     }
 }
 
@@ -3173,27 +3672,44 @@ fn assume_bound_self_outlives(
         {
             continue;
         }
-        let Some(declaration) = sigs.regions.traits.get(predicate.trait_ref.trait_) else {
+        let trait_ = predicate.trait_ref.trait_;
+        if sigs.regions.traits.get(trait_).is_none_or(|declaration| {
+            declaration.outlives.is_empty() && declaration.supertraits.is_empty()
+        }) {
             continue;
-        };
-        for bound in &declaration.outlives {
-            if let Outlives::Type(ty, r) = *bound
-                && matches!(ty.kind(), TyKind::Param(p) if p.index == 0)
-            {
-                let r = match r {
-                    Region::Param(i) => regions
-                        .lifetimes
-                        .get(i as usize)
-                        .copied()
-                        .unwrap_or(Region::Erased),
-                    r => r,
-                };
-                // A bound's placeholder belongs to that quantified
-                // occurrence, never to the enclosing header's assumptions.
-                if matches!(r, Region::Late(_)) {
-                    continue;
+        }
+        let mut pending = vec![(trait_, regions.lifetimes.clone())];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some((trait_, lifetimes)) = pending.pop() {
+            if !seen.insert((trait_, lifetimes.clone())) {
+                continue;
+            }
+            let Some(declaration) = sigs.regions.traits.get(trait_) else {
+                continue;
+            };
+            let map = |region| match region {
+                Region::Param(index) => lifetimes
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or(Region::Erased),
+                region => region,
+            };
+            for &bound in &declaration.outlives {
+                if let Outlives::Type(ty, region) = bound
+                    && matches!(ty.kind(), TyKind::Param(p) if p.index == 0)
+                    && let region @ (Region::Param(_) | Region::Static) = map(region)
+                {
+                    outlives_params(items, sigs, predicate.self_ty, region, assumptions);
                 }
-                outlives_params(items, sigs, predicate.self_ty, r, assumptions);
+            }
+            // A supertrait has the same Self and supplies its own lifetime
+            // arguments. Quantified placeholders stay within that bound.
+            for (bound, rows) in sigs.traits[trait_]
+                .supertraits
+                .iter()
+                .zip(declaration.supertraits.iter())
+            {
+                pending.push((bound.trait_, rows.lifetimes.iter().copied().map(map).collect()));
             }
         }
     }
@@ -3350,6 +3866,7 @@ fn projection_regions(
         return walker.regions(&binding.ty, projection.ty);
     };
     let outer = std::mem::replace(&mut walker.elided, Elided::Is(Region::Erased));
+    let outer_count = walker.late_names.len() as u32;
     let late_names = enter_fn_binder(walker, args, projection.alias.args.get(1).copied());
     let mut table = walker.regions(&binding.ty, projection.ty).to_vec();
     if let (Some(input), Some(&input_ty)) = (args.types.first(), projection.alias.args.get(1)) {
@@ -3365,7 +3882,7 @@ fn projection_regions(
             if !seen.iter().any(|&(region, _)| region == r) {
                 let output = match r {
                     Region::Param(j) if j as usize >= walker.names.len() + fresh => {
-                        Region::Late(i as u32)
+                        Region::Late(outer_count + i as u32)
                     }
                     r => r,
                 };
@@ -3407,23 +3924,24 @@ fn enter_fn_binder(
     args: &flux_hir::GenericArgs,
     input: Option<Ty>,
 ) -> Vec<(Symbol, u32)> {
-    let old = std::mem::take(&mut walker.late_names);
+    let old = walker.late_names.clone();
     if args.bound_lifetimes.is_empty() {
         return old;
     }
-    walker.late_names = args
-        .bound_lifetimes
-        .iter()
-        .enumerate()
-        .map(|(i, &name)| (name, i as u32))
-        .collect();
+    let outer_count = old.len();
+    walker.late_names.extend(
+        args.bound_lifetimes
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name, (outer_count + i) as u32)),
+    );
     if let (Some(written), Some(input)) = (args.types.first(), input) {
         let table = walker.regions(written, input);
-        for (i, (_, slot)) in walker.late_names.iter_mut().enumerate() {
+        for (i, (_, slot)) in walker.late_names.iter_mut().enumerate().skip(outer_count) {
             *slot = table
                 .iter()
                 .position(|&r| r == Region::Late(i as u32))
-                .map_or(u32::MAX, |j| j as u32);
+                .map_or(u32::MAX, |j| (outer_count + j) as u32);
         }
     }
     old
@@ -3436,48 +3954,61 @@ fn enter_fn_binder(
 /// its bounds say associated types are (`Item = &'a T`, with lifetimes
 /// elided as in the return type), whose resolved bounds are `sigs`.
 fn opaque_regions(
+    id: flux_hir::FunctionId,
     function: &flux_hir::Function,
-    sigs: &[crate::OpaqueSig],
+    signatures: &Signatures,
+    sigs: &mut [crate::OpaqueSig],
     walker: &mut Walker<'_>,
 ) -> Vec<OpaqueRegions> {
     let all = walker.names.len() + walker.fresh.len();
     let mut out = Vec::new();
+    let saved_opaque_self = walker.scope.opaque_self;
     for (i, decl) in function.opaques.iter().enumerate() {
-        let outlives: Box<[Region]> = decl
+        walker.scope.opaque_self = Some(Ty::param(walker.scope.generics.len() as u32, decl.name));
+        let mut outlives: Box<[Region]> = decl
             .lifetimes
             .iter()
             .map(|&l| walker.named(l))
             .filter(|&r| r != Region::Erased)
             .collect();
         let mut bounds = Vec::new();
-        if let Some(sig) = sigs.get(i) {
+        if let Some(sig) = sigs.get_mut(i) {
+            // Nested outputs are collected before the bound naming them.
+            // Their type and the written occurrence use the same capture row.
+            for p in &mut sig.projections {
+                p.ty = p.ty.map_opaques(&mut |o| {
+                    let lifetimes = if o.function == id {
+                        walker
+                            .opaque_captures
+                            .get(o.index as usize)
+                            .map_or(o.lifetimes, |captures| captures.len() as u32)
+                    } else {
+                        o.lifetimes
+                    };
+                    Ty::opaque(crate::OpaqueTy { lifetimes, ..o })
+                });
+            }
             if sig.bound_origins.len() != sig.predicates.len() {
                 walker
                     .errors
                     .push((decl.range, "invalid opaque bound metadata".into()));
             }
             for (&origin, &predicate) in sig.bound_origins.iter().zip(&sig.predicates) {
-                let Some(bound) = decl.bounds.get(origin as usize) else {
+                let Some(written) = decl.predicates.get(origin as usize) else {
                     walker
                         .errors
                         .push((decl.range, "invalid opaque bound origin".into()));
                     continue;
                 };
                 // Reuse the ordinary bound walker with the exact written
-                // occurrence. The synthetic subject is the hidden Self
-                // parameter, whose own row comes from the opaque value.
+                // occurrence, including a projected bound's subject.
                 let generics = Generics {
-                    predicates: vec![flux_hir::WherePredicate {
-                        ty: TypeRef::Infer,
-                        ty_range: bound.range,
-                        bound: bound.clone(),
-                    }]
-                    .into(),
+                    predicates: Box::new([written.clone()]),
                     ..Generics::default()
                 };
                 let saved_elided = walker.elided.clone();
                 let mut errors = Vec::new();
-                let (_, rows, _) = bound_regions_with_walker(
+                let (subjects, rows, _) = bound_regions_with_walker(
                     walker.items,
                     &generics,
                     &[predicate],
@@ -3488,10 +4019,13 @@ fn opaque_regions(
                 );
                 walker.elided = saved_elided;
                 walker.errors.extend(errors);
-                if let Some(regions) = rows.into_vec().pop() {
+                if let (Some(subject), Some(regions)) =
+                    (subjects.into_vec().pop(), rows.into_vec().pop())
+                {
                     bounds.push(OpaqueBoundRegions {
                         origin,
                         predicate,
+                        subject,
                         regions,
                     });
                 }
@@ -3503,7 +4037,7 @@ fn opaque_regions(
             walker.items,
             walker.module,
             &generics,
-            decl.bounds.iter(),
+            decl.predicates.iter().map(|written| &written.bound),
             false,
             true,
             &mut list,
@@ -3514,13 +4048,18 @@ fn opaque_regions(
         walker.errors.append(&mut list);
         let mut projections: Vec<Box<[Region]>> = Vec::new();
         if let Some(sig) = sigs.get(i) {
-            let bindings = decl.bounds.iter().enumerate().flat_map(|(origin, b)| {
-                let last = b.path.segments.len().saturating_sub(1);
-                let args = b.path.args(last);
-                args.map_or(&[][..], |a| &a.bindings)
-                    .iter()
-                    .map(move |binding| (binding, args, b, origin))
-            });
+            let bindings = decl
+                .predicates
+                .iter()
+                .enumerate()
+                .flat_map(|(origin, written)| {
+                    let b = &written.bound;
+                    let last = b.path.segments.len().saturating_sub(1);
+                    let args = b.path.args(last);
+                    args.map_or(&[][..], |a| &a.bindings)
+                        .iter()
+                        .map(move |binding| (binding, args, b, origin))
+                });
             for ((b, args, bound, origin), p) in bindings.zip(sig.projections.iter()) {
                 if b.name != p.alias.name {
                     break;
@@ -3535,6 +4074,7 @@ fn opaque_regions(
                                 .lifetimes
                                 .iter()
                                 .chain(input.regions.args.iter().flatten())
+                                .chain(&input.subject)
                                 .any(|r| r == region)
                     })
                 {
@@ -3550,6 +4090,26 @@ fn opaque_regions(
                 projections.clear();
             }
         }
+        let mut projection_bounds = Vec::new();
+        for written in &decl.type_outlives {
+            let target = walker.named(written.lifetime);
+            let ty = crate::resolve_type(
+                walker.items,
+                walker.module,
+                &written.ty,
+                walker.scope,
+                written.ty_range,
+                &mut walker.errors,
+            );
+            if matches!(ty.kind(), TyKind::Alias(_)) && target != Region::Erased {
+                let regions = walker.regions(&written.ty, ty);
+                projection_bounds.push(ProjectionOutlives {
+                    ty,
+                    regions,
+                    target,
+                });
+            }
+        }
         let captures: Box<[Region]> = match &decl.captures {
             None if decl.edition == flux_syntax::Edition::E2024
                 || matches!(function.owner, Some(flux_hir::Owner::Trait(_)))
@@ -3561,7 +4121,12 @@ fn opaque_regions(
             None => {
                 let mut mentioned = outlives.to_vec();
                 mentioned.extend(projections.iter().flatten().copied());
+                for bound in &projection_bounds {
+                    mentioned.push(bound.target);
+                    mentioned.extend(bound.regions.iter().copied());
+                }
                 for bound in &bounds {
+                    mentioned.extend(bound.subject.iter().copied());
                     mentioned.extend(bound.regions.lifetimes.iter().copied());
                     mentioned.extend(bound.regions.args.iter().flatten().copied());
                 }
@@ -3597,13 +4162,30 @@ fn opaque_regions(
                 captures.into()
             }
         };
+        // A bound such as `impl Command` can promise static storage through
+        // the trait's Self contract. Older edition capture sets still come
+        // from the written lifetime occurrences.
+        if let Some(sig) = sigs.get(i)
+            && let Some(first) = sig.predicates.first()
+            && flux_solve::traits::elaborate(signatures, &sig.predicates)
+                .into_iter()
+                .any(|predicate| {
+                    predicate.self_ty == first.self_ty
+                        && trait_requires_static_self(signatures, predicate.trait_ref.trait_)
+                })
+        {
+            outlives = Box::new([Region::Static]);
+        }
+        walker.opaque_captures.push(captures.clone());
         out.push(OpaqueRegions {
             bounds: bounds.into(),
             captures,
             outlives,
+            projection_bounds: projection_bounds.into(),
             projections: projections.into(),
         });
     }
+    walker.scope.opaque_self = saved_opaque_self;
     out
 }
 
@@ -3747,8 +4329,6 @@ fn bounds_outlives(
             if scratch.is_empty()
                 && r != Region::Erased
                 && let TyKind::Alias(alias) = ty.kind()
-                && alias.family_lifetimes == 0
-                && alias.family_args.is_empty()
             {
                 let before = walker.errors.len();
                 let row = walker.regions(&p.ty, ty);
@@ -3758,23 +4338,7 @@ fn bounds_outlives(
                         .iter()
                         .all(|r| matches!(r, Region::Static | Region::Param(_)))
                 {
-                    let guaranteed = sigs
-                        .regions
-                        .traits
-                        .get(alias.trait_)
-                        .and_then(|owner| {
-                            owner.families.iter().find(|(name, _)| *name == alias.name)
-                        })
-                        .is_some_and(|(_, family)| {
-                            family.output_outlives.iter().any(|bound| match bound {
-                                Region::Static => true,
-                                Region::Param(index) if *index < alias.owner_lifetimes => {
-                                    row.get(*index as usize) == Some(&r)
-                                }
-                                _ => false,
-                            })
-                        });
-                    if guaranteed {
+                    if projection_guarantees_outlives(items, sigs, alias, &row, r) {
                         continue;
                     }
                     if let Some(bounds) = projected.as_deref_mut() {
@@ -3802,9 +4366,71 @@ fn bounds_outlives(
                 out.push(Outlives::Region(a, r));
             }
         }
-        outlives_params(items, sigs, ty, r, out);
+        let components = outlives_type_components(items, sigs, ty);
+        let occurrences = if projected.is_some()
+            && components.iter().any(|&ty| has_projection_outlives_inputs(items, ty))
+        {
+            super::projection_outlives::stored_projection_outlives(items, sigs, ty, &regions, r)
+        } else {
+            Vec::new()
+        };
+        for component in components {
+            if let Some(projected) = projected.as_deref_mut()
+                && let mut matching = occurrences
+                    .iter()
+                    .filter(|bound| bound.ty == component && bound.target == r)
+                    .peekable()
+                && matching.peek().is_some()
+                && matching.clone().all(|bound| {
+                    bound.regions.iter().all(|r| matches!(r, Region::Static | Region::Param(_)))
+                })
+            {
+                projected.extend(matching.cloned());
+            } else {
+                out.push(Outlives::Type(component, r));
+            }
+        }
     }
     errors.append(&mut walker.errors);
+}
+
+/// A projection can repeat its declaration's output bound on this exact
+/// occurrence. An unchecked family prerequisite cannot supply that promise.
+fn projection_guarantees_outlives(
+    items: &ItemTree,
+    sigs: &Signatures,
+    alias: crate::AliasTy,
+    row: &[Region],
+    target: Region,
+) -> bool {
+    if row.len() != slots(items, Ty::alias(alias))
+        || row.iter().any(|r| !matches!(r, Region::Static | Region::Param(_)))
+    {
+        return false;
+    }
+    let Some((_, family)) = sigs
+        .regions
+        .traits
+        .get(alias.trait_)
+        .and_then(|owner| owner.families.iter().find(|(name, _)| *name == alias.name))
+    else {
+        return false;
+    };
+    let family_inputs = alias.args.iter().map(|&ty| slots(items, ty)).sum::<usize>();
+    family.output_outlives.iter().any(|bound| match *bound {
+        Region::Static => true,
+        Region::Param(index) if index < alias.owner_lifetimes => {
+            row.get(index as usize) == Some(&target)
+        }
+        Region::Param(index)
+            if index < alias.owner_lifetimes + alias.family_lifetimes
+                && family.outlives.is_empty()
+                && family.bound_traits.is_empty() =>
+        {
+            row.get(family_inputs + index as usize) == Some(&target)
+        }
+        _ => false,
+    })
 }
 
 /// Admit only projection arguments checked at the owner's method declarations.

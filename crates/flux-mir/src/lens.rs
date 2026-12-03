@@ -90,7 +90,7 @@ fn eval_lens_from(
                             .expect("inferred constant has checked provider MIR")
                             .body
                     }
-                    None => crate::build::build_const(hir, &typed, id),
+                    None => crate::build::build_const(hir, &typed, id, imported),
                 };
                 consts.insert(id, body);
             }
@@ -105,7 +105,13 @@ fn eval_lens_from(
                             .expect("inferred function has checked provider MIR")
                             .body
                     }
-                    None => crate::build::build(hir, &typed, id),
+                    None => crate::build::build_function_with_imports(
+                        hir,
+                        &typed,
+                        id,
+                        crate::PanicStrategy::Abort,
+                        imported,
+                    ),
                 };
                 bodies.insert(id, body);
             }
@@ -157,18 +163,34 @@ fn eval_lens_from(
                 waiting.push(c);
                 continue;
             }
-            let (failed, unbuilt) = (evaluator.failures.len(), evaluator.unbuilt.len());
+            let failed = evaluator.failures.len();
+            let unbuilt = evaluator.unbuilt.len();
+            let unbuilt_functions = evaluator.unbuilt_functions.len();
             let result = evaluator.eval_const(c);
-            // One that needs a constant waiting for lengths waits too
-            // (`A::{constant#0}` in `const A: usize = [0u8; A + 1].len();`).
-            if result.is_err()
-                && evaluator.unbuilt[unbuilt..]
+            if result.is_err() {
+                // A length can itself depend on a body whose array types
+                // could not yet be inferred.
+                let dependencies = evaluator.unbuilt[unbuilt..]
                     .iter()
-                    .any(|&k| (typed.consts.get(k)).is_some_and(|r| !r.missing_lens.is_empty()))
-            {
-                evaluator.failures.truncate(failed);
-                waiting.push(c);
-                continue;
+                    .filter_map(|&id| typed.consts.get(id))
+                    .chain(
+                        evaluator.unbuilt_functions[unbuilt_functions..]
+                            .iter()
+                            .filter_map(|&id| typed.bodies.get(id)),
+                    )
+                    .flat_map(|result| result.missing_lens.iter().copied());
+                let mut deferred = false;
+                for dependency in dependencies {
+                    deferred = true;
+                    if !pending.contains(&dependency) && !waiting.contains(&dependency) {
+                        waiting.push(dependency);
+                    }
+                }
+                if deferred {
+                    evaluator.failures.truncate(failed);
+                    waiting.push(c);
+                    continue;
+                }
             }
             progress = true;
             let value = match result {

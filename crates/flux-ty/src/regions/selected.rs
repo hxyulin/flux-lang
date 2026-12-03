@@ -310,19 +310,25 @@ impl ZeroRowSelection<'_> {
         row.bound == 0 && row.lifetimes.is_empty() && row.args.iter().all(|row| row.is_empty())
     }
 
-    fn projection(&mut self, alias: crate::AliasTy, depth: u32) -> bool {
+    fn projection(&mut self, written: crate::AliasTy, depth: u32) -> bool {
         if depth > 32
-            || has_declared_projection_inputs(alias)
-            || self.aliases.contains(&alias)
-            || !alias.args.iter().all(|&ty| self.ty(ty, depth + 1))
+            || has_declared_projection_inputs(written)
+            || self.aliases.contains(&written)
+            || !written.args.iter().all(|&ty| self.ty(ty, depth + 1))
         {
             return false;
         }
+        // Each input's own projection has already been proved without region
+        // adjustments. Its normalized type can now name an exact caller bound.
+        let alias = crate::AliasTy {
+            args: crate::ty::map_list(written.args, |ty| self.proof.normalize_ty(ty, None)),
+            ..written
+        };
         let goal = flux_solve::traits::alias_predicate(alias);
         if !self.goal(goal, depth + 1) {
             return false;
         }
-        self.aliases.push(alias);
+        self.aliases.push(written);
         let result = if flux_solve::traits::in_env(self.sigs, self.env, goal) {
             let normalized = self.proof.normalize_ty(Ty::alias(alias), None);
             normalized == Ty::alias(alias) || self.ty(normalized, depth + 1)
@@ -534,33 +540,96 @@ pub(super) fn closed_projection(
     alias: crate::AliasTy,
     inputs: &[Region],
     output: Ty,
+    scope: TypeScope<'_>,
+    caller_outlives: &[Outlives<Region>],
 ) -> Option<Vec<Region>> {
     if alias.family_lifetimes != 0 || !alias.family_args.is_empty() {
         return None;
     }
-    let proof = flux_solve::traits::RigidSolver::new(items, sigs, &[], &[], &[]);
-    if !is_closed_region_free(items, output) || proof.normalize_ty(Ty::alias(alias), None) != output
+    let region_free = is_closed_region_free(items, output);
+    let memberships = if output.has_params() || alias.args.iter().any(|ty| ty.has_params()) {
+        flux_solve::traits::elaborate(sigs, scope.bounds)
+    } else {
+        Vec::new()
+    };
+    let projections: Vec<_> = flux_solve::traits::implied_projections(sigs, &memberships)
+        .into_iter()
+        .filter(|projection| {
+            !has_projection_inputs(items, projection.alias)
+                && !projection.ty.has_aliases_or_opaques()
+                && slots(items, projection.ty) == 0
+        })
+        .collect();
+    let proof = flux_solve::traits::RigidSolver::new(
+        items,
+        sigs,
+        &memberships,
+        &projections,
+        scope.unsized_params,
+    );
+    let selection = ClosedSelection {
+        items,
+        sigs,
+        proof,
+        memberships: &memberships,
+        caller_outlives,
+    };
+    if !region_free
+        && (!selection.static_type(output) || inputs.iter().any(|&r| r != Region::Static))
     {
         return None;
     }
-    ClosedSelection { items, sigs, proof }.prove(
-        flux_solve::traits::alias_predicate(alias),
-        inputs,
-        0,
-    )?;
-    // Associated value declarations check projections under their impl
-    // header. Applying that header to a closed output leaves no output row.
-    Some(Vec::new())
+    if selection.proof.normalize_ty(Ty::alias(alias), None) != output {
+        return None;
+    }
+    if region_free {
+        selection.prove(flux_solve::traits::alias_predicate(alias), inputs, 0)?;
+        Some(Vec::new())
+    } else {
+        selection.static_value(alias, inputs, 0)?;
+        Some(vec![Region::Static; slots(items, output)])
+    }
+}
+
+fn closed_projection_type(ty: Ty) -> bool {
+    !ty.has_error() && !ty.has_infer() && !ty.has_params() && !ty.has_aliases_or_opaques()
 }
 
 struct ClosedSelection<'a> {
     items: &'a ItemTree,
     sigs: &'a Signatures,
     proof: flux_solve::traits::RigidSolver<'a>,
+    memberships: &'a [crate::Predicate],
+    caller_outlives: &'a [Outlives<Region>],
 }
 
 impl ClosedSelection<'_> {
-    fn prove(&self, goal: crate::Predicate, inputs: &[Region], depth: u32) -> Option<()> {
+    /// Checks type arguments. The caller checks the exact lifetime row.
+    fn static_type(&self, ty: Ty) -> bool {
+        if !ty.has_params() {
+            return closed_projection_type(ty);
+        }
+        if matches!(ty.kind(), TyKind::Param(_)) {
+            return super::resolve::outlives_known(
+                Outlives::Type(ty, Region::Static),
+                self.caller_outlives,
+            ) || self.memberships.iter().any(|predicate| {
+                predicate.self_ty == ty
+                    && trait_requires_static_self(self.sigs, predicate.trait_ref.trait_)
+            });
+        }
+        !ty.has_error()
+            && !ty.has_infer()
+            && !ty.has_aliases_or_opaques()
+            && ty.children().all(|child| self.static_type(child))
+    }
+
+    fn prove(
+        &self,
+        goal: crate::Predicate,
+        inputs: &[Region],
+        depth: u32,
+    ) -> Option<(flux_hir::ImplId, Binding<'_>)> {
         let (items, sigs) = (self.items, self.sigs);
         if depth >= 32
             || goal.self_ty.has_aliases()
@@ -574,9 +643,9 @@ impl ClosedSelection<'_> {
             return None;
         }
         let (imp, args) = self.proof.select_impl(goal)?;
+        let args = Ty::list(&args);
         let block = sigs.regions.impls.get(imp)?;
-        if !block.bounds.is_empty()
-            || !block.projection_bounds.is_empty()
+        if !block.projection_bounds.is_empty()
             || block.header_selections.iter().any(|rows| !rows.is_empty())
         {
             return None;
@@ -589,7 +658,7 @@ impl ClosedSelection<'_> {
             .into_iter()
             .flatten()
             .any(|p| {
-                let p = p.subst(&args);
+                let p = p.subst(args);
                 has_declared_projection_inputs(p.alias)
                     || p.alias.args.iter().any(|&ty| slots(items, ty) != 0)
                     || slots(items, p.ty) != 0
@@ -597,7 +666,27 @@ impl ClosedSelection<'_> {
         {
             return None;
         }
-        let binding = bind_header(items, sigs, imp, &args, goal, inputs)?;
+        let binding = bind_header(items, sigs, imp, args, goal, inputs)?;
+        for &bound in &block.bounds {
+            let holds = match bound {
+                Outlives::Region(from, into) => {
+                    let from = binding.region(from)?;
+                    let into = binding.region(into)?;
+                    from == Region::Static || from == into
+                }
+                Outlives::Type(ty, into) => {
+                    binding.region(into)?;
+                    self.static_type(ty.subst(args))
+                        && binding
+                            .instantiate(ty, &[])?
+                            .into_iter()
+                            .all(|r| r == Region::Static)
+                }
+            };
+            if !holds {
+                return None;
+            }
+        }
         let predicates = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
         if predicates.len() != block.bound_selfs.len()
             || predicates.len() != block.bound_traits.len()
@@ -609,7 +698,7 @@ impl ClosedSelection<'_> {
             .zip(&block.bound_selfs)
             .zip(&block.bound_traits)
         {
-            let actual = predicate.subst(&args);
+            let actual = predicate.subst(args);
             if owner.bound != 0
                 || predicate.trait_ref.args.len() != owner.args.len()
                 || owner.lifetimes.len()
@@ -632,6 +721,63 @@ impl ClosedSelection<'_> {
             if !nested.is_empty() {
                 self.prove(actual, &nested, depth + 1)?;
             }
+        }
+        Some((imp, binding))
+    }
+
+    /// Check the associated value's own rows and every nested selection
+    /// before using a static row for its normalized result.
+    fn static_value(&self, alias: crate::AliasTy, inputs: &[Region], depth: u32) -> Option<()> {
+        if has_declared_projection_inputs(alias)
+            || !inputs.iter().all(|&r| r == Region::Static)
+            || !alias.args.iter().all(|&ty| self.static_type(ty))
+        {
+            return None;
+        }
+        let (imp, binding) =
+            self.prove(flux_solve::traits::alias_predicate(alias), inputs, depth)?;
+        let block = self.sigs.regions.impls.get(imp)?;
+        let template = flux_solve::traits::impl_type(self.sigs, imp, alias.name)?;
+        let (_, own) = block.types.iter().find(|(name, _)| *name == alias.name)?;
+        if template.has_opaques()
+            || template.has_error()
+            || template.has_infer()
+            || own.len() != slots(self.items, template)
+            || !own
+                .iter()
+                .all(|&r| binding.region(r) == Some(Region::Static))
+        {
+            return None;
+        }
+        let (_, selections) = block
+            .type_selections
+            .iter()
+            .find(|(name, _)| *name == alias.name)?;
+        fn covered(ty: Ty, selections: &[ProjectionSelection]) -> bool {
+            if let TyKind::Alias(alias) = ty.kind()
+                && !selections.iter().any(|selection| selection.alias == alias)
+            {
+                return false;
+            }
+            ty.children().all(|child| covered(child, selections))
+        }
+        if !covered(template, selections) {
+            return None;
+        }
+        for selection in selections {
+            if selection.args.len() != selection.alias.args.len() {
+                return None;
+            }
+            let mut nested = selection
+                .lifetimes
+                .iter()
+                .map(|&region| binding.region(region))
+                .collect::<Option<Vec<_>>>()?;
+            for (&arg, row) in selection.alias.args.iter().zip(&selection.args) {
+                nested.extend(binding.instantiate(arg, row)?);
+            }
+            let instance = selection.alias.map_args(|arg| arg.subst(binding.args));
+            self.static_value(instance, &nested, depth + 1)?;
         }
         Some(())
     }

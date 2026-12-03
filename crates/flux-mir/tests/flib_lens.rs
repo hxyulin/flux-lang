@@ -34,6 +34,7 @@ fn source_array_lengths_use_imported_mir_and_values_without_inference() {
         const_values: Default::default(),
         discriminants: Default::default(),
         diagnostics: Vec::new(),
+        warnings: Vec::new(),
         bugs: Vec::new(),
     };
     for (id, body) in mir.bodies.iter() {

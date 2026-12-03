@@ -3,6 +3,11 @@
 //! `a < b` is `PartialOrd::lt(&a, &b)` (`le`, `gt` and `ge` for `<=`, `>`
 //! and `>=`).
 
+pub use crate::__derive_PartialEq as PartialEq;
+pub use crate::__derive_Eq as Eq;
+pub use crate::__derive_PartialOrd as PartialOrd;
+pub use crate::__derive_Ord as Ord;
+
 use crate::clone::Clone;
 use crate::marker::Sized;
 use crate::option::Option::{self, None, Some};
@@ -27,6 +32,10 @@ pub trait Eq: PartialEq {
     fn assert_receiver_is_total_eq(&self) {}
 }
 
+/// Checks that a field in a derived equality implementation implements `Eq`.
+#[doc(hidden)]
+pub struct AssertParamIsEq<T: Eq + ?Sized>(crate::marker::PhantomData<T>);
+
 // Pointer equality includes metadata and never reads the pointee.
 impl<T: ?Sized> PartialEq for *const T { fn eq(&self,other:&Self)->bool {*self==*other} }
 impl<T: ?Sized> Eq for *const T {}
@@ -49,19 +58,19 @@ impl<F: crate::marker::FnPtr> crate::hash::Hash for F {
     fn hash<H: crate::hash::Hasher>(&self, state: &mut H) { state.write_usize((*self).addr()); }
 }
 
-// Thin pointer ordering compares addresses without reading the pointees.
-impl<T> PartialOrd for *const T {
+// Pointer ordering compares addresses, then metadata, without reading the pointees.
+impl<T: ?Sized> PartialOrd for *const T {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
 }
-impl<T> Ord for *const T {
+impl<T: ?Sized> Ord for *const T {
     fn cmp(&self, other: &Self) -> Ordering {
         if *self < *other { Less } else if *self > *other { Greater } else { Equal }
     }
 }
-impl<T> PartialOrd for *mut T {
+impl<T: ?Sized> PartialOrd for *mut T {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
 }
-impl<T> Ord for *mut T {
+impl<T: ?Sized> Ord for *mut T {
     fn cmp(&self, other: &Self) -> Ordering {
         if *self < *other { Less } else if *self > *other { Greater } else { Equal }
     }

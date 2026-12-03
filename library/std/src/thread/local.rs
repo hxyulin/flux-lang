@@ -171,6 +171,12 @@ pub struct LocalKey<T: 'static> {
     init: fn() -> T,
 }
 
+impl<T> core::fmt::Debug for LocalKey<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LocalKey").finish_non_exhaustive()
+    }
+}
+
 /// The current thread is destroying this thread-local value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessError;
@@ -321,10 +327,18 @@ impl<T: 'static> LocalKey<core::cell::Cell<T>> {
     pub fn replace(&'static self, value: T) -> T {
         self.with(move |cell| cell.replace(value))
     }
+
+    pub fn take(&'static self) -> T where T: Default {
+        self.with(|cell| cell.take())
+    }
 }
 
 impl<T: Copy + 'static> LocalKey<core::cell::Cell<T>> {
     pub fn get(&'static self) -> T { self.with(|cell| cell.get()) }
+
+    pub fn update(&'static self, f: impl FnOnce(T) -> T) {
+        self.with(move |cell| cell.update(f))
+    }
 }
 
 impl<T: 'static> LocalKey<core::cell::RefCell<T>> {
@@ -334,6 +348,14 @@ impl<T: 'static> LocalKey<core::cell::RefCell<T>> {
         self.set_value(core::cell::RefCell::new(value), |cell, value| {
             *cell.borrow_mut() = value.into_inner();
         });
+    }
+
+    pub fn take(&'static self) -> T where T: Default {
+        self.with(|cell| cell.take())
+    }
+
+    pub fn replace(&'static self, value: T) -> T {
+        self.with(move |cell| cell.replace(value))
     }
 
     pub fn with_borrow<F: FnOnce(&T) -> R, R>(&'static self, f: F) -> R {

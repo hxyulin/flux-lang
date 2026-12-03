@@ -554,6 +554,7 @@ impl ImportedMir {
             .extend(source.const_values.instances);
         append(&mut mir.discriminants, source.discriminants);
         mir.diagnostics = source.diagnostics;
+        mir.warnings = source.warnings;
         mir.bugs = source.bugs;
         mir
     }

@@ -4,10 +4,10 @@ use super::*;
 pub(crate) fn check_signature_projection_requirements(
     items: &ItemTree,
     sigs: &Signatures,
-    first: u32,
+    from: flux_hir::ItemCounts,
 ) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    for (function, data) in items.functions.iter().skip(first as usize) {
+    let mut diagnostics = check_trait_header_parameters(items, sigs, from.traits);
+    for (function, data) in items.functions.iter().skip(from.functions as usize) {
         let Some(regions) = sigs.regions.fns.get(function) else {
             continue;
         };
@@ -85,7 +85,6 @@ pub(crate) fn check_signature_projection_requirements(
             }
         }
         cx.close_known();
-        let mut env = cx.caller_region_goals();
         let mut complete = regions.selected_inputs.len() == signature.params.len() + 1
             || (regions.selected_inputs.is_empty()
                 && signature
@@ -167,6 +166,30 @@ pub(crate) fn check_signature_projection_requirements(
         );
         let count = sigs.fn_predicates.get(function).map_or(0, |p| p.len());
         complete &= regions.bound_selfs.len() == count && regions.bound_traits.len() == count;
+        // A written equality such as `T::Range = &'a [u8]` supplies the
+        // region for another bound on `T::Range`. Install those concrete
+        // rows before reconstructing the bound inputs.
+        projections.retain(|(projection, table)| {
+            if cx
+                .env_projection_equalities
+                .iter()
+                .any(|scheme| scheme.alias == projection.alias)
+            {
+                return false;
+            }
+            if projection.ty.has_aliases()
+                || flux_ty::regions::has_projection_inputs(items, projection.alias)
+            {
+                return true;
+            }
+            if let Some(row) = cx.instantiate_sig(projection.ty, table, &mut { map }, &[], &[]) {
+                cx.env_regions.push((projection.alias, row));
+                false
+            } else {
+                true
+            }
+        });
+        let mut env = cx.caller_region_goals();
         let mut pending = Vec::new();
         // Establish every directly represented original assumption before
         // proving selections nested in another assumption's arguments.
@@ -207,6 +230,7 @@ pub(crate) fn check_signature_projection_requirements(
                     None,
                     true,
                     Some(&original),
+                    None,
                 )
             });
             match goal {
@@ -222,13 +246,13 @@ pub(crate) fn check_signature_projection_requirements(
         }
         cx.family_goals = env.clone();
         for (projection, table) in projections {
-            // A quantified equality is instantiated by its original input
-            // occurrence. No concrete row exists at declaration scope.
-            if cx
-                .env_ranked
-                .iter()
-                .any(|scheme| scheme.alias == projection.alias)
+            if cx.is_fn_output(projection.alias)
+                && table.iter().any(|region| matches!(region, Region::Late(_)))
             {
+                complete &= ranked_callable_output_proven(
+                    &mut cx, function, projection, &table, &lifetimes, &env,
+                )
+                .unwrap_or(false);
                 continue;
             }
             if let Some(row) = cx.instantiate_sig(projection.ty, &table, &mut { map }, &[], &[]) {
@@ -274,6 +298,223 @@ pub(crate) fn check_signature_projection_requirements(
                 file: data.loc.file,
                 range: data.ret_range,
                 message: "associated type projection requirements are not satisfied by the function declaration".into(),
+            });
+        }
+    }
+    diagnostics
+}
+
+/// A higher-ranked callback output is written in the binder of that bound's
+/// inputs. Its projections must be well formed there, without installing
+/// any of those lifetimes as a global output equality.
+fn ranked_callable_output_proven(
+    cx: &mut Cx<'_>,
+    function: flux_hir::FunctionId,
+    projection: flux_ty::Projection,
+    table: &[Region],
+    lifetimes: &[Var],
+    env: &[ImplRegionGoal],
+) -> Option<bool> {
+    let regions = cx.sigs.regions.fns.get(function)?;
+    let projections = cx.sigs.fn_projections.get(function)?;
+    let mut matches = projections
+        .iter()
+        .zip(&regions.projections)
+        .enumerate()
+        .filter(|(_, (p, row))| **p == projection && row.as_ref() == table);
+    let (index, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let bounds = cx
+        .sigs
+        .fn_predicates
+        .get(function)?
+        .iter()
+        .copied()
+        .zip(&regions.bound_selfs)
+        .zip(&regions.bound_traits)
+        .map(|((predicate, subject), rows)| (predicate, subject.as_ref(), rows.clone()))
+        .collect::<Vec<_>>();
+    let recipe = cx.declared_projection_input(
+        &cx.items.functions[function].generics,
+        projections,
+        index,
+        &bounds,
+        cx.items.functions[function].sig_range,
+    )?;
+    let goal = cx.projection_input_goal(projection.alias, &recipe, lifetimes, &[], &[])?;
+    let mut late = FxHashMap::default();
+    for (row, vars) in std::iter::once(recipe.subject.as_ref())
+        .chain(recipe.traits.args.iter().map(AsRef::as_ref))
+        .zip(&goal.vars)
+    {
+        if row.len() != vars.len() {
+            return None;
+        }
+        for (&region, &var) in row.iter().zip(vars) {
+            if let Region::Late(index) = region
+                && late.insert(index, var).is_some_and(|previous| previous != var)
+            {
+                return None;
+            }
+        }
+    }
+    let mut scope = lifetimes.to_vec();
+    let row = table
+        .iter()
+        .map(|&region| {
+            let Region::Late(index) = region else {
+                return Some(region);
+            };
+            let slot = scope.len() as u32;
+            scope.push(*late.get(&index)?);
+            Some(Region::Param(slot))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(cx.associated_value_selections(
+        projection.ty, Some(&row), &[], &scope, env, &mut FxHashMap::default(), 0,
+    ))
+}
+
+/// A trait declaration can mention a region-sensitive supertrait argument
+/// even when it declares no methods whose signatures would check that edge.
+fn check_trait_header_parameters(
+    items: &ItemTree,
+    sigs: &Signatures,
+    first: u32,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let body = Body::empty(None);
+    let needs_parameters = |predicate: flux_ty::Predicate| {
+        sigs.trait_predicates
+            .get(predicate.trait_ref.trait_)
+            .is_some_and(|p| !p.is_empty())
+    };
+    for (id, data) in items.traits.iter().skip(first as usize) {
+        let Some(signature) = sigs.traits.get(id) else {
+            continue;
+        };
+        let self_ty = Ty::param(0, flux_intern::kw::SelfUpper);
+        let candidates = signature
+            .supertraits
+            .iter()
+            .map(|edge| edge.with_self(self_ty));
+        let bounds = sigs.trait_predicates.get(id).map_or(&[][..], |p| p);
+        let requirements = Requirements::default();
+        if !candidates
+            .clone()
+            .chain(bounds.iter().copied())
+            .any(needs_parameters)
+        {
+            continue;
+        }
+        let mut cx = Cx::new(&body, items, sigs, &requirements);
+        *cx.normalization.memberships_mut() = flux_solve::traits::elaborate(
+            sigs,
+            &flux_solve::traits::owner_predicates(items, sigs, Some(flux_hir::Owner::Trait(id))),
+        );
+        let needs_proof = |predicate| !cx.lifetime_trait_parameters(predicate, 0).is_empty();
+        if !candidates.chain(bounds.iter().copied()).any(needs_proof) {
+            continue;
+        }
+        let Some((metadata, header)) = sigs
+            .regions
+            .traits
+            .get(id)
+            .zip(flux_ty::regions::trait_bound_schemes(items, sigs, id))
+        else {
+            diagnostics.push(Diagnostic {
+                file: data.loc.file,
+                range: data.def_range,
+                message: "cannot resolve trait header lifetime requirements".into(),
+            });
+            continue;
+        };
+        cx.new_universal("'static".into());
+        let lifetimes: Vec<_> = (0..metadata.names.len())
+            .map(|i| cx.new_universal(format!("'{i}")))
+            .collect();
+        let map = |r| match r {
+            Region::Static => Some(STATIC),
+            Region::Param(i) => lifetimes.get(i as usize).copied(),
+            Region::Late(_) | Region::Erased => None,
+        };
+        for &bound in &metadata.outlives {
+            match bound {
+                Outlives::Region(a, b) => {
+                    if let Some(pair) = map(a).zip(map(b)) {
+                        cx.known_pairs.push(pair);
+                    }
+                }
+                Outlives::Type(ty, r) => {
+                    if let Some(r) = map(r) {
+                        cx.known_types.push((ty, r));
+                    }
+                }
+            }
+        }
+        cx.close_known();
+        // The declaration can form its own associated outputs with these
+        // parameters. Keep that membership independent of pending edges.
+        let self_membership = flux_solve::traits::trait_self_predicate(items, id);
+        let mut env = vec![ImplRegionGoal {
+            predicate: self_membership,
+            lifetimes: lifetimes.clone(),
+            vars: vec![Vec::new(); 1 + self_membership.trait_ref.args.len()],
+            bound: Vec::new(),
+        }];
+        let mut pending = Vec::new();
+        for (i, ((&predicate, subjects), traits)) in header
+            .predicates
+            .iter()
+            .zip(&header.subjects)
+            .zip(&header.traits)
+            .enumerate()
+        {
+            if let Some(goal) =
+                cx.impl_region_goal(predicate, subjects, traits, &lifetimes, &[], &[])
+            {
+                cx.impl_super_goals(goal, &mut env, 0);
+            } else {
+                pending.push(i);
+            }
+        }
+        let original = env.clone();
+        let mut complete = true;
+        for i in pending {
+            let predicate = header.predicates[i];
+            let goal = cx.impl_region_goal_with_proof(
+                predicate,
+                &header.subjects[i],
+                &header.traits[i],
+                &lifetimes,
+                &[],
+                &[],
+                Some((&original, 0)),
+                false,
+            );
+            if let Some(goal) = goal {
+                cx.impl_super_goals(goal, &mut env, 0);
+            } else {
+                complete &= cx.lifetime_trait_parameters(predicate, 0).is_empty();
+            }
+        }
+        cx.family_goals.clone_from(&env);
+        cx.close_known();
+        complete &= env
+            .iter()
+            .all(|goal| cx.trait_parameters_hold(goal, &env, 0) == Some(true));
+        let solution = cx.solve(&Points::new(&body), &[], &[]);
+        if !complete
+            || !cx.errors.is_empty()
+            || !cx.check_universal(&solution).is_empty()
+            || !cx.check_type_tests(&solution).is_empty()
+        {
+            diagnostics.push(Diagnostic {
+                file: data.loc.file,
+                range: data.def_range,
+                message: "trait header argument lifetime requirements are not satisfied".into(),
             });
         }
     }
@@ -372,8 +613,7 @@ mod tests {
         // This metadata control is independent of the existing admission gate
         // for this lifetime-bearing trait's associated-output signature.
         assert!(
-            check_signature_projection_requirements(&hir.items, &sigs, hir.items.core.functions)
-                .is_empty()
+            check_signature_projection_requirements(&hir.items, &sigs, hir.items.core).is_empty()
         );
     }
 }

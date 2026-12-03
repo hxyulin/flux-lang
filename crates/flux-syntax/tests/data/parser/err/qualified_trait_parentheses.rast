@@ -1,0 +1,71 @@
+SOURCE_FILE@0..72
+  TRAIT@0..30
+    TRAIT_KW@0..5 "trait"
+    WHITESPACE@5..6 " "
+    NAME@6..13
+      IDENT@6..13 "Convert"
+    WHITESPACE@13..14 " "
+    ASSOC_ITEM_LIST@14..30
+      L_CURLY@14..15 "{"
+      WHITESPACE@15..16 " "
+      TYPE_ALIAS@16..28
+        TYPE_KW@16..20 "type"
+        WHITESPACE@20..21 " "
+        NAME@21..27
+          IDENT@21..27 "Output"
+        SEMICOLON@27..28 ";"
+      WHITESPACE@28..29 " "
+      R_CURLY@29..30 "}"
+  WHITESPACE@30..31 "\n"
+  TYPE_ALIAS@31..53
+    TYPE_KW@31..35 "type"
+    WHITESPACE@35..36 " "
+    NAME@36..41
+      IDENT@36..41 "Wrong"
+    WHITESPACE@41..42 " "
+    EQ@42..43 "="
+    WHITESPACE@43..44 " "
+    PATH_TYPE@44..53
+      PATH@44..53
+        PATH_SEGMENT@44..53
+          L_ANGLE@44..45 "<"
+          PATH_TYPE@45..48
+            PATH@45..48
+              PATH_SEGMENT@45..48
+                NAME_REF@45..48
+                  IDENT@45..48 "u32"
+          WHITESPACE@48..49 " "
+          AS_KW@49..51 "as"
+          WHITESPACE@51..52 " "
+          PATH_TYPE@52..53
+            PATH@52..53
+              PATH_SEGMENT@52..53
+                ERROR@52..53
+                  L_PAREN@52..53 "("
+  ERROR@53..60
+    PATH@53..60
+      PATH_SEGMENT@53..60
+        NAME_REF@53..60
+          IDENT@53..60 "Convert"
+  ERROR@60..61
+    R_PAREN@60..61 ")"
+  ERROR@61..62
+    R_ANGLE@61..62 ">"
+  ERROR@62..70
+    PATH@62..70
+      PATH_SEGMENT@62..70
+        COLON2@62..64 "::"
+        NAME_REF@64..70
+          IDENT@64..70 "Output"
+  ERROR@70..71
+    SEMICOLON@70..71 ";"
+  WHITESPACE@71..72 "\n"
+error 52..52: expected an identifier
+error 53..53: expected `>`
+error 53..53: expected `::`
+error 53..53: expected `;`
+error 60..60: expected `!`
+error 60..60: expected an item
+error 61..61: expected an item
+error 70..70: expected `!`
+error 70..70: expected an item

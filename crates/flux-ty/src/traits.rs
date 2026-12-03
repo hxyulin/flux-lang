@@ -9,11 +9,10 @@ use flux_hir::{
 };
 use flux_intern::{Symbol, kw};
 use flux_syntax::TextRange;
-use flux_ty_ir::impl_index;
 
 use crate::regions::{ImplRegions, Outlives, Region, StructRegions};
 use crate::ty::{AliasTy, Ty, TyKind};
-use crate::{Signatures, TypeScope, resolve_type, wrong_arg_count};
+use crate::{DeferredAutoTrait, Signatures, TypeScope, resolve_type, wrong_arg_count};
 
 use flux_solve::traits::{
     Evaluation, RigidSolver, alias_of, alias_predicate, auto_trait_requirements,
@@ -151,7 +150,7 @@ pub fn trait_ref(
     }
     // `Fn(A) -> B` is how stable Rust names the `Fn`-family traits, and
     // the only traits it may name so.
-    let is_fn = crate::fn_trait_kind(items, t).is_some();
+    let is_fn = flux_ty_ir::is_call_trait(items, t);
     match written {
         Some(w) if w.parenthesized && !is_fn => {
             errors.push((
@@ -245,7 +244,8 @@ pub fn trait_ref(
                 items,
                 module,
                 alias_of(items, sup_ref, self_ty, binding.name),
-                binding,
+                (binding, ty),
+                &bound.bound_lifetimes,
                 scope,
                 errors,
             ) {
@@ -268,7 +268,8 @@ pub fn trait_ref(
             items,
             module,
             alias_of(items, trait_ref, self_ty, binding.name),
-            binding,
+            (binding, ty),
+            &bound.bound_lifetimes,
             scope,
             errors,
         ) {
@@ -285,7 +286,8 @@ fn resolve_binding_family(
     items: &ItemTree,
     module: ModuleId,
     alias: AliasTy,
-    binding: &flux_hir::AssocBinding,
+    (binding, result): (&flux_hir::AssocBinding, Ty),
+    bound_lifetimes: &[Symbol],
     scope: TypeScope<'_>,
     errors: &mut Vec<(TextRange, String)>,
 ) -> Option<AliasTy> {
@@ -297,8 +299,65 @@ fn resolve_binding_family(
         scope,
         binding.range(),
         errors,
+        false,
     )?;
-    if alias.family_lifetimes != 0
+    // A quantified equality can describe every invocation of the family.
+    // A result that carries regions needs the binder in family argument order.
+    fn represented_result(items: &ItemTree, ty: Ty) -> bool {
+        !ty.has_aliases()
+            || (!matches!(ty.kind(), TyKind::Alias(output)
+                if crate::regions::has_projection_inputs(items, output))
+                && ty.children().all(|inner| represented_result(items, inner)))
+    }
+    let supported_family = alias.family_lifetimes != 0
+        && alias.owner_lifetimes == 0
+        && (alias.args.len() == 1
+            || (bound_lifetimes.is_empty()
+                && alias.args[1..].iter().all(|&ty| crate::regions::slots(items, ty) == 0)))
+        && alias.family_args.is_empty()
+        && represented_result(items, result)
+        && binding.args.as_ref().is_some_and(|written| {
+            if bound_lifetimes.is_empty() {
+                return written
+                    .lifetimes
+                    .iter()
+                    .all(|lifetime| lifetime.name.as_str() != "_");
+            }
+            if bound_lifetimes.len() != alias.family_lifetimes as usize {
+                return false;
+            }
+            if result.has_params() || crate::regions::slots(items, result) != 0 {
+                written
+                    .lifetimes
+                    .iter()
+                    .map(|lifetime| lifetime.name)
+                    .eq(bound_lifetimes.iter().copied())
+            } else {
+                bound_lifetimes.iter().all(|name| {
+                    written
+                        .lifetimes
+                        .iter()
+                        .any(|lifetime| lifetime.name == *name)
+                })
+            }
+        })
+        && items.traits[alias.trait_].types.iter().any(|family| {
+            family.name == alias.name
+                && family.generics.predicates.is_empty()
+                && (family.generics.outlives.is_empty()
+                    || bound_lifetimes.is_empty()
+                        && binding.args.as_ref().is_some_and(|args| {
+                            family_lifetime_arguments_hold(&family.generics, args, scope)
+                        }))
+                && (family.generics.type_outlives.is_empty()
+                    || scope.in_associated_output_bound
+                        && bound_lifetimes.is_empty()
+                        && family.generics.type_outlives.iter().all(|bound| {
+                            matches!(&bound.ty, TypeRef::Path(path) if path.as_name() == Some(kw::SelfUpper))
+                                && family.generics.lifetimes.iter().any(|lifetime| lifetime.name == bound.lifetime.name)
+                        }))
+        });
+    if (alias.family_lifetimes != 0 && !supported_family)
         || (!alias.family_args.is_empty() && alias.owner_lifetimes != 0)
         || alias
             .family_args
@@ -312,6 +371,39 @@ fn resolve_binding_family(
         return None;
     }
     Some(alias)
+}
+
+fn family_lifetime_arguments_hold(
+    family: &Generics,
+    args: &flux_hir::GenericArgs,
+    scope: TypeScope<'_>,
+) -> bool {
+    use crate::regions::{Outlives, Region, outlives_known};
+
+    let region = |lifetime: flux_hir::LifetimeRef| {
+        if lifetime.is_static() {
+            Region::Static
+        } else {
+            Region::Param(lifetime.name.as_u32())
+        }
+    };
+    let select = |lifetime: flux_hir::LifetimeRef| {
+        if lifetime.is_static() {
+            return Some(Region::Static);
+        }
+        let index = family.lifetimes.iter().position(|slot| slot.name == lifetime.name)?;
+        Some(region(*args.lifetimes.get(index)?))
+    };
+    let known: Vec<_> = scope
+        .lifetime_bounds
+        .iter()
+        .map(|bound| Outlives::Region(region(bound.longer), region(bound.shorter)))
+        .collect();
+    family.outlives.iter().all(|bound| {
+        select(bound.longer)
+            .zip(select(bound.shorter))
+            .is_some_and(|(a, b)| outlives_known(Outlives::Region(a, b), &known))
+    })
 }
 
 pub(super) enum SupertraitLookupError {
@@ -328,16 +420,37 @@ pub(super) fn supertrait_with_type(
     self_ty: Ty,
     name: Symbol,
 ) -> Result<Option<TraitRef>, SupertraitLookupError> {
-    fn argument(written: &TypeRef, data: &flux_hir::Trait, args: &[Ty], self_ty: Ty) -> Option<Ty> {
-        let TypeRef::Path(path) = written else {
-            return None;
-        };
-        let name = path.as_name()?;
-        if name == kw::SelfUpper {
-            return Some(self_ty);
+    fn argument(
+        items: &ItemTree,
+        written: &TypeRef,
+        data: &flux_hir::Trait,
+        args: &[Ty],
+        self_ty: Ty,
+    ) -> Option<Ty> {
+        match written {
+            TypeRef::Tuple(elements) => {
+                let types = elements
+                    .iter()
+                    .map(|ty| argument(items, ty, data, args, self_ty))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Ty::tuple(&types))
+            }
+            TypeRef::Path(path) if path.qself.is_none() && path.args.iter().all(Option::is_none) => {
+                if let Some(name) = path.as_name() {
+                    if name == kw::SelfUpper {
+                        return Some(self_ty);
+                    }
+                    if let Some(index) = data.generics.params.iter().position(|p| p.name == name) {
+                        return args.get(index).copied();
+                    }
+                }
+                match items.resolve(data.loc.module, path, flux_hir::def_map::Ns::Types).ok()? {
+                    flux_hir::def_map::Resolved::Primitive(name) => crate::resolve::primitive(name).ok(),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
-        let index = data.generics.params.iter().position(|p| p.name == name)?;
-        args.get(index).copied()
     }
     fn can_declare(items: &ItemTree, root: TraitId, name: Symbol) -> bool {
         let mut stack = vec![root];
@@ -379,11 +492,21 @@ pub(super) fn supertrait_with_type(
             let written = bound.path.args(last);
             let mut args = Vec::new();
             let supplied = written.map_or(&[][..], |w| &w.types);
+            let owner_lifetimes = &items.traits[sup].generics.lifetimes;
+            // Inherited bindings currently reuse the child's written owner
+            // row. A lifetime-bearing edge must forward that row unchanged.
+            let lifetimes_forwarded = owner_lifetimes.is_empty()
+                || (owner_lifetimes.len() == data.generics.lifetimes.len()
+                    && written.is_some_and(|written| {
+                        written.lifetimes.iter().map(|l| l.name).eq(
+                            data.generics.lifetimes.iter().map(|param| param.name),
+                        )
+                    }));
             let mut valid = supplied.len() <= items.traits[sup].generics.len()
-                && items.traits[sup].generics.lifetimes.is_empty()
+                && lifetimes_forwarded
                 && bound.bound_lifetimes.is_empty();
             for ty in supplied {
-                if let Some(ty) = argument(ty, data, current.args, self_ty) {
+                if let Some(ty) = argument(items, ty, data, current.args, self_ty) {
                     args.push(ty);
                 } else {
                     valid = false;
@@ -395,7 +518,7 @@ pub(super) fn supertrait_with_type(
                 let Some(ty) = parameter
                     .default
                     .as_ref()
-                    .and_then(|(ty, _)| argument(ty, &items.traits[sup], &args, self_ty))
+                    .and_then(|(ty, _)| argument(items, ty, &items.traits[sup], &args, self_ty))
                 else {
                     valid = false;
                     break;
@@ -440,6 +563,7 @@ pub fn resolve_predicates(
     scope: TypeScope<'_>,
     errors: &mut Vec<(TextRange, String)>,
 ) -> Bounds {
+    let scope = TypeScope { lifetime_bounds: &generics.outlives, ..scope };
     let mut out = Bounds::default();
     for p in generics.predicates.iter() {
         let self_ty = resolve_type(items, module, &p.ty, scope, p.ty_range, errors);
@@ -522,11 +646,53 @@ fn check_caller_supertraits(
     }
 }
 
-/// A pure associated selection can expose lifetime rows that the old
-/// zero-slot alias model hid. Its inputs and output must add no formation
-/// requirements before uniformly quantified auto-trait selection can erase them.
+fn orphan_input_head(items: &ItemTree, mut ty: Ty) -> Ty {
+    loop {
+        ty = match ty.kind() {
+            TyKind::Ref(_, inner) => inner,
+            TyKind::Adt(adt, [inner, ..])
+                if flux_solve::is_lang_struct(items, adt.strukt, "owned_box")
+                    || flux_solve::is_lang_struct(items, adt.strukt, "pin") =>
+            {
+                *inner
+            }
+            _ => return ty,
+        };
+    }
+}
+
+fn orphan_local_input(items: &ItemTree, own: flux_hir::CrateId, ty: Ty) -> bool {
+    match orphan_input_head(items, ty).kind() {
+        TyKind::Adt(adt, _) => items.modules[items.structs[adt.strukt].loc.module].krate == own,
+        TyKind::Dynamic(d) => items.modules[items.traits[d.trait_].loc.module].krate == own,
+        _ => false,
+    }
+}
+
+fn orphan_input_is_closed(items: &ItemTree, ty: Ty) -> bool {
+    !matches!(
+        orphan_input_head(items, ty).kind(),
+        TyKind::Param(_) | TyKind::Alias(_) | TyKind::Infer(_) | TyKind::Error | TyKind::Opaque(_)
+    )
+}
+
+fn orphan_predicate_inputs_are_closed(items: &ItemTree, predicate: Predicate) -> bool {
+    let params = &items.traits[predicate.trait_ref.trait_].generics.params;
+    orphan_input_is_closed(items, predicate.self_ty)
+        && predicate
+            .trait_ref
+            .args
+            .iter()
+            .enumerate()
+            .all(|(index, &ty)| {
+                // An unknown const argument cannot confer locality on an impl.
+                params.get(index).is_some_and(|param| param.is_const())
+                    || orphan_input_is_closed(items, ty)
+            })
+}
+
 /// Rust's ordered orphan check: a local trait, or a local input type with
-/// no uncovered type parameters before it. References and Box are fundamental
+/// no uncovered type parameters before it. References, Box and Pin are fundamental
 /// wrappers; other foreign constructors cover parameters but do not confer locality.
 fn orphan_error(items: &ItemTree, sigs: &Signatures, id: ImplId) -> Option<String> {
     let imp = &items.impls[id];
@@ -534,33 +700,6 @@ fn orphan_error(items: &ItemTree, sigs: &Signatures, id: ImplId) -> Option<Strin
     let own = items.modules[imp.module].krate;
     if items.is_core(imp.module) || items.modules[items.traits[trait_id].loc.module].krate == own {
         return None;
-    }
-    fn fundamental_inner(ty: Ty) -> Option<Ty> {
-        if let TyKind::Ref(_, inner) = ty.kind() {
-            Some(inner)
-        } else {
-            flux_solve::box_pointee(ty)
-        }
-    }
-    fn local(items: &ItemTree, own: flux_hir::CrateId, ty: Ty) -> bool {
-        if let Some(inner) = fundamental_inner(ty) {
-            return local(items, own, inner);
-        }
-        match ty.kind() {
-            TyKind::Adt(adt, _) => items.modules[items.structs[adt.strukt].loc.module].krate == own,
-            TyKind::Dynamic(d) => items.modules[items.traits[d.trait_].loc.module].krate == own,
-            _ => false,
-        }
-    }
-    fn uncovered(ty: Ty) -> Option<Symbol> {
-        if let Some(inner) = fundamental_inner(ty) {
-            return uncovered(inner);
-        }
-        if let TyKind::Param(p) = ty.kind() {
-            Some(p.name)
-        } else {
-            None
-        }
     }
     let self_ty = *sigs.impls.get(id)?;
     let args = sigs.impl_traits.get(id)?.args;
@@ -572,7 +711,10 @@ fn orphan_error(items: &ItemTree, sigs: &Signatures, id: ImplId) -> Option<Strin
     if inputs.contains(&Ty::ERROR) {
         return None;
     }
-    let Some(first) = inputs.iter().position(|&ty| local(items, own, ty)) else {
+    let Some(first) = inputs
+        .iter()
+        .position(|&ty| orphan_local_input(items, own, ty))
+    else {
         let kind = match self_ty.kind() {
             TyKind::Adt(..) => "types defined outside of the crate",
             TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Str => "primitive types",
@@ -583,12 +725,15 @@ fn orphan_error(items: &ItemTree, sigs: &Signatures, id: ImplId) -> Option<Strin
         ));
     };
     if let Some(param) = inputs[..first].iter().find_map(|&ty| {
-        uncovered(ty).filter(|name| {
-            !imp.generics
-                .params
-                .iter()
-                .any(|p| p.name == *name && p.is_const())
-        })
+        let TyKind::Param(param) = orphan_input_head(items, ty).kind() else {
+            return None;
+        };
+        (!imp
+            .generics
+            .params
+            .iter()
+            .any(|p| p.name == param.name && p.is_const()))
+        .then_some(param.name)
     }) {
         return Some(format!(
             "type parameter `{param}` must be covered by another type when it appears before the first local type"
@@ -608,7 +753,8 @@ pub fn check_impls(
     sigs: &Signatures,
     diagnostics: &mut Vec<Diagnostic>,
     checked: u32,
-) {
+) -> Vec<(FunctionId, DeferredAutoTrait)> {
+    let mut deferred = Vec::new();
     // As in rustc, a trait with conflicting impls, or `Copy` with one
     // for a type that cannot be, has its impls checked no further.
     let mut skipped = check_overlap(items, sigs, diagnostics, checked);
@@ -658,7 +804,7 @@ pub fn check_impls(
             continue;
         }
         // Only `core` implements the `Fn`-family traits on stable Rust.
-        if crate::fn_trait_kind(items, t).is_some() && !items.is_core(imp.module) {
+        if flux_ty_ir::is_call_trait(items, t) && !items.is_core(imp.module) {
             let at = imp.trait_ref.as_ref().map_or(imp.def_range, |b| b.range);
             error(
                 at,
@@ -706,7 +852,9 @@ pub fn check_impls(
         for &f in &imp.functions {
             let function = &items.functions[f];
             match data.function(items, function.name) {
-                Some(required) => check_method(items, sigs, id, f, required, &mut error),
+                Some(required) => {
+                    check_method(items, sigs, id, f, required, &mut error, &mut deferred)
+                }
                 None if has_type(function.name) || has_const(function.name) => error(
                     function.item_range,
                     format!(
@@ -840,10 +988,18 @@ pub fn check_impls(
             let parameters =
                 flux_solve::unsized_params(items, Some(Owner::Impl(id)), &Generics::default());
             let proof = RigidSolver::new(items, sigs, &env, &projections, &parameters);
-            for sup in sigs.traits.get(t).map_or(&[][..], |s| &s.supertraits) {
+            let Some(signature) = sigs.traits.get(t) else {
+                continue;
+            };
+            let goals = signature
+                .supertraits
+                .iter()
+                .map(|sup| sup.with_self(Ty::param(0, kw::SelfUpper)))
+                .chain(signature.projected_supertraits.iter().copied());
+            for goal in goals {
                 // `trait Try: FromResidual<<Self as Try>::Residual>`
                 // names the block's own types.
-                let goal = sup.subst(&args).with_self(self_ty);
+                let goal = goal.subst(&args);
                 let goal = Predicate {
                     self_ty: proof.normalize_ty(goal.self_ty, None),
                     trait_ref: TraitRef {
@@ -859,8 +1015,33 @@ pub fn check_impls(
                     Evaluation::Overflow => error(imp.self_range, overflow_message(goal)),
                 }
             }
+            for projection in &signature.implied {
+                if !signature
+                    .projected_supertraits
+                    .contains(&alias_predicate(projection.alias))
+                {
+                    continue;
+                }
+                let projection = projection.subst(&args);
+                let alias = projection.alias.map_args(|ty| proof.normalize_ty(ty, None));
+                if proof.evaluate(alias_predicate(alias)) != Evaluation::Proven {
+                    continue;
+                }
+                let found = proof.normalize_ty(Ty::alias(alias), None);
+                let expected = proof.normalize_rhs(projection);
+                if found != expected && found != Ty::ERROR && expected != Ty::ERROR {
+                    error(
+                        imp.self_range,
+                        format!(
+                            "type mismatch resolving `{} == {expected}`",
+                            Ty::alias(alias)
+                        ),
+                    );
+                }
+            }
         }
     }
+    deferred
 }
 
 /// Detect a family definition returning to an associated name on the same
@@ -1200,6 +1381,7 @@ fn check_method(
     f: FunctionId,
     required: FunctionId,
     error: &mut impl FnMut(TextRange, String),
+    deferred: &mut Vec<(FunctionId, DeferredAutoTrait)>,
 ) {
     let (function, decl) = (&items.functions[f], &items.functions[required]);
     let name = function.name;
@@ -1298,7 +1480,6 @@ fn check_method(
             .flatten()
             .map(|projection| projection.subst(&args)),
     );
-    let projections = &projections[..];
     // Only the impl's bounds and the trait method's declared bounds are
     // assumptions here. An impl method cannot justify its signature with
     // extra requirements of its own.
@@ -1314,6 +1495,8 @@ fn check_method(
             .map(|p| p.subst(&args)),
     );
     let signature_env = elaborate(sigs, &signature_env);
+    projections.extend(implied_projections(sigs, &signature_env));
+    let projections = &projections[..];
     let parameters = flux_solve::unsized_params(items, Some(Owner::Impl(imp)), &decl.generics);
     let method_memberships = sigs
         .fn_predicates
@@ -1322,7 +1505,11 @@ fn check_method(
         .flatten()
         .map(|p| p.subst(&args))
         .collect::<Vec<_>>();
-    let method_memberships = elaborate(sigs, &method_memberships);
+    let mut method_memberships = elaborate(sigs, &method_memberships);
+    // A method bound can name a subtrait of the trait being implemented.
+    // Its supertrait membership does not hide this impl's own type families.
+    let implemented = trait_ref.with_self(self_ty);
+    method_memberships.retain(|&predicate| predicate != implemented);
     let proof = RigidSolver::new(items, sigs, &signature_env, projections, &parameters)
         .with_abstract_outputs(&method_memberships);
     // Keep caller-owned outputs abstract while resolving impl outputs with
@@ -1449,29 +1636,96 @@ fn check_method(
                 }
             })
         };
-        for bound in flux_solve::traits::opaque_bounds(sigs, opaque) {
+        let bounds: Vec<_> = flux_solve::traits::opaque_bounds(sigs, opaque)
+            .into_iter()
+            .map(|bound| {
+                norm_predicate(Predicate {
+                    self_ty: replace(bound.self_ty),
+                    trait_ref: crate::TraitRef {
+                        args: crate::ty::map_list(bound.trait_ref.args, replace),
+                        ..bound.trait_ref
+                    },
+                })
+            })
+            .collect();
+        let mut output_env = env.clone();
+        if function.has_body
+            && function.is_async
+            && matches!(output.kind(), TyKind::Opaque(actual) if actual.function == f)
+        {
+            // An async return can supply Send or Sync only after checking its
+            // suspension storage. These required bounds can be used to select
+            // a blanket impl's associated output while that check is pending.
+            for &bound in &bounds {
+                if bound.self_ty == output
+                    && items.traits[bound.trait_ref.trait_]
+                        .lang
+                        .is_some_and(|lang| matches!(lang.as_str(), "send" | "sync"))
+                    && !output_env.contains(&bound)
+                {
+                    deferred.push((
+                        f,
+                        DeferredAutoTrait {
+                            predicate: bound,
+                            root: None,
+                            range: ret_range,
+                            caller_bounds: env.clone().into_boxed_slice(),
+                            caller_projections: projections.into(),
+                            unsized_params: parameters.clone().into_boxed_slice(),
+                        },
+                    ));
+                    output_env.push(bound);
+                }
+            }
+        }
+        let output_proof = RigidSolver::new(items, sigs, &output_env, projections, &parameters);
+        for bound in bounds {
             let bound = Predicate {
-                self_ty: replace(bound.self_ty),
+                self_ty: output_proof.normalize_ty(bound.self_ty, None),
                 trait_ref: crate::TraitRef {
-                    args: crate::ty::map_list(bound.trait_ref.args, replace),
+                    args: crate::ty::map_list(bound.trait_ref.args, |ty| {
+                        output_proof.normalize_ty(ty, None)
+                    }),
                     ..bound.trait_ref
                 },
             };
-            if !holds(items, sigs, &env, norm_predicate(bound)) {
-                error(
-                    ret_range,
-                    "return type does not satisfy trait method bounds".to_owned(),
-                );
+            if output_proof.holds(bound, &mut Vec::new()) {
+                continue;
             }
+            // An impl's written opaque bounds can omit Send or Sync when
+            // the hidden return type proves it. Async storage is checked
+            // after inference, once MIR can determine what survives awaits.
+            if function.has_body
+                && matches!(output.kind(), TyKind::Opaque(actual) if actual.function == f)
+                && flux_solve::traits::elaborate(sigs, &[bound]).iter().any(|required| {
+                    required.self_ty == output
+                        && items.traits[required.trait_ref.trait_]
+                            .lang
+                            .is_some_and(|lang| matches!(lang.as_str(), "send" | "sync"))
+                })
+            {
+                deferred.push((
+                    f,
+                    DeferredAutoTrait {
+                        predicate: bound,
+                        root: None,
+                        range: ret_range,
+                        caller_bounds: env.clone().into_boxed_slice(),
+                        caller_projections: projections.into(),
+                        unsized_params: parameters.clone().into_boxed_slice(),
+                    },
+                ));
+                continue;
+            }
+            error(
+                ret_range,
+                "return type does not satisfy trait method bounds".to_owned(),
+            );
         }
         for projection in flux_solve::traits::opaque_projections(sigs, opaque) {
-            let actual = normalize(
-                items,
-                sigs,
-                projections,
-                Ty::alias(projection.alias.map_args(replace)),
-            );
-            let expected = normalize(items, sigs, projections, replace(projection.ty));
+            let actual =
+                output_proof.normalize_ty(Ty::alias(projection.alias.map_args(replace)), None);
+            let expected = output_proof.normalize_ty(replace(projection.ty), None);
             if !flux_solve::fn_regions::same_shape(actual, expected) {
                 error(
                     ret_range,
@@ -1523,7 +1777,7 @@ fn extend_impl_associated_equalities(
 /// families with abstract inputs, competing headers, or upstream declarations
 /// remain opaque; projection inversion never binds an intersection variable.
 /// An unresolved projection in another candidate's header can still match.
-/// Only use an associated definition when the headers admit one candidate.
+/// A header whose implicit Sized requirement is impossible cannot compete.
 fn unique_coherence_impl(items: &ItemTree, sigs: &Signatures, goal: Predicate) -> Option<ImplId> {
     let goal_header: Vec<Ty> = std::iter::once(goal.self_ty)
         .chain(goal.trait_ref.args.iter().copied())
@@ -1538,7 +1792,24 @@ fn unique_coherence_impl(items: &ItemTree, sigs: &Signatures, goal: Predicate) -
             let header: Vec<Ty> = std::iter::once(sigs.impls[imp])
                 .chain(trait_ref.args.iter().copied())
                 .collect();
-            unify_headers(&header, &goal_header).is_some()
+            let Some(bindings) = unify_header_types(&header, &goal_header) else {
+                return false;
+            };
+            let mut substitution = HeaderSubstitution::new(&bindings);
+            !items.impls[imp]
+                .generics
+                .params
+                .iter()
+                .enumerate()
+                .any(|(index, param)| {
+                    !param.is_const()
+                        && !param.maybe_unsized
+                        && sigs.is_unsized(substitution.apply(
+                            false,
+                            Ty::param(index as u32, param.name),
+                            0,
+                        ))
+                })
         });
     candidates.next().filter(|_| candidates.next().is_none())
 }
@@ -1583,19 +1854,151 @@ fn coherence_header_ty(items: &ItemTree, sigs: &Signatures, own: flux_hir::Crate
     walk(items, sigs, own, ty, &mut Vec::new())
 }
 
-/// The candidate fixed by the intersection is the only possible source of
-/// this output. An upstream definition cannot serve as a negative proof.
+/// The output of the only possible impl for a local receiver. This is
+/// conditional on the receiver meeting the impl's prerequisites.
+fn local_coherence_output(
+    items: &ItemTree,
+    sigs: &Signatures,
+    own: flux_hir::CrateId,
+    alias: AliasTy,
+    self_ty: Ty,
+) -> Option<Ty> {
+    if alias.args.len() != 1
+        || crate::regions::has_declared_projection_inputs(alias)
+        || !matches!(self_ty.kind(), TyKind::Adt(..))
+        || !orphan_local_input(items, own, self_ty)
+        || self_ty.has_error()
+    {
+        return None;
+    }
+    let goal = Predicate {
+        self_ty,
+        ..alias_predicate(alias)
+    };
+    let imp = unique_coherence_impl(items, sigs, goal)?;
+    let args = match_impl(items, sigs, imp, goal)?;
+    instantiate_impl_type(sigs, imp, alias, &args)
+}
+
+fn refine_header_intersection(
+    items: &ItemTree,
+    sigs: &Signatures,
+    own: flux_hir::CrateId,
+    a: &[Ty],
+    b: &[Ty],
+    bindings: HeaderBindings,
+) -> Option<HeaderBindings> {
+    if !a.iter().chain(b).any(|ty| ty.has_aliases()) {
+        return Some(bindings);
+    }
+    let output = |bound: &HeaderBindings, (side, ty): HeaderSide| {
+        let TyKind::Alias(alias) = ty.kind() else {
+            return None;
+        };
+        let &[receiver] = alias.args else { return None };
+        let (side, self_ty) = resolve_header_binding(bound, (side, receiver));
+        if self_ty.has_aliases() {
+            return None;
+        }
+        local_coherence_output(items, sigs, own, alias, self_ty).map(|ty| (side, ty))
+    };
+    // The first pass can fix a projection's receiver through another header
+    // position. Match its now-known output before substituting the bounds.
+    unify_header_equations_with(
+        a.iter().zip(b).map(|(&a, &b)| ((false, a), (true, b))),
+        bindings,
+        &output,
+    )
+}
+
+/// A selection can require a receiver to equal a type containing itself.
+/// For example, when an iterator is its own IntoIter, a conversion from any
+/// iterable to Wrapper<Iterable::IntoIter> cannot be the identity conversion.
+fn intersection_excluded_by_self_projections(
+    items: &ItemTree,
+    sigs: &Signatures,
+    own: flux_hir::CrateId,
+    impls: [ImplId; 2],
+    headers: [&[Ty]; 2],
+    bindings: &HeaderBindings,
+) -> bool {
+    let receiver = |side, alias: AliasTy| {
+        let &[receiver] = alias.args else {
+            return None;
+        };
+        let (_, self_ty) = resolve_header_binding(bindings, (side, receiver));
+        (local_coherence_output(items, sigs, own, alias, self_ty)? == self_ty).then_some(receiver)
+    };
+    fn rewrite(ty: Ty, side: bool, receiver: &impl Fn(bool, AliasTy) -> Option<Ty>) -> Ty {
+        if let TyKind::Alias(alias) = ty.kind()
+            && let Some(subject) = receiver(side, alias)
+        {
+            return rewrite(subject, side, receiver);
+        }
+        if ty.has_aliases() {
+            ty.map_children(|ty| rewrite(ty, side, receiver))
+        } else {
+            ty
+        }
+    }
+    let mut equations = Vec::new();
+    for (side, imp) in [(false, impls[0]), (true, impls[1])] {
+        for projection in sigs.impl_projections.get(imp).into_iter().flatten() {
+            if let Some(subject) = receiver(side, projection.alias) {
+                equations.push(((side, subject), (side, rewrite(projection.ty, side, &receiver))));
+            }
+        }
+    }
+    let [a, b] = headers;
+    if equations.is_empty() && !a.iter().chain(b).any(|ty| ty.has_aliases()) {
+        return false;
+    }
+    let headers = a.iter().zip(b).map(|(&a, &b)| {
+        ((false, rewrite(a, false, &receiver)), (true, rewrite(b, true, &receiver)))
+    });
+    unify_header_equations(headers.chain(equations)).is_none()
+}
+
+/// A fixed output of the intersection's only possible impl can exclude a
+/// different equality. An upstream impl can provide it when the input is
+/// orphan-closed and local to the crate checking the overlap.
 fn coherence_projection_impossible(
     items: &ItemTree,
     sigs: &Signatures,
     own: flux_hir::CrateId,
     Projection { alias, ty }: Projection,
 ) -> bool {
-    let closed = |ty: Ty| !ty.has_infer() && crate::regions::is_closed_region_free(items, ty);
+    // For a local trait, every impl of a concrete input is visible. Erasing
+    // lifetimes can add candidates, but a structural output mismatch in the
+    // only remaining candidate still rules out the equality at any lifetime.
+    let local = items.modules[items.traits[alias.trait_].loc.module].krate == own;
+    let known = |ty: Ty| !ty.has_aliases() && !ty.has_opaques() && !ty.has_error();
+    // Unknown variables inside covering constructors cannot provide a
+    // downstream orphan anchor. Leave uncovered variables open.
+    let local_input = alias
+        .args
+        .iter()
+        .copied()
+        .any(|ty| orphan_local_input(items, own, ty))
+        && alias.args.iter().copied().all(|ty| {
+            known(ty)
+                && !matches!(
+                    orphan_input_head(items, ty).kind(),
+                    TyKind::Param(_) | TyKind::Infer(_)
+                )
+        });
+    let closed = |ty: Ty| {
+        !ty.has_infer()
+            && if local || local_input {
+                !ty.has_params() && known(ty)
+            } else {
+                crate::regions::is_closed_region_free(items, ty)
+            }
+    };
     if alias.owner_lifetimes != 0
         || alias.family_lifetimes != 0
         || !alias.family_args.is_empty()
-        || !alias.args.iter().copied().all(closed)
+        || !(local_input || alias.args.iter().copied().all(closed))
         || !closed(ty)
     {
         return false;
@@ -1604,14 +2007,19 @@ fn coherence_projection_impossible(
     let Some(imp) = unique_coherence_impl(items, sigs, goal) else {
         return false;
     };
-    if items.modules[items.impls[imp].module].krate != own {
+    if items.modules[items.impls[imp].module].krate != own && !local_input {
         return false;
     }
     let Some(args) = match_impl(items, sigs, imp, goal) else {
         return false;
     };
-    instantiate_impl_type(sigs, imp, alias, &args)
-        .is_some_and(|actual| closed(actual) && unify_headers(&[actual], &[ty]).is_none())
+    instantiate_impl_type(sigs, imp, alias, &args).is_some_and(|actual| {
+        closed(actual)
+            && (std::mem::discriminant(&actual.kind()) != std::mem::discriminant(&ty.kind())
+                || (crate::regions::is_closed_region_free(items, actual)
+                    && crate::regions::is_closed_region_free(items, ty)
+                    && unify_headers(&[actual], &[ty]).is_none()))
+    })
 }
 
 /// Intersected headers retain implicit Sized requirements. A local bound also
@@ -1626,25 +2034,6 @@ fn intersection_excluded_by_bounds(
 ) -> bool {
     fn resolved(ty: Ty) -> bool {
         !ty.has_params() && !ty.has_infer() && !ty.has_aliases() && !ty.has_opaques()
-    }
-    fn closed(items: &ItemTree, ty: Ty) -> bool {
-        match ty.kind() {
-            TyKind::Ref(_, inner) => closed(items, inner),
-            TyKind::Adt(adt, args)
-                if flux_solve::is_lang_struct(items, adt.strukt, "owned_box") =>
-            {
-                args.first().is_some_and(|&ty| closed(items, ty))
-            }
-            TyKind::Param(_)
-            | TyKind::Alias(_)
-            | TyKind::Infer(_)
-            | TyKind::Error
-            | TyKind::Opaque(_) => false,
-            // The fixed principal trait determines locality, independently of
-            // its generic arguments. Implicit object proofs are checked below.
-            TyKind::Dynamic(_) => true,
-            _ => true,
-        }
     }
     let own = items.modules[items.impls[b].module].krate;
     let bounds_of = |id: ImplId| {
@@ -1702,8 +2091,7 @@ fn intersection_excluded_by_bounds(
             && matches!(predicate.self_ty.kind(), TyKind::Adt(adt, _)
                 if items.modules[items.structs[adt.strukt].loc.module].krate == own);
         (items.modules[data.loc.module].krate == own || local_self)
-            && closed(items, predicate.self_ty)
-            && predicate.trait_ref.args.iter().copied().all(|ty| closed(items, ty))
+            && orphan_predicate_inputs_are_closed(items, *predicate)
             && !open_object_bound
             && sigs
                 .impl_index
@@ -1736,39 +2124,20 @@ fn coherence_goal_impossible(
     fn known_shape(ty: Ty) -> bool {
         !has_error(ty) && !ty.has_opaques() && !matches!(ty.kind(), TyKind::Alias(_))
     }
-    fn closed_input(items: &ItemTree, ty: Ty) -> bool {
-        match ty.kind() {
-            TyKind::Ref(_, inner) => closed_input(items, inner),
-            TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "owned_box") => {
-                flux_solve::box_pointee(ty).is_some_and(|inner| closed_input(items, inner))
-            }
-            TyKind::Param(_)
-            | TyKind::Alias(_)
-            | TyKind::Infer(_)
-            | TyKind::Error
-            | TyKind::Opaque(_) => false,
-            _ => true,
-        }
-    }
-    fn local_input(items: &ItemTree, own: flux_hir::CrateId, ty: Ty) -> bool {
-        match ty.kind() {
-            TyKind::Ref(_, inner) => local_input(items, own, inner),
-            TyKind::Adt(adt, _)
-                if items.modules[items.structs[adt.strukt].loc.module].krate == own =>
-            {
-                true
-            }
-            TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "owned_box") => {
-                flux_solve::box_pointee(ty).is_some_and(|inner| local_input(items, own, inner))
-            }
-            TyKind::Dynamic(d) => items.modules[items.traits[d.trait_].loc.module].krate == own,
-            _ => false,
-        }
-    }
     if active.len() >= 32 {
         return false;
     }
     let goal = normalize_predicate(items, sigs, goal);
+    if goal.self_ty.is_unsized()
+        && let Some(sized) = sigs.builtins.sized
+        && elaborate(sigs, &[goal]).iter().any(|bound| {
+            bound.self_ty == goal.self_ty && bound.trait_ref.trait_ == sized
+        })
+    {
+        // Even the owner of an upstream trait cannot implement its `Sized`
+        // contract for a primitive dynamically sized type.
+        return true;
+    }
     // The private function-pointer marker has compiler-only implementations.
     // A known outer constructor cannot become a function pointer, even when
     // its arguments are still intersection variables or contain error holes.
@@ -1796,10 +2165,40 @@ fn coherence_goal_impossible(
         || crate::fn_trait_kind(items, goal.trait_ref.trait_).is_some();
     let has_local_input = std::iter::once(goal.self_ty)
         .chain(goal.trait_ref.args.iter().copied())
-        .any(|ty| local_input(items, own, ty));
+        .any(|ty| orphan_local_input(items, own, ty));
     if (!local_trait && !has_local_input) || holds(items, sigs, &[], goal) {
         return false;
     }
+    let goal_header: Vec<Ty> = std::iter::once(goal.self_ty)
+        .chain(goal.trait_ref.args.iter().copied())
+        .collect();
+    let intersection_impossible = |imp, active: &mut Vec<Predicate>| {
+        let (Some(&self_ty), Some(trait_ref)) = (sigs.impls.get(imp), sigs.impl_traits.get(imp))
+        else {
+            return false;
+        };
+        let header: Vec<Ty> = std::iter::once(self_ty)
+            .chain(trait_ref.args.iter().copied())
+            .map(|ty| coherence_header_ty(items, sigs, own, ty))
+            .collect();
+        let Some(bindings) = unify_header_types(&header, &goal_header) else {
+            return true;
+        };
+        let predicates = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
+        let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
+        let bounds = substitute_impl_bounds(&bindings, (predicates, projections), (&[], &[]));
+        // Keep unresolved projections open. A bound that is independently
+        // impossible still rules out this wider set of inputs.
+        header.iter().all(|&ty| !has_error(ty) && !ty.has_opaques())
+            && (bounds
+                .predicates
+                .into_iter()
+                .any(|p| coherence_goal_impossible(items, sigs, own, p, active))
+                || bounds
+                    .projections
+                    .into_iter()
+                    .any(|p| coherence_projection_impossible(items, sigs, own, p)))
+    };
     if std::iter::once(goal.self_ty)
         .chain(goal.trait_ref.args.iter().copied())
         .any(|ty| ty.has_params() || ty.has_infer() || ty.has_aliases())
@@ -1808,7 +2207,10 @@ fn coherence_goal_impossible(
         // compiler-provided candidates. Only structural and callable builtin
         // proofs must remain open in addition to the indexed implementations.
         // Nominal Copy/Clone require an indexed impl, including derives.
-        let implicit_trait = is_auto_trait(items, goal.trait_ref.trait_)
+        let implicit_auto = is_auto_trait(items, goal.trait_ref.trait_)
+            && (!matches!(goal.self_ty.kind(), TyKind::Adt(..))
+                || auto_trait_requirements(items, sigs, goal).is_some());
+        let implicit_trait = implicit_auto
             || items.traits[goal.trait_ref.trait_]
                 .lang
                 .is_some_and(|lang| {
@@ -1821,9 +2223,7 @@ fn coherence_goal_impossible(
                     goal.self_ty.kind(),
                     TyKind::FnDef(_) | TyKind::FnPtr(_) | TyKind::Closure(_, _)
                 ));
-        if !std::iter::once(goal.self_ty)
-            .chain(goal.trait_ref.args.iter().copied())
-            .all(|ty| closed_input(items, ty))
+        if !orphan_predicate_inputs_are_closed(items, goal)
             || implicit_trait
             || matches!(goal.self_ty.kind(), TyKind::Dynamic(object)
                 if flux_solve::objects::supertraits_of(items, object.trait_)
@@ -1831,45 +2231,11 @@ fn coherence_goal_impossible(
         {
             return false;
         }
-        // Nested projections retain their outer constructors. Treat their
-        // outputs as unknowns so the intersection can only be wider.
-        let goal_header: Vec<Ty> = std::iter::once(goal.self_ty)
-            .chain(goal.trait_ref.args.iter().copied())
-            .collect();
         active.push(goal);
         let impossible = sigs
             .impl_index
             .impls_for(items, goal.trait_ref.trait_, goal.self_ty)
-            .all(|imp| {
-                let (Some(&self_ty), Some(trait_ref)) =
-                    (sigs.impls.get(imp), sigs.impl_traits.get(imp))
-                else {
-                    return false;
-                };
-                let header: Vec<Ty> = std::iter::once(self_ty)
-                    .chain(trait_ref.args.iter().copied())
-                    .map(|ty| coherence_header_ty(items, sigs, own, ty))
-                    .collect();
-                let predicates = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
-                let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
-                let Some(bindings) = unify_header_types(&header, &goal_header) else {
-                    return true;
-                };
-                let bounds =
-                    substitute_impl_bounds(&bindings, (predicates, projections), (&[], &[]));
-                // Other positions can still fix a predicate independently
-                // of the ignored projections. A refuted predicate excludes
-                // the candidate even in this wider intersection.
-                header.iter().all(|&ty| !has_error(ty) && !ty.has_opaques())
-                    && (bounds
-                        .predicates
-                        .into_iter()
-                        .any(|p| coherence_goal_impossible(items, sigs, own, p, active))
-                        || bounds
-                            .projections
-                            .into_iter()
-                            .any(|p| coherence_projection_impossible(items, sigs, own, p)))
-            });
+            .all(|imp| intersection_impossible(imp, active));
         active.pop();
         return impossible;
     }
@@ -1898,23 +2264,11 @@ fn coherence_goal_impossible(
                 return false;
             };
             let Some(args) = match_impl(items, sigs, imp, goal) else {
-                // A projection may change its own head, but cannot change a
-                // named constructor around it. Keep candidates with unknown
-                // heads unless a different input already makes them disjoint.
+                // Another input, such as Self, may still fix the prerequisites
+                // of a projected trait argument.
                 return (!self_ty.has_aliases()
                     && !trait_ref.args.iter().any(|ty| ty.has_aliases()))
-                    || std::iter::once(self_ty)
-                        .chain(trait_ref.args.iter().copied())
-                        .zip(
-                            std::iter::once(goal.self_ty)
-                                .chain(goal.trait_ref.args.iter().copied()),
-                        )
-                        .any(|(header, input)| {
-                            matches!(
-                                (impl_index::head(header), impl_index::head(input)),
-                                (Some(a), Some(b)) if a != b
-                            )
-                        });
+                    || intersection_impossible(imp, active);
             };
             sigs.impl_predicates
                 .get(imp)
@@ -1957,34 +2311,43 @@ pub fn check_supertrait_cycles(
         if in_cycle.contains(&start) {
             continue;
         }
-        let supers = sigs.traits.get(start).map_or(&[][..], |s| &s.supertraits);
-        for (i, sup) in supers.iter().enumerate() {
+        let Some(signature) = sigs.traits.get(start) else {
+            continue;
+        };
+        for (i, (sup, is_projected)) in supertrait_edges(signature).enumerate() {
             // A path from `sup` back to `start`.
-            let mut path = vec![sup.trait_];
-            let mut seen = vec![sup.trait_];
-            let found = reaches(sigs, sup.trait_, start, &mut seen, &mut path);
-            if !found {
+            let mut path = vec![sup];
+            let mut seen = vec![sup];
+            let Some(via_projection) = reaches(sigs, sup, start, &mut seen, &mut path) else {
                 continue;
-            }
+            };
             in_cycle.extend(path);
             in_cycle.push(start);
             // `Sup` in `trait Tr: Sup`, or in its `where Self: Sup`.
             let in_where = data.generics.predicates.iter().filter(|p| {
                 matches!(&p.ty, flux_hir::TypeRef::Path(path) if path.as_name() == Some(kw::SelfUpper))
             });
-            let range = data
-                .supertraits
-                .iter()
-                .map(|b| b.range)
-                .chain(in_where.map(|p| p.bound.range))
-                .nth(i)
-                .unwrap_or(data.name_range);
+            let range =
+                data.supertraits
+                    .iter()
+                    .map(|b| b.range)
+                    .chain(in_where.map(|p| p.bound.range))
+                    .chain(data.generics.predicates.iter().filter_map(|p| {
+                        p.ty.is_associated_bound_on_self().then_some(p.bound.range)
+                    }))
+                    .nth(i)
+                    .unwrap_or(data.name_range);
+            let clauses = if is_projected || via_projection {
+                "implied"
+            } else {
+                "super"
+            };
             found_any = true;
             diagnostics.push(Diagnostic {
                 file: data.loc.file,
                 range,
                 message: format!(
-                    "cycle detected when computing the super clauses of `{}`",
+                    "cycle detected when computing the {clauses} clauses of `{}`",
                     data.name
                 ),
             });
@@ -2000,23 +2363,36 @@ fn reaches(
     to: TraitId,
     seen: &mut Vec<TraitId>,
     path: &mut Vec<TraitId>,
-) -> bool {
+) -> Option<bool> {
     if from == to {
-        return true;
+        return Some(false);
     }
-    let supers = sigs.traits.get(from).map_or(&[][..], |s| &s.supertraits);
-    for sup in supers.iter() {
-        if seen.contains(&sup.trait_) && sup.trait_ != to {
+    let signature = sigs.traits.get(from)?;
+    for (sup, is_projected) in supertrait_edges(signature) {
+        if seen.contains(&sup) && sup != to {
             continue;
         }
-        seen.push(sup.trait_);
-        path.push(sup.trait_);
-        if reaches(sigs, sup.trait_, to, seen, path) {
-            return true;
+        seen.push(sup);
+        path.push(sup);
+        if let Some(via_projection) = reaches(sigs, sup, to, seen, path) {
+            return Some(is_projected || via_projection);
         }
         path.pop();
     }
-    false
+    None
+}
+
+fn supertrait_edges(signature: &TraitSig) -> impl Iterator<Item = (TraitId, bool)> + '_ {
+    signature
+        .supertraits
+        .iter()
+        .map(|sup| (sup.trait_, false))
+        .chain(
+            signature
+                .projected_supertraits
+                .iter()
+                .map(|sup| (sup.trait_ref.trait_, true)),
+        )
 }
 
 /// Reports bounds on types without generic parameters that do not hold,
@@ -2032,7 +2408,12 @@ pub fn check_trivial_bounds(
         // Predicates follow the written bounds, less those that did not
         // resolve; match them by their written types' text.
         for (written, &p) in generics.predicates.iter().zip(predicates) {
-            if p.self_ty.has_params() || p.trait_ref.args.iter().any(|a| a.has_params()) {
+            // A higher-ranked predicate is checked when the bound is needed,
+            // even when its written binder has no uses in the predicate.
+            if !written.bound.bound_lifetimes.is_empty()
+                || p.self_ty.has_params()
+                || p.trait_ref.args.iter().any(|a| a.has_params())
+            {
                 continue;
             }
             // A named lifetime other than `'static` is a generic parameter
@@ -2042,11 +2423,7 @@ pub fn check_trivial_bounds(
             let mut found = Vec::new();
             crate::regions::lifetimes_in(&written.ty, &mut found);
             crate::regions::lifetimes_in(&TypeRef::Path(written.bound.path.clone()), &mut found);
-            if found.iter().any(|l| {
-                !l.is_static()
-                    && !l.is_anonymous()
-                    && !written.bound.bound_lifetimes.contains(&l.name)
-            }) {
+            if found.iter().any(|l| !l.is_static() && !l.is_anonymous()) {
                 continue;
             }
             let result = flux_solve::traits::evaluate(items, sigs, &[], p);
@@ -2106,7 +2483,14 @@ fn trait_argument_requirements<'a>(
         .trait_predicates
         .get(predicate.trait_ref.trait_)
         .map_or(&[][..], |p| p.as_ref());
-    let explicit = declared.iter().map(move |p| p.subst(&args));
+    let projected = sigs
+        .traits
+        .get(predicate.trait_ref.trait_)
+        .map_or(&[][..], |sig| sig.projected_supertraits.as_ref());
+    let explicit = declared
+        .iter()
+        .filter(move |p| !projected.contains(p))
+        .map(move |p| p.subst(&args));
     let implicit = items.traits[predicate.trait_ref.trait_]
         .generics
         .params
@@ -2862,13 +3246,13 @@ impl<'a, 'd> WfCheck<'a, 'd> {
         }
         let proof = self.solver().original_memberships_only();
         for alias in aliases {
-            let goal = normalize_predicate(self.items, self.sigs, alias_predicate(alias));
+            let goal = proof.normalize_goal(alias_predicate(alias));
             if let Some((leaf, message)) = scoped_failure(
                 self.items,
                 self.sigs,
                 &proof,
                 goal,
-                flux_solve::traits::evaluate_declaration_input(
+                || flux_solve::traits::evaluate_declaration_input(
                     self.items,
                     self.sigs,
                     self.scope.env,
@@ -2901,13 +3285,13 @@ impl<'a, 'd> WfCheck<'a, 'd> {
                     continue;
                 }
                 seen.push(alias);
-                let goal = normalize_predicate(self.items, self.sigs, alias_predicate(alias));
+                let goal = proof.normalize_goal(alias_predicate(alias));
                 if let Some((_, message)) = scoped_failure(
                     self.items,
                     self.sigs,
                     &proof,
                     goal,
-                    flux_solve::traits::evaluate_in(
+                    || flux_solve::traits::evaluate_in(
                         self.items,
                         self.sigs,
                         self.scope.env,
@@ -3128,7 +3512,7 @@ fn unmet_struct_bounds(
                     sigs,
                     &proof,
                     p,
-                    flux_solve::traits::evaluate_in(
+                    || flux_solve::traits::evaluate_in(
                         items,
                         sigs,
                         scope.env,
@@ -3171,7 +3555,13 @@ fn unmet_struct_bounds(
                 }
                 let found = normalized(Ty::alias(alias));
                 let expected = normalized(q.ty);
-                if found != expected && found != Ty::ERROR && expected != Ty::ERROR {
+                // A conditional impl may need bounds from this signature,
+                // such as Send and Sync on the fields of its receiver.
+                if found != expected
+                    && found != Ty::ERROR
+                    && expected != Ty::ERROR
+                    && proof.normalize_ty(found, None) != proof.normalize_ty(expected, None)
+                {
                     out.push((
                         range.whole.unwrap_or(range.projection),
                         format!(
@@ -3224,7 +3614,7 @@ fn unmet_struct_bounds(
                     sigs,
                     &proof,
                     requirement,
-                    flux_solve::traits::evaluate_in(
+                    || flux_solve::traits::evaluate_in(
                         items,
                         sigs,
                         scope.env,
@@ -3248,7 +3638,7 @@ fn unmet_struct_bounds(
                 sigs,
                 &proof,
                 goal,
-                flux_solve::traits::evaluate_in(
+                || flux_solve::traits::evaluate_in(
                     items,
                     sigs,
                     scope.env,
@@ -3284,12 +3674,17 @@ fn scoped_failure(
     sigs: &Signatures,
     proof: &RigidSolver<'_>,
     goal: Predicate,
-    alternate: Evaluation,
+    alternate: impl FnOnce() -> Evaluation,
 ) -> Option<(Predicate, String)> {
+    let primary = proof.evaluate(goal);
+    if primary == Evaluation::Proven {
+        return None;
+    }
+    let alternate = alternate();
     if alternate == Evaluation::Proven {
         return None;
     }
-    match proof.evaluate(goal) {
+    match primary {
         Evaluation::Proven => None,
         Evaluation::Overflow => Some((goal, overflow_message(goal))),
         Evaluation::Unproven if alternate == Evaluation::Overflow => {
@@ -3395,6 +3790,23 @@ fn resolve_header_binding(bound: &HeaderBindings, (mut side, mut ty): HeaderSide
 }
 
 fn unify_header_types(a: &[Ty], b: &[Ty]) -> Option<HeaderBindings> {
+    if a.len() != b.len() {
+        return None;
+    }
+    unify_header_equations(a.iter().zip(b).map(|(&a, &b)| ((false, a), (true, b))))
+}
+
+fn unify_header_equations(
+    equations: impl IntoIterator<Item = (HeaderSide, HeaderSide)>,
+) -> Option<HeaderBindings> {
+    unify_header_equations_with(equations, HeaderBindings::default(), &|_, _| None)
+}
+
+fn unify_header_equations_with(
+    equations: impl IntoIterator<Item = (HeaderSide, HeaderSide)>,
+    mut bound: HeaderBindings,
+    output: &impl Fn(&HeaderBindings, HeaderSide) -> Option<HeaderSide>,
+) -> Option<HeaderBindings> {
     fn occurs(bound: &HeaderBindings, var: (bool, u32), ty: HeaderSide, depth: u32) -> bool {
         let (side, ty) = resolve_header_binding(bound, ty);
         if depth > 64 {
@@ -3424,7 +3836,13 @@ fn unify_header_types(a: &[Ty], b: &[Ty]) -> Option<HeaderBindings> {
             _ => false,
         }
     }
-    fn unify(bound: &mut HeaderBindings, a: HeaderSide, b: HeaderSide, depth: u32) -> bool {
+    fn unify(
+        bound: &mut HeaderBindings,
+        a: HeaderSide,
+        b: HeaderSide,
+        depth: u32,
+        output: &impl Fn(&HeaderBindings, HeaderSide) -> Option<HeaderSide>,
+    ) -> bool {
         if depth > 64 {
             return true;
         }
@@ -3432,12 +3850,17 @@ fn unify_header_types(a: &[Ty], b: &[Ty]) -> Option<HeaderBindings> {
             resolve_header_binding(bound, a),
             resolve_header_binding(bound, b),
         );
+        let rewritten_a = output(bound, a).unwrap_or(a);
+        let rewritten_b = output(bound, b).unwrap_or(b);
+        if rewritten_a != a || rewritten_b != b {
+            return unify(bound, rewritten_a, rewritten_b, depth + 1, output);
+        }
         let mut all = |xs: &[Ty], ys: &[Ty]| {
             xs.len() == ys.len()
                 && xs
                     .iter()
                     .zip(ys)
-                    .all(|(&s, &t)| unify(bound, (a.0, s), (b.0, t), depth + 1))
+                    .all(|(&s, &t)| unify(bound, (a.0, s), (b.0, t), depth + 1, output))
         };
         match (a.1.kind(), b.1.kind()) {
             (TyKind::Error, _) | (_, TyKind::Error) => true,
@@ -3459,13 +3882,15 @@ fn unify_header_types(a: &[Ty], b: &[Ty]) -> Option<HeaderBindings> {
             (TyKind::Tuple(xs), TyKind::Tuple(ys)) => all(xs, ys),
             (TyKind::Ref(m, x), TyKind::Ref(n, y))
             | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => {
-                m == n && unify(bound, (a.0, x), (b.0, y), depth + 1)
+                m == n && unify(bound, (a.0, x), (b.0, y), depth + 1, output)
             }
             (TyKind::Array(x, m), TyKind::Array(y, n)) => {
-                unify(bound, (a.0, m), (b.0, n), depth + 1)
-                    && unify(bound, (a.0, x), (b.0, y), depth + 1)
+                unify(bound, (a.0, m), (b.0, n), depth + 1, output)
+                    && unify(bound, (a.0, x), (b.0, y), depth + 1, output)
             }
-            (TyKind::Slice(x), TyKind::Slice(y)) => unify(bound, (a.0, x), (b.0, y), depth + 1),
+            (TyKind::Slice(x), TyKind::Slice(y)) => {
+                unify(bound, (a.0, x), (b.0, y), depth + 1, output)
+            }
             (TyKind::Dynamic(x), TyKind::Dynamic(y)) => {
                 x.trait_ == y.trait_
                     && x.auto_traits == y.auto_traits
@@ -3482,12 +3907,10 @@ fn unify_header_types(a: &[Ty], b: &[Ty]) -> Option<HeaderBindings> {
             _ => a.1 == b.1,
         }
     }
-    let mut bound = HeaderBindings::default();
-    (a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(&x, &y)| unify(&mut bound, (false, x), (true, y), 0)))
-    .then_some(bound)
+    equations
+        .into_iter()
+        .all(|(a, b)| unify(&mut bound, a, b, 0, output))
+        .then_some(bound)
 }
 
 struct HeaderSubstitution<'a> {
@@ -3649,7 +4072,20 @@ fn check_overlap(
                 let Some(bindings) = unify_header_types(&a_header, &b_header) else {
                     continue;
                 };
-                if intersection_excluded_by_bounds(items, sigs, a, later, &bindings) {
+                let Some(bindings) =
+                    refine_header_intersection(items, sigs, own, &a_header, &b_header, bindings)
+                else {
+                    continue;
+                };
+                if intersection_excluded_by_self_projections(
+                    items,
+                    sigs,
+                    own,
+                    [a, later],
+                    [&a_header, &b_header],
+                    &bindings,
+                ) || intersection_excluded_by_bounds(items, sigs, a, later, &bindings)
+                {
                     continue;
                 }
                 let mut subst = HeaderSubstitution::new(&bindings);
@@ -3715,10 +4151,18 @@ fn check_copy_impls(
             continue;
         };
         let env = elaborate(sigs, sigs.impl_predicates.get(id).map_or(&[], |p| p));
+        let projections = sigs.impl_projections.get(id).map_or(&[][..], |p| p);
         if let TyKind::Adt(adt, args) = self_ty.kind()
-            && sigs.structs[adt.strukt]
-                .iter()
-                .any(|f| !is_copy(items, sigs, &env, f.subst(args)))
+            && sigs.structs[adt.strukt].iter().any(|field| {
+                let field = flux_solve::traits::normalize_with_memberships(
+                    items,
+                    sigs,
+                    projections,
+                    &env,
+                    field.subst(args),
+                );
+                !is_copy(items, sigs, &env, field)
+            })
         {
             diagnostics.push(Diagnostic {
                 file: imp.file,

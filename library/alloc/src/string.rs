@@ -30,7 +30,24 @@ impl core::convert::AsRef<str> for String {
     fn as_ref(&self) -> &str { self }
 }
 
+impl core::convert::AsMut<str> for String {
+    fn as_mut(&mut self) -> &mut str { self.as_mut_str() }
+}
+
+impl core::convert::TryFrom<Vec<u8>> for String {
+    type Error = FromUtf8Error;
+
+    fn try_from(value: Vec<u8>) -> Result<Self, Self::Error> { Self::from_utf8(value) }
+}
+
+impl core::convert::TryFrom<crate::ffi::CString> for String {
+    type Error = crate::ffi::IntoStringError;
+
+    fn try_from(value: crate::ffi::CString) -> Result<Self, Self::Error> { value.into_string() }
+}
+
 /// Bytes that are not UTF-8, given back.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FromUtf8Error {
     bytes: Vec<u8>,
     error: core::str::Utf8Error,
@@ -39,6 +56,11 @@ pub struct FromUtf8Error {
 impl FromUtf8Error {
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
+    }
+
+    /// Replaces invalid UTF-8 sequences with U+FFFD.
+    pub fn into_utf8_lossy(self) -> String {
+        String::replace_invalid_utf8(&self.bytes, self.error)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -112,6 +134,18 @@ impl String {
             Ok(text) => return crate::borrow::Cow::Borrowed(text),
             Err(error) => error,
         };
+        crate::borrow::Cow::Owned(Self::replace_invalid_utf8(v, first))
+    }
+
+    /// Converts an owned buffer, reusing its allocation when it is valid UTF-8.
+    pub fn from_utf8_lossy_owned(v: Vec<u8>) -> String {
+        match Self::from_utf8(v) {
+            Ok(text) => text,
+            Err(invalid) => invalid.into_utf8_lossy(),
+        }
+    }
+
+    fn replace_invalid_utf8(v: &[u8], first: core::str::Utf8Error) -> String {
         let mut result = String::with_capacity(v.len());
         let mut rest = v;
         let mut error = first;
@@ -133,7 +167,7 @@ impl String {
                 Err(next) => error = next,
             }
         }
-        crate::borrow::Cow::Owned(result)
+        result
     }
 
     /// `bytes` as a string, which must be UTF-8.
@@ -156,21 +190,28 @@ impl String {
         unsafe { core::str::from_utf8_unchecked(self.vec.as_slice()) }
     }
 
-    pub fn as_mut_str(&mut self) -> &mut str {
-        self
+    pub const fn as_mut_str(&mut self) -> &mut str {
+        // SAFETY: mutation through str preserves the String's UTF-8 invariant.
+        unsafe { core::str::from_utf8_unchecked_mut(self.vec.as_mut_slice()) }
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.vec
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.vec.as_slice()
     }
 
     /// Its bytes, as a vector.
-    pub fn into_bytes(self) -> Vec<u8> {
+    #[rustc_allow_const_fn_unstable(const_precise_live_drops)]
+    pub const fn into_bytes(self) -> Vec<u8> {
         self.vec
     }
 
+    /// Returns the buffer, byte length, and capacity without freeing storage.
+    pub fn into_raw_parts(self) -> (*mut u8, usize, usize) {
+        self.vec.into_raw_parts()
+    }
+
     /// Its bytes, which must stay UTF-8.
-    pub unsafe fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+    pub const unsafe fn as_mut_vec(&mut self) -> &mut Vec<u8> {
         &mut self.vec
     }
 
@@ -214,9 +255,7 @@ impl String {
         let core::ops::Range { start, end } = core::slice::range(range, ..self.len());
         assert!(self.is_char_boundary(start));
         assert!(self.is_char_boundary(end));
-        let removed = String::from(&self[start..end]);
-        self.replace_range(start..end, "");
-        Drain { chars: removed, front: 0, marker: core::marker::PhantomData }
+        Drain { string: self, start, end, front: start, back: end }
     }
 
     /// Appends a copy of the given range of the string.
@@ -236,11 +275,17 @@ impl String {
 
     /// Decodes UTF-16, failing on an unpaired surrogate.
     pub fn from_utf16(v: &[u16]) -> Result<String, FromUtf16Error> {
-        let mut result = String::with_capacity(v.len());
-        for c in core::char::decode_utf16(v.iter().copied()) {
+        Self::from_utf16_units(v.iter().copied(), v.len())
+    }
+
+    fn from_utf16_units<I: IntoIterator<Item = u16>>(
+        units: I, capacity: usize,
+    ) -> Result<String, FromUtf16Error> {
+        let mut result = String::with_capacity(capacity);
+        for c in core::char::decode_utf16(units) {
             match c {
                 Ok(c) => result.push(c),
-                Err(_) => return Err(FromUtf16Error(())),
+                Err(_) => return Err(FromUtf16Error { kind: FromUtf16ErrorKind::LoneSurrogate }),
             }
         }
         Ok(result)
@@ -249,6 +294,47 @@ impl String {
     /// Decodes UTF-16, replacing each unpaired surrogate with U+FFFD.
     pub fn from_utf16_lossy(v: &[u16]) -> String {
         core::char::decode_utf16(v.iter().copied()).map(|r| r.unwrap_or(core::char::REPLACEMENT_CHARACTER)).collect()
+    }
+
+    /// Decodes little-endian UTF-16 bytes.
+    pub fn from_utf16le(v: &[u8]) -> Result<String, FromUtf16Error> {
+        Self::decode_utf16_bytes(v, u16::from_le_bytes)
+    }
+
+    /// Decodes big-endian UTF-16 bytes.
+    pub fn from_utf16be(v: &[u8]) -> Result<String, FromUtf16Error> {
+        Self::decode_utf16_bytes(v, u16::from_be_bytes)
+    }
+
+    fn decode_utf16_bytes<F: FnMut([u8; 2]) -> u16>(
+        v: &[u8], decode: F,
+    ) -> Result<String, FromUtf16Error> {
+        let (chunks, rest) = v.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(FromUtf16Error { kind: FromUtf16ErrorKind::OddBytes });
+        }
+        Self::from_utf16_units(chunks.iter().copied().map(decode), chunks.len())
+    }
+
+    /// Decodes little-endian UTF-16 bytes, replacing invalid parts with U+FFFD.
+    pub fn from_utf16le_lossy(v: &[u8]) -> String {
+        Self::decode_utf16_bytes_lossy(v, u16::from_le_bytes)
+    }
+
+    /// Decodes big-endian UTF-16 bytes, replacing invalid parts with U+FFFD.
+    pub fn from_utf16be_lossy(v: &[u8]) -> String {
+        Self::decode_utf16_bytes_lossy(v, u16::from_be_bytes)
+    }
+
+    fn decode_utf16_bytes_lossy<F: FnMut([u8; 2]) -> u16>(v: &[u8], decode: F) -> String {
+        let (chunks, rest) = v.as_chunks::<2>();
+        let mut result: String = core::char::decode_utf16(chunks.iter().copied().map(decode))
+            .map(|value| value.unwrap_or(core::char::REPLACEMENT_CHARACTER))
+            .collect();
+        if !rest.is_empty() {
+            result.push(core::char::REPLACEMENT_CHARACTER);
+        }
+        result
     }
 
     pub fn remove(&mut self, idx: usize) -> char {
@@ -311,15 +397,15 @@ impl String {
         self.vec.clear();
     }
 
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.vec.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.vec.is_empty()
     }
 
-    pub fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         self.vec.capacity()
     }
 
@@ -627,41 +713,79 @@ impl core::str::Pattern for &String {
     }
 }
 
+/// Converting a string slice to an owned string cannot fail.
+pub type ParseError = !;
+
 impl core::str::FromStr for String {
-    type Err = core::convert::Infallible;
-    fn from_str(s: &str) -> Result<String, core::convert::Infallible> { Ok(String::from(s)) }
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<String, ParseError> {
+        Ok(String::from(s))
+    }
 }
 
-/// The error from String::from_utf16: an unpaired surrogate.
+/// The error from decoding invalid UTF-16.
 #[derive(Debug)]
-pub struct FromUtf16Error(());
+pub struct FromUtf16Error {
+    kind: FromUtf16ErrorKind,
+}
+#[derive(Debug)]
+enum FromUtf16ErrorKind {
+    LoneSurrogate,
+    OddBytes,
+}
 impl fmt::Display for FromUtf16Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt("invalid utf-16: lone surrogate found", f)
+        f.write_str(match self.kind {
+            FromUtf16ErrorKind::LoneSurrogate => "invalid utf-16: lone surrogate found",
+            FromUtf16ErrorKind::OddBytes => "invalid utf-16: odd number of bytes",
+        })
     }
 }
 impl core::error::Error for FromUtf16Error {}
 
 /// The characters removed by String::drain.
-pub struct Drain<'a> { chars: String, front: usize, marker: core::marker::PhantomData<&'a mut String> }
-impl Drain<'_> {
-    pub fn as_str(&self) -> &str { &self.chars[self.front..] }
+pub struct Drain<'a> {
+    string: &'a mut String,
+    start: usize,
+    end: usize,
+    front: usize,
+    back: usize,
 }
+impl Drain<'_> {
+    pub fn as_str(&self) -> &str { &self.string[self.front..self.back] }
+}
+impl AsRef<str> for Drain<'_> {
+    fn as_ref(&self) -> &str { self.as_str() }
+}
+impl AsRef<[u8]> for Drain<'_> {
+    fn as_ref(&self) -> &[u8] { self.as_str().as_bytes() }
+}
+impl Drop for Drain<'_> {
+    fn drop(&mut self) {
+        let bytes = &mut self.string.vec;
+        let len = bytes.len();
+        bytes.copy_within(self.end..len, self.start);
+        bytes.truncate(len - (self.end - self.start));
+    }
+}
+// The range is validated before the drain takes exclusive access. Its
+// destructor removes that range and preserves the UTF-8 invariant.
+impl core::panic::UnwindSafe for Drain<'_> {}
+
 impl Iterator for Drain<'_> {
     type Item = char;
     fn next(&mut self) -> Option<char> {
-        let c = self.chars[self.front..].chars().next()?;
+        let c = self.as_str().chars().next()?;
         self.front += c.len_utf8();
         Some(c)
     }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.chars[self.front..].chars().size_hint() }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.as_str().chars().size_hint() }
 }
 impl DoubleEndedIterator for Drain<'_> {
     fn next_back(&mut self) -> Option<char> {
-        if self.front == self.chars.len() { return None; }
-        let c = self.chars[self.front..].chars().next_back()?;
-        let len = self.chars.len() - c.len_utf8();
-        self.chars.truncate(len);
+        let c = self.as_str().chars().next_back()?;
+        self.back -= c.len_utf8();
         Some(c)
     }
 }

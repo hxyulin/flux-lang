@@ -41,7 +41,10 @@ impl Collector<'_> {
                 continue;
             };
             let attrs = crate::cfg::Attrs::new(f.attrs());
-            if !attrs.iter().any(|attr| attr_name(attr) == Some("test")) {
+            if !attrs
+                .iter()
+                .any(|attr| self.is_test_attr(function.loc.module, attr))
+            {
                 continue;
             }
             if function.is_unsafe
@@ -126,7 +129,6 @@ impl Collector<'_> {
                 self.db.file(root).edition,
             );
             let file = self.db.add_expansion(parse, root);
-            self.items.expansion_files.insert(file, root);
             let shared = self.db.shared(file);
             self.items.insert_file(file, shared.clone());
             let nodes = shared

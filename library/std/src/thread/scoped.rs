@@ -85,6 +85,12 @@ pub struct Scope<'scope, 'env: 'scope> {
     env: PhantomData<&'env mut &'env ()>,
 }
 
+impl core::fmt::Debug for Scope<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Scope").finish_non_exhaustive()
+    }
+}
+
 struct Threads {
     registry: Mutex<Vec<Arc<JoinState>>>,
 }
@@ -214,7 +220,8 @@ impl Drop for Attributes {
     }
 }
 
-fn start<F: FnOnce() -> T, T>(
+// The caller must ensure borrowed data in the job and result outlives the worker.
+unsafe fn start<F: FnOnce() -> T + Send, T: Send>(
     f: F,
     registry: Option<&Threads>,
     name: Option<crate::alloc_crate::string::String>,
@@ -245,8 +252,8 @@ fn start<F: FnOnce() -> T, T>(
     let mut id: NativeThread = 0 as NativeThread;
     let job = Box::into_raw(job);
     let attributes_pointer = attributes.words.as_ptr() as *const u8;
-    // SAFETY: callback owns job after successful creation. Scoped callers
-    // register a join obligation; detached callers require static ownership.
+    // SAFETY: the callback owns job after successful creation. The caller
+    // guarantees that borrowed data in the job stays live.
     let error = unsafe { pthread_create(&mut id, attributes_pointer, run::<F, T>, job as *mut u8) };
     if error != 0 {
         drop(state);
@@ -266,7 +273,18 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let (packet, thread) = start(f, None, name, stack_size)?;
+    // SAFETY: both the closure and its result are Send and own 'static data.
+    unsafe { spawn_unchecked(name, stack_size, f) }
+}
+
+pub(super) unsafe fn spawn_unchecked<F, T>(name: Option<crate::alloc_crate::string::String>, stack_size: Option<usize>, f: F) -> crate::io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    // SAFETY: both values are Send and the caller guarantees their borrows
+    // stay live for all accesses by the worker.
+    let (packet, thread) = unsafe { start(f, None, name, stack_size) }?;
     Ok(JoinHandle { packet, thread })
 }
 
@@ -290,7 +308,8 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         F: FnOnce() -> T + Send + 'scope,
         T: Send + 'scope,
     {
-        let (packet, thread) = start(f, Some(&self.threads), name, stack_size)?;
+        // SAFETY: the scope registers and joins every worker before its borrows expire.
+        let (packet, thread) = unsafe { start(f, Some(&self.threads), name, stack_size) }?;
         Ok(ScopedJoinHandle { packet, thread, scope: PhantomData })
     }
 }

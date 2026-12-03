@@ -164,7 +164,7 @@ pub struct Body {
     /// The function whose body (or closure in its body) this is: whose
     /// signature and bounds it has.
     pub owner: Option<FunctionId>,
-    /// The constant whose initializer this is, preserving its impl environment.
+    /// The constant whose initializer or closure needs its impl environment.
     pub constant_owner: Option<flux_hir::ConstId>,
     /// The values [`Constant::Promoted`] refers to.
     pub promoted: Vec<eval::Value>,
@@ -254,7 +254,7 @@ pub struct Upvars {
     /// given there may not outlive the call. Not where its signature
     /// follows from a bound, whose lifetimes it then has.
     pub annotated_refs: bool,
-    /// Parameter slots explicitly tied to static or enclosing named lifetimes.
+    /// Parameter slots named by the enclosing scope or left to inference.
     pub fixed_args: Vec<u32>,
 }
 
@@ -325,12 +325,11 @@ impl Body {
     }
 
     pub fn place_ty(&self, place: &Place, sigs: &Signatures) -> Ty {
-        let local_ty = PlaceTy::from(self.locals[place.local].ty);
-        place
-            .projection
-            .iter()
-            .fold(local_ty, |ty, &elem| ty.project(elem, sigs))
-            .ty
+        PlaceTy::from(self.locals[place.local].ty).project_path(
+            &place.projection,
+            sigs,
+            std::convert::identity,
+        )
     }
 
     pub fn operand_ty(&self, operand: &Operand, sigs: &Signatures) -> Ty {
@@ -428,6 +427,25 @@ impl From<Ty> for PlaceTy {
 }
 
 impl PlaceTy {
+    /// A projection can expose an associated type that the next projection
+    /// needs in its normalized form.
+    pub(crate) fn project_path(
+        self,
+        path: &[ProjectionElem],
+        sigs: &Signatures,
+        normalize: impl Fn(Ty) -> Ty,
+    ) -> Ty {
+        path.iter()
+            .fold(self, |ty, &elem| {
+                let mut projected = ty.project(elem, sigs);
+                if projected.ty.has_aliases() {
+                    projected.ty = normalize(projected.ty);
+                }
+                projected
+            })
+            .ty
+    }
+
     /// The type of `elem` of a place of this type.
     pub fn project(self, elem: ProjectionElem, sigs: &Signatures) -> PlaceTy {
         let ty = match (elem, self.ty.kind()) {
@@ -1060,6 +1078,7 @@ pub struct FileMir {
     /// literals, once evaluated.
     pub discriminants: Discriminants,
     pub diagnostics: Vec<flux_hir::Diagnostic>,
+    pub warnings: Vec<flux_hir::Diagnostic>,
     /// [`Body::bugs`] of every body, also among `diagnostics`: code
     /// type checking should have ruled out, a bug in flux. Debug builds
     /// panic on them instead.

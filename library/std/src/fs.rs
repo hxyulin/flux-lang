@@ -4,6 +4,7 @@ use crate::alloc_crate::vec::Vec;
 use crate::ffi::OsString;
 use crate::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use crate::path::{Path, PathBuf};
+use crate::time::{SystemTime, Timespec};
 
 mod native {
     #[cfg(target_os = "macos")]
@@ -21,7 +22,12 @@ mod native {
         pub fn fcntl(fd: i32, command: i32, ...) -> i32;
         pub fn flock(fd: i32, operation: i32) -> i32;
         pub fn fchmod(fd: i32, mode: Mode) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn futimens(fd: i32, times: *const crate::time::Timespec) -> i32;
         pub fn chmod(path: *const core::ffi::c_char, mode: Mode) -> i32;
+        pub fn chown(path: *const core::ffi::c_char, uid: u32, gid: u32) -> i32;
+        pub fn lchown(path: *const core::ffi::c_char, uid: u32, gid: u32) -> i32;
+        pub fn chroot(path: *const core::ffi::c_char) -> i32;
         pub fn mkdir(path: *const core::ffi::c_char, mode: Mode) -> i32;
         pub fn rmdir(path: *const core::ffi::c_char) -> i32;
         pub fn rename(from: *const core::ffi::c_char, to: *const core::ffi::c_char) -> i32;
@@ -54,7 +60,7 @@ const READ_FLAGS: i32 = 0x1000000; // O_RDONLY | O_CLOEXEC.
 #[cfg(target_os = "linux")]
 const READ_FLAGS: i32 = 0x80000; // O_RDONLY | O_CLOEXEC.
 
-fn c_path(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn c_path(path: &Path) -> Result<Vec<u8>> {
     let bytes = path.as_os_str().as_encoded_bytes();
     if bytes.contains(&0) { return Err(Error::nul_path()); }
     let mut result = bytes.to_vec(); result.push(0); Ok(result)
@@ -164,6 +170,162 @@ const DUPLICATE_CLOEXEC: i32 = 67;
 #[cfg(target_os = "linux")]
 const DUPLICATE_CLOEXEC: i32 = 1030;
 
+#[cfg(target_os = "linux")]
+const UTIME_OMIT: i64 = (1 << 30) - 2;
+
+/// The access and modification times to update on a file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileTimes {
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    #[cfg(target_os = "macos")]
+    created: Option<SystemTime>,
+}
+
+impl FileTimes {
+    /// Starts with neither timestamp selected.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the new access time.
+    pub fn set_accessed(mut self, time: SystemTime) -> Self {
+        self.accessed = Some(time);
+        self
+    }
+
+    /// Sets the new modification time.
+    pub fn set_modified(mut self, time: SystemTime) -> Self {
+        self.modified = Some(time);
+        self
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_created(mut self, time: SystemTime) -> Self {
+        self.created = Some(time);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn timestamps(&self) -> [Timespec; 2] {
+        fn timestamp(time: Option<SystemTime>) -> Timespec {
+            match time {
+                Some(time) => time.to_timespec(),
+                None => Timespec { secs: 0, nanos: UTIME_OMIT },
+            }
+        }
+        [timestamp(self.accessed), timestamp(self.modified)]
+    }
+}
+
+/// Updates the selected times, following symbolic links.
+pub fn set_times<P: AsRef<Path>>(path: P, times: FileTimes) -> Result<()> {
+    set_path_times(path.as_ref(), times, true)
+}
+
+/// Updates the selected times on the path itself, including symbolic links.
+pub fn set_times_nofollow<P: AsRef<Path>>(path: P, times: FileTimes) -> Result<()> {
+    set_path_times(path.as_ref(), times, false)
+}
+
+#[cfg(target_os = "linux")]
+fn set_path_times(path: &Path, times: FileTimes, follow: bool) -> Result<()> {
+    unsafe extern "C" {
+        fn utimensat(dir: i32, path: *const u8, times: *const Timespec, flags: i32) -> i32;
+    }
+    const CURRENT_DIRECTORY: i32 = -100; // AT_FDCWD
+    const NOFOLLOW: i32 = 0x100; // AT_SYMLINK_NOFOLLOW
+    let path = c_path(path)?;
+    let times = times.timestamps();
+    let flags = if follow { 0 } else { NOFOLLOW };
+    // SAFETY: path is terminated and times contains two native timespecs.
+    if unsafe { utimensat(CURRENT_DIRECTORY, path.as_ptr(), times.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod darwin_times {
+    use super::{Error, FileTimes, Path, Result, Timespec, c_path};
+
+    #[repr(C)]
+    struct AttrList {
+        bitmap_count: u16,
+        reserved: u16,
+        common: u32,
+        volume: u32,
+        directory: u32,
+        file: u32,
+        fork: u32,
+    }
+    unsafe extern "C" {
+        fn setattrlist(path: *const u8, list: *mut AttrList, times: *mut Timespec,
+                       len: usize, flags: u32) -> i32;
+        fn fsetattrlist(fd: i32, list: *mut AttrList, times: *mut Timespec,
+                        len: usize, flags: u32) -> i32;
+    }
+    const CREATED: u32 = 0x200; // ATTR_CMN_CRTIME
+    const MODIFIED: u32 = 0x400; // ATTR_CMN_MODTIME
+    const ACCESSED: u32 = 0x1000; // ATTR_CMN_ACCTIME
+    const NOFOLLOW: u32 = 1; // FSOPT_NOFOLLOW
+
+    struct Attributes {
+        list: AttrList,
+        times: [Timespec; 3],
+        size: usize,
+    }
+
+    impl Attributes {
+        fn new(times: FileTimes) -> Self {
+            let mut list = AttrList {
+                bitmap_count: 5, reserved: 0, common: 0, volume: 0, directory: 0, file: 0, fork: 0,
+            };
+            let mut values = [
+                Timespec { secs: 0, nanos: 0 },
+                Timespec { secs: 0, nanos: 0 },
+                Timespec { secs: 0, nanos: 0 },
+            ];
+            let mut len = 0;
+            // Darwin expects selected times packed in ascending attribute order.
+            for (bit, time) in [
+                (CREATED, times.created), (MODIFIED, times.modified), (ACCESSED, times.accessed),
+            ] {
+                if let Some(time) = time {
+                    list.common |= bit;
+                    values[len] = time.to_timespec();
+                    len += 1;
+                }
+            }
+            Self { list, times: values, size: len * core::mem::size_of::<Timespec>() }
+        }
+    }
+
+    pub(super) fn set_path_times(path: &Path, times: FileTimes, follow: bool) -> Result<()> {
+        let path = c_path(path)?;
+        let mut attributes = Attributes::new(times);
+        let flags = if follow { 0 } else { NOFOLLOW };
+        // SAFETY: the path is terminated and the buffer matches the bitmap.
+        let result = unsafe { setattrlist(
+            path.as_ptr(), &mut attributes.list, attributes.times.as_mut_ptr(), attributes.size, flags,
+        ) };
+        if result == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    }
+
+    pub(super) fn set_file_times(fd: i32, times: FileTimes) -> Result<()> {
+        let mut attributes = Attributes::new(times);
+        // SAFETY: the file remains live and the buffer matches the bitmap.
+        let result = unsafe { fsetattrlist(
+            fd, &mut attributes.list, attributes.times.as_mut_ptr(), attributes.size, 0,
+        ) };
+        if result == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+use darwin_times::set_path_times;
+
 /// An owned operating-system file descriptor, closed exactly once on drop.
 pub struct File { descriptor: Descriptor }
 impl File {
@@ -238,6 +400,28 @@ impl File {
     pub fn set_permissions(&self,permissions:Permissions)->Result<()>{
         // SAFETY: fd is live; native mode_t receives its exact platform width.
         if unsafe{native::fchmod(self.raw_fd(),permissions.mode as native::Mode)}<0{Err(Error::last_os_error())}else{Ok(())}
+    }
+
+    /// Updates the selected timestamps without changing the other timestamp.
+    pub fn set_times(&self, times: FileTimes) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        return darwin_times::set_file_times(self.raw_fd(), times);
+        #[cfg(target_os = "linux")]
+        {
+            let timestamps = times.timestamps();
+            // SAFETY: the descriptor remains live and futimens reads exactly
+            // two native timespec values, with access time first.
+            if unsafe { native::futimens(self.raw_fd(), timestamps.as_ptr()) } < 0 {
+                Err(Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// Updates the file's modification time.
+    pub fn set_modified(&self, time: SystemTime) -> Result<()> {
+        self.set_times(FileTimes::new().set_modified(time))
     }
 }
 // flock operations, identical on Darwin and Linux.
@@ -419,6 +603,26 @@ pub fn set_permissions<P:AsRef<Path>>(path:P,permissions:Permissions)->Result<()
     // SAFETY: path is NUL-terminated and mode has native mode_t width.
     if unsafe{native::chmod(name.as_ptr() as *const core::ffi::c_char,permissions.mode as native::Mode)}<0{Err(Error::last_os_error())}else{Ok(())}
 }
+
+pub(crate) fn change_owner(path: &Path, uid: Option<u32>, gid: Option<u32>, follow_links: bool) -> Result<()> {
+    let name = c_path(path)?;
+    let name = name.as_ptr() as *const core::ffi::c_char;
+    let uid = uid.unwrap_or(u32::MAX);
+    let gid = gid.unwrap_or(u32::MAX);
+    // SAFETY: the path is NUL-terminated and stays live through either call.
+    let result = unsafe {
+        if follow_links { native::chown(name, uid, gid) } else { native::lchown(name, uid, gid) }
+    };
+    if result < 0 { Err(Error::last_os_error()) } else { Ok(()) }
+}
+
+pub(crate) fn chroot(path: &Path) -> Result<()> {
+    let name = c_path(path)?;
+    // SAFETY: the path is NUL-terminated and stays live through the call.
+    let result = unsafe { native::chroot(name.as_ptr() as *const core::ffi::c_char) };
+    if result < 0 { Err(Error::last_os_error()) } else { Ok(()) }
+}
+
 pub fn write<P:AsRef<Path>,C:AsRef<[u8]>>(path:P,contents:C)->Result<()>{File::create(path)?.write_all(contents.as_ref())}
 /// Options for creating directories, including parents and Unix permissions.
 #[derive(Debug)]
@@ -487,7 +691,7 @@ pub fn remove_dir<P: AsRef<Path>>(path: P) -> Result<()> {
 }
 
 /// The kind of a directory entry, without following symbolic links.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileType { pub(crate) mode: u32 }
 impl FileType {
     pub fn is_file(&self) -> bool { self.mode & 0xf000 == 0x8000 }

@@ -1,5 +1,5 @@
 //! Nonnegative time spans available without an allocator or operating system.
-use crate::ops::{Add, AddAssign, Div, Sub, SubAssign};
+use crate::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Sub, SubAssign};
 
 const NANOS_PER_SEC: u32 = 1_000_000_000;
 
@@ -60,6 +60,25 @@ impl Duration {
     pub const fn from_secs(secs: u64) -> Self {
         Self { secs, nanos: 0 }
     }
+
+    /// Creates a duration in whole minutes, panicking on overflow.
+    #[must_use]
+    pub const fn from_mins(mins: u64) -> Self {
+        match mins.checked_mul(60) {
+            Some(secs) => Self::from_secs(secs),
+            None => panic!("overflow in Duration::from_mins"),
+        }
+    }
+
+    /// Creates a duration in whole hours, panicking on overflow.
+    #[must_use]
+    pub const fn from_hours(hours: u64) -> Self {
+        match hours.checked_mul(3600) {
+            Some(secs) => Self::from_secs(secs),
+            None => panic!("overflow in Duration::from_hours"),
+        }
+    }
+
     pub const fn from_millis(millis: u64) -> Self {
         Self::new(millis / 1_000, ((millis % 1_000) * 1_000_000) as u32)
     }
@@ -71,6 +90,18 @@ impl Duration {
             nanos / NANOS_PER_SEC as u64,
             (nanos % NANOS_PER_SEC as u64) as u32,
         )
+    }
+
+    /// Creates a duration from nanoseconds, panicking above `Duration::MAX`.
+    #[must_use]
+    #[track_caller]
+    pub const fn from_nanos_u128(nanos: u128) -> Self {
+        let secs = nanos / NANOS_PER_SEC as u128;
+        assert!(
+            secs <= u64::MAX as u128,
+            "overflow in `Duration::from_nanos_u128`"
+        );
+        Self::new(secs as u64, (nanos % NANOS_PER_SEC as u128) as u32)
     }
 
     /// Converts seconds, panicking if the value cannot form a duration.
@@ -162,15 +193,53 @@ impl Duration {
     pub const fn as_millis(&self) -> u128 {
         self.as_nanos() / 1_000_000
     }
-    pub fn as_secs_f64(&self) -> f64 {
+    pub const fn as_secs_f64(&self) -> f64 {
         self.secs as f64 + self.nanos as f64 / NANOS_PER_SEC as f64
     }
     /// Returns the elapsed seconds and fractional seconds as `f32`.
     pub const fn as_secs_f32(&self) -> f32 {
         self.secs as f32 + self.nanos as f32 / NANOS_PER_SEC as f32
     }
+
+    /// Multiplies this duration by a floating-point scalar.
+    pub fn mul_f64(self, rhs: f64) -> Self {
+        Self::from_secs_f64(rhs * self.as_secs_f64())
+    }
+
+    /// Multiplies this duration using double-precision arithmetic.
+    pub fn mul_f32(self, rhs: f32) -> Self {
+        self.mul_f64(rhs as f64)
+    }
+
+    /// Divides this duration by a floating-point scalar.
+    pub fn div_f64(self, rhs: f64) -> Self {
+        Self::from_secs_f64(self.as_secs_f64() / rhs)
+    }
+
+    /// Divides this duration using double-precision arithmetic.
+    pub fn div_f32(self, rhs: f32) -> Self {
+        self.div_f64(rhs as f64)
+    }
+
     pub const fn is_zero(&self) -> bool {
         self.secs == 0 && self.nanos == 0
+    }
+
+    /// Returns the absolute difference between two durations.
+    #[must_use]
+    pub const fn abs_diff(self, other: Self) -> Self {
+        match self.checked_sub(other) {
+            Some(diff) => diff,
+            None => other.checked_sub(self).unwrap(),
+        }
+    }
+
+    /// Returns the ratio of two durations in single precision.
+    pub const fn div_duration_f32(self, rhs: Self) -> f32 {
+        let scale = NANOS_PER_SEC as f32;
+        let lhs_nanos = self.secs as f32 * scale + self.nanos as f32;
+        let rhs_nanos = rhs.secs as f32 * scale + rhs.nanos as f32;
+        lhs_nanos / rhs_nanos
     }
 
     /// Returns the ratio of two durations in floating point.
@@ -250,18 +319,26 @@ impl Duration {
         }
     }
 
-    /// `self * rhs`, or [`Duration::MAX`] on overflow.
-    pub const fn saturating_mul(self, rhs: u32) -> Self {
+    /// Multiplies by `rhs`, returning `None` on overflow.
+    pub const fn checked_mul(self, rhs: u32) -> Option<Self> {
         let nanos = self.nanos as u64 * rhs as u64;
         let Some(secs) = self.secs.checked_mul(rhs as u64) else {
-            return Self::MAX;
+            return None;
         };
         let scale = NANOS_PER_SEC as u64;
         match secs.checked_add(nanos / scale) {
-            Some(secs) => Self {
+            Some(secs) => Some(Self {
                 secs,
                 nanos: (nanos % scale) as u32,
-            },
+            }),
+            None => None,
+        }
+    }
+
+    /// `self * rhs`, or [`Duration::MAX`] on overflow.
+    pub const fn saturating_mul(self, rhs: u32) -> Self {
+        match self.checked_mul(rhs) {
+            Some(product) => product,
             None => Self::MAX,
         }
     }
@@ -307,6 +384,39 @@ impl Div<u32> for Duration {
     fn div(self, rhs: u32) -> Self {
         self.checked_div(rhs)
             .expect("divide by zero error when dividing duration by scalar")
+    }
+}
+
+impl DivAssign<u32> for Duration {
+    #[track_caller]
+    fn div_assign(&mut self, rhs: u32) {
+        *self = *self / rhs;
+    }
+}
+
+impl Mul<u32> for Duration {
+    type Output = Self;
+
+    #[track_caller]
+    fn mul(self, rhs: u32) -> Self {
+        self.checked_mul(rhs)
+            .expect("overflow when multiplying duration by scalar")
+    }
+}
+
+impl Mul<Duration> for u32 {
+    type Output = Duration;
+
+    #[track_caller]
+    fn mul(self, rhs: Duration) -> Duration {
+        rhs * self
+    }
+}
+
+impl MulAssign<u32> for Duration {
+    #[track_caller]
+    fn mul_assign(&mut self, rhs: u32) {
+        *self = *self * rhs;
     }
 }
 

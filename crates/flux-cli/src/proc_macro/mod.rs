@@ -32,6 +32,7 @@ struct Host {
     catalog: Arc<Catalog>,
     dylib: PathBuf,
     name: String,
+    edition: Option<flux_syntax::Edition>,
     identity: flib::HostIdentity,
 }
 impl std::fmt::Debug for Host {
@@ -122,8 +123,8 @@ pub(crate) fn exports_from_server(
     cfg: flux_hir::CrateCfg,
     export_cache: Option<&Path>,
 ) -> Result<Vec<ProcMacro>, String> {
-    let identity = flib::HostIdentity::rustc(server, dylib)?;
-    let (server, dylib) = identity.rustc_paths();
+    let identity = flib::HostIdentity::rustc(server, dylib, edition)?;
+    let (server, dylib, _) = identity.rustc_paths();
     let server = server.to_owned();
     let dylib = dylib.to_owned();
     let catalog = Arc::new(Catalog {
@@ -169,6 +170,7 @@ pub(crate) fn exports_from_server(
                     catalog: catalog.clone(),
                     dylib: dylib.to_owned(),
                     name,
+                    edition: Some(edition),
                     identity: identity.clone(),
                 }),
             })
@@ -191,6 +193,8 @@ impl ProcMacroExpander for Host {
         let reply = service.submit(Task::Expand {
             dylib: self.dylib.clone(),
             name: self.name.clone(),
+            // Old archives used the invocation edition for macro spans.
+            edition: self.edition.unwrap_or(input.source.edition),
             input: Box::new(input),
         })?;
         self.identity.verify()?;
@@ -212,6 +216,7 @@ enum Task {
     Expand {
         dylib: PathBuf,
         name: String,
+        edition: flux_syntax::Edition,
         input: Box<ProcMacroInput>,
     },
 }
@@ -323,8 +328,8 @@ fn execute(session: &mut Session, task: Task) -> Result<Reply, String> {
             Response::ListMacros(result) => result.map(Reply::List),
             _ => Err("unexpected proc-macro list response".into()),
         },
-        Task::Expand { dylib, name, input } => {
-            let mut codec = tokens::Codec::new(&input)?;
+        Task::Expand { dylib, name, edition, input } => {
+            let mut codec = tokens::Codec::new(&input, edition)?;
             let body = codec.encode(&input.tokens)?;
             let attributes = input
                 .attributes
@@ -487,6 +492,7 @@ mod tests {
             .collect();
         let invocation = ProcMacroInput {
             invocation_crate: 1,
+            invocation_index: 0,
             tokens,
             attributes: None,
             source: db.shared(file),
@@ -496,7 +502,7 @@ mod tests {
             environment: Default::default(),
             current_dir: Default::default(),
         };
-        let mut codec = tokens::Codec::new(&invocation).unwrap();
+        let mut codec = tokens::Codec::new(&invocation, flux_syntax::Edition::E2024).unwrap();
         let tree = codec.encode(&invocation.tokens).unwrap();
         let actual: Vec<_> = tree
             .punct
@@ -611,6 +617,7 @@ mod tests {
                 .expander
                 .expand(ProcMacroInput {
                     invocation_crate: 1,
+                    invocation_index: 0,
                     tokens: tokens.clone(),
                     attributes: None,
                     source: db.shared(root),
@@ -649,6 +656,7 @@ mod lifecycle_tests {
         let root = db.add("host-input.rs", "");
         ProcMacroInput {
             invocation_crate: id,
+            invocation_index: 0,
             tokens: Vec::new(),
             attributes: None,
             source: db.shared(root),
@@ -678,6 +686,7 @@ extern crate proc_macro;
 use proc_macro::TokenStream;
 static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
 #[proc_macro] pub fn counter(_:TokenStream)->TokenStream{COUNT.fetch_add(1,std::sync::atomic::Ordering::SeqCst).to_string().parse().unwrap()}
+#[proc_macro] pub fn call_site(_:TokenStream)->TokenStream{format!("{:?}", format!("{:?}", proc_macro::Span::call_site())).parse().unwrap()}
 #[proc_macro] pub fn environment(_:TokenStream)->TokenStream{format!("{:?}",std::env::var("PM_TEST_VALUE").unwrap()).parse().unwrap()}
 #[proc_macro] pub fn logs(_:TokenStream)->TokenStream{println!("macro log");"0".parse().unwrap()}
 #[proc_macro] pub fn hang(_:TokenStream)->TokenStream{
@@ -732,6 +741,18 @@ static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(
         assert_eq!(
             text(restored.expand(input(1, BTreeMap::new())).unwrap()),
             "0"
+        );
+        let call_site = &exports
+            .iter()
+            .find(|m| m.name.as_str() == "call_site")
+            .unwrap()
+            .expander;
+        let first = input(1, BTreeMap::new());
+        let mut second = first.clone();
+        second.invocation_index += 1;
+        assert_ne!(
+            text(call_site.expand(first).unwrap()),
+            text(call_site.expand(second).unwrap()),
         );
         let logs = &exports
             .iter()
@@ -788,6 +809,7 @@ static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(
             .submit(Task::Expand {
                 dylib: dylib.clone(),
                 name: "hang".into(),
+                edition: flux_syntax::Edition::E2024,
                 input: Box::new(input(
                     1,
                     BTreeMap::from([("PM_TEST_PID".into(), pid_file.to_str().unwrap().into())]),

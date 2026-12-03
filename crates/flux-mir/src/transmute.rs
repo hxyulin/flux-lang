@@ -44,12 +44,15 @@ pub(crate) fn check(
         if from == to {
             continue;
         }
-        // The same possibly-unsized pointee has the same metadata width,
-        // independent of pointer mutability and reference validity.
-        if matches!((from.kind(), to.kind()),
-            (TyKind::Ref(_, a) | TyKind::RawPtr(_, a), TyKind::Ref(_, b) | TyKind::RawPtr(_, b)) if a == b)
+        if let (TyKind::Ref(_, a) | TyKind::RawPtr(_, a), TyKind::Ref(_, b) | TyKind::RawPtr(_, b)) =
+            (from.kind(), to.kind())
         {
-            continue;
+            // A shared unsized tail gives both pointers the same metadata
+            // width. Reference validity remains the caller's responsibility.
+            let tail = sigs.structural_tail(a);
+            if a == b || (!tail.has_error() && tail == sigs.structural_tail(b)) {
+                continue;
+            }
         }
         let known = |ty| known_layout(items, sigs, ty, unsized_parameters, 0);
         let dependent = !known(from) || !known(to);

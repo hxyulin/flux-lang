@@ -1,6 +1,122 @@
-//! Integer SSE, AVX and AVX-512 intrinsics used by the compiler dependency graph.
+//! SSE, AVX and AVX-512 intrinsics and vector types.
 //!
 //! Values retain Rust's vector size and alignment across ordinary Rust calls.
+
+macro_rules! check_rounding {
+    (embedded, $control:ident) => {
+        const { assert!(matches!($control, 4 | 8 | 9 | 10 | 11)); }
+    };
+    (exceptions, $control:ident) => {
+        const { assert!(matches!($control, 4 | 8)); }
+    };
+}
+
+macro_rules! rounding_instruction {
+    (embedded, $control:ident, $emit:ident, $opcode:literal, $($operand:tt),+) => {
+        match $control {
+            4 => $emit!($opcode, "", $($operand),+),
+            8 => $emit!($opcode, ", {{rn-sae}}", $($operand),+),
+            9 => $emit!($opcode, ", {{rd-sae}}", $($operand),+),
+            10 => $emit!($opcode, ", {{ru-sae}}", $($operand),+),
+            11 => $emit!($opcode, ", {{rz-sae}}", $($operand),+),
+            _ => unreachable!(),
+        }
+    };
+    (exceptions, $control:ident, $emit:ident, $opcode:literal, $($operand:tt),+) => {
+        if $control & 8 != 0 {
+            $emit!($opcode, ", {{sae}}", $($operand),+);
+        } else {
+            $emit!($opcode, "", $($operand),+);
+        }
+    };
+}
+
+// Use SSE or AVX for short moves so a narrow input or output does not
+// require AVX-512VL.
+macro_rules! load_v0_from_rdi {
+    (128) => { ".byte 0x0f, 0x10, 0x07" }; // vmovups xmm0, [rdi]
+    (256) => { ".byte 0xc5, 0xfc, 0x10, 0x07" }; // vmovups ymm0, [rdi]
+    (512) => { ".byte 0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x07" }; // vmovdqu64 zmm0, [rdi]
+}
+
+macro_rules! load_v2_from_rsi {
+    (128) => { ".byte 0x0f, 0x10, 0x16" }; // vmovups xmm2, [rsi]
+    (256) => { ".byte 0xc5, 0xfc, 0x10, 0x16" }; // vmovups ymm2, [rsi]
+    (512) => { ".byte 0x62, 0xf1, 0xfe, 0x48, 0x6f, 0x16" }; // vmovdqu64 zmm2, [rsi]
+}
+
+macro_rules! store_v0_to_rdi {
+    (128) => { ".byte 0x0f, 0x11, 0x07" }; // vmovups [rdi], xmm0
+    (256) => { ".byte 0xc5, 0xfc, 0x11, 0x07" }; // vmovups [rdi], ymm0
+    (512) => { ".byte 0x62, 0xf1, 0xfe, 0x48, 0x7f, 0x07" }; // vmovdqu64 [rdi], zmm0
+}
+
+mod broadcast;
+pub use broadcast::*;
+mod casts;
+pub use casts::*;
+mod controls;
+pub use controls::*;
+mod conversions;
+pub use conversions::*;
+mod crypto;
+pub use crypto::*;
+mod float_arithmetic;
+pub use float_arithmetic::*;
+mod float_compare;
+pub use float_compare::*;
+mod float_fused;
+pub use float_fused::*;
+mod float_memory;
+pub use float_memory::*;
+mod float_range;
+pub use float_range::*;
+mod float_rounding;
+pub use float_rounding::*;
+mod float_transform;
+pub use float_transform::*;
+mod gfni;
+pub use gfni::*;
+mod half_arithmetic;
+pub use half_arithmetic::*;
+mod indexed_memory;
+pub use indexed_memory::*;
+mod integer_accumulation;
+pub use integer_accumulation::*;
+mod integer_arithmetic;
+pub use integer_arithmetic::*;
+mod integer_compare;
+pub use integer_compare::*;
+mod integer_construct;
+pub use integer_construct::*;
+mod integer_logic;
+pub use integer_logic::*;
+mod integer_shifts;
+pub use integer_shifts::*;
+mod integer_width;
+pub use integer_width::*;
+mod key_locker;
+pub use key_locker::*;
+mod lane_blocks;
+pub use lane_blocks::*;
+mod masked_memory;
+pub use masked_memory::*;
+mod masks;
+pub use masks::*;
+mod memory;
+pub use memory::*;
+mod processor;
+pub use processor::*;
+mod rearrange;
+pub use rearrange::*;
+mod scalar_bits;
+pub use scalar_bits::*;
+mod shuffle;
+pub use shuffle::*;
+mod strings;
+pub use strings::*;
+mod vectors;
+pub use vectors::*;
 
 /// 16 packed bytes with native x86 vector alignment.
 #[allow(non_camel_case_types)]
@@ -702,7 +818,7 @@ pub unsafe fn _mm_storeu_si128(p: *mut __m128i, a: __m128i) {
 }
 
 /// Four output registers from the CPUID instruction.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CpuidResult {
     pub eax: u32,
     pub ebx: u32,
@@ -950,6 +1066,15 @@ pub fn _mm_extract_epi32<const IMM8: i32>(a: __m128i) -> i32 {
 unsafe fn __x86_mm_extract_epi32<const IMM8: i32>(a: __m128i) -> i32 {
     loop {}
 }
+/// Issues a processor hint for a spin-wait loop.
+#[inline]
+pub fn _mm_pause() {
+    // SAFETY: PAUSE accesses no memory and is available on x86-64.
+    unsafe {
+        crate::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// The non-temporal prefetch strategy.
 pub const _MM_HINT_NTA: i32 = 0;
 /// Prefetch into all cache levels.
@@ -958,14 +1083,11 @@ pub const _MM_HINT_T0: i32 = 3;
 pub const _MM_HINT_T1: i32 = 2;
 /// Prefetch into the last-level cache.
 pub const _MM_HINT_T2: i32 = 1;
-/// Issues a non-faulting cache prefetch hint.
-///
-/// # Safety
-/// The processor must support SSE.
+/// Issues a non-faulting cache prefetch hint without dereferencing `p`.
 #[rustc_legacy_const_generics(1)]
 #[target_feature(enable = "sse")]
-pub unsafe fn _mm_prefetch<const STRATEGY: i32>(p: *const i8) {
-    // SAFETY: the caller establishes SSE support; prefetch does not dereference p.
+pub fn _mm_prefetch<const STRATEGY: i32>(p: *const i8) {
+    // SAFETY: this function establishes SSE support and prefetch does not dereference p.
     unsafe { __x86_mm_prefetch::<STRATEGY>(p) }
 }
 #[rustc_intrinsic]
@@ -977,6 +1099,14 @@ unsafe fn __x86_mm_prefetch<const STRATEGY: i32>(p: *const i8) {
 pub fn _mm_cvtsi32_si128(value: i32) -> __m128i {
     _mm_set_epi32(0, 0, 0, value)
 }
+
+#[target_feature(enable = "sse2")]
+pub fn _mm_cvtsi64_si128(value: i64) -> __m128i {
+    _mm_set_epi64x(0, value)
+}
+
+pub use _mm_cvtsi128_si64 as _mm_cvtsi128_si64x;
+pub use _mm_cvtsi64_si128 as _mm_cvtsi64x_si128;
 /// Broadcasts a halfword into every lane.
 #[target_feature(enable = "sse2")]
 pub fn _mm_set1_epi16(value: i16) -> __m128i {
@@ -1108,6 +1238,12 @@ pub unsafe fn _mm512_storeu_si512(p: *mut __m512i, a: __m512i) {
 /// Queries a CPUID leaf with subleaf zero.
 pub fn __cpuid(leaf: u32) -> CpuidResult {
     __cpuid_count(leaf, 0)
+}
+
+/// Returns EAX and EBX from a CPUID leaf with subleaf zero.
+pub fn __get_cpuid_max(leaf: u32) -> (u32, u32) {
+    let CpuidResult { eax, ebx, .. } = __cpuid(leaf);
+    (eax, ebx)
 }
 
 /// XGETBV selector for the enabled extended-state mask in XCR0.

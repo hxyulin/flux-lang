@@ -294,7 +294,12 @@ pub fn _eprint(args: Arguments<'_>) {
 static PANIC_NOTE: AtomicBool = AtomicBool::new(false);
 
 /// The default hook's message, serialized with the other stderr writers.
-pub(crate) fn print_panic(msg: Arguments<'_>, location: &Location<'_>, name: &str) {
+pub(crate) fn print_panic(
+    msg: Arguments<'_>,
+    location: &Location<'_>,
+    name: &str,
+    trace: Option<Arguments<'_>>,
+) {
     let _guard = lock_stderr();
     #[cfg(target_os = "macos")]
     let tid = {
@@ -307,7 +312,9 @@ pub(crate) fn print_panic(msg: Arguments<'_>, location: &Location<'_>, name: &st
     // SAFETY: gettid takes no arguments and returns the calling Linux thread ID.
     let tid = unsafe { gettid() as u64 };
     _eprint(format_args!("\nthread '{name}' ({tid}) panicked at {location}:\n{msg}\n"));
-    if !PANIC_NOTE.swap(true, Ordering::Relaxed) {
+    if let Some(trace) = trace {
+        _eprint(trace);
+    } else if !PANIC_NOTE.swap(true, Ordering::Relaxed) {
         _eprint(format_args!("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"));
     }
 }

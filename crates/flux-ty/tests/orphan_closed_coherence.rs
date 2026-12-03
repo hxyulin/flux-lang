@@ -55,6 +55,44 @@ fn fundamental_object_intersections_match_rustc() {
             false,
         ),
         (
+            "const_bound_has_overlapping_impl",
+            r#"
+            trait Vector<const N: usize> {}
+            struct Color<T>(T);
+            impl Vector<1> for Color<u32> {}
+            trait Translate<T> {}
+            impl<T, const N: usize> Translate<[T; N]> for Color<T> {}
+            impl<S, V: Vector<N>, const N: usize> Translate<[Color<S>; N]> for Color<V> {}
+            "#,
+            false,
+        ),
+        (
+            "unknown_type_argument_keeps_const_bound_open",
+            r#"
+            trait Vector<T, const N: usize> {}
+            struct Color<T>(T);
+            trait Translate<T, X> {}
+            impl<T, X, const N: usize> Translate<[T; N], X> for Color<T> {}
+            impl<S, V: Vector<X, N>, X, const N: usize> Translate<[Color<S>; N], X> for Color<V> {}
+            "#,
+            false,
+        ),
+        (
+            "projected_const_bound_has_overlapping_impl",
+            r#"
+            trait Vector<const N: usize> {}
+            struct Pixel<T>(T);
+            struct Color<T>(T);
+            impl Vector<1> for Color<Pixel<u32>> {}
+            trait Components { type Value; }
+            impl<T> Components for Pixel<T> { type Value = T; }
+            trait Translate<T> {}
+            impl<C: Components, const N: usize> Translate<[C::Value; N]> for Color<C> {}
+            impl<S, V: Vector<N>, const N: usize> Translate<[Color<Pixel<S>>; N]> for Color<Pixel<V>> {}
+            "#,
+            false,
+        ),
+        (
             "unresolved_projection_has_a_disjoint_outer_constructor",
             "trait Storage{type Item;} impl Storage for u32{type Item=char;} struct Local<T>(T); impl<T:Storage+Default> From<Box<T::Item>> for Local<T>{fn from(_:Box<T::Item>)->Self{Self(T::default())}} impl TryFrom<u8> for Local<u32>{type Error=();fn try_from(_:u8)->Result<Self,()>{Ok(Self(0))}}",
             true,
@@ -68,6 +106,16 @@ fn fundamental_object_intersections_match_rustc() {
             "real_from_local_object",
             "trait Obj{}impl<E:std::error::Error>From<E>for Box<dyn Obj>{fn from(_:E)->Self{panic!()}}",
             true,
+        ),
+        (
+            "pin_of_a_local_type_is_local",
+            "struct Local;impl Default for std::pin::Pin<Box<Local>>{fn default()->Self{Box::pin(Local)}}",
+            true,
+        ),
+        (
+            "pin_does_not_cover_an_earlier_parameter",
+            "struct Local;impl<T>From<Local>for std::pin::Pin<T>{fn from(_:Local)->Self{panic!()}}",
+            false,
         ),
         (
             "existing_object_impl_overlaps",

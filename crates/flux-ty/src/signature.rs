@@ -120,6 +120,14 @@ pub(super) fn extend_signatures(
 ) -> (Signatures, Vec<Diagnostic>) {
     sigs.traits_in_scope = in_scope::TraitsInScope::new(items);
     sigs.builtins = Builtins::of(items);
+    if let Some(lens) = lens {
+        // Independent signature checks must reconstruct types with the same
+        // constant values and argument types as the initial resolution.
+        sigs.array_lens
+            .extend(lens.values.iter().map(|(&id, &value)| (id, value)));
+        sigs.arg_tys
+            .extend(lens.arg_tys.iter().map(|(&id, &ty)| (id, ty)));
+    }
     let mut diagnostics = Vec::new();
     let mut error = |file, range, message: &str| {
         let mut d = Diagnostic::new(range, message);
@@ -259,6 +267,51 @@ pub(super) fn extend_signatures(
         let mut predicates = Vec::new();
         let resolved =
             resolve_predicates(items, &sigs, t.loc.module, &t.generics, scope, &mut errors);
+        let mut projected_supertraits = Vec::new();
+        if resolved.predicates.len() == t.generics.predicates.len() {
+            for (written, &predicate) in t.generics.predicates.iter().zip(&resolved.predicates) {
+                if written.ty.is_associated_bound_on_self() {
+                    projected_supertraits.push(predicate);
+                    let regionful = !written.bound.bound_lifetimes.is_empty()
+                        || !items.traits[predicate.trait_ref.trait_]
+                            .generics
+                            .lifetimes
+                            .is_empty()
+                        || (regions::slots(items, predicate.self_ty) != 0
+                            && !nested_associated_supertrait_subject(&written.ty))
+                        || predicate
+                            .trait_ref
+                            .args
+                            .iter()
+                            .any(|&ty| regions::slots(items, ty) != 0);
+                    let Some((_, bindings)) = traits::resolve_bound(
+                        items,
+                        t.loc.module,
+                        &written.bound,
+                        predicate.self_ty,
+                        scope,
+                        &mut Vec::new(),
+                    ) else {
+                        continue;
+                    };
+                    if regionful || bindings.iter().any(|q| regions::slots(items, q.ty) != 0) {
+                        errors.push((
+                            written.bound.range,
+                            "lifetime arguments in associated supertrait bounds are not supported yet".into(),
+                        ));
+                    }
+                    implied.extend(bindings);
+                }
+            }
+        }
+        for outlives in &t.generics.type_outlives {
+            if outlives.ty.is_associated_bound_on_self() {
+                errors.push((
+                    outlives.lifetime.range,
+                    "associated supertrait outlives bounds are not supported yet".into(),
+                ));
+            }
+        }
         // `where Self: Sup` is a supertrait too.
         for p in resolved.predicates {
             if p.self_ty == self_param {
@@ -322,6 +375,7 @@ pub(super) fn extend_signatures(
             let family_bounds = flux_solve::traits::elaborate(&sigs, &family_bounds);
             let family_scope = TypeScope {
                 bounds: &family_bounds,
+                in_associated_output_bound: true,
                 ..family_scope
             };
             let mut alias =
@@ -364,6 +418,7 @@ pub(super) fn extend_signatures(
             TraitSig {
                 families: families.into(),
                 supertraits: supertraits.into(),
+                projected_supertraits: projected_supertraits.into(),
                 defaults,
                 type_bounds: type_bounds.into(),
                 implied: implied.into(),
@@ -494,10 +549,15 @@ pub(super) fn extend_signatures(
             }
         }
         projections.extend(resolved.projections);
-        let self_supertraits =
-            flux_solve::traits::associated_self_bounds(&sigs, self_trait, Some(self_ty));
-        let self_inherited_types =
-            flux_solve::traits::associated_self_types(items, &sigs, &self_supertraits, None);
+        let (self_supertraits, self_inherited_types) = if imp.types.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let supertraits =
+                flux_solve::traits::associated_self_bounds(&sigs, self_trait, Some(self_ty));
+            let inherited =
+                flux_solve::traits::associated_self_types(items, &sigs, &supertraits, None);
+            (supertraits, inherited)
+        };
         let scope = TypeScope {
             bounds: &bounds,
             self_impl: Some(id),
@@ -684,6 +744,7 @@ pub(super) fn extend_signatures(
         let self_inherited_types =
             flux_solve::traits::associated_self_types(items, &sigs, &self_supertraits, None);
         let scope = TypeScope {
+            opaque_self: None,
             self_ty: self_ty(&sigs, konst.owner),
             self_impl: konst.owner.and_then(Owner::as_impl),
             self_supertraits: &self_supertraits,
@@ -696,10 +757,12 @@ pub(super) fn extend_signatures(
                 (None, None) => "constants",
             }),
             bounds: &bounds,
+            lifetime_bounds: &[],
             in_fn_pointer: false,
             defer_projection_sizes: false,
             size_sigs: Some(&sigs),
             in_trait_bound: false,
+            in_associated_output_bound: false,
             self_trait: konst
                 .owner
                 .and_then(Owner::as_impl)
@@ -736,8 +799,11 @@ pub(super) fn extend_signatures(
                 });
             };
             fn mutable_ref(ty: Ty) -> bool {
-                matches!(ty.kind(), TyKind::Ref(Mutability::Mut, _))
-                    || ty.children().any(mutable_ref)
+                match ty.kind() {
+                    TyKind::Ref(Mutability::Mut, _) => true,
+                    TyKind::FnDef(_) | TyKind::FnPtr(_) => false,
+                    _ => ty.children().any(mutable_ref),
+                }
             }
             if mutable_ref(ty) {
                 error("mutable references in statics are not supported yet".to_owned());
@@ -944,17 +1010,27 @@ pub(super) fn extend_signatures(
                 reported.push(diagnostic);
             }
         }
-        let ret = resolve(
-            items,
-            function.loc,
-            &function.ret,
-            TypeScope {
-                function: Some(id),
-                ..scope
-            },
-            function.ret_range,
-            &mut reported,
-        );
+        let ret = if let Some((strukt, _)) = function.ctor {
+            // The declaration already identifies the constructor's nominal
+            // type, even when a generic parameter shares its name.
+            Ty::adt(
+                strukt,
+                items.structs[strukt].name,
+                &crate::params_of(&function.generics, 0),
+            )
+        } else {
+            resolve(
+                items,
+                function.loc,
+                &function.ret,
+                TypeScope {
+                    function: Some(id),
+                    ..scope
+                },
+                function.ret_range,
+                &mut reported,
+            )
+        };
         let ret = sized(ret, function.ret_range, &mut reported);
         if !function.opaques.is_empty() {
             let mut errors = Vec::new();
@@ -1041,7 +1117,9 @@ pub(super) fn extend_signatures(
     regions::resolve_regions(items, &mut sigs, from, &mut reported);
     traits::check_well_formed(items, &sigs, from, &mut reported);
     duplicate_assoc_items(items, &sigs, &mut reported, from.impls as usize);
-    traits::check_impls(items, &sigs, &mut reported, checked_impls);
+    let deferred = traits::check_impls(items, &sigs, &mut reported, checked_impls);
+    sigs.pending_impl_return_auto_traits.extend(deferred);
+    sigs.pending_auto_trait_proofs |= !sigs.pending_impl_return_auto_traits.is_empty();
     // Union fields are checked after all signatures and impl predicates exist:
     // a concrete generic struct's Copy impl may depend on its arguments.
     for (id, data) in items.structs.iter().skip(from.structs as usize) {
@@ -1149,8 +1227,7 @@ pub(super) fn extend_signatures(
                 .chain([(sig.ret, function.ret_range)]);
             for (ty, range) in types {
                 let sequence = match ty.kind() {
-                    TyKind::Ref(_, t) => t.is_unsized(),
-                    TyKind::RawPtr(_, t) => {
+                    TyKind::Ref(_, t) | TyKind::RawPtr(_, t) => {
                         t.is_unsized() && !matches!(t.kind(), TyKind::Slice(_) | TyKind::Str)
                     }
                     _ => false,
@@ -1159,7 +1236,7 @@ pub(super) fn extend_signatures(
                     error(
                         function.loc.file,
                         range,
-                        "passing slices to C is not supported yet",
+                        "this wide pointer type in the C ABI is not supported yet",
                     );
                 }
             }
@@ -1246,5 +1323,19 @@ fn check_family_names(owner: &Generics, family: &Generics, errors: &mut Vec<(Tex
                 format!("lifetime `{}` shadows its owner", lifetime.name),
             ));
         }
+    }
+}
+
+/// A nested bound's subject carries the inner projection's occurrence,
+/// such as `Error: Into<E>` in `type Item: TryFrom<Source, Error: Into<E>>`.
+fn nested_associated_supertrait_subject(ty: &TypeRef) -> bool {
+    match ty {
+        TypeRef::Path(path) => path.qself.as_ref().is_some_and(|outer| {
+            outer.associated_bound
+                && matches!(&outer.ty, TypeRef::Path(subject) if subject.qself
+                    .as_ref()
+                    .is_some_and(|inner| inner.associated_bound && inner.trait_.is_none()))
+        }),
+        _ => false,
     }
 }

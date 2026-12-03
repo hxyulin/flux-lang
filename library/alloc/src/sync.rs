@@ -1,12 +1,13 @@
 //! Atomic shared ownership of values and slices. The weak count includes one
 //! implicit owner until the last strong owner has finished destroying T.
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use core::sync::atomic::{AtomicUsize, fence};
 
-use crate::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use crate::alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error};
 use crate::vec::Vec;
 
 struct Header {
@@ -28,6 +29,9 @@ pub struct Weak<T: ?Sized> {
     data: NonNull<T>,
     owner: PhantomData<T>,
 }
+
+// An aligned allocation cannot place its payload at the all-ones address.
+const EMPTY_WEAK_ADDR: usize = usize::MAX;
 
 // SAFETY: counters are atomic; accessing or transferring the shared payload
 // requires both Send and Sync. Neither handle provides mutable payload access.
@@ -67,23 +71,124 @@ fn increment_weak(counter: &AtomicUsize) {
 }
 
 impl<T> Arc<T> {
+    /// Allocates storage and gives `init` a weak handle before publishing T.
+    /// Upgrading that handle during the initializer returns `None`.
+    pub fn new_cyclic<F>(init: F) -> Self
+    where F: FnOnce(&Weak<T>) -> T {
+        let raw = allocate_with(Layout::new::<T>(), 0, false);
+        // SAFETY: allocation returned an aligned, nonnull payload address and
+        // initialized a header with one weak count.
+        let (data, header) = unsafe {
+            let data = NonNull::new_unchecked(raw as *mut T);
+            (data, header_of(data.as_ptr()))
+        };
+        let weak = Weak { ptr: Some(header), data, owner: PhantomData };
+        let value = init(&weak);
+        // SAFETY: no upgrade can succeed until we publish the strong count.
+        // On unwind from init the weak handle alone governs allocation cleanup.
+        unsafe {
+            ptr::write(data.as_ptr(), value);
+            (*header.as_ptr()).strong.store(1, Release);
+        }
+        core::mem::forget(weak);
+        Self { data, owner: PhantomData }
+    }
+
+    /// Allocates space for one value without initializing it.
+    pub fn new_uninit() -> Arc<MaybeUninit<T>> {
+        Self::allocate_uninit(false)
+    }
+
+    /// Allocates space for one value and fills it with zero bytes.
+    pub fn new_zeroed() -> Arc<MaybeUninit<T>> {
+        Self::allocate_uninit(true)
+    }
+
+    fn allocate_uninit(zeroed: bool) -> Arc<MaybeUninit<T>> {
+        let raw = allocate_with(Layout::new::<T>(), 1, zeroed);
+        // SAFETY: MaybeUninit has the payload layout and permits uninitialized bytes.
+        let data = unsafe { NonNull::new_unchecked(raw as *mut MaybeUninit<T>) };
+        Arc { data, owner: PhantomData }
+    }
+
+    /// Maps the shared value and reuses the allocation when uniquely owned
+    /// and the output layout matches.
+    pub fn map<U>(mut this: Self, f: impl FnOnce(&T) -> U) -> Arc<U> {
+        if Layout::new::<T>() == Layout::new::<U>() && Self::get_mut(&mut this).is_some() {
+            let data = Self::into_raw(this);
+            // SAFETY: the only strong owner transferred its count. No weak
+            // handles can access the payload. An uninitialized output guard
+            // keeps the allocation owned even if f unwinds.
+            unsafe {
+                let value = ptr::read(data);
+                let mut output = Arc::from_raw(data.cast::<MaybeUninit<U>>());
+                output.data.as_mut().write(f(&value));
+                output.assume_init()
+            }
+        } else {
+            let value = f(&*this);
+            drop(this);
+            Arc::new(value)
+        }
+    }
+
     /// Moves out the payload if this is the only strong owner.
     /// Outstanding weak owners retain the allocation but can no longer upgrade.
     pub fn try_unwrap(this: Self) -> Result<T, Self> {
+        let header = this.header();
         // SAFETY: this owner retains the initialized header and implicit weak.
-        let strong = unsafe { &(*this.header().as_ptr()).strong };
+        let strong = unsafe { &(*header.as_ptr()).strong };
         if strong.compare_exchange(1, 0, Relaxed, Relaxed).is_err() {
             return Err(this);
         }
         fence(Acquire);
-        let weak = Weak { ptr: Some(this.header()), data: this.data, owner: PhantomData };
-        let data = this.data.as_ptr();
+        let data = this.data;
         core::mem::forget(this);
         // SAFETY: the successful CAS excluded every other strong owner and
-        // future upgrades. The implicit weak keeps storage live for this move.
-        let value = unsafe { ptr::read(data) };
+        // future upgrades. This call consumes the remaining implicit weak.
+        Ok(unsafe { Self::take_value(header, data) })
+    }
+
+    /// Consumes this owner, returning the payload to the caller that releases the
+    /// last strong count. If every clone calls this method, exactly one gets it.
+    pub fn into_inner(this: Self) -> Option<T> {
+        let header = this.header();
+        let data = this.data;
+        core::mem::forget(this);
+        // SAFETY: the forgotten owner contributes one strong count, which keeps
+        // the header allocated until this atomic decrement completes.
+        if unsafe { (*header.as_ptr()).strong.fetch_sub(1, Release) } != 1 {
+            return None;
+        }
+        fence(Acquire);
+        // SAFETY: the decrement consumed the last strong count. This call
+        // consumes the remaining implicit weak.
+        Some(unsafe { Self::take_value(header, data) })
+    }
+
+    // The caller must have reduced the strong count to zero and own the
+    // implicit weak count. The payload must still be initialized.
+    unsafe fn take_value(header: NonNull<Header>, data: NonNull<T>) -> T {
+        let weak = Weak { ptr: Some(header), data, owner: PhantomData };
+        // SAFETY: the only remaining owners are weak and cannot access T.
+        let value = unsafe { ptr::read(data.as_ptr()) };
         drop(weak);
-        Ok(value)
+        value
+    }
+
+    /// Moves out the value when uniquely owned, or clones the shared value.
+    pub fn unwrap_or_clone(this: Self) -> T where T: Clone {
+        match Self::try_unwrap(this) {
+            Ok(value) => value,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+
+    /// Allocates the value and pins it in place.
+    pub fn pin(value: T) -> core::pin::Pin<Arc<T>> {
+        // SAFETY: a fresh Arc keeps its value in one allocation and there
+        // are no other owners that could move the value out.
+        unsafe { core::pin::Pin::new_unchecked(Arc::new(value)) }
     }
 
     /// Moves a value into a new allocation, including for zero-sized T.
@@ -104,6 +209,13 @@ impl<T> Arc<T> {
 impl<T: Default> Default for Arc<T> {
     fn default() -> Self { Arc::new(T::default()) }
 }
+
+impl<T: ?Sized> Default for core::pin::Pin<Arc<T>> where Arc<T>: Default {
+    fn default() -> Self {
+        // SAFETY: This pins the allocation created by Arc::default.
+        unsafe { core::pin::Pin::new_unchecked(Arc::<T>::default()) }
+    }
+}
 impl<T> Default for Arc<[T]> {
     fn default() -> Self { Arc::from(Vec::new()) }
 }
@@ -112,6 +224,20 @@ impl<T: Clone> From<&[T]> for Arc<[T]> {
 }
 impl<T: ?Sized> core::convert::AsRef<T> for Arc<T> {
     fn as_ref(&self) -> &T { &**self }
+}
+
+impl<T, const N: usize> TryFrom<Arc<[T]>> for Arc<[T; N]> {
+    type Error = Arc<[T]>;
+
+    fn try_from(value: Arc<[T]>) -> Result<Self, Self::Error> {
+        if value.len() != N {
+            return Err(value);
+        }
+        // The array has the same payload layout. Transfer the strong handle
+        // without changing its allocation or reference count.
+        let value = core::mem::ManuallyDrop::new(value);
+        Ok(Self { data: value.data.cast(), owner: PhantomData })
+    }
 }
 
 impl<T: ?Sized> Arc<T> {
@@ -263,7 +389,9 @@ impl<T: ?Sized + core::fmt::Debug> core::fmt::Debug for Arc<T> {
     }
 }
 
-impl<T: ?Sized> Drop for Arc<T> {
+// SAFETY: releasing the count only uses the header and runs T's destructor.
+// The ownership marker preserves the lifetime obligations of that destructor.
+unsafe impl<#[may_dangle] T: ?Sized> Drop for Arc<T> {
     fn drop(&mut self) {
         // SAFETY: self owns one strong count; only the last owner destroys T.
         unsafe {
@@ -291,7 +419,7 @@ impl<T> Weak<T> {
         Weak {
             ptr: None,
             // SAFETY: the sentinel is nonnull and is never dereferenced.
-            data: unsafe { NonNull::new_unchecked(usize::MAX as *mut T) },
+            data: unsafe { NonNull::new_unchecked(EMPTY_WEAK_ADDR as *mut T) },
             owner: PhantomData,
         }
     }
@@ -307,10 +435,50 @@ impl<T: ?Sized> Weak<T> {
         }
     }
 
+    /// Returns the number of weak owners while there are still strong owners.
+    pub fn weak_count(&self) -> usize {
+        let Some(ptr) = self.ptr else {
+            return 0;
+        };
+        // SAFETY: our weak count keeps the allocation header alive.
+        let header = unsafe { ptr.as_ref() };
+        let weak = header.weak.load(Acquire);
+        if header.strong.load(Relaxed) == 0 { 0 } else { weak - 1 }
+    }
+
     /// Returns the stored payload pointer without acquiring a strong count.
     /// Access through it requires a live strong owner of that payload.
     pub fn as_ptr(&self) -> *const T {
         self.data.as_ptr()
+    }
+
+    /// Consumes this handle, leaving its weak count with the returned pointer.
+    pub fn into_raw(self) -> *const T {
+        let data = self.as_ptr();
+        core::mem::forget(self);
+        data
+    }
+
+    /// Rebuilds a weak handle and takes over the count left by `into_raw`.
+    ///
+    /// # Safety
+    /// The pointer must come from `Weak::into_raw` with compatible payload
+    /// layout. The transferred count, if any, must still be outstanding.
+    pub unsafe fn from_raw(ptr: *const T) -> Self {
+        // SAFETY: the transferred count keeps the header live. The sentinel
+        // is nonnull and represents an empty handle without an allocation.
+        unsafe {
+            let header = if ptr.addr() == EMPTY_WEAK_ADDR {
+                None
+            } else {
+                Some(header_of(ptr))
+            };
+            Self {
+                ptr: header,
+                data: NonNull::new_unchecked(ptr as *mut T),
+                owner: PhantomData,
+            }
+        }
     }
 
     /// Tests whether the handles refer to the same allocation. Two empty
@@ -379,6 +547,10 @@ impl<T: ?Sized> Drop for Weak<T> {
 // Header layout is erased and stable under future array-to-slice owner unsizing.
 // Keep the original allocation layout alive independently of payload metadata.
 fn allocate(payload: Layout) -> *mut u8 {
+    allocate_with(payload, 1, false)
+}
+
+fn allocate_with(payload: Layout, strong: usize, zeroed: bool) -> *mut u8 {
     let header = Layout::new::<Header>();
     let align = if header.align() > payload.align() {
         header.align()
@@ -400,7 +572,7 @@ fn allocate(payload: Layout) -> *mut u8 {
     };
     // SAFETY: the nonempty header guarantees a nonzero allocation size.
     unsafe {
-        let base = alloc(layout);
+        let base = if zeroed { alloc_zeroed(layout) } else { alloc(layout) };
         if base.is_null() {
             handle_alloc_error(layout);
         }
@@ -408,12 +580,60 @@ fn allocate(payload: Layout) -> *mut u8 {
         ptr::write(
             raw,
             Header {
-                strong: AtomicUsize::new(1),
+                strong: AtomicUsize::new(strong),
                 weak: AtomicUsize::new(1),
                 layout,
             },
         );
         base.add(offset)
+    }
+}
+
+impl<T> Arc<MaybeUninit<T>> {
+    /// Reinterprets this allocation as one initialized value.
+    ///
+    /// # Safety
+    /// The value must be initialized and valid for T.
+    pub unsafe fn assume_init(self) -> Arc<T> {
+        let data = self.data.cast::<T>();
+        core::mem::forget(self);
+        Arc { data, owner: PhantomData }
+    }
+}
+
+impl<T> Arc<[T]> {
+    /// Allocates a slice of uninitialized elements.
+    pub fn new_uninit_slice(len: usize) -> Arc<[MaybeUninit<T>]> {
+        Self::allocate_uninit_slice(len, false)
+    }
+
+    /// Allocates a slice and fills its element storage with zero bytes.
+    pub fn new_zeroed_slice(len: usize) -> Arc<[MaybeUninit<T>]> {
+        Self::allocate_uninit_slice(len, true)
+    }
+
+    fn allocate_uninit_slice(len: usize, zeroed: bool) -> Arc<[MaybeUninit<T>]> {
+        let layout = match Layout::array::<T>(len) {
+            Ok(layout) => layout,
+            Err(_) => crate::raw_vec::capacity_overflow(),
+        };
+        let raw = allocate_with(layout, 1, zeroed);
+        // SAFETY: we allocated aligned storage for len MaybeUninit elements.
+        let data = unsafe { NonNull::new_unchecked(raw as *mut MaybeUninit<T>) };
+        let data = NonNull::slice_from_raw_parts(data, len);
+        Arc { data, owner: PhantomData }
+    }
+}
+
+impl<T> Arc<[MaybeUninit<T>]> {
+    /// Reinterprets this allocation as a slice of initialized values.
+    ///
+    /// # Safety
+    /// Each element must be initialized and valid for T.
+    pub unsafe fn assume_init(self) -> Arc<[T]> {
+        let data = NonNull::slice_from_raw_parts(self.data.cast::<T>(), self.data.len());
+        core::mem::forget(self);
+        Arc { data, owner: PhantomData }
     }
 }
 

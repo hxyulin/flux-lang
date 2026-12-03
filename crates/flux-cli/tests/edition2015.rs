@@ -176,6 +176,22 @@ fn bare_traits_and_root_imports_are_edition_sensitive() {
         assert_eq!(case.runtime(bare, edition), b"9\n");
     }
     case.check(bare, Edition::E2021, false);
+    let callable = r#"
+fn run(callback: &mut FnMut(&mut FnMut(u32) -> u32) -> u32) -> u32 {
+    let mut add = |x| x + 7;
+    callback(&mut add)
+}
+fn main() { println!("{}", run(&mut |callback| callback(40))); }
+"#;
+    for edition in [Edition::E2015, Edition::E2018] {
+        case.check(callable, edition, true);
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        assert_eq!(case.runtime(callable, edition), b"47\n");
+    }
+    case.check(callable, Edition::E2021, false);
     let rooted = "mod source{pub fn value()->u32{11}}mod inside{mod source{pub fn value()->u32{22}}use source::value;pub fn run()->u32{value()}}fn main(){println!(\"{}\",inside::run());}";
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),

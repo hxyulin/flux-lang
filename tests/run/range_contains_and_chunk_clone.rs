@@ -38,6 +38,11 @@ fn main() {
     assert_eq!(singleton.next(), Some(17));
     assert!(!singleton.contains(&17));
 
+    let mut range = 7..=11;
+    assert_eq!(range.next(), Some(7));
+    assert_eq!(range.next_back(), Some(11));
+    assert_eq!(range.into_inner(), (8, 10));
+
     struct Element(u16);
     let data = [Element(1), Element(2), Element(3), Element(4), Element(5)];
     let mut chunks = data.chunks_exact(2);

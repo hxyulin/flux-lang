@@ -7,9 +7,9 @@ use crate::item_tree::{
     Abi, AnonConst, ArrayLen, ArrayLenKind, AssocBinding, AssocBound, AssocItem, Block, Bound,
     Const, Derive, Discriminant, DynRef, Field, Function, GenericArgs, GenericParam, Generics,
     Impl, ImplTarget, ImplTraitRef, ImplType, InlineHint, ItemLoc, LifetimeParam, LifetimeRef,
-    Module, OutlivesPredicate, Owner, Param, ParamKind, Path, PathAnchor, QSelf, Struct,
-    StructKind, Trait, TraitType, TypeAlias, TypeOutlives, TypeRef, Use, UseCapture, UseKind,
-    Variant, Visibility, WherePredicate,
+    Module, OpaqueDecl, OutlivesPredicate, Owner, Param, ParamKind, Path, PathAnchor, QSelf,
+    Struct, StructKind, Trait, TraitType, TypeAlias, TypeOutlives, TypeRef, Use, UseCapture,
+    UseKind, Variant, Visibility, WherePredicate,
 };
 
 // The index is derived from the original import sequence, never serialized.
@@ -201,11 +201,12 @@ record!(Function {
     abi,
     is_const,
     is_async,
+    is_naked,
     inherits_overflow_checks,
     const_unstable,
     precise_live_drops,
     intrinsic,
-    legacy_const_generic,
+    legacy_const_generics,
     track_caller,
     inline,
     cold,
@@ -319,6 +320,16 @@ record!(ImplTraitRef {
     range,
     name
 });
+record!(OpaqueDecl {
+    edition,
+    predicates,
+    type_outlives,
+    lifetimes,
+    captures,
+    use_range,
+    range,
+    name
+});
 record!(DynRef {
     bounds,
     lifetime,
@@ -340,7 +351,7 @@ variants!(ParamKind {0=>Type,1=>Const{ty,ty_range}});
 variants!(UseKind {0=>Named(name),1=>Anonymous{module_only},2=>Module(name),3=>Glob});
 variants!(PathAnchor {0=>Plain,1=>Crate,2=>DefinitionCrate(id),3=>SelfModule,4=>Super(count),5=>Global});
 variants!(UseCapture {0=>Lifetime(value),1=>Param(name,range)});
-variants!(ArrayLenKind {0=>Lit{value,suffix},1=>NegLit{value,suffix},2=>Const(id),3=>Path(path),4=>Bool(value),5=>Char(value),6=>Anon(file,node),7=>Error});
+variants!(ArrayLenKind {0=>Lit{value,suffix},1=>NegLit{value,suffix},2=>Const(id),3=>Path(path),4=>Bool(value),5=>Char(value),6=>Anon(file,node),7=>Error,8=>Infer});
 variants!(TypeRef {0=>Path(path),1=>Tuple(types),2=>Never,3=>Ptr{mutable,pointee},4=>Ref{lifetime,amp,mutable,pointee},5=>Array{elem,len},6=>Slice(ty),7=>Infer,8=>FnPtr{bound_lifetimes,params,ret,is_unsafe,is_variadic,abi},9=>ImplTrait(value),10=>Dyn(value),11=>ImplParam(index),12=>Opaque(index),13=>Const(value),14=>Error});
 variants!(BindingKind {0=>Item,1=>Import,2=>Glob,3=>AmbiguousGlob});
 variants!(Def {0=>Module(id),1=>Struct(id),2=>Trait(id),3=>Function(id),4=>Const(id),5=>Variant(id,index),6=>TypeAlias(id),7=>Static(id),8=>Macro(id),9=>Primitive(name)});
@@ -357,12 +368,42 @@ record!(Scope {
     macros,
     anonymous_traits
 });
-variants!(crate::AsmRegister {0=>Reg,1=>Vreg,2=>InputReg,3=>InputVreg,4=>OutputReg,5=>OutputVreg,6=>Const,7=>RegByte,8=>InputRegByte,9=>OutputRegByte,10=>XmmReg,11=>InputXmmReg,12=>OutputXmmReg,13=>Fixed(name),14=>InputFixed(name),15=>OutputFixed(name)});
+variants!(crate::AsmRegister {0=>Reg,1=>Vreg,2=>InputReg,3=>InputVreg,4=>OutputReg,5=>OutputVreg,6=>Const,7=>RegByte,8=>InputRegByte,9=>OutputRegByte,10=>XmmReg,11=>InputXmmReg,12=>OutputXmmReg,13=>Fixed(name),14=>InputFixed(name),15=>OutputFixed(name),16=>LateOutputFixed(name),17=>Sym});
 variants!(crate::AsmTemplatePiece {0=>Text(text),1=>Operand{index,modifier}});
-record!(crate::AsmOptions {
-    nomem,
-    readonly,
-    preserves_flags,
-    nostack,
-    pure
-});
+impl Encode for crate::AsmOptions {
+    fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
+        e.nested(|e| {
+            self.nomem.encode(e)?;
+            self.readonly.encode(e)?;
+            self.preserves_flags.encode(e)?;
+            self.nostack.encode(e)?;
+            // Keep the old `pure` boolean in the low bit of its byte.
+            (u8::from(self.pure) | (u8::from(self.noreturn) << 1) | (u8::from(self.naked) << 2))
+                .encode(e)
+        })
+    }
+}
+
+impl Decode for crate::AsmOptions {
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, Error> {
+        d.nested(|d| {
+            let nomem = bool::decode(d)?;
+            let readonly = bool::decode(d)?;
+            let preserves_flags = bool::decode(d)?;
+            let nostack = bool::decode(d)?;
+            let flags = u8::decode(d)?;
+            if flags > 7 {
+                return Err(Error("invalid assembly option flags"));
+            }
+            Ok(Self {
+                nomem,
+                readonly,
+                preserves_flags,
+                nostack,
+                pure: flags & 1 != 0,
+                noreturn: flags & 2 != 0,
+                naked: flags & 4 != 0,
+            })
+        })
+    }
+}

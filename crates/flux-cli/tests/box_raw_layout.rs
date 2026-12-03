@@ -241,12 +241,13 @@ fn unique_deallocation_never_borrows_the_payload() {
         })
         .expect("core raw layout method");
     // A reference to generic T would require its already-dropped or moved
-    // payload to remain a valid T. Borrowing self/NonNull/Layout is fine.
+    // payload to remain a valid T. Both functions use T as their first type
+    // parameter. Unique::drop may borrow its allocator in the second slot.
     for function in [id, raw_layout] {
         let body = flux_mir::build(&hir, &typed, function);
         for local in body.locals.values() {
             assert!(
-                !matches!(local.ty.kind(), flux_ty::TyKind::Ref(_, t) if matches!(t.kind(), flux_ty::TyKind::Param(_))),
+                !matches!(local.ty.kind(), flux_ty::TyKind::Ref(_, t) if matches!(t.kind(), flux_ty::TyKind::Param(p) if p.index == 0)),
                 "deallocation constructed a payload reference: {}",
                 local.ty
             );

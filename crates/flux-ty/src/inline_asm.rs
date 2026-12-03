@@ -8,13 +8,14 @@ pub fn is_vector(items: &ItemTree, ty: Ty) -> bool {
         return false;
     };
     let data = &items.structs[adt.strukt];
-    items.is_core(data.loc.module)
-        && ((items.modules[data.loc.module].name.as_str() == "x86_64"
+    (items.is_core_arch_module(data.loc.module, "x86_64")
             && matches!(data.name.as_str(), "__m128i" | "__m128" | "__m128d"))
-            || (items.modules[data.loc.module].name.as_str() == "aarch64"
+        || (items.is_core_arch_module(data.loc.module, "aarch64")
                 && matches!(
                     data.name.as_str(),
-                    "float32x2_t"
+                    "float16x4_t"
+                        | "float16x8_t"
+                        | "float32x2_t"
                         | "float32x4_t"
                         | "float64x1_t"
                         | "float64x2_t"
@@ -40,7 +41,7 @@ pub fn is_vector(items: &ItemTree, ty: Ty) -> bool {
                         | "poly16x8_t"
                         | "poly64x1_t"
                         | "poly64x2_t"
-                )))
+                ))
 }
 
 pub fn supports(items: &ItemTree, sigs: &Signatures, ty: Ty, register: AsmRegister) -> bool {
@@ -49,6 +50,7 @@ pub fn supports(items: &ItemTree, sigs: &Signatures, ty: Ty, register: AsmRegist
     }
     match register.class() {
         AsmRegister::Const => ty.as_int().is_some(),
+        AsmRegister::Sym => matches!(ty.kind(), TyKind::FnPtr(_) | TyKind::RawPtr(..)),
         AsmRegister::Reg => match ty.kind() {
             TyKind::Int(i) => {
                 i.bits() <= 64

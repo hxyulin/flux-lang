@@ -1,0 +1,5 @@
+struct Record { value: u32 }
+fn record() -> Record
+fn main() -> ()
+error 122..136: cannot take address of a temporary
+error 161..175: cannot take address of a temporary

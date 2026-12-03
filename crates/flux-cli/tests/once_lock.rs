@@ -72,6 +72,16 @@ fn compile_only_contracts() {
         ),
         ("sized", "fn f(x: &OnceLock<[u32]>) {}", false),
         (
+            "reference_may_dangle",
+            "fn f() { let cell; { let value = 1; cell = OnceLock::from(&value); } }",
+            true,
+        ),
+        (
+            "owned_destructor_keeps_reference_live",
+            "struct Guard<'a>(&'a u32); impl Drop for Guard<'_> { fn drop(&mut self) { println!(\"{}\", self.0); } } fn f() { let cell; { let value = 1; cell = OnceLock::from(Guard(&value)); } }",
+            false,
+        ),
+        (
             "fn_once",
             "fn f() { let c = OnceLock::new(); let s = String::from(\"x\"); c.get_or_init(|| s); }",
             true,
@@ -117,8 +127,8 @@ fn actual_implementation_host_unwind_and_contention() {
     let dir = root.join("out/once-lock/host");
     std::fs::create_dir_all(&dir).unwrap();
     let source = format!(
-        "#[path = {:?}] mod implementation;\n{}",
-        root.join("library/std/src/sync/once_lock.rs"),
+        "{}\n{}",
+        host_sources(&root, &dir),
         include_str!("fixtures/once_lock/host.rs.txt")
     );
     let file = dir.join("host.rs");
@@ -143,6 +153,24 @@ fn actual_implementation_host_unwind_and_contention() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+fn host_sources(root: &Path, directory: &Path) -> String {
+    let sources = root.join("library/std/src/sync");
+    let once_lock = support::stable_once_lock_source(&sources.join("once_lock.rs"), directory);
+    format!(
+        r#"
+extern crate alloc as alloc_crate;
+use std::time;
+#[path = {:?}] mod native;
+#[path = {:?}] mod once;
+#[path = {:?}] mod once_lock;
+use once_lock::OnceLock;
+"#,
+        sources.join("native.rs"),
+        sources.join("once.rs"),
+        once_lock,
+    )
 }
 
 #[test]
@@ -213,10 +241,8 @@ fn once_host_poisoning_and_force_recovery() {
     std::fs::write(
         &file,
         format!(
-            r#"
-use std::sync::OnceLock;
-#[path={:?}] mod implementation;
-use implementation::Once;
+            r#"{}
+use once::Once;
 fn main() {{
     let once=Once::new();
     assert!(std::panic::catch_unwind(||once.call_once(||panic!("initialization failed"))).is_err());
@@ -227,7 +253,7 @@ fn main() {{
     once.call_once(||panic!("must not run twice"));
 }}
 "#,
-            root.join("library/std/src/sync/once.rs")
+            host_sources(&root, scratch.path())
         ),
     )
     .unwrap();

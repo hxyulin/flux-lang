@@ -1,0 +1,116 @@
+SOURCE_FILE@0..189
+  MACRO_CALL@0..105
+    PATH@0..11
+      PATH_SEGMENT@0..11
+        NAME_REF@0..11
+          IDENT@0..11 "macro_rules"
+    BANG@11..12 "!"
+    WHITESPACE@12..13 " "
+    NAME@13..23
+      IDENT@13..23 "statements"
+    WHITESPACE@23..24 " "
+    TOKEN_TREE@24..105
+      L_CURLY@24..25 "{"
+      WHITESPACE@25..30 "\n    "
+      TOKEN_TREE@30..55
+        L_PAREN@30..31 "("
+        TOKEN_TREE@31..54
+          L_CURLY@31..32 "{"
+          WHITESPACE@32..33 " "
+          DOLLAR@33..34 "$"
+          TOKEN_TREE@34..51
+            L_PAREN@34..35 "("
+            DOLLAR@35..36 "$"
+            IDENT@36..45 "statement"
+            COLON@45..46 ":"
+            IDENT@46..50 "stmt"
+            R_PAREN@50..51 ")"
+          STAR@51..52 "*"
+          WHITESPACE@52..53 " "
+          R_CURLY@53..54 "}"
+        R_PAREN@54..55 ")"
+      WHITESPACE@55..56 " "
+      EQ@56..57 "="
+      R_ANGLE@57..58 ">"
+      WHITESPACE@58..59 " "
+      TOKEN_TREE@59..102
+        L_CURLY@59..60 "{"
+        TOKEN_TREE@60..101
+          L_CURLY@60..61 "{"
+          WHITESPACE@61..70 "\n        "
+          DOLLAR@70..71 "$"
+          TOKEN_TREE@71..83
+            L_PAREN@71..72 "("
+            DOLLAR@72..73 "$"
+            IDENT@73..82 "statement"
+            R_PAREN@82..83 ")"
+          STAR@83..84 "*"
+          WHITESPACE@84..93 "\n        "
+          INT_NUMBER@93..95 "42"
+          WHITESPACE@95..100 "\n    "
+          R_CURLY@100..101 "}"
+        R_CURLY@101..102 "}"
+      SEMICOLON@102..103 ";"
+      WHITESPACE@103..104 "\n"
+      R_CURLY@104..105 "}"
+  WHITESPACE@105..107 "\n\n"
+  FN@107..188
+    FN_KW@107..109 "fn"
+    WHITESPACE@109..110 " "
+    NAME@110..114
+      IDENT@110..114 "main"
+    PARAM_LIST@114..116
+      L_PAREN@114..115 "("
+      R_PAREN@115..116 ")"
+    WHITESPACE@116..117 " "
+    BLOCK_EXPR@117..188
+      L_CURLY@117..118 "{"
+      WHITESPACE@118..123 "\n    "
+      LET_STMT@123..141
+        LET_KW@123..126 "let"
+        WHITESPACE@126..127 " "
+        IDENT_PAT@127..136
+          MUT_KW@127..130 "mut"
+          WHITESPACE@130..131 " "
+          NAME@131..136
+            IDENT@131..136 "value"
+        WHITESPACE@136..137 " "
+        EQ@137..138 "="
+        WHITESPACE@138..139 " "
+        LITERAL@139..140
+          INT_NUMBER@139..140 "0"
+        SEMICOLON@140..141 ";"
+      WHITESPACE@141..146 "\n    "
+      EXPR_STMT@146..186
+        MACRO_EXPR@146..185
+          PATH@146..156
+            PATH_SEGMENT@146..156
+              NAME_REF@146..156
+                IDENT@146..156 "statements"
+          BANG@156..157 "!"
+          TOKEN_TREE@157..185
+            L_PAREN@157..158 "("
+            TOKEN_TREE@158..184
+              L_CURLY@158..159 "{"
+              WHITESPACE@159..160 " "
+              IDENT@160..165 "value"
+              WHITESPACE@165..166 " "
+              PLUS@166..167 "+"
+              EQ@167..168 "="
+              WHITESPACE@168..169 " "
+              INT_NUMBER@169..170 "3"
+              SEMICOLON@170..171 ";"
+              WHITESPACE@171..172 " "
+              IDENT@172..177 "value"
+              WHITESPACE@177..178 " "
+              PLUS@178..179 "+"
+              EQ@179..180 "="
+              WHITESPACE@180..181 " "
+              INT_NUMBER@181..182 "4"
+              WHITESPACE@182..183 " "
+              R_CURLY@183..184 "}"
+            R_PAREN@184..185 ")"
+        SEMICOLON@185..186 ";"
+      WHITESPACE@186..187 "\n"
+      R_CURLY@187..188 "}"
+  WHITESPACE@188..189 "\n"

@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use flux_hir::{CrateCfg, ProcMacro, ProcMacroKind};
+use flux_hir::def_map::{BindingKind, Def};
+use flux_hir::{CrateCfg, ItemTree, ProcMacro, ProcMacroKind, Visibility};
 use flux_intern::Symbol;
 use flux_syntax::Edition;
 use flux_syntax::ast::{self, AstNode};
@@ -19,12 +20,13 @@ pub(crate) fn build_host(
 ) -> Result<Vec<ProcMacro>, String> {
     let mut input = SourceInput::standalone(source, name);
     input.edition = edition;
-    build_host_graph(vec![input], output)
+    build_host_graph(vec![input], output, Default::default())
 }
 
 pub(crate) fn build_host_graph(
     mut sources: Vec<SourceInput>,
     output: &Path,
+    native: flux_codegen::NativeLink,
 ) -> Result<Vec<ProcMacro>, String> {
     let root = sources.last().ok_or("missing macro root source")?;
     let source = root.file.clone();
@@ -40,51 +42,9 @@ pub(crate) fn build_host_graph(
         .map_err(|e| format!("cannot create macro host directory: {e}"))?;
     let output = output.canonicalize().map_err(|e| e.to_string())?;
     let source = source.canonicalize().map_err(|e| e.to_string())?;
-    let prepared = local::prepare_source_with_cfg(&source, &output, &cfg)?;
-    validate_exports(&prepared.text, &prepared.exports, &cfg)?;
     let runtime = output.join("runtime");
     std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
     flux_proc_macro::write_sources(&runtime).map_err(|e| e.to_string())?;
-    let mut arms = String::new();
-    for export in &prepared.exports {
-        let invocation = if export.kind == ProcMacroKind::Attribute {
-            format!(
-                "{{ let entry: fn(__flux_proc_macro::TokenStream, __flux_proc_macro::TokenStream) -> __flux_proc_macro::TokenStream = crate::{}; entry(attribute, input) }}",
-                export.function
-            )
-        } else {
-            format!(
-                "{{ let entry: fn(__flux_proc_macro::TokenStream) -> __flux_proc_macro::TokenStream = crate::{}; entry(input) }}",
-                export.function
-            )
-        };
-        arms.push_str(&format!("{:?} => {invocation},\n", export.name));
-    }
-    let runner = format!(
-        r#"
-{}
-extern crate proc_macro as __flux_proc_macro;
-fn __flux_macro_run() -> Result<(), String> {{
-    __flux_proc_macro::__flux_enter_host();
-    let name = std::env::var("FLUX_PROC_MACRO_NAME").map_err(|e| e.to_string())?;
-    let attribute_path = std::env::var("FLUX_PROC_MACRO_ATTRIBUTE").map_err(|e| e.to_string())?;
-    let input_path = std::env::var("FLUX_PROC_MACRO_INPUT").map_err(|e| e.to_string())?;
-    let output_path = std::env::var("FLUX_PROC_MACRO_OUTPUT").map_err(|e| e.to_string())?;
-    let attribute_bytes = std::fs::read(attribute_path).map_err(|e| e.to_string())?;
-    let input_bytes = std::fs::read(input_path).map_err(|e| e.to_string())?;
-    let attribute = __flux_proc_macro::TokenStream::from_wire(&attribute_bytes).map_err(|e| e.to_string())?;
-    let input = __flux_proc_macro::TokenStream::from_wire(&input_bytes).map_err(|e| e.to_string())?;
-    let output: __flux_proc_macro::TokenStream = match name.as_str() {{
-        {arms}
-        _ => return Err("unknown procedural macro".to_owned()),
-    }};
-    std::fs::write(output_path, output.to_wire()).map_err(|e| e.to_string())
-}}
-fn main() {{ __flux_macro_run().expect("procedural macro host failed"); }}
-"#,
-        prepared.text
-    );
-    std::fs::write(&prepared.path, &runner).map_err(|e| e.to_string())?;
     for source in &mut sources {
         for (_, dependency) in &mut source.dependencies {
             *dependency += 1;
@@ -101,6 +61,7 @@ fn main() {{ __flux_macro_run().expect("procedural macro host failed"); }}
         }
     }
     let root = sources.last_mut().ok_or("missing macro root source")?;
+    root.file = source.clone();
     root.cfg.names.push(Symbol::intern("proc_macro"));
     sources.insert(
         0,
@@ -117,7 +78,7 @@ fn main() {{ __flux_macro_run().expect("procedural macro host failed"); }}
         },
     );
     let executable = output.join("host");
-    if !crate::build::compile_generated_cached(
+    let exports = crate::build::compile_macro_host(
         CompileRequest {
             file: &source,
             crate_name: &name,
@@ -131,14 +92,48 @@ fn main() {{ __flux_macro_run().expect("procedural macro host failed"); }}
                 debug_assertions: None,
             },
             sources: &sources,
-            native: Default::default(),
+            native,
         },
-        &runner,
-        &prepared.original,
-    )? {
-        return Err("cannot compile procedural macro host with flux".into());
+        &output.join("runner.rs"),
+        |items| {
+            let exports = discover_exports(items, &cfg)?;
+            Ok((generate_runner(&exports), exports))
+        },
+    )?
+    .ok_or("cannot compile procedural macro host with flux")?;
+    Ok(local::descriptors(&executable, exports))
+}
+
+fn generate_runner(exports: &[Export]) -> String {
+    let mut arms = String::new();
+    for export in exports {
+        let invocation = if export.kind == ProcMacroKind::Attribute {
+            format!(
+                "{{ let entry: fn(__flux_proc_macro::TokenStream, __flux_proc_macro::TokenStream) -> __flux_proc_macro::TokenStream = ::__flux_macro_exports::{}; entry(attribute, input) }}",
+                export.function
+            )
+        } else {
+            format!(
+                "{{ let entry: fn(__flux_proc_macro::TokenStream) -> __flux_proc_macro::TokenStream = ::__flux_macro_exports::{}; entry(input) }}",
+                export.function
+            )
+        };
+        arms.push_str(&format!("{:?} => {invocation},\n", export.name));
     }
-    Ok(local::descriptors(&executable, prepared.exports))
+    format!(
+        r#"
+extern crate proc_macro as __flux_proc_macro;
+fn main() {{
+    __flux_proc_macro::__flux_serve(|name, attribute, input| {{
+        let output = match name {{
+            {arms}
+            _ => return ::std::result::Result::Err("unknown procedural macro".to_owned()),
+        }};
+        ::std::result::Result::Ok(output)
+    }}).expect("procedural macro host failed");
+}}
+"#
+    )
 }
 
 fn native_cfg() -> Result<HashSet<String>, String> {
@@ -147,78 +142,83 @@ fn native_cfg() -> Result<HashSet<String>, String> {
     Ok(cfg)
 }
 
-// Native hosts cannot use rustc to enforce proc-macro export restrictions.
-// Reject unsupported entry shapes rather than accepting an invalid Rust crate.
-fn validate_exports(text: &str, exports: &[Export], cfg: &HashSet<String>) -> Result<(), String> {
-    let parse = flux_syntax::parse_source_file(text);
+fn discover_exports(items: &ItemTree, cfg: &HashSet<String>) -> Result<Vec<Export>, String> {
+    let host = items.main_crate();
+    let root = items.module_of(host);
     let mut names = HashSet::new();
-    let mut functions = HashSet::new();
-    for export in exports {
-        if !names.insert(&export.name) {
-            return Err("duplicate procedural macro export".into());
-        }
-        if !functions.insert(&export.function) {
-            return Err("duplicate procedural macro entry attribute".into());
-        }
-    }
-    for node in parse.root().children() {
-        if !local::item_enabled(node, cfg)? {
+    let mut entries = HashSet::new();
+    let mut exports = Vec::new();
+    for (id, data) in items.functions.iter() {
+        if data.loc.module != root || data.owner.is_some() || data.is_extern {
             continue;
         }
-        let public = node
-            .children()
-            .find_map(ast::Visibility::cast)
-            .is_some_and(|vis| {
-                vis.syntax()
-                    .tokens()
-                    .filter(|t| !t.kind().is_trivia())
-                    .count()
-                    == 1
-            });
-        let entry = ast::Fn::cast(node)
-            .and_then(|function| function.name().map(|name| (function, name.text())));
-        let export =
-            entry.and_then(|(_, name)| exports.iter().find(|export| export.function == name));
-        if public && export.is_none() {
-            return Err("proc-macro crates cannot export non-macro items".into());
+        let tree = items.files[&data.loc.file].parse.tree();
+        let Some(function) = ast::Fn::cast(tree.node(data.node)) else {
+            continue;
+        };
+        let mut declarations = local::function_exports(function, cfg)?;
+        let Some(export) = declarations.pop() else {
+            continue;
+        };
+        if !declarations.is_empty() {
+            return Err("duplicate procedural macro entry attribute".into());
         }
-        if export.is_some() {
-            let function = ast::Fn::cast(node).ok_or("expected a macro function")?;
-            if !public {
-                return Err("procedural macro functions must be public".into());
-            }
-            if function.generic_param_list().is_some()
-                || function.where_clause().is_some()
-                || function.async_token().is_some()
-                || function.unsafe_token().is_some()
-                || function.abi().is_some()
-                || function.const_token().is_some()
-            {
-                return Err(
-                    "qualified or generic native macro entries are not supported yet".into(),
-                );
-            }
-            if function.param_list().is_some_and(|params| {
-                params
-                    .syntax()
-                    .descendants()
-                    .any(|node| node.kind() == flux_syntax::SyntaxKind::IMPL_TRAIT_TYPE)
-            }) {
-                return Err(
-                    "impl trait parameters in procedural macro entries are not supported yet"
-                        .into(),
-                );
-            }
+        if data.loc.vis != Visibility::Public {
+            return Err("procedural macro functions must be public".into());
         }
-        for attr in node.children().filter_map(ast::Attr::cast) {
-            if attr
-                .meta()
-                .and_then(|meta| meta.path())
-                .is_some_and(|path| path.syntax().text() == "macro_export")
-            {
-                return Err("macro_rules exports in proc-macro crates are not supported".into());
-            }
+        validate_entry(function)?;
+        if !names.insert(export.name.clone()) {
+            return Err("duplicate procedural macro export".into());
         }
+        entries.insert(id);
+        exports.push(export);
+    }
+
+    if items
+        .exported_macros
+        .keys()
+        .any(|(krate, _)| *krate == host)
+    {
+        return Err("macro_rules exports in proc-macro crates are not supported".into());
+    }
+    let scope = &items.def_map.scopes[root.into_raw() as usize];
+    let bindings = scope
+        .types
+        .values()
+        .chain(scope.values.values())
+        .chain(scope.macros.values())
+        .chain(&scope.anonymous_traits);
+    if bindings
+        .filter(|binding| binding.vis == Visibility::Public)
+        .any(|binding| {
+            binding.kind != BindingKind::Item
+                || !matches!(binding.def, Def::Function(id) if entries.contains(&id))
+        })
+    {
+        return Err("proc-macro crates cannot export non-macro items".into());
+    }
+    Ok(exports)
+}
+
+fn validate_entry(function: ast::Fn<'_>) -> Result<(), String> {
+    if function.generic_param_list().is_some()
+        || function.where_clause().is_some()
+        || function.async_token().is_some()
+        || function.unsafe_token().is_some()
+        || function.abi().is_some()
+        || function.const_token().is_some()
+    {
+        return Err("qualified or generic native macro entries are not supported yet".into());
+    }
+    if function.param_list().is_some_and(|params| {
+        params
+            .syntax()
+            .descendants()
+            .any(|node| node.kind() == flux_syntax::SyntaxKind::IMPL_TRAIT_TYPE)
+    }) {
+        return Err(
+            "impl trait parameters in procedural macro entries are not supported yet".into(),
+        );
     }
     Ok(())
 }

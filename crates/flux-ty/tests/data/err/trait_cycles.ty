@@ -3,3 +3,4 @@ error 125..126: cycle detected when computing the super clauses of `A`
 error 160..166: cycle detected when computing the super clauses of `Itself`
 error 199..200: cycle detected when computing the super clauses of `E`
 error 302..303: cycle detected when computing the super clauses of `H`
+error 475..490: cycle detected when computing the implied clauses of `RecursiveOutput`

@@ -146,7 +146,17 @@ fn tokens_filtered(
                     origin,
                 });
             } else if let Some((inner, text)) = doc_comment(token.text()) {
-                let text = format!("#{}[doc = {:?}]", if inner { "!" } else { "" }, text);
+                // rustc passes doc comments to macros as raw strings. Pick
+                // the smallest delimiter that cannot close inside the text.
+                let hashes = text
+                    .split('"')
+                    .skip(1)
+                    .map(|suffix| suffix.bytes().take_while(|&byte| byte == b'#').count() + 1)
+                    .max()
+                    .unwrap_or(0);
+                let hashes = "#".repeat(hashes);
+                let marker = if inner { "!" } else { "" };
+                let text = format!(r##"#{marker}[doc = r{hashes}"{text}"{hashes}]"##);
                 let lexed = flux_syntax::LexedStr::with_edition(&text, token.edition());
                 for i in 0..lexed.len() {
                     if !lexed.kind(i).is_trivia() {
@@ -346,8 +356,8 @@ pub(crate) fn same_token(a: &[Tok], ga: Glued, b: &[Tok], gb: Glued) -> bool {
     }
     match ga.kind {
         T![crate] => {
-            super::definition_crate(a[ga.raw as usize].origin.ctxt)
-                == super::definition_crate(b[gb.raw as usize].origin.ctxt)
+            super::definition_crate(a[ga.raw as usize].origin.ctxt).is_some()
+                == super::definition_crate(b[gb.raw as usize].origin.ctxt).is_some()
         }
         SyntaxKind::IDENT | SyntaxKind::LIFETIME_IDENT => {
             a[ga.raw as usize].text == b[gb.raw as usize].text

@@ -1,5 +1,7 @@
 //! Traits that say what kind of type a type is.
 
+pub use crate::__derive_Copy as Copy;
+
 use crate::clone::Clone;
 
 /// Types whose size is known at compile time: every type flux has. A

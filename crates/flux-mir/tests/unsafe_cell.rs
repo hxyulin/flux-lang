@@ -34,6 +34,8 @@ fn sized_traits_and_const_construction() {
         "use core::cell::UnsafeCell; fn send<T: Send>() {} fn main() { send::<UnsafeCell<u32>>(); }",
         "use core::cell::UnsafeCell; struct W<T>(UnsafeCell<T>); unsafe impl<T: Sync> Sync for W<T> {} fn sync<T: Sync>() {} fn main() { sync::<W<u32>>(); }",
         "use core::cell::UnsafeCell; const C: UnsafeCell<u32> = UnsafeCell::new(3); fn main() { let mut c = C; *c.get_mut() = 4; let _ = c.into_inner(); }",
+        "use core::cell::UnsafeCell; const C: u32 = UnsafeCell::new(1).into_inner(); fn main() {}",
+        "use core::cell::UnsafeCell; const C: u32 = { let mut c = UnsafeCell::new(1); *c.get_mut() }; fn main() {}",
     ] {
         assert!(errors(text).is_empty(), "{text}: {:?}", errors(text));
     }
@@ -63,8 +65,6 @@ fn invalid_rust_is_rejected_without_execution() {
 #[test]
 fn borrowed_const_storage_is_explicitly_unsupported() {
     for (case, text) in [
-        "use core::cell::UnsafeCell; const C: u32 = UnsafeCell::new(1).into_inner(); fn main() {}",
-        "use core::cell::UnsafeCell; const C: u32 = { let mut c = UnsafeCell::new(1); *c.get_mut() }; fn main() {}",
         "use core::cell::UnsafeCell; const C: u32 = unsafe { *UnsafeCell::new(1).get() }; fn main() {}",
         "use core::cell::UnsafeCell; const C: &u8 = unsafe { *(&UnsafeCell::new(&1u8) as *const UnsafeCell<&u8> as *const &u8) }; fn main() {}",
         "use core::cell::UnsafeCell; struct W(UnsafeCell<&'static u8>); const C: &u8 = unsafe { *(&W(UnsafeCell::new(&1u8)) as *const W as *const &u8) }; fn main() {}",

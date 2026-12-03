@@ -1,6 +1,8 @@
 // Comparisons are safe; none of these pointers are dereferenced. Integer
 // addresses exercise the sign boundary without doing pointer arithmetic.
-fn compare<T>(a: *const T, b: *const T) {
+#![allow(ambiguous_wide_pointer_comparisons)]
+
+fn compare<T: ?Sized>(a: *const T, b: *const T) {
     println!("{} {} {} {} {} {}", a == b, a != b, a < b, a <= b, a > b, a >= b);
 }
 fn mixed<T>(a: *const T, b: *mut T) {
@@ -28,4 +30,12 @@ fn main() {
     mixed(first, last as *mut u32);
     mutable(first as *mut u32, last as *mut u32);
     mutable(last as *mut u32, first as *mut u32);
+    let short = core::ptr::slice_from_raw_parts(first, 1);
+    let long = core::ptr::slice_from_raw_parts(first, 3);
+    let shifted = core::ptr::slice_from_raw_parts(last, 0);
+    compare(short, long);
+    compare(long, short);
+    compare(long, long);
+    compare(long, shifted);
+    println!("{:?} {:?}", short.cmp(&long), (long as *mut [u32]).cmp(&(short as *mut [u32])));
 }

@@ -47,7 +47,7 @@ fn main() -> () {
     }
 
     bb2: {
-        _2 = push::<String>(move _3, move _4) -> bb3;
+        _2 = push::<String, Global>(move _3, move _4) -> bb3;
     }
 
     bb3: {
@@ -69,7 +69,7 @@ fn main() -> () {
         _15 = const &promoted[1];
         _14 = copy _15 as &[&str] (unsize);
         _21 = &_1;
-        _20 = len::<String>(copy _21) -> bb7;
+        _20 = len::<String, Global>(copy _21) -> bb7;
     }
 
     bb7: {

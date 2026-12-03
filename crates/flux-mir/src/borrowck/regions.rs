@@ -36,8 +36,10 @@
 
 use flux_hir::{Diagnostic, ItemTree};
 use flux_syntax::TextRange;
-use flux_ty::regions::{Outlives, ProjectionOutlives, Region, TraitRefRegions, Variance};
-use flux_ty::{AliasTy, Mutability, Signatures, Ty, TyKind};
+use flux_ty::regions::{
+    Outlives, ProjectionOutlives, Region, TraitRefRegions, Variance, trait_requires_static_self,
+};
+use flux_ty::{AliasTy, Mutability, Signatures, Ty, TyKind, async_fn_trait_kind, is_call_trait};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -100,8 +102,8 @@ enum FunctionUse {
     CallableEquality,
 }
 
-/// Stored items retain both owner and type argument rows. For immediate
-/// reification the pointer proof can fix just the owner's variables.
+/// Stored items retain owner, early-bound, and type argument rows. For
+/// immediate reification the pointer proof can fix the owner's variables.
 enum ItemRegions<'a> {
     Stored(&'a [Var]),
     Owner(&'a [Var]),
@@ -109,7 +111,7 @@ enum ItemRegions<'a> {
 
 /// Why a constraint exists, for choosing what to blame in an error, in
 /// rustc's order of preference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Category {
     Return,
     /// What an opaque type's hidden type must outlive.
@@ -257,9 +259,13 @@ pub(crate) fn infer(
     sigs: &Signatures,
     loans: &[LoanInfo<'_>],
     requirements: &Requirements,
+    enclosing_function: Option<flux_hir::FunctionId>,
 ) -> Regions {
     let mut cx = Cx::new(body, items, sigs, requirements);
     cx.universal_regions();
+    if let Some(function) = enclosing_function {
+        cx.inherit_static_parameter_bounds(function);
+    }
     Ty::with_substitution_cache(|| cx.generate());
     cx.member_constraints();
     let points = Points::new(body);
@@ -309,6 +315,7 @@ fn return_components(
     theirs: &[Var],
     actual: Ty,
     mine: &[Var],
+    normalize: &impl Fn(Ty) -> Ty,
 ) -> Option<Vec<ReturnComponent>> {
     if matches!(required.kind(), TyKind::Opaque(_)) || !required.has_opaques() {
         return Some(vec![(required, theirs.to_vec(), actual, mine.to_vec())]);
@@ -335,7 +342,14 @@ fn return_components(
             mine.get(..own)?.to_vec(),
         ));
     }
+    let selected = |ty: Ty| {
+        // Signature instantiation emits the selected projection's rows.
+        // An opaque's rows still use its original arguments and bounds.
+        if ty.has_opaques() { ty } else { normalize(ty) }
+    };
     for (required, actual) in required.children().zip(actual.children()) {
+        let required = selected(required);
+        let actual = selected(actual);
         let n = flux_ty::regions::slots(items, required);
         let m = flux_ty::regions::slots(items, actual);
         out.extend(return_components(
@@ -344,6 +358,7 @@ fn return_components(
             theirs.get(a..a + n)?,
             actual,
             mine.get(b..b + m)?,
+            normalize,
         )?);
         a += n;
         b += m;
@@ -467,30 +482,34 @@ pub(crate) fn impl_method_matches(
     // trait's parameters are the block's, the method's own parameters
     // the impl method's.
     let impl_params = items.impls[imp].generics.params.len() as u32;
-    let mut args: Vec<Ty> = vec![sigs.impls[imp]];
-    args.extend(selected.trait_args.iter().map(|arg| arg.ty));
+    let mut args = Vec::new();
+    let mut arg_vars = Vec::new();
+    let header = std::iter::once((sigs.impls[imp], block.self_ty.as_ref())).chain(
+        selected
+            .trait_args
+            .iter()
+            .map(|arg| (arg.ty, arg.regions.as_ref())),
+    );
+    for (ty, row) in header {
+        // A default argument can retain its projection input in the written
+        // header. Substitute Self and the trait arguments with output rows.
+        let mut map = |r| Some(map_impl(r).unwrap_or(STATIC));
+        let Some(vars) = cx.instantiate_sig(ty, row, &mut map, &[], &[]) else {
+            return false;
+        };
+        let ty = cx.normalize(ty);
+        if vars.len() != cx.slots(ty) as usize {
+            return false;
+        }
+        args.push(ty);
+        arg_vars.push(vars);
+    }
     let own_types = items.functions[method].generics.params.iter();
     args.extend(
         own_types
             .enumerate()
             .map(|(j, p)| Ty::param(impl_params + j as u32, p.name)),
     );
-    let mut arg_vars: Vec<Vec<Var>> = Vec::new();
-    let header = block
-        .self_ty
-        .iter()
-        .map(|&r| map_impl(r).unwrap_or(STATIC))
-        .collect();
-    arg_vars.push(header);
-    for argument in selected.trait_args.iter() {
-        arg_vars.push(
-            argument
-                .regions
-                .iter()
-                .map(|&r| map_impl(r).unwrap_or(STATIC))
-                .collect(),
-        );
-    }
     let (impl_sig, trait_sig) = (&sigs.fns[method], &sigs.fns[trait_fn]);
     let range = TextRange::default();
     let mut map_i = map_impl;
@@ -553,6 +572,7 @@ pub(crate) fn impl_method_matches(
                 &theirs,
                 selected.ret.ty,
                 &mine,
+                &|ty| cx.normalize(ty),
             ) else {
                 return false;
             };
@@ -561,46 +581,125 @@ pub(crate) fn impl_method_matches(
                     // Compare the promised output rows rather than treating the
                     // trait and implementation's independent capture lists as
                     // the same opaque identity.
-                    let Some(mut goals) = cx.opaque_bound_goals(required, &theirs) else {
-                        return false;
-                    };
                     let mut available = header_goals.clone();
+                    // The trait promises its method bounds to the returned
+                    // opaque value as well as to the method body. Carry the
+                    // bounds that need no region substitution into proofs of
+                    // the impl's hidden return type.
+                    for ((predicate, subject), rows) in sigs
+                        .fn_predicates
+                        .get(trait_fn)
+                        .into_iter()
+                        .flatten()
+                        .zip(tr.bound_selfs.iter())
+                        .zip(tr.bound_traits.iter())
+                    {
+                        let predicate = predicate.subst(&args);
+                        if subject.is_empty()
+                            && rows.bound == 0
+                            && rows.lifetimes.is_empty()
+                            && rows.args.iter().all(|row| row.is_empty())
+                            && cx.slots(predicate.self_ty) == 0
+                            && predicate.trait_ref.args.iter().all(|&ty| cx.slots(ty) == 0)
+                        {
+                            // The hidden return can use represented supertraits
+                            // of that assumption, such as `S: Socket` giving
+                            // `S: Send` for a captured async parameter.
+                            let _ = cx.impl_super_goals(
+                                ImplRegionGoal {
+                                    predicate,
+                                    lifetimes: Vec::new(),
+                                    vars: vec![Vec::new(); 1 + predicate.trait_ref.args.len()],
+                                    bound: Vec::new(),
+                                },
+                                &mut available,
+                                0,
+                            );
+                        }
+                    }
                     if let TyKind::Opaque(actual) = actual_ty.kind() {
-                        let Some(bounds) = cx.opaque_bound_goals(actual, &mine) else {
+                        let Some(bounds) = cx.instantiate_opaque_goals(
+                            actual,
+                            &mine,
+                            (actual_ty, &mine),
+                            None,
+                            &[],
+                        ) else {
                             return false;
                         };
                         available.extend(bounds);
                     }
-                    for goal in &mut goals {
-                        goal.predicate.self_ty = actual_ty;
-                        goal.vars[0] = mine.clone();
+                    let Some(direct) = cx.instantiate_opaque_goals(
+                        required,
+                        &theirs,
+                        (actual_ty, &mine),
+                        Some(actual_ty),
+                        &available,
+                    ) else {
+                        return false;
+                    };
+                    for goal in &direct {
                         if !cx.impl_prove_super(goal, &available, 0) {
                             return false;
                         }
                     }
-                    for projection in flux_solve::traits::opaque_projections(sigs, required) {
+                    available.extend_from_slice(&direct);
+                    let Some(goals) = cx.instantiate_opaque_goals(
+                        required,
+                        &theirs,
+                        (actual_ty, &mine),
+                        None,
+                        &available,
+                    ) else {
+                        return false;
+                    };
+                    for goal in &goals {
+                        if !cx.impl_prove_super(goal, &available, 0) {
+                            return false;
+                        }
+                    }
+                    let Some(opaque_sig) = sigs
+                        .opaques
+                        .get(required.function)
+                        .and_then(|sigs| sigs.get(required.index as usize))
+                    else {
+                        return false;
+                    };
+                    let opaque_args = flux_solve::traits::opaque_args(required);
+                    for projection in opaque_sig.projections.iter().map(|p| p.subst(&opaque_args)) {
+                        let alias = projection.alias.map_args(|arg| {
+                            arg.map_opaques(&mut |opaque| {
+                                if opaque == required {
+                                    actual_ty
+                                } else {
+                                    Ty::opaque(opaque)
+                                }
+                            })
+                        });
+                        let mut rows = vec![Vec::new(); alias.args.len()];
+                        rows[0] = mine.clone();
+                        if alias.args[1..].iter().any(|&ty| cx.slots(ty) != 0) {
+                            if !cx.is_fn_output(alias) {
+                                return false;
+                            }
+                            // The proved FnOnce bound owns the callable's
+                            // input rows, including its fresh late lifetimes.
+                            let predicate = flux_solve::traits::alias_predicate(alias);
+                            let mut owners = direct.iter().filter(|goal| goal.predicate == predicate);
+                            let Some(owner) = owners.next() else {
+                                return false;
+                            };
+                            if owners.next().is_some() {
+                                return false;
+                            }
+                            rows.clone_from(&owner.vars);
+                        }
+                        let input = rows.get(1).map_or(&[][..], Vec::as_slice);
                         let Some(expected) =
-                            cx.opaque_projection(required, projection.alias, &theirs, &[])
+                            cx.opaque_projection(required, projection.alias, &theirs, input)
                         else {
                             return false;
                         };
-                        let alias = projection.alias.map_args(|arg| {
-                            if arg == Ty::opaque(required) {
-                                actual_ty
-                            } else {
-                                arg
-                            }
-                        });
-                        // The bound's non-self type arguments retain their exact
-                        // substituted rows. Inputs beyond self need represented
-                        // rows; do not invent them for a lifetime-bearing type.
-                        let mut rows = vec![mine.clone()];
-                        for &argument in alias.args.iter().skip(1) {
-                            if cx.slots(argument) != 0 {
-                                return false;
-                            }
-                            rows.push(Vec::new());
-                        }
                         let Some(actual) = cx.normalize_regions(alias, &rows, 0) else {
                             return false;
                         };
@@ -615,6 +714,23 @@ pub(crate) fn impl_method_matches(
                     let Some(decl) = tr.opaques.get(required.index as usize) else {
                         return false;
                     };
+                    if !decl.projection_bounds.is_empty() {
+                        let Some(inputs) =
+                            cx.opaque_instantiation(required, &theirs, (actual_ty, &mine))
+                        else {
+                            return false;
+                        };
+                        if !cx.prove_projection_bounds(
+                            &decl.projection_bounds,
+                            &inputs.lifetimes,
+                            &inputs.args,
+                            &inputs.rows,
+                            &available,
+                            range,
+                        ) {
+                            return false;
+                        }
+                    }
                     for &bound in &decl.outlives {
                         let Some(bound) = map_trait(bound) else {
                             return false;
@@ -633,9 +749,7 @@ pub(crate) fn impl_method_matches(
                         {
                             continue;
                         }
-                        for &capture in &mine {
-                            cx.outlives(capture, bound, Category::Boring, range);
-                        }
+                        cx.stored_type_outlives(actual_ty, &mine, bound, Category::Boring, range);
                     }
                 } else {
                     cx.relate_types(
@@ -753,13 +867,15 @@ pub(crate) fn impl_method_matches(
         .into_iter()
         .flatten()
         .any(|&predicate| cx.requires_lifetime_proof(predicate, &mut FxHashSet::default(), 0));
-    if region_dependent_bounds
+    let compare_method_bounds = region_dependent_bounds
         || ir
             .bound_traits
             .iter()
             .chain(tr.bound_traits.iter())
-            .any(|bound| bound.bound != 0)
-    {
+            .any(|bound| bound.bound != 0);
+    let method_selections = selected.header_selection_count < selected.selections.len();
+    let mut method_goals = Vec::new();
+    if compare_method_bounds || method_selections {
         let impl_lifetimes = (0..ir.names.len())
             .map(|i| map_impl(Region::Param(i as u32)))
             .collect::<Option<Vec<_>>>();
@@ -813,36 +929,42 @@ pub(crate) fn impl_method_matches(
                 }
             }
         }
-        for ((&predicate, row), bound) in sigs
-            .fn_predicates
-            .get(method)
-            .into_iter()
-            .flatten()
-            .zip(ir.bound_selfs.iter())
-            .zip(ir.bound_traits.iter())
-        {
-            let Some(goal) = cx.impl_region_goal_with_proof(
-                predicate,
-                row,
-                bound,
-                &impl_lifetimes,
-                &[],
-                &[],
-                Some((&env, 0)),
-                false,
-            ) else {
-                return false;
-            };
-            if !cx.impl_prove_super(&goal, &env, 0) {
-                return false;
+        if compare_method_bounds {
+            for ((&predicate, row), bound) in sigs
+                .fn_predicates
+                .get(method)
+                .into_iter()
+                .flatten()
+                .zip(ir.bound_selfs.iter())
+                .zip(ir.bound_traits.iter())
+            {
+                let Some(goal) = cx.impl_region_goal_with_proof(
+                    predicate,
+                    row,
+                    bound,
+                    &impl_lifetimes,
+                    &[],
+                    &[],
+                    Some((&env, 0)),
+                    false,
+                ) else {
+                    return false;
+                };
+                if !cx.impl_prove_super(&goal, &env, 0) {
+                    return false;
+                }
             }
+        }
+        if method_selections {
+            method_goals.extend_from_slice(&header_goals);
+            method_goals.extend(env);
         }
         cx.close_known();
     }
-    // A normalized comparison row is usable only after proving the original
-    // occurrence's selected impl from the original header assumptions. Never
-    // treat the selection's lifetime requirements as additional assumptions.
-    for (alias, table) in &selected.selections {
+    // Prove each original occurrence in its declaration scope. Method
+    // signature selections can use the trait method's own bound on a type
+    // parameter. The enclosing impl header has no such assumption.
+    for (index, (alias, table)) in selected.selections.iter().enumerate() {
         let mut at = 0;
         let mut vars = Vec::new();
         for &ty in alias.args {
@@ -881,7 +1003,12 @@ pub(crate) fn impl_method_matches(
             lifetimes: Vec::new(),
             bound: Vec::new(),
         };
-        if !cx.impl_prove_super(&goal, &header_goals, 0) {
+        let available = if index < selected.header_selection_count {
+            &header_goals
+        } else {
+            &method_goals
+        };
+        if !cx.impl_prove_super(&goal, available, 0) {
             return false;
         }
     }
@@ -995,6 +1122,7 @@ fn impl_header_match(
         .map_or(Vec::new(), |predicates| {
             flux_solve::traits::elaborate(sigs, predicates)
         });
+    ranked_projections::extend_impl(items, sigs, imp, &mut cx.env_projection_equalities);
     cx.unsized_params = flux_solve::unsized_params(
         items,
         Some(flux_hir::Owner::Impl(imp)),
@@ -1045,14 +1173,31 @@ fn impl_header_match(
     // which to recover assumptions. Retain only the original impl header.
     cx.family_goals = env.clone();
 
-    for (p, table) in cx
-        .normalization
-        .projections()
-        .to_vec()
-        .iter()
-        .zip(block.projections.iter())
-    {
-        if let Some(vars) = cx.instantiate_sig(p.ty, table, &mut { map }, &[], &[]) {
+    let projections = cx.normalization.projections().to_vec();
+    for (p, table) in projections.iter().zip(block.projections.iter()) {
+        let callable =
+            cx.is_fn_output(p.alias) && table.iter().any(|r| matches!(r, Region::Late(_)));
+        if callable {
+            let key = p.alias.map_args(|ty| cx.normalize(ty));
+            if projections
+                .iter()
+                .filter(|other| other.alias.map_args(|ty| cx.normalize(ty)) == key)
+                .take(2)
+                .count()
+                > 1
+            {
+                continue;
+            }
+        }
+        let mut output_region = |r| match r {
+            // The placeholder is replaced by the corresponding input row.
+            Region::Late(_) if callable => Some(STATIC),
+            _ => map(r),
+        };
+        if let Some(vars) = cx.instantiate_sig(p.ty, table, &mut output_region, &[], &[]) {
+            if callable {
+                cx.env_late.push((p.alias, table.clone()));
+            }
             cx.env_regions.push((p.alias, vars));
         }
     }
@@ -1143,6 +1288,7 @@ fn impl_header_match(
                     None,
                     true,
                     Some(&header),
+                    None,
                 )?;
                 if !cx.impl_super_goals_with_inputs(goal, &mut env, 0, Some(&header)) {
                     return None;
@@ -1216,6 +1362,7 @@ fn impl_header_match(
                 None,
                 false,
                 Some(&env),
+                None,
             )?;
             if !cx.impl_super_goals_with_inputs(goal, &mut goals, 0, Some(&env)) {
                 return None;
@@ -1271,6 +1418,11 @@ struct ImplRegionGoal {
     bound: Vec<Var>,
 }
 
+enum KnownOutlives {
+    Static,
+    Regions(FxHashSet<u32>),
+}
+
 struct Cx<'a> {
     body: &'a Body,
     items: &'a ItemTree,
@@ -1280,12 +1432,13 @@ struct Cx<'a> {
     /// predicate. Only the associated-bound declaration check populates this.
     header_aliases: Vec<AliasTy>,
     family_depth: u32,
+    ordinary_proven: Option<FxHashSet<ordinary::Key>>,
     family_goals: Vec<ImplRegionGoal>,
     /// Reference-implied facts keep the projection's exact selection inputs.
     projection_outlives: Vec<(Ty, Vec<Var>, Var)>,
     /// Original caller assumptions already reconstructed during projection re-entry.
     caller_goals_in_progress: Option<Vec<ImplRegionGoal>>,
-    /// Declaration proof cycles are coinductive only across Send/Sync goals
+    /// Declaration proof cycles are coinductive only across auto-trait goals
     /// with identical types and occurrence rows. Ordinary edges stay inductive.
     declaration_stack: Vec<(ImplRegionGoal, bool, bool)>,
     /// Answers live for one declaration proof and record its active hypotheses.
@@ -1319,12 +1472,14 @@ struct Cx<'a> {
     /// `'a: 'b` between universal regions, by index, as the bounds and
     /// signature say.
     known_pairs: Vec<(u32, u32)>,
-    /// Their closure: `known[a * n + b]`.
-    known: Vec<bool>,
+    /// Transitive facts for sources with written edges. Reflexivity and the
+    /// universal reach of `'static` are handled directly in `known`.
+    known: FxHashMap<u32, KnownOutlives>,
     known_edges: Adjacency,
     caller_reachability: std::cell::RefCell<CallerReachability>,
     /// `T: 'a` the bounds and signature say, by universal index.
     known_types: Vec<(Ty, u32)>,
+    param_set_type_outlives: Option<Vec<Outlives<Var>>>,
     /// The function's universal regions that its parameters' types
     /// name, by index.
     in_params: Vec<u32>,
@@ -1385,7 +1540,7 @@ struct Cx<'a> {
     /// where those have the bounds' own lifetimes (`F: Fn(&T) -> &U`):
     /// at each call, the argument's (`Region::Late`).
     env_late: Vec<(AliasTy, Box<[Region]>)>,
-    env_ranked: Vec<ranked_projections::RankedProjection>,
+    env_projection_equalities: Vec<ranked_projections::ProjectionEquality>,
     /// The slots of the parameters of the `Fn`-family bound being
     /// proven, which its result's `Region::Late` lifetimes are.
     late_inputs: Vec<Var>,
@@ -1432,6 +1587,7 @@ struct Value {
 
 /// What matching an `impl` block's header binds: each of its lifetimes,
 /// and each of its type parameters' slots.
+#[derive(Clone)]
 struct ImplBinding {
     lifetimes: Vec<Option<Var>>,
     types: Vec<Option<Vec<Var>>>,
@@ -1464,6 +1620,7 @@ impl<'a> Cx<'a> {
             normalization: normalization::Environment::new(env, memberships),
             header_aliases: Vec::new(),
             family_depth: 0,
+            ordinary_proven: None,
             family_goals: Vec::new(),
             projection_outlives: Vec::new(),
             caller_goals_in_progress: None,
@@ -1486,10 +1643,11 @@ impl<'a> Cx<'a> {
             universal: Vec::new(),
             universal_of: FxHashMap::default(),
             known_pairs: Vec::new(),
-            known: Vec::new(),
+            known: FxHashMap::default(),
             known_edges: Adjacency::default(),
             caller_reachability: Default::default(),
             known_types: Vec::new(),
+            param_set_type_outlives: None,
             in_params: Vec::new(),
             env_regions: Vec::new(),
             proving: Category::CallArgument,
@@ -1513,7 +1671,7 @@ impl<'a> Cx<'a> {
             output_closures: Default::default(),
             call_range: TextRange::default(),
             env_late: Vec::new(),
-            env_ranked: body.owner.map_or_else(Vec::new, |f| {
+            env_projection_equalities: body.owner.map_or_else(Vec::new, |f| {
                 ranked_projections::for_function(items, sigs, f)
             }),
             late_inputs: Vec::new(),
@@ -1525,6 +1683,15 @@ impl<'a> Cx<'a> {
     /// with region-dependent bounds. Until that selection can be proved here,
     /// only projections guaranteed by the header's own bounds are available.
     fn impl_aliases_known(&self, ty: Ty, args: &[Ty]) -> bool {
+        self.impl_aliases_known_from(ty, args, None)
+    }
+
+    fn impl_aliases_known_from(
+        &self,
+        ty: Ty,
+        args: &[Ty],
+        owner: Option<flux_ty::Predicate>,
+    ) -> bool {
         let ty = if args.is_empty() { ty } else { ty.subst(args) };
         if let TyKind::Alias(alias) = ty.kind()
             && !self
@@ -1533,6 +1700,12 @@ impl<'a> Cx<'a> {
                 .iter()
                 .any(|p| p.alias == alias)
             && !self.header_aliases.contains(&alias)
+            && !(owner == Some(flux_solve::traits::alias_predicate(alias))
+                && !flux_ty::regions::has_declared_projection_inputs(alias)
+                && alias
+                    .args
+                    .iter()
+                    .all(|&ty| flux_ty::regions::slots(self.items, ty) == 0))
             && !(self.items.traits[alias.trait_]
                 .generics
                 .lifetimes
@@ -1555,7 +1728,8 @@ impl<'a> Cx<'a> {
         {
             return false;
         }
-        ty.children().all(|t| self.impl_aliases_known(t, &[]))
+        ty.children()
+            .all(|t| self.impl_aliases_known_from(t, &[], owner))
     }
 
     /// Prove nested, region-free selections before using their normalized RHS.
@@ -1677,6 +1851,12 @@ impl<'a> Cx<'a> {
             TyKind::RawPtr(_, inner) | TyKind::Array(inner, _) | TyKind::Slice(inner) => {
                 (0, vec![inner])
             }
+            TyKind::Dynamic(object) => (
+                flux_ty::regions::object_own_slots(self.items, object),
+                flux_ty::regions::object_region_types(self.items, object).collect(),
+            ),
+            TyKind::Closure(_, args) => (0, vec![flux_ty::ClosureArgs::split(args).upvars]),
+            TyKind::Opaque(opaque) => (opaque.lifetimes as usize, opaque.args.to_vec()),
             _ => return false,
         };
         let mut offset = prefix;
@@ -1838,8 +2018,11 @@ impl<'a> Cx<'a> {
             && sibling.owner_lifetimes == owner.owner_lifetimes
             && sibling.family_lifetimes == 0
             && sibling.family_args.is_empty()
-            && self.normalize(equality.ty) == equality.ty
             && let Some(row) = rows.first()
+            && (self.normalize(equality.ty) == equality.ty
+                || (row.is_empty()
+                    && self.env_regions.iter().any(|(alias, _)| *alias == sibling)
+                    && self.normalize(projection) == self.normalize(equality.ty)))
             && self
                 .proven_family_output(owner, row, env, depth + 1)
                 .is_some()
@@ -1847,9 +2030,10 @@ impl<'a> Cx<'a> {
                 .proven_family_output(sibling, row, env, depth + 1)
                 .is_some()
         {
-            // A declared equality forwards to another abstract output of the
-            // same represented owner. Both selections use the original inputs;
-            // neither needs a concrete impl for that caller-owned value.
+            // A declared equality can forward another output of the same
+            // owner. Both selections use the original inputs. An equality
+            // in the environment can supply the sibling's region row when
+            // the owner has no lifetime inputs to distinguish occurrences.
             return true;
         }
         let Some((imp, impl_args)) = self.matching_impl(predicate) else {
@@ -1917,6 +2101,7 @@ impl<'a> Cx<'a> {
             &type_vars,
             env,
             &mut FxHashMap::default(),
+            false,
             depth + 1,
         )
     }
@@ -1969,6 +2154,7 @@ impl<'a> Cx<'a> {
             proof,
             known_self,
             proof.map(|(environment, _)| environment),
+            None,
         )
     }
 
@@ -1986,6 +2172,7 @@ impl<'a> Cx<'a> {
         proof: Option<(&[ImplRegionGoal], u32)>,
         known_self: bool,
         projection_inputs: Option<&[ImplRegionGoal]>,
+        projection_owner: Option<flux_ty::Predicate>,
     ) -> Option<ImplRegionGoal> {
         if trait_regions.lifetimes.len()
             != self.items.traits[p.trait_ref.trait_]
@@ -1995,7 +2182,7 @@ impl<'a> Cx<'a> {
         {
             return None;
         }
-        let callable = flux_ty::fn_trait_kind(self.items, p.trait_ref.trait_).is_some();
+        let callable = is_call_trait(self.items, p.trait_ref.trait_);
         let mut named_bound = FxHashMap::default();
         let mut bound = Vec::new();
         for index in 0..trait_regions.bound {
@@ -2057,7 +2244,7 @@ impl<'a> Cx<'a> {
                         && arg_vars.get(param.index as usize).is_some_and(|row| vars.first() == Some(row)));
             let represented_self = known_self && (k == 0 || same_self);
             let mut aliases_proven = represented_self
-                || self.impl_aliases_known(ty, args)
+                || self.impl_aliases_known_from(ty, args, projection_owner)
                 || proof.is_some_and(|(env, depth)| self.impl_aliases_proven(ty, args, env, depth))
                 || projection_inputs.is_some_and(|env| {
                     self.instantiated_aliases_proven(ty, args, arg_vars, env, 0)
@@ -2247,6 +2434,8 @@ impl<'a> Cx<'a> {
         for (&sup, table) in supers.iter().zip(tables) {
             // Self is the same represented input on every supertrait edge.
             // Reuse its row rather than reselecting an abstract projection.
+            // A region-free projection on the current trait also uses this
+            // occurrence, including when its output is another supertrait input.
             let Some(mut next) = self.impl_region_goal_with_inputs(
                 sup.with_self(Ty::param(0, flux_intern::kw::SelfUpper)),
                 &[],
@@ -2257,6 +2446,7 @@ impl<'a> Cx<'a> {
                 None,
                 true,
                 projection_inputs,
+                Some(goal.predicate),
             ) else {
                 return false;
             };
@@ -2360,21 +2550,23 @@ impl<'a> Cx<'a> {
             if expected.len() != self.slots(expected_ty) as usize {
                 return None;
             }
-            // Parenthesized callable bounds carry their input binders on
-            // the supertrait edge. Use the written edge when proving its
-            // Output equality so references do not lose their input rows.
-            let mut callable_rows = None;
-            if !associated && self.is_fn_output(p.alias) {
-                let regions = self.sigs.regions.traits.get(goal.predicate.trait_ref.trait_)?;
+            // Use the written supertrait edge for the equality's input
+            // occurrences. The erased projection arguments lack their rows.
+            let mut input_rows = None;
+            if !associated
+                && let Some(regions) = self.sigs.regions.traits.get(goal.predicate.trait_ref.trait_)
+            {
                 for (edge, rows) in declaration.supertraits.iter().zip(regions.supertraits.iter()) {
-                    if flux_ty::fn_trait_kind(items, edge.trait_).is_some()
+                    if (edge.trait_ == p.alias.trait_
+                        || (self.is_fn_output(p.alias)
+                            && flux_ty::fn_trait_kind(items, edge.trait_).is_some()))
                         && edge.args == &p.alias.args[1..]
                     {
-                        if callable_rows.is_some_and(|previous| previous != rows) {
-                            callable_rows = None;
+                        if input_rows.is_some_and(|previous| previous != rows) {
+                            input_rows = None;
                             break;
                         }
-                        callable_rows = Some(rows);
+                        input_rows = Some(rows);
                     }
                 }
             }
@@ -2388,8 +2580,8 @@ impl<'a> Cx<'a> {
                     },
                 },
                 &[],
-                callable_rows.unwrap_or(&TraitRefRegions::default()),
-                if callable_rows.is_some() { &goal.lifetimes } else { &[] },
+                input_rows.unwrap_or(&TraitRefRegions::default()),
+                if input_rows.is_some() { &goal.lifetimes } else { &[] },
                 &args,
                 &goal.vars,
                 Some((env, 0)),
@@ -2423,7 +2615,7 @@ impl<'a> Cx<'a> {
                 && let Some(row) = alias_goal.vars.first()
                 && self.proven_family_output(owner, row, env, 0).is_some()
             {
-                self.family_projection_output(alias, &alias_goal.vars, &[])
+                self.family_projection_output(alias, &alias_goal.vars, &[], &[])
             } else {
                 None
             };
@@ -2467,7 +2659,7 @@ impl<'a> Cx<'a> {
                             .map_or(&[][..], |(_, selections)| selections.as_ref());
                         if !self.associated_value_selections_with_args(
                             value, table, selections, &lifetimes, &impl_args, &rows, env,
-                            &mut FxHashMap::default(), 0,
+                            &mut FxHashMap::default(), false, 0,
                         ) {
                             return None;
                         }
@@ -2520,27 +2712,52 @@ impl<'a> Cx<'a> {
 
     /// Type-only declaration bounds follow from the original header predicates.
     fn declared_region_free_bound(&self, goal: &ImplRegionGoal, env: &[ImplRegionGoal]) -> bool {
-        let TyKind::Alias(alias) = goal.predicate.self_ty.kind() else {
+        let TyKind::Alias(mut alias) = goal.predicate.self_ty.kind() else {
             return false;
         };
-        if flux_ty::regions::has_projection_inputs(self.items, alias)
-            || !self.items.traits[alias.trait_]
-                .generics
-                .lifetimes
-                .is_empty()
-            || !goal.lifetimes.is_empty()
+        if !goal.lifetimes.is_empty()
             || !goal.bound.is_empty()
             || goal.vars.iter().any(|row| !row.is_empty())
-            || alias
-                .args
-                .iter()
-                .any(|&ty| flux_ty::regions::slots(self.items, ty) != 0)
         {
             return false;
         }
+        // Looking up a declared bound can recurse through the projection's
+        // owner. Check each owner before dropping the occurrence metadata.
+        loop {
+            if flux_ty::regions::has_declared_projection_inputs(alias)
+                || !self.items.traits[alias.trait_]
+                    .generics
+                    .lifetimes
+                    .is_empty()
+                || alias
+                    .args
+                    .iter()
+                    .any(|&ty| flux_ty::regions::slots(self.items, ty) != 0)
+            {
+                return false;
+            }
+            let TyKind::Alias(owner) = alias.args[0].kind() else {
+                break;
+            };
+            alias = owner;
+        }
         let header: Vec<_> = env.iter().map(|goal| goal.predicate).collect();
-        flux_solve::traits::alias_bounds(self.sigs, &header, goal.predicate.self_ty)
-            .contains(&goal.predicate)
+        if flux_solve::traits::in_env(self.sigs, &header, goal.predicate) {
+            return true;
+        }
+        // A projected supertrait such as `Iterator<Item: Copy>` comes from
+        // the original membership. For a goal with no region slots, its
+        // erased predicate carries the entire bound.
+        header.iter().any(|predicate| {
+            self.sigs
+                .traits
+                .get(predicate.trait_ref.trait_)
+                .is_some_and(|signature| !signature.projected_supertraits.is_empty())
+        }) && flux_solve::traits::in_env(
+            self.sigs,
+            &flux_solve::traits::elaborate(self.sigs, &header),
+            goal.predicate,
+        )
     }
 
     fn impl_prove_super(
@@ -2549,9 +2766,8 @@ impl<'a> Cx<'a> {
         env: &[ImplRegionGoal],
         depth: u32,
     ) -> bool {
-        let coinductive = self.items.traits[goal.predicate.trait_ref.trait_]
-            .lang
-            .is_some_and(|lang| matches!(lang.as_str(), "send" | "sync"));
+        let coinductive =
+            flux_solve::traits::is_auto_trait(self.items, goal.predicate.trait_ref.trait_);
         let environment = (env.as_ptr() as usize, env.len());
         if self.declaration_stack.is_empty() {
             self.declaration_memo.reset();
@@ -2609,15 +2825,19 @@ impl<'a> Cx<'a> {
             .push((goal.clone(), coinductive, original_env));
         self.declaration_memo.enter();
         let result = self.impl_prove_super_step(goal, env, depth, coinductive);
+        let reusable = result
+            && untracked == self.declaration_untracked
+            && key
+                .as_ref()
+                .is_some_and(|key| key.1 == self.declaration_effects())
+            && self.in_original_declaration_scope();
+        if reusable {
+            self.declaration_memo.discharge();
+        }
         self.declaration_stack.pop();
         self.declaration_memo.leave();
         let dependencies = self.declaration_memo.end_proof(parent);
-        if result
-            && untracked == self.declaration_untracked
-            && let Some(key) = key
-            && key.1 == self.declaration_effects()
-            && self.in_original_declaration_scope()
-        {
+        if reusable && let Some(key) = key {
             self.declaration_memo.remember(key, dependencies);
         }
         result
@@ -2753,6 +2973,18 @@ impl<'a> Cx<'a> {
         if self.prove_declaration_assumption(goal, env) {
             return true;
         }
+        if let TyKind::Opaque(opaque) = goal.predicate.self_ty.kind()
+            && flux_solve::traits::opaque_bounds(self.sigs, opaque).contains(&goal.predicate)
+            && let Some(own) = goal.vars.first()
+        {
+            let declared = self.opaque_bound_goals(opaque, own);
+            self.close_known();
+            if let Some(declared) = declared
+                && self.prove_declaration_assumption(goal, &declared)
+            {
+                return true;
+            }
+        }
         self.close_known();
         if self.declared_region_free_bound(goal, env) {
             return true;
@@ -2800,7 +3032,7 @@ impl<'a> Cx<'a> {
         {
             if source <= required
                 && object.args == goal.predicate.trait_ref.args
-                && let Some(signature) = object.callable_signature()
+                && let Some(signature) = self.stored_callable_object_signature(object)
             {
                 let TyKind::Tuple(types) = object.args.first().copied().unwrap_or(Ty::ERROR).kind()
                 else {
@@ -2893,6 +3125,37 @@ impl<'a> Cx<'a> {
                     .pointer_inputs(signature, own, types, &rows, range)
                     .is_some();
         }
+        if flux_ty::fn_trait_kind(self.items, goal.predicate.trait_ref.trait_).is_some()
+            && let TyKind::FnDef(def) = goal.predicate.self_ty.kind()
+        {
+            let ([own, input], [tuple]) = (&goal.vars[..], goal.predicate.trait_ref.args) else {
+                return false;
+            };
+            let TyKind::Tuple(types) = tuple.kind() else {
+                return false;
+            };
+            // Forwarding impls such as `&mut F: FnMut` select this item as
+            // their nested callable. Compare its signature against the
+            // exact input rows while keeping its lifetime binder independent.
+            return goal.lifetimes.is_empty()
+                && own.is_empty()
+                && input.len() == self.slots(*tuple) as usize
+                && self.sigs.regions.fns.get(def.function).is_some_and(|r| {
+                    r.owner == 0
+                        && r.callback_binder == flux_ty::regions::CallbackBinder::Independent
+                })
+                && flux_solve::traits::holds(self.items, self.sigs, &[], goal.predicate)
+                && self
+                    .function_output_with_obligations(
+                        goal.predicate.self_ty,
+                        types,
+                        input,
+                        FunctionUse::CallableEquality,
+                        None,
+                        ItemRegions::Stored(own),
+                    )
+                    .is_some();
+        }
         let selected = self.matching_impl(goal.predicate);
         let Some((imp, args)) = selected else {
             // Built-in, region-free obligations (notably Sized and Copy)
@@ -2949,14 +3212,21 @@ impl<'a> Cx<'a> {
                 }
                 Outlives::Type(t, b) => {
                     let Some(b) = map(b) else { return false };
+                    let instance = t.subst(&args);
                     let Some(vars) = self.instantiate_sig(t, &[], &mut { map }, &args, &type_vars)
                     else {
+                        // A field's outlives components can include a hidden
+                        // projection. Its declaration-wide static bound is
+                        // independent of the field's selection rows.
+                        if matches!(instance.kind(), TyKind::Alias(alias)
+                            if self.declared_static_output(alias))
+                        {
+                            continue;
+                        }
                         return false;
                     };
-                    for v in vars {
-                        self.outlives(v, b, Category::Boring, range);
-                    }
-                    self.type_outlives(self.normalize(t.subst(&args)), b, range);
+                    let instance = self.normalize(instance);
+                    self.stored_type_outlives(instance, &vars, b, Category::Boring, range);
                 }
             }
         }
@@ -2997,23 +3267,13 @@ impl<'a> Cx<'a> {
         ) {
             return false;
         }
-        for (p, table) in self
-            .sigs
-            .impl_projections
-            .get(imp)
-            .map_or(&[][..], |p| p)
-            .iter()
-            .zip(block.projections.iter())
-        {
+        let projections = self.sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
+        for (index, (p, table)) in projections.iter().zip(block.projections.iter()).enumerate() {
             if !self.impl_aliases_known(p.ty, &args)
                 && !self.instantiated_aliases_proven(p.ty, &args, &type_vars, env, depth + 1)
             {
                 return false;
             }
-            let Some(expected) = self.instantiate_sig(p.ty, table, &mut { map }, &args, &type_vars)
-            else {
-                return false;
-            };
             let actual_ty = Ty::alias(p.alias).subst(&args);
             // Only the impl header's equalities are assumptions. A selected
             // impl's required equality must also hold after lifetime erasure,
@@ -3028,6 +3288,87 @@ impl<'a> Cx<'a> {
             if proof.normalize_ty(actual_ty, None) != proof.normalize_ty(p.ty.subst(&args), None) {
                 return false;
             }
+            // Replay the written occurrence when an equality needs its
+            // binder or its associated family's lifetime arguments.
+            let ranked = table.iter().any(|r| matches!(r, Region::Late(_)));
+            let callable = self.is_fn_output(p.alias)
+                && (ranked
+                    || (!table.is_empty() && p.alias.args.iter().any(|&ty| self.slots(ty) != 0)));
+            if callable || ranked || p.alias.family_lifetimes != 0 {
+                let bounds: Vec<_> = self
+                    .sigs
+                    .impl_predicates
+                    .get(imp)
+                    .into_iter()
+                    .flatten()
+                    .zip(&block.bound_selfs)
+                    .zip(&block.bound_traits)
+                    .map(|((&predicate, subject), rows)| {
+                        (predicate, subject.as_ref(), rows.clone())
+                    })
+                    .collect();
+                let Some(recipe) = self.declared_projection_input(
+                    &self.items.impls[imp].generics,
+                    projections,
+                    index,
+                    &bounds,
+                    range,
+                ) else {
+                    return false;
+                };
+                if !callable {
+                    let before = self.errors.len();
+                    self.prove_projection(
+                        *p,
+                        table,
+                        Some(&recipe),
+                        &lifetimes,
+                        &args,
+                        &type_vars,
+                        range,
+                    );
+                    if self.errors.len() != before {
+                        return false;
+                    }
+                    continue;
+                }
+                let TyKind::Alias(actual) = actual_ty.kind() else {
+                    return false;
+                };
+                let key = actual.map_args(|ty| self.normalize(ty));
+                if self
+                    .env_regions
+                    .iter()
+                    .filter(|(source, _)| source.map_args(|ty| self.normalize(ty)) == key)
+                    .take(2)
+                    .count()
+                    > 1
+                {
+                    return false;
+                }
+                let previous =
+                    std::mem::replace(&mut self.call_projections, vec![(*p, table.clone())]);
+                let proven = self
+                    .callable_output_rows(
+                        recipe.predicate,
+                        &recipe.subject,
+                        &recipe.traits,
+                        &lifetimes,
+                        &args,
+                        &type_vars,
+                        range,
+                    )
+                    .is_some();
+                self.call_projections = previous;
+                if !proven {
+                    return false;
+                }
+                continue;
+            }
+            let Some(expected) = self.instantiate_sig(p.ty, table, &mut { map }, &args, &type_vars)
+            else {
+                return false;
+            };
             if expected.is_empty() {
                 continue;
             }
@@ -3150,6 +3491,58 @@ impl<'a> Cx<'a> {
         self.normalization.normalize(self.items, self.sigs, ty)
     }
 
+    /// Inline constants retain generic type parameters from their function.
+    /// Their storage has no rows for the function's local lifetimes.
+    fn inherit_static_parameter_bounds(&mut self, function: flux_hir::FunctionId) {
+        if let Some(regions) = self.sigs.regions.fns.get(function) {
+            self.known_types
+                .extend(regions.outlives.iter().filter_map(|bound| match *bound {
+                    Outlives::Type(ty, Region::Static) if matches!(ty.kind(), TyKind::Param(_)) => {
+                        Some((ty, STATIC))
+                    }
+                    _ => None,
+                }));
+        }
+        let bounds = flux_solve::traits::predicates_of(self.items, self.sigs, function);
+        self.known_types.extend(
+            flux_solve::traits::elaborate(self.sigs, &bounds)
+                .into_iter()
+                .filter(|p| matches!(p.self_ty.kind(), TyKind::Param(_)))
+                .filter(|p| trait_requires_static_self(self.sigs, p.trait_ref.trait_))
+                .map(|p| (p.self_ty, STATIC)),
+        );
+    }
+
+    /// Associated equalities in scope for a function and its closures.
+    fn declared_body_projections<'sig>(
+        items: &ItemTree,
+        sigs: &'sig Signatures,
+        function: flux_hir::FunctionId,
+        regions: &'sig flux_ty::regions::FnRegions,
+    ) -> impl Iterator<Item = (flux_ty::traits::Projection, &'sig [Region])> + use<'sig> {
+        let (owner_projections, owner_rows) = items.functions[function]
+            .owner
+            .and_then(flux_hir::Owner::as_impl)
+            .and_then(|imp| {
+                Some((
+                    sigs.impl_projections.get(imp)?.as_ref(),
+                    sigs.regions.impls.get(imp)?.projections.as_ref(),
+                ))
+            })
+            .unwrap_or((&[], &[]));
+        let own_projections = sigs.fn_projections.get(function).map_or(&[][..], |p| p);
+        owner_projections
+            .iter()
+            .copied()
+            .zip(owner_rows.iter().map(AsRef::as_ref))
+            .chain(
+                own_projections
+                    .iter()
+                    .copied()
+                    .zip(regions.projections.iter().map(AsRef::as_ref)),
+            )
+    }
+
     /// The universal regions, then each local's slots, and the
     /// constraints that tie the parameters' and return value's slots to
     /// the signature's.
@@ -3220,20 +3613,19 @@ impl<'a> Cx<'a> {
         if body.upvars.is_some()
             && let Some(regions) = enclosing_regions
         {
+            let map = |region| match region {
+                Region::Static => Some(STATIC),
+                Region::Param(index) if (index as usize) < regions.names.len() => Some(1 + index),
+                _ => None,
+            };
             for &bound in &regions.outlives {
-                if let Outlives::Type(ty, region) = bound {
-                    let target = match region {
-                        Region::Static => Some(STATIC),
-                        Region::Param(index) if (index as usize) < regions.names.len() => {
-                            Some(1 + index)
-                        }
-                        _ => None,
-                    };
-                    if let Some(target) = target {
-                        self.known_types.push((ty, target));
-                    }
+                if let Outlives::Type(ty, region) = bound
+                    && let Some(target) = map(region)
+                {
+                    self.known_types.push((ty, target));
                 }
             }
+            self.assume_projection_bounds(&regions.projection_bounds, map);
         }
         if let Some(function) = body.owner
             && let Some(imp) = self.items.functions[function]
@@ -3280,20 +3672,10 @@ impl<'a> Cx<'a> {
                     }
                 }
             }
-            for occurrence in flux_ty::regions::signature_projection_outlives(self.items, sigs, f) {
-                let Some(target) = map(occurrence.target) else {
-                    continue;
-                };
-                if let Some(row) = occurrence
-                    .regions
-                    .iter()
-                    .copied()
-                    .map(map)
-                    .collect::<Option<Vec<_>>>()
-                {
-                    self.projection_outlives.push((occurrence.ty, row, target));
-                }
-            }
+            let projection_bounds =
+                flux_ty::regions::signature_projection_outlives(self.items, sigs, f);
+            self.assume_projection_bounds(&r.projection_bounds, map);
+            self.assume_projection_bounds(&projection_bounds, map);
             // Instantiating a selected family can prove caller bounds. Its
             // proof must see the original signature assumptions before any
             // family requirements are generated.
@@ -3308,25 +3690,12 @@ impl<'a> Cx<'a> {
                 }
             }
             // What its bounds and its block's say associated types are.
-            let mut declared: Vec<(flux_ty::traits::Projection, &[Region])> = Vec::new();
-            if let Some(flux_hir::Owner::Impl(imp)) = self.items.functions[f].owner
-                && let Some(block) = sigs.regions.impls.get(imp)
-            {
-                let list = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
-                declared.extend(
-                    list.iter()
-                        .copied()
-                        .zip(block.projections.iter().map(|t| &t[..])),
-                );
-            }
-            let list = sigs.fn_projections.get(f).map_or(&[][..], |p| p);
-            declared.extend(
-                list.iter()
-                    .copied()
-                    .zip(r.projections.iter().map(|t| &t[..])),
-            );
-            for (p, table) in declared {
-                if self.env_ranked.iter().any(|scheme| scheme.alias == p.alias) {
+            for (p, table) in Self::declared_body_projections(self.items, sigs, f, r) {
+                if self
+                    .env_projection_equalities
+                    .iter()
+                    .any(|scheme| scheme.alias == p.alias)
+                {
                     continue;
                 }
                 if table.iter().any(|r| matches!(r, Region::Late(_))) && !self.is_fn_output(p.alias)
@@ -3348,15 +3717,41 @@ impl<'a> Cx<'a> {
                     self.env_regions.push((p.alias, vars));
                 }
             }
+            // A signature can require an impl's associated output to outlive
+            // the borrow and then forward to another impl's output. Keep the
+            // same requirement on the resolved projection with its own row.
+            for occurrence in &projection_bounds {
+                let resolved = self.normalize(occurrence.ty);
+                if resolved == occurrence.ty
+                    || !matches!(resolved.kind(), TyKind::Alias(alias)
+                        if flux_ty::regions::has_projection_inputs(self.items, alias))
+                {
+                    continue;
+                }
+                if let Some(target) = map(occurrence.target)
+                    && let Some(row) = self.instantiate_sig(
+                        occurrence.ty,
+                        &occurrence.regions,
+                        &mut { map },
+                        &[],
+                        &[],
+                    )
+                    && row.len() == self.slots(resolved) as usize
+                {
+                    self.projection_outlives.push((resolved, row, target));
+                }
+            }
             let sig = &sigs.fns[f];
             let Ok(selected) = self.selected_source_signature(f, range) else {
                 return;
             };
             let mut map_var = map;
-            for (i, (&ty, regions)) in sig.params.iter().zip(r.params.iter()).enumerate() {
-                let (ty, regions) = selected.as_ref().map_or((ty, &**regions), |selected| {
-                    (selected.params[i].ty, &*selected.params[i].regions)
-                });
+            for (i, (&declared, regions)) in sig.params.iter().zip(r.params.iter()).enumerate() {
+                let (ty, regions) = selected
+                    .as_ref()
+                    .map_or((declared, &**regions), |selected| {
+                        (selected.params[i].ty, &*selected.params[i].regions)
+                    });
                 let local = Local::from_raw(i as u32 + 1);
                 let vars = self.instantiate_sig(ty, regions, &mut map_var, &[], &[]);
                 let vars = if selected.is_some() {
@@ -3368,6 +3763,33 @@ impl<'a> Cx<'a> {
                 } else {
                     vars
                 };
+                let expanded = self.normalize(ty);
+                if let Some(vars) = &vars {
+                    self.assume_param_set_bounds(expanded, vars, range);
+                }
+                if expanded != declared
+                    && let Some(vars) = &vars
+                    && vars.len() == self.slots(expanded) as usize
+                    && vars.iter().all(|var| self.universal_of.contains_key(var))
+                {
+                    // The caller supplies a well-formed parameter. A selected
+                    // associated value can expose references the declared type
+                    // could not contribute when its signature was resolved.
+                    let mut implied = Vec::new();
+                    flux_ty::regions::implied_outlives(
+                        self.items,
+                        sigs,
+                        expanded,
+                        vars,
+                        &mut implied,
+                    );
+                    for fact in implied {
+                        match fact {
+                            Outlives::Region(a, b) => self.known_pairs.push((a, b)),
+                            Outlives::Type(ty, region) => self.known_types.push((ty, region)),
+                        }
+                    }
+                }
                 signature.push((local, vars));
             }
             let vars = if r.opaques.is_empty() {
@@ -3424,8 +3846,7 @@ impl<'a> Cx<'a> {
             if let Some(f) = body.owner
                 && let Some(r) = sigs.regions.fns.get(f)
             {
-                let list = sigs.fn_projections.get(f).map_or(&[][..], |p| p);
-                for (p, table) in list.iter().zip(r.projections.iter()) {
+                for (p, table) in Self::declared_body_projections(self.items, sigs, f, r) {
                     let late = table.iter().any(|r| matches!(r, Region::Late(_)));
                     if table.is_empty() || (late && !self.is_fn_output(p.alias)) {
                         continue;
@@ -3438,7 +3859,7 @@ impl<'a> Cx<'a> {
                     if let Some(vars) = self.instantiate_sig(p.ty, table, &mut map, &[], &[]) {
                         self.env_regions.push((p.alias, vars));
                         if late {
-                            self.env_late.push((p.alias, table.clone()));
+                            self.env_late.push((p.alias, table.into()));
                         }
                     }
                 }
@@ -3475,7 +3896,14 @@ impl<'a> Cx<'a> {
                     });
                 }
                 let mut implied = Vec::new();
-                flux_ty::regions::implied_outlives(self.items, sigs, ty, &vars, &mut implied);
+                flux_ty::regions::implied_outlives_with_static(
+                    self.items,
+                    sigs,
+                    ty,
+                    &vars,
+                    (i != 0).then_some(STATIC),
+                    &mut implied,
+                );
                 for p in implied {
                     match p {
                         Outlives::Region(a, b) => self.known_pairs.push((a, b)),
@@ -3662,34 +4090,32 @@ impl<'a> Cx<'a> {
         if self.hidden.is_empty() {
             return;
         }
+        // An opaque associated output can introduce its own hidden type.
+        // Resolve those rows before choosing captured lifetimes for them.
+        let mut hidden = std::mem::take(&mut self.hidden);
+        let returned = self.return_range();
+        let mut next = 0;
+        while let Some(h) = hidden.get_mut(next) {
+            h.range = returned.unwrap_or(h.range);
+            self.hidden_projections(h);
+            hidden.append(&mut self.hidden);
+            next += 1;
+        }
         // What each variable is outlived by, through the constraints so
         // far: the universal regions above it.
         let n = self.vars as usize;
         let by_sub = Adjacency::new(n, self.constraints.iter().map(|c| (c.sub, c.sup)));
-        let hidden = std::mem::take(&mut self.hidden);
         let mut uncaptured = false;
-        // Where rustc blames what the hidden type must outlive: the
-        // value returned.
-        let returned = self.return_range();
         for h in &hidden {
-            let h = &HiddenSlots {
-                range: returned.unwrap_or(h.range),
-                vars: h.vars.clone(),
-                captures: h.captures.clone(),
-                outlives: h.outlives.clone(),
-                ..*h
-            };
-            self.hidden_projections(h);
-            for &b in &h.outlives {
-                self.stored_type_outlives(h.ty, &h.vars, b, Category::OpaqueType, h.range);
+            if !h.outlives.is_empty() {
+                // A nested opaque's declared bound can cover its storage.
+                // Its other captured regions still identify the type.
+                for &b in &h.outlives {
+                    self.stored_type_outlives(h.ty, &h.vars, b, Category::OpaqueType, h.range);
+                }
+                continue;
             }
             for &v in &h.vars {
-                if !h.outlives.is_empty() {
-                    for &b in &h.outlives {
-                        self.outlives(v, b, Category::OpaqueType, h.range);
-                    }
-                    continue;
-                }
                 let mut above = Vec::new();
                 let mut seen = BitSet::new_empty(n);
                 let mut stack = vec![v];
@@ -3775,14 +4201,31 @@ impl<'a> Cx<'a> {
         if decl.bounds.len() != sig.predicates.len()
             || sig.bound_origins.len() != sig.predicates.len()
             || decl.projections.len() != sig.projections.len()
+            || decl.projection_bounds.len() != written.type_outlives.len()
             || decl.captures.len() != opaque.lifetimes as usize
             || sig.bound_origins.windows(2).any(|pair| pair[0] >= pair[1])
         {
             return false;
         }
+        for bound in &decl.projection_bounds {
+            if !matches!(bound.ty.kind(), TyKind::Alias(_))
+                || bound.regions.len() != flux_ty::regions::slots(self.items, bound.ty)
+                || std::iter::once(&bound.target).chain(&bound.regions).any(
+                    |&region| match region {
+                        Region::Static => false,
+                        Region::Param(index) => {
+                            index as usize >= owner.names.len() || !decl.captures.contains(&region)
+                        }
+                        Region::Erased | Region::Late(_) => true,
+                    },
+                )
+            {
+                return false;
+            }
+        }
         let mut projection_origins = Vec::new();
         for (index, &origin) in sig.bound_origins.iter().enumerate() {
-            let Some(source) = written.bounds.get(origin as usize) else {
+            let Some(source) = written.predicates.get(origin as usize).map(|p| &p.bound) else {
                 return false;
             };
             let last = source.path.segments.len().saturating_sub(1);
@@ -3836,7 +4279,7 @@ impl<'a> Cx<'a> {
             .zip(sig.predicates.iter())
             .zip(sig.bound_origins.iter())
         {
-            let Some(source) = written.bounds.get(*origin as usize) else {
+            let Some(source) = written.predicates.get(*origin as usize).map(|p| &p.bound) else {
                 return false;
             };
             if bound.predicate != *predicate
@@ -3853,6 +4296,7 @@ impl<'a> Cx<'a> {
                         .lifetimes
                         .len()
                 || bound.regions.bound != source.bound_lifetimes.len() as u32
+                || bound.subject.len() != flux_ty::regions::slots(self.items, predicate.self_ty)
                 || bound
                     .regions
                     .args
@@ -3867,6 +4311,7 @@ impl<'a> Cx<'a> {
                 .lifetimes
                 .iter()
                 .chain(bound.regions.args.iter().flatten())
+                .chain(&bound.subject)
             {
                 match region {
                     Region::Param(i)
@@ -3949,7 +4394,13 @@ impl<'a> Cx<'a> {
             let bounds: Vec<_> = decl
                 .bounds
                 .iter()
-                .map(|bound| (bound.predicate, &[][..], bound.regions.clone()))
+                .map(|bound| {
+                    (
+                        bound.predicate,
+                        bound.subject.as_ref(),
+                        bound.regions.clone(),
+                    )
+                })
                 .collect();
             let written = &self.items.functions[o.function].opaques[o.index as usize];
             if sig
@@ -3957,9 +4408,16 @@ impl<'a> Cx<'a> {
                 .iter()
                 .zip(&sig.bound_origins)
                 .any(|(&predicate, &origin)| {
-                    written.bounds.get(origin as usize).is_none_or(|bound| {
-                        !self.callable_output_recipe_present(bound, predicate, &sig.projections)
-                    })
+                    written
+                        .predicates
+                        .get(origin as usize)
+                        .is_none_or(|written| {
+                            !self.callable_output_recipe_present(
+                                &written.bound,
+                                predicate,
+                                &sig.projections,
+                            )
+                        })
                 })
             {
                 self.errors.push(Diagnostic::new(
@@ -3976,7 +4434,7 @@ impl<'a> Cx<'a> {
             for bound in &decl.bounds {
                 self.prove_bound(
                     bound.predicate,
-                    &[],
+                    &bound.subject,
                     &bound.regions,
                     &lifetimes,
                     &args,
@@ -3985,11 +4443,27 @@ impl<'a> Cx<'a> {
                     0,
                 );
             }
+            if !decl.projection_bounds.is_empty() {
+                let env = self.caller_region_goals();
+                if !self.prove_projection_bounds(
+                    &decl.projection_bounds,
+                    &lifetimes,
+                    &args,
+                    &arg_vars,
+                    &env,
+                    h.range,
+                ) {
+                    self.errors.push(Diagnostic::new(
+                        h.range,
+                        "opaque associated outlives bounds are not represented",
+                    ));
+                }
+            }
             self.call_projections = previous;
             let written_bounds: Vec<_> = sig
                 .bound_origins
                 .iter()
-                .filter_map(|&origin| written.bounds.get(origin as usize))
+                .filter_map(|&origin| written.predicates.get(origin as usize).map(|p| &p.bound))
                 .collect();
             for (index, (p, table)) in sig
                 .projections
@@ -4018,13 +4492,10 @@ impl<'a> Cx<'a> {
             }
         }
         for (p, table) in sig.projections.iter().zip(decl.projections.iter()) {
-            if table.is_empty() {
+            let nested = p.ty.has_opaques();
+            if table.is_empty() && !nested {
                 continue;
             }
-            let mut map = map;
-            let Some(declared) = self.instantiate_sig(p.ty, table, &mut map, &[], &[]) else {
-                continue;
-            };
             let alias = p.subst(&args).alias;
             let mut alias_vars = vec![h.vars.clone()];
             for &a in &alias.args[1..] {
@@ -4041,7 +4512,42 @@ impl<'a> Cx<'a> {
                 );
                 alias_vars.push(vars);
             }
-            match self.normalize_regions(alias, &alias_vars, 0) {
+            let found = self.normalize_regions(alias, &alias_vars, 0);
+            if nested {
+                let actual = self.normalize(Ty::alias(alias));
+                let declared = p.ty.subst(&args);
+                let mut children = true;
+                declared.map_opaques(&mut |child| {
+                    children &= child.function == o.function && child.index < o.index;
+                    Ty::opaque(child)
+                });
+                let mut slots = Vec::new();
+                if let Some(found) = found
+                    && children
+                    && found.len() == self.slots(actual) as usize
+                    && self.reveal_sig(o.function, declared, actual, table, &mut 0, &mut slots)
+                {
+                    self.relate(
+                        actual,
+                        &found,
+                        &slots,
+                        Variance::Covariant,
+                        Category::OpaqueType,
+                        h.range,
+                    );
+                } else {
+                    self.errors.push(Diagnostic::new(
+                        h.range,
+                        "nested opaque output regions cannot be resolved",
+                    ));
+                }
+                continue;
+            }
+            let mut map = map;
+            let Some(declared) = self.instantiate_sig(p.ty, table, &mut map, &[], &[]) else {
+                continue;
+            };
+            match found {
                 Some(found) if found.len() == declared.len() => {
                     self.relate(
                         p.ty,
@@ -4103,27 +4609,33 @@ impl<'a> Cx<'a> {
         self.caller_reachability.get_mut().baseline = None;
         self.known_edges = known_edges;
         self.known.clear();
-        self.known.resize(n * n, false);
-        if n == 0 {
-            return;
-        }
-        self.known[..n].fill(true);
         let mut pending = Vec::new();
-        for (source, row) in self.known.chunks_exact_mut(n).enumerate().skip(1) {
-            row[source] = true;
-            pending.extend_from_slice(&self.known_edges[source]);
+        for source in 1..n {
+            let edges = &self.known_edges[source];
+            if edges.is_empty() {
+                continue;
+            }
+            pending.extend_from_slice(edges);
+            let mut reachable = FxHashSet::default();
+            let mut reaches_static = false;
             while let Some(target) = pending.pop() {
                 if target == 0 {
-                    row.fill(true);
+                    reaches_static = true;
                     pending.clear();
                     break;
                 }
-                let target = target as usize;
-                if !row[target] {
-                    row[target] = true;
-                    pending.extend_from_slice(&self.known_edges[target]);
+                if target as usize != source && reachable.insert(target) {
+                    pending.extend_from_slice(&self.known_edges[target as usize]);
                 }
             }
+            self.known.insert(
+                source as u32,
+                if reaches_static {
+                    KnownOutlives::Static
+                } else {
+                    KnownOutlives::Regions(reachable)
+                },
+            );
         }
     }
 
@@ -4287,8 +4799,8 @@ impl<'a> Cx<'a> {
         arg_vars: &[Vec<Var>],
         depth: u32,
     ) -> Option<Vec<Var>> {
-        if let Some(scheme) = self.env_ranked.iter().find(|s| s.alias == alias).cloned() {
-            return self.ranked_projection_output(&scheme, &[], arg_vars);
+        if let Some(scheme) = self.caller_projection_equality(alias).ok()? {
+            return self.projection_equality_output(&scheme, &[], arg_vars, &[]);
         }
         if depth > 16 {
             return None;
@@ -4326,7 +4838,7 @@ impl<'a> Cx<'a> {
             )?;
             return arg_vars.first()?.get(row).map(<[Var]>::to_vec);
         }
-        if let Some(output) = self.family_projection_output(alias, arg_vars, &[]) {
+        if let Some(output) = self.family_projection_output(alias, arg_vars, &[], &[]) {
             return Some(output);
         }
         // An associated type's declaration can forward another projection:
@@ -4384,6 +4896,9 @@ impl<'a> Cx<'a> {
             )
         {
             return Some(vars);
+        }
+        if let Some(row) = self.opaque_inherited_output(alias, arg_vars) {
+            return Some(row);
         }
         if let TyKind::Closure(id, list) = alias.args[0].kind()
             && self.is_fn_output(alias)
@@ -4467,6 +4982,17 @@ impl<'a> Cx<'a> {
         if let Some((imp, impl_args)) = selected {
             let value = flux_solve::traits::impl_type(sigs, imp, alias.name)?;
             let regions = sigs.regions.impls.get(imp)?;
+            let projection_env = regions
+                .header_selections
+                .iter()
+                .any(|selections| !selections.is_empty())
+                .then(|| {
+                    if self.body.owner.is_some() {
+                        self.caller_region_goals()
+                    } else {
+                        self.family_goals.clone()
+                    }
+                });
             let ImplBinding { lifetimes, types } = self.bind_impl(
                 imp,
                 &impl_args,
@@ -4475,7 +5001,7 @@ impl<'a> Cx<'a> {
                 &[],
                 TextRange::default(),
                 depth,
-                None,
+                projection_env.as_deref(),
             )?;
             let mut type_vars = Vec::with_capacity(types.len());
             for (j, t) in types.into_iter().enumerate() {
@@ -4628,29 +5154,14 @@ impl<'a> Cx<'a> {
             self.missing_trait_owner_regions(function, range);
             return None;
         }
-        let (fixed_owner, captured) = match item_regions {
-            ItemRegions::Stored(row) if !row.is_empty() => {
-                let count = flux_ty::regions::function_item_owner_lifetimes(
-                    self.items, self.sigs, function,
-                );
-                row.split_at_checked(count as usize)?
+        let (lifetimes, type_vars) = match item_regions {
+            ItemRegions::Stored(row) => self.stored_item_inputs(function, args, row)?,
+            ItemRegions::Owner(owner) => {
+                let remaining = regions.names.len().checked_sub(owner.len())?;
+                let mut lifetimes = owner.to_vec();
+                lifetimes.extend(self.fresh_list(remaining as u32));
+                (lifetimes, self.instantiated_type_vars(args))
             }
-            ItemRegions::Stored(_) => (&[][..], &[][..]),
-            ItemRegions::Owner(owner) => (owner, &[][..]),
-        };
-        let Some(remaining) = regions.names.len().checked_sub(fixed_owner.len()) else {
-            self.missing_trait_owner_regions(function, range);
-            return None;
-        };
-        let lifetimes: Vec<_> = fixed_owner
-            .iter()
-            .copied()
-            .chain((0..remaining).map(|_| self.fresh()))
-            .collect();
-        let type_vars = if captured.is_empty() {
-            self.instantiated_type_vars(args)
-        } else {
-            self.item_type_rows(args, captured)?
         };
         if let Some(written) = written {
             for (index, row) in written {
@@ -4690,6 +5201,24 @@ impl<'a> Cx<'a> {
         // makes normalization fall back before it can produce output slots.
         self.signature_obligations_for(function, &lifetimes, args, &type_vars, range, use_);
         Some((lifetimes, type_vars))
+    }
+
+    fn stored_item_inputs(
+        &mut self,
+        function: flux_hir::FunctionId,
+        args: &[Ty],
+        row: &[Var],
+    ) -> Option<(Vec<Var>, Vec<Vec<Var>>)> {
+        let regions = self.sigs.regions.fns.get(function)?;
+        let owner = flux_ty::regions::function_item_owner_lifetimes(self.items, self.sigs, function);
+        let early = flux_ty::regions::method_early_lifetimes(self.items, self.sigs, function)
+            .unwrap_or_default();
+        let (captured, type_row) = row.split_at_checked(owner as usize + early.len())?;
+        let mut lifetimes = self.fresh_list(regions.names.len() as u32);
+        for (index, &var) in (0..owner).chain(early).zip(captured) {
+            *lifetimes.get_mut(index as usize)? = var;
+        }
+        Some((lifetimes, self.item_type_rows(args, type_row)?))
     }
 
     fn function_output_with_obligations(
@@ -4755,6 +5284,26 @@ impl<'a> Cx<'a> {
                 Category::CallArgument,
                 range,
             );
+        }
+        if use_ == FunctionUse::CallableEquality
+            && flux_ty::regions::method_early_lifetimes(self.items, self.sigs, def.function)
+                .is_some_and(|indices| {
+                    indices.into_iter().any(|index| {
+                        inputs.iter().any(|input| {
+                            self.holes.contains(input)
+                                && self.callable_output_equivalent(lifetimes[index as usize], *input)
+                        })
+                    })
+                })
+        {
+            let diagnostic = Diagnostic::new(
+                range,
+                "higher-ranked callbacks with signature lifetime bounds are not supported yet",
+            );
+            if !self.errors.contains(&diagnostic) {
+                self.errors.push(diagnostic);
+            }
+            return None;
         }
         if use_ == FunctionUse::CallableEquality
             && type_vars.iter().flatten().any(|&fixed| {
@@ -4914,41 +5463,17 @@ impl<'a> Cx<'a> {
         let trait_args = sigs.impl_traits.get(imp).map_or(&[][..], |t| t.args);
         let patterns = std::iter::once(sigs.impls[imp]).chain(trait_args.iter().copied());
         let tables = std::iter::once(&regions.self_ty).chain(regions.trait_args.iter());
+        let mut projected = Vec::new();
         for (k, (pattern, table)) in patterns.zip(tables).enumerate() {
             let (Some(&actual), Some(vars)) = (header.get(k), header_vars.get(k)) else {
                 return None;
             };
-            if matches!(pattern.kind(), TyKind::Alias(_))
-                && !matches!(actual.kind(), TyKind::Alias(_))
-                && let Some(env) = declaration_env
+            let substituted = pattern.subst(impl_args);
+            let projection_env =
+                declaration_env.filter(|_| pattern.has_aliases() && substituted != actual);
+            if projection_env.is_none()
+                && !flux_solve::fn_regions::same_binders(self.items, substituted, actual)
             {
-                // Selecting an impl instantiates its declared lifetime
-                // binders existentially. Reuse earlier header bindings; a
-                // projection may constrain a fresh lifetime, never infer an
-                // unbound type parameter from its output.
-                for lifetime in &mut binding.lifetimes {
-                    if lifetime.is_none() {
-                        *lifetime = Some(self.fresh());
-                    }
-                }
-                let (output, output_rows) = self.projected_header_rows(
-                    pattern,
-                    regions.header_selections.get(k)?,
-                    impl_args,
-                    &binding,
-                    env,
-                    depth,
-                )?;
-                if output != self.normalize(actual)
-                    || output_rows.len() != vars.len()
-                    || !flux_solve::fn_regions::same_binders(self.items, output, actual)
-                {
-                    return None;
-                }
-                eqs.extend(output_rows.into_iter().zip(vars.iter().copied()));
-                continue;
-            }
-            if !flux_solve::fn_regions::same_binders(self.items, pattern.subst(impl_args), actual) {
                 return None;
             }
             let (mut t, mut v) = (0, 0);
@@ -4961,15 +5486,46 @@ impl<'a> Cx<'a> {
                 &mut v,
                 &mut binding,
                 &mut eqs,
+                projection_env.is_some(),
             ) {
                 return None;
             }
+            if let Some(env) = projection_env {
+                projected.push((k, pattern, table, actual, vars, env));
+            }
+        }
+        for (index, pattern, table, actual, vars, env) in projected {
+            // A projection can use any independently bound header argument,
+            // including one written after its output. Remaining lifetimes
+            // are existential, and missing type inputs stay unbound.
+            for lifetime in &mut binding.lifetimes {
+                if lifetime.is_none() {
+                    *lifetime = Some(self.fresh());
+                }
+            }
+            let (output, output_rows) = self.projected_header_rows(
+                pattern,
+                table,
+                regions.header_selections.get(index)?,
+                impl_args,
+                &binding,
+                env,
+                depth,
+            )?;
+            if output != self.normalize(actual)
+                || output_rows.len() != vars.len()
+                || !flux_solve::fn_regions::same_binders(self.items, output, actual)
+            {
+                return None;
+            }
+            eqs.extend(output_rows.into_iter().zip(vars.iter().copied()));
         }
         // What its bounds say associated types are, which may name its
         // lifetimes and parameters too (`impl<'a, I: Iterator<Item = &'a
         // T>, T>`): those of the types the header binds.
         let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
-        for (p, table) in projections.iter().zip(regions.projections.iter()) {
+        let mut owned_equalities = None;
+        for (index, (p, table)) in projections.iter().zip(&regions.projections).enumerate() {
             let instance = Ty::alias(p.alias).subst(impl_args);
             let TyKind::Alias(alias) = instance.kind() else {
                 continue;
@@ -4977,8 +5533,22 @@ impl<'a> Cx<'a> {
             // A closure's `Output` binds the parameters it is, which
             // its header may not name (`B` of `impl<B, I, F: FnMut(I::Item)
             // -> B> Iterator for Map<I, F>`).
-            if table.is_empty() && !self.is_callable_output(alias) && p.alias.family_args.is_empty()
-            {
+            // An ordinary output can likewise supply a type parameter's
+            // regions after selection has determined its erased type.
+            let has_input_recipe = !table.is_empty()
+                || self.is_callable_output(alias)
+                || !p.alias.family_args.is_empty();
+            let can_bind_output = !has_input_recipe
+                && alias.family_lifetimes == 0
+                && alias.family_args.is_empty()
+                && p.ty.has_params()
+                && !p.ty.has_aliases()
+                && binding
+                    .types
+                    .iter()
+                    .zip(impl_args)
+                    .any(|(row, &ty)| row.is_none() && self.slots(ty) != 0);
+            if !has_input_recipe && !can_bind_output {
                 continue;
             }
             let type_vars: Vec<Vec<Var>> = binding
@@ -4986,42 +5556,73 @@ impl<'a> Cx<'a> {
                 .iter()
                 .map(|t| t.clone().unwrap_or_default())
                 .collect();
-            let mut alias_vars = Vec::with_capacity(p.alias.args.len());
-            for &a in p.alias.args {
-                match self.bound_slots(a, impl_args, &type_vars) {
-                    Some(vars) => alias_vars.push(vars),
-                    None => break,
-                }
-            }
-            if alias_vars.len() != p.alias.args.len() {
-                continue;
-            }
-            let actual = if p.alias.family_args.is_empty() {
-                self.normalize_regions(alias, &alias_vars, depth + 1)
+            let actual = if alias.owner_lifetimes != 0
+                && alias.family_lifetimes == 0
+                && alias.family_args.is_empty()
+            {
+                let equalities = owned_equalities.get_or_insert_with(|| {
+                    let mut equalities = Vec::new();
+                    ranked_projections::extend_impl(self.items, sigs, imp, &mut equalities);
+                    equalities
+                });
+                equalities
+                    .iter()
+                    .find(|scheme| scheme.index == index && scheme.alias == p.alias)
+                    .and_then(|scheme| {
+                        self.impl_owned_equality_output(
+                            scheme,
+                            alias,
+                            &binding.lifetimes,
+                            impl_args,
+                            &type_vars,
+                        )
+                    })
             } else {
-                self.instantiate_sig(
-                    Ty::alias(p.alias),
-                    &[],
-                    &mut |_| None,
-                    impl_args,
-                    &type_vars,
-                )
+                let Some(alias_vars) = p
+                    .alias
+                    .args
+                    .iter()
+                    .map(|&arg| self.bound_slots(arg, impl_args, &type_vars))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                if p.alias.family_args.is_empty() {
+                    self.normalize_regions(alias, &alias_vars, depth + 1)
+                } else {
+                    self.instantiate_sig(
+                        Ty::alias(p.alias),
+                        &[],
+                        &mut |_| None,
+                        impl_args,
+                        &type_vars,
+                    )
+                }
             };
             let Some(actual) = actual else {
                 continue;
             };
             let actual_ty = self.normalize(instance);
+            if can_bind_output && self.normalize(p.ty.subst(impl_args)) != actual_ty {
+                continue;
+            }
             let (mut t, mut v) = (0, 0);
-            self.match_at(
+            let mut candidate = binding.clone();
+            let mut relations = Vec::new();
+            if self.match_at(
                 p.ty,
                 table,
                 &mut t,
                 actual_ty,
                 &actual,
                 &mut v,
-                &mut binding,
-                &mut eqs,
-            );
+                &mut candidate,
+                &mut relations,
+                false,
+            ) {
+                binding = candidate;
+                eqs.extend(relations);
+            }
         }
         // Impl lifetime parameters are existential at a selection. A binder
         // mentioned only in bounds (or not used at all) has no header slot to
@@ -5048,6 +5649,7 @@ impl<'a> Cx<'a> {
         v: &mut usize,
         binding: &mut ImplBinding,
         eqs: &mut Vec<(Var, Var)>,
+        defer_projections: bool,
     ) -> bool {
         let slot = |t: &mut usize,
                     v: &mut usize,
@@ -5103,33 +5705,33 @@ impl<'a> Cx<'a> {
                 }
             }
             (TyKind::Ref(_, a), TyKind::Ref(_, b)) => {
-                slot(t, v, binding, eqs) && self.match_at(a, table, t, b, vars, v, binding, eqs)
+                slot(t, v, binding, eqs)
+                    && self.match_at(a, table, t, b, vars, v, binding, eqs, defer_projections)
             }
             (TyKind::RawPtr(_, a), TyKind::RawPtr(_, b))
             | (TyKind::Array(a, _), TyKind::Array(b, _))
             | (TyKind::Slice(a), TyKind::Slice(b)) => {
-                self.match_at(a, table, t, b, vars, v, binding, eqs)
+                self.match_at(a, table, t, b, vars, v, binding, eqs, defer_projections)
             }
-            (TyKind::Tuple(xs), TyKind::Tuple(ys)) if xs.len() == ys.len() => xs
-                .iter()
-                .zip(ys)
-                .all(|(&a, &b)| self.match_at(a, table, t, b, vars, v, binding, eqs)),
+            (TyKind::Tuple(xs), TyKind::Tuple(ys)) if xs.len() == ys.len() => {
+                xs.iter().zip(ys).all(|(&a, &b)| {
+                    self.match_at(a, table, t, b, vars, v, binding, eqs, defer_projections)
+                })
+            }
             (TyKind::Adt(x, xs), TyKind::Adt(y, ys)) if x.strukt == y.strukt => {
                 let n = self.items.structs[x.strukt].generics.lifetimes.len();
                 (0..n).all(|_| slot(t, v, binding, eqs))
-                    && xs
-                        .iter()
-                        .zip(ys)
-                        .all(|(&a, &b)| self.match_at(a, table, t, b, vars, v, binding, eqs))
+                    && xs.iter().zip(ys).all(|(&a, &b)| {
+                        self.match_at(a, table, t, b, vars, v, binding, eqs, defer_projections)
+                    })
             }
             (TyKind::Opaque(x), TyKind::Opaque(y))
                 if (x.function, x.index) == (y.function, y.index) =>
             {
                 (0..x.lifetimes).all(|_| slot(t, v, binding, eqs))
-                    && x.args
-                        .iter()
-                        .zip(y.args)
-                        .all(|(&a, &b)| self.match_at(a, table, t, b, vars, v, binding, eqs))
+                    && x.args.iter().zip(y.args).all(|(&a, &b)| {
+                        self.match_at(a, table, t, b, vars, v, binding, eqs, defer_projections)
+                    })
             }
             (TyKind::Alias(a), TyKind::Alias(b))
                 if flux_ty::regions::has_projection_inputs(self.items, a)
@@ -5143,15 +5745,20 @@ impl<'a> Cx<'a> {
                 // Abstract projections retain their occurrence inputs. Bind
                 // those inputs in the same order as instantiate_family.
                 (0..a.owner_lifetimes).all(|_| slot(t, v, binding, eqs))
-                    && a.args
-                        .iter()
-                        .zip(b.args)
-                        .all(|(&a, &b)| self.match_at(a, table, t, b, vars, v, binding, eqs))
+                    && a.args.iter().zip(b.args).all(|(&a, &b)| {
+                        self.match_at(a, table, t, b, vars, v, binding, eqs, defer_projections)
+                    })
                     && (0..a.family_lifetimes).all(|_| slot(t, v, binding, eqs))
-                    && a.family_args
-                        .iter()
-                        .zip(b.family_args)
-                        .all(|(&a, &b)| self.match_at(a, table, t, b, vars, v, binding, eqs))
+                    && a.family_args.iter().zip(b.family_args).all(|(&a, &b)| {
+                        self.match_at(a, table, t, b, vars, v, binding, eqs, defer_projections)
+                    })
+            }
+            (TyKind::Alias(_), _) if defer_projections => {
+                // Leave the output row for the projection proof once its
+                // inputs have been bound by the rest of the header.
+                *t += self.slots(pattern) as usize;
+                *v += self.slots(actual) as usize;
+                *t <= table.len() && *v <= vars.len()
             }
             (TyKind::FnPtr(a), TyKind::FnPtr(b)) => {
                 // Expand both contracts. Signature-bound regions use local
@@ -5206,8 +5813,17 @@ impl<'a> Cx<'a> {
                     .zip(&rows_b)
                 {
                     let (mut t, mut v) = (0, 0);
-                    if !self.match_at(a, own, &mut t, b, actual, &mut v, binding, eqs)
-                        || t != own.len()
+                    if !self.match_at(
+                        a,
+                        own,
+                        &mut t,
+                        b,
+                        actual,
+                        &mut v,
+                        binding,
+                        eqs,
+                        defer_projections,
+                    ) || t != own.len()
                         || v != actual.len()
                     {
                         return false;
@@ -5222,7 +5838,9 @@ impl<'a> Cx<'a> {
                     .all(|_| slot(t, v, binding, eqs))
                     && flux_ty::regions::object_region_types(self.items, a)
                         .zip(flux_ty::regions::object_region_types(self.items, b))
-                        .all(|(a, b)| self.match_at(a, table, t, b, vars, v, binding, eqs))
+                        .all(|(a, b)| {
+                            self.match_at(a, table, t, b, vars, v, binding, eqs, defer_projections)
+                        })
             }
             _ => {
                 // Types without slots of their own to bind.
@@ -5292,6 +5910,13 @@ impl<'a> Cx<'a> {
                 if matches!(variance, Variance::Contravariant | Variance::Invariant) {
                     self.pointer_subtype(b, sup, a, sub, range);
                 }
+                return;
+            }
+            (TyKind::Dynamic(a), TyKind::Dynamic(b))
+                if a.trait_ == b.trait_
+                    && flux_ty::fn_trait_kind(self.items, a.trait_).is_some() =>
+            {
+                self.relate_callable_objects((a, sub), (b, sup), variance, category, range);
                 return;
             }
             (TyKind::Ref(a, x), TyKind::Ref(b, y)) if a == b => {
@@ -5479,7 +6104,7 @@ impl<'a> Cx<'a> {
             }
             TyKind::FnDef(def) => {
                 let v = variance.xform(Variance::Invariant);
-                for _ in 0..def.owner_lifetimes as usize {
+                for _ in 0..def.fixed_region_count() {
                     slot(self, next, v);
                 }
                 for &arg in def.args {
@@ -5740,13 +6365,11 @@ impl<'a> Cx<'a> {
             Operand::Const(c) => {
                 let ty = c.ty();
                 let n = self.slots(ty);
-                // An empty mutable promotion contains no element references.
-                // Its storage is static, but lifetimes in the element type
-                // must be inferred at the use (the pointee is invariant),
-                // rather than being forced to static as an actual stored
-                // reference would be. No other promoted value gets this rule.
+                // An empty array promotion has static storage. Without any
+                // elements, their regions come from the use, including the
+                // receiver's regions in an associated element type.
                 if let crate::Constant::Promoted { index, .. } = c
-                    && let TyKind::Ref(Mutability::Mut, pointee) = ty.kind()
+                    && let TyKind::Ref(_, pointee) = ty.kind()
                     && let TyKind::Array(_, len) = pointee.kind()
                     && len.as_usize() == Some(0)
                     && matches!(
@@ -5832,12 +6455,22 @@ impl<'a> Cx<'a> {
         let category = self.category_into(dest);
         let (dest_ty, dest_vars) = self.place_regions(dest);
         match rvalue {
-            Rvalue::Use(Operand::Const(crate::Constant::Item { id, args, .. }))
+            Rvalue::Use(Operand::Const(
+                constant @ (crate::Constant::Item { id, args, .. }
+                | crate::Constant::ItemRef { id, args, .. }),
+            ))
                 if dest.projection.is_empty()
                     && let Some(written) = self.body.operand_type_args.get(dest.local) =>
             {
-                if let Some((source, vars)) = self.associated_const_value(*id, args, written, range)
+                if let Some((mut source, mut vars)) =
+                    self.associated_const_value(*id, args, written, range)
                 {
+                    if matches!(constant, crate::Constant::ItemRef { .. }) {
+                        // Only the allocation is static. The value inside it
+                        // retains the lifetime arguments selected by the path.
+                        source = Ty::new(TyKind::Ref(Mutability::Not, source));
+                        vars.insert(0, STATIC);
+                    }
                     self.relate_types(
                         source,
                         &vars,
@@ -6065,18 +6698,28 @@ impl<'a> Cx<'a> {
                     && let Some(&tuple) = d.args.first()
                 {
                     let count = self.slots(tuple);
+                    let before = self.vars;
                     let universal_count = self.universal.len();
                     let known_count = self.known_pairs.len();
-                    let function_item = matches!(pointee.kind(), TyKind::FnDef(_));
                     let mut caller_source = pointee;
+                    let mut callable_rows = inner;
                     while let TyKind::Ref(_, inner) = caller_source.kind() {
                         caller_source = inner;
+                        callable_rows = &callable_rows[1..];
                     }
-                    let caller_callable =
-                        matches!(caller_source.kind(), TyKind::Param(_) | TyKind::Alias(_));
+                    // The callable traits on references to an item forward
+                    // inputs unchanged. Prove the item's own binder while
+                    // keeping reference lifetimes on the stored object.
+                    let function_item = matches!(caller_source.kind(), TyKind::FnDef(_));
+                    let caller_callable = matches!(
+                        caller_source.kind(),
+                        TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_)
+                    );
                     let universal_inputs = function_item || caller_callable;
+                    let mut placeholders = Vec::new();
                     let mut output = None;
-                    let inputs = if let Some(signature) = d.callable_signature() {
+                    let signature = self.stored_callable_object_signature(d);
+                    let inputs = if let Some(signature) = signature {
                         let Some(recipe) = signature.regions else {
                             self.errors.push(Diagnostic::new(
                                 range,
@@ -6094,7 +6737,7 @@ impl<'a> Cx<'a> {
                             ));
                             return;
                         };
-                        let bound: Vec<_> = (0..recipe.bound)
+                        placeholders = (0..recipe.bound)
                             .map(|i| {
                                 if universal_inputs {
                                     self.new_universal(format!("'callable{i}"))
@@ -6105,7 +6748,8 @@ impl<'a> Cx<'a> {
                                 }
                             })
                             .collect();
-                        let Some(rows) = self.instantiate_pointer(signature, own, &bound) else {
+                        let Some(rows) = self.instantiate_pointer(signature, own, &placeholders)
+                        else {
                             self.errors.push(Diagnostic::new(
                                 range,
                                 "callable object region recipe does not match its occurrence",
@@ -6119,9 +6763,10 @@ impl<'a> Cx<'a> {
                             .copied()
                             .collect()
                     } else if universal_inputs {
-                        (0..count)
+                        placeholders = (0..count)
                             .map(|i| self.new_universal(format!("'callable{i}")))
-                            .collect()
+                            .collect();
+                        placeholders.clone()
                     } else {
                         self.fresh_list(count)
                     };
@@ -6138,27 +6783,36 @@ impl<'a> Cx<'a> {
                         &inputs,
                         &mut implied,
                     );
-                    for relation in implied {
-                        if let Outlives::Region(a, b) = relation {
-                            if universal_inputs {
-                                self.known_pairs.push((a, b));
-                            } else {
-                                self.hole_pairs.insert((a, b));
-                            }
-                        }
-                    }
+                    let implied: Vec<_> = implied
+                        .into_iter()
+                        .filter_map(|relation| match relation {
+                            Outlives::Region(a, b) => Some((a, b)),
+                            _ => None,
+                        })
+                        .collect();
                     if universal_inputs {
+                        self.add_known_input_regions(&implied);
                         self.close_known();
+                    } else {
+                        self.hole_pairs.extend(implied.iter().copied());
                     }
-                    match pointee.kind() {
+                    let callable = if function_item { caller_source } else { pointee };
+                    match callable.kind() {
                         TyKind::Closure(id, list) => {
                             callable_principal_checked = true;
-                            self.closure_goal(id, list, Some(inner), Some(&inputs), None, range)
+                            self.closure_goal(
+                                id,
+                                list,
+                                Some(inner),
+                                Some(&inputs),
+                                output.as_deref(),
+                                range,
+                            )
                         }
                         TyKind::FnDef(def) => {
                             callable_principal_checked = true;
                             let regions = self.sigs.regions.fns.get(def.function);
-                            if let Some(signature) = d.callable_signature()
+                            if let Some(signature) = signature
                                 && d.assoc_tys.iter().any(|&t| self.slots(t) != 0)
                             {
                                 let offset = usize::from(matches!(
@@ -6172,7 +6826,7 @@ impl<'a> Cx<'a> {
                                     signature,
                                     own,
                                     None,
-                                    (!inner.is_empty()).then_some(inner),
+                                    (!callable_rows.is_empty()).then_some(callable_rows),
                                     range,
                                 );
                             } else if !regions.is_some_and(|r| {
@@ -6190,7 +6844,7 @@ impl<'a> Cx<'a> {
                                     _ => &[],
                                 };
                                 if self
-                                    .function_output_typed(pointee, input_types, &inputs)
+                                    .function_output_typed(callable, input_types, &inputs)
                                     .is_none()
                                 {
                                     self.errors.push(Diagnostic::new(range, "function item callback region metadata is not supported yet"));
@@ -6271,21 +6925,20 @@ impl<'a> Cx<'a> {
                         }
                         _ => {}
                     }
-                    if universal_inputs {
-                        // These universals belong to this proof, not to the
-                        // enclosing function or closure's exported contract.
-                        if !self.caller_equalities_fit(&[]) {
-                            self.errors.push(Diagnostic::new(
-                                range,
-                                "callable is not general enough for this trait object",
-                            ));
-                        }
-                        for &(var, _) in &self.universal[universal_count..] {
-                            self.universal_of.remove(&var);
-                        }
-                        self.universal.truncate(universal_count);
-                        self.known_pairs.truncate(known_count);
-                        self.close_known();
+                    if universal_inputs
+                        && !self.finish_pointer_proof(
+                            before,
+                            &placeholders,
+                            &implied,
+                            universal_count,
+                            known_count,
+                            range,
+                        )
+                    {
+                        self.errors.push(Diagnostic::new(
+                            range,
+                            "callable is not general enough for this trait object",
+                        ));
                     }
                 }
                 // Implementing an object's principal also requires the chosen
@@ -6390,6 +7043,8 @@ impl<'a> Cx<'a> {
                             }
                         }
                     }
+                    let mut super_goals = None;
+                    let owner_row = object_vars.get(1..1 + owner_count).unwrap_or(&[]);
                     for (owner, name) in flux_solve::objects::dyn_assoc(self.items, d.trait_) {
                         let Some(row) =
                             flux_ty::regions::object_associated_range(self.items, d, name)
@@ -6431,7 +7086,36 @@ impl<'a> Cx<'a> {
                                 .chain(reference.args.iter().map(|_| Vec::new()))
                                 .collect()
                         };
-                        let Some(actual) = self.normalize_regions(alias, &alias_rows, 0) else {
+                        let actual = if alias.owner_lifetimes == 0 {
+                            self.normalize_regions(alias, &alias_rows, 0)
+                        } else if owner == d.trait_ {
+                            self.ordinary_projection_output(alias, owner_row, &alias_rows)
+                        } else {
+                            // The parent's lifetime arguments come from its
+                            // declared edge, in the object's exact root row.
+                            let goals = super_goals.get_or_insert_with(|| {
+                                let root = ImplRegionGoal {
+                                    predicate: flux_solve::traits::dyn_principal(pointee, d),
+                                    vars: rows.clone(),
+                                    lifetimes: owner_row.to_vec(),
+                                    bound: Vec::new(),
+                                };
+                                let mut goals = Vec::new();
+                                if !self.impl_super_goals(root, &mut goals, 0) {
+                                    goals.clear();
+                                }
+                                goals
+                            });
+                            let mut candidates = goals.iter().filter(|goal| {
+                                goal.predicate.trait_ref.trait_ == owner
+                            });
+                            candidates.next().filter(|goal| {
+                                goal.predicate.trait_ref == reference && candidates.next().is_none()
+                            }).and_then(|goal| {
+                                self.ordinary_projection_output(alias, &goal.lifetimes, &goal.vars)
+                            })
+                        };
+                        let Some(actual) = actual else {
                             self.errors.push(Diagnostic::new(
                                 range,
                                 "object equality input regions are not supported yet",
@@ -6757,13 +7441,15 @@ impl<'a> Cx<'a> {
             && let Some(&self_ty) = generic_args.first()
             && let Some((sig, object)) = match self_ty.kind() {
                 TyKind::FnPtr(sig) if sig.regions.is_some() => Some((sig, false)),
-                TyKind::Dynamic(object) => object.callable_signature().map(|sig| (sig, true)),
+                TyKind::Dynamic(object) => self
+                    .stored_callable_object_signature(object)
+                    .map(|sig| (sig, true)),
                 // Box's Fn-family impl forwards the call and result to its
                 // payload. The box's region row is exactly the object's row.
                 _ => match flux_solve::box_pointee(self_ty).map(Ty::kind) {
-                    Some(TyKind::Dynamic(object)) => {
-                        object.callable_signature().map(|sig| (sig, true))
-                    }
+                    Some(TyKind::Dynamic(object)) => self
+                        .stored_callable_object_signature(object)
+                        .map(|sig| (sig, true)),
                     _ => None,
                 },
             }
@@ -6851,23 +7537,14 @@ impl<'a> Cx<'a> {
         };
         let (lifetimes, type_vars) = if let Some(item) = item {
             let (_, vars) = self.place_regions(item);
-            let Some((owner, captured)) = vars.split_at_checked(regions.owner as usize) else {
-                self.errors.push(Diagnostic::new(
-                    range,
-                    "function item owner rows do not match",
-                ));
-                return;
-            };
-            let Some(types) = self.item_type_rows(generic_args, captured) else {
+            let Some(inputs) = self.stored_item_inputs(func, generic_args, &vars) else {
                 self.errors.push(Diagnostic::new(
                     range,
                     "function item argument rows do not match",
                 ));
                 return;
             };
-            let mut lifetimes = owner.to_vec();
-            lifetimes.extend(self.fresh_list((regions.names.len() - owner.len()) as u32));
-            (lifetimes, types)
+            inputs
         } else {
             (
                 self.fresh_list(regions.names.len() as u32),
@@ -6912,24 +7589,27 @@ impl<'a> Cx<'a> {
             .iter()
             .find(|(index, _)| *index == flux_ty::regions::FUNCTION_LIFETIMES_ARG)
         {
-            if flux_ty::regions::named_call_lifetimes(items, sigs, func).map(|n| n as usize)
-                != Some(table.len())
-            {
-                self.errors.push(Diagnostic::new(
-                    range,
-                    "function lifetime arguments are not represented",
-                ));
-            } else {
-                for (&var, region) in lifetimes.iter().zip(table.iter()) {
+            let slots = flux_ty::regions::named_call_lifetimes(items, sigs, func)
+                .filter(|slots| {
+                    slots.len() == table.len()
+                        && slots.iter().all(|&slot| (slot as usize) < lifetimes.len())
+                });
+            if let Some(slots) = slots {
+                for (slot, region) in slots.into_iter().zip(table.iter()) {
                     let declared = match *region {
                         Region::Static => Some(STATIC),
                         Region::Param(i) => Some(1 + i),
                         _ => None,
                     };
                     if let Some(declared) = declared {
-                        self.equate(var, declared, Category::CallArgument, range);
+                        self.equate(lifetimes[slot as usize], declared, Category::CallArgument, range);
                     }
                 }
+            } else {
+                self.errors.push(Diagnostic::new(
+                    range,
+                    "function lifetime arguments are not represented",
+                ));
             }
         }
         // `<T as Tr<'a>>::f`: the trait's lifetimes, the first of `func`'s.
@@ -7014,23 +7694,44 @@ impl<'a> Cx<'a> {
             .map_or((sig.ret, &*regions.ret), |selected| {
                 (selected.ret.ty, &*selected.ret.regions)
             });
-        let formal = self.instantiate_sig(ret, table, &mut map, generic_args, &type_vars);
-        let formal = if selected.is_some() {
-            self.selected_value_shape(
-                ret.subst(generic_args),
-                formal,
-                sig.ret.subst(generic_args),
+        let implementation = (ret.has_opaques()
+            && matches!(items.functions[func].owner, Some(flux_hir::Owner::Trait(_))))
+        .then(|| {
+            let declaration = flux_ty::Instance { function: func, args: Ty::list(generic_args) };
+            (declaration, flux_solve::traits::resolve_instance(items, sigs, declaration))
+        })
+        .filter(|(_, implementation)| implementation.function != func);
+        let (ret_ty, formal) = if let Some((declaration, implementation)) = implementation {
+            let Some((ret_ty, formal)) = self.impl_opaque_call_result(
+                declaration,
+                implementation,
+                (&lifetimes, &type_vars),
+                args,
                 range,
-            )
+            ) else {
+                self.errors.push(Diagnostic::new(
+                    range,
+                    "selected opaque result regions are not represented",
+                ));
+                return;
+            };
+            (ret_ty, Some(formal))
         } else {
-            formal
+            let ret_ty = ret.subst(generic_args);
+            let formal = self.instantiate_sig(ret, table, &mut map, generic_args, &type_vars);
+            let formal = if selected.is_some() {
+                self.selected_value_shape(ret_ty, formal, sig.ret.subst(generic_args), range)
+            } else {
+                formal
+            };
+            (ret_ty, formal)
         };
         if selected.is_some() && formal.is_none() {
             return;
         }
         match formal {
             Some(formal) => self.relate_types(
-                ret.subst(generic_args),
+                ret_ty,
                 &formal,
                 dest_ty,
                 &dest_vars,
@@ -7155,9 +7856,25 @@ impl<'a> Cx<'a> {
             if sigs.regions.fns.get(func)?.owner as usize != impl_regions.names.len() {
                 return None;
             }
-            let own = &impl_regions.self_ty;
-            let vars = self.instantiate_sig(self_ty, own, map, generic_args, type_vars)?;
-            (vars.len() == table.len()).then(|| (self_ty.subst(generic_args), vars))
+            // The annotation describes the written Self, including any
+            // projection inputs that disappear from its normalized output.
+            let mut vars = Vec::new();
+            flux_ty::regions::instantiate(
+                items,
+                self_ty,
+                &impl_regions.self_ty,
+                map,
+                &|index| {
+                    type_vars
+                        .get(index as usize)
+                        .map_or_else(Vec::new, |row| row.iter().copied().map(Some).collect())
+                },
+                &mut vars,
+            );
+            let self_ty = self_ty.subst(generic_args);
+            let vars = vars.into_iter().collect::<Option<Vec<_>>>()?;
+            (vars.len() == table.len() && vars.len() == flux_ty::regions::slots(items, self_ty))
+                .then_some((self_ty, vars))
         });
         let Some((self_ty, vars)) = vars else {
             self.errors.push(Diagnostic::new(
@@ -7238,13 +7955,58 @@ impl<'a> Cx<'a> {
         for (&ty, vars) in generic_args.iter().zip(type_vars) {
             self.adt_obligations(self.normalize(ty), vars, range);
         }
+        // A ParamSet input gives the function extra implied bounds. Check
+        // the same nominal trait requirements at each use of its signature.
+        for (&ty, table) in sigs.fns[func].params.iter().zip(&regions.params) {
+            if self.is_bevy_param_set(ty) {
+                let Some(vars) =
+                    self.instantiate_sig(ty, table, &mut { map }, generic_args, type_vars)
+                else {
+                    self.errors.push(Diagnostic::new(
+                        range,
+                        "ParamSet input lifetime requirements are not represented",
+                    ));
+                    continue;
+                };
+                self.adt_obligations(self.normalize(ty.subst(generic_args)), &vars, range);
+            }
+        }
         let projection_occurrences =
             flux_ty::regions::signature_projection_outlives(items, sigs, func);
+        if !regions.projection_bounds.is_empty() {
+            let env = self.caller_region_goals();
+            if !self.prove_projection_bounds(
+                &regions.projection_bounds,
+                lifetimes,
+                generic_args,
+                type_vars,
+                &env,
+                range,
+            ) {
+                self.errors.push(Diagnostic::new(
+                    range,
+                    "associated output outlives inputs are not represented",
+                ));
+            }
+        }
         // The callee's bounds, and what its types imply.
+        let owner = items.functions[func].owner;
+        let inherent_bounds = match owner {
+            Some(flux_hir::Owner::Impl(imp)) if items.impls[imp].trait_ref.is_none() => {
+                sigs.regions.impls.get(imp).map_or(&[][..], |r| &*r.bounds)
+            }
+            _ => &[],
+        };
         for p in regions.outlives.iter() {
             match *p {
                 Outlives::Region(a, b) => {
-                    if use_ == FunctionUse::Reification && !regions.has_bounds {
+                    // The target controls the well-formedness of independently
+                    // borrowed inputs. The item's fixed owner still has to
+                    // satisfy its own lifetime bounds at reification.
+                    if use_ == FunctionUse::Reification
+                        && !regions.has_bounds
+                        && !inherent_bounds.contains(p)
+                    {
                         continue;
                     }
                     if let (Some(a), Some(b)) = (map(a), map(b)) {
@@ -7305,6 +8067,7 @@ impl<'a> Cx<'a> {
                         // An erased check cannot reconstruct the row of a
                         // hidden projected field whose selected type has slots.
                         if instance.has_aliases()
+                            || instance.has_opaques()
                             || components.iter().any(|&component| {
                                 if let TyKind::Alias(alias) = component.kind()
                                     && flux_ty::regions::has_projection_inputs(items, alias)
@@ -7324,13 +8087,13 @@ impl<'a> Cx<'a> {
                             );
                             continue;
                         }
-                        // Owner lifetimes control calls, but only type arguments
-                        // contribute to the outlives bound of a function item.
-                        let owner = match instance.kind() {
-                            TyKind::FnDef(def) => def.owner_lifetimes as usize,
+                        // Fixed lifetime arguments control calls. Only type
+                        // arguments contribute to the item's outlives bound.
+                        let fixed = match instance.kind() {
+                            TyKind::FnDef(def) => def.fixed_region_count(),
                             _ => 0,
                         };
-                        for &var in vars.iter().skip(owner) {
+                        for &var in vars.iter().skip(fixed) {
                             self.outlives(var, b, Category::CallArgument, range);
                         }
                         self.type_outlives_components(components, b, range);
@@ -7388,7 +8151,6 @@ impl<'a> Cx<'a> {
         // Its trait bounds (`Self: Tr` first, for a trait's method), as
         // the `impl` blocks for the call's types meet them, and what they
         // say associated types are.
-        let owner = items.functions[func].owner;
         let block = match owner {
             Some(flux_hir::Owner::Impl(imp)) => sigs.regions.impls.get(imp).map(|r| (imp, r)),
             _ => None,
@@ -7437,6 +8199,7 @@ impl<'a> Cx<'a> {
                         expected,
                         &[],
                         TraitRefRegions {
+                            associated_inputs: Box::default(),
                             bound: 0,
                             lifetimes: (0..regions.owner).map(Region::Param).collect(),
                             // One table per declared type argument, even when
@@ -7801,6 +8564,38 @@ impl<'a> Cx<'a> {
             .collect()
     }
 
+    /// Match input slots against the early part of the item's signature.
+    /// Type arguments keep their own rows and are checked by callable equality.
+    fn callback_uses_early_input(&mut self, def: flux_ty::FnDefTy, inputs: &[Var]) -> Option<bool> {
+        let regions = self.sigs.regions.fns.get(def.function)?;
+        let signature = self.sigs.fns.get(def.function)?;
+        let early = flux_ty::regions::method_early_lifetimes(self.items, self.sigs, def.function)?;
+        let mut fixed = Vec::new();
+        for (&ty, row) in signature.params.iter().zip(&regions.params) {
+            let instance = ty.subst(def.args);
+            if self.normalize(instance) != instance {
+                return None;
+            }
+            flux_ty::regions::instantiate(
+                self.items,
+                ty,
+                row,
+                &mut |region| matches!(region, Region::Param(index) if early.contains(&index)),
+                &|index| {
+                    let arg = def.args[index as usize];
+                    vec![false; flux_ty::regions::slots(self.items, arg)]
+                },
+                &mut fixed,
+            );
+        }
+        if fixed.len() != inputs.len() {
+            return None;
+        }
+        Some(fixed.into_iter().zip(inputs).any(|(fixed, input)| {
+            fixed && (self.holes.contains(input) || self.late_inputs.contains(input))
+        }))
+    }
+
     /// Proves bound `p`, in the terms of an item whose lifetimes are
     /// `lifetimes` and generic arguments `args`, with slots `arg_vars`;
     /// the type it is on has slots `self_table`.
@@ -7848,15 +8643,9 @@ impl<'a> Cx<'a> {
         range: TextRange,
         depth: u32,
     ) -> Option<OrdinaryGoal> {
-        // Function items fix their owner's and early-bound lifetimes when
-        // instantiated. Fresh variables in function_output cannot prove
-        // universality. The callback metadata includes own lifetime occurrences
-        // anywhere in predicates, even alias arguments erased by normalization.
-        // Explicit outlives bounds retain their conservative signature boundary;
-        // this is not a general early/late partition or universe proof.
-        // Keep this check even for unit/scalar outputs, before prove's
-        // FnDef early return and projection fallback.
-        if flux_ty::fn_trait_kind(self.items, p.trait_ref.trait_).is_some()
+        // Early-bound regions belong to the item. Reject a universal input
+        // that would have to fix such a region before the erased trait proof.
+        if is_call_trait(self.items, p.trait_ref.trait_)
             && let TyKind::FnDef(def) = self.normalize(p.self_ty.subst(args)).kind()
         {
             let Some(regions) = self.sigs.regions.fns.get(def.function) else {
@@ -7873,27 +8662,30 @@ impl<'a> Cx<'a> {
                 ));
                 return None;
             }
+            let ranked_owner = regions.owner != 0 && trait_regions.bound != 0;
             if regions.callback_binder == flux_ty::regions::CallbackBinder::SignatureBound
-                || (regions.owner != 0 && trait_regions.bound != 0)
+                || ranked_owner
             {
-                let message = if trait_regions.bound != 0 && regions.owner != 0 {
-                    "higher-ranked callbacks with owner lifetimes are not supported yet"
-                } else {
-                    "higher-ranked callbacks with signature lifetime bounds are not supported yet"
-                };
                 let inputs = p.trait_ref.args.first().and_then(|&input| {
                     let table = trait_regions.args.first()?;
                     let inputs = self.bound_slots_in(input, table, lifetimes, args, arg_vars)?;
-                    // Preserve the original input provenance: Param/Alias
-                    // slots are fixed by the caller, not bound here.
-                    Some(self.late_slots(input, &inputs, args, arg_vars))
+                    let late = self.late_slots(input, &inputs, args, arg_vars);
+                    Some((inputs, late))
                 });
-                let unrepresented = inputs.is_none_or(|inputs| {
-                    inputs
+                let unrepresented = inputs.is_none_or(|(inputs, late)| {
+                    let higher_ranked = late
                         .iter()
-                        .any(|v| self.holes.contains(v) || self.late_inputs.contains(v))
+                        .any(|v| self.holes.contains(v) || self.late_inputs.contains(v));
+                    higher_ranked && (ranked_owner
+                        || trait_regions.bound != 0
+                        || self.callback_uses_early_input(def, &inputs).unwrap_or(true))
                 });
                 if unrepresented {
+                    let message = if ranked_owner {
+                        "higher-ranked callbacks with owner lifetimes are not supported yet"
+                    } else {
+                        "higher-ranked callbacks with signature lifetime bounds are not supported yet"
+                    };
                     let d = Diagnostic::new(range, message);
                     if !self.errors.contains(&d) {
                         self.errors.push(d);
@@ -8008,7 +8800,18 @@ impl<'a> Cx<'a> {
             );
             return None;
         }
-        if trait_regions.bound != 0 {
+        // A binder on a combined where-clause also scopes over bounds such
+        // as `F: Send`. The generic subject and the auto trait have no
+        // occurrences of that binder, so prove their ordinary auto goal.
+        let ranked = trait_regions.bound != 0
+            && !(matches!(p.self_ty.kind(), TyKind::Param(_))
+                && flux_solve::traits::is_auto_trait(self.items, p.trait_ref.trait_)
+                && self_table.is_empty()
+                && p.trait_ref.args.is_empty()
+                && trait_regions.lifetimes.is_empty()
+                && trait_regions.args.is_empty()
+                && trait_regions.associated_inputs.is_empty());
+        if ranked {
             let env = self.caller_region_goals();
             let goal = self.impl_region_goal_with_proof(
                 p,
@@ -8034,7 +8837,7 @@ impl<'a> Cx<'a> {
         let abstract_goal = matches!(
             self.normalize(p.self_ty.subst(args)).kind(),
             TyKind::Param(_) | TyKind::Alias(_)
-        ) && flux_ty::fn_trait_kind(self.items, p.trait_ref.trait_).is_none();
+        ) && !is_call_trait(self.items, p.trait_ref.trait_);
         let mut strict_map = |r| match r {
             Region::Static => Some(STATIC),
             Region::Param(i) => lifetimes.get(i as usize).copied(),
@@ -8057,7 +8860,7 @@ impl<'a> Cx<'a> {
             ));
             return None;
         }
-        let callable_rows = if flux_ty::fn_trait_kind(self.items, p.trait_ref.trait_).is_some() {
+        let callable_rows = if is_call_trait(self.items, p.trait_ref.trait_) {
             Some(self.callable_output_rows(
                 p,
                 self_table,
@@ -8152,17 +8955,13 @@ impl<'a> Cx<'a> {
                 else {
                     continue;
                 };
-                // Complete only a plain unknown parameter determined by an
-                // original projection equation. Its owner inputs must already
-                // be bound; no associated RHS is normalized or guessed.
+                // An original projection equation can determine parameters
+                // absent from the impl head, such as the body in Response<B>.
+                // Its owner inputs must already be bound by the caller.
                 loop {
                     let mut changed = false;
                     for equation in self.sigs.impl_projections.get(imp).into_iter().flatten() {
-                        let TyKind::Param(parameter) = equation.ty.kind() else {
-                            continue;
-                        };
-                        let index = parameter.index as usize;
-                        if !args.get(index).is_some_and(|arg| arg.has_error()) {
+                        if !equation.ty.subst(&args).has_error() {
                             continue;
                         }
                         let projected = Ty::alias(equation.alias).subst(&args);
@@ -8190,14 +8989,51 @@ impl<'a> Cx<'a> {
                                 args: Ty::list(&alias.args[1..]),
                             },
                         };
-                        if known.iter().any(|row| {
+                        if !known.iter().any(|row| {
                             row.predicate == owner
                                 && row.bound.is_empty()
                                 && row.lifetimes.is_empty()
                                 && row.vars.iter().all(Vec::is_empty)
                         }) {
-                            args[index] = projected;
+                            continue;
+                        }
+                        if let TyKind::Param(parameter) = equation.ty.kind() {
+                            let Some(argument) = args.get_mut(parameter.index as usize) else {
+                                continue;
+                            };
+                            *argument = projected;
                             changed = true;
+                            continue;
+                        }
+                        let Some(output) = self
+                            .normalization
+                            .projections()
+                            .iter()
+                            .find(|p| p.alias == alias)
+                            .map(|p| p.ty)
+                        else {
+                            continue;
+                        };
+                        if output.has_error()
+                            || output.has_aliases()
+                            || output.has_opaques()
+                            || self.slots(output) != 0
+                        {
+                            continue;
+                        }
+                        let mut bindings: Vec<_> = args
+                            .iter()
+                            .map(|&arg| (!arg.has_error()).then_some(arg))
+                            .collect();
+                        if flux_solve::traits::match_ty(equation.ty, output, &mut bindings) {
+                            for (arg, binding) in args.iter_mut().zip(bindings) {
+                                if arg.has_error()
+                                    && let Some(binding) = binding
+                                {
+                                    *arg = binding;
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                     if !changed {
@@ -8257,6 +9093,22 @@ impl<'a> Cx<'a> {
         trait_lifetimes: &[Var],
         range: TextRange,
     ) -> bool {
+        if vars
+            .first()
+            .is_some_and(|row| self.opaque_projection_root(goal.self_ty, row).is_some())
+            && flux_solve::traits::alias_bounds(self.sigs, &[], goal.self_ty).contains(&goal)
+        {
+            let env = self.caller_region_goals();
+            let requested = ImplRegionGoal {
+                predicate: goal,
+                vars: vars.to_vec(),
+                lifetimes: trait_lifetimes.to_vec(),
+                bound: Vec::new(),
+            };
+            if self.impl_prove_super(&requested, &env, 0) {
+                return true;
+            }
+        }
         let Some(f) = self.body.owner else {
             // Constants and declaration checks have no function owner.
             // Their callers supply the original region goals explicitly.
@@ -8282,6 +9134,7 @@ impl<'a> Cx<'a> {
                 predicate,
                 Box::default(),
                 TraitRefRegions {
+                    associated_inputs: Box::default(),
                     bound: 0,
                     lifetimes: (0..r.owner).map(Region::Param).collect(),
                     args: vec![Box::default(); predicate.trait_ref.args.len()].into(),
@@ -8304,6 +9157,7 @@ impl<'a> Cx<'a> {
                     flux_ty::Predicate { self_ty, trait_ref },
                     block.self_ty.clone(),
                     TraitRefRegions {
+                        associated_inputs: Box::default(),
                         bound: 0,
                         lifetimes: block.trait_lifetimes.clone(),
                         args: block.trait_args.clone(),
@@ -8335,7 +9189,16 @@ impl<'a> Cx<'a> {
                 candidates.push((p, s.clone(), t.clone()));
             }
         }
-        if flux_ty::fn_trait_kind(self.items, goal.trait_ref.trait_).is_none() {
+        let items = self.items;
+        let async_call = async_fn_trait_kind(items, goal.trait_ref.trait_).is_some();
+        let kind = |trait_| {
+            if async_call {
+                async_fn_trait_kind(items, trait_)
+            } else {
+                flux_ty::fn_trait_kind(items, trait_)
+            }
+        };
+        if kind(goal.trait_ref.trait_).is_none() {
             let known = self.caller_region_goals();
             if let Some(equalities) =
                 self.caller_goal_equalities(&known, goal, vars, trait_lifetimes)
@@ -8343,6 +9206,19 @@ impl<'a> Cx<'a> {
                 for (a, b) in equalities {
                     self.equate(a, b, self.proving, range);
                 }
+                return true;
+            }
+            if matches!(goal.self_ty.kind(), TyKind::Alias(_))
+                && self.declared_region_free_bound(
+                    &ImplRegionGoal {
+                        predicate: goal,
+                        vars: vars.to_vec(),
+                        lifetimes: trait_lifetimes.to_vec(),
+                        bound: Vec::new(),
+                    },
+                    &known,
+                )
+            {
                 return true;
             }
         }
@@ -8363,8 +9239,7 @@ impl<'a> Cx<'a> {
             let callable_supertrait = predicate.self_ty == goal.self_ty
                 && predicate.trait_ref.args == goal.trait_ref.args
                 && matches!(
-                    (flux_ty::fn_trait_kind(self.items, predicate.trait_ref.trait_),
-                     flux_ty::fn_trait_kind(self.items, goal.trait_ref.trait_)),
+                    (kind(predicate.trait_ref.trait_), kind(goal.trait_ref.trait_)),
                     (Some(source), Some(target)) if source <= target
                 );
             if (predicate != goal && !callable_supertrait)
@@ -8378,13 +9253,13 @@ impl<'a> Cx<'a> {
             {
                 continue;
             }
-            let callable = flux_ty::fn_trait_kind(self.items, p.trait_ref.trait_).is_some();
+            let callable = kind(p.trait_ref.trait_).is_some();
             let count = tables.args.iter().map(|row| row.len()).sum::<usize>();
             let erased_vars = self.fresh_list(if callable { count as u32 } else { 0 });
             let mut erased = erased_vars.iter().copied();
             let mut late = FxHashMap::default();
             if callable {
-                for &region in tables.args.iter().flatten() {
+                for &region in self_table.iter().chain(tables.args.iter().flatten()) {
                     if let Region::Late(index) = region {
                         late.entry(index).or_insert_with(|| self.fresh());
                     }
@@ -8477,6 +9352,18 @@ impl<'a> Cx<'a> {
             }
             return true;
         }
+        // A caller may acquire its callable contract through a regular
+        // supertrait. Elaborate that declaration after checking direct bounds.
+        if kind(goal.trait_ref.trait_).is_some() {
+            let known = self.caller_region_goals();
+            if let Some(equalities) = self.caller_goal_equalities(&known, goal, vars, trait_lifetimes)
+            {
+                for (a, b) in equalities {
+                    self.equate(a, b, self.proving, range);
+                }
+                return true;
+            }
+        }
         self.caller_family_bound(goal, vars, trait_lifetimes, range)
     }
 
@@ -8488,7 +9375,8 @@ impl<'a> Cx<'a> {
         vars: &[Vec<Var>],
         trait_lifetimes: &[Var],
     ) -> Option<Vec<(Var, Var)>> {
-        for scheme in known.iter().filter(|known| known.predicate == goal) {
+        let callable = is_call_trait(self.items, goal.trait_ref.trait_);
+        'candidate: for scheme in known.iter().filter(|known| known.predicate == goal) {
             if scheme.lifetimes.len() != trait_lifetimes.len()
                 || scheme.vars.len() != vars.len()
                 || scheme
@@ -8516,11 +9404,22 @@ impl<'a> Cx<'a> {
             {
                 if scheme.bound.contains(&a) {
                     if let Some(&old) = instantiated.get(&a) {
+                        if callable
+                            && old != b
+                            && (self.holes.contains(&old) || self.holes.contains(&b))
+                            && !(self.hole_pairs.contains(&(old, b))
+                                && self.hole_pairs.contains(&(b, old)))
+                        {
+                            continue 'candidate;
+                        }
                         equalities.push((old, b));
                     } else {
                         instantiated.insert(a, b);
                     }
                 } else {
+                    if callable && self.holes.contains(&b) && !self.holes.contains(&a) {
+                        continue 'candidate;
+                    }
                     equalities.push((a, b));
                 }
             }
@@ -8599,17 +9498,7 @@ impl<'a> Cx<'a> {
         };
         // Erased selection cannot discharge constants or repeated lifetime
         // parameters in an impl header. Their occurrence rows need bind_impl.
-        let mut parameters = FxHashSet::default();
-        if regions
-            .self_ty
-            .iter()
-            .chain(regions.trait_lifetimes.iter())
-            .chain(regions.trait_args.iter().flatten())
-            .any(|region| match region {
-                Region::Param(index) => !parameters.insert(*index),
-                Region::Static | Region::Erased | Region::Late(_) => true,
-            })
-        {
+        if !header_patterns::independent_header_regions(regions) {
             return true;
         }
         if !regions.bounds.is_empty()
@@ -8660,6 +9549,7 @@ impl<'a> Cx<'a> {
                     predicate,
                     Box::default(),
                     TraitRefRegions {
+                        associated_inputs: Box::default(),
                         bound: 0,
                         lifetimes: (0..owner).map(Region::Param).collect(),
                         args: vec![Box::default(); predicate.trait_ref.args.len()].into(),
@@ -8762,6 +9652,7 @@ impl<'a> Cx<'a> {
                     None,
                     true,
                     Some(&goals),
+                    None,
                 ) {
                     let _ = self.impl_super_goals(goal, &mut goals, 0);
                     self.family_goals = goals.clone();
@@ -8953,14 +9844,18 @@ impl<'a> Cx<'a> {
                     return false;
                 }
                 if target == 0 {
-                    pending.extend(self.universal.iter().skip(1).map(|&(v, _)| v));
-                } else {
-                    pending.extend(
-                        self.known_edges[target as usize]
-                            .iter()
-                            .map(|&k| self.universal[k as usize].0),
-                    );
+                    // A caller that can provide `source: 'static` provides
+                    // every outlives relation from that source. In a closure
+                    // this can be an exported requirement, including when
+                    // some proof-only universals have no closure slot.
+                    pending.clear();
+                    return true;
                 }
+                pending.extend(
+                    self.known_edges[target as usize]
+                        .iter()
+                        .map(|&k| self.universal[k as usize].0),
+                );
             }
             if let Some(neighbors) = trial.get(&v) {
                 pending.extend_from_slice(neighbors);
@@ -8981,6 +9876,18 @@ impl<'a> Cx<'a> {
         opaque: flux_ty::OpaqueTy,
         own: &[Var],
     ) -> Option<Vec<ImplRegionGoal>> {
+        let ty = Ty::opaque(opaque);
+        self.instantiate_opaque_goals(opaque, own, (ty, own), Some(ty), &[])
+    }
+
+    fn instantiate_opaque_goals(
+        &mut self,
+        opaque: flux_ty::OpaqueTy,
+        own: &[Var],
+        value: (Ty, &[Var]),
+        subject: Option<Ty>,
+        assumptions: &[ImplRegionGoal],
+    ) -> Option<Vec<ImplRegionGoal>> {
         if !self.opaque_bound_metadata(opaque) {
             return None;
         }
@@ -8997,19 +9904,15 @@ impl<'a> Cx<'a> {
         {
             return None;
         }
-        let mut at = decl.captures.len();
-        let mut arg_vars = Vec::new();
-        for &ty in opaque.args {
-            let count = self.slots(ty) as usize;
-            arg_vars.push(own.get(at..at + count)?.to_vec());
-            at += count;
+        let instance = self.opaque_instantiation(opaque, own, value)?;
+        let mut env = self.caller_region_goals();
+        env.extend_from_slice(assumptions);
+        if subject.is_some_and(|subject| matches!(subject.kind(), TyKind::Alias(_))) {
+            // The projection's owner is the same opaque occurrence. Its
+            // direct bound is available before instantiating the conditions
+            // written on its associated output.
+            env.extend(self.opaque_bound_goals(opaque, own)?);
         }
-        if at != own.len() {
-            return None;
-        }
-        arg_vars.push(own.to_vec());
-        let args = flux_solve::traits::opaque_args(opaque);
-        let env = self.caller_region_goals();
         let mut goals = Vec::new();
         for ((bound, predicate), origin) in decl
             .bounds
@@ -9028,7 +9931,12 @@ impl<'a> Cx<'a> {
             {
                 return None;
             }
-            let rows = std::iter::once(&bound.regions.lifetimes).chain(bound.regions.args.iter());
+            if subject.is_some_and(|ty| predicate.self_ty.subst(&instance.args) != ty) {
+                continue;
+            }
+            let rows = [&bound.subject, &bound.regions.lifetimes]
+                .into_iter()
+                .chain(bound.regions.args.iter());
             for &region in rows.flatten() {
                 if let Region::Param(_) = region
                     && !decl.captures.contains(&region)
@@ -9036,22 +9944,17 @@ impl<'a> Cx<'a> {
                     return None;
                 }
             }
-            let mut lifetimes = vec![STATIC; owner.names.len()];
-            for (index, &capture) in decl.captures.iter().enumerate() {
-                if let Region::Param(slot) = capture {
-                    *lifetimes.get_mut(slot as usize)? = *own.get(index)?;
-                }
-            }
             let goal = self.impl_region_goal_with_inputs(
                 *predicate,
-                &[],
+                &bound.subject,
                 &bound.regions,
-                &lifetimes,
-                &args,
-                &arg_vars,
+                &instance.lifetimes,
+                &instance.args,
+                &instance.rows,
                 None,
                 false,
                 Some(&env),
+                None,
             )?;
             if !self.impl_super_goals(goal, &mut goals, 0) {
                 return None;
@@ -9256,7 +10159,7 @@ impl<'a> Cx<'a> {
         // Callable bounds may fix input rows to the enclosing method's
         // lifetimes, including inherited associated values. Check those rows
         // against the caller contract before using its abstract callable.
-        if flux_ty::fn_trait_kind(items, goal.trait_ref.trait_).is_some()
+        if is_call_trait(items, goal.trait_ref.trait_)
             && matches!(goal.self_ty.kind(), TyKind::Param(_) | TyKind::Alias(_))
         {
             if !self.caller_bound(goal, vars, trait_lifetimes, range) {
@@ -9416,7 +10319,9 @@ impl<'a> Cx<'a> {
             let vars = match t {
                 Some(vars) => vars,
                 None => {
-                    let n = self.slots(impl_args[j]);
+                    // A parameter known through an associated equality has the
+                    // output's slots. Its projection inputs are not stored in it.
+                    let n = self.slots(self.normalize(impl_args[j]));
                     self.fresh_list(n)
                 }
             };
@@ -9482,6 +10387,13 @@ impl<'a> Cx<'a> {
                         continue;
                     }
                     let instance = self.normalize(t.subst(&impl_args));
+                    if instance.has_error() || instance.has_infer() {
+                        self.errors.push(Diagnostic::new(
+                            range,
+                            "impl type-outlives subject is not represented",
+                        ));
+                        continue;
+                    }
                     if let TyKind::Param(p) = t.kind()
                         && let Some(vars) = type_vars.get(p.index as usize)
                     {
@@ -9493,18 +10405,34 @@ impl<'a> Cx<'a> {
                                 continue;
                             }
                         }
+                        let components =
+                            flux_ty::regions::outlives_type_components(items, sigs, instance);
+                        // An ADT can hide a projected field even when none
+                        // of its generic arguments is itself a projection.
+                        if !matches!(instance.kind(), TyKind::Alias(_))
+                            && vars.len() == self.slots(instance) as usize
+                            && (instance.has_aliases()
+                                || instance.has_opaques()
+                                || components.iter().any(|&ty| {
+                                    self.slots(ty) != 0 || self.slots(self.normalize(ty)) != 0
+                                }))
+                        {
+                            self.stored_type_outlives(instance, vars, b, self.proving, range);
+                            continue;
+                        }
+                        if !instance.has_aliases_or_opaques()
+                            && let Some(bounds) = &mut self.param_set_type_outlives
+                        {
+                            bounds.extend(vars.iter().map(|&v| Outlives::Region(v, b)));
+                            bounds.extend(components.iter().map(|&ty| Outlives::Type(ty, b)));
+                        }
                         for &v in &vars.clone() {
                             self.outlives(v, b, self.proving, range);
                         }
+                        self.type_outlives_components(components, b, range);
+                        continue;
                     }
-                    if instance.has_error() || instance.has_infer() {
-                        self.errors.push(Diagnostic::new(
-                            range,
-                            "impl type-outlives subject is not represented",
-                        ));
-                    } else {
-                        self.type_outlives(instance, b, range);
-                    }
+                    self.type_outlives(instance, b, range);
                 }
             }
         }
@@ -9561,16 +10489,24 @@ impl<'a> Cx<'a> {
             ));
             return;
         }
-        if table.is_empty() && self.slots(expected_ty) == 0 {
+        if table.is_empty() && self.slots(expected_ty) == 0 && p.alias.family_lifetimes == 0 {
             return;
         }
         if self.is_fn_output(p.alias) {
-            if let Some((predicate, own, rows)) = input {
+            if let Some(ProjectionInputRecipe {
+                predicate,
+                subject,
+                traits: rows,
+                ..
+            }) = input
+            {
                 // Replay the complete original bound, not an erased alias
                 // with fresh tuple slots. The proof keeps its input domain.
                 let previous =
                     std::mem::replace(&mut self.call_projections, vec![(p, table.into())]);
-                self.prove_bound(*predicate, own, rows, lifetimes, args, arg_vars, range, 0);
+                self.prove_bound(
+                    *predicate, subject, rows, lifetimes, args, arg_vars, range, 0,
+                );
                 self.call_projections = previous;
             } else if self.slots(expected_ty) != 0 {
                 self.errors.push(Diagnostic::new(
@@ -9616,6 +10552,29 @@ impl<'a> Cx<'a> {
                 }
                 self.normalize_regions(alias, &alias_vars, 0)
             }
+        } else if alias.family_lifetimes != 0
+            && let Some(recipe) = input
+        {
+            let Some(goal) = self.projection_input_goal(alias, recipe, lifetimes, args, arg_vars)
+            else {
+                self.errors.push(Diagnostic::new(
+                    range,
+                    "associated equality input occurrence is not represented",
+                ));
+                return;
+            };
+            projection_late = Some(goal.bound.clone());
+            let family = recipe
+                .family
+                .iter()
+                .map(|&region| match region {
+                    Region::Param(i) => lifetimes.get(i as usize).copied(),
+                    Region::Late(i) => goal.bound.get(i as usize).copied(),
+                    Region::Static => Some(STATIC),
+                    Region::Erased => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            family.and_then(|family| self.family_output_for_bound(alias, &goal, &family))
         } else {
             for &a in p.alias.args {
                 let Some(vars) = self.bound_slots(a, args, arg_vars) else {
@@ -9741,25 +10700,10 @@ impl<'a> Cx<'a> {
             if let TyKind::Adt(adt, args) = ty.kind()
                 && flux_solve::is_lang_struct(self.items, adt.strukt, "coroutine")
                 && let Some(&capture) = args.first()
-                && let TyKind::Closure(id, closure_args) = capture.kind()
-                && let Some(stored) = self.sigs.coroutine_witnesses.get(&id)
+                && let Some(capture_row) = vars.get(..self.slots(capture) as usize)
             {
-                let parts = flux_ty::ClosureArgs::split(closure_args);
-                let stored: Vec<_> = stored.iter().map(|ty| ty.subst(parts.parent)).collect();
-                // Capture rows are represented by the closure argument. Saved
-                // types without slots need only type-outlives proof. Keep the
-                // existing conservative route when saved local rows are absent.
-                if stored.iter().all(|&ty| self.slots(ty) == 0)
-                    && let Some(capture_row) = vars.get(..self.slots(capture) as usize)
-                {
-                    pending.push((capture, capture_row.to_vec(), active.clone()));
-                    pending.extend(
-                        stored
-                            .into_iter()
-                            .map(|ty| (ty, Vec::new(), active.clone())),
-                    );
-                    continue;
-                }
+                pending.push((capture, capture_row.to_vec(), active));
+                continue;
             }
             if matches!(ty.kind(), TyKind::Alias(alias) if flux_ty::regions::has_projection_inputs(self.items, alias))
             {
@@ -9777,8 +10721,8 @@ impl<'a> Cx<'a> {
                 continue;
             }
             if let TyKind::FnDef(def) = ty.kind() {
-                let mut at = def.owner_lifetimes as usize;
-                for &arg in def.args {
+                let mut at = def.fixed_region_count();
+                for arg in flux_ty::regions::function_item_type_args(self.items, def) {
                     let end = at + self.slots(arg) as usize;
                     pending.push((arg, vars[at..end].to_vec(), active.clone()));
                     at = end;
@@ -10071,6 +11015,10 @@ impl<'a> Cx<'a> {
                 (ClosureSlot::HigherRanked(x), ClosureSlot::HigherRanked(y))
                     if x == y || self.hole_pairs.contains(&(x, y)) => {}
                 (ClosureSlot::Var(STATIC), ClosureSlot::HigherRanked(_)) => {}
+                // An input that already bounds this placeholder can supply
+                // the result without also outliving the other input bounds.
+                (ClosureSlot::Var(x), ClosureSlot::HigherRanked(y))
+                    if self.hole_pairs.contains(&(x, y)) => {}
                 // What must outlive a bound's own lifetime must outlive
                 // every lifetime allowed by its input type: forever
                 // unless the input's well-formedness bounds it.
@@ -10316,7 +11264,9 @@ impl<'a> Cx<'a> {
                         self.errors.push(d);
                     }
                 }
-                (_, Ext::Ret(_)) if output => {}
+                // The declared signature and callable bounds carry the result
+                // regions. Unknown signatures need conservative input flow.
+                (_, Ext::Ret(_)) if signature_known || output => {}
                 (_, Ext::Ret(_)) => {
                     for &d in &dest_vars {
                         for &i in &inputs {
@@ -10605,23 +11555,41 @@ impl<'a> Cx<'a> {
             weight(ty, &mut remaining);
             128 - remaining
         }
+        // Repeated fields may expose the same slots of the same type. The
+        // active path is part of the key because it controls recursive growth.
+        type Walked = FxHashSet<(Ty, Slots, SmallVec<[Ty; 8]>)>;
         fn visit(
             cx: &mut Cx<'_>,
             ty: Ty,
             vars: &[Var],
             active: &mut Vec<Ty>,
+            walked: &mut Walked,
             out: &mut FxHashSet<Var>,
         ) {
             let ty = cx.normalize(ty);
+            // A field with no region slots cannot make an enclosing
+            // lifetime live just because its owned fields are recursive.
+            if vars.is_empty() && cx.slots(ty) == 0 {
+                return;
+            }
             match ty.kind() {
                 TyKind::Ref(..) | TyKind::RawPtr(..) | TyKind::FnDef(_) | TyKind::FnPtr(_) => {}
                 TyKind::Array(_, len) if len.as_usize() == Some(0) => {}
-                TyKind::Array(elem, _) | TyKind::Slice(elem) => visit(cx, elem, vars, active, out),
+                TyKind::Array(elem, _) | TyKind::Slice(elem) => {
+                    visit(cx, elem, vars, active, walked, out)
+                }
                 TyKind::Tuple(types) => {
                     let mut at = 0;
                     for &ty in types {
                         let n = cx.slots(ty) as usize;
-                        visit(cx, ty, vars.get(at..at + n).unwrap_or(&[]), active, out);
+                        visit(
+                            cx,
+                            ty,
+                            vars.get(at..at + n).unwrap_or(&[]),
+                            active,
+                            walked,
+                            out,
+                        );
                         at += n;
                     }
                 }
@@ -10630,6 +11598,7 @@ impl<'a> Cx<'a> {
                     flux_ty::ClosureArgs::split(args).upvars,
                     vars,
                     active,
+                    walked,
                     out,
                 ),
                 TyKind::Adt(adt, _)
@@ -10641,7 +11610,7 @@ impl<'a> Cx<'a> {
                     if flux_solve::is_lang_struct(cx.items, adt.strukt, "phantom_data") =>
                 {
                     if let Some(&owned) = args.first() {
-                        visit(cx, owned, vars, active, out);
+                        visit(cx, owned, vars, active, walked, out);
                     }
                 }
                 TyKind::Adt(adt, args) => {
@@ -10701,6 +11670,11 @@ impl<'a> Cx<'a> {
                         out.extend(vars.iter().copied());
                         return;
                     }
+                    let key = (ty, Slots::from_slice(vars), SmallVec::from_slice(active));
+                    if walked.contains(&key) {
+                        return;
+                    }
+                    let before = cx.vars;
                     active.push(ty);
                     let variants = cx
                         .sigs
@@ -10716,11 +11690,14 @@ impl<'a> Cx<'a> {
                             if field_ty == Ty::ERROR {
                                 out.extend(vars.iter().copied());
                             } else {
-                                visit(cx, field_ty, &field_vars, active, out);
+                                visit(cx, field_ty, &field_vars, active, walked, out);
                             }
                         }
                     }
                     active.pop();
+                    if cx.vars == before {
+                        walked.insert(key);
+                    }
                 }
                 TyKind::Param(_)
                 | TyKind::Alias(_)
@@ -10747,7 +11724,14 @@ impl<'a> Cx<'a> {
             let vars: Vec<_> = (start..end).collect();
             let before = self.vars;
             let mut found = FxHashSet::default();
-            visit(self, ty, &vars, &mut Vec::new(), &mut found);
+            visit(
+                self,
+                ty,
+                &vars,
+                &mut Vec::new(),
+                &mut Walked::default(),
+                &mut found,
+            );
             // An unrepresented field map adds fresh slots tied to the whole
             // owner. Keep that owner conservative rather than lose obligations.
             if found.iter().any(|&v| v >= before) {
@@ -10787,15 +11771,9 @@ impl<'a> Cx<'a> {
                     self.universal.push((var, "'pointer_bound".into()));
                 }
             }
-            // An inferred caller slot can bound the admitted input domain
-            // without becoming a universal assumption. The full WF graph
-            // remains available to the scoped proof below.
-            self.known_pairs
-                .extend(implied.iter().copied().filter(|(a, b)| {
-                    self.universal_of.contains_key(a) && self.universal_of.contains_key(b)
-                }));
+            self.add_known_input_regions(&implied);
             self.close_known();
-            self.finish_pointer_proof(before, &bound, &implied, universal, known, range);
+            self.check_pointer_proof(before, &bound, &implied, universal, known, range);
         }
         let drop_live = self.drop_live_vars();
         let n = self.vars as usize;
@@ -10881,8 +11859,13 @@ impl<'a> Cx<'a> {
     }
 
     fn known(&self, a: u32, b: u32) -> bool {
-        let n = self.universal.len();
-        self.known[a as usize * n + b as usize]
+        a == 0
+            || a == b
+            || match self.known.get(&a) {
+                Some(KnownOutlives::Static) => true,
+                Some(KnownOutlives::Regions(reachable)) => reachable.contains(&b),
+                None => false,
+            }
     }
 
     /// Fixed signature data and parent/capture rows form requirements checked
@@ -11062,8 +12045,26 @@ impl<'a> Cx<'a> {
             _ => flux_ty::regions::slots(self.items, normalized) == 0,
         };
         if self.known_types.iter().any(|&(t, b)| {
-            (t == ty || (represented && self.normalize(t) == normalized))
-                && self.known(self.universal_of[&b], end)
+            if !self.known(self.universal_of[&b], end) {
+                return false;
+            }
+            if t == ty {
+                return true;
+            }
+            let fact = self.normalize(t);
+            if represented && fact == normalized {
+                return true;
+            }
+            // A signature may promise that an associated output outlives a
+            // region. A represented equality such as `Target = Wrapper<T>`
+            // makes the wrapper's type arguments outlive that same region.
+            matches!(t.kind(), TyKind::Alias(alias)
+                if alias.owner_lifetimes == 0 && alias.family_lifetimes == 0
+                    && self.items.traits[alias.trait_].generics.lifetimes.is_empty()
+                    && alias.template_args().iter().all(|&arg| flux_ty::regions::slots(self.items, arg) == 0))
+                && !fact.has_aliases()
+                && flux_ty::regions::slots(self.items, fact) == 0
+                && flux_ty::regions::outlives_type_components(self.items, self.sigs, fact).contains(&ty)
         }) {
             return true;
         }
@@ -11072,17 +12073,7 @@ impl<'a> Cx<'a> {
         if represented
             && self.normalization.memberships().iter().any(|predicate| {
                 predicate.self_ty == ty
-                    && self
-                        .sigs
-                        .regions
-                        .traits
-                        .get(predicate.trait_ref.trait_)
-                        .is_some_and(|contract| {
-                            contract.outlives.iter().any(|requirement| {
-                                matches!(requirement, Outlives::Type(t, Region::Static)
-                        if matches!(t.kind(), TyKind::Param(param) if param.index == 0))
-                            })
-                        })
+                    && trait_requires_static_self(self.sigs, predicate.trait_ref.trait_)
             })
         {
             return true;
@@ -11430,6 +12421,16 @@ mod graph_tests {
         cx.close_known();
         assert!(!cx.known(1, 3));
         assert!(cx.known(3, 2));
+
+        let static_region = cx.universal[0].0;
+        cx.known_pairs.push((b, static_region));
+        cx.new_universal("'unrelated".into());
+        cx.close_known();
+        assert!(cx.known(1, 4));
+        assert!(cx.known(3, 4));
+        assert!(cx.known(4, 4));
+        assert!(!cx.known(4, 1));
+        assert_eq!(cx.known.len(), 3);
     }
 
     #[test]

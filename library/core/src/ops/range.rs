@@ -83,6 +83,11 @@ pub struct RangeInclusive<Idx> {
 impl<Idx> RangeInclusive<Idx> {
     pub const fn start(&self) -> &Idx { &self.start }
     pub const fn end(&self) -> &Idx { &self.end }
+    /// Returns the start and end of the range.
+    pub fn into_inner(self) -> (Idx, Idx) {
+        (self.start, self.end)
+    }
+
     /// What `start..=end` makes.
     pub const fn new(start: Idx, end: Idx) -> Self {
         RangeInclusive {

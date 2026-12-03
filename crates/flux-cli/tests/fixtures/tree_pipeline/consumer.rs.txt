@@ -85,7 +85,7 @@ fn inspect(hash: &mut u64, tree: &SyntaxTree, text: &str) {
 fn source(hash: &mut u64, text: &str, edition: Edition, trace: bool) -> usize {
     let parsed = parse_source_text_with_edition(text.into(), edition);
     // Both public build_tree and the owned-text build entry point must agree.
-    let lexed = LexedStr::with_edition(text, edition);
+    let lexed = LexedStr::for_source(text, edition);
     let input = Input::from_lexed(&lexed);
     let (tree, errors) = build_tree(lexed, parser::parse_source_file(&input));
     assert_eq!(&tree, parsed.tree());

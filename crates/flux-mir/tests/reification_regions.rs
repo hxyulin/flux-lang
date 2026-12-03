@@ -118,6 +118,25 @@ fn output_cannot_escape() {
 }
 
 #[test]
+fn projected_tuple_variant_cannot_change_its_lifetime() {
+    compare(
+        "projected_variant_static_return",
+        r#"
+trait Identity { type Name; }
+enum Failure<'a> { Borrow(&'a u8) }
+struct Owner<'a>(&'a u8);
+impl<'a> Identity for Owner<'a> { type Name = Failure<'a>; }
+impl<'a> Owner<'a> {
+    fn constructor(&self) -> fn(&'static u8) -> Failure<'static> {
+        <Self as Identity>::Name::Borrow
+    }
+}
+"#,
+        false,
+    );
+}
+
+#[test]
 fn closure_named_identity() {
     compare(
         "closure_named_identity",

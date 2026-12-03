@@ -205,17 +205,8 @@ fn expansion_observations(
     dependencies: &[Dependency],
     macro_outputs: &[Vec<flux_hir::ProcMacroToken>],
 ) -> Result<Vec<u8>, String> {
-    let mut ids = IdMap::strict();
-    own.add_origin_mapping(&mut ids, krate, 0)
-        .map_err(|e| e.to_string())?;
     let mut dependencies: Vec<_> = dependencies.iter().collect();
     dependencies.sort_by_key(|d| d.hash);
-    for (slot, dependency) in dependencies.iter().enumerate() {
-        dependency
-            .indices
-            .add_origin_mapping(&mut ids, dependency.krate, (slot + 1) as u32)
-            .map_err(|e| e.to_string())?;
-    }
     // The embedded macros are implicit imports. Compiler identity already
     // covers them, even for callers that supply no explicit dependencies.
     let mut implicit: Vec<_> = items
@@ -230,6 +221,16 @@ fn expansion_observations(
         })
         .collect();
     implicit.sort_by_key(|(_, data)| data.name.as_str());
+    let mut ids = IdMap::for_dependencies(dependencies.len() + implicit.len())
+        .map_err(|e| e.to_string())?;
+    own.add_origin_mapping(&mut ids, krate, 0)
+        .map_err(|e| e.to_string())?;
+    for (slot, dependency) in dependencies.iter().enumerate() {
+        dependency
+            .indices
+            .add_origin_mapping(&mut ids, dependency.krate, (slot + 1) as u32)
+            .map_err(|e| e.to_string())?;
+    }
     for (offset, (index, _)) in implicit.into_iter().enumerate() {
         let id = CrateId(index as u32);
         CrateIndices::collect(items, id)
@@ -300,7 +301,7 @@ pub(crate) fn write_checked_with_indices(
         required_instances,
         freshness,
     } = checked;
-    let mut ids = IdMap::strict();
+    let mut ids = IdMap::for_dependencies(dependencies.len()).map_err(|e| e.to_string())?;
     indices
         .add_mapping(&mut ids, krate, 0)
         .map_err(|e| e.to_string())?;
@@ -500,7 +501,7 @@ fn prepare_hir<'a, 'dep>(
     let hash = decode_hash(&mut identity)?;
     let hashes = Vec::<Vec<u8>>::decode(&mut identity).map_err(|e| e.to_string())?;
     identity.finish().map_err(|e| e.to_string())?;
-    let mut ids = IdMap::strict();
+    let mut ids = IdMap::for_dependencies(hashes.len()).map_err(|e| e.to_string())?;
     for (i, hash) in hashes.iter().enumerate() {
         let hash: [u8; 32] = hash
             .as_slice()
@@ -1241,6 +1242,7 @@ impl DependencyState {
                 const_values: Default::default(),
                 discriminants: Default::default(),
                 diagnostics: Vec::new(),
+                warnings: Vec::new(),
                 bugs: Vec::new(),
             },
             dependencies,

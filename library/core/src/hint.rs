@@ -1,15 +1,26 @@
 //! Hints to the compiler.
 
 /// Returns `dummy`, which the optimizer must assume is used in any way.
+#[inline]
 pub const fn black_box<T>(dummy: T) -> T {
+    __black_box(dummy)
+}
+
+#[rustc_intrinsic]
+const fn __black_box<T>(dummy: T) -> T {
     dummy
 }
 
 /// Marks a short busy-wait iteration.
 ///
-/// This implementation uses the no-op fallback. It does not yield to the
-/// scheduler or provide synchronization; use atomics for communication.
-pub fn spin_loop() {}
+/// Use atomics to synchronize with the thread whose work is being awaited.
+#[inline]
+pub fn spin_loop() {
+    __spin_loop();
+}
+
+#[rustc_intrinsic]
+fn __spin_loop() {}
 
 /// Marks a path that cannot be reached by a valid execution.
 ///
@@ -19,6 +30,10 @@ pub fn spin_loop() {}
 pub const unsafe fn unreachable_unchecked() -> ! {
     loop {}
 }
+
+/// Marks an unlikely path.
+#[cold]
+pub const fn cold_path() {}
 
 /// Selects a value without promising which condition is more likely.
 pub fn select_unpredictable<T>(condition: bool, if_true: T, if_false: T) -> T {

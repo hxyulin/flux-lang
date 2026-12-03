@@ -174,8 +174,23 @@ fn blanket_adapter_intersections_match_rustc() {
             false,
         ),
         (
+            "into_iter_distinct_from_receiver_keeps_overlap",
+            "struct Wrapper<I>(I);impl<I:Iterator> IntoIterator for Wrapper<I>{type Item=I::Item;type IntoIter=I;fn into_iter(self)->I{self.0}}impl<I:Iterator,T:IntoIterator<IntoIter=I>> From<T> for Wrapper<I>{fn from(input:T)->Self{Self(input.into_iter())}}",
+            false,
+        ),
+        (
             "projected_candidate_keeps_overlap",
             "trait Family{type Out;}struct Local;impl Family for Local{type Out=u32;}trait Bound<P>{}struct Wrap<T>(T);impl<T:Family>Bound<T::Out>for Wrap<T>{}trait Conv<S,P>{}impl<S,P>Conv<S,P>for S{}impl<S:Bound<u32>>Conv<S,()>for Wrap<Local>{}",
+            false,
+        ),
+        (
+            "projected_candidate_excluded_by_self_bound",
+            "trait System{type Input;}trait IntoSystem<I>{}impl<S:System>IntoSystem<S::Input>for S{}type Erased=Box<dyn System<Input=()>>;trait Schedule{}impl<F:IntoSystem<()>>Schedule for F{}impl Schedule for Erased{}",
+            true,
+        ),
+        (
+            "projected_candidate_overlaps_with_self_bound",
+            "trait System{type Input;}trait IntoSystem<I>{}impl<S:System>IntoSystem<S::Input>for S{}type Erased=Box<dyn System<Input=()>>;impl System for Erased{type Input=();}trait Schedule{}impl<F:IntoSystem<()>>Schedule for F{}impl Schedule for Erased{}",
             false,
         ),
         (

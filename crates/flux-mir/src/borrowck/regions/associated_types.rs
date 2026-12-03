@@ -204,6 +204,11 @@ impl Cx<'_> {
     ) -> Option<(Ty, Vec<Var>)> {
         let items = self.items;
         let sigs = self.sigs;
+        if let Some(flux_hir::Owner::Impl(imp)) = items.consts[id].owner
+            && items.impls[imp].trait_ref.is_none()
+        {
+            return self.inherent_constant_value(id, imp, args, written, range);
+        }
         let Some(flux_hir::Owner::Trait(owner)) = items.consts[id].owner else {
             return None;
         };
@@ -310,6 +315,76 @@ impl Cx<'_> {
             &types,
         )?;
         let value = self.normalize(template.subst(args));
+        (row.len() == self.slots(value) as usize).then_some((value, row))
+    }
+
+    /// The written receiver fixes the impl's lifetime arguments even when
+    /// the constant's result uses none of them.
+    fn inherent_constant_value(
+        &mut self,
+        id: flux_hir::ConstId,
+        imp: flux_hir::ImplId,
+        args: &[Ty],
+        written: &flux_ty::regions::TypeArgRegions,
+        range: TextRange,
+    ) -> Option<(Ty, Vec<Var>)> {
+        let [(flux_ty::regions::IMPL_SELF_ARG, written)] = written.as_slice() else {
+            return None;
+        };
+        let sigs = self.sigs;
+        let header = sigs.regions.impls.get(imp)?;
+        let predicates = sigs.impl_predicates.get(imp).map_or(&[][..], |rows| rows);
+        if args.len() != self.items.impls[imp].generics.len()
+            || header.header_selections.iter().any(|rows| !rows.is_empty())
+            || !header.projection_bounds.is_empty()
+            || sigs.impl_projections.get(imp).is_some_and(|rows| !rows.is_empty())
+            || predicates.len() != header.bound_selfs.len()
+            || predicates.len() != header.bound_traits.len()
+        {
+            return None;
+        }
+        let lifetimes = self.fresh_list(header.names.len() as u32);
+        let types = self.instantiated_type_vars(args);
+        let map = |r| match r {
+            Region::Static => Some(STATIC),
+            Region::Param(index) => lifetimes.get(index as usize).copied(),
+            Region::Erased | Region::Late(_) => None,
+        };
+        let receiver = *sigs.impls.get(imp)?;
+        let vars = self.instantiate_sig(receiver, &header.self_ty, &mut { map }, args, &types)?;
+        if vars.len() != written.len() {
+            return None;
+        }
+        for (&var, &region) in vars.iter().zip(written) {
+            let declared = match region {
+                Region::Static => Some(STATIC),
+                Region::Param(i) => self.universal.get(1 + i as usize).map(|&(v, _)| v),
+                Region::Erased => continue,
+                Region::Late(_) => None,
+            }?;
+            self.equate(var, declared, Category::CallArgument, range);
+        }
+        let owner = self.normalize(receiver.subst(args));
+        self.adt_obligations(owner, &vars, range);
+        self.require_written_type_wf(owner, &vars, Category::CallArgument, range);
+        for &requirement in &header.bounds {
+            match requirement {
+                Outlives::Region(a, b) => {
+                    self.outlives(map(a)?, map(b)?, Category::CallArgument, range);
+                }
+                Outlives::Type(ty, into) => {
+                    let row = self.instantiate_sig(ty, &[], &mut { map }, args, &types)?;
+                    let ty = self.normalize(ty.subst(args));
+                    self.stored_type_outlives(ty, &row, map(into)?, Category::CallArgument, range);
+                }
+            }
+        }
+        for ((&predicate, subject), rows) in predicates.iter().zip(&header.bound_selfs).zip(&header.bound_traits) {
+            self.prove_bound(predicate, subject, rows, &lifetimes, args, &types, range, 0);
+        }
+        let template = *sigs.consts.get(id)?;
+        let value = self.normalize(template.subst(args));
+        let row = self.instantiate_sig(template, sigs.regions.consts.get(id)?, &mut { map }, args, &types)?;
         (row.len() == self.slots(value) as usize).then_some((value, row))
     }
 
@@ -441,6 +516,15 @@ impl Cx<'_> {
         &mut self,
         imp: flux_hir::ImplId,
     ) -> Option<(Vec<Var>, Vec<ImplRegionGoal>)> {
+        self.impl_header_environment_with(imp, |_, _| {})
+    }
+
+    /// Visit each declared output alongside its own instantiated region row.
+    pub(super) fn impl_header_environment_with(
+        &mut self,
+        imp: flux_hir::ImplId,
+        mut visit_output: impl FnMut(Ty, &[Var]),
+    ) -> Option<(Vec<Var>, Vec<ImplRegionGoal>)> {
         let block = self.sigs.regions.impls.get(imp)?;
         *self.normalization.projections_mut() = self
             .sigs
@@ -454,6 +538,12 @@ impl Cx<'_> {
             .map_or(Vec::new(), |predicates| {
                 flux_solve::traits::elaborate(self.sigs, predicates)
             });
+        ranked_projections::extend_impl(
+            self.items,
+            self.sigs,
+            imp,
+            &mut self.env_projection_equalities,
+        );
         self.header_type_equalities();
         self.new_universal("'static".into());
         let lifetimes: Vec<_> = (0..block.names.len())
@@ -541,6 +631,7 @@ impl Cx<'_> {
                 _ => map(region),
             };
             if let Some(vars) = self.instantiate_sig(p.ty, table, &mut output_region, &[], &[]) {
+                visit_output(p.ty, &vars);
                 self.env_regions.push((p.alias, vars));
                 if late {
                     self.env_late.push((p.alias, table.clone()));
@@ -571,6 +662,7 @@ impl Cx<'_> {
             &[],
             env,
             used,
+            false,
             depth,
         )
     }
@@ -592,6 +684,7 @@ impl Cx<'_> {
         arg_vars: &[Vec<Var>],
         env: &[ImplRegionGoal],
         used: &mut FxHashMap<AliasTy, usize>,
+        nested_input: bool,
         depth: u32,
     ) -> bool {
         if depth > 32 {
@@ -631,6 +724,10 @@ impl Cx<'_> {
                 .instantiate_pointer_with_env(signature, &own, &bound, env)
                 .is_some();
         }
+        let alias = match ty.kind() {
+            TyKind::Alias(alias) => Some(alias),
+            _ => None,
+        };
         let (children, mut at): (Vec<_>, usize) = match ty.kind() {
             TyKind::Adt(adt, args) => (
                 args.to_vec(),
@@ -642,9 +739,20 @@ impl Cx<'_> {
             ),
             TyKind::Ref(_, inner) => (vec![inner], 1),
             TyKind::Array(inner, _) => (vec![inner], 0),
+            TyKind::FnPtr(signature) if let Some(recipe) = signature.regions => {
+                // The value stores rows only for its free regions and
+                // captures. The signature types can repeat those captures.
+                (recipe.types.to_vec(), recipe.free as usize)
+            }
+            TyKind::Alias(alias) => (ty.children().collect(), alias.owner_lifetimes as usize),
             _ => (ty.children().collect(), 0),
         };
-        for child in children {
+        for (index, child) in children.into_iter().enumerate() {
+            if let Some(alias) = alias
+                && index == alias.args.len()
+            {
+                at += alias.family_lifetimes as usize;
+            }
             let end = at + flux_ty::regions::slots(self.items, child);
             let row = table.and_then(|row| row.get(at..end));
             if !self.associated_value_selections_with_args(
@@ -656,13 +764,14 @@ impl Cx<'_> {
                 arg_vars,
                 env,
                 used,
+                nested_input || alias.is_some() || matches!(ty.kind(), TyKind::FnPtr(_)),
                 depth + 1,
             ) {
                 return false;
             }
             at = end;
         }
-        let TyKind::Alias(alias) = ty.kind() else {
+        let Some(alias) = alias else {
             return true;
         };
         // Consume each syntax occurrence once. An alias/default may hide an
@@ -671,14 +780,36 @@ impl Cx<'_> {
         let count = used.entry(alias).or_default();
         let selection = selections.iter().filter(|s| s.alias == alias).nth(*count);
         *count += 1;
+        // Nested projections can use their parent's input row. A projection
+        // retained in the signature type with a declared owner lifetime also
+        // carries its inputs at the root. Prefer explicit selection metadata.
+        let represented = table.filter(|row| {
+            (nested_input || alias.owner_lifetimes != 0)
+                && selection.is_none()
+                && flux_ty::regions::has_projection_inputs(self.items, alias)
+                && row.len() == self.slots(ty) as usize
+        });
         let mut vars = Vec::new();
         let mut map = |r| match r {
             Region::Static => Some(STATIC),
             Region::Param(i) => lifetimes.get(i as usize).copied(),
             Region::Erased | Region::Late(_) => None,
         };
+        // An unresolved family retains its full input row in the type,
+        // including a spelling such as `Self::Item<'a>` with no side table.
+        if alias.family_lifetimes != 0 && selection.is_none() {
+            return table.is_some_and(|row| {
+                self.written_family_alias_proven(alias, row, &mut map, args, arg_vars, env)
+            });
+        }
+        let mut offset = alias.owner_lifetimes as usize;
         for (k, &arg) in alias.args.iter().enumerate() {
-            let table = selection.and_then(|s| s.args.get(k)).map_or(&[][..], |t| t);
+            let end = offset + self.slots(arg) as usize;
+            let table = represented
+                .and_then(|row| row.get(offset..end))
+                .or_else(|| selection.and_then(|s| s.args.get(k)).map(|row| &**row))
+                .unwrap_or(&[]);
+            offset = end;
             let Some(v) = self.instantiate_sig(arg, table, &mut map, args, arg_vars) else {
                 return false;
             };
@@ -692,7 +823,10 @@ impl Cx<'_> {
             }
             vars.push(v);
         }
-        let owner = selection.map_or(&[][..], |selection| &selection.lifetimes);
+        let owner = represented
+            .map(|row| &row[..alias.owner_lifetimes as usize])
+            .or_else(|| selection.map(|selection| &*selection.lifetimes))
+            .unwrap_or(&[]);
         if owner.len() != alias.owner_lifetimes as usize {
             return false;
         }
