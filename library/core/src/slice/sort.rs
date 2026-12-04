@@ -1,6 +1,6 @@
-//! Sorting. The stable sort merges the runs that the slice has, or short
-//! ones it makes, through a buffer that `alloc` gives it, in the order of
-//! rustc's driftsort. The unstable sort is an in-place quicksort that falls
+//! Sorting. The stable sort merges the runs that the slice has, in the order
+//! of rustc's driftsort, and sorts what is between them by a quicksort; both
+//! go through a buffer that `alloc` gives it. The unstable sort is an in-place quicksort that falls
 //! back to heapsort, as rustc's ipnsort. Up to 20 elements, both sort by
 //! insertion, comparing in the same order as rustc.
 //!
@@ -39,6 +39,20 @@ impl<T> Drop for Gap<T> {
     }
 }
 
+/// One element taken out of a slice, which goes back to `dst` when this is
+/// dropped.
+struct Hole<T> {
+    element: *const T,
+    dst: *mut T,
+}
+
+impl<T> Drop for Hole<T> {
+    fn drop(&mut self) {
+        // SAFETY: the element at `dst` was moved away or is this one.
+        unsafe { ptr::copy_nonoverlapping(self.element, self.dst, 1) };
+    }
+}
+
 /// Inserts each element from `sorted` on into the sorted run before it.
 fn insertion<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], sorted: usize, is_less: &mut F) {
     let len = v.len();
@@ -51,13 +65,13 @@ fn insertion<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], sorted: usize, is_less: &
         unsafe {
             let mut at = base.add(i);
             if is_less(&*at, &*at.sub(1)) {
-                let mut element = ManuallyDrop::new(ptr::read(at));
-                let element: *mut T = &mut *element;
-                let mut gap = Gap { start: element, end: element.add(1), dst: at };
+                let element = ManuallyDrop::new(ptr::read(at));
+                let element: *const T = &*element;
+                let mut hole = Hole { element, dst: at };
                 loop {
                     ptr::copy_nonoverlapping(at.sub(1), at, 1);
                     at = at.sub(1);
-                    gap.dst = at;
+                    hole.dst = at;
                     if at == base || !is_less(&*element, &*at.sub(1)) {
                         break;
                     }
@@ -83,8 +97,9 @@ fn run<T, F: FnMut(&T, &T) -> bool>(v: &[T], is_less: &mut F) -> (usize, bool) {
     (end, descending)
 }
 
-/// Sorts `v` stably. `scratch` must have room for half of its elements if
-/// there are more than 20.
+/// Sorts `v` stably. `scratch` must have room for half of its elements,
+/// rounded up, if there are more than 20. With room for all of them, it is
+/// faster.
 pub fn stable<T, F: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     scratch: &mut [MaybeUninit<T>],
@@ -98,56 +113,182 @@ pub fn stable<T, F: FnMut(&T, &T) -> bool>(
         insertion(v, 1, is_less);
         return;
     }
-    assert!(scratch.len() >= len / 2);
+    assert!(scratch.len() >= len - len / 2);
+    merge_runs(v, scratch, false, is_less);
+}
 
-    // The runs not merged yet, and how deep in the tree of merges each is
-    // merged with the next. The depths ascend, so there are at most 64, and
-    // the first, empty run.
-    let mut runs = [(0, 0); 66];
+/// Sorts more than 20 elements by merging runs. Stretches without a long run
+/// are left unsorted and joined, as far as `scratch` has room for them, until
+/// they have to be merged or are all there is; a quicksort sorts them then.
+/// If `eager`, short runs are sorted and merged instead, which takes the
+/// same time whatever the elements are.
+fn merge_runs<T, F: FnMut(&T, &T) -> bool>(
+    v: &mut [T],
+    scratch: &mut [MaybeUninit<T>],
+    eager: bool,
+    is_less: &mut F,
+) {
+    let len = v.len();
+    // The runs not merged yet, whether each is sorted, and how deep in the
+    // tree of merges each is merged with the next. The depths ascend, so
+    // there are at most 64, and the first, empty run.
+    let mut runs = [(0, true, 0); 66];
     let mut count = 0;
     let scale = (1u64 << 62).div_ceil(len as u64);
     let mut start = 0;
     let mut previous = 0;
+    let mut sorted = true;
     loop {
-        let (next, depth) = if start < len {
-            let next = make_run(&mut v[start..], is_less);
+        let (next, next_sorted, depth) = if start < len {
+            let (next, next_sorted) = make_run(&mut v[start..], len, eager, is_less);
             // The depth of the first binary fraction between the middles
             // of the two runs.
             let left = (2 * start - previous) as u64;
             let right = (2 * start + next) as u64;
-            (next, (scale.wrapping_mul(left) ^ scale.wrapping_mul(right)).leading_zeros())
+            (next, next_sorted, (scale.wrapping_mul(left) ^ scale.wrapping_mul(right)).leading_zeros())
         } else {
-            (0, 0)
+            (0, true, 0)
         };
-        while count > 1 && runs[count - 1].1 >= depth {
-            let left = runs[count - 1].0;
-            merge(&mut v[start - previous - left..start], left, scratch, is_less);
+        while count > 1 && runs[count - 1].2 >= depth {
+            let (left, left_sorted, _) = runs[count - 1];
+            let both = &mut v[start - previous - left..start];
+            if left_sorted || sorted || both.len() > scratch.len() {
+                if !left_sorted {
+                    stable_quicksort(&mut both[..left], scratch, is_less);
+                }
+                if !sorted {
+                    stable_quicksort(&mut both[left..], scratch, is_less);
+                }
+                merge(both, left, scratch, is_less);
+                sorted = true;
+            }
             previous += left;
             count -= 1;
         }
-        runs[count] = (previous, depth);
+        runs[count] = (previous, sorted, depth);
         count += 1;
         if start >= len {
-            return;
+            break;
         }
         start += next;
         previous = next;
+        sorted = next_sorted;
+    }
+    if !sorted {
+        stable_quicksort(v, scratch, is_less);
     }
 }
 
-/// Makes a sorted run at the start of `v`, the one that is there if it is
-/// long enough, and returns its length.
-fn make_run<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) -> usize {
+/// Finds a run at the start of `v`, part of a slice of `total` elements, and
+/// returns its length and whether it is sorted.
+fn make_run<T, F: FnMut(&T, &T) -> bool>(
+    v: &mut [T],
+    total: usize,
+    eager: bool,
+    is_less: &mut F,
+) -> (usize, bool) {
+    let long = if eager {
+        INSERTION
+    } else if total <= 4096 {
+        crate::cmp::min(total - total / 2, 64)
+    } else {
+        // About the square root.
+        1 << (total.ilog2() + 1) / 2
+    };
     let (found, descending) = run(v, is_less);
-    if descending {
-        v[..found].reverse();
+    if found >= long || found == v.len() {
+        if descending {
+            v[..found].reverse();
+        }
+        return (found, true);
     }
-    if found >= INSERTION {
-        return found;
+    let len = crate::cmp::min(long, v.len());
+    if eager {
+        if descending {
+            v[..found].reverse();
+        }
+        insertion(&mut v[..len], found, is_less);
     }
-    let len = crate::cmp::min(INSERTION, v.len());
-    insertion(&mut v[..len], found, is_less);
-    len
+    (len, eager)
+}
+
+/// Sorts `v` stably through `scratch`, which must have room for it.
+fn stable_quicksort<T, F: FnMut(&T, &T) -> bool>(
+    v: &mut [T],
+    scratch: &mut [MaybeUninit<T>],
+    is_less: &mut F,
+) {
+    let limit = 2 * (v.len() | 1).ilog2();
+    quicksort_into(v, scratch, limit, is_less);
+}
+
+fn quicksort_into<T, F: FnMut(&T, &T) -> bool>(
+    mut v: &mut [T],
+    scratch: &mut [MaybeUninit<T>],
+    mut limit: u32,
+    is_less: &mut F,
+) {
+    while v.len() > INSERTION {
+        if limit == 0 {
+            merge_runs(v, scratch, true, is_less);
+            return;
+        }
+        limit -= 1;
+        let pivot = choose_pivot(v, is_less);
+        let less = split(v, scratch, pivot, is_less);
+        if less == 0 {
+            // The pivot is the least element: those equal to it are done.
+            let equal = split(v, scratch, pivot, &mut |a: &T, b: &T| !is_less(b, a));
+            v = &mut v[equal..];
+            continue;
+        }
+        let (left, right) = v.split_at_mut(less);
+        quicksort_into(right, scratch, limit, is_less);
+        v = left;
+    }
+    insertion(v, 1, is_less);
+}
+
+/// Moves the elements that `is_less` says are less than the one at `pivot`
+/// before the others, keeping the order in both parts, and returns how many
+/// there are.
+fn split<T, F: FnMut(&T, &T) -> bool>(
+    v: &mut [T],
+    scratch: &mut [MaybeUninit<T>],
+    pivot: usize,
+    is_less: &mut F,
+) -> usize {
+    let len = v.len();
+    assert!(len <= scratch.len() && pivot < len);
+    let base = v.as_mut_ptr();
+    let buffer = scratch.as_mut_ptr() as *mut T;
+    // SAFETY: the lesser elements fill the buffer from its start and the
+    // others, in reverse, from its end, so that both fit. The slice doesn't
+    // change before every element is in the buffer, also if `is_less` panics.
+    unsafe {
+        let mut back = buffer.add(len);
+        let mut pivot_copy = buffer;
+        let mut less = 0;
+        let mut i = 0;
+        while i < len {
+            back = back.sub(1);
+            let goes_left = is_less(&*base.add(i), &*base.add(pivot));
+            let copy = if goes_left { buffer } else { back }.add(less);
+            ptr::copy_nonoverlapping(base.add(i), copy, 1);
+            pivot_copy = if i == pivot { copy } else { pivot_copy };
+            less += goes_left as usize;
+            i += 1;
+        }
+        // Later comparisons may have changed a cell in the pivot.
+        ptr::copy_nonoverlapping(base.add(pivot), pivot_copy, 1);
+        ptr::copy_nonoverlapping(buffer, base, less);
+        let mut i = less;
+        while i < len {
+            ptr::copy_nonoverlapping(buffer.add(len - 1 - (i - less)), base.add(i), 1);
+            i += 1;
+        }
+        less
+    }
 }
 
 /// Merges the sorted runs `v[..mid]` and `v[mid..]` stably, through

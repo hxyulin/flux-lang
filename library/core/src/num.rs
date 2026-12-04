@@ -2013,8 +2013,8 @@ impl i8 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 1] {
-        let x = self as u8;
-        [x as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 1] {
@@ -2026,7 +2026,8 @@ impl i8 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 1]) -> i8 {
-        (bytes[0] as u8) as i8
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 1]) -> i8 {
@@ -2471,8 +2472,8 @@ impl i16 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 2] {
-        let x = self as u16;
-        [x as u8, (x >> 8) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 2] {
@@ -2484,7 +2485,8 @@ impl i16 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 2]) -> i16 {
-        (bytes[0] as u16 | (bytes[1] as u16) << 8) as i16
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 2]) -> i16 {
@@ -2929,8 +2931,8 @@ impl i32 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 4] {
-        let x = self as u32;
-        [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 4] {
@@ -2942,7 +2944,8 @@ impl i32 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 4]) -> i32 {
-        (bytes[0] as u32 | (bytes[1] as u32) << 8 | (bytes[2] as u32) << 16 | (bytes[3] as u32) << 24) as i32
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 4]) -> i32 {
@@ -3387,8 +3390,8 @@ impl i64 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 8] {
-        let x = self as u64;
-        [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8, (x >> 32) as u8, (x >> 40) as u8, (x >> 48) as u8, (x >> 56) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 8] {
@@ -3400,7 +3403,8 @@ impl i64 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 8]) -> i64 {
-        (bytes[0] as u64 | (bytes[1] as u64) << 8 | (bytes[2] as u64) << 16 | (bytes[3] as u64) << 24 | (bytes[4] as u64) << 32 | (bytes[5] as u64) << 40 | (bytes[6] as u64) << 48 | (bytes[7] as u64) << 56) as i64
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 8]) -> i64 {
@@ -3845,8 +3849,8 @@ impl i128 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 16] {
-        let x = self as u128;
-        [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8, (x >> 32) as u8, (x >> 40) as u8, (x >> 48) as u8, (x >> 56) as u8, (x >> 64) as u8, (x >> 72) as u8, (x >> 80) as u8, (x >> 88) as u8, (x >> 96) as u8, (x >> 104) as u8, (x >> 112) as u8, (x >> 120) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 16] {
@@ -3858,7 +3862,8 @@ impl i128 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 16]) -> i128 {
-        (bytes[0] as u128 | (bytes[1] as u128) << 8 | (bytes[2] as u128) << 16 | (bytes[3] as u128) << 24 | (bytes[4] as u128) << 32 | (bytes[5] as u128) << 40 | (bytes[6] as u128) << 48 | (bytes[7] as u128) << 56 | (bytes[8] as u128) << 64 | (bytes[9] as u128) << 72 | (bytes[10] as u128) << 80 | (bytes[11] as u128) << 88 | (bytes[12] as u128) << 96 | (bytes[13] as u128) << 104 | (bytes[14] as u128) << 112 | (bytes[15] as u128) << 120) as i128
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 16]) -> i128 {
@@ -4303,8 +4308,8 @@ impl isize {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 8] {
-        let x = self as usize;
-        [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8, (x >> 32) as u8, (x >> 40) as u8, (x >> 48) as u8, (x >> 56) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 8] {
@@ -4316,7 +4321,8 @@ impl isize {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 8]) -> isize {
-        (bytes[0] as usize | (bytes[1] as usize) << 8 | (bytes[2] as usize) << 16 | (bytes[3] as usize) << 24 | (bytes[4] as usize) << 32 | (bytes[5] as usize) << 40 | (bytes[6] as usize) << 48 | (bytes[7] as usize) << 56) as isize
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 8]) -> isize {
@@ -4761,8 +4767,8 @@ impl u8 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 1] {
-        let x = self as u8;
-        [x as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 1] {
@@ -4774,7 +4780,8 @@ impl u8 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 1]) -> u8 {
-        (bytes[0] as u8) as u8
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 1]) -> u8 {
@@ -5219,8 +5226,8 @@ impl u16 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 2] {
-        let x = self as u16;
-        [x as u8, (x >> 8) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 2] {
@@ -5232,7 +5239,8 @@ impl u16 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 2]) -> u16 {
-        (bytes[0] as u16 | (bytes[1] as u16) << 8) as u16
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 2]) -> u16 {
@@ -5677,8 +5685,8 @@ impl u32 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 4] {
-        let x = self as u32;
-        [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 4] {
@@ -5690,7 +5698,8 @@ impl u32 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 4]) -> u32 {
-        (bytes[0] as u32 | (bytes[1] as u32) << 8 | (bytes[2] as u32) << 16 | (bytes[3] as u32) << 24) as u32
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 4]) -> u32 {
@@ -6135,8 +6144,8 @@ impl u64 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 8] {
-        let x = self as u64;
-        [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8, (x >> 32) as u8, (x >> 40) as u8, (x >> 48) as u8, (x >> 56) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 8] {
@@ -6148,7 +6157,8 @@ impl u64 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 8]) -> u64 {
-        (bytes[0] as u64 | (bytes[1] as u64) << 8 | (bytes[2] as u64) << 16 | (bytes[3] as u64) << 24 | (bytes[4] as u64) << 32 | (bytes[5] as u64) << 40 | (bytes[6] as u64) << 48 | (bytes[7] as u64) << 56) as u64
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 8]) -> u64 {
@@ -6593,8 +6603,8 @@ impl u128 {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 16] {
-        let x = self as u128;
-        [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8, (x >> 32) as u8, (x >> 40) as u8, (x >> 48) as u8, (x >> 56) as u8, (x >> 64) as u8, (x >> 72) as u8, (x >> 80) as u8, (x >> 88) as u8, (x >> 96) as u8, (x >> 104) as u8, (x >> 112) as u8, (x >> 120) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 16] {
@@ -6606,7 +6616,8 @@ impl u128 {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 16]) -> u128 {
-        (bytes[0] as u128 | (bytes[1] as u128) << 8 | (bytes[2] as u128) << 16 | (bytes[3] as u128) << 24 | (bytes[4] as u128) << 32 | (bytes[5] as u128) << 40 | (bytes[6] as u128) << 48 | (bytes[7] as u128) << 56 | (bytes[8] as u128) << 64 | (bytes[9] as u128) << 72 | (bytes[10] as u128) << 80 | (bytes[11] as u128) << 88 | (bytes[12] as u128) << 96 | (bytes[13] as u128) << 104 | (bytes[14] as u128) << 112 | (bytes[15] as u128) << 120) as u128
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 16]) -> u128 {
@@ -7051,8 +7062,8 @@ impl usize {
     }
 
     pub const fn to_le_bytes(self) -> [u8; 8] {
-        let x = self as usize;
-        [x as u8, (x >> 8) as u8, (x >> 16) as u8, (x >> 24) as u8, (x >> 32) as u8, (x >> 40) as u8, (x >> 48) as u8, (x >> 56) as u8]
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(self) }
     }
 
     pub const fn to_be_bytes(self) -> [u8; 8] {
@@ -7064,7 +7075,8 @@ impl usize {
     }
 
     pub const fn from_le_bytes(bytes: [u8; 8]) -> usize {
-        (bytes[0] as usize | (bytes[1] as usize) << 8 | (bytes[2] as usize) << 16 | (bytes[3] as usize) << 24 | (bytes[4] as usize) << 32 | (bytes[5] as usize) << 40 | (bytes[6] as usize) << 48 | (bytes[7] as usize) << 56) as usize
+        // SAFETY: every bit pattern is valid, and all targets are little-endian.
+        unsafe { crate::mem::transmute(bytes) }
     }
 
     pub const fn from_be_bytes(bytes: [u8; 8]) -> usize {

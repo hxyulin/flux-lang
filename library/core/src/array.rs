@@ -62,7 +62,8 @@ impl<T: Copy, const N: usize> TryFrom<&[T]> for [T; N] {
 
     fn try_from(slice: &[T]) -> crate::result::Result<[T; N], TryFromSliceError> {
         if slice.len() == N {
-            crate::result::Result::Ok(from_fn(|i| slice[i]))
+            // SAFETY: the slice has exactly the array's elements, which are Copy.
+            crate::result::Result::Ok(unsafe { *(slice.as_ptr() as *const [T; N]) })
         } else {
             crate::result::Result::Err(TryFromSliceError(()))
         }

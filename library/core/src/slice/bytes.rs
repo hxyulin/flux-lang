@@ -78,6 +78,15 @@ pub(crate) fn compare(a: &[u8], b: &[u8]) -> Ordering {
     if order != 0 { order.cmp(&0) } else { a.len().cmp(&b.len()) }
 }
 
+/// Whether `a` is before `b`, without a branch on the result: a sort could
+/// not predict it.
+pub(crate) fn is_less(a: &[u8], b: &[u8]) -> bool {
+    let common = if a.len() < b.len() { a.len() } else { b.len() };
+    // SAFETY: both slices have `common` bytes.
+    let order = if common == 0 { 0 } else { unsafe { memcmp(a.as_ptr(), b.as_ptr(), common) } };
+    (order < 0) | ((order == 0) & (a.len() < b.len()))
+}
+
 /// Sets `count` elements to `value`.
 ///
 /// # Safety

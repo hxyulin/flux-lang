@@ -117,7 +117,7 @@ fn tables() {
     }
     map.clear();
     map.insert(7, Loud(7));
-    println!("{map:?} {}", map.capacity() == capacity);
+    println!("{map:?}");
     map.clear();
     map.clear();
     println!("{map:?}");

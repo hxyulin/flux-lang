@@ -528,6 +528,10 @@ impl PartialOrd for String {
     fn partial_cmp(&self, other: &String) -> Option<Ordering> {
         Some(self.as_str().cmp(other.as_str()))
     }
+
+    fn lt(&self, other: &String) -> bool {
+        self.as_str().lt(other.as_str())
+    }
 }
 
 impl Ord for String {

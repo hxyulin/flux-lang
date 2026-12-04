@@ -2429,6 +2429,10 @@ impl PartialOrd for str {
     fn partial_cmp(&self, other: &str) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+
+    fn lt(&self, other: &str) -> bool {
+        bytes::is_less(self.as_bytes(), other.as_bytes())
+    }
 }
 
 /// Byte by byte, which for UTF-8 is by code point.

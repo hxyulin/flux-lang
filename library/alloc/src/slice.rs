@@ -8,11 +8,13 @@ use core::cmp::Ordering;
 
 pub use core::slice::*;
 
-/// Sorts `v` stably, through a buffer for half of its elements.
+/// Sorts `v` stably, through a buffer for its elements or, if that would take
+/// more than 8 MB, for half of them.
 fn stable_sort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
     let mut buffer = Vec::new();
     if v.len() > 20 {
-        buffer.reserve_exact(v.len() / 2);
+        let all = core::cmp::min(v.len(), 8_000_000 / core::cmp::max(size_of::<T>(), 1));
+        buffer.reserve_exact(core::cmp::max(v.len() - v.len() / 2, all));
     }
     core::slice::__stable_sort(v, buffer.spare_capacity_mut(), is_less);
 }
