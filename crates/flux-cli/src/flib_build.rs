@@ -174,10 +174,9 @@ pub(crate) fn compile_native_pipelined(
     };
     let externs = libraries.externs;
     let paths: Vec<_> = externs.iter().map(|(_, path)| path.clone()).collect();
-    // Standalone inputs keep eager verification. Managed graphs only defer
-    // function records from complete, separately compiled dependency objects.
+    // Standalone inputs keep eager verification. Managed graphs decode a
+    // dependency's function records when something first uses them.
     let defer_functions = !cfg!(debug_assertions)
-        && !whole_program
         && libraries.dependency_files.is_some()
         && libraries.cache.is_some();
     use semantic::{ArchiveRead, Recheck};

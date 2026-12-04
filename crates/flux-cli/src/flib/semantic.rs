@@ -629,22 +629,20 @@ fn load_ir(
     requirements.finish().map_err(|e| e.to_string())?;
     validate_required_instances(items, &required_instances)?;
     let records = artifact.section(6)?;
-    let source = defer
-        .filter(|_| !records.is_empty() && artifact.has_object())
-        .map(|source| {
-            let section = artifact
-                .index
-                .metadata
-                .sections
-                .iter()
-                .find(|section| section.tag == 8)
-                .expect("validated metadata has a MIR section");
-            flux_mir::flib::DeferredFunctionSource {
-                bytes: source.bytes.clone(),
-                section_end: artifact.index.metadata_start() + section.bytes.end,
-                functions: &dependency.indices.functions,
-            }
-        });
+    let source = defer.filter(|_| !records.is_empty()).map(|source| {
+        let section = artifact
+            .index
+            .metadata
+            .sections
+            .iter()
+            .find(|section| section.tag == 8)
+            .expect("validated metadata has a MIR section");
+        flux_mir::flib::DeferredFunctionSource {
+            bytes: source.bytes.clone(),
+            section_end: artifact.index.metadata_start() + section.bytes.end,
+            functions: &dependency.indices.functions,
+        }
+    });
     let mut bodies = Decoder::with_ids(artifact.section(8)?, requirements.ids);
     super::time("MIR decode and validation", || {
         mir.decode_flib_for_import(
