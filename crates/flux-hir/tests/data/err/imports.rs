@@ -68,6 +68,25 @@ mod cycle_b {
     pub use crate::cycle_a::r;
 }
 
+// Globs of a module see its own private import, not what it replaced.
+mod replaced {
+    pub use crate::a::*;
+    use crate::forwarded::f;
+}
+
+mod forwarded {
+    pub use crate::b::f;
+}
+
+mod reexported {
+    pub use crate::replaced::*;
+}
+
+use a::absent::{};
+use a::f::{};
+use a::{inner::{}, absent::{}};
+use ::self::a::g as global;
+
 mod clash {}
 mod clash {}
 struct Dup;
@@ -88,4 +107,5 @@ fn main() {
     globs::call();
     h();
     Twice::same();
+    reexported::f();
 }

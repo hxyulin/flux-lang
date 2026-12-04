@@ -37,6 +37,58 @@ pub struct LexError {
     pub message: String,
 }
 
+/// What the parser knows about a token besides its kind. The grammar still
+/// sees `IDENT` for a contextual keyword, except where it asks for one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenFlags(u16);
+
+impl TokenFlags {
+    /// The next token follows with no trivia in between, which is how the
+    /// parser tells `>>` from `> >`.
+    pub const JOINT: TokenFlags = TokenFlags(1 << 0);
+    pub(crate) const UNION: TokenFlags = TokenFlags(1 << 1);
+    pub(crate) const DYN: TokenFlags = TokenFlags(1 << 2);
+    pub(crate) const SAFE: TokenFlags = TokenFlags(1 << 3);
+    pub(crate) const DEFAULT: TokenFlags = TokenFlags(1 << 4);
+    pub(crate) const RAW: TokenFlags = TokenFlags(1 << 5);
+    pub(crate) const MACRO_RULES: TokenFlags = TokenFlags(1 << 6);
+    /// A `(` the macro expander wrote around a fragment. It preserves the
+    /// fragment's precedence without being written in the source.
+    pub(crate) const INVISIBLE_PAREN: TokenFlags = TokenFlags(1 << 7);
+    /// An invisible `(` around a type.
+    pub(crate) const TYPE_PAREN: TokenFlags = TokenFlags(1 << 8);
+    /// An invisible `(` around a statement.
+    pub(crate) const STMT_PAREN: TokenFlags = TokenFlags(1 << 9);
+
+    /// Classifies a token by its text: an identifier may be a contextual
+    /// keyword. Raw identifiers (`r#union`) never are.
+    #[inline]
+    pub fn of_text(kind: SyntaxKind, text: &str) -> TokenFlags {
+        if kind != SyntaxKind::IDENT {
+            return TokenFlags::default();
+        }
+        match text {
+            "union" => Self::UNION,
+            "dyn" => Self::DYN,
+            "safe" => Self::SAFE,
+            "default" => Self::DEFAULT,
+            "raw" => Self::RAW,
+            "macro_rules" => Self::MACRO_RULES,
+            _ => TokenFlags::default(),
+        }
+    }
+
+    /// Whether these include all of `other`.
+    pub const fn contains(self, other: TokenFlags) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Both sets of flags.
+    pub const fn with(self, other: TokenFlags) -> TokenFlags {
+        TokenFlags(self.0 | other.0)
+    }
+}
+
 impl<'a> LexedStr<'a> {
     pub fn new(text: &'a str) -> LexedStr<'a> {
         Self::with_edition(text, crate::Edition::E2024)
@@ -53,15 +105,21 @@ impl<'a> LexedStr<'a> {
 
     /// Lexes keywords using the source crate edition.
     pub fn with_edition(text: &'a str, edition: crate::Edition) -> LexedStr<'a> {
-        Self::lex(text, edition, false)
+        Self::lex(text, edition, Origin::Tokens)
     }
 
     /// Lexes a source file, including any shebang or frontmatter at its start.
     pub fn for_source(text: &'a str, edition: crate::Edition) -> LexedStr<'a> {
-        Self::lex(text, edition, true)
+        Self::lex(text, edition, Origin::SourceFile)
     }
 
-    fn lex(text: &'a str, edition: crate::Edition, source_file: bool) -> LexedStr<'a> {
+    /// Lexes a file named by `include!`, which may start with a shebang but
+    /// has no frontmatter: `---` there is three operators.
+    pub fn for_included(text: &'a str, edition: crate::Edition) -> LexedStr<'a> {
+        Self::lex(text, edition, Origin::IncludedFile)
+    }
+
+    fn lex(text: &'a str, edition: crate::Edition, origin: Origin) -> LexedStr<'a> {
         assert!(
             u32::try_from(text.len()).is_ok(),
             "source files are limited to 4 GiB"
@@ -74,6 +132,7 @@ impl<'a> LexedStr<'a> {
             text,
             bytes: text.as_bytes(),
             pos: 0,
+            origin,
             res: LexedStr {
                 text,
                 edition,
@@ -82,7 +141,7 @@ impl<'a> LexedStr<'a> {
                 errors: Vec::new(),
             },
         };
-        if source_file {
+        if origin != Origin::Tokens {
             lexer.source_header();
         }
         while lexer.pos < text.len() {
@@ -134,22 +193,18 @@ impl<'a> LexedStr<'a> {
         &self.text[self.starts[i] as usize..self.starts[i + 1] as usize]
     }
 
-    /// Contextual classification belongs to lexing; the parser receives only
-    /// token kinds and this bit, without consulting source text.
-    pub(crate) fn is_union_keyword(&self, i: usize) -> bool {
-        self.kind(i) == SyntaxKind::IDENT && self.token_text(i) == "union"
-    }
-
-    pub(crate) fn is_dyn_keyword(&self, i: usize) -> bool {
-        self.kind(i) == SyntaxKind::IDENT && self.token_text(i) == "dyn"
-    }
-
-    pub(crate) fn is_safe_keyword(&self, i: usize) -> bool {
-        self.kind(i) == SyntaxKind::IDENT && self.token_text(i) == "safe"
-    }
-
-    pub(crate) fn is_default_keyword(&self, i: usize) -> bool {
-        self.kind(i) == SyntaxKind::IDENT && self.token_text(i) == "default"
+    /// What the parser knows about token `i` besides its kind: it reads
+    /// these flags, never the source text.
+    #[inline]
+    pub fn flags(&self, i: usize) -> TokenFlags {
+        let flags = match self.kinds[i] {
+            IDENT => TokenFlags::of_text(IDENT, self.token_text(i)),
+            _ => TokenFlags::default(),
+        };
+        match self.kinds.get(i + 1) {
+            Some(next) if !next.is_trivia() => flags.with(TokenFlags::JOINT),
+            _ => flags,
+        }
     }
 
     pub fn token_range(&self, i: usize) -> TextRange {
@@ -172,10 +227,22 @@ impl<'a> LexedStr<'a> {
     }
 }
 
+/// Where a text comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    SourceFile,
+    IncludedFile,
+    /// Text written from tokens, as a macro expansion's is. Its tokens were
+    /// read from source files of any edition, so it can hold what a file
+    /// may not.
+    Tokens,
+}
+
 struct Lexer<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    origin: Origin,
     res: LexedStr<'a>,
 }
 
@@ -194,6 +261,10 @@ impl Lexer<'_> {
                 self.pos = start + self.text[start..].lines().next().unwrap_or_default().len();
                 self.push(SHEBANG, start, None);
             }
+        }
+
+        if self.origin == Origin::IncludedFile {
+            return;
         }
 
         let start = self.pos;
@@ -330,7 +401,16 @@ impl Lexer<'_> {
                 // Raw identifier: `r#match`.
                 self.pos += 2;
                 self.ident_continue();
+                let name = &self.text[start + 2..self.pos];
+                if matches!(name, "_" | "crate" | "self" | "super" | "Self") {
+                    error = Some(format!("`{name}` cannot be a raw identifier"));
+                }
                 IDENT
+            }
+            b'#' if matches!(self.byte(1), b'#' | b'"') => {
+                self.pos += 1;
+                error = self.reserved_hash(start);
+                POUND
             }
             b'0'..=b'9' => {
                 self.pos += 1;
@@ -421,10 +501,8 @@ impl Lexer<'_> {
     /// Lexes after `'`: a lifetime (`'a`), a char literal (`'a'`), or an
     /// unterminated char.
     fn quote(&mut self, error: &mut Option<String>) -> SyntaxKind {
-        if matches!(
-            self.res.edition,
-            crate::Edition::E2021 | crate::Edition::E2024
-        ) && self.byte(0) == b'r'
+        if self.reserves_prefixes()
+            && self.byte(0) == b'r'
             && self.byte(1) == b'#'
             && self.char_at(self.pos + 2).is_some_and(is_ident_start)
         {
@@ -445,6 +523,7 @@ impl Lexer<'_> {
                 CHAR
             }
             (Some(c), _) if is_ident_start(c) => {
+                let name = self.pos - 1;
                 self.pos += c.len_utf8();
                 self.ident_continue();
                 // `'ab'` is a char literal of more than one character, as
@@ -453,6 +532,9 @@ impl Lexer<'_> {
                     self.pos += 1;
                     *error = Some("character literal may only contain one codepoint".to_string());
                     return CHAR;
+                }
+                if self.byte(0) == b'#' {
+                    *error = self.reserved_prefix(name);
                 }
                 LIFETIME_IDENT
             }
@@ -557,10 +639,47 @@ impl Lexer<'_> {
             }
             _ => {}
         }
+        if matches!(next, b'"' | b'#' | b'\'') {
+            *error = self.reserved_prefix(start);
+        }
         if ident == "_" {
             return UNDERSCORE;
         }
         SyntaxKind::from_keyword_source(&self.bytes[start..], ident.len()).unwrap_or(IDENT)
+    }
+
+    /// Edition 2021 reserved names and lifetimes that touch a literal or `#`.
+    fn reserves_prefixes(&self) -> bool {
+        matches!(
+            self.res.edition,
+            crate::Edition::E2021 | crate::Edition::E2024
+        )
+    }
+
+    /// The error for the name or lifetime from `start` on, which touches a
+    /// literal or `#`.
+    #[cold]
+    fn reserved_prefix(&self, start: usize) -> Option<String> {
+        let prefix = &self.text[start..self.pos];
+        // A name that touches the literal before it is that one's suffix.
+        let is_suffix = self.res.kinds.last().is_some_and(|kind| kind.is_literal());
+        (self.origin != Origin::Tokens && self.reserves_prefixes() && !is_suffix)
+            .then(|| format!("prefix `{prefix}` is unknown"))
+    }
+
+    /// The error for the `#` at `start`, which touches a `#` or `"`: edition
+    /// 2024 reserved `#"..."#` and `##`.
+    #[cold]
+    fn reserved_hash(&self, start: usize) -> Option<String> {
+        let continues = self.text[..start].ends_with('#');
+        if self.origin == Origin::Tokens || self.res.edition != crate::Edition::E2024 || continues {
+            return None;
+        }
+        let message = match self.text[start..].trim_start_matches('#').starts_with('"') {
+            true => "guarded string literals are reserved",
+            false => "`##` is reserved",
+        };
+        Some(message.to_owned())
     }
 
     /// Lexes a number after its first digit.
@@ -624,6 +743,19 @@ impl Lexer<'_> {
         while matches!(self.byte(0), b'0'..=b'9' | b'_') {
             self.pos += 1;
         }
+    }
+}
+
+/// Whether a comment is a doc comment, and if so whether it is an inner one
+/// (`//!`, `/*!`). `////`, `/***` and `/**/` start ordinary comments.
+pub fn doc_comment(text: &str) -> Option<bool> {
+    match text.as_bytes() {
+        [b'/', b'/' | b'*', b'!', ..] => Some(true),
+        [b'/', b'/', b'/', rest @ ..] => (rest.first() != Some(&b'/')).then_some(false),
+        [b'/', b'*', b'*', rest @ ..] => {
+            (!matches!(rest.first(), Some(b'*' | b'/'))).then_some(false)
+        }
+        _ => None,
     }
 }
 

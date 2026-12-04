@@ -118,7 +118,9 @@ pub fn write_builtin_suite(items: &ItemTree, db: &SourceDb, e: &mut Encoder) -> 
     }
     let previous = e.trusted_builtin_suite;
     e.trusted_builtin_suite = true;
+    e.symbols = Some(Default::default());
     let result = write_records(items, e);
+    e.symbols = None;
     e.trusted_builtin_suite = previous;
     result
 }
@@ -212,7 +214,9 @@ pub fn read_builtin_suite(d: &mut Decoder<'_>) -> Result<(SourceDb, ItemTree), E
     }
     let previous = d.trusted_builtin_suite;
     d.trusted_builtin_suite = true;
+    d.symbols = Some(Vec::new());
     let result = read_records(&counts, &db, d);
+    d.symbols = None;
     d.trusted_builtin_suite = previous;
     let mut items = result?;
     roles(&items)?;

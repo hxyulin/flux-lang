@@ -148,7 +148,11 @@ impl Cx<'_> {
         let TyKind::Opaque(opaque) = alias.args.first()?.kind() else {
             return None;
         };
-        let sig = self.sigs.opaques.get(opaque.function)?.get(opaque.index as usize)?;
+        let sig = self
+            .sigs
+            .opaques
+            .get(opaque.function)?
+            .get(opaque.index as usize)?;
         let args = flux_solve::traits::opaque_args(opaque);
         sig.projections
             .iter()

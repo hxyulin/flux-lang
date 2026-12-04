@@ -504,6 +504,82 @@ source="git+https://example.invalid/offline?rev={commit}#{commit}"
 }
 
 #[test]
+fn explicit_binaries_and_legacy_dependency_keys_follow_cargo() {
+    let f = Fixture::new("cargo-manifest-rules");
+    let manifest = r#"
+[workspace]
+exclude=["tools/x"]
+[package]
+name="app"
+version="0.1.0"
+edition="2021"
+[dependencies]
+dep={path="dep", default_features=false}
+alias={package="alias", path="alias", optional=true}
+[target.'cfg(windows)'.dependencies]
+win={path="win", optional=true}
+[build_dependencies]
+tool={path="tool"}
+[features]
+default=["alias/extra", "win/extra"]
+alias=["dep:alias", "bonus"]
+bonus=[]
+[[bin]]
+name="gated"
+required-features=["alias/extra"]
+"#;
+    f.write("Cargo.toml", manifest);
+    f.write("src/main.rs", "fn main() {}\n");
+    f.write("src/bin/gated.rs", "fn main() {}\n");
+    f.write("build.rs", "fn main() { tool::run() }\n");
+    f.write("tools/x/Cargo.toml", "not a manifest");
+    for name in ["dep", "alias", "win", "tool"] {
+        f.write(
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname=\"{name}\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[features]\ndefault=[\"std\"]\nstd=[]\nextra=[]\n"
+            ),
+        );
+        f.write(&format!("{name}/src/lib.rs"), "pub fn run() {}\n");
+    }
+    let mut lock = "version=4\n[[package]]\nname=\"app\"\nversion=\"0.1.0\"\ndependencies=[\"alias\", \"dep\", \"tool\", \"win\"]\n".to_owned();
+    for name in ["alias", "dep", "tool", "win"] {
+        lock += &format!("[[package]]\nname=\"{name}\"\nversion=\"0.1.0\"\n");
+    }
+    f.write("Cargo.lock", &lock);
+
+    let plan = f.plan(&[]);
+    for (name, root) in [("app", "src/main.rs"), ("gated", "src/bin/gated.rs")] {
+        let binary = unit(&plan, name, "target", "bin");
+        assert!(
+            binary["target"]["root"].as_str().unwrap().ends_with(root),
+            "{binary}"
+        );
+    }
+    let app = unit(&plan, "app", "target", "bin");
+    assert_eq!(names(&app["features"]), ["alias", "bonus", "default"]);
+    let dep = unit(&plan, "dep", "target", "lib");
+    assert!(names(&dep["features"]).is_empty(), "{dep}");
+    let alias = unit(&plan, "alias", "target", "lib");
+    assert_eq!(names(&alias["features"]), ["default", "extra", "std"]);
+    unit(&plan, "tool", "host", "lib");
+
+    // Path dependencies are members, so `-p` can select them.
+    let member = f.plan(&["-p", "dep"]);
+    unit(&member, "dep", "target", "lib");
+
+    f.write(
+        "Cargo.toml",
+        &manifest.replace("edition=\"2021\"", "edition=\"2024\""),
+    );
+    let rejected = f.run(&[]);
+    assert!(!rejected.status.success());
+    f.write("Cargo.toml", &manifest.replace("src/bin/gated", "missing"));
+    std::fs::remove_file(f.0.join("src/bin/gated.rs")).unwrap();
+    assert!(!f.run(&[]).status.success());
+}
+
+#[test]
 fn unsupported_overrides_and_stale_edges_fail() {
     let f = Fixture::new("failures");
     let manifest = r#"

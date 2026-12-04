@@ -1,0 +1,97 @@
+SOURCE_FILE@0..112
+  MACRO_CALL@0..37
+    PATH@0..1
+      PATH_SEGMENT@0..1
+        NAME_REF@0..1
+          IDENT@0..1 "m"
+    BANG@1..2 "!"
+    TOKEN_TREE@2..36
+      L_PAREN@2..3 "("
+      IDENT@3..4 "k"
+      STRING@4..12 "\"prefix\""
+      WHITESPACE@12..13 " "
+      IDENT@13..14 "k"
+      CHAR@14..17 "'p'"
+      WHITESPACE@17..18 " "
+      IDENT@18..19 "k"
+      POUND@19..20 "#"
+      IDENT@20..21 "p"
+      WHITESPACE@21..22 " "
+      MATCH_KW@22..27 "match"
+      STRING@27..35 "\"prefix\""
+      R_PAREN@35..36 ")"
+    SEMICOLON@36..37 ";"
+  WHITESPACE@37..38 "\n"
+  MACRO_CALL@38..47
+    PATH@38..39
+      PATH_SEGMENT@38..39
+        NAME_REF@38..39
+          IDENT@38..39 "m"
+    BANG@39..40 "!"
+    TOKEN_TREE@40..46
+      L_PAREN@40..41 "("
+      LIFETIME_IDENT@41..43 "'a"
+      POUND@43..44 "#"
+      IDENT@44..45 "b"
+      R_PAREN@45..46 ")"
+    SEMICOLON@46..47 ";"
+  WHITESPACE@47..48 "\n"
+  MACRO_CALL@48..86
+    PATH@48..49
+      PATH_SEGMENT@48..49
+        NAME_REF@48..49
+          IDENT@48..49 "m"
+    BANG@49..50 "!"
+    TOKEN_TREE@50..85
+      L_PAREN@50..51 "("
+      IDENT@51..54 "r#_"
+      WHITESPACE@54..55 " "
+      IDENT@55..62 "r#crate"
+      WHITESPACE@62..63 " "
+      IDENT@63..69 "r#self"
+      WHITESPACE@69..70 " "
+      IDENT@70..77 "r#super"
+      WHITESPACE@77..78 " "
+      IDENT@78..84 "r#Self"
+      R_PAREN@84..85 ")"
+    SEMICOLON@85..86 ";"
+  WHITESPACE@86..87 "\n"
+  MACRO_CALL@87..103
+    PATH@87..88
+      PATH_SEGMENT@87..88
+        NAME_REF@87..88
+          IDENT@87..88 "m"
+    BANG@88..89 "!"
+    TOKEN_TREE@89..102
+      L_PAREN@89..90 "("
+      POUND@90..91 "#"
+      STRING@91..100 "\"guarded\""
+      POUND@100..101 "#"
+      R_PAREN@101..102 ")"
+    SEMICOLON@102..103 ";"
+  WHITESPACE@103..104 "\n"
+  MACRO_CALL@104..111
+    PATH@104..105
+      PATH_SEGMENT@104..105
+        NAME_REF@104..105
+          IDENT@104..105 "m"
+    BANG@105..106 "!"
+    TOKEN_TREE@106..110
+      L_PAREN@106..107 "("
+      POUND@107..108 "#"
+      POUND@108..109 "#"
+      R_PAREN@109..110 ")"
+    SEMICOLON@110..111 ";"
+  WHITESPACE@111..112 "\n"
+error 3..4: prefix `k` is unknown
+error 13..14: prefix `k` is unknown
+error 18..19: prefix `k` is unknown
+error 22..27: prefix `match` is unknown
+error 41..43: prefix `'a` is unknown
+error 51..54: `_` cannot be a raw identifier
+error 55..62: `crate` cannot be a raw identifier
+error 63..69: `self` cannot be a raw identifier
+error 70..77: `super` cannot be a raw identifier
+error 78..84: `Self` cannot be a raw identifier
+error 90..91: guarded string literals are reserved
+error 107..108: `##` is reserved

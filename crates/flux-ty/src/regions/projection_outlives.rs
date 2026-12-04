@@ -11,6 +11,7 @@ struct Cache {
     sigs: *const Signatures,
     rows: rustc_hash::FxHashMap<Ty, ProjectionRows>,
     entries: usize,
+    trait_bounds: rustc_hash::FxHashMap<flux_hir::TraitId, Option<Rc<TraitBoundRegions>>>,
 }
 
 impl Cache {
@@ -23,7 +24,7 @@ thread_local! {
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
 }
 
-/// Reuses completed walks while the item tree and signatures are immutable.
+/// Reuses completed walks and traits' bound rows while the item tree and signatures are immutable.
 pub fn with_projection_outlives_cache<T>(
     items: &ItemTree,
     sigs: &Signatures,
@@ -35,6 +36,7 @@ pub fn with_projection_outlives_cache<T>(
             sigs,
             rows: Default::default(),
             entries: 0,
+            trait_bounds: Default::default(),
         })
     });
     let _restore = RestoreCache(previous);
@@ -47,6 +49,29 @@ impl Drop for RestoreCache {
     fn drop(&mut self) {
         CACHE.with_borrow_mut(|cache| *cache = self.0.take());
     }
+}
+
+/// What `compute` returns for the trait `id`, once per cache.
+pub(super) fn cached_trait_bounds(
+    items: &ItemTree,
+    sigs: &Signatures,
+    id: flux_hir::TraitId,
+    compute: impl FnOnce() -> Option<TraitBoundRegions>,
+) -> Option<Rc<TraitBoundRegions>> {
+    let cached = CACHE.with_borrow(|cache| {
+        let cache = cache.as_ref().filter(|cache| cache.matches(items, sigs))?;
+        cache.trait_bounds.get(&id).cloned()
+    });
+    if let Some(cached) = cached {
+        return cached;
+    }
+    let bounds = compute().map(Rc::new);
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(cache) = cache.as_mut().filter(|cache| cache.matches(items, sigs)) {
+            cache.trait_bounds.insert(id, bounds.clone());
+        }
+    });
+    bounds
 }
 
 /// Recover reference-implied projection requirements without changing storage.
@@ -112,7 +137,6 @@ struct ProjectionWalk<'a> {
     items: &'a ItemTree,
     sigs: &'a Signatures,
     active: Vec<flux_hir::StructId>,
-    projected: rustc_hash::FxHashMap<flux_hir::StructId, bool>,
     visited: rustc_hash::FxHashSet<(Occurrence, Vec<flux_hir::StructId>)>,
     complete: rustc_hash::FxHashSet<Occurrence>,
     out: Vec<ProjectionOutlives>,
@@ -130,7 +154,6 @@ impl<'a> ProjectionWalk<'a> {
             items,
             sigs,
             active: Vec::new(),
-            projected: Default::default(),
             visited: Default::default(),
             complete: Default::default(),
             out: Vec::new(),
@@ -195,49 +218,25 @@ impl<'a> ProjectionWalk<'a> {
                         self.out.push(requirement);
                     }
                 }
-                let mut at = alias.owner_lifetimes as usize;
-                for &arg in alias.args {
-                    let end = at.checked_add(slots(items, arg))?;
-                    blocked = blocked.min(self.visit(arg, row.get(at..end)?, &[])?);
-                    at = end;
-                }
-                at += alias.family_lifetimes as usize;
-                for &arg in alias.family_args {
-                    let end = at.checked_add(slots(items, arg))?;
-                    blocked = blocked.min(self.visit(arg, row.get(at..end)?, &[])?);
-                    at = end;
-                }
-                if at != row.len() {
-                    return None;
+                for (arg, row) in split_row(items, ty, row)?.1 {
+                    blocked = blocked.min(self.visit(arg, row, &[])?);
                 }
             }
             return Some(blocked);
         }
-        let (children, mut at): (Vec<Ty>, usize) = match ty.kind() {
-            TyKind::Adt(adt, args) => (
-                args.to_vec(),
-                items.structs[adt.strukt].generics.lifetimes.len(),
-            ),
-            TyKind::Dynamic(object) => (
-                object_region_types(items, object).collect(),
-                object_own_slots(items, object),
-            ),
-            TyKind::Closure(_, args) => (vec![ClosureArgs::split(args).upvars], 0),
-            TyKind::FnPtr(_) | TyKind::FnDef(_) => return Some(blocked),
-            TyKind::Array(inner, _) => (vec![inner], 0),
-            _ => (ty.children().collect(), 0),
-        };
-        for child in children {
-            let end = at.checked_add(slots(items, child))?;
-            blocked = blocked.min(self.visit(child, row.get(at..end)?, bounds)?);
-            at = end;
+        if matches!(ty.kind(), TyKind::FnPtr(_) | TyKind::FnDef(_)) {
+            return Some(blocked);
+        }
+        let (_, children) = split_row(items, ty, row)?;
+        for &(child, row) in &children {
+            blocked = blocked.min(self.visit(child, row, bounds)?);
         }
         // Nominal fields can store a projection absent from the type arguments.
         // Reconstruct each field's original row before substituting its types.
         let TyKind::Adt(adt, args) = ty.kind() else {
             return Some(blocked);
         };
-        let expands_fields = self.has_projected_fields(adt.strukt, ty);
+        let expands_fields = structs_with_projections(self.sigs).contains(&adt.strukt);
         let Some(metadata) = sigs.regions.structs.get(adt.strukt) else {
             return (!expands_fields).then_some(blocked);
         };
@@ -248,13 +247,7 @@ impl<'a> ProjectionWalk<'a> {
         if !expands_fields && !has_bounds {
             return Some(blocked);
         }
-        let mut at = metadata.lifetimes as usize;
-        let mut arguments = Vec::new();
-        for &arg in args {
-            let end = at.checked_add(slots(items, arg))?;
-            arguments.push(row.get(at..end)?.to_vec());
-            at = end;
-        }
+        let arguments: Vec<_> = children.iter().map(|(_, row)| row.to_vec()).collect();
         // A nominal requirement can name a projection of a type parameter,
         // for example `M::Data: 'static`. Its erased template may have no
         // slots, while its substituted owner has lifetime arguments.
@@ -332,20 +325,6 @@ impl<'a> ProjectionWalk<'a> {
         }
         self.active.pop();
         Some(blocked)
-    }
-
-    fn has_projected_fields(&mut self, id: flux_hir::StructId, ty: Ty) -> bool {
-        if let Some(&projected) = self.projected.get(&id) {
-            return projected;
-        }
-        // The graph follows declaration fields. Arguments are visited
-        // separately and do not change whether this declaration expands.
-        let projected = outlives_structs_with_projections(self.sigs, ty);
-        let found = projected.contains(&id);
-        self.projected
-            .extend(projected.into_iter().map(|id| (id, true)));
-        self.projected.insert(id, found);
-        found
     }
 }
 

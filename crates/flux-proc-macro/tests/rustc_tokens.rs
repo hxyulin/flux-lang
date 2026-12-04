@@ -1,5 +1,5 @@
 //! Compare token parsing with the compiler-provided proc_macro API.
-use flux_proc_macro::{TokenStream, TokenTree};
+use flux_proc_macro::{Literal, TokenStream, TokenTree};
 use std::fmt::Write;
 use std::process::{Command, Output};
 
@@ -75,6 +75,39 @@ fn parsed_token_shapes_match_rustc() {
         "fn café() {}",
         "각",
         "(a [b] {c})",
+        "a|//c\n|b",
+        "-/*c*/>",
+        "&/**/&",
+        "+/ /",
+        "&'a T",
+        "&&'a",
+        "<'a>",
+        "+'x'",
+        "//! inner\n/*! inner */",
+        "/// it's \"é\" \\ \t\u{301}\n/**/ /***/ /****/ //// x",
+        "/// line\r\n/** a\r\nb */x",
+        "// a\rb\n/* a\rb */x\ry",
+        "\"a\r\nb\" r\"a\r\nb\" \"a\\\r\n  b\"",
+        "\u{FEFF}a",
+        "\u{FEFF}#!/bin/sh\na",
+        "#!/bin/sh\r\na",
+        "#!",
+        "#![attr]",
+        "#! // c\n [attr]",
+        "\u{FEFF}1",
+        " 1",
+        "1 ",
+        "1/**/",
+        "1\r\n",
+        "\"a\r\nb\"",
+        "-1",
+        "- 1",
+        "-/**/1.5",
+        "-1.5",
+        "--1",
+        "+1",
+        "-'a'",
+        "r#\"a\"#",
     ];
     let fixture =
         Fixture(std::env::temp_dir().join(format!("flux-token-oracle-{}", std::process::id())));
@@ -101,11 +134,16 @@ fn shape(stream: TokenStream) -> String {
     }} output
 }
 #[proc_macro]
-pub fn probe(input:TokenStream)->TokenStream {
-    let text=input.to_string();
-    let source=text.strip_prefix("r######\"").unwrap().strip_suffix("\"######").unwrap();
-    let result=source.parse::<TokenStream>().map(shape).unwrap_or_else(|_|"ERROR".to_owned());
-    TokenTree::Literal(Literal::string(&result)).into()
+pub fn probe(_:TokenStream)->TokenStream {
+    let cases=std::fs::read_to_string("cases").unwrap();
+    let mut results=String::new();
+    for source in cases.split('\0') {
+        results.push_str(&source.parse::<TokenStream>().map(shape).unwrap_or_else(|_|"ERROR".to_owned()));
+        results.push('\0');
+        results.push_str(&source.parse::<Literal>().map_or("ERROR".to_owned(),|literal|literal.to_string()));
+        results.push('\0');
+    }
+    TokenTree::Literal(Literal::string(&results)).into()
 }
 "########,
     )
@@ -124,16 +162,12 @@ pub fn probe(input:TokenStream)->TokenStream {
             .output()
             .unwrap(),
     );
-    let mut main = String::from("fn main() {\n");
-    for source in cases {
-        writeln!(
-            main,
-            "println!(\"{{}}\",probe::probe!(r######\"{source}\"######));"
-        )
-        .unwrap();
-    }
-    main.push_str("}\n");
-    std::fs::write(fixture.0.join("main.rs"), main).unwrap();
+    std::fs::write(fixture.0.join("cases"), cases.join("\0")).unwrap();
+    std::fs::write(
+        fixture.0.join("main.rs"),
+        "fn main() { print!(\"{}\", probe::probe!()); }",
+    )
+    .unwrap();
     let executable = fixture.0.join("reference");
     checked(
         Command::new(&rustc)
@@ -148,15 +182,22 @@ pub fn probe(input:TokenStream)->TokenStream {
     let output = checked(Command::new(executable).output().unwrap());
     let output = String::from_utf8(output.stdout).unwrap();
     let mut failures = Vec::new();
-    for (source, expected) in cases.into_iter().zip(output.lines()) {
-        let actual = source
+    let mut expected = output.split('\0');
+    for source in cases {
+        let tokens = source
             .parse::<TokenStream>()
             .map(shape)
             .unwrap_or_else(|_| "ERROR".to_owned());
-        if actual != expected {
-            failures.push(format!(
-                "{source:?}:\nexpected {expected:?}\nactual   {actual:?}"
-            ));
+        let literal = source
+            .parse::<Literal>()
+            .map_or("ERROR".to_owned(), |literal| literal.to_string());
+        for actual in [tokens, literal] {
+            let expected = expected.next().unwrap();
+            if actual != expected {
+                failures.push(format!(
+                    "{source:?}:\nexpected {expected:?}\nactual   {actual:?}"
+                ));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -249,4 +290,19 @@ fn spellings() -> String {
         .unwrap();
     }
     assert_eq!(actual.as_bytes(), expected);
+}
+
+/// rustc reports these as errors, so the comparison above cannot hold them.
+#[test]
+fn bare_carriage_returns_are_rejected() {
+    for source in [
+        "\"a\rb\"",
+        "r\"a\rb\"",
+        "b\"a\rb\"",
+        "'\r'",
+        "/// a\rb",
+        "/** a\rb */",
+    ] {
+        assert!(source.parse::<TokenStream>().is_err(), "{source:?}");
+    }
 }

@@ -2,6 +2,7 @@
 
 mod closure;
 mod coerce;
+mod finish;
 mod solve;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -67,8 +68,8 @@ pub struct InferenceResult {
     /// The dereferences among an expression's that call
     /// `Deref::deref` or `DerefMut::deref_mut` rather than going through
     /// a reference: of a `Field` or `Index` expression's base (counted in
-    /// `field_derefs`), a `MethodCall`'s receiver (in its [`Method`] or
-    /// `builtin_methods`), or the operand of `*`, itself one.
+    /// `field_derefs`), a `MethodCall`'s receiver (in its [`Method`]),
+    /// or the operand of `*`, itself one.
     pub overloaded_derefs: ArenaMap<Expr, Vec<OverloadedDeref>>,
     /// The same for the dereferences of a deref coercion
     /// (`deref_coercions`): `&w` where a `&W::Target` is expected.
@@ -129,9 +130,6 @@ pub struct InferenceResult {
     /// reborrow in `reborrows` if there is one: rustc's unsizing
     /// coercion.
     pub unsizes: ArenaMap<Expr, Ty>,
-    /// The built-in methods of arrays and slices called, with how many
-    /// references the receiver is dereferenced through first.
-    pub builtin_methods: ArenaMap<Expr, (BuiltinMethod, u32)>,
     /// The constants array lengths in the body name whose values were
     /// not known: the body is inferred again once they are.
     pub missing_lens: Vec<ConstId>,
@@ -165,16 +163,6 @@ pub struct OverloadedDeref {
     pub mutability: Mutability,
     pub ty: Ty,
     pub target: Ty,
-}
-
-/// A method of arrays and slices built into the compiler, until `core`
-/// can define it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BuiltinMethod {
-    /// `len`
-    Len,
-    /// `is_empty`
-    IsEmpty,
 }
 
 /// How a binding binds what it matches, unless it says otherwise: by
@@ -217,7 +205,7 @@ pub fn infer_body(
         consts: crate::generic_consts(items, data.loc.module, data.owner, &data.generics),
         is_unsafe: data.is_unsafe,
         // `core`'s panics abort, which constant evaluation does not run.
-        const_context: (data.is_const && !data.do_not_const_check).then_some("constant functions"),
+        const_context: (data.is_const && !data.do_not_const_check).then_some(ConstContext::Fn),
         ret: sig.ret,
         param_env: elaborate(sigs, &predicates_of(items, sigs, function)),
         unsized_params: flux_solve::unsized_params(items, data.owner, &data.generics),
@@ -272,9 +260,9 @@ pub fn infer_const(
         consts: crate::generic_consts(items, data.loc.module, data.owner, &Generics::default()),
         is_unsafe: false,
         const_context: Some(if data.is_static.is_some() {
-            "statics"
+            ConstContext::Static
         } else {
-            "constants"
+            ConstContext::Const
         }),
         ret,
         param_env: elaborate(
@@ -385,6 +373,24 @@ fn check_field_const_dependencies(
     }
 }
 
+/// Code evaluated at compile time, which may call only `const fn`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstContext {
+    Const,
+    Static,
+    Fn,
+}
+
+impl std::fmt::Display for ConstContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ConstContext::Const => "constants",
+            ConstContext::Static => "statics",
+            ConstContext::Fn => "constant functions",
+        })
+    }
+}
+
 /// What a body belongs to, as far as inference cares.
 struct Owner {
     /// The function whose body it is; `None` for a constant's.
@@ -397,9 +403,8 @@ struct Owner {
     /// The types of those that are const parameters.
     consts: Vec<Option<Ty>>,
     is_unsafe: bool,
-    /// "constants" or "constant functions", where only `const fn`s may be
-    /// called.
-    const_context: Option<&'static str>,
+    /// Where only `const fn`s may be called.
+    const_context: Option<ConstContext>,
     ret: Ty,
     /// The bounds in scope, with the supertraits they imply.
     param_env: Vec<Predicate>,
@@ -438,6 +443,8 @@ impl<'a> Ctx<'a> {
             undo: Vec::new(),
             undo_floor: None,
             obligation_scratch: Vec::new(),
+            stalled: solve::Stalled::default(),
+            self_namespace: Default::default(),
             projection_scratch: Vec::new(),
             expr_types: ArenaMap::new(),
             never_coercions: ArenaMap::new(),
@@ -497,7 +504,6 @@ impl<'a> Ctx<'a> {
             try_outputs: Vec::new(),
             diverging_match_outputs: Vec::new(),
             unsizes: ArenaMap::new(),
-            builtin_methods: ArenaMap::new(),
             lens: crate::ArrayLens::new(&sigs.array_lens, &sigs.arg_tys),
             closures: Vec::new(),
             closure_calls: Vec::new(),
@@ -508,6 +514,8 @@ impl<'a> Ctx<'a> {
             async_once_only: FxHashSet::default(),
             closure_infos: Default::default(),
             closure_locals: Vec::new(),
+            plain_let: false,
+            diverges: false,
             unit_matches: FxHashSet::default(),
             coerced_tuples: FxHashSet::default(),
             reified_closures: Vec::new(),
@@ -526,13 +534,12 @@ pub fn c_str_ref() -> Ty {
     Ty::new(TyKind::Ref(Mutability::Not, Ty::new(TyKind::CStr)))
 }
 
-/// What `CStr::as_ptr` returns: `*const c_char`, which is `*const i8` on
-/// both targets flux supports.
-pub fn c_char_ptr() -> Ty {
-    Ty::raw_ptr(Mutability::Not, Ty::int(IntTy::I8))
-}
+/// The methods with the name probed that types have through traits.
+type TraitMethods = FxHashMap<Ty, Vec<(FunctionId, Option<crate::TraitRef>)>>;
 
-#[derive(Debug, Clone, Copy)]
+type SelfNamespace = (Vec<Predicate>, Vec<(crate::TraitRef, Symbol, Ty)>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VarValue {
     Unknown {
         /// Created for an unsuffixed integer literal: unifies only with
@@ -612,7 +619,7 @@ enum Deferred {
         args: &'static [Ty],
         call: TextRange,
         whole: TextRange,
-        context: &'static str,
+        context: ConstContext,
     },
     /// A path to a constant in a pattern, `N` (not `in_range`) or an end
     /// of `A..=B`.
@@ -653,11 +660,11 @@ struct Ctx<'a> {
     /// The function whose body this is, whose closures' types name it.
     owner_fn: Option<FunctionId>,
     closure_owner: crate::ClosureOwner,
-    /// In a constant or `const fn`: what to call it in E0015.
-    const_context: Option<&'static str>,
+    /// In a constant, static or `const fn`.
+    const_context: Option<ConstContext>,
     // Const rules apply at the operator's expression, including inline consts
     // and runtime closure bodies nested inside a constant.
-    const_operators: ArenaMap<Expr, &'static str>,
+    const_operators: ArenaMap<Expr, ConstContext>,
     body: &'a Body,
     source_map: &'a BodySourceMap,
     /// Each variable's value and where it was created.
@@ -669,6 +676,10 @@ struct Ctx<'a> {
     undo: Vec<(u32, VarValue)>,
     /// How many variables there were when the innermost probe started.
     undo_floor: Option<usize>,
+    stalled: solve::Stalled,
+    /// The supertraits of the `impl` the body is in and the associated types
+    /// `Self` has through them, once a type written in the body needs them.
+    self_namespace: std::cell::OnceCell<SelfNamespace>,
     /// Reusable buffers owned by solver passes.
     obligation_scratch: Vec<Obligation>,
     projection_scratch: Vec<solve::PendingProjection>,
@@ -761,7 +772,6 @@ struct Ctx<'a> {
     try_outputs: Vec<Ty>,
     diverging_match_outputs: Vec<Ty>,
     unsizes: ArenaMap<Expr, Ty>,
-    builtin_methods: ArenaMap<Expr, (BuiltinMethod, u32)>,
     /// The values of the constants array lengths name.
     lens: crate::ArrayLens<'a>,
     /// The closures inferred, whose captures are found once the body is.
@@ -784,6 +794,11 @@ struct Ctx<'a> {
     closure_infos: rustc_hash::FxHashMap<ExprId, ClosureInfo>,
     /// The bindings of the closures being inferred, innermost last.
     closure_locals: Vec<FxHashSet<BindingId>>,
+    /// Whether the pattern checked is that of a `let` without `else`.
+    plain_let: bool,
+    /// Whether the expression being inferred has evaluated something that
+    /// never finishes (rustc's `FnCtxt::diverges`).
+    diverges: bool,
     /// The `match`es of `for` loops, whose arms must be `()`.
     unit_matches: FxHashSet<ExprId>,
     /// Tuple expressions whose elements were coerced to the elements of
@@ -839,24 +854,25 @@ impl Ctx<'_> {
         });
     }
 
-    fn overflowing_literal(&mut self, expr: ExprId, range: TextRange, message: String) {
-        let level =
-            self.source_map
-                .lint_node(expr)
-                .map_or(flux_hir::LintLevel::Deny, |(file, node)| {
-                    self.items
-                        .lint_level(self.module, file, node, "overflowing_literals")
-                });
+    /// Reports `message` at `range`, for `expr`, at the level of lint
+    /// `name` there.
+    fn lint(&mut self, expr: ExprId, name: &'static str, range: TextRange, message: String) {
+        let site = self.source_map.lint_node(expr).or_else(|| {
+            let file = match self.closure_owner {
+                crate::ClosureOwner::Function(f) => self.items.functions[f].loc.file,
+                crate::ClosureOwner::Const(c) => self.items.consts[c].loc.file,
+            };
+            self.items.lint_node_at(file, self.range(expr))
+        });
+        let level = site.map_or(flux_hir::LintLevel::Deny, |(file, node)| {
+            self.items.lint_level(self.module, file, node, name)
+        });
         match level {
             flux_hir::LintLevel::Allow => {}
             flux_hir::LintLevel::Expect => {
-                if let Some((file, node)) = self.source_map.lint_node(expr) {
-                    self.items.fulfill_lint_expectation(
-                        self.module,
-                        file,
-                        node,
-                        "overflowing_literals",
-                    );
+                if let Some((file, node)) = site {
+                    self.items
+                        .fulfill_lint_expectation(self.module, file, node, name);
                 }
             }
             flux_hir::LintLevel::Warn => self.warnings.push(Diagnostic::new(range, message)),
@@ -881,11 +897,20 @@ impl Ctx<'_> {
 
     /// Gives `var` value `value`, for an open probe to undo.
     fn set_var(&mut self, var: InferVar, value: VarValue) {
-        let slot = &mut self.vars[var.0 as usize].0;
-        if self.undo_floor.is_some_and(|floor| (var.0 as usize) < floor) {
-            self.undo.push((var.0, *slot));
+        let old = std::mem::replace(&mut self.vars[var.0 as usize].0, value);
+        match self.undo_floor {
+            Some(floor) if (var.0 as usize) < floor => self.undo.push((var.0, old)),
+            Some(_) => {}
+            None => match (old, value) {
+                (VarValue::Unknown { .. }, VarValue::Link(root))
+                    if self.vars[root.0 as usize].0 == old =>
+                {
+                    self.stalled.rename(var, root)
+                }
+                (VarValue::Unknown { .. }, _) if old != value => self.stalled.wake(var),
+                _ => {}
+            },
         }
-        *slot = value;
     }
 
     fn float_var(&self, var: InferVar) -> bool {
@@ -925,6 +950,15 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether `var`, unresolved, may be any type: it is not a numeric
+    /// literal's.
+    fn general_var(&self, var: InferVar) -> bool {
+        !self.unknown(var).0 && !self.float_var(var)
+    }
+
+    /// Whether `var`, unresolved, is an integer literal's and whether it
+    /// is the type of a diverging expression. [`Self::general_var`] says
+    /// whether nothing constrains it.
     fn unknown(&self, var: InferVar) -> (bool, bool) {
         match self.vars[var.0 as usize].0 {
             VarValue::Unknown { int, diverging, .. } => (int, diverging),
@@ -940,6 +974,7 @@ impl Ctx<'_> {
         let root = self.root(var);
         match self.vars[root.0 as usize].0 {
             VarValue::Known(ty) => self.shallow(ty),
+            _ if root == var => ty,
             _ => Ty::infer(root),
         }
     }
@@ -948,6 +983,7 @@ impl Ctx<'_> {
     fn known(&mut self, ty: Ty) -> Ty {
         #[cfg(test)]
         solve::tests::resolution_step();
+        let given = ty;
         let ty = self.shallow(ty);
         if !ty.has_infer() {
             return ty;
@@ -986,7 +1022,18 @@ impl Ctx<'_> {
             }
             return self.finish_inferred_item_pointer(sig, &defs, &args);
         }
-        ty.map_children(|t| self.known(t))
+        let known = ty.map_children(|t| self.known(t));
+        // Kept, so that the next use does not resolve it again. Pointers
+        // whose signature is being inferred are told by identity.
+        if known != ty
+            && let TyKind::Infer(var) = given.kind()
+            && self.inferred_closure_pointers.is_empty()
+            && self.inferred_item_pointers.is_empty()
+        {
+            let root = self.root(var);
+            self.set_var(root, VarValue::Known(known));
+        }
+        known
     }
 
     /// Whether `ty` contains variable `var`.
@@ -997,6 +1044,23 @@ impl Ctx<'_> {
             _ if !ty.has_infer() => false,
             _ => ty.children().any(|t| self.occurs(var, t)),
         }
+    }
+
+    /// Takes the generic parameters whose names the block `module` declares
+    /// or imports out of scope, and returns them with their positions.
+    fn hide_generics(&mut self, module: flux_hir::ModuleId) -> Vec<(usize, Symbol)> {
+        let scope = &self.items.def_map.scopes[module.index()];
+        let mut hidden = Vec::new();
+        for (index, name) in self.generics.iter_mut().enumerate() {
+            let names = match self.const_params.get(index) {
+                Some(Some(_)) => &scope.values,
+                _ => &scope.types,
+            };
+            if names.contains_key(name) {
+                hidden.push((index, std::mem::replace(name, flux_intern::kw::Empty)));
+            }
+        }
+        hidden
     }
 
     /// Makes the opaque types of `function`, whose body this is,
@@ -1048,30 +1112,12 @@ impl Ctx<'_> {
         })
     }
 
-    /// Once the body is inferred, the hidden types of its opaque types;
-    /// one nothing decided is a cycle (E0720).
+    /// Once the body is inferred, the hidden types of its opaque types.
     fn hidden_types(&mut self, reported: &mut FxHashSet<InferVar>) -> Vec<Ty> {
-        let Some(function) = self.owner_fn else {
-            return Vec::new();
-        };
-        let items = self.items;
         let vars = self.own_opaques.clone();
-        let mut out = Vec::new();
-        for (decl, var) in items.functions[function].opaques.iter().zip(vars) {
-            let shallow = self.shallow(var);
-            if let TyKind::Infer(v) = shallow.kind()
-                && !self.unknown(v).0
-            {
-                if !self.tainted && self.diagnostics.is_empty() {
-                    self.error(decl.range, "cannot resolve opaque type");
-                }
-                reported.insert(self.root(v));
-                out.push(Ty::ERROR);
-                continue;
-            }
-            out.push(self.resolve(var, reported));
-        }
-        out
+        vars.into_iter()
+            .map(|var| self.resolve(var, reported))
+            .collect()
     }
 
     fn unify(&mut self, a: Ty, b: Ty) -> bool {
@@ -1087,7 +1133,6 @@ impl Ctx<'_> {
                 if (xi || yi) && (xf || yf) {
                     return false;
                 }
-                self.set_var(x, VarValue::Link(y));
                 self.set_var(
                     y,
                     VarValue::Unknown {
@@ -1096,6 +1141,7 @@ impl Ctx<'_> {
                         diverging: xd || yd,
                     },
                 );
+                self.set_var(x, VarValue::Link(y));
                 true
             }
             (TyKind::Infer(var), _) => self.bind_var(var, b),
@@ -1248,8 +1294,9 @@ impl Ctx<'_> {
     }
 
     /// Unifies `ty`, the type of expression `expr` before its parts are
-    /// inferred, with the type its context wants, if they can be.
-    fn meet_expectation(&mut self, expr: ExprId, ty: Ty) {
+    /// inferred, with the type its context wants, if they can be. `inputs`
+    /// are the parameters of the function `expr` calls, if it is a call.
+    fn meet_expectation(&mut self, expr: ExprId, ty: Ty, inputs: &[Ty]) {
         // Divergence is a coercion, not equality with an unconstrained result.
         if self.shallow(ty) == Ty::NEVER {
             return;
@@ -1288,120 +1335,78 @@ impl Ctx<'_> {
         {
             return;
         }
-        // A Box, Arc, Rc or NonNull, possibly pinned, of an unsized type is wanted: its constructor still
-        // makes a sized owner, coerced after, as rustc only hints
-        // its arguments with what is wanted.
-        if let Some(&expected) = self.expected.get(expr)
-            && let Some((e, t)) = self.pinned_pointees(expected, ty).or_else(|| {
-                flux_solve::box_pointee(self.shallow(expected))
-                    .zip(flux_solve::box_pointee(self.shallow(ty)))
-                    .or_else(|| {
-                        crate::shared_pointees(self.items, self.shallow(expected), self.shallow(ty))
-                    })
-                    .or_else(|| {
-                        crate::nonnull_pointee(self.items, self.shallow(expected))
-                            .zip(crate::nonnull_pointee(self.items, self.shallow(ty)))
-                    })
-            })
-            && self.sigs.is_unsized(self.shallow(e))
+        let Some(&expected) = self.expected.get(expr) else {
+            return;
+        };
+        // An unsized place is wanted of a value: it coerces once it is
+        // known, as rustc's `rvalue_hint` has it.
+        if self.sigs.is_unsized(self.shallow(expected)) || !self.can_unify(ty, expected) {
+            return;
+        }
+        // A Box, Arc, Rc or NonNull, possibly pinned, of an unsized type is
+        // wanted: `From::from`, whose parameter does not name the pointee,
+        // still makes a sized owner, coerced after.
+        let (wanted, made) = (self.shallow(expected), self.shallow(ty));
+        if let Some((e, t)) = self.pinned_pointees(wanted, made).or_else(|| {
+            flux_solve::box_pointee(wanted)
+                .zip(flux_solve::box_pointee(made))
+                .or_else(|| crate::shared_pointees(self.items, wanted, made))
+                .or_else(|| {
+                    crate::nonnull_pointee(self.items, wanted)
+                        .zip(crate::nonnull_pointee(self.items, made))
+                })
+        }) && self.sigs.is_unsized(self.shallow(e))
             && !self.sigs.is_unsized(self.shallow(t))
         {
             return;
         }
-        // A borrow may unsize a freshly constructed struct after its fields
-        // have been inferred. Do not turn the constructor's generic payload
-        // into an unsized value before inferring its arguments.
-        if let Some(&expected) = self.expected.get(expr)
-            && let (TyKind::Adt(a, _), TyKind::Adt(b, _)) =
-                (self.shallow(expected).kind(), self.shallow(ty).kind())
-            && a == b
-            && self.sigs.is_unsized(self.shallow(expected))
-            && !self.sigs.is_unsized(self.shallow(ty))
+        // What is wanted is only a hint for the arguments, which rustc
+        // ignores if it makes their parameters ill-formed.
+        if inputs.iter().any(|input| input.has_infer())
+            && !self.probe(|cx| {
+                cx.unify(ty, expected) && inputs.iter().all(|&t| cx.well_formed_input(t))
+            })
         {
             return;
         }
-        if let Some(&expected) = self.expected.get(expr)
-            && self.can_unify(ty, expected)
-        {
-            self.unify(ty, expected);
+        self.unify(ty, expected);
+    }
+
+    /// Whether parameter type `ty`, some of whose variables an expected
+    /// result bound, is sized and meets the bounds of the types it names.
+    /// The variables' own types are well-formed. Call it in a probe.
+    fn well_formed_input(&mut self, ty: Ty) -> bool {
+        !self.is_unsized(ty) && self.well_formed_around_vars(ty)
+    }
+
+    fn well_formed_around_vars(&mut self, ty: Ty) -> bool {
+        if !ty.has_infer() {
+            return true;
+        }
+        match ty.kind() {
+            TyKind::Ref(_, t) | TyKind::RawPtr(_, t) => self.well_formed_around_vars(t),
+            TyKind::Array(t, _) | TyKind::Slice(t) => self.well_formed_input(t),
+            TyKind::Tuple(elements) => elements.iter().all(|&t| self.well_formed_input(t)),
+            TyKind::Adt(adt, args) => {
+                let (items, sigs) = (self.items, self.sigs);
+                let params = &items.structs[adt.strukt].generics.params;
+                args.iter().enumerate().all(|(i, &arg)| {
+                    (params.get(i).is_none_or(|p| p.maybe_unsized) || !self.is_unsized(arg))
+                        && self.well_formed_around_vars(arg)
+                }) && (sigs.struct_predicates.get(adt.strukt).into_iter().flatten()).all(|p| {
+                    self.probe(|cx| {
+                        let p = cx.normalize_predicate(p.subst(args), TextRange::default());
+                        cx.may_hold(p.self_ty, p.trait_ref.trait_, Some(p.trait_ref.args), 0)
+                    })
+                })
+            }
+            _ => true,
         }
     }
 
     /// Whether `a` and `b` would unify, without unifying them.
     fn can_unify(&mut self, a: Ty, b: Ty) -> bool {
-        let (a, b) = (self.shallow(a), self.shallow(b));
-        if a == b {
-            return true;
-        }
-        match (a.kind(), b.kind()) {
-            (TyKind::Error, _) | (_, TyKind::Error) => true,
-            (TyKind::Infer(a), TyKind::Infer(b)) => {
-                !(self.unknown(a).0 && self.float_var(b) || self.float_var(a) && self.unknown(b).0)
-            }
-            (TyKind::Infer(var), _) => self.accepts_var(var, b),
-            (_, TyKind::Infer(var)) => self.accepts_var(var, a),
-            (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y))
-            | (TyKind::Ref(m, x), TyKind::Ref(n, y)) => m == n && self.can_unify(x, y),
-            (TyKind::Array(x, m), TyKind::Array(y, n)) => {
-                self.can_unify(m, n) && self.can_unify(x, y)
-            }
-            (TyKind::Slice(x), TyKind::Slice(y)) => self.can_unify(x, y),
-            (TyKind::Tuple(xs), TyKind::Tuple(ys)) => {
-                xs.len() == ys.len() && xs.iter().zip(ys).all(|(&x, &y)| self.can_unify(x, y))
-            }
-            (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => {
-                a == b && xs.iter().zip(ys).all(|(&x, &y)| self.can_unify(x, y))
-            }
-            (TyKind::Closure(a, xs), TyKind::Closure(b, ys)) => {
-                a == b && xs.iter().zip(ys).all(|(&x, &y)| self.can_unify(x, y))
-            }
-            (TyKind::Alias(a), TyKind::Alias(b)) => {
-                a.trait_ == b.trait_
-                    && a.name == b.name
-                    && a.owner_lifetimes == b.owner_lifetimes
-                    && a.family_lifetimes == b.family_lifetimes
-                    && a.args.len() == b.args.len()
-                    && a.family_args.len() == b.family_args.len()
-                    && a.args
-                        .iter()
-                        .chain(a.family_args)
-                        .zip(b.args.iter().chain(b.family_args))
-                        .all(|(&x, &y)| self.can_unify(x, y))
-            }
-            (TyKind::Opaque(a), TyKind::Opaque(b)) => {
-                (a.function, a.index) == (b.function, b.index)
-                    && a.args
-                        .iter()
-                        .zip(b.args)
-                        .all(|(&x, &y)| self.can_unify(x, y))
-            }
-            (TyKind::FnPtr(x), TyKind::FnPtr(y)) => {
-                x.is_variadic == y.is_variadic
-                    && x.is_unsafe == y.is_unsafe
-                    && x.abi == y.abi
-                    && x.inputs_output.len() == y.inputs_output.len()
-                    && (x.inputs_output.iter().zip(y.inputs_output))
-                        .all(|(&a, &b)| self.can_unify(a, b))
-            }
-            (TyKind::FnDef(x), TyKind::FnDef(y)) => {
-                x.function == y.function
-                    && x.args
-                        .iter()
-                        .zip(y.args)
-                        .all(|(&a, &b)| self.can_unify(a, b))
-            }
-            (TyKind::Dynamic(x), TyKind::Dynamic(y)) => {
-                x.trait_ == y.trait_
-                    && x.auto_traits == y.auto_traits
-                    && x.assoc_names == y.assoc_names
-                    && x.args
-                        .iter()
-                        .chain(x.assoc_tys)
-                        .zip(y.args.iter().chain(y.assoc_tys))
-                        .all(|(&a, &b)| self.can_unify(a, b))
-            }
-            _ => false,
-        }
+        self.probe(|cx| cx.unify(a, b))
     }
 
     /// A type for messages: known variables replaced, `{integer}` for an
@@ -1433,6 +1438,9 @@ impl Ctx<'_> {
                 } else {
                     format!("({})", elements.join(", "))
                 }
+            }
+            TyKind::Dynamic(object) => {
+                flux_ty_ir::ty::describe_dyn(object, &mut |ty| self.describe(ty))
             }
             TyKind::Adt(adt, args) if !args.is_empty() => {
                 let args = flux_ty_ir::ty::adt_display_args(adt.strukt, args);
@@ -1511,6 +1519,10 @@ impl Ctx<'_> {
             );
             return;
         }
+        // Pending obligations may tell what is not known yet, as in rustc.
+        if self.known(expected).has_infer() || self.known(actual).has_infer() {
+            self.select_obligations();
+        }
         // The unknown parts are not reported again.
         let mut unknown = Vec::new();
         self.unknown_vars(expected, &mut unknown);
@@ -1535,6 +1547,55 @@ impl Ctx<'_> {
         self.resolve_body_type(ty_ref, false, false)
     }
 
+    /// What names mean in types written in the body.
+    fn body_type_scope(&self) -> TypeScope<'_> {
+        let (self_supertraits, self_inherited_types) = self.self_namespace.get_or_init(|| {
+            let supertraits = flux_solve::traits::associated_self_bounds(
+                self.sigs,
+                self.self_trait,
+                self.self_ty,
+            );
+            let proof = flux_solve::traits::RigidSolver::new(
+                self.items,
+                self.sigs,
+                &self.param_env,
+                &self.caller_projections,
+                &self.unsized_params,
+            );
+            let inherited = flux_solve::traits::associated_self_types(
+                self.items,
+                self.sigs,
+                &supertraits,
+                Some(&proof),
+            );
+            (supertraits, inherited)
+        });
+        TypeScope {
+            opaque_self: None,
+            self_ty: self.self_ty,
+            self_impl: self.owner_fn.and_then(|f| self.items.impl_of(f)),
+            self_supertraits,
+            self_inherited_types,
+            generics: &self.generics,
+            consts: &self.const_params,
+            signature_of: None,
+            in_fn_pointer: false,
+            defer_projection_sizes: false,
+            size_sigs: Some(self.sigs),
+            in_trait_bound: false,
+            in_associated_output_bound: false,
+            bounds: &self.param_env,
+            lifetime_bounds: &[],
+            self_trait: self.self_trait,
+            self_types: &[],
+            defaults: Some(&self.sigs.trait_defaults),
+            struct_fields: Some(&self.sigs.structs),
+            lens: Some(&self.lens),
+            function: None,
+            unsized_params: &self.unsized_params,
+        }
+    }
+
     fn resolve_body_type(&mut self, ty_ref: TypeRefId, local: bool, argument: bool) -> Ty {
         self.resolve_body_type_with(ty_ref, local, argument, false)
     }
@@ -1553,54 +1614,17 @@ impl Ctx<'_> {
             .get(ty_ref)
             .copied()
             .unwrap_or_default();
-        let self_supertraits =
-            flux_solve::traits::associated_self_bounds(self.sigs, self.self_trait, self.self_ty);
-        let inherited_proof = flux_solve::traits::RigidSolver::new(
-            self.items,
-            self.sigs,
-            &self.param_env,
-            &self.caller_projections,
-            &self.unsized_params,
-        );
-        let self_inherited_types = flux_solve::traits::associated_self_types(
-            self.items,
-            self.sigs,
-            &self_supertraits,
-            Some(&inherited_proof),
-        );
-        let scope = TypeScope {
-            opaque_self: None,
-            self_ty: self.self_ty,
-            self_impl: self.owner_fn.and_then(|f| self.items.impl_of(f)),
-            self_supertraits: &self_supertraits,
-            self_inherited_types: &self_inherited_types,
-            generics: &self.generics,
-            consts: &self.const_params,
-            signature_of: None,
-            in_fn_pointer: false,
-            defer_projection_sizes: false,
-            size_sigs: Some(self.sigs),
-            in_trait_bound: false,
-            in_associated_output_bound: false,
-            bounds: &self.param_env,
-            lifetime_bounds: &[],
-            self_trait: self.self_trait,
-            self_types: &[],
-            defaults: Some(&self.sigs.trait_defaults),
-            struct_fields: Some(&self.sigs.structs),
-            lens: Some(&self.lens),
-            function: None,
-            unsized_params: &self.unsized_params,
-        };
+        let mut diagnostics = Vec::new();
         let ty = resolve_or_report_with(
             self.items,
             self.module,
             &self.body.types[ty_ref],
-            scope,
+            self.body_type_scope(),
             range,
-            &mut self.diagnostics,
+            &mut diagnostics,
             infer_path_lifetimes,
         );
+        self.diagnostics.append(&mut diagnostics);
         self.check_written_lifetimes(ty_ref, ty, local, argument);
         let ty = self.fill_placeholders(ty, range);
         if (infer_path_lifetimes
@@ -1782,7 +1806,8 @@ impl Ctx<'_> {
                     let value_ty = value.and_then(|v| self.expr_types.get(v).copied());
                     if let (Some(value), Some(value_ty)) = (value, value_ty) {
                         let regions = if let Some(constructor_ty) = constructor_ty {
-                            self.written_type_regions(constructor_ty, value_ty)
+                            // `Alias::Variant(..)` infers the arguments it leaves out.
+                            self.written_type_regions_in(constructor_ty, value_ty, None, true)
                         } else {
                             written.and_then(|written| self.written_adt_regions(written, value_ty))
                         };
@@ -2305,9 +2330,7 @@ impl Ctx<'_> {
     /// A walker of the body's written types, whose lifetimes are those of
     /// the function the body is of.
     fn body_walker(&self) -> crate::regions::Walker<'_> {
-        let signature = self
-            .owner_fn
-            .and_then(|f| self.sigs.regions.fns.get(f));
+        let signature = self.owner_fn.and_then(|f| self.sigs.regions.fns.get(f));
         let names = signature.map_or_else(Vec::new, |r| r.names.iter().map(|n| n.name).collect());
         let mut walker = crate::regions::Walker::new(self.items, self.module, names);
         walker.body = true;
@@ -2447,14 +2470,20 @@ impl Ctx<'_> {
         let owner = match self.items.consts[instance.konst].owner? {
             flux_hir::Owner::Trait(owner) => owner,
             flux_hir::Owner::Impl(imp) if self.items.impls[imp].trait_ref.is_none() => {
-                let Expr::Path(Res::Assoc { ty: Some(written), trait_: None, .. }) =
-                    self.body.exprs[expr]
+                let Expr::Path(Res::Assoc {
+                    ty: Some(written),
+                    trait_: None,
+                    ..
+                }) = self.body.exprs[expr]
                 else {
                     return None;
                 };
                 let mut lifetimes = Vec::new();
                 crate::regions::lifetimes_in(&self.body.types[written], &mut lifetimes);
-                if lifetimes.iter().all(|lifetime| lifetime.is_anonymous() || lifetime.is_static()) {
+                if lifetimes
+                    .iter()
+                    .all(|lifetime| lifetime.is_anonymous() || lifetime.is_static())
+                {
                     return None;
                 }
                 let owner = self.sigs.impls.get(imp)?.subst(instance.args);
@@ -2634,7 +2663,9 @@ impl Ctx<'_> {
                 let crate::ClosureOwner::Const(id) = self.closure_owner else {
                     return None;
                 };
-                self.items.consts[id].owner.and_then(flux_hir::Owner::as_impl)
+                self.items.consts[id]
+                    .owner
+                    .and_then(flux_hir::Owner::as_impl)
             })
             .and_then(|imp| self.sigs.regions.impls.get(imp));
         if const_header.is_none() && self.unrepresented_lifetimes(&found) {
@@ -2814,10 +2845,16 @@ impl Ctx<'_> {
                 ),
                 TyKind::Dynamic(object) => {
                     *next += crate::regions::object_own_slots(cx.items, object);
-                    Ty::new(TyKind::Dynamic(object.map(|ty| {
-                        rebuild(cx, ty, (row, next), captures, projections, origin)
-                    })))
+                    let rebuilt = object
+                        .map(|ty| rebuild(cx, ty, (row, next), captures, projections, origin));
+                    // A callable object's wildcards are in its own recipe.
+                    if ty.has_infer() && object.callable_signature().is_some() {
+                        return cx.fill_placeholders(ty, origin);
+                    }
+                    Ty::new(TyKind::Dynamic(rebuilt))
                 }
+                // A wildcard the recipe does not capture.
+                TyKind::Infer(_) => cx.new_var(false, origin),
                 _ => ty
                     .map_children(|ty| rebuild(cx, ty, (row, next), captures, projections, origin)),
             }
@@ -2969,45 +3006,6 @@ impl Ctx<'_> {
             .get(ty_ref)
             .copied()
             .unwrap_or_default();
-        let self_supertraits =
-            flux_solve::traits::associated_self_bounds(self.sigs, self.self_trait, self.self_ty);
-        let inherited_proof = flux_solve::traits::RigidSolver::new(
-            self.items,
-            self.sigs,
-            &self.param_env,
-            &self.caller_projections,
-            &self.unsized_params,
-        );
-        let self_inherited_types = flux_solve::traits::associated_self_types(
-            self.items,
-            self.sigs,
-            &self_supertraits,
-            Some(&inherited_proof),
-        );
-        let scope = TypeScope {
-            opaque_self: None,
-            self_ty: self.self_ty,
-            self_impl: self.owner_fn.and_then(|f| self.items.impl_of(f)),
-            self_supertraits: &self_supertraits,
-            self_inherited_types: &self_inherited_types,
-            generics: &self.generics,
-            consts: &self.const_params,
-            signature_of: None,
-            in_fn_pointer: false,
-            defer_projection_sizes: false,
-            size_sigs: Some(self.sigs),
-            in_trait_bound: false,
-            in_associated_output_bound: false,
-            bounds: &self.param_env,
-            lifetime_bounds: &[],
-            self_trait: self.self_trait,
-            self_types: &[],
-            defaults: Some(&self.sigs.trait_defaults),
-            struct_fields: Some(&self.sigs.structs),
-            lens: Some(&self.lens),
-            function: None,
-            unsized_params: &self.unsized_params,
-        };
         let mut errors = Vec::new();
         let ty = crate::resolve_generic_arg(
             self.items,
@@ -3015,7 +3013,7 @@ impl Ctx<'_> {
             declaration_module,
             Some(param),
             &self.body.types[ty_ref],
-            scope,
+            self.body_type_scope(),
             range,
             &mut errors,
         );
@@ -3025,32 +3023,62 @@ impl Ctx<'_> {
         self.fill_placeholders(ty, range)
     }
 
-    /// Struct or enum `strukt` as used by expression `at`, whose generic
-    /// arguments are those written there, `Self`'s, or new variables.
+    /// The struct or enum of `constructor`, a variant, as used by
+    /// expression `at`, whose generic arguments are those written there,
+    /// `Self`'s, or new variables.
     fn instantiate_struct(
         &mut self,
-        strukt: StructId,
+        constructor: (StructId, u32),
         at: Option<ExprId>,
         origin: TextRange,
     ) -> Ty {
         let generics = at.and_then(|e| self.body.generic_args.get(e));
-        self.instantiate_adt(strukt, generics, true, origin)
+        self.instantiate_adt(constructor, generics, true, origin)
     }
 
-    /// Struct or enum `strukt` with the generic arguments of a path,
-    /// after the struct, or after the enum or its variant (`E::<T>::A`,
-    /// `E::A::<T>`).
+    /// The struct or enum of variant `constructor` with the generic
+    /// arguments of a path, after the struct, or after the enum or its
+    /// variant (`E::<T>::A`, `E::A::<T>`), not both.
     /// In an expression (`expr`), written lifetimes are left to
     /// [`InferenceResult::expr_regions`]; in a pattern they are not
     /// supported.
     fn instantiate_adt(
         &mut self,
-        strukt: StructId,
+        constructor: (StructId, u32),
         generics: Option<&flux_hir::PathGenerics>,
         expr: bool,
         origin: TextRange,
     ) -> Ty {
+        let (strukt, variant) = constructor;
         let def = &self.items.structs[strukt];
+        let written = |args: &&SegmentArgs| !args.types.is_empty() || !args.lifetimes.is_empty();
+        let enum_args = generics.and_then(|g| g.ty.as_ref()).filter(written);
+        if let Some(generics) = generics
+            && def.is_enum()
+            && let Some(args) = generics.item.as_ref().filter(written)
+        {
+            let renamed =
+                generics.self_type || generics.qualified_constructor.or(generics.alias).is_some();
+            if renamed || enum_args.is_some() {
+                let what = match def.variant(variant) {
+                    _ if renamed => "this type".to_owned(),
+                    v if v.kind == StructKind::Tuple => format!("tuple variant `{}`", v.name),
+                    v if v.kind == StructKind::Unit => format!("unit variant `{}`", v.name),
+                    v => format!("variant `{}`", v.name),
+                };
+                let first = args
+                    .types
+                    .first()
+                    .and_then(|&t| self.source_map.types.get(t));
+                let range = first.copied().unwrap_or(args.range);
+                let kind = if args.types.is_empty() {
+                    "lifetime"
+                } else {
+                    "type"
+                };
+                self.error(range, format!("{kind} arguments are not allowed on {what}"));
+            }
+        }
         if generics.is_some_and(|g| g.self_type)
             && let Some(self_ty) = self.self_ty
         {
@@ -3071,7 +3099,9 @@ impl Ctx<'_> {
                 _ => Ty::ERROR,
             };
         }
-        let written = generics.and_then(|g| g.item.clone().or_else(|| g.ty.clone()));
+        let written = enum_args
+            .or_else(|| generics.and_then(|g| g.item.as_ref().or(g.ty.as_ref())))
+            .cloned();
         if def.generics.is_empty() && written.is_none() {
             return Ty::adt(strukt, def.name, &[]);
         }
@@ -3109,9 +3139,10 @@ impl Ctx<'_> {
             return values;
         };
         let mut all = vec![None; *starts.last().unwrap_or(&0) as usize];
-        let start = starts[variant as usize] as usize;
-        for (i, v) in values.into_iter().enumerate() {
-            all[start + i] = v;
+        // Values past the variant's fields are errors reported elsewhere.
+        let fields = starts[variant as usize] as usize..starts[variant as usize + 1] as usize;
+        for (slot, value) in all[fields].iter_mut().zip(values) {
+            *slot = value;
         }
         all
     }
@@ -3340,71 +3371,8 @@ impl Ctx<'_> {
             .and_then(|f| self.items.functions[f].target_features.as_deref())
             .unwrap_or(&[]);
         needed.iter().all(|feature| {
-            enabled.iter().any(|own| {
-                own == feature
-                    || match own.as_str() {
-                        "sha3" => matches!(feature.as_str(), "sha2" | "neon"),
-                        "sha2" | "rdm" => feature.as_str() == "neon",
-                        "aes" if cfg!(target_arch = "aarch64") => feature.as_str() == "neon",
-                        "avx512bf16" | "avx512bitalg" | "avx512bw" | "avx512cd" | "avx512dq" | "avx512f"
-                        | "avx512fp16" | "avx512ifma" | "avx512vbmi" | "avx512vbmi2" | "avx512vl" | "avx512vnni"
-                        | "avx512vpopcntdq" => {
-                            let implies_bw = feature.as_str() == "avx512bw"
-                                && matches!(own.as_str(), "avx512bf16" | "avx512bitalg" | "avx512fp16" | "avx512vbmi" | "avx512vbmi2");
-                            implies_bw
-                                || matches!(
-                                    feature.as_str(),
-                                    "avx512f"
-                                        | "avx2"
-                                        | "avx"
-                                        | "f16c"
-                                        | "fma"
-                                        | "sse4.2"
-                                        | "sse4.1"
-                                        | "ssse3"
-                                        | "sse3"
-                                        | "sse2"
-                                        | "sse"
-                                )
-                        }
-                        "vpclmulqdq" => matches!(
-                            feature.as_str(),
-                            "avx"
-                                | "pclmulqdq"
-                                | "sse4.2"
-                                | "sse4.1"
-                                | "ssse3"
-                                | "sse3"
-                                | "sse2"
-                                | "sse"
-                        ),
-                        "aes" | "sha" | "pclmulqdq" | "kl" | "widekl" => {
-                            matches!(feature.as_str(), "sse" | "sse2")
-                                || own.as_str() == "widekl" && feature.as_str() == "kl"
-                        }
-                        "xsavec" | "xsaveopt" | "xsaves" => feature.as_str() == "xsave",
-                        "avx2" | "avxifma" | "avxneconvert" | "avxvnni" | "avxvnniint8" | "avxvnniint16"
-                        | "sha512" | "sm4" | "vaes" => matches!(
-                            feature.as_str(),
-                            "avx2" | "avx" | "sse4.2" | "sse4.1" | "ssse3" | "sse3" | "sse2" | "sse"
-                        ) || own.as_str() == "vaes" && feature.as_str() == "aes",
-                        "avx" | "fma" | "f16c" | "sm3" => {
-                            (own.as_str() != "avx" && feature.as_str() == "avx")
-                                || matches!(feature.as_str(),
-                                    "sse4.2" | "sse4.1" | "ssse3" | "sse3" | "sse2" | "sse")
-                        }
-                        "sse4.2" => matches!(
-                            feature.as_str(),
-                            "sse4.1" | "ssse3" | "sse3" | "sse2" | "sse"
-                        ),
-                        "sse4.1" => matches!(feature.as_str(), "ssse3" | "sse3" | "sse2" | "sse"),
-                        "sse4a" => matches!(feature.as_str(), "sse3" | "sse2" | "sse"),
-                        "ssse3" => matches!(feature.as_str(), "sse3" | "sse2" | "sse"),
-                        "sse3" => matches!(feature.as_str(), "sse2" | "sse"),
-                        "sse2" => feature.as_str() == "sse",
-                        _ => false,
-                    }
-            })
+            (enabled.iter())
+                .any(|own| flux_hir::enables_target_feature(own.as_str(), feature.as_str()))
         })
     }
 
@@ -3423,7 +3391,10 @@ impl Ctx<'_> {
     /// An inline constant's reification owner has no target features, even
     /// when its enclosing runtime function permits direct feature calls.
     fn can_reify_function_features(&self, function: FunctionId) -> bool {
-        if self.const_context == Some("constants") {
+        if matches!(
+            self.const_context,
+            Some(ConstContext::Const | ConstContext::Static)
+        ) {
             self.items.functions[function]
                 .target_features
                 .as_deref()
@@ -3490,53 +3461,18 @@ impl Ctx<'_> {
     /// any type and each parameter for the type it first matched.
     fn impl_applies(&mut self, owner: flux_hir::ImplId, ty: Ty) -> bool {
         let pattern = self.sigs.impls.get(owner).copied().unwrap_or(Ty::ERROR);
-        if pattern.has_aliases() {
-            return self.probe(|cx| {
-                let args: Vec<_> = (0..cx.items.impls[owner].generics.len())
-                    .map(|_| cx.new_var(false, TextRange::default()))
-                    .collect();
-                cx.unify_impl_type(pattern.subst(&args), ty, 0)
-            });
+        // Most candidates are for another type altogether.
+        if let (TyKind::Adt(a, _), TyKind::Adt(b, _)) = (pattern.kind(), self.shallow(ty).kind())
+            && a != b
+        {
+            return false;
         }
-        self.impl_applies_in(pattern, ty, &mut Vec::new())
-    }
-
-    fn impl_applies_in(&mut self, pattern: Ty, ty: Ty, seen: &mut Vec<(u32, Ty)>) -> bool {
-        let ty = self.shallow(ty);
-        match (pattern.kind(), ty.kind()) {
-            (TyKind::Error, _) | (_, TyKind::Error) => true,
-            (TyKind::Param(p), _) => match seen.iter().find(|&&(i, _)| i == p.index) {
-                Some(&(_, first)) => self.can_unify(first, ty),
-                None => {
-                    seen.push((p.index, ty));
-                    true
-                }
-            },
-            (_, TyKind::Infer(var)) => self.accepts_var(var, pattern),
-            (TyKind::Adt(a, xs), TyKind::Adt(b, ys)) => {
-                a == b
-                    && xs
-                        .iter()
-                        .zip(ys)
-                        .all(|(&x, &y)| self.impl_applies_in(x, y, seen))
-            }
-            (TyKind::Tuple(xs), TyKind::Tuple(ys)) => {
-                xs.len() == ys.len()
-                    && xs
-                        .iter()
-                        .zip(ys)
-                        .all(|(&x, &y)| self.impl_applies_in(x, y, seen))
-            }
-            (TyKind::Ref(m, x), TyKind::Ref(n, y))
-            | (TyKind::RawPtr(m, x), TyKind::RawPtr(n, y)) => {
-                m == n && self.impl_applies_in(x, y, seen)
-            }
-            (TyKind::Array(x, m), TyKind::Array(y, n)) => {
-                self.impl_applies_in(m, n, seen) && self.impl_applies_in(x, y, seen)
-            }
-            (TyKind::Slice(x), TyKind::Slice(y)) => self.impl_applies_in(x, y, seen),
-            _ => pattern == ty,
-        }
+        self.probe(|cx| {
+            let args: Vec<_> = (0..cx.items.impls[owner].generics.len())
+                .map(|_| cx.new_var(false, TextRange::default()))
+                .collect();
+            cx.unify_impl_type(pattern.subst(&args), ty, 0)
+        })
     }
 
     /// The generic arguments of a call of `function` at `expr`, a path
@@ -3581,12 +3517,7 @@ impl Ctx<'_> {
             }
             args.extend(vars);
         }
-        let kind = match (data.owner, data.has_self) {
-            (Some(flux_hir::Owner::Trait(_)), false) => "associated function",
-            (_, true) => "method",
-            (Some(_), false) => "associated function",
-            (None, false) => "function",
-        };
+        let kind = function_kind(data);
         let written = self
             .body
             .generic_args
@@ -3647,7 +3578,11 @@ impl Ctx<'_> {
             _ => None,
         };
         let (resolved, constructor_ty) = match body.pats[pat] {
-            Pat::ProjectedVariant { owner, name, fields } => {
+            Pat::ProjectedVariant {
+                owner,
+                name,
+                fields,
+            } => {
                 let (pattern, ty) = self.projected_variant_pattern(owner, name, fields, range);
                 (Some(pattern), Some(ty))
             }
@@ -3657,14 +3592,6 @@ impl Ctx<'_> {
             {
                 self.const_pats.remove(&expr);
                 self.check_projected_pattern_regions(ty, range);
-                if items.externally_non_exhaustive_variant(strukt, variant, self.module) {
-                    self.error(range, format!("variant `{}` is private", items.structs[strukt].variant(variant).name));
-                }
-                if let Some(args) = body.generic_args.get(expr).and_then(|g| g.item.as_ref())
-                    && (!args.types.is_empty() || !args.lifetimes.is_empty())
-                {
-                    self.error(args.range, "generic arguments are not allowed on this variant");
-                }
                 (Some(Pat::Unit(strukt, variant)), Some(ty))
             }
             _ => (None, None),
@@ -3767,7 +3694,7 @@ impl Ctx<'_> {
                         self.error(range, "mismatched types: types differ in mutability");
                         Ty::ERROR
                     }
-                    TyKind::Infer(var) if !self.unknown(var).0 => {
+                    TyKind::Infer(var) if self.general_var(var) => {
                         let pointee = self.new_var(false, range);
                         self.unify(expected, Ty::new(TyKind::Ref(m, pointee)));
                         pointee
@@ -3854,12 +3781,17 @@ impl Ctx<'_> {
                 suffix,
             } => {
                 let count = prefix.len() + suffix.len();
+                if matches!(self.shallow(expected).kind(), TyKind::Infer(var) if self.general_var(var))
+                {
+                    self.select_obligations();
+                }
                 let (elem, rest_ty) = match self.shallow(expected).kind() {
                     TyKind::Infer(var)
-                        if slice.is_none() && !self.unknown(var).0 && !self.float_var(var) =>
+                        if slice.is_none() && self.general_var(var) && self.plain_let =>
                     {
                         // An exact pattern determines an array's length even
-                        // before the scrutinee's element type is known.
+                        // before the element type is known, in a `let`
+                        // without `else` only.
                         let elem = self.new_var(false, range);
                         let ty = Ty::array_of(elem, Ty::usize_value(count as u64));
                         self.unify(expected, ty);
@@ -3905,6 +3837,10 @@ impl Ctx<'_> {
                     }
                     TyKind::Slice(elem) => (elem, expected),
                     TyKind::Error => (Ty::ERROR, Ty::ERROR),
+                    TyKind::Infer(var) if self.general_var(var) => {
+                        self.error(range, "type annotations needed");
+                        (Ty::ERROR, Ty::ERROR)
+                    }
                     _ => {
                         let found = self.describe(expected);
                         self.error(
@@ -3945,7 +3881,7 @@ impl Ctx<'_> {
                         fits.then_some(elements)
                     }
                     TyKind::Error => None,
-                    TyKind::Infer(_) if rest.is_none() => {
+                    TyKind::Infer(var) if rest.is_none() && self.general_var(var) => {
                         let vars: Vec<Ty> = self.body.lists[*pats]
                             .iter()
                             .map(|&p| {
@@ -3957,7 +3893,7 @@ impl Ctx<'_> {
                         self.unify(expected, tuple);
                         Some(tuple_elements(tuple))
                     }
-                    TyKind::Infer(_) => {
+                    TyKind::Infer(var) if self.general_var(var) => {
                         self.error(range, "type annotations needed");
                         None
                     }
@@ -3992,8 +3928,9 @@ impl Ctx<'_> {
                     );
                 }
                 let generics = body.pat_generic_args.get(pat);
-                let ty = constructor_ty
-                    .unwrap_or_else(|| self.instantiate_adt(*strukt, generics, false, range));
+                let ty = constructor_ty.unwrap_or_else(|| {
+                    self.instantiate_adt((*strukt, *variant), generics, false, range)
+                });
                 let of_error = self.shallow(expected) == Ty::ERROR;
                 if !self.unify(ty, expected) {
                     self.mismatch(expected, ty, range);
@@ -4045,8 +3982,9 @@ impl Ctx<'_> {
                 rest,
             } => {
                 let generics = body.pat_generic_args.get(pat);
-                let ty = constructor_ty
-                    .unwrap_or_else(|| self.instantiate_adt(*strukt, generics, false, range));
+                let ty = constructor_ty.unwrap_or_else(|| {
+                    self.instantiate_adt((*strukt, *variant), generics, false, range)
+                });
                 self.register_struct_bounds(ty, &[], range);
                 let of_error = self.shallow(expected) == Ty::ERROR;
                 if !self.unify(ty, expected) {
@@ -4126,7 +4064,7 @@ impl Ctx<'_> {
                     }
                 }
             }
-            Pat::Unit(strukt, _) => {
+            Pat::Unit(strukt, variant) => {
                 if !items.structs[*strukt].is_enum()
                     && items.externally_non_exhaustive(*strukt, self.module)
                 {
@@ -4136,8 +4074,9 @@ impl Ctx<'_> {
                     );
                 }
                 let generics = body.pat_generic_args.get(pat);
-                let ty = constructor_ty
-                    .unwrap_or_else(|| self.instantiate_adt(*strukt, generics, false, range));
+                let ty = constructor_ty.unwrap_or_else(|| {
+                    self.instantiate_adt((*strukt, *variant), generics, false, range)
+                });
                 if !self.unify(ty, expected) {
                     self.mismatch(expected, ty, range);
                 }
@@ -4170,25 +4109,36 @@ impl Ctx<'_> {
         let def = self.items.structs[strukt].variant(variant);
         let pattern = match fields {
             VariantPatternFields::Tuple { pats, rest } if def.kind == StructKind::Tuple => {
-                if self.items.externally_non_exhaustive_variant(strukt, variant, self.module) {
-                    self.error(range, format!("variant `{name}` is private"));
+                Pat::TupleStruct {
+                    strukt,
+                    variant,
+                    pats,
+                    rest,
                 }
-                Pat::TupleStruct { strukt, variant, pats, rest }
             }
             VariantPatternFields::Tuple { .. } => {
-                self.error(range, format!("expected tuple variant, found {} `{name}`", def.what()));
+                self.error(
+                    range,
+                    format!("expected tuple variant, found {} `{name}`", def.what()),
+                );
                 Pat::Missing
             }
-            VariantPatternFields::Record { fields, rest } => {
-                Pat::Record { strukt, variant, fields, rest }
-            }
+            VariantPatternFields::Record { fields, rest } => Pat::Record {
+                strukt,
+                variant,
+                fields,
+                rest,
+            },
         };
         (pattern, ty)
     }
 
     fn check_projected_pattern_regions(&mut self, ty: Ty, range: TextRange) {
         if crate::regions::slots(self.items, ty) != 0 {
-            self.error(range, "lifetimes in projected variant patterns are not supported yet");
+            self.error(
+                range,
+                "lifetimes in projected variant patterns are not supported yet",
+            );
         }
     }
 
@@ -4249,7 +4199,9 @@ impl Ctx<'_> {
         {
             self.const_operators.insert(id, context);
         }
+        let outer = std::mem::replace(&mut self.diverges, false);
         let ty = self.infer_expr_inner(id);
+        self.diverges |= outer || self.shallow(ty) == Ty::NEVER;
         self.expr_types.insert(id, ty);
         ty
     }
@@ -4284,12 +4236,9 @@ impl Ctx<'_> {
                                 (i, self.sigs.structs[adt.strukt][i].subst(args))
                             })
                         }
-                        TyKind::Tuple(elements) => name
-                            .as_str()
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|i| i.to_string() == name.as_str())
-                            .and_then(|i| elements.get(i).map(|&ty| (i, ty))),
+                        TyKind::Tuple(elements) => {
+                            tuple_index(name).and_then(|i| Some((i, *elements.get(i)?)))
+                        }
                         _ => None,
                     };
                     let Some((index, field_ty)) = found else {
@@ -4398,45 +4347,25 @@ impl Ctx<'_> {
                 let receiver = ty.map(|written| self.resolve_assoc_self(id, written));
                 if trait_.is_none()
                     && let Some(receiver) = receiver
+                    && let Some((strukt, variant, target)) =
+                        self.resolve_assoc_variant(id, receiver, *name)
                 {
-                    let target = self.normalize(receiver, self.range(id));
-                    let target = self.shallow(target);
-                    if let TyKind::Adt(adt, _) = target.kind()
-                        && let Some(variant) = self.items.structs[adt.strukt].variant_named(*name)
+                    if self.items.structs[strukt].variant(variant).kind == StructKind::Unit {
+                        self.associated_variants.insert(id, (strukt, variant));
+                        self.meet_expectation(id, target, &[]);
+                        return target;
+                    }
+                    if !self.const_pats.contains(&id)
+                        && let Some(&ctor) = self.items.ctor_fns.get(&(strukt, variant))
                     {
-                        let kind = self.items.structs[adt.strukt].variant(variant).kind;
-                        if kind == StructKind::Unit {
-                            self.associated_variants.insert(id, (adt.strukt, variant));
-                            self.meet_expectation(id, target);
-                            return target;
+                        if crate::regions::slots(self.items, target) != 0 {
+                            self.error(
+                                self.range(id),
+                                "lifetimes in projected tuple variant constructors are not supported yet",
+                            );
+                            return Ty::ERROR;
                         }
-                        if kind == StructKind::Tuple
-                            && !self.const_pats.contains(&id)
-                            && let Some(&ctor) = self.items.ctor_fns.get(&(adt.strukt, variant))
-                        {
-                            if crate::regions::slots(self.items, target) != 0 {
-                                self.error(self.range(id), "lifetimes in projected tuple variant constructors are not supported yet");
-                                return Ty::ERROR;
-                            }
-                            if self.items.externally_non_exhaustive_variant(
-                                adt.strukt,
-                                variant,
-                                self.module,
-                            ) {
-                                self.error(self.range(id), "cannot use non-exhaustive variant constructor outside its defining crate");
-                                return Ty::ERROR;
-                            }
-                            if let Some(written) =
-                                self.body.generic_args.get(id).and_then(|g| g.item.as_ref())
-                                && (!written.types.is_empty() || !written.lifetimes.is_empty())
-                            {
-                                self.error(
-                                    written.range,
-                                    "generic arguments are not allowed on this variant",
-                                );
-                            }
-                            return self.fn_item(id, ctor, Some(target), None);
-                        }
+                        return self.fn_item(id, ctor, Some(target), None);
                     }
                 }
                 match self.resolve_assoc(id, receiver, *trait_, *name) {
@@ -4479,7 +4408,7 @@ impl Ctx<'_> {
                 Ty::ERROR
             }
             Expr::Path(Res::Struct(strukt)) => match self.items.structs[*strukt].kind {
-                StructKind::Unit => self.instantiate_struct(*strukt, Some(id), self.range(id)),
+                StructKind::Unit => self.instantiate_struct((*strukt, 0), Some(id), self.range(id)),
                 // Its constructor, a function (`.map(Wrapper)`).
                 _ => match self.items.ctor_fns.get(&(*strukt, 0)) {
                     Some(&f) => self.fn_item(id, f, None, None),
@@ -4495,8 +4424,9 @@ impl Ctx<'_> {
             Expr::Path(Res::Variant(strukt, variant)) => {
                 match self.items.structs[*strukt].variant(*variant).kind {
                     StructKind::Unit => {
-                        let ty = self.instantiate_struct(*strukt, Some(id), self.range(id));
-                        self.meet_expectation(id, ty);
+                        let ty =
+                            self.instantiate_struct((*strukt, *variant), Some(id), self.range(id));
+                        self.meet_expectation(id, ty, &[]);
                         ty
                     }
                     _ => match self.items.ctor_fns.get(&(*strukt, *variant)) {
@@ -4682,20 +4612,25 @@ impl Ctx<'_> {
             } => {
                 // A block with items resolves names in its own module.
                 let outer = self.module;
+                let mut hidden = Vec::new();
                 if let Some(&module) = body.block_modules.get(id) {
                     self.module = module;
+                    hidden = self.hide_generics(module);
                 }
                 self.unsafe_depth += u32::from(*is_unsafe);
                 // An inline constant is checked as constants are.
                 let const_block = body.const_blocks.get(id).is_some();
                 let outer_context = self.const_context;
                 if const_block {
-                    self.const_context = Some("constants");
+                    self.const_context = Some(ConstContext::Const);
                 }
                 let ty = self.infer_block(&self.body.lists[*stmts], *tail);
                 self.const_context = outer_context;
                 self.unsafe_depth -= u32::from(*is_unsafe);
                 self.module = outer;
+                for (index, name) in hidden {
+                    self.generics[index] = name;
+                }
                 ty
             }
             Expr::If {
@@ -4711,9 +4646,12 @@ impl Ctx<'_> {
                 if let Some(expected) = expected {
                     self.expect(*then_branch, expected);
                 }
+                let cond_diverges = std::mem::replace(&mut self.diverges, false);
                 let then_ty = self.infer_expr(*then_branch);
+                let then_diverges = std::mem::replace(&mut self.diverges, false);
                 match else_branch {
                     None => {
+                        self.diverges = cond_diverges;
                         self.coerce(then_ty, Ty::UNIT, *then_branch);
                         Ty::UNIT
                     }
@@ -4722,6 +4660,7 @@ impl Ctx<'_> {
                             self.expect(*else_branch, expected);
                         }
                         let else_ty = self.infer_expr(*else_branch);
+                        self.diverges = cond_diverges || self.diverges && then_diverges;
                         if let Some(expected) = expected {
                             self.coerce(then_ty, expected, *then_branch);
                             self.coerce(else_ty, expected, *else_branch);
@@ -4775,6 +4714,8 @@ impl Ctx<'_> {
                     *loop_body,
                 );
                 let state = self.loops.remove(id).expect("inserted above");
+                // What follows is reached by a `break`.
+                self.diverges &= *source == LoopSource::Block && !state.broken;
                 match source {
                     LoopSource::While | LoopSource::For => Ty::UNIT,
                     // A `loop` that nothing breaks out of never finishes.
@@ -4852,13 +4793,9 @@ impl Ctx<'_> {
                 Ty::new(TyKind::Ref(m, ty))
             }
             Expr::RawRef { mutable, expr } => {
-                // A raw pointer to a static, through its fields, is made
-                // without reading it, and so is safe, as in rustc.
-                let mut place = *expr;
-                while let Expr::Field { expr, .. } = &body.exprs[place] {
-                    place = *expr;
-                }
-                let of_static = matches!(body.exprs[place], Expr::Path(Res::Static(_)));
+                // A raw pointer to a whole static is made without using it,
+                // and so is safe, as in rustc.
+                let of_static = matches!(body.exprs[*expr], Expr::Path(Res::Static(_)));
                 self.unsafe_depth += u32::from(of_static);
                 let ty = self.infer_expr(*expr);
                 self.unsafe_depth -= u32::from(of_static);
@@ -4878,6 +4815,15 @@ impl Ctx<'_> {
                 let ty = self.infer_expr(*operand);
                 if *op == UnaryOp::Deref {
                     return self.infer_deref(id, ty);
+                }
+                if matches!(self.shallow(ty).kind(), TyKind::Infer(var) if self.general_var(var)) {
+                    self.select_obligations();
+                }
+                if let TyKind::Infer(var) = self.shallow(ty).kind()
+                    && self.general_var(var)
+                {
+                    self.annotations_needed(*operand, var, self.range(id));
+                    return Ty::ERROR;
                 }
                 if let Some(ty) = self.overload_unary(id, *op, ty) {
                     return ty;
@@ -4912,7 +4858,7 @@ impl Ctx<'_> {
                     self.expect(*expr, to);
                 }
                 let from = self.infer_expr(*expr);
-                // Rustc gives an unsuffixed literal the cast's integer
+                // Rustc gives an unsuffixed literal the cast's numeric
                 // expectation through parentheses, negation and bitwise not.
                 let mut literal = *expr;
                 while let Expr::Unary {
@@ -4921,6 +4867,11 @@ impl Ctx<'_> {
                 } = body.exprs[literal]
                 {
                     literal = operand;
+                }
+                if let Expr::Literal(Literal::Float { suffix: None, .. }) = body.exprs[literal]
+                    && matches!(to.kind(), TyKind::Float(_))
+                {
+                    self.unify(from, to);
                 }
                 if matches!(
                     body.exprs[literal],
@@ -5065,28 +5016,17 @@ impl Ctx<'_> {
             // `Poll<Option<Result<T, E>>>` gives `Poll<Option<T>>`; both
             // break with the error.
             TyKind::Adt(adt, args) if Some(adt.strukt) == lang("Poll") => {
-                let inner = self.normalize(arg(args, 0), whole);
-                let inner = self.shallow(inner);
-                let poll = |ty: Ty| Ty::adt(adt.strukt, adt.name, &[ty]);
+                let (some, inner) = self.polled_value(args, whole);
                 match inner.kind() {
                     TyKind::Adt(r, r_args) if Some(r.strukt) == result => {
-                        (poll(arg(r_args, 0)), TryResidual::Result(arg(r_args, 1)))
-                    }
-                    TyKind::Adt(o, o_args) if Some(o.strukt) == option => {
-                        let some = self.normalize(arg(o_args, 0), whole);
-                        match self.shallow(some).kind() {
-                            TyKind::Adt(r, r_args) if Some(r.strukt) == result => (
-                                poll(Ty::adt(o.strukt, o.name, &[arg(r_args, 0)])),
-                                TryResidual::Result(arg(r_args, 1)),
-                            ),
-                            _ => {
-                                self.error(
-                                    whole,
-                                    "the `?` operator can only be applied to values that implement `Try`",
-                                );
-                                return Ty::ERROR;
-                            }
+                        let mut value = arg(r_args, 0);
+                        if let Some(option) = some {
+                            value = Ty::adt(option.strukt, option.name, &[value]);
                         }
+                        (
+                            Ty::adt(adt.strukt, adt.name, &[value]),
+                            TryResidual::Result(arg(r_args, 1)),
+                        )
                     }
                     TyKind::Error => return Ty::ERROR,
                     _ => {
@@ -5099,7 +5039,7 @@ impl Ctx<'_> {
                 }
             }
             TyKind::Error => return Ty::ERROR,
-            TyKind::Infer(var) if !self.unknown(var).0 => {
+            TyKind::Infer(var) if self.general_var(var) => {
                 self.annotations_needed(operand, var, self.range(operand));
                 return Ty::ERROR;
             }
@@ -5113,7 +5053,7 @@ impl Ctx<'_> {
         };
         match self.const_context {
             // Its `return` is not allowed where there is no function.
-            Some("constants") => {
+            Some(ConstContext::Const | ConstContext::Static) => {
                 self.error(question, "return statement outside of function body");
                 return output;
             }
@@ -5134,6 +5074,24 @@ impl Ctx<'_> {
         output
     }
 
+    /// What a `Poll` with arguments `args` is ready with, and the
+    /// `Option` around it if there is one, which `?` sees through.
+    fn polled_value(&mut self, args: &[Ty], range: TextRange) -> (Option<crate::AdtId>, Ty) {
+        let value = args.first().copied().unwrap_or(Ty::ERROR);
+        let value = self.normalize(value, range);
+        let value = self.shallow(value);
+        match value.kind() {
+            TyKind::Adt(adt, args)
+                if self.items.lang_enums.get(&Symbol::intern("Option")) == Some(&adt.strukt) =>
+            {
+                let some = args.first().copied().unwrap_or(Ty::ERROR);
+                let some = self.normalize(some, range);
+                (Some(adt), self.shallow(some))
+            }
+            _ => (None, value),
+        }
+    }
+
     fn check_try_return(&mut self, id: ExprId, residual: TryResidual, ret: Ty) {
         let whole = self.range(id);
         let question = self.source_map.ops.get(id).copied().unwrap_or(whole);
@@ -5146,18 +5104,8 @@ impl Ctx<'_> {
         // error as the `Result` inside them does, and nothing else.
         let polled = match ret.kind() {
             TyKind::Adt(adt, args) if Some(adt.strukt) == lang("Poll") => {
-                let inner = self.normalize(arg(args, 0), whole);
-                let inner = self.shallow(inner);
-                match inner.kind() {
-                    TyKind::Adt(o, o_args) if Some(o.strukt) == option => {
-                        let inner = self.normalize(arg(o_args, 0), whole);
-                        let inner = self.shallow(inner);
-                        match inner.kind() {
-                            TyKind::Adt(r, _) if Some(r.strukt) == result => inner,
-                            _ => ret,
-                        }
-                    }
-                    TyKind::Adt(r, _) if Some(r.strukt) == result => inner,
+                match self.polled_value(args, whole).1 {
+                    ty if matches!(ty.kind(), TyKind::Adt(r, _) if Some(r.strukt) == result) => ty,
                     _ => ret,
                 }
             }
@@ -5244,12 +5192,15 @@ impl Ctx<'_> {
         let mut result: Option<Ty> = None;
         let mut values = Vec::new();
         let mut diverges = false;
+        let scrutinee_diverges = self.diverges;
+        let mut arms_diverge = true;
         // Whether an arm was coerced to the type of those before it.
         let mut coerced = false;
         // As rustc's `CoerceMany`, once an arm does not fit, the match's
         // type is an error, which the arms after it are not reported for.
         let mut failed = false;
         for arm in arms {
+            self.diverges = false;
             self.check_pat(arm.pat, ty, false);
             self.mutable_pattern_place(arm.pat, scrutinee);
             if let Some(guard) = arm.guard {
@@ -5260,6 +5211,7 @@ impl Ctx<'_> {
                 self.expect(arm.body, expected);
             }
             let arm_ty = self.infer_expr(arm.body);
+            arms_diverge &= self.diverges;
             if self.unit_matches.contains(&id) {
                 self.coerce(arm_ty, Ty::UNIT, arm.body);
                 result = Some(Ty::UNIT);
@@ -5290,13 +5242,10 @@ impl Ctx<'_> {
             match result {
                 None => result = Some(arm_ty),
                 Some(first) => {
-                    // `unify` may fail where `can_unify` held, on a
-                    // variable that occurs twice.
                     let unified = if self.can_unify(first, arm_ty) {
-                        let unified = self.unify(first, arm_ty);
+                        self.unify(first, arm_ty);
                         let tail = self.blame(arm.body);
-                        if unified
-                            && matches!(self.shallow(first).kind(), TyKind::Ref(Mutability::Mut, _))
+                        if matches!(self.shallow(first).kind(), TyKind::Ref(Mutability::Mut, _))
                             && self.reborrows.get(tail).is_none()
                             && self.unsizes.get(tail).is_none()
                         {
@@ -5304,7 +5253,7 @@ impl Ctx<'_> {
                             // even when the new arm has the same erased type.
                             self.coerce(arm_ty, first, arm.body);
                         }
-                        unified
+                        true
                     } else if self.can_coerce(arm_ty, first, arm.body) {
                         self.coerce(arm_ty, first, arm.body);
                         coerced = true;
@@ -5339,6 +5288,7 @@ impl Ctx<'_> {
                 }
             }
         }
+        self.diverges = scrutinee_diverges || arms_diverge;
         let Some(result) = result else {
             return Ty::NEVER;
         };
@@ -5353,9 +5303,8 @@ impl Ctx<'_> {
 
     fn infer_block(&mut self, stmts: &[Stmt], tail: Option<ExprId>) -> Ty {
         let context = self.const_context;
-        let mut diverges = false;
         for stmt in stmts {
-            if diverges {
+            if self.diverges {
                 self.const_context = None;
             }
             match *stmt {
@@ -5374,13 +5323,11 @@ impl Ctx<'_> {
                             self.expect(init, declared);
                             let ty = self.infer_expr(init);
                             self.coerce(ty, declared, init);
-                            diverges |= self.shallow(ty) == Ty::NEVER;
                             declared
                         }
                         (None, Some(init)) => {
                             let ty = self.infer_expr(init);
                             if self.shallow(ty) == Ty::NEVER {
-                                diverges = true;
                                 let binding_ty = self.new_var(false, self.range(init));
                                 self.coerce(ty, binding_ty, init);
                                 binding_ty
@@ -5394,13 +5341,17 @@ impl Ctx<'_> {
                             self.new_var(false, range.unwrap_or_default())
                         }
                     };
+                    self.plain_let = else_branch.is_none();
                     self.check_pat(pat, ty, init.is_none());
+                    self.plain_let = false;
                     if let Some(init) = init {
                         self.mutable_pattern_place(pat, init);
                     }
                     if let Some(else_branch) = else_branch {
                         self.expect(else_branch, Ty::NEVER);
+                        let diverges = self.diverges;
                         let else_ty = self.infer_expr(else_branch);
+                        self.diverges = diverges;
                         if matches!(self.shallow(else_ty).kind(), TyKind::Infer(_)) {
                             self.unify(else_ty, Ty::NEVER);
                         }
@@ -5422,16 +5373,15 @@ impl Ctx<'_> {
                     if !has_semicolon {
                         self.coerce(ty, Ty::UNIT, expr);
                     }
-                    diverges |= self.shallow(ty) == Ty::NEVER;
                 }
             }
         }
-        if diverges {
+        if self.diverges {
             self.const_context = None;
         }
         let ty = match tail {
             Some(tail) => self.infer_expr(tail),
-            None if diverges => Ty::NEVER,
+            None if self.diverges => Ty::NEVER,
             None => Ty::UNIT,
         };
         self.const_context = context;
@@ -5701,8 +5651,6 @@ impl Ctx<'_> {
         if self.shallow(else_ty) == Ty::NEVER {
             return then_ty;
         }
-        // `can_unify` checks each occurrence of a variable on its own:
-        // `(a, a)` and `(i32, u8)` can unify, but `unify` fails.
         let unified = if self.can_unify(then_ty, else_ty) {
             self.unify(then_ty, else_ty)
         } else if self.can_coerce(else_ty, then_ty, else_branch) {
@@ -5803,6 +5751,84 @@ impl Ctx<'_> {
         }
     }
 
+    /// The variant that `expr`, a path through a type (`Self::Out::V`),
+    /// names if `receiver`, that type, is an enum with a variant `name`,
+    /// and `receiver` normalized. Reports what the path may not do.
+    fn resolve_assoc_variant(
+        &mut self,
+        expr: ExprId,
+        receiver: Ty,
+        name: Symbol,
+    ) -> Option<(StructId, u32, Ty)> {
+        let items = self.items;
+        let target = self.normalize(receiver, self.range(expr));
+        let target = self.shallow(target);
+        let TyKind::Adt(adt, _) = target.kind() else {
+            return None;
+        };
+        let strukt = adt.strukt;
+        let variant = items.structs[strukt].variant_named(name)?;
+        // A non-exhaustive variant's constructor function is private to its
+        // crate; the variant itself is not, so a unit variant can be named.
+        if items.structs[strukt].variant(variant).kind == StructKind::Tuple
+            && !self.const_pats.contains(&expr)
+            && items.externally_non_exhaustive_variant(strukt, variant, self.module)
+        {
+            let fields = flux_solve::substituted_variant_fields(self.sigs, target, variant);
+            let sig = crate::FnSigTy::new(fields.unwrap_or_default(), target, false);
+            let sig = self.describe_sig(sig);
+            self.error(
+                self.range(expr),
+                format!("type `{sig} {{{name}}}` is private"),
+            );
+        }
+        if let Some(written) = (self.body.generic_args.get(expr)).and_then(|g| g.item.as_ref())
+            && (!written.types.is_empty() || !written.lifetimes.is_empty())
+        {
+            self.error(written.range, "type arguments are not allowed on this type");
+        }
+        Some((strukt, variant, target))
+    }
+
+    /// Reports a call of `callee` with `got` arguments for its `want`
+    /// parameters, if it may not have that many.
+    fn check_arity(
+        &mut self,
+        range: TextRange,
+        callee: &str,
+        (want, got): (usize, usize),
+        is_variadic: bool,
+    ) {
+        if got == want || is_variadic && got > want {
+            return;
+        }
+        let at_least = if is_variadic { "at least " } else { "" };
+        let verb = if got == 1 { "was" } else { "were" };
+        self.error(
+            range,
+            format!(
+                "this {callee} takes {at_least}{want} argument{} but {got} argument{} {verb} supplied",
+                plural(want),
+                plural(got)
+            ),
+        );
+    }
+
+    fn report_non_const_call(
+        &mut self,
+        function: FunctionId,
+        range: TextRange,
+        context: ConstContext,
+    ) {
+        let data = &self.items.functions[function];
+        let what = function_kind(data);
+        let name = self.items.function_path(data);
+        self.error(
+            range,
+            format!("cannot call non-const {what} `{name}` in {context}"),
+        );
+    }
+
     fn infer_call(&mut self, id: ExprId, callee: ExprId, args: &[ExprId]) -> Ty {
         let found = match self.body.exprs[callee] {
             Expr::Path(Res::Function(function)) => self.select_path_fn(callee, function),
@@ -5810,45 +5836,11 @@ impl Ctx<'_> {
                 let receiver = ty.map(|written| self.resolve_assoc_self(callee, written));
                 if trait_.is_none()
                     && let Some(receiver) = receiver
+                    && let Some((strukt, variant, target)) =
+                        self.resolve_assoc_variant(callee, receiver, name)
                 {
-                    let target = self.normalize(receiver, self.range(callee));
-                    let target = self.shallow(target);
-                    if let TyKind::Adt(adt, _) = target.kind()
-                        && let Some(variant) = self.items.structs[adt.strukt].variant_named(name)
-                    {
-                        let range = self.range(callee);
-                        if self.items.externally_non_exhaustive_variant(
-                            adt.strukt,
-                            variant,
-                            self.module,
-                        ) {
-                            self.error(
-                                range,
-                                "cannot create non-exhaustive variant outside its defining crate",
-                            );
-                        }
-                        if let Some(written) = self
-                            .body
-                            .generic_args
-                            .get(callee)
-                            .and_then(|g| g.item.as_ref())
-                            && (!written.types.is_empty() || !written.lifetimes.is_empty())
-                        {
-                            self.error(
-                                written.range,
-                                "generic arguments are not allowed on this variant",
-                            );
-                        }
-                        self.associated_variants.insert(id, (adt.strukt, variant));
-                        return self.infer_constructor(
-                            id,
-                            callee,
-                            adt.strukt,
-                            variant,
-                            args,
-                            Some(target),
-                        );
-                    }
+                    self.associated_variants.insert(id, (strukt, variant));
+                    return self.infer_constructor(id, callee, strukt, variant, args, Some(target));
                 }
                 match self.resolve_assoc(callee, receiver, trait_, name) {
                     Some((AssocItem::Function(f), target, trait_args)) => {
@@ -5898,35 +5890,23 @@ impl Ctx<'_> {
         let sig = &self.instance_sig(function, &generic_args);
         let awaits = data.intrinsic == Some(flux_hir::Intrinsic::CoroutineAwait);
         if !awaits {
-            self.meet_expectation(id, sig.ret);
+            self.meet_expectation(id, sig.ret, &sig.params);
         }
         // What the function's own arguments make of its return type must
         // meet its structs' bounds; its block's were checked with it.
         let first_own = flux_solve::traits::owner_param_count(self.items, data.owner) as u32;
         let ret = self.sigs.fns[function].ret;
         if (first_own..first_own + data.generics.len() as u32)
-            .any(|i| crate::mentions_param(ret, i))
+            .any(|i| crate::constrains_param(ret, i))
         {
             self.register_wf(sig.ret, self.range(id), false);
         }
-        let (want, got) = (sig.params.len(), args.len());
-        let arity_ok = if data.is_variadic {
-            got >= want
-        } else {
-            got == want
-        };
-        if !arity_ok {
-            let at_least = if data.is_variadic { "at least " } else { "" };
-            let verb = if got == 1 { "was" } else { "were" };
-            self.error(
-                self.range(callee),
-                format!(
-                    "this function takes {at_least}{want} argument{} but {got} argument{} {verb} supplied",
-                    plural(want),
-                    plural(got)
-                ),
-            );
-        }
+        self.check_arity(
+            self.range(callee),
+            "function",
+            (sig.params.len(), args.len()),
+            data.is_variadic,
+        );
         let at = self.source_map.segments.get(callee).copied();
         let at = at.unwrap_or_else(|| self.range(callee));
         if data.intrinsic != Some(flux_hir::Intrinsic::CoroutineNew)
@@ -6006,16 +5986,7 @@ impl Ctx<'_> {
         } else if let Some(context) = self.const_context
             && !data.is_const
         {
-            let what = if data.owner.is_some() {
-                "associated function"
-            } else {
-                "function"
-            };
-            let name = self.items.function_path(data);
-            self.error(
-                self.range(id),
-                format!("cannot call non-const {what} `{name}` in {context}"),
-            );
+            self.report_non_const_call(function, self.range(id), context);
         }
         if awaits {
             // The awaited future decides its output. A diverging output
@@ -6041,11 +6012,10 @@ impl Ctx<'_> {
             self.error(self.range(expr), "explicit use of destructor method");
         }
         let range = self.range(expr);
-        let args = if let Some((strukt, _)) = data.ctor {
+        let args = if let Some(ctor) = data.ctor {
             // A tuple constructor can name the ADT's arguments on its owner
             // segment, such as `Result::<T, E>::Ok`.
-            let owner =
-                target.unwrap_or_else(|| self.instantiate_struct(strukt, Some(expr), range));
+            let owner = target.unwrap_or_else(|| self.instantiate_struct(ctor, Some(expr), range));
             let TyKind::Adt(_, args) = owner.kind() else {
                 return Ty::ERROR;
             };
@@ -6097,7 +6067,7 @@ impl Ctx<'_> {
     fn call_inferred_value(&mut self, id: ExprId, callee: ExprId, ty: Ty, args: &[ExprId]) -> Ty {
         let (mut callable, _) = self.autoderef(ty);
         if let TyKind::Infer(var) = callable.kind()
-            && !self.unknown(var).0
+            && self.general_var(var)
         {
             // A new constraint, such as the shape of a match pattern,
             // may have selected a conversion that supplies the callable.
@@ -6107,7 +6077,7 @@ impl Ctx<'_> {
         match callable.kind() {
             TyKind::FnDef(def) => self.call_value(id, callee, def.sig, Some(def.function), args),
             TyKind::FnPtr(sig) => self.call_value(id, callee, sig, None, args),
-            TyKind::Infer(var) if !self.unknown(var).0 => {
+            TyKind::Infer(var) if self.general_var(var) => {
                 self.annotations_needed(callee, var, self.range(callee));
                 self.infer_args(args);
                 Ty::ERROR
@@ -6128,19 +6098,12 @@ impl Ctx<'_> {
         args: &[ExprId],
     ) -> Ty {
         let params = sig.params();
-        let (want, got) = (params.len(), args.len());
-        if (sig.is_variadic && got < want) || (!sig.is_variadic && want != got) {
-            let at_least = if sig.is_variadic { "at least " } else { "" };
-            let verb = if got == 1 { "was" } else { "were" };
-            self.error(
-                self.range(callee),
-                format!(
-                    "this function takes {at_least}{want} argument{} but {got} argument{} {verb} supplied",
-                    plural(want),
-                    plural(got)
-                ),
-            );
-        }
+        self.check_arity(
+            self.range(callee),
+            "function",
+            (params.len(), args.len()),
+            sig.is_variadic,
+        );
         for (i, &arg) in args.iter().enumerate() {
             if let Some(&param) = params.get(i) {
                 self.expect(arg, param);
@@ -6181,17 +6144,7 @@ impl Ctx<'_> {
         if let Some(context) = self.const_context {
             match function {
                 Some(f) if !self.items.functions[f].is_const => {
-                    let data = &self.items.functions[f];
-                    let what = if data.owner.is_some() {
-                        "associated function"
-                    } else {
-                        "function"
-                    };
-                    let name = self.items.function_path(data);
-                    self.error(
-                        self.range(id),
-                        format!("cannot call non-const {what} `{name}` in {context}"),
-                    );
+                    self.report_non_const_call(f, self.range(id), context);
                 }
                 Some(_) => {}
                 None => self.error(
@@ -6321,27 +6274,19 @@ impl Ctx<'_> {
             self.infer_args(args);
             return Ty::ERROR;
         }
-        let ty = target
-            .unwrap_or_else(|| self.instantiate_struct(strukt, Some(callee), self.range(callee)));
-        self.meet_expectation(call, ty);
+        let ty = target.unwrap_or_else(|| {
+            self.instantiate_struct((strukt, variant), Some(callee), self.range(callee))
+        });
+        let declared =
+            flux_solve::substituted_variant_fields(self.sigs, ty, variant).unwrap_or(&[]);
+        self.meet_expectation(call, ty, declared);
         let fields = self.variant_fields_of(ty, variant, self.range(callee));
-        if fields.len() != args.len() {
-            let (want, got) = (fields.len(), args.len());
-            let verb = if got == 1 { "was" } else { "were" };
-            let what = if def.enum_name.is_some() {
-                "enum variant"
-            } else {
-                "struct"
-            };
-            self.error(
-                self.range(callee),
-                format!(
-                    "this {what} takes {want} argument{} but {got} argument{} {verb} supplied",
-                    plural(want),
-                    plural(got)
-                ),
-            );
-        }
+        let what = if def.enum_name.is_some() {
+            "enum variant"
+        } else {
+            "struct"
+        };
+        self.check_arity(self.range(callee), what, (fields.len(), args.len()), false);
         for closures in [false, true] {
             for (i, &arg) in args.iter().enumerate() {
                 if self.is_closure(arg) != closures {
@@ -6397,7 +6342,7 @@ impl Ctx<'_> {
     /// `*expr` for an `expr` of type `ty`.
     fn infer_deref(&mut self, id: ExprId, ty: Ty) -> Ty {
         let mut ty = self.shallow(ty);
-        if matches!(ty.kind(), TyKind::Infer(var) if !self.unknown(var).0) {
+        if matches!(ty.kind(), TyKind::Infer(var) if self.general_var(var)) {
             // A closure pattern can fix an associated tuple before its
             // iterator bounds determine the types of the fields.
             self.select_obligations();
@@ -6415,7 +6360,7 @@ impl Ctx<'_> {
                 pointee
             }
             TyKind::Error => Ty::ERROR,
-            TyKind::Infer(var) if !self.unknown(var).0 => {
+            TyKind::Infer(var) if self.general_var(var) => {
                 let operand = match self.body.exprs[id] {
                     Expr::Unary { operand, .. } => operand,
                     _ => id,
@@ -6506,6 +6451,8 @@ impl Ctx<'_> {
         let mut step = self.shallow(ty);
         let mut derefs = 0;
         let mut steps: Vec<OverloadedDeref> = Vec::new();
+        // The first type with an `Index` impl, for another index type.
+        let mut indexed = None;
         let base_range = self.range(base);
         loop {
             if derefs == 128 {
@@ -6525,7 +6472,7 @@ impl Ctx<'_> {
                     return elem;
                 }
                 TyKind::Error => return Ty::ERROR,
-                TyKind::Infer(var) if !self.unknown(var).0 => {
+                TyKind::Infer(var) if self.general_var(var) => {
                     self.annotations_needed(base, var, self.range(base));
                     return Ty::ERROR;
                 }
@@ -6548,9 +6495,16 @@ impl Ctx<'_> {
                     return output;
                 }
             }
-            // A shared key can dereference to a type accepted by Index.
-            // Keep exact argument and simple reborrows ahead of that search.
-            if let TyKind::Ref(_, mut pointee) = index_ty.kind() {
+            // Otherwise the key coerces to the index type of the one impl
+            // there is. If that is any reference, as `&Q` is, coercion
+            // unifies it with the key without dereferencing.
+            let key = self.only_index_type(step);
+            if key.is_some() {
+                indexed.get_or_insert(step);
+            }
+            if let TyKind::Ref(_, mut pointee) = index_ty.kind()
+                && key == Some(true)
+            {
                 let range = self.range(index);
                 for _ in 0..128 {
                     let Some((next, _)) = self.deref_step(pointee, range) else {
@@ -6614,6 +6568,14 @@ impl Ctx<'_> {
                 );
                 Ty::ERROR
             }
+            _ if let Some(indexed) = indexed => {
+                let indexed = self.describe(indexed);
+                self.error(
+                    self.range(index),
+                    format!("the type `{indexed}` cannot be indexed by `{what}`"),
+                );
+                Ty::ERROR
+            }
             _ => {
                 let ty = self.describe(ty);
                 self.error(
@@ -6623,6 +6585,42 @@ impl Ctx<'_> {
                 Ty::ERROR
             }
         }
+    }
+
+    /// Whether a reference may be dereferenced to index `ty`: only one
+    /// `Index` impl is for it, whose index type is a reference to more
+    /// than a type parameter. `None` if it has no impl.
+    fn only_index_type(&mut self, ty: Ty) -> Option<bool> {
+        let t = *self.items.lang_traits.get(&Symbol::intern("index"))?;
+        let mut found = None;
+        self.probe(|cx| {
+            let key = cx.new_var(false, TextRange::default());
+            if !cx.may_hold(ty, t, Some(&[key]), 0) {
+                return false;
+            }
+            found = Some(false);
+            true
+        });
+        found?;
+        self.probe(|cx| {
+            let key = cx.new_var(false, TextRange::default());
+            let trait_ref = crate::TraitRef {
+                trait_: t,
+                name: cx.items.traits[t].name,
+                args: Ty::list(&[key]),
+            };
+            // The impl's bounds may tell the key's type too: a parameter
+            // `K: Borrow<Q>` only borrows as itself.
+            let goal = trait_ref.with_self(ty);
+            if cx.selects(goal)
+                && let TyKind::Ref(_, pointee) = cx.shallow(key).kind()
+                && !matches!(cx.shallow(pointee).kind(), TyKind::Infer(_))
+            {
+                found = Some(true);
+            }
+            true
+        });
+        found
     }
 
     /// `base[index]` as `*Index::index(&base, index)` on `ty`, which
@@ -6699,24 +6697,24 @@ impl Ctx<'_> {
 
     /// `expr` is a place assigned to (`assign`) or borrowed mutably, by
     /// `site`, where errors point: the
-    /// overloaded indexing it goes through, without a dereference
-    /// between, calls `IndexMut::index_mut`, as rustc's
+    /// overloaded indexing it goes through calls `IndexMut::index_mut`, as rustc's
     /// `convert_place_derefs_to_mutable` decides once it knows.
     fn mutable_place(&mut self, expr: ExprId, assign: bool, site: TextRange) {
         self.mutable_place_in(expr, assign, site, false);
     }
 
     /// [`Self::mutable_place`], where `past_deref` says the place is
-    /// already behind a reference: its overloaded dereferences become
-    /// `DerefMut`'s, all of them, as rustc's do, but its indexing stays
-    /// `Index::index` past a reference, which the borrow checker checks.
+    /// already behind a reference: its overloaded dereferences and
+    /// indexing become `DerefMut`'s and `IndexMut`'s, all of them, as
+    /// rustc's do, but there the borrow checker reports a type without
+    /// `IndexMut`.
     fn mutable_place_in(&mut self, expr: ExprId, assign: bool, site: TextRange, past_deref: bool) {
         let items = self.items;
-        let index = items.lang_traits.get(&Symbol::intern("index")).copied();
-        let index_mut = items.lang_traits.get(&Symbol::intern("index_mut")).copied();
-        let index_fn = index.and_then(|t| items.traits[t].function(items, Symbol::intern("index")));
-        let index_mut_fn =
-            index_mut.and_then(|t| items.traits[t].function(items, Symbol::intern("index_mut")));
+        let indexing = |name| {
+            let trait_ = *items.lang_traits.get(&Symbol::intern(name))?;
+            let function = items.traits[trait_].function(items, Symbol::intern(name))?;
+            Some((trait_, function))
+        };
         let mut place = expr;
         let mut past_deref = past_deref;
         loop {
@@ -6756,17 +6754,22 @@ impl Ctx<'_> {
                     place = operand;
                 }
                 Expr::Index { base, .. } => {
-                    if !past_deref
-                        && let (Some(index_mut), Some(index_mut_fn)) = (index_mut, index_mut_fn)
-                        && let Some((function, args)) = self.overloads.get(place).cloned()
-                        && Some(function) == index_fn
+                    if let Some((function, args)) = self.overloads.get(place).cloned()
+                        && indexing("index").is_some_and(|(_, index)| index == function)
+                        && let Some((index_mut, index_mut_fn)) = indexing("index_mut")
                     {
                         let (ty, index_ty) = (args[0], args[1]);
                         let range = site;
                         let known = !self.has_unknown(ty) && !self.has_unknown(index_ty);
-                        if known
+                        if (known || past_deref)
                             && !self.probe(|cx| cx.may_hold(ty, index_mut, Some(&[index_ty]), 0))
                         {
+                            // Behind a reference, it stays `Index::index`,
+                            // which the borrow checker checks.
+                            if past_deref {
+                                place = base;
+                                continue;
+                            }
                             let what = self.describe(ty);
                             let message = if assign {
                                 format!("cannot assign to data in an index of `{what}`")
@@ -6950,8 +6953,8 @@ impl Ctx<'_> {
         // goes: the first with an accessible field of this name, else
         // the first with a private one.
         let mut base_ty = self.shallow(ty);
-        if matches!(base_ty.kind(), TyKind::Infer(var) if !self.unknown(var).0)
-            && name.as_str().parse::<usize>().is_ok()
+        if matches!(base_ty.kind(), TyKind::Infer(var) if self.general_var(var))
+            && tuple_index(name).is_some()
         {
             // A closure pattern can expose a receiver's tuple shape after
             // its iterator and associated type obligations were registered.
@@ -6970,11 +6973,8 @@ impl Ctx<'_> {
                 return Ty::ERROR;
             }
             let field = match base_ty.kind() {
-                TyKind::Tuple(elements) => name
-                    .as_str()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|i| i.to_string() == name.as_str() && *i < elements.len())
+                TyKind::Tuple(elements) => tuple_index(name)
+                    .filter(|&i| i < elements.len())
                     .map(|_| true),
                 TyKind::Adt(adt, _) => {
                     let def = &items.structs[adt.strukt];
@@ -7018,12 +7018,7 @@ impl Ctx<'_> {
         }
         self.record_overloaded_derefs(id, &steps);
         let found = match base_ty.kind() {
-            TyKind::Tuple(elements) => name
-                .as_str()
-                .parse::<usize>()
-                .ok()
-                .filter(|i| i.to_string() == name.as_str())
-                .and_then(|i| Some((i, *elements.get(i)?))),
+            TyKind::Tuple(elements) => tuple_index(name).and_then(|i| Some((i, *elements.get(i)?))),
             TyKind::Adt(adt, args) => items.structs[adt.strukt]
                 .field(name)
                 // Keep the declared projection until the caller's bounds
@@ -7043,6 +7038,13 @@ impl Ctx<'_> {
                 self.error(
                     range,
                     "`{integer}` is a primitive type and therefore doesn't have fields",
+                );
+                return Ty::ERROR;
+            }
+            TyKind::Infer(var) if self.float_var(var) => {
+                self.error(
+                    range,
+                    "`{float}` is a primitive type and therefore doesn't have fields",
                 );
                 return Ty::ERROR;
             }
@@ -7107,7 +7109,7 @@ impl Ctx<'_> {
             RecordTarget::Nominal(strukt, variant) => (
                 strukt,
                 variant,
-                self.instantiate_struct(strukt, Some(id), origin),
+                self.instantiate_struct((strukt, variant), Some(id), origin),
             ),
             RecordTarget::Associated(written) => {
                 let ty = self.resolve_body_type_with(written, false, true, true);
@@ -7148,7 +7150,7 @@ impl Ctx<'_> {
         if union && (fields.len() != 1 || spread.is_some()) {
             self.error(range, "union expressions must have exactly one field");
         }
-        self.meet_expectation(id, ty);
+        self.meet_expectation(id, ty, &[]);
         let field_types = self.variant_fields_of(ty, variant, range);
         let names = self.source_map.expr_fields.get(id);
         let mut seen = Vec::new();
@@ -7299,8 +7301,7 @@ impl Ctx<'_> {
         self.error(range, message);
     }
 
-    /// Only `CStr::as_ptr` exists so far, until flux has `impl` blocks and
-    /// its own core library.
+    /// `receiver.method(args)`
     fn infer_method_call(
         &mut self,
         id: ExprId,
@@ -7331,7 +7332,7 @@ impl Ctx<'_> {
         let receiver_ty = self.infer_expr(receiver);
         let mut receiver_ty = self.shallow(receiver_ty);
         if let TyKind::Infer(var) = receiver_ty.kind() {
-            if !self.unknown(var).0 && !self.float_var(var) {
+            if self.general_var(var) {
                 // A pattern can fix the iterator's item shape before its
                 // associated equality fixes the method receiver.
                 self.select_obligations();
@@ -7366,7 +7367,11 @@ impl Ctx<'_> {
         let mut fallback = None;
         let mut private_method = false;
         let items = self.items;
-        let traits = items.trait_fns.contains_key(&method);
+        // What a type has is the same whatever borrows it.
+        let mut traits = items
+            .trait_fns
+            .contains_key(&method)
+            .then(TraitMethods::default);
         let inherent = |ty: Ty| {
             impl_target(items, ty)
                 .and_then(|t| items.assoc.get(&(t, method)))
@@ -7380,7 +7385,7 @@ impl Ctx<'_> {
                     mode,
                     method,
                     inherent(base),
-                    traits,
+                    traits.as_mut(),
                     (method.as_str() == "into_iter").then(|| self.expression_edition(id)),
                     &mut private_method,
                     &mut blocked,
@@ -7458,7 +7463,7 @@ impl Ctx<'_> {
                     Some(mode),
                     method,
                     inherent(slice),
-                    traits,
+                    traits.as_mut(),
                     None,
                     &mut private_method,
                     &mut blocked,
@@ -7500,45 +7505,6 @@ impl Ctx<'_> {
         if let Some((function, adjustment, depth)) = fallback {
             self.record_overloaded_derefs(id, &steps[..depth]);
             return self.check_method(id, receiver, function, adjustment, None, args, name_range);
-        }
-        if let TyKind::Array(..) | TyKind::Slice(_) = base.kind() {
-            let builtin = match method.as_str() {
-                "len" => Some((BuiltinMethod::Len, Ty::int(IntTy::Usize))),
-                "is_empty" => Some((BuiltinMethod::IsEmpty, Ty::BOOL)),
-                _ => None,
-            };
-            if let Some((builtin, ret)) = builtin {
-                if !args.is_empty() {
-                    let got = args.len();
-                    let verb = if got == 1 { "was" } else { "were" };
-                    self.error(
-                        name_range,
-                        format!(
-                            "this method takes 0 arguments but {got} argument{} {verb} supplied",
-                            plural(got)
-                        ),
-                    );
-                }
-                self.builtin_methods.insert(id, (builtin, derefs));
-                self.record_overloaded_derefs(id, &steps);
-                return ret;
-            }
-        }
-        // Built in: as_ptr discards the CStr reference's length metadata.
-        if receiver_ty == c_str_ref() && method.as_str() == "as_ptr" {
-            if !args.is_empty() {
-                let got = args.len();
-                let verb = if got == 1 {
-                    "argument was"
-                } else {
-                    "arguments were"
-                };
-                self.error(
-                    self.range(id),
-                    format!("`as_ptr` takes 0 arguments but {got} {verb} supplied"),
-                );
-            }
-            return c_char_ptr();
         }
         // A type made of an error was reported where the error is.
         if receiver_ty.has_error() {
@@ -7630,6 +7596,18 @@ impl Ctx<'_> {
         Ty::ERROR
     }
 
+    /// [`Self::trait_items`] of `ty`, kept in `known`.
+    fn trait_methods<'m>(
+        &mut self,
+        ty: Ty,
+        name: Symbol,
+        known: &'m mut TraitMethods,
+    ) -> &'m [(FunctionId, Option<crate::TraitRef>)] {
+        known
+            .entry(ty)
+            .or_insert_with(|| self.trait_items(ty, name, true))
+    }
+
     /// The method at receiver candidate `ty`, borrowed as `mode` says:
     /// inherent, else of a trait (with the trait's generic arguments if
     /// a bound gives them). The final flag requests a pointee reborrow
@@ -7645,7 +7623,7 @@ impl Ctx<'_> {
         mode: Option<Mutability>,
         name: Symbol,
         inherent: &[flux_hir::AssocItem],
-        traits: bool,
+        mut traits: Option<&mut TraitMethods>,
         into_iter_edition: Option<flux_syntax::Edition>,
         private_seen: &mut bool,
         blocked: &mut Option<(FunctionId, Ty, bool)>,
@@ -7743,10 +7721,11 @@ impl Ctx<'_> {
                 Err(2..) => return Err(()),
                 Err(_) => {}
             }
-            if traits {
+            if let Some(traits) = &mut traits {
                 let functions: Vec<_> = self
-                    .trait_items(pointee, name, true)
-                    .into_iter()
+                    .trait_methods(pointee, name, traits)
+                    .iter()
+                    .copied()
                     .filter(|&(f, _)| wrapped(f))
                     .collect();
                 match functions.as_slice() {
@@ -7758,14 +7737,15 @@ impl Ctx<'_> {
                 }
             }
         }
-        if !traits {
+        let Some(traits) = traits else {
             return Ok(None);
-        }
+        };
         let mut found = Vec::new();
         for (target, mode, through) in candidates.into_iter().flatten() {
             found.extend(
-                self.trait_items(target, name, true)
-                    .into_iter()
+                self.trait_methods(target, name, traits)
+                    .iter()
+                    .copied()
                     .filter(|&(f, _)| self_mode(sigs, f) == mode && !wrapped_self(items, sigs, f))
                     .map(|(f, t)| (f, t, target, through)),
             );
@@ -7776,8 +7756,9 @@ impl Ctx<'_> {
             {
                 let borrowed = Ty::new(TyKind::Ref(m, target));
                 found.extend(
-                    self.trait_items(borrowed, name, true)
-                        .into_iter()
+                    self.trait_methods(borrowed, name, traits)
+                        .iter()
+                        .copied()
                         .filter(|&(f, _)| {
                             self_mode(sigs, f).is_none() && !wrapped_self(items, sigs, f)
                         })
@@ -7891,8 +7872,10 @@ impl Ctx<'_> {
         if !self.items.is_visible(data.loc.vis, self.module) {
             self.error(name_range, format!("method `{}` is private", data.name));
         }
-        let sig = &self.instance_sig(function, &generic_args);
-        self.check_signature_privacy(sig, id);
+        let mut sig = self.instance_sig(function, &generic_args);
+        // Otherwise it stays the same as inference goes on.
+        let projects = self.signature_projects(function, &generic_args);
+        self.check_signature_privacy(&sig, id);
         if let Some(flux_hir::Owner::Trait(trait_)) = data.owner
             && matches!(self.shallow(sig.ret).kind(), TyKind::Infer(_))
             && let Some(&expected) = self.expected.get(id)
@@ -7908,7 +7891,7 @@ impl Ctx<'_> {
                 cx.unify(sig.ret, expected)
                     && cx.may_hold(goal.self_ty, trait_, Some(goal.trait_ref.args), 0)
             }) {
-                self.meet_expectation(id, sig.ret);
+                self.meet_expectation(id, sig.ret, &sig.params);
             }
         }
         // The bounds first: an `impl` block they select may tell the
@@ -7923,12 +7906,15 @@ impl Ctx<'_> {
             qself: None,
             expr: id,
         };
-        self.register_call_bounds(function, &generic_args, site, Some(base));
-        self.select_obligations();
-        let sig = &self.instance_sig(function, &generic_args);
+        if !self.register_call_bounds(function, &generic_args, site, Some(base)) {
+            self.select_obligations();
+        }
+        if projects {
+            sig = self.instance_sig(function, &generic_args);
+        }
         // The result context constrains generic parameters before defaults
         // such as `&[]` fix them to an array reference (`map_or`).
-        self.meet_expectation(id, sig.ret);
+        self.meet_expectation(id, sig.ret, &sig.params);
         // The arguments other than closures, each coerced to its
         // parameter, as rustc checks them; closures follow, once the
         // others told what they can (`fold(0i32, |acc, x| ..)`'s `acc`).
@@ -7967,15 +7953,13 @@ impl Ctx<'_> {
         } else if let Some(context) = self.const_context
             && !data.is_const
         {
-            let name = self.items.function_path(data);
             let range = TextRange::new(name_range.start(), self.range(id).end());
-            self.error(
-                range,
-                format!("cannot call non-const method `{name}` in {context}"),
-            );
+            self.report_non_const_call(function, range, context);
         }
-        let sig = &self.instance_sig(function, &generic_args);
-        self.meet_expectation(id, sig.ret);
+        if projects {
+            sig = self.instance_sig(function, &generic_args);
+        }
+        self.meet_expectation(id, sig.ret, &sig.params);
         // A by-value method on `&mut T` reborrows its receiver, just as
         // passing that reference to an ordinary `&mut T` parameter does.
         let (derefs, autoref) = if autoref.is_none()
@@ -8020,18 +8004,7 @@ impl Ctx<'_> {
                 self.infer_expr(arg);
             }
         }
-        if params.len() != args.len() {
-            let (want, got) = (params.len(), args.len());
-            let verb = if got == 1 { "was" } else { "were" };
-            self.error(
-                name_range,
-                format!(
-                    "this method takes {want} argument{} but {got} argument{} {verb} supplied",
-                    plural(want),
-                    plural(got)
-                ),
-            );
-        }
+        self.check_arity(name_range, "method", (params.len(), args.len()), false);
         for (&arg, &param) in args.iter().zip(params) {
             if self.is_closure(arg) {
                 let ty = self.expr_types.get(arg).copied().unwrap_or(Ty::ERROR);
@@ -8052,10 +8025,16 @@ impl Ctx<'_> {
     fn infer_binary(&mut self, id: ExprId, op: BinaryOp, lhs: ExprId, rhs: ExprId) -> Ty {
         match op {
             BinaryOp::Logic(_) => {
+                let mut lhs_diverges = false;
                 for operand in [lhs, rhs] {
                     let ty = self.infer_expr(operand);
                     self.coerce(ty, Ty::BOOL, operand);
+                    // `lhs` may decide without `rhs`.
+                    if operand == lhs {
+                        lhs_diverges = self.diverges;
+                    }
                 }
+                self.diverges = lhs_diverges;
                 Ty::BOOL
             }
             BinaryOp::Cmp(_) => {
@@ -8151,22 +8130,21 @@ impl Ctx<'_> {
         // have no others, reported as for structs. An unresolved associated
         // output also needs a trait goal: builtin operand coercion would bind
         // it before the producing operator has selected its implementation.
-        let overloadable = matches!(
-            operand.kind(),
-            TyKind::Adt(..)
-                | TyKind::Param(_)
-                | TyKind::Alias(_)
-                | TyKind::Opaque(_)
-                | TyKind::Ref(..)
-                | TyKind::Array(..)
-                | TyKind::Slice(_)
-                | TyKind::Str
-                | TyKind::CStr
-                | TyKind::Tuple([_, ..])
-        ) || matches!(
-            (operand.kind(), op),
-            (TyKind::FnPtr(_), BinaryOp::Cmp(_))
-        ) || matches!(operand.kind(), TyKind::Infer(var) if !self.unknown(var).0 && !self.float_var(var));
+        let overloadable =
+            matches!(
+                operand.kind(),
+                TyKind::Adt(..)
+                    | TyKind::Param(_)
+                    | TyKind::Alias(_)
+                    | TyKind::Opaque(_)
+                    | TyKind::Ref(..)
+                    | TyKind::Array(..)
+                    | TyKind::Slice(_)
+                    | TyKind::Str
+                    | TyKind::CStr
+                    | TyKind::Tuple([_, ..])
+            ) || matches!((operand.kind(), op), (TyKind::FnPtr(_), BinaryOp::Cmp(_)))
+                || matches!(operand.kind(), TyKind::Infer(var) if self.general_var(var));
         let op_range = self.source_map.ops.get(id).copied().unwrap_or_default();
         if let BinaryOp::Cmp(_) = op
             && let Some(message) = self.cmp_ref_error(op, operand, rhs_ty)
@@ -8265,6 +8243,7 @@ impl Ctx<'_> {
         let (mut lhs_cmp, mut rhs_cmp) = (lhs, rhs_ty);
         if let (BinaryOp::Cmp(CmpOp::Eq | CmpOp::Ne), TyKind::Ref(_, a), TyKind::Ref(_, b)) =
             (op, operand.kind(), self.shallow(rhs_ty).kind())
+            && !self.compares_references(operand, a, rhs_ty, b)
         {
             (lhs_cmp, rhs_cmp) = (a, b);
             self.compared_refs.insert(id, ());
@@ -8339,6 +8318,7 @@ impl Ctx<'_> {
         let mut args = vec![lhs_cmp, r];
         if let (BinaryOp::Cmp(_), TyKind::Ref(_, a), TyKind::Ref(_, b)) =
             (op, self.shallow(lhs).kind(), self.shallow(r).kind())
+            && !self.compares_references(lhs, a, r, b)
         {
             args = vec![a, b];
             self.compared_refs.insert(id, ());
@@ -8347,16 +8327,33 @@ impl Ctx<'_> {
         self.select_obligations();
         // With the right operand's type the trait wants, as rustc does.
         let builtin = self.builtin_operands(op, lhs, (rhs, r));
+        let BinaryOp::Arith(_) = op else {
+            return Some(result);
+        };
+        if builtin.is_some() {
+            return builtin;
+        }
         // An unmet bound (reported) has no `Output`.
         let met = holds && {
             let (lhs_cmp, r) = (self.known(lhs_cmp), self.known(r));
             self.probe(|cx| cx.may_hold(lhs_cmp, t, Some(&[r]), 0))
         };
-        Some(match (op, builtin) {
-            (BinaryOp::Arith(_), Some(ty)) => ty,
-            (BinaryOp::Arith(_), None) if met => self.output(trait_ref, lhs, range),
-            _ => result,
+        Some(if met {
+            self.output(trait_ref, lhs, range)
+        } else {
+            result
         })
+    }
+
+    /// Whether references `lhs` to `a` and `rhs` to `b` are equal by an
+    /// `impl PartialEq<&B> for &A` of their own, not by `core`'s, which
+    /// needs `A: PartialEq<B>`.
+    fn compares_references(&mut self, lhs: Ty, a: Ty, rhs: Ty, b: Ty) -> bool {
+        let Some(&eq) = self.items.lang_traits.get(&Symbol::intern("eq")) else {
+            return false;
+        };
+        !self.probe(|cx| cx.may_hold(a, eq, Some(&[b]), 0))
+            && self.probe(|cx| cx.may_hold(lhs, eq, Some(&[rhs]), 0))
     }
 
     /// rustc's `enforce_builtin_binop_types`: where the operands of an
@@ -8428,11 +8425,6 @@ impl Ctx<'_> {
         Some((t, f))
     }
 
-    /// rustc's error for comparing `lhs` with `rhs` where `core`'s impls
-    /// for references cannot apply: a reference with something else
-    /// ("can't compare `&S` with `S`", or E0369 if the referent has no
-    /// `PartialEq` at all), or an integer of unknown type with a
-    /// reference, which rustc names by its fallback type.
     /// Whether `lhs == rhs` is one of the compiler's comparisons of an
     /// array with a slice or a reference to one, either way round.
     fn array_slice_eq(&mut self, lhs: Ty, rhs: Ty) -> bool {
@@ -8443,6 +8435,11 @@ impl Ctx<'_> {
         ) && array_eq_elems(lhs, rhs).is_some()
     }
 
+    /// rustc's error for comparing `lhs` with `rhs` where `core`'s impls
+    /// for references cannot apply: a reference with something else
+    /// ("can't compare `&S` with `S`", or E0369 if the referent has no
+    /// `PartialEq` at all), or an integer of unknown type with a
+    /// reference, which rustc names by its fallback type.
     fn cmp_ref_error(&mut self, op: BinaryOp, lhs: Ty, rhs: Ty) -> Option<String> {
         let rhs = self.shallow(rhs);
         let unknown = |cx: &mut Self, ty: Ty| match ty.kind() {
@@ -8459,7 +8456,8 @@ impl Ctx<'_> {
         // An impl for the reference itself: `alloc`'s `&str == String`.
         if equality
             && is_ref(lhs)
-            && unknown(self, rhs).is_none()
+            && !is_ref(rhs)
+            && !matches!(rhs.kind(), TyKind::Infer(var) if self.general_var(var))
             && self.probe(|cx| cx.may_hold(lhs, eq, Some(&[rhs]), 0))
         {
             return None;
@@ -8617,13 +8615,6 @@ impl Ctx<'_> {
     /// (`let x; x = 1;`). Assignments to fields are checked with
     /// initialization, in MIR.
     fn check_place(&mut self, assignment: ExprId, lhs: ExprId, plain: bool) {
-        if plain && let Expr::Tuple(fields) = self.body.exprs[lhs] {
-            let body = self.body;
-            for field in body.lists[fields].iter().copied() {
-                self.check_place(assignment, field, true);
-            }
-            return;
-        }
         self.mutable_place(lhs, true, self.range(assignment));
         match self.body.exprs[lhs] {
             Expr::Field { .. }
@@ -8716,10 +8707,8 @@ impl Ctx<'_> {
             return;
         }
         let what = if mutable { "mutable" } else { "shared" };
-        self.error(
-            self.range(expr),
-            format!("creating a {what} reference to mutable static"),
-        );
+        let message = format!("creating a {what} reference to mutable static");
+        self.lint(expr, "static_mut_refs", self.range(expr), message);
     }
 
     fn resolve_auto_trait_predicate(
@@ -8733,840 +8722,6 @@ impl Ctx<'_> {
                 args: crate::ty::map_list(pred.trait_ref.args, |ty| self.resolve(ty, reported)),
                 ..pred.trait_ref
             },
-        }
-    }
-
-    // Finishing.
-
-    fn finish(mut self) -> InferenceResult {
-        let mut reported = std::mem::take(&mut self.reported_vars);
-        for (expr, residual, ret) in std::mem::take(&mut self.pending_try_returns) {
-            self.check_try_return(expr, residual, ret);
-        }
-        // Comparisons of unannotated closure parameters may learn their
-        // operand types only from later uses. Select their trait operations
-        // before resolving maps or analyzing captures, not as builtin ops.
-        let deferred = std::mem::take(&mut self.deferred);
-        for check in deferred {
-            if let Deferred::Binary {
-                expr,
-                op: BinaryOp::Cmp(cmp),
-                ty,
-                rhs,
-            } = check
-                && let Expr::Binary { rhs: right, .. } = self.body.exprs[expr]
-                && matches!(
-                    self.shallow(ty).kind(),
-                    TyKind::Adt(..)
-                        | TyKind::Param(_)
-                        | TyKind::Alias(_)
-                        | TyKind::Opaque(_)
-                        | TyKind::Ref(..)
-                        | TyKind::Array(..)
-                        | TyKind::Slice(_)
-                        | TyKind::Str
-                        | TyKind::CStr
-                        | TyKind::Tuple([_, ..])
-                )
-                && self
-                    .overload(expr, BinaryOp::Cmp(cmp), ty, (right, rhs))
-                    .is_some()
-            {
-                continue;
-            }
-            self.deferred.push(check);
-        }
-        // Associated output obligations can settle a `?` result or a nested
-        // opaque return before never fallback. In particular, a returned
-        // opaque value may already supply the hidden type through its bounds.
-        let try_outputs = std::mem::take(&mut self.try_outputs);
-        if !self.closures.is_empty()
-            || !self.own_opaques.is_empty()
-            || try_outputs
-                .iter()
-                .any(|&ty| matches!(self.shallow(ty).kind(), TyKind::Infer(_)))
-        {
-            self.select_obligations();
-        }
-        // Closure captures also need numeric literal defaults and the types
-        // inferred by trait selection.
-        if !self.closures.is_empty() {
-            self.default_numeric_vars();
-            self.analyze_closures();
-        }
-        // As in rustc, a hidden type nothing decides (the function only
-        // calls itself) is `!`.
-        for v in self.own_opaques.clone() {
-            if let TyKind::Infer(var) = self.shallow(v).kind()
-                && !self.unknown(var).0
-            {
-                self.set_var(var, VarValue::Known(Ty::NEVER));
-            }
-        }
-        // Resolve unconstrained outputs fed only by divergence before trait
-        // obligations ask whether their fallback type implements a bound.
-        // `?` supplies a diverging break arm in every edition.
-        for output in try_outputs {
-            if let TyKind::Infer(var) = self.shallow(output).kind()
-                && !self.unknown(var).0
-                && !self.float_var(var)
-            {
-                self.set_var(var, VarValue::Known(Ty::NEVER));
-            }
-        }
-        let match_outputs = std::mem::take(&mut self.diverging_match_outputs);
-        if match_outputs
-            .iter()
-            .any(|&ty| matches!(self.shallow(ty).kind(), TyKind::Infer(_)))
-        {
-            // A later use or associated output may still constrain the
-            // common type of a match. Keep its fallback until inference
-            // has finished with those uses.
-            self.select_obligations();
-            for output in match_outputs {
-                self.mark_diverging_result(output);
-            }
-        }
-        for index in 0..self.vars.len() {
-            if matches!(
-                self.vars[index].0,
-                VarValue::Unknown {
-                    int: false,
-                    float: false,
-                    diverging: true,
-                }
-            ) {
-                self.set_var(InferVar(index as u32), VarValue::Known(Ty::NEVER));
-            }
-        }
-        // A contextual `as _` can learn its function-pointer target only
-        // after the enclosing iterator or result type has been constrained.
-        // Reify before resolving the item's generic arguments or reporting
-        // ambiguous obligations, using the ordinary ABI and binder checks.
-        self.select_obligations();
-        let deferred = std::mem::take(&mut self.deferred);
-        for check in deferred {
-            if let Deferred::OpaqueBorrow {
-                expr,
-                actual,
-                expected,
-                source,
-            } = check
-            {
-                // Numeric hidden types may still need their usual fallback.
-                let source = self.shallow(source);
-                let source = if matches!(source.kind(), TyKind::Infer(_)) {
-                    self.resolve(source, &mut reported)
-                } else {
-                    source
-                };
-                if source != Ty::ERROR {
-                    self.coerce(actual, expected, expr);
-                }
-                continue;
-            }
-            if let Deferred::Cast { expr, from, to } = check
-                && let Expr::Cast { expr: operand, .. } = self.body.exprs[expr]
-            {
-                self.infer_reference_to_raw_cast(operand, from, to, true);
-                match (self.shallow(from).kind(), self.shallow(to).kind()) {
-                    (TyKind::RawPtr(_, source), TyKind::RawPtr(_, target))
-                        if matches!(self.shallow(source).kind(), TyKind::Infer(_))
-                            && !matches!(self.shallow(target).kind(), TyKind::Infer(_)) =>
-                    {
-                        self.unify(source, target);
-                    }
-                    (TyKind::FnDef(_) | TyKind::FnPtr(_), TyKind::FnPtr(_)) => {
-                        self.coerce(from, to, operand);
-                        continue;
-                    }
-                    (_, target)
-                        if (matches!(target, TyKind::Ref(..))
-                            || self.owned_pointer_cast(from, to))
-                            && self.can_coerce(from, to, operand) =>
-                    {
-                        self.coerce(from, to, operand);
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            self.deferred.push(check);
-        }
-        self.finish_obligations(&mut reported);
-        // Expected types and trait selection get first choice of a cast's
-        // target. An otherwise unconstrained raw pointee keeps the source
-        // pointee, including through intermediate casts in a cast chain.
-        for check in self.deferred.clone() {
-            if let Deferred::Cast { from, to, .. } = check
-                && let (TyKind::RawPtr(_, source), TyKind::RawPtr(_, target)) =
-                    (self.shallow(from).kind(), self.shallow(to).kind())
-                && matches!(self.shallow(target).kind(), TyKind::Infer(_))
-            {
-                self.unify(source, target);
-            }
-        }
-        // Once the surrounding expression fixes an inferred cast target,
-        // record any object coercion or shared reborrow in the operand's
-        // adjustments so MIR checks the resulting borrow or unsizing.
-        let deferred = std::mem::take(&mut self.deferred);
-        let mut late_coercion = false;
-        for check in deferred {
-            if let Deferred::Cast { expr, from, to } = check {
-                let from = self.resolve(from, &mut reported);
-                let to = self.resolve(to, &mut reported);
-                let object_pointer = |ty: Ty| matches!(ty.kind(), TyKind::Ref(_, object) | TyKind::RawPtr(_, object) if object.is_dyn());
-                if let Expr::Cast { expr: operand, .. } = self.body.exprs[expr] {
-                    let shared_reborrow = matches!(
-                        (from.kind(), to.kind()),
-                        (TyKind::Ref(Mutability::Mut, a), TyKind::Ref(Mutability::Not, b)) if a == b
-                    );
-                    if (shared_reborrow
-                        || object_pointer(from) && object_pointer(to)
-                        || self.owned_pointer_cast(from, to))
-                        && self.can_coerce(from, to, operand)
-                    {
-                        self.coerce(from, to, operand);
-                        late_coercion = true;
-                        continue;
-                    }
-                    let from = self.function_address_operand(expr, operand, from, to);
-                    self.deferred.push(Deferred::Cast { expr, from, to });
-                    continue;
-                }
-            }
-            self.deferred.push(check);
-        }
-        // The selected pointer target can introduce more object bounds.
-        if late_coercion && (!self.obligations.is_empty() || !self.projections.is_empty()) {
-            self.finish_obligations(&mut reported);
-        }
-        let opaques = self.hidden_types(&mut reported);
-        self.report_unknown_lets(&mut reported);
-        // HIR indices retain the maps' index order without an entry snapshot.
-        for (expr, _) in self.body.exprs.iter() {
-            if let Some(&ty) = self.expr_types.get(expr) {
-                let ty = self.resolve(ty, &mut reported);
-                self.expr_types.insert(expr, ty);
-            }
-            if let Some((ty, fields)) = self.offsets.get(expr).cloned() {
-                let ty = self.resolve(ty, &mut reported);
-                self.offsets.insert(expr, (ty, fields));
-            }
-        }
-        for (binding, _) in self.body.bindings.iter() {
-            if let Some(&ty) = self.binding_types.get(binding) {
-                let ty = self.resolve(ty, &mut reported);
-                self.binding_types.insert(binding, ty);
-            }
-        }
-        let instances = std::mem::take(&mut self.calls);
-        let mut calls = ArenaMap::new();
-        for (expr, (function, args)) in instances.iter() {
-            let function = *function;
-            let args = crate::ty::map_list(args, |a| self.resolve(a, &mut reported));
-            self.check_sized_args(expr, function, args);
-            self.check_trait_default_regions(expr, self.items.functions[function].owner, args);
-            if self.items.functions[function].ctor.is_some()
-                && self
-                    .sigs
-                    .is_unsized(self.sigs.fns[function].ret.subst(args))
-            {
-                self.error(self.range(expr), "constructor arguments must be sized");
-            }
-            calls.insert(expr, Instance { function, args });
-        }
-        // Lifetimes are separate from erased `Ty`. Preserve the slots of each
-        // explicitly written function type argument for call instantiation.
-        let mut direct = FxHashSet::default();
-        for (expr, data) in self.body.exprs.iter() {
-            match data {
-                Expr::Call { callee, .. } => {
-                    direct.insert(*callee);
-                }
-                Expr::MethodCall { .. } => {
-                    direct.insert(expr);
-                }
-                _ => {}
-            }
-        }
-        let mut call_regions = ArenaMap::new();
-        let mut item_value_regions = Vec::new();
-        for (expr, instance) in calls.iter() {
-            let written = self
-                .body
-                .generic_args
-                .get(expr)
-                .and_then(|g| g.item.as_ref());
-            let count = self.items.functions[instance.function].generics.len();
-            let offset = instance.args.len().saturating_sub(count);
-            let mut written_types: Vec<_> = written
-                .into_iter()
-                .flat_map(|w| w.types.iter().enumerate())
-                .map(|(i, &ty)| ((offset + i) as u32, ty, false))
-                .collect();
-            // `S::<'a>::f` for an inherent `f`: the written type is the
-            // `impl` block's self type, instantiated with the call's
-            // arguments.
-            let mut impl_self = None;
-            if let Expr::Path(Res::Assoc {
-                ty: Some(written), ..
-            }) = self.body.exprs[expr]
-            {
-                let owner = self.items.functions[instance.function].owner;
-                if matches!(owner, Some(flux_hir::Owner::Trait(_))) {
-                    written_types.push((0, written, true));
-                } else if let Some(imp) = owner.and_then(flux_hir::Owner::as_impl)
-                    && matches!(self.body.types[written], flux_hir::TypeRef::Path(_))
-                {
-                    impl_self = Some((imp, written));
-                } else {
-                    let mut lifetimes = Vec::new();
-                    crate::regions::lifetimes_in(&self.body.types[written], &mut lifetimes);
-                    if let Some(lifetime) = lifetimes.iter().find(|l| !l.is_anonymous()) {
-                        self.error(
-                            lifetime.range,
-                            "named lifetimes in inherent reference paths are not supported yet",
-                        );
-                    }
-                }
-            }
-            let mut tables = Vec::new();
-            if let Some(written) = written.filter(|written| !written.lifetimes.is_empty())
-                && direct.contains(&expr)
-                && let Some(slots) =
-                    crate::regions::named_call_lifetimes(self.items, self.sigs, instance.function)
-            {
-                let want = slots.len();
-                if written.lifetimes.len() != want {
-                    self.error(
-                        written.segment,
-                        format!(
-                            "function takes {want} lifetime arguments but {} were supplied",
-                            written.lifetimes.len()
-                        ),
-                    );
-                } else {
-                    let mut walker = self.body_walker();
-                    let row = written
-                        .lifetimes
-                        .iter()
-                        .map(|&lifetime| walker.named(lifetime))
-                        .collect();
-                    self.report_walker_errors(walker.errors);
-                    tables.push((crate::regions::FUNCTION_LIFETIMES_ARG, row));
-                }
-            }
-            for (index, written, receiver) in written_types {
-                let Some(&ty) = instance.args.get(index as usize) else {
-                    continue;
-                };
-                let regions = if receiver {
-                    self.written_associated_receiver_regions(expr, written, ty, None)
-                } else {
-                    self.written_type_regions(written, ty)
-                };
-                let Some(regions) = regions else {
-                    continue;
-                };
-                if regions.iter().any(|r| *r != crate::regions::Region::Erased) {
-                    tables.push((index, regions));
-                }
-            }
-            let segment_self = match self.body.exprs[expr] {
-                Expr::Path(Res::Function(_)) => self
-                    .body
-                    .generic_args
-                    .get(expr)
-                    .and_then(|g| g.ty.as_ref())
-                    .zip(self.items.impl_of(instance.function)),
-                _ => None,
-            };
-            if let Expr::Path(Res::Assoc {
-                trait_: Some(t), ..
-            }) = self.body.exprs[expr]
-                && let Some(written) = self.body.generic_args.get(expr).and_then(|g| g.ty.as_ref())
-                && self.items.functions[instance.function].owner == Some(flux_hir::Owner::Trait(t))
-                && let Some(regions) = self.written_trait_lifetimes(t, written)
-                && regions.iter().any(|r| *r != crate::regions::Region::Erased)
-            {
-                tables.push((crate::regions::TRAIT_LIFETIMES_ARG, regions));
-            }
-            if impl_self.is_some() || segment_self.is_some() {
-                let imp = impl_self.map_or_else(|| segment_self.unwrap().1, |(imp, _)| imp);
-                let count = self.items.impls[imp].generics.len();
-                let self_ty = self
-                    .sigs
-                    .impls
-                    .get(imp)
-                    .copied()
-                    .unwrap_or(Ty::ERROR)
-                    .subst(&instance.args[..count.min(instance.args.len())]);
-                let regions = match (impl_self, segment_self) {
-                    (Some((_, written)), _) => {
-                        self.written_associated_receiver_regions(expr, written, self_ty, None)
-                    }
-                    (None, Some((written, _))) => self.written_adt_regions(written, self_ty),
-                    (None, None) => unreachable!("checked above"),
-                };
-                if let Some(regions) = regions
-                    && regions.iter().any(|r| *r != crate::regions::Region::Erased)
-                {
-                    tables.push((crate::regions::IMPL_SELF_ARG, regions));
-                }
-            }
-            if !tables.is_empty() {
-                // Immediate reification keeps these rows on its pointer temporary.
-                // Immediate calls and reifications consume their written
-                // arguments directly. Stored items keep them with the value.
-                if direct.contains(&expr) || self.reified.get(expr).is_some() {
-                    call_regions.insert(expr, tables);
-                } else if let Some(&ty) = self.expr_types.get(expr)
-                    && let TyKind::FnDef(def) = ty.kind()
-                    && crate::regions::slots(self.items, ty) != 0
-                {
-                    use crate::regions::{IMPL_SELF_ARG, Region, TRAIT_LIFETIMES_ARG, slots};
-                    let owner = def.owner_lifetimes as usize;
-                    let mut row = vec![Region::Erased; slots(self.items, ty)];
-                    for (index, written) in tables {
-                        if index == IMPL_SELF_ARG {
-                            if self
-                                .function_item_self_regions(def, &written, &mut row)
-                                .is_none()
-                            {
-                                self.error(
-                                    self.range(expr),
-                                    "unrepresented function item self type lifetimes",
-                                );
-                            }
-                            continue;
-                        }
-                        let span = if index == TRAIT_LIFETIMES_ARG {
-                            0..owner
-                        } else if let Some(arg) = def.args.get(index as usize) {
-                            let start = def.fixed_region_count()
-                                + def.args[..index as usize]
-                                    .iter()
-                                    .map(|&t| slots(self.items, t))
-                                    .sum::<usize>();
-                            start..start + slots(self.items, *arg)
-                        } else {
-                            self.error(
-                                self.range(expr),
-                                "unrepresented function item lifetime arguments",
-                            );
-                            continue;
-                        };
-                        if span.len() != written.len() {
-                            self.error(
-                                self.range(expr),
-                                "unrepresented function item lifetime arguments",
-                            );
-                            continue;
-                        }
-                        row[span].copy_from_slice(&written);
-                    }
-                    item_value_regions.push((expr, row.into_boxed_slice()));
-                } else {
-                    // A discarded transmute item asserts that the two layouts
-                    // have equal size. It cannot escape or use erased lifetimes.
-                    let assert_size = self.items.functions[instance.function].intrinsic
-                        == Some(flux_hir::Intrinsic::Transmute)
-                        && self.body.exprs.values().any(|body| {
-                            let Expr::Block { stmts, .. } = body else {
-                                return false;
-                            };
-                            self.body.lists[*stmts].iter().any(|stmt| {
-                                matches!(stmt,
-                                Stmt::Let { pat, ty: None, init: Some(init), else_branch: None }
-                                if *init == expr && matches!(self.body.pats[*pat], Pat::Wild))
-                            })
-                        });
-                    if !assert_size {
-                        self.error(
-                            self.range(expr),
-                            "lifetimes in function item values are not supported yet",
-                        );
-                    }
-                }
-            }
-        }
-        let used = std::mem::take(&mut self.consts);
-        let mut consts = ArenaMap::new();
-        let mut const_arg_regions = ArenaMap::new();
-        for (expr, (konst, args)) in used.iter() {
-            let konst = *konst;
-            let args = crate::ty::map_list(args, |a| self.resolve(a, &mut reported));
-            self.check_trait_default_regions(expr, self.items.consts[konst].owner, args);
-            let instance = ConstInstance { konst, args };
-            if let Some(rows) = self.constant_arg_regions(expr, instance) {
-                const_arg_regions.insert(expr, rows);
-            }
-            consts.insert(expr, instance);
-        }
-        self.consts = used;
-        let mut expr_regions = self.constructor_regions(&calls, &consts, &const_arg_regions);
-        for (expr, row) in item_value_regions {
-            expr_regions.insert(expr, row);
-        }
-        let variants = self
-            .associated_variants
-            .iter()
-            .map(|(expr, _)| expr)
-            .collect::<Vec<_>>();
-        for expr in variants {
-            let Expr::Call { callee, .. } = self.body.exprs[expr] else {
-                continue;
-            };
-            let Expr::Path(Res::Assoc {
-                ty: Some(written), ..
-            }) = self.body.exprs[callee]
-            else {
-                continue;
-            };
-            let Some(&ty) = self.expr_types.get(expr) else {
-                continue;
-            };
-            if ty.has_error() || crate::regions::slots(self.items, ty) == 0 {
-                continue;
-            }
-            match self.written_type_regions(written, ty) {
-                Some(row) if row.len() == crate::regions::slots(self.items, ty) => {
-                    expr_regions.insert(expr, row);
-                }
-                _ => self.error(
-                    self.range(callee),
-                    "associated variant lifetime arguments are not supported yet",
-                ),
-            }
-        }
-
-        for (expr, data) in self.body.exprs.iter() {
-            if let Expr::Cast { ty: written, .. } = data
-                && let Some(&ty) = self.expr_types.get(expr)
-                && let Some(regions) = self.written_type_regions(*written, ty)
-                && regions.iter().any(|r| *r != crate::regions::Region::Erased)
-            {
-                expr_regions.insert(expr, regions);
-            }
-        }
-        self.calls = instances;
-        let overloaded = std::mem::take(&mut self.overloads);
-        let mut overloads = ArenaMap::new();
-        for (expr, (function, args)) in overloaded.iter() {
-            let function = *function;
-            let args = crate::ty::map_list(args, |a| self.resolve(a, &mut reported));
-            // Trait selection can settle an inferred operand to a scalar.
-            // A comparison of two scalars of the same type is built in.
-            if let Expr::Binary {
-                op: BinaryOp::Cmp(_),
-                lhs,
-                rhs,
-            } = self.body.exprs[expr]
-                && let [left, right] = args
-                && left == right
-                && matches!(
-                    left.kind(),
-                    TyKind::Int(_) | TyKind::Float(_) | TyKind::Bool | TyKind::Char
-                )
-                && self.expr_types.get(lhs) == Some(left)
-                && self.expr_types.get(rhs) == Some(right)
-            {
-                continue;
-            }
-            overloads.insert(expr, Instance { function, args });
-        }
-        self.overloads = overloaded;
-        self.check_const_operators(&overloads);
-        let converted = std::mem::take(&mut self.try_conversions);
-        let mut try_conversions = ArenaMap::new();
-        for (expr, (function, args)) in converted.iter() {
-            let function = *function;
-            let args = crate::ty::map_list(args, |a| self.resolve(a, &mut reported));
-            if args[0] != args[1] {
-                try_conversions.insert(expr, Instance { function, args });
-            }
-        }
-        self.try_conversions = converted;
-        let mut never_coercions = ArenaMap::new();
-        for (expr, _) in self.body.exprs.iter() {
-            if let Some(&ty) = self.never_coercions.get(expr) {
-                never_coercions.insert(expr, self.resolve(ty, &mut reported));
-            }
-        }
-        let mut unsizes = ArenaMap::new();
-        for (expr, _) in self.body.exprs.iter() {
-            if let Some(&ty) = self.unsizes.get(expr) {
-                unsizes.insert(expr, self.resolve(ty, &mut reported));
-            }
-        }
-        let mut resolve_steps = |cx: &mut Self, map: &ArenaMap<Expr, Vec<OverloadedDeref>>| {
-            let mut out = ArenaMap::new();
-            for (expr, steps) in map.iter() {
-                let steps = steps
-                    .iter()
-                    .copied()
-                    .map(|step| OverloadedDeref {
-                        ty: cx.resolve(step.ty, &mut reported),
-                        target: cx.resolve(step.target, &mut reported),
-                        ..step
-                    })
-                    .collect();
-                out.insert(expr, steps);
-            }
-            out
-        };
-        let overloaded = std::mem::take(&mut self.overloaded_derefs);
-        let overloaded_derefs = resolve_steps(&mut self, &overloaded);
-        let coerced = std::mem::take(&mut self.coercion_derefs);
-        let coercion_derefs = resolve_steps(&mut self, &coerced);
-        let mut pat_types = ArenaMap::new();
-        for (pat, _) in self.body.pats.iter() {
-            if let Some(&ty) = self.pat_types.get(pat) {
-                pat_types.insert(pat, self.resolve(ty, &mut reported));
-            }
-        }
-        // Walk after inference so placeholders and substituted aliases have the
-        // same slot layout as the locals MIR will build.
-        let annotations = std::mem::take(&mut self.let_annotations);
-        let mut let_regions = ArenaMap::new();
-        let closure_params: rustc_hash::FxHashSet<_> = self
-            .closure_infos
-            .iter()
-            .filter(|(_, info)| !info.hinted)
-            .flat_map(|(&expr, _)| match &self.body.exprs[expr] {
-                Expr::Closure { params, .. } => &self.body.lists[*params],
-                _ => &[],
-            })
-            .copied()
-            .collect();
-        let mut closure_context_regions = ArenaMap::new();
-        for (pat, &(written, ty)) in annotations.iter() {
-            let ty = self.resolve(ty, &mut reported);
-            let module = self
-                .type_modules
-                .get(written)
-                .copied()
-                .unwrap_or(self.module);
-            let inferred = self.inferred_body_alias(written);
-            let mut walker = self.body_walker();
-            if (ty.has_aliases() || inferred.is_some())
-                && let Some(f) = self.owner_fn
-            {
-                // The annotation can be inside a block with its own imports.
-                // Resolve owner bounds in the function's declaration scope.
-                let function = &self.items.functions[f];
-                walker.module = function.loc.module;
-                for generics in self
-                    .items
-                    .owner_generics(function.owner)
-                    .into_iter()
-                    .chain([&function.generics])
-                {
-                    walker.add_projection_bounds(generics);
-                }
-            }
-            walker.module = module;
-            walker.inferred_root_alias = inferred;
-            walker.infer_unknown_owners = false;
-            if closure_params.contains(&pat) {
-                // The borrow in `&mut _` has a written elision, while all
-                // of the pointee's own regions are left to type inference.
-                let mut probe = walker.clone();
-                let first_elided = (probe.names.len() + probe.fresh.len()) as u32;
-                probe.elided = crate::regions::Elided::Fresh;
-                let row = probe.regions(&self.body.types[written], ty);
-                let context = row
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, region)| {
-                        (!matches!(region, crate::regions::Region::Param(n) if *n >= first_elided))
-                            .then_some(index as u32)
-                    })
-                    .collect();
-                closure_context_regions.insert(pat, context);
-            }
-            let regions = walker.regions(&self.body.types[written], ty);
-            for (range, message) in walker.errors {
-                // Normalization may reveal a selected projection only after
-                // inference. Preserve its lifetime and membership errors too.
-                if !self
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.range == range && d.message == message)
-                {
-                    self.error(range, message);
-                }
-            }
-            if regions.iter().any(|r| {
-                matches!(
-                    r,
-                    crate::regions::Region::Static | crate::regions::Region::Param(_)
-                )
-            }) {
-                let_regions.insert(pat, (ty, regions));
-            }
-        }
-        self.run_deferred(&mut reported);
-        self.check_sized();
-        for (call, expr) in self.body.exprs.iter() {
-            if let Expr::MethodCall { receiver, .. } = *expr
-                && let Some(method) = self.methods.get(call)
-                && let Some(m) = method.autoref
-                && method.derefs == 0
-                && self.in_static_mut(receiver)
-            {
-                self.static_mut_ref(call, m == Mutability::Mut);
-            }
-        }
-        let mut deferred_pats = false;
-        if self.diagnostics.is_empty() && !self.tainted {
-            // Patterns that name constants are checked once their values
-            // are known, which needs MIR.
-            if self.const_pats.is_empty() {
-                let found = crate::pats::check_body(
-                    self.items,
-                    self.module,
-                    self.sigs,
-                    self.body,
-                    self.source_map,
-                    &pat_types,
-                    &self.resolved_patterns,
-                    &self.pat_derefs,
-                    &self.expr_types,
-                    &ArenaMap::new(),
-                    &self.mode_errors,
-                );
-                self.diagnostics.extend(found);
-            } else {
-                deferred_pats = true;
-                let modes = self.mode_errors.iter();
-                let found = modes.map(|&(range, message)| Diagnostic::new(range, message));
-                self.diagnostics.extend(found);
-            }
-        }
-        let infos = std::mem::take(&mut self.closure_infos);
-        let mut closures = ArenaMap::new();
-        for (expr, info) in infos {
-            let ty = self.resolve(info.ty, &mut reported);
-            let captures = info
-                .captures
-                .iter()
-                .map(|c| Capture {
-                    ty: self.resolve(c.ty, &mut reported),
-                    ..c.clone()
-                })
-                .collect();
-            let return_regions = match (&self.body.exprs[expr], ty.kind()) {
-                (
-                    Expr::Closure {
-                        ret: Some(written), ..
-                    },
-                    TyKind::Closure(_, args),
-                ) => {
-                    let ret = crate::ClosureArgs::split(args).ret();
-                    self.written_type_regions(*written, ret)
-                        .filter(|row| {
-                            row.iter()
-                                .any(|region| *region != crate::regions::Region::Erased)
-                        })
-                        .map(|row| {
-                            let range = self
-                                .source_map
-                                .types
-                                .get(*written)
-                                .copied()
-                                .unwrap_or_default();
-                            (row, range)
-                        })
-                }
-                _ => None,
-            };
-            closures.insert(
-                expr,
-                ClosureInfo {
-                    ty,
-                    kind: info.kind,
-                    captures,
-                    return_regions,
-                    hinted: info.hinted,
-                },
-            );
-        }
-        let mut reified = ArenaMap::new();
-        let reifications = std::mem::take(&mut self.reified);
-        for (expr, &ty) in reifications.iter() {
-            reified.insert(expr, self.resolve(ty, &mut reported));
-        }
-        let mut deferred_auto_traits = Vec::new();
-        let pending = std::mem::take(&mut self.deferred_auto_traits);
-        if !pending.is_empty() {
-            let caller_bounds: Box<[_]> = self
-                .param_env
-                .clone()
-                .into_iter()
-                .map(|p| self.resolve_auto_trait_predicate(p, &mut reported))
-                .collect();
-            let caller_projections: Box<[_]> = self
-                .caller_projections
-                .clone()
-                .into_iter()
-                .map(|p| crate::Projection {
-                    alias: p.alias.map_args(|ty| self.resolve(ty, &mut reported)),
-                    ty: self.resolve(p.ty, &mut reported),
-                })
-                .collect();
-            for goal in pending {
-                deferred_auto_traits.push(DeferredAutoTrait {
-                    predicate: self.resolve_auto_trait_predicate(goal.pred, &mut reported),
-                    root: Some(self.resolve_auto_trait_predicate(goal.root, &mut reported)),
-                    range: goal.range,
-                    caller_bounds: caller_bounds.clone(),
-                    caller_projections: caller_projections.clone(),
-                    unsized_params: self.unsized_params.clone().into_boxed_slice(),
-                });
-            }
-        }
-        InferenceResult {
-            deferred_auto_traits,
-            never_coercions,
-            closures,
-            expr_types: self.expr_types,
-            binding_types: self.binding_types,
-            field_indices: self.field_indices,
-            associated_variants: self.associated_variants,
-            resolved_patterns: self.resolved_patterns,
-            offsets: self.offsets,
-            field_derefs: self.field_derefs,
-            unsized_indices: self.unsized_indices,
-            methods: self.methods,
-            reborrows: self.reborrows,
-            deref_coercions: self.deref_coercions,
-            overloaded_derefs,
-            coercion_derefs,
-            reified,
-            calls,
-            call_regions,
-            const_arg_regions,
-            expr_regions,
-            overloads,
-            consts,
-            compared_refs: self.compared_refs,
-            try_conversions,
-            pat_types,
-            let_regions,
-            closure_context_regions,
-            pat_derefs: self.pat_derefs,
-            pat_refs: self.pat_refs,
-            deferred_pats,
-            unsizes,
-            builtin_methods: self.builtin_methods,
-            missing_lens: self.lens.missing.into_inner(),
-            opaques,
-            new_arg_tys: self.lens.new_arg_tys.into_inner(),
-            const_params: self.const_param_uses,
-            diagnostics: self.diagnostics,
-            warnings: self.warnings,
         }
     }
 
@@ -9725,7 +8880,7 @@ impl Ctx<'_> {
         let ty = self.shallow(ty);
         match ty.kind() {
             TyKind::Infer(var) => {
-                if self.unknown(var) == (false, false) {
+                if self.general_var(var) && !self.unknown(var).1 {
                     out.push(var);
                 }
             }
@@ -9801,7 +8956,7 @@ impl Ctx<'_> {
         let params = &self.sigs[function].params;
         let at = params
             .iter()
-            .position(|&p| crate::mentions_param(p, index as u32))
+            .position(|&p| crate::constrains_param(p, index as u32))
             .and_then(|i| values.get(i))
             .map_or(self.range(expr), |&v| self.range(v));
         self.error(at, crate::unsized_error(arg));
@@ -9835,8 +8990,7 @@ impl Ctx<'_> {
                     places.insert(expr);
                 }
                 Expr::MethodCall { receiver, .. }
-                    if self.builtin_methods.get(id).is_some()
-                        || self.methods.get(id).is_some_and(|m| m.autoref.is_some()) =>
+                    if self.methods.get(id).is_some_and(|m| m.autoref.is_some()) =>
                 {
                     places.insert(receiver);
                 }
@@ -10069,7 +9223,7 @@ impl Ctx<'_> {
         function: FunctionId,
         args: &[Ty],
         (call, whole): (TextRange, TextRange),
-        context: &str,
+        context: ConstContext,
     ) {
         let items = self.items;
         let data = &items.functions[function];
@@ -10092,11 +9246,7 @@ impl Ctx<'_> {
             format!("<{}>", list.join(", "))
         };
         let path = format!("<{self_ty} as {}{trait_args}>::{}", tr.name, data.name);
-        let what = if data.has_self {
-            "method"
-        } else {
-            "associated function"
-        };
+        let what = function_kind(data);
         let core = items.is_core(tr.loc.module);
         if core && args.iter().all(|&a| self.const_operand(a)) {
             self.error(
@@ -10301,8 +9451,9 @@ impl Ctx<'_> {
                             }
                         };
                         if overflow {
-                            self.overflowing_literal(
+                            self.lint(
                                 expr,
+                                "overflowing_literals",
                                 self.range(expr),
                                 format!("literal out of range for `{}`", float.name()),
                             );
@@ -10330,8 +9481,9 @@ impl Ctx<'_> {
                             .get(at)
                             .copied()
                             .unwrap_or_else(|| self.range(at));
-                        self.overflowing_literal(
+                        self.lint(
                             expr,
+                            "overflowing_literals",
                             range,
                             format!("literal out of range for `{int}`", int = int.name()),
                         );
@@ -10587,6 +9739,21 @@ fn self_mode(sigs: &Signatures, f: FunctionId) -> Option<Mutability> {
     }
 }
 
+/// What messages call `function`.
+fn function_kind(function: &flux_hir::Function) -> &'static str {
+    match function.owner {
+        _ if function.has_self => "method",
+        Some(_) => "associated function",
+        None => "function",
+    }
+}
+
+/// The element `name`, as in `t.0`, names in a tuple.
+fn tuple_index(name: Symbol) -> Option<usize> {
+    let name = name.as_str();
+    name.parse().ok().filter(|i: &usize| i.to_string() == name)
+}
+
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -10617,7 +9784,6 @@ fn list_fields(names: &[Symbol]) -> String {
     }
 }
 
-/// rustc's message for an operator its operand types do not support.
 /// The `lang` name of the trait for `op` on types other than integers
 /// and `bool`, and its method's name; `None` if flux has none.
 fn lang_method(op: BinaryOp) -> Option<(&'static str, &'static str)> {
@@ -10651,6 +9817,7 @@ fn lang_method(op: BinaryOp) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// rustc's message for an operator its operand types do not support.
 fn binary_error(op: BinaryOp, lhs: &dyn std::fmt::Display, rhs: &dyn std::fmt::Display) -> String {
     let op_str = op_text(op);
     match op {

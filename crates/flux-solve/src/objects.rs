@@ -10,7 +10,7 @@ use flux_hir::def_map::{Def, Ns, Resolved};
 use flux_hir::{
     Bound, GenericArgs, ItemTree, ModuleId, Path, PathAnchor, TraitId, TypeAliasId, TypeRef,
 };
-use flux_intern::{Symbol, kw};
+use flux_intern::{Symbol, kw, sym};
 
 /// Trait `t` and its supertraits, through any chain of them, each once,
 /// `t` first, then depth first in the order they are written.
@@ -94,16 +94,14 @@ fn dispatchable_receiver(items: &ItemTree, module: ModuleId, ty: &TypeRef, pinne
                         [TypeRef::Path(allocator)] => {
                             matches!(items.resolve(module, allocator, Ns::Types),
                                 Ok(Resolved::Def(Def::Struct(id)))
-                                if crate::is_lang_struct(items, id, "global_alloc_ty"))
+                                if crate::is_lang(items, id, sym::global_alloc_ty))
                         }
                         _ => false,
                     };
             }
-            if crate::is_lang_struct(items, strukt, "arc")
-                || crate::is_lang_struct(items, strukt, "rc")
-            {
+            if crate::is_lang(items, strukt, sym::arc) || crate::is_lang(items, strukt, sym::rc) {
                 params.is_empty() && is_self(arg)
-            } else if !pinned && params.is_empty() && crate::is_lang_struct(items, strukt, "pin") {
+            } else if !pinned && params.is_empty() && crate::is_lang(items, strukt, sym::pin) {
                 dispatchable_receiver(items, module, arg, true)
             } else {
                 false
@@ -113,17 +111,16 @@ fn dispatchable_receiver(items: &ItemTree, module: ModuleId, ty: &TypeRef, pinne
     }
 }
 
-/// Whether `ty` names `Self` other than through its associated types
-/// (`Self::Item` is allowed in a trait object's methods).
+/// Whether `ty` names `Self`, through its associated types (`Self::Item`)
+/// too.
 fn mentions_self(ty: &TypeRef) -> bool {
     match ty {
         TypeRef::Path(p) => {
-            if p.qself.is_none() && p.segments.first() == Some(&kw::SelfUpper) {
-                return p.segments.len() == 1;
-            }
-            p.args.iter().flatten().any(|a| {
-                a.types.iter().any(mentions_self) || a.bindings.iter().any(|b| mentions_self(&b.ty))
-            })
+            (p.qself.is_none() && p.segments.first() == Some(&kw::SelfUpper))
+                || p.qself.as_ref().is_some_and(|qself| {
+                    mentions_self(&qself.ty) || qself.trait_.as_ref().is_some_and(args_mention_self)
+                })
+                || args_mention_self(p)
         }
         TypeRef::Tuple(list) => list.iter().any(mentions_self),
         TypeRef::Ptr { pointee, .. }
@@ -133,15 +130,19 @@ fn mentions_self(ty: &TypeRef) -> bool {
         TypeRef::FnPtr { params, ret, .. } => {
             params.iter().any(mentions_self) || mentions_self(ret)
         }
-        TypeRef::Dyn(d) => d.bounds.iter().any(|b| {
-            b.path.args.iter().flatten().any(|a| {
-                a.types.iter().any(mentions_self) || a.bindings.iter().any(|b| mentions_self(&b.ty))
-            })
-        }),
+        TypeRef::Dyn(d) => d.bounds.iter().any(|b| args_mention_self(&b.path)),
         _ => false,
     }
 }
 
+fn args_mention_self(path: &Path) -> bool {
+    path.args.iter().flatten().any(|a| {
+        a.types.iter().any(mentions_self) || a.bindings.iter().any(|b| mentions_self(&b.ty))
+    })
+}
+
+/// How `Self` is used in a type other than through its associated types,
+/// which a trait object's methods may name.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SelfUse {
     Absent,
@@ -219,12 +220,11 @@ impl MethodSelfUse<'_> {
                 if input != SelfUse::Absent
                     && !(input == SelfUse::Bare
                         && matches!(self.items.resolve(module, trait_path, Ns::Types),
-                            Ok(Resolved::Def(Def::Trait(t))) if self.supertraits.contains(&t)
-                                && self.items.traits[t].generics.params.is_empty()))
+                            Ok(Resolved::Def(Def::Trait(t))) if self.supertraits.contains(&t)))
                 {
                     return SelfUse::Nested;
                 }
-            } else if input != SelfUse::Absent {
+            } else if input == SelfUse::Nested {
                 return SelfUse::Nested;
             }
         } else if let Ok(Resolved::Def(Def::TypeAlias(alias))) =
@@ -303,10 +303,39 @@ fn is_sized(items: &ItemTree, module: ModuleId, bound: &Bound) -> bool {
         .any(|&id| items.traits[id].lang == Some(flux_intern::sym::sized))
 }
 
-/// Why trait `t` cannot be made a trait object, as rustc's note says
-/// ("...because method `g` has generic type parameters"), if it cannot:
-/// the first reason found in it or its supertraits.
-pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
+/// Why a trait cannot be made a trait object, as rustc's notes say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynIncompatibility {
+    /// It requires `Self: Sized`.
+    Sized,
+    /// This associated type has generic parameters.
+    GenericAssocType(Symbol),
+    /// `Self` is an argument of a supertrait: `Tr: PartialEq<Self>`.
+    SelfInSupertrait,
+    /// `Self` is an argument in another bound: `where u8: PartialEq<Self>`.
+    SelfInBound,
+    /// `Self` is an argument of a trait in this associated type's bounds.
+    SelfInAssocBounds(Symbol),
+    /// It has this associated constant.
+    AssocConst(Symbol),
+    /// This function has no `self` parameter.
+    NoSelfParam(Symbol),
+    /// This method has generic type parameters.
+    GenericMethod(Symbol),
+    /// This method's `self` parameter cannot be dispatched on.
+    Receiver(Symbol),
+    /// This method's other parameters or return type name `Self`.
+    SelfInSignature(Symbol),
+    /// This method returns an `impl Trait`.
+    OpaqueReturn(Symbol),
+    /// This method's `where` clause names `Self`.
+    SelfInWhere(Symbol),
+}
+
+/// Why trait `t` cannot be made a trait object, if it cannot: the first
+/// reason found in it or its supertraits.
+pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<DynIncompatibility> {
+    use DynIncompatibility::*;
     for current in supertraits_of(items, t) {
         let data = &items.traits[current];
         let module = data.loc.module;
@@ -317,7 +346,7 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
                 .iter()
                 .any(|p| is_self(&p.ty) && is_sized(items, module, &p.bound));
         if requires_sized {
-            return Some("it requires `Self: Sized`".into());
+            return Some(Sized);
         }
         for family in &data.types {
             if (!family.generics.params.is_empty() || !family.generics.lifetimes.is_empty())
@@ -325,26 +354,21 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
                     is_self(&predicate.ty) && is_sized(items, module, &predicate.bound)
                 })
             {
-                return Some(format!(
-                    "associated type `{}` has generic parameters",
-                    family.name
-                ));
+                return Some(GenericAssocType(family.name));
             }
         }
         // `trait Tr: PartialEq` is `PartialEq<Self>`, as is
         // `where Self: PartialEq`.
-        let where_self = data
-            .generics
-            .predicates
-            .iter()
-            .filter(|p| is_self(&p.ty))
-            .map(|p| &p.bound);
-        for bound in data.supertraits.iter().chain(where_self) {
+        let where_bounds = data.generics.predicates.iter();
+        let where_bounds = where_bounds.map(|p| (&p.bound, is_self(&p.ty)));
+        let supertraits = data.supertraits.iter().map(|bound| (bound, true));
+        for (bound, on_self) in supertraits.chain(where_bounds) {
             let last = bound.path.segments.len().saturating_sub(1);
             let args = bound.path.args(last);
             let explicit = args.is_some_and(|a| a.types.iter().any(mentions_self));
+            // A default's `Self` is the type that has the bound.
             let defaulted = match items.resolve_trait(module, bound) {
-                (Some(sup), _) => {
+                (Some(sup), _) if on_self => {
                     let given = args.map_or(0, |a| a.types.len());
                     items.traits[sup].generics.params
                         [given.min(items.traits[sup].generics.params.len())..]
@@ -354,7 +378,11 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
                 _ => false,
             };
             if explicit || defaulted {
-                return Some("it uses `Self` as a type parameter".into());
+                return Some(if on_self {
+                    SelfInSupertrait
+                } else {
+                    SelfInBound
+                });
             }
         }
         // `core`'s stand-ins for specialization are not rustc's consts.
@@ -363,8 +391,7 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
             .iter()
             .find(|&&c| !items.consts[c].specialization)
         {
-            let name = items.consts[c].name.map_or("_", |n| n.as_str());
-            return Some(format!("it contains associated const `{name}`"));
+            return Some(AssocConst(items.consts[c].name.unwrap_or(kw::Underscore)));
         }
         let mut self_use = MethodSelfUse {
             items,
@@ -377,6 +404,19 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
             .iter()
             .map(|param| (param.name, SelfUse::Absent))
             .collect();
+        for family in &data.types {
+            let sized_only = family.generics.predicates.iter().any(|predicate| {
+                is_self(&predicate.ty) && is_sized(items, module, &predicate.bound)
+            });
+            let uses_self = |bound: &Bound| {
+                let last = bound.path.segments.len().saturating_sub(1);
+                let args = bound.path.args(last).map_or(&[][..], |args| &args.types);
+                (args.iter()).any(|ty| self_use.type_use(module, &params, ty) != SelfUse::Absent)
+            };
+            if !sized_only && family.bounds.iter().any(uses_self) {
+                return Some(SelfInAssocBounds(family.name));
+            }
+        }
         for &f in &data.functions {
             let function = &items.functions[f];
             // `where Self: Sized` keeps a method off trait objects.
@@ -390,38 +430,39 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<String> {
             }
             let name = function.name;
             if !function.has_self {
-                return Some(format!(
-                    "associated function `{name}` has no `self` parameter"
-                ));
+                return Some(NoSelfParam(name));
             }
             if !function.generics.params.is_empty() {
-                return Some(format!("method `{name}` has generic type parameters"));
+                return Some(GenericMethod(name));
             }
             if let Some(receiver) = function.params.first()
                 && !dispatchable_receiver(items, function.loc.module, &receiver.ty, false)
             {
-                return Some(format!(
-                    "method `{name}`'s `self` parameter cannot be dispatched on"
-                ));
+                return Some(Receiver(name));
             }
-            let mut uses_self = |ty: &TypeRef| {
-                mentions_self(ty)
-                    && self_use.type_use(function.loc.module, &params, ty) != SelfUse::Absent
-            };
+            let mut uses_self =
+                |ty| self_use.type_use(function.loc.module, &params, ty) != SelfUse::Absent;
             if function.params.iter().skip(1).any(|p| uses_self(&p.ty)) {
-                return Some(format!(
-                    "method `{name}` references the `Self` type in this parameter"
-                ));
+                return Some(SelfInSignature(name));
             }
             if !function.opaques.is_empty() {
-                return Some(format!(
-                    "method `{name}` references an `impl Trait` type in its return type"
-                ));
+                return Some(OpaqueReturn(name));
             }
             if uses_self(&function.ret) {
-                return Some(format!(
-                    "method `{name}` references the `Self` type in its return type"
-                ));
+                return Some(SelfInSignature(name));
+            }
+            // `where Self: Send` asks for an auto trait, which an object
+            // type can have of its own.
+            let in_where = function.generics.predicates.iter().any(|p| {
+                let auto = |(t, _): (Option<TraitId>, _)| {
+                    t.is_some_and(|t| crate::traits::is_auto_trait(items, t))
+                };
+                !(is_self(&p.ty) && auto(items.resolve_trait(function.loc.module, &p.bound)))
+                    && (self_use.type_use(function.loc.module, &params, &p.ty) != SelfUse::Absent
+                        || self_use.path_uses_args(function.loc.module, &params, &p.bound.path))
+            });
+            if in_where {
+                return Some(SelfInWhere(name));
             }
         }
     }

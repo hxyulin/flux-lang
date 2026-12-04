@@ -47,4 +47,6 @@ impl Event {
 pub struct Output {
     pub events: Vec<Event>,
     pub errors: Vec<String>,
+    /// Doc comments that document nothing: the lexer's token, and why.
+    pub misplaced_docs: Vec<(u32, &'static str)>,
 }

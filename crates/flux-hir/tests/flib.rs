@@ -4,7 +4,7 @@ use flux_hir::flib::{
 use flux_hir::{CrateId, ItemTree, SourceDb};
 use flux_intern::Symbol;
 
-fn encode(items: &ItemTree, krate: CrateId) -> Vec<u8> {
+fn encoder(items: &ItemTree, krate: CrateId) -> Encoder {
     let mut ids = IdMap::strict();
     CrateIndices::collect(items, krate)
         .add_mapping(&mut ids, krate, 0)
@@ -15,7 +15,11 @@ fn encode(items: &ItemTree, krate: CrateId) -> Vec<u8> {
             .add_mapping(&mut ids, dep, index + 1)
             .unwrap();
     }
-    let mut encoder = Encoder::with_ids(ids);
+    Encoder::with_ids(ids)
+}
+
+fn encode(items: &ItemTree, krate: CrateId) -> Vec<u8> {
+    let mut encoder = encoder(items, krate);
     write_items(items, krate, &mut encoder).unwrap();
     encoder.into_bytes()
 }
@@ -61,7 +65,10 @@ fn repeated_native_link_requirements_keep_their_order_and_kind() {
     use flux_hir::NativeKind::{Dylib, Static};
     assert!(links.ends_with(&[("first", Static), ("first", Dylib), ("second", Static)]));
     assert_eq!(links.iter().filter(|(name, _)| *name == "first").count(), 2);
-    assert_eq!(links.iter().filter(|(name, _)| *name == "second").count(), 1);
+    assert_eq!(
+        links.iter().filter(|(name, _)| *name == "second").count(),
+        1
+    );
 }
 
 #[test]
@@ -166,14 +173,24 @@ fn packed_dependencies_use_the_same_width_for_every_slot() {
     let mut encoder = IdMap::for_dependencies(600).unwrap();
     let mut decoder = IdMap::for_dependencies(600).unwrap();
     for (slot, functions) in [(0, vec![1]), (513, vec![31, 40]), (4, vec![20, 17])] {
-        let indices = CrateIndices { functions, ..CrateIndices::default() };
-        indices.add_mapping(&mut encoder, CrateId(slot), slot).unwrap();
-        indices.add_decode_mapping(&mut decoder, CrateId(slot), slot).unwrap();
+        let indices = CrateIndices {
+            functions,
+            ..CrateIndices::default()
+        };
+        indices
+            .add_mapping(&mut encoder, CrateId(slot), slot)
+            .unwrap();
+        indices
+            .add_decode_mapping(&mut decoder, CrateId(slot), slot)
+            .unwrap();
     }
     for function in [1, 17, 20, 31, 40] {
         let wire = encoder.get(IdKind::Function, function).unwrap();
         assert_eq!(decoder.get(IdKind::Function, wire).unwrap(), function);
-        assert_eq!(decoder.inverse().unwrap().get(IdKind::Function, function), Ok(wire));
+        assert_eq!(
+            decoder.inverse().unwrap().get(IdKind::Function, function),
+            Ok(wire)
+        );
     }
     assert_eq!(decoder.get(IdKind::Crate, 513), Ok(513));
     assert!(decoder.get(IdKind::Crate, 512).is_err());
@@ -368,6 +385,26 @@ fn imported_edition(source: &str, edition: flux_syntax::Edition) -> (SourceDb, I
 }
 
 #[test]
+fn types_as_deep_as_rustc_accepts_are_written_and_deeper_ones_name_their_item() {
+    let source = |depth| {
+        let ty = format!("{}u8{}", "Option<".repeat(depth), ">".repeat(depth));
+        format!("pub fn shallow() {{}} pub fn deep(_: {ty}) {{}}")
+    };
+    imported(&source(126));
+    let mut db = SourceDb::new();
+    let root = db.add("deep.rs", source(200));
+    let hir = flux_hir::lower(&mut db, root, Symbol::intern("deep"));
+    assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    let owner = CrateId(hir.items.crates.len() as u32 - 1);
+    let mut encoder = encoder(&hir.items, owner);
+    let error = write_items(&hir.items, owner, &mut encoder).unwrap_err();
+    assert_eq!(
+        encoder.describe(&error, &hir.items),
+        "metadata nesting limit exceeded in function `deep`"
+    );
+}
+
+#[test]
 fn imported_name_resolution_matches_source_graph_for_aliases_and_privacy() {
     let dependency = r#"
         mod hidden { pub struct Value; pub fn helper() {} }
@@ -430,7 +467,8 @@ fn crate_configuration_survives_metadata_roundtrip() {
     let mut db = SourceDb::new();
     let root = db.add(
         "configured.rs",
-        "#[cfg(feature = \"enabled\")] pub struct Enabled; pub fn function() {}",
+        "#![recursion_limit = \"1000001\"]
+         #[cfg(feature = \"enabled\")] pub struct Enabled; pub fn function() {}",
     );
     db.set_crate_cfg(
         root,
@@ -467,6 +505,7 @@ fn crate_configuration_survives_metadata_roundtrip() {
     assert_eq!(after.cfg, before.cfg);
     assert_eq!(after.environment, before.environment);
     assert_eq!(after.compilation_dir, before.compilation_dir);
+    assert_eq!(after.recursion_limit, 1_000_001);
     assert_eq!(
         encode(&items, loaded),
         bytes,

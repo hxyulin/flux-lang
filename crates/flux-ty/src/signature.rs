@@ -1,14 +1,17 @@
 //! Resolve and validate item signatures, extending the frozen library tables.
+use std::borrow::Cow;
+
 use super::{
     ArgTys, ArrayLens, Builtins, Core, Diagnostic, FnSig, FxHashMap, Generics, ItemCounts, ItemLoc,
     ItemTree, LenValues, Mutability, OnceLock, Owner, Predicate, Signatures, Symbol, TextRange,
-    TraitSig, Ty, TyKind, TypeRef, TypeScope, check_alias, check_const_params, check_type_defaults,
-    contains, core_lens_values, discriminant_ty, duplicate_assoc_items, generic_consts,
-    generic_names, impl_index, impl_type, in_scope, kw, mentions_param, not_sync, opaque_sigs,
-    param_const_ty, params_of, regions, resolve_generic_arg, resolve_or_report, resolve_predicates,
-    resolve_type, self_ty, supported_union_member, traits, unsized_argument, unsized_error,
-    uses_param,
+    TraitSig, Ty, TyKind, TypeRef, TypeScope, alias_cache, check_alias, check_const_params,
+    check_type_defaults, constrains_param, contains, core_lens_values, discriminant_ty,
+    duplicate_assoc_items, generic_consts, generic_names, impl_index, impl_type, in_scope, kw,
+    not_sync, opaque_sigs, param_const_ty, params_of, regions, resolve_generic_arg,
+    resolve_or_report, resolve_predicates, resolve_type, self_ty, supported_union_member, traits,
+    unsized_argument, unsized_error, uses_param,
 };
+use flux_hir::FileId;
 use flux_solve::{is_lang_struct, maybe_unsized, unsized_params};
 
 /// The signature of every function and the field types of every struct
@@ -129,35 +132,101 @@ pub(super) fn extend_signatures(
             .extend(lens.arg_tys.iter().map(|(&id, &ty)| (id, ty)));
     }
     let mut diagnostics = Vec::new();
-    let mut error = |file, range, message: &str| {
-        let mut d = Diagnostic::new(range, message);
-        d.file = file;
-        diagnostics.push(d);
-    };
     let mut reported = Vec::new();
-    fn resolve(
-        items: &ItemTree,
-        loc: ItemLoc,
-        ty: &TypeRef,
-        scope: TypeScope<'_>,
-        range: TextRange,
-        reported: &mut Vec<Diagnostic>,
-    ) -> Ty {
-        let start = reported.len();
-        let ty = resolve_or_report(items, loc.module, ty, scope, range, reported);
-        for d in &mut reported[start..] {
-            d.file = loc.file;
-        }
-        ty
-    }
-    let in_file = |errors: Vec<(TextRange, String)>, file, reported: &mut Vec<Diagnostic>| {
-        reported.extend(errors.into_iter().map(|(range, message)| Diagnostic {
-            file,
-            range,
-            message,
-        }));
-    };
     // Traits' defaults first: bounds anywhere may leave them out.
+    trait_defaults(items, &mut sigs, from, lens, &mut reported);
+    let _aliases = alias_cache::reuse_aliases(items, &sigs.trait_defaults);
+    alias_cache::expand_aliases(
+        items,
+        from.type_aliases as usize,
+        lens,
+        &sigs.trait_defaults,
+    );
+    trait_headers(items, &mut sigs, from, lens, &mut reported);
+    // Impl self types may name outputs inherited from traits declared in
+    // this source graph, so resolve them after the trait headers exist.
+    for (id, imp) in items.impls.iter().skip(from.impls as usize) {
+        let ty = impl_type(items, &sigs, imp, lens, &mut reported);
+        sigs.impls.insert(id, ty);
+    }
+    sigs.impl_index = impl_index::ImplIndex::new(items, &sigs);
+    struct_fields(items, &mut sigs, from, lens, &mut reported);
+    impl_headers(items, &mut sigs, from, lens, &mut reported);
+    check_struct_layouts(items, &sigs, from, &mut reported);
+    const_types(items, &mut sigs, from, lens, &mut reported);
+    fn_signatures(items, &mut sigs, from, lens, &mut reported);
+    for (id, i, message) in unused_params(items, &sigs, from) {
+        let s = &items.structs[id];
+        error(
+            &mut diagnostics,
+            s.loc.file,
+            s.generics.params[i].range,
+            &message,
+        );
+    }
+    for (id, alias) in items.type_aliases.iter().skip(from.type_aliases as usize) {
+        check_alias(items, id, alias, lens, &sigs, &mut reported);
+    }
+    regions::resolve_regions(items, &mut sigs, from, &mut reported);
+    traits::check_well_formed(items, &sigs, from, &mut reported);
+    duplicate_assoc_items(items, &sigs, &mut reported, from.impls as usize);
+    let deferred = traits::check_impls(items, &sigs, &mut reported, checked_impls);
+    sigs.pending_impl_return_auto_traits.extend(deferred);
+    sigs.pending_auto_trait_proofs |= !sigs.pending_impl_return_auto_traits.is_empty();
+    // Union fields are checked after all signatures and impl predicates exist:
+    // a concrete generic struct's Copy impl may depend on its arguments.
+    check_unions(items, &sigs, from, &mut reported);
+    sigs.cyclic |= traits::check_supertrait_cycles(items, &sigs, &mut reported, from);
+    traits::check_trivial_bounds(items, &sigs, &mut reported, from);
+    check_impl_params(items, &sigs, from, &mut diagnostics);
+    check_sizes(items, &mut sigs, from, &mut diagnostics);
+    check_c_abi(items, &sigs, from, &mut diagnostics);
+    diagnostics.extend(reported);
+    regions::check_trait_admission(items, &sigs, from, &mut diagnostics);
+    crate::sized_dispatch::validate(items, &mut sigs, &mut diagnostics);
+    (sigs, diagnostics)
+}
+
+fn error(diagnostics: &mut Vec<Diagnostic>, file: FileId, range: TextRange, message: &str) {
+    diagnostics.push(Diagnostic {
+        file,
+        range,
+        message: message.to_owned(),
+    });
+}
+
+fn in_file(errors: Vec<(TextRange, String)>, file: FileId, reported: &mut Vec<Diagnostic>) {
+    reported.extend(errors.into_iter().map(|(range, message)| Diagnostic {
+        file,
+        range,
+        message,
+    }));
+}
+
+fn resolve(
+    items: &ItemTree,
+    loc: ItemLoc,
+    ty: &TypeRef,
+    scope: TypeScope<'_>,
+    range: TextRange,
+    reported: &mut Vec<Diagnostic>,
+) -> Ty {
+    let start = reported.len();
+    let ty = resolve_or_report(items, loc.module, ty, scope, range, reported);
+    for d in &mut reported[start..] {
+        d.file = loc.file;
+    }
+    ty
+}
+
+/// The defaults of traits' parameters.
+fn trait_defaults(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    lens: Option<&ArrayLens<'_>>,
+    reported: &mut Vec<Diagnostic>,
+) {
     let mut defaults = std::mem::take(&mut sigs.trait_defaults);
     for (id, t) in items.traits.iter().skip(from.traits as usize) {
         let generics = generic_names(items, Some(Owner::Trait(id)), &Generics::default());
@@ -194,10 +263,20 @@ pub(super) fn extend_signatures(
                 ))
             })
             .collect();
-        in_file(errors, t.loc.file, &mut reported);
+        in_file(errors, t.loc.file, reported);
         defaults.insert(id, resolved);
     }
     sigs.trait_defaults = defaults;
+}
+
+/// Traits' bounds and associated types.
+fn trait_headers(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    lens: Option<&ArrayLens<'_>>,
+    reported: &mut Vec<Diagnostic>,
+) {
     for (id, t) in items.traits.iter().skip(from.traits as usize) {
         let generics = generic_names(items, Some(Owner::Trait(id)), &Generics::default());
         let consts = generic_consts(
@@ -210,7 +289,7 @@ pub(super) fn extend_signatures(
         let bounds = [flux_solve::traits::trait_self_predicate(items, id)];
         let mut errors = Vec::new();
         check_const_params(items, t.loc.module, &t.generics, &generics, &mut errors);
-        in_file(errors, t.loc.file, &mut reported);
+        in_file(errors, t.loc.file, reported);
         let scope = TypeScope {
             self_ty: Some(self_param),
             generics: &generics,
@@ -228,14 +307,14 @@ pub(super) fn extend_signatures(
         // resolving edges; the final pass below reports predicate errors.
         let header = resolve_predicates(
             items,
-            &sigs,
+            sigs,
             t.loc.module,
             &t.generics,
             scope,
             &mut Vec::new(),
         );
         let header_bounds: Vec<_> = bounds.iter().chain(&header.predicates).copied().collect();
-        let header_bounds = flux_solve::traits::elaborate(&sigs, &header_bounds);
+        let header_bounds = flux_solve::traits::elaborate(sigs, &header_bounds);
         let scope = TypeScope {
             bounds: &header_bounds,
             ..scope
@@ -259,14 +338,14 @@ pub(super) fn extend_signatures(
             .copied()
             .chain(supertraits.iter().map(|tr| tr.with_self(self_param)))
             .collect();
-        let declared_bounds = flux_solve::traits::elaborate(&sigs, &declared_bounds);
+        let declared_bounds = flux_solve::traits::elaborate(sigs, &declared_bounds);
         let scope = TypeScope {
             bounds: &declared_bounds,
             ..scope
         };
         let mut predicates = Vec::new();
         let resolved =
-            resolve_predicates(items, &sigs, t.loc.module, &t.generics, scope, &mut errors);
+            resolve_predicates(items, sigs, t.loc.module, &t.generics, scope, &mut errors);
         let mut projected_supertraits = Vec::new();
         if resolved.predicates.len() == t.generics.predicates.len() {
             for (written, &predicate) in t.generics.predicates.iter().zip(&resolved.predicates) {
@@ -338,7 +417,7 @@ pub(super) fn extend_signatures(
                     .map(|trait_ref| trait_ref.with_self(self_param)),
             )
             .collect();
-        let owner_bounds = flux_solve::traits::elaborate(&sigs, &owner_bounds);
+        let owner_bounds = flux_solve::traits::elaborate(sigs, &owner_bounds);
         let scope = TypeScope {
             bounds: &owner_bounds,
             ..scope
@@ -361,7 +440,7 @@ pub(super) fn extend_signatures(
             check_const_params(items, t.loc.module, &ty.generics, &names, &mut errors);
             let resolved = resolve_predicates(
                 items,
-                &sigs,
+                sigs,
                 t.loc.module,
                 &ty.generics,
                 family_scope,
@@ -372,7 +451,7 @@ pub(super) fn extend_signatures(
                 .chain(&resolved.predicates)
                 .copied()
                 .collect();
-            let family_bounds = flux_solve::traits::elaborate(&sigs, &family_bounds);
+            let family_bounds = flux_solve::traits::elaborate(sigs, &family_bounds);
             let family_scope = TypeScope {
                 bounds: &family_bounds,
                 in_associated_output_bound: true,
@@ -411,7 +490,7 @@ pub(super) fn extend_signatures(
                 },
             ));
         }
-        in_file(errors, t.loc.file, &mut reported);
+        in_file(errors, t.loc.file, reported);
         let defaults = sigs.trait_defaults.get(id).cloned().unwrap_or_default();
         sigs.traits.insert(
             id,
@@ -430,15 +509,17 @@ pub(super) fn extend_signatures(
             sigs.trait_projections.insert(id, projections.into());
         }
     }
-    // Impl self types may name outputs inherited from traits declared in
-    // this source graph, so resolve them after the trait headers exist.
-    for (id, imp) in items.impls.iter().skip(from.impls as usize) {
-        let ty = impl_type(items, &sigs, imp, lens, &mut reported);
-        sigs.impls.insert(id, ty);
-    }
-    sigs.impl_index = impl_index::ImplIndex::new(items, &sigs);
-    // Structs' bounds, then their fields, in which `T::Out` may name
-    // the associated type of a bound on `T`.
+}
+
+/// Structs' bounds, then their fields, in which `T::Out` may name the
+/// associated type of a bound on `T`.
+fn struct_fields(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    lens: Option<&ArrayLens<'_>>,
+    reported: &mut Vec<Diagnostic>,
+) {
     for (id, s) in items.structs.iter().skip(from.structs as usize) {
         if s.is_union {
             sigs.unions.insert(id);
@@ -465,16 +546,16 @@ pub(super) fn extend_signatures(
         };
         let mut errors = Vec::new();
         check_const_params(items, s.loc.module, &s.generics, &generics, &mut errors);
-        let own = resolve_predicates(items, &sigs, s.loc.module, &s.generics, scope, &mut errors);
-        in_file(errors, s.loc.file, &mut reported);
-        let bounds = flux_solve::traits::elaborate(&sigs, &own.predicates);
+        let own = resolve_predicates(items, sigs, s.loc.module, &s.generics, scope, &mut errors);
+        in_file(errors, s.loc.file, reported);
+        let bounds = flux_solve::traits::elaborate(sigs, &own.predicates);
         let scope = TypeScope {
             bounds: &bounds,
             ..scope
         };
         let mut default_errors = Vec::new();
         check_type_defaults(items, &s.generics, s.loc.module, scope, &mut default_errors);
-        in_file(default_errors, s.loc.file, &mut reported);
+        in_file(default_errors, s.loc.file, reported);
         let mut starts = Vec::new();
         let mut fields: Vec<Ty> = Vec::new();
         for v in 0..s.variant_count() as u32 {
@@ -483,11 +564,12 @@ pub(super) fn extend_signatures(
             fields.extend(
                 variant
                     .iter()
-                    .map(|f| resolve(items, s.loc, &f.ty, scope, f.range, &mut reported)),
+                    .map(|f| resolve(items, s.loc, &f.ty, scope, f.range, reported)),
             );
         }
         starts.push(fields.len() as u32);
         sigs.structs.insert(id, Ty::list(&fields));
+        sigs.projecting_structs = Default::default();
         if s.is_enum() {
             sigs.variant_starts.insert(id, starts.into());
             sigs.discriminants.insert(id, discriminant_ty(items, id));
@@ -499,6 +581,16 @@ pub(super) fn extend_signatures(
             sigs.struct_projections.insert(id, own.projections.into());
         }
     }
+}
+
+/// The traits, bounds and associated types of `impl` blocks.
+fn impl_headers(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    lens: Option<&ArrayLens<'_>>,
+    reported: &mut Vec<Diagnostic>,
+) {
     for (id, imp) in items.impls.iter().skip(from.impls as usize) {
         if imp.trait_ref.is_none() && imp.generics.predicates.is_empty() {
             continue;
@@ -527,8 +619,8 @@ pub(super) fn extend_signatures(
         let mut self_trait = None;
         let mut projections = Vec::new();
         let resolved =
-            resolve_predicates(items, &sigs, imp.module, &imp.generics, scope, &mut errors);
-        let bounds = flux_solve::traits::elaborate(&sigs, &resolved.predicates);
+            resolve_predicates(items, sigs, imp.module, &imp.generics, scope, &mut errors);
+        let bounds = flux_solve::traits::elaborate(sigs, &resolved.predicates);
         let scope = TypeScope {
             bounds: &bounds,
             ..scope
@@ -553,9 +645,9 @@ pub(super) fn extend_signatures(
             (Vec::new(), Vec::new())
         } else {
             let supertraits =
-                flux_solve::traits::associated_self_bounds(&sigs, self_trait, Some(self_ty));
+                flux_solve::traits::associated_self_bounds(sigs, self_trait, Some(self_ty));
             let inherited =
-                flux_solve::traits::associated_self_types(items, &sigs, &supertraits, None);
+                flux_solve::traits::associated_self_types(items, sigs, &supertraits, None);
             (supertraits, inherited)
         };
         let scope = TypeScope {
@@ -583,7 +675,7 @@ pub(super) fn extend_signatures(
             check_const_params(items, imp.module, &definition.generics, &names, &mut errors);
             let resolved = resolve_predicates(
                 items,
-                &sigs,
+                sigs,
                 imp.module,
                 &definition.generics,
                 family_scope,
@@ -591,7 +683,7 @@ pub(super) fn extend_signatures(
             );
             let family_bounds: Vec<_> =
                 bounds.iter().chain(&resolved.predicates).copied().collect();
-            let family_bounds = flux_solve::traits::elaborate(&sigs, &family_bounds);
+            let family_bounds = flux_solve::traits::elaborate(sigs, &family_bounds);
             let family_scope = TypeScope {
                 bounds: &family_bounds,
                 ..family_scope
@@ -622,7 +714,7 @@ pub(super) fn extend_signatures(
             ));
         }
         sigs.impl_families.insert(id, families.into());
-        in_file(errors, imp.file, &mut reported);
+        in_file(errors, imp.file, reported);
         if !types.is_empty() {
             sigs.impl_types.insert(id, types.into());
         }
@@ -633,10 +725,19 @@ pub(super) fn extend_signatures(
             sigs.impl_projections.insert(id, projections.into());
         }
     }
+}
+
+/// Checks `repr(transparent)` and where unsized fields are.
+fn check_struct_layouts(
+    items: &ItemTree,
+    sigs: &Signatures,
+    from: ItemCounts,
+    reported: &mut Vec<Diagnostic>,
+) {
     for (id, data) in items.structs.iter().skip(from.structs as usize) {
         let parameters = unsized_params(items, None, &data.generics);
         let bounds = flux_solve::traits::elaborate(
-            &sigs,
+            sigs,
             sigs.struct_predicates
                 .get(id)
                 .map_or(&[][..], |bounds| bounds),
@@ -645,10 +746,10 @@ pub(super) fn extend_signatures(
             .struct_projections
             .get(id)
             .map_or_else(Vec::new, |p| p.to_vec());
-        projections.extend(flux_solve::traits::implied_projections(&sigs, &bounds));
+        projections.extend(flux_solve::traits::implied_projections(sigs, &bounds));
         let normalize = |ty: Ty| {
             if ty.has_aliases() {
-                flux_solve::traits::normalize(items, &sigs, &projections, ty)
+                flux_solve::traits::normalize(items, sigs, &projections, ty)
             } else {
                 ty
             }
@@ -658,7 +759,7 @@ pub(super) fn extend_signatures(
             let nontrivial = fields
                 .iter()
                 .filter(|&&ty| {
-                    transparent_field_shape(items, &sigs, normalize(ty), &mut Vec::new())
+                    transparent_field_shape(items, sigs, normalize(ty), &mut Vec::new())
                         != (true, true)
                 })
                 .count();
@@ -673,7 +774,7 @@ pub(super) fn extend_signatures(
         }
         for variant in 0..data.variant_count() as u32 {
             let fields = flux_solve::variant_fields(
-                &sigs,
+                sigs,
                 Ty::adt(id, data.name, &params_of(&data.generics, 0)),
                 variant,
             )
@@ -684,7 +785,7 @@ pub(super) fn extend_signatures(
                     struct_fields: Some(&sigs.structs),
                     unsized_params: &parameters,
                     bounds: &bounds,
-                    size_sigs: Some(&sigs),
+                    size_sigs: Some(sigs),
                     ..TypeScope::default()
                 };
                 if let Some(arg) = unsized_argument(items, scope, ty) {
@@ -695,7 +796,7 @@ pub(super) fn extend_signatures(
                     error.file = data.loc.file;
                     reported.push(error);
                 }
-                if maybe_unsized(items, &sigs, ty, &parameters, &bounds) {
+                if maybe_unsized(items, sigs, ty, &parameters, &bounds) {
                     let valid_tail = !data.is_enum() && !data.is_union && index + 1 == fields.len();
                     let message = if !valid_tail {
                         Some("only the last field of a struct may be unsized")
@@ -712,6 +813,16 @@ pub(super) fn extend_signatures(
             }
         }
     }
+}
+
+/// The types of constants and statics.
+fn const_types(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    lens: Option<&ArrayLens<'_>>,
+    reported: &mut Vec<Diagnostic>,
+) {
     for (id, konst) in items.consts.iter().skip(from.consts as usize) {
         // A discriminant has the enum's `repr` type.
         if let Some((strukt, _)) = konst.discriminant {
@@ -729,23 +840,23 @@ pub(super) fn extend_signatures(
         let generics = generic_names(items, konst.owner, &Generics::default());
         // Its owner's bounds, for `Self::A` or `T::A` in its type.
         let bounds = flux_solve::traits::elaborate(
-            &sigs,
-            &flux_solve::traits::owner_predicates(items, &sigs, konst.owner),
+            sigs,
+            &flux_solve::traits::owner_predicates(items, sigs, konst.owner),
         );
         let self_trait = konst
             .owner
             .and_then(Owner::as_impl)
             .and_then(|imp| sigs.impl_traits.get(imp).copied());
         let self_supertraits = flux_solve::traits::associated_self_bounds(
-            &sigs,
+            sigs,
             self_trait,
-            self_ty(&sigs, konst.owner),
+            self_ty(sigs, konst.owner),
         );
         let self_inherited_types =
-            flux_solve::traits::associated_self_types(items, &sigs, &self_supertraits, None);
+            flux_solve::traits::associated_self_types(items, sigs, &self_supertraits, None);
         let scope = TypeScope {
             opaque_self: None,
-            self_ty: self_ty(&sigs, konst.owner),
+            self_ty: self_ty(sigs, konst.owner),
             self_impl: konst.owner.and_then(Owner::as_impl),
             self_supertraits: &self_supertraits,
             self_inherited_types: &self_inherited_types,
@@ -760,7 +871,7 @@ pub(super) fn extend_signatures(
             lifetime_bounds: &[],
             in_fn_pointer: false,
             defer_projection_sizes: false,
-            size_sigs: Some(&sigs),
+            size_sigs: Some(sigs),
             in_trait_bound: false,
             in_associated_output_bound: false,
             self_trait: konst
@@ -774,14 +885,7 @@ pub(super) fn extend_signatures(
             function: None,
             unsized_params: &[],
         };
-        let mut ty = resolve(
-            items,
-            konst.loc,
-            &konst.ty,
-            scope,
-            konst.ty_range,
-            &mut reported,
-        );
+        let mut ty = resolve(items, konst.loc, &konst.ty, scope, konst.ty_range, reported);
         if scope.is_unsized(items, ty) {
             let mut d = Diagnostic::new(konst.ty_range, unsized_error(ty));
             d.file = konst.loc.file;
@@ -807,7 +911,7 @@ pub(super) fn extend_signatures(
             }
             if mutable_ref(ty) {
                 error("mutable references in statics are not supported yet".to_owned());
-            } else if !mutable && let Some(pointer) = not_sync(items, &sigs, ty, &mut Vec::new()) {
+            } else if !mutable && let Some(pointer) = not_sync(items, sigs, ty, &mut Vec::new()) {
                 // Name the innermost failing type, including a trait
                 // object's lifetime bound as rustc does.
                 let name = if pointer.is_dyn() {
@@ -820,6 +924,17 @@ pub(super) fn extend_signatures(
         }
         sigs.consts.insert(id, ty);
     }
+}
+
+/// Functions' bounds, parameters and return types.
+fn fn_signatures(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    lens: Option<&ArrayLens<'_>>,
+    reported: &mut Vec<Diagnostic>,
+) {
+    let mut inherited = None;
     for (id, function) in items.functions.iter().skip(from.functions as usize) {
         let generics = generic_names(items, function.owner, &function.generics);
         let consts = generic_consts(
@@ -837,42 +952,19 @@ pub(super) fn extend_signatures(
             &generics,
             &mut errors,
         );
-        in_file(errors, function.loc.file, &mut reported);
-        let self_trait = items
-            .impl_of(id)
-            .and_then(|imp| sigs.impl_traits.get(imp).copied());
-        let owner_bounds = flux_solve::traits::owner_predicates(items, &sigs, function.owner);
-        let self_types: Vec<(Symbol, Ty)> = match items.impl_of(id) {
-            Some(imp) if self_trait.is_some() => {
-                sigs.impl_types.get(imp).map_or(Vec::new(), |t| t.to_vec())
+        in_file(errors, function.loc.file, reported);
+        // An owner's functions follow each other.
+        let inherited = match &mut inherited {
+            Some((owner, inherited)) if *owner == function.owner => inherited,
+            last => {
+                let inherited = Inherited::new(items, sigs, function.owner, &unsized_params);
+                &last.insert((function.owner, inherited)).1
             }
-            _ => Vec::new(),
         };
-        let self_supertraits = flux_solve::traits::associated_self_bounds(
-            &sigs,
-            self_trait,
-            self_ty(&sigs, function.owner),
-        );
-        let inherited_env = flux_solve::traits::elaborate(&sigs, &owner_bounds);
-        let inherited_projections =
-            flux_solve::traits::caller_owner_projections_of(items, &sigs, function.owner);
-        let inherited_proof = flux_solve::traits::RigidSolver::new(
-            items,
-            &sigs,
-            &inherited_env,
-            &inherited_projections,
-            &unsized_params,
-        );
-        let self_inherited_types = flux_solve::traits::associated_self_types(
-            items,
-            &sigs,
-            &self_supertraits,
-            Some(&inherited_proof),
-        );
         let scope = TypeScope {
             // Tuple constructors reuse their fields' written types. `Self`
             // in those types still names the declaring ADT, not a free function.
-            self_ty: self_ty(&sigs, function.owner).or_else(|| {
+            self_ty: self_ty(sigs, function.owner).or_else(|| {
                 function.ctor.map(|(strukt, _)| {
                     Ty::adt(
                         strukt,
@@ -881,16 +973,16 @@ pub(super) fn extend_signatures(
                     )
                 })
             }),
-            self_supertraits: &self_supertraits,
-            self_inherited_types: &self_inherited_types,
+            self_supertraits: &inherited.self_supertraits,
+            self_inherited_types: &inherited.self_inherited_types,
             generics: &generics,
             consts: &consts,
             unsized_params: &unsized_params,
             signature_of: Some("functions"),
             self_impl: items.impl_of(id),
-            size_sigs: Some(&sigs),
-            self_trait,
-            self_types: &self_types,
+            size_sigs: Some(sigs),
+            self_trait: inherited.self_trait,
+            self_types: &inherited.self_types,
             defaults: Some(&sigs.trait_defaults),
             struct_fields: Some(&sigs.structs),
             lens,
@@ -900,46 +992,42 @@ pub(super) fn extend_signatures(
         // their associated types.
         let mut own = traits::Bounds::default();
         if !function.generics.predicates.is_empty() {
-            let elaborated = flux_solve::traits::elaborate(&sigs, &owner_bounds);
             let scope = TypeScope {
-                bounds: &elaborated,
+                bounds: &inherited.env,
                 ..scope
             };
             let mut errors = Vec::new();
             own = resolve_predicates(
                 items,
-                &sigs,
+                sigs,
                 function.loc.module,
                 &function.generics,
                 scope,
                 &mut errors,
             );
-            in_file(errors, function.loc.file, &mut reported);
+            in_file(errors, function.loc.file, reported);
         }
-        let all: Vec<Predicate> = owner_bounds
-            .iter()
-            .chain(&own.predicates)
-            .copied()
-            .collect();
-        let bounds = flux_solve::traits::elaborate(&sigs, &all);
+        let bounds = if own.predicates.is_empty() {
+            Cow::Borrowed(&inherited.env)
+        } else {
+            let all = [&inherited.bounds[..], &own.predicates].concat();
+            Cow::Owned(flux_solve::traits::elaborate(sigs, &all))
+        };
         let scope = TypeScope {
             bounds: &bounds,
             ..scope
         };
-        // Parameters and return values must be sized; a declaration
-        // without a body may name a trait's `Self` or a `?Sized`
-        // parameter, as rustc checks only bodies' (and not where a bound
-        // makes the type `Sized`).
-        let has_body = function.has_body;
+        // Parameters and return values must be sized where there is a body.
+        // A declaration may name any type, as in rustc.
         let sized = |ty: Ty, range: TextRange, reported: &mut Vec<Diagnostic>| {
             // A DST tuple struct has a constructor item but cannot be built
             // by value. Calls are rejected by the ordinary value checks.
-            if function.ctor.is_some() {
+            if function.ctor.is_some() || !function.has_body {
                 return ty;
             }
             // A parameter keeps its type, which the body's bindings have.
             if matches!(ty.kind(), TyKind::Param(_)) {
-                if has_body && scope.is_unsized(items, ty) {
+                if scope.is_unsized(items, ty) {
                     let mut d = Diagnostic::new(range, unsized_error(ty));
                     d.file = function.loc.file;
                     reported.push(d);
@@ -973,10 +1061,10 @@ pub(super) fn extend_signatures(
                 let errors = if function.ctor.is_some() {
                     &mut ctor_errors
                 } else {
-                    &mut reported
+                    &mut *reported
                 };
                 let ty = resolve(items, function.loc, &p.ty, scope, p.range, errors);
-                sized(ty, p.range, &mut reported)
+                sized(ty, p.range, reported)
             })
             .collect();
         if function.has_self
@@ -985,15 +1073,15 @@ pub(super) fn extend_signatures(
             && flux_solve::receiver_shape(items, receiver, self_ty).is_none()
         {
             let mut projections =
-                flux_solve::traits::caller_owner_projections(&sigs, function.owner);
+                flux_solve::traits::caller_owner_projections(sigs, function.owner);
             projections.extend_from_slice(&own.projections);
             projections.extend(flux_solve::traits::caller_supertrait_projections(
-                &sigs, &bounds,
+                sigs, &bounds,
             ));
             let normalize = |ty| {
                 flux_solve::traits::normalize_with_memberships(
                     items,
-                    &sigs,
+                    sigs,
                     &projections,
                     &bounds,
                     ty,
@@ -1028,10 +1116,10 @@ pub(super) fn extend_signatures(
                     ..scope
                 },
                 function.ret_range,
-                &mut reported,
+                reported,
             )
         };
-        let ret = sized(ret, function.ret_range, &mut reported);
+        let ret = sized(ret, function.ret_range, reported);
         if !function.opaques.is_empty() {
             let mut errors = Vec::new();
             let opaques = opaque_sigs(
@@ -1043,7 +1131,7 @@ pub(super) fn extend_signatures(
                 },
                 &mut errors,
             );
-            in_file(errors, function.loc.file, &mut reported);
+            in_file(errors, function.loc.file, reported);
             sigs.opaques.insert(id, opaques);
         }
         sigs.fns.insert(id, FnSig { params, ret });
@@ -1054,90 +1142,31 @@ pub(super) fn extend_signatures(
             sigs.fn_projections.insert(id, own.projections.into());
         }
     }
-    for (id, s) in items.structs.iter().skip(from.structs as usize) {
-        // A parameter must be a field's type, of some variant for an
-        // enum, except `PhantomData`'s, which acts as if it were one.
-        if is_lang_struct(items, id, "phantom_data") {
-            continue;
-        }
-        let fields = sigs.structs[id];
-        let mut used: Vec<bool> = s
-            .generics
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, parameter)| {
-                parameter.is_const() || fields.iter().any(|&field| uses_param(field, i as u32))
-            })
-            .collect();
-        // A stored F also uses T when a declared equality fixes F::Output = T.
-        // Ordinary trait arguments do not determine their parameters this way.
-        loop {
-            let mut progress = false;
-            for projection in sigs.struct_projections.get(id).into_iter().flatten() {
-                if (0..used.len()).any(|i| {
-                    !used[i]
-                        && projection
-                            .alias
-                            .args
-                            .iter()
-                            .chain(projection.alias.family_args)
-                            .any(|&ty| uses_param(ty, i as u32))
-                }) {
-                    continue;
-                }
-                for (i, used) in used.iter_mut().enumerate() {
-                    if !*used && uses_param(projection.ty, i as u32) {
-                        *used = true;
-                        progress = true;
-                    }
-                }
-            }
-            if !progress {
-                break;
-            }
-        }
-        for (i, param) in s.generics.params.iter().enumerate() {
-            // Const parameters need not be used, as in rustc.
-            if param.is_const() {
-                continue;
-            }
-            if !used[i] && !fields.contains(&Ty::ERROR) {
-                error(
-                    s.loc.file,
-                    param.range,
-                    &format!("type parameter `{}` is never used", param.name),
-                );
-            }
-        }
-    }
-    for (id, alias) in items.type_aliases.iter().skip(from.type_aliases as usize) {
-        check_alias(items, id, alias, lens, &sigs, &mut reported);
-    }
-    regions::resolve_regions(items, &mut sigs, from, &mut reported);
-    traits::check_well_formed(items, &sigs, from, &mut reported);
-    duplicate_assoc_items(items, &sigs, &mut reported, from.impls as usize);
-    let deferred = traits::check_impls(items, &sigs, &mut reported, checked_impls);
-    sigs.pending_impl_return_auto_traits.extend(deferred);
-    sigs.pending_auto_trait_proofs |= !sigs.pending_impl_return_auto_traits.is_empty();
-    // Union fields are checked after all signatures and impl predicates exist:
-    // a concrete generic struct's Copy impl may depend on its arguments.
+}
+
+/// Checks unions' fields.
+fn check_unions(
+    items: &ItemTree,
+    sigs: &Signatures,
+    from: ItemCounts,
+    reported: &mut Vec<Diagnostic>,
+) {
     for (id, data) in items.structs.iter().skip(from.structs as usize) {
         if !data.is_union {
             continue;
         }
         let env = flux_solve::traits::elaborate(
-            &sigs,
+            sigs,
             sigs.struct_predicates.get(id).map_or(&[][..], |p| p),
         );
         for (index, (field, &ty)) in data.fields.iter().zip(sigs.structs[id]).enumerate() {
             if ty.has_error() {
                 continue;
             }
-            let ty = flux_solve::traits::normalize(items, &sigs, &[], ty);
+            let ty = flux_solve::traits::normalize(items, sigs, &[], ty);
             let message = if !supported_union_member(
                 items,
-                &sigs,
+                sigs,
                 id,
                 index,
                 ty,
@@ -1146,8 +1175,8 @@ pub(super) fn extend_signatures(
             ) {
                 Some("this union field type is not supported yet")
             } else if !matches!(ty.kind(), TyKind::Adt(adt, _) if is_lang_struct(items, adt.strukt, "manually_drop"))
-                && (!flux_solve::traits::is_copy(items, &sigs, &env, ty)
-                    || flux_solve::traits::needs_drop(items, &sigs, &env, ty))
+                && (!flux_solve::traits::is_copy(items, sigs, &env, ty)
+                    || flux_solve::traits::needs_drop(items, sigs, &env, ty))
             {
                 Some("union fields must implement Copy")
             } else {
@@ -1160,8 +1189,15 @@ pub(super) fn extend_signatures(
             }
         }
     }
-    sigs.cyclic |= traits::check_supertrait_cycles(items, &sigs, &mut reported, from);
-    traits::check_trivial_bounds(items, &sigs, &mut reported, from);
+}
+
+/// Reports parameters of `impl` blocks that nothing fixes (E0207).
+fn check_impl_params(
+    items: &ItemTree,
+    sigs: &Signatures,
+    from: ItemCounts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for (id, imp) in items.impls.iter().skip(from.impls as usize) {
         let ty = sigs.impls[id];
         let trait_args = sigs.impl_traits.get(id).map_or(&[][..], |t| t.args);
@@ -1169,19 +1205,19 @@ pub(super) fn extend_signatures(
         // is bound to is constrained too.
         let count = imp.generics.params.len();
         let mut constrained: Vec<bool> = (0..count as u32)
-            .map(|i| mentions_param(ty, i) || trait_args.iter().any(|&a| mentions_param(a, i)))
+            .map(|i| constrains_param(ty, i) || trait_args.iter().any(|&a| constrains_param(a, i)))
             .collect();
         loop {
             let mut progress = false;
             for p in sigs.impl_projections.get(id).into_iter().flatten() {
                 let inputs = (0..count as u32)
-                    .filter(|&i| p.alias.args.iter().any(|&a| mentions_param(a, i)))
+                    .filter(|&i| p.alias.args.iter().any(|&a| constrains_param(a, i)))
                     .all(|i| constrained[i as usize]);
                 if !inputs {
                     continue;
                 }
                 for (i, c) in constrained.iter_mut().enumerate() {
-                    if !*c && mentions_param(p.ty, i as u32) {
+                    if !*c && constrains_param(p.ty, i as u32) {
                         *c = true;
                         progress = true;
                     }
@@ -1195,6 +1231,7 @@ pub(super) fn extend_signatures(
             let constrained = constrained[i];
             if ty != Ty::ERROR && !constrained {
                 error(
+                    diagnostics,
                     imp.file,
                     param.range,
                     &format!(
@@ -1205,16 +1242,36 @@ pub(super) fn extend_signatures(
             }
         }
     }
+}
+
+/// Reports structs that contain themselves (E0072).
+fn check_sizes(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for (id, s) in items.structs.iter().skip(from.structs as usize) {
         let ty = Ty::adt(id, s.name, &params_of(&s.generics, 0));
-        if contains(&sigs, ty, id, &mut Vec::new()) {
+        if contains(sigs, ty, id, &mut Vec::new()) {
+            sigs.infinite = true;
             error(
+                diagnostics,
                 s.loc.file,
                 s.def_range,
                 &format!("recursive type `{}` has infinite size", s.name),
             );
         }
     }
+}
+
+/// Reports C functions with wide pointers flux cannot pass.
+fn check_c_abi(
+    items: &ItemTree,
+    sigs: &Signatures,
+    from: ItemCounts,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for (id, function) in items.functions.iter().skip(from.functions as usize) {
         let sig = &sigs.fns[id];
         let params = function.params.iter().zip(&sig.params);
@@ -1234,6 +1291,7 @@ pub(super) fn extend_signatures(
                 };
                 if sequence {
                     error(
+                        diagnostics,
                         function.loc.file,
                         range,
                         "this wide pointer type in the C ABI is not supported yet",
@@ -1242,10 +1300,149 @@ pub(super) fn extend_signatures(
             }
         }
     }
-    diagnostics.extend(reported);
-    regions::check_trait_admission(items, &sigs, from, &mut diagnostics);
-    crate::sized_dispatch::validate(items, &mut sigs, &mut diagnostics);
-    (sigs, diagnostics)
+}
+
+/// What the signatures of one owner's functions share.
+struct Inherited {
+    self_trait: Option<flux_ty_ir::TraitRef>,
+    self_types: Vec<(Symbol, Ty)>,
+    self_supertraits: Vec<Predicate>,
+    self_inherited_types: Vec<(flux_ty_ir::TraitRef, Symbol, Ty)>,
+    /// The owner's bounds, as written and with their supertraits.
+    bounds: Vec<Predicate>,
+    env: Vec<Predicate>,
+}
+
+impl Inherited {
+    fn new(
+        items: &ItemTree,
+        sigs: &Signatures,
+        owner: Option<Owner>,
+        unsized_params: &[bool],
+    ) -> Self {
+        let imp = match owner {
+            Some(Owner::Impl(imp)) => Some(imp),
+            _ => None,
+        };
+        let self_trait = imp.and_then(|imp| sigs.impl_traits.get(imp).copied());
+        let self_types = match (self_trait, imp) {
+            (Some(_), Some(imp)) => sigs.impl_types.get(imp).map_or(Vec::new(), |t| t.to_vec()),
+            _ => Vec::new(),
+        };
+        let bounds = flux_solve::traits::owner_predicates(items, sigs, owner);
+        let env = flux_solve::traits::elaborate(sigs, &bounds);
+        let self_supertraits =
+            flux_solve::traits::associated_self_bounds(sigs, self_trait, self_ty(sigs, owner));
+        // The first is the trait itself.
+        let self_inherited_types = if self_supertraits.len() > 1 {
+            let projections = flux_solve::traits::caller_owner_projections_of(items, sigs, owner);
+            let proof = flux_solve::traits::RigidSolver::new(
+                items,
+                sigs,
+                &env,
+                &projections,
+                unsized_params,
+            );
+            flux_solve::traits::associated_self_types(items, sigs, &self_supertraits, Some(&proof))
+        } else {
+            Vec::new()
+        };
+        Self {
+            self_trait,
+            self_types,
+            self_supertraits,
+            self_inherited_types,
+            bounds,
+            env,
+        }
+    }
+}
+
+/// The type parameters no field determines (E0392), of the structs and
+/// enums from `from` on, each with what is wrong with it.
+fn unused_params(
+    items: &ItemTree,
+    sigs: &Signatures,
+    from: ItemCounts,
+) -> Vec<(flux_hir::StructId, usize, String)> {
+    /// Whether `ty` uses parameter `index`. `used` has the parameters of
+    /// the structs being checked that are used themselves: one passed only
+    /// to others is not, however many structs pass it on.
+    fn uses(used: &Used, ty: Ty, index: u32) -> bool {
+        if !ty.has_params() {
+            return false;
+        }
+        match ty.kind() {
+            TyKind::Param(param) => param.index == index,
+            TyKind::Adt(adt, args) => args.iter().enumerate().any(|(i, &arg)| {
+                used.get(&adt.strukt).is_none_or(|used| used[i]) && uses(used, arg, index)
+            }),
+            // Its region tables repeat the types the signature has.
+            TyKind::FnPtr(sig) => sig.inputs_output.iter().any(|&ty| uses(used, ty, index)),
+            _ => ty.children().any(|ty| uses(used, ty, index)),
+        }
+    }
+    type Used = FxHashMap<flux_hir::StructId, Vec<bool>>;
+    let new = items.structs.iter().skip(from.structs as usize);
+    let mut used: Used = new
+        // `PhantomData` acts as if it had its parameter as a field.
+        .filter(|&(id, _)| !is_lang_struct(items, id, "phantom_data"))
+        .map(|(id, s)| {
+            // Const parameters need not be used, as in rustc.
+            let consts = s.generics.params.iter().map(|param| param.is_const());
+            (id, consts.collect())
+        })
+        .collect();
+    let mut pending: Vec<_> = used.keys().copied().collect();
+    pending.sort_by_key(|id| id.index());
+    loop {
+        let mut progress = false;
+        pending.retain(|&id| {
+            let mut own = used[&id].clone();
+            for (i, own) in own.iter_mut().enumerate() {
+                *own |= sigs.structs[id]
+                    .iter()
+                    .any(|&field| uses(&used, field, i as u32));
+            }
+            // A stored F also uses T when a declared equality fixes F::Output = T.
+            // Ordinary trait arguments do not determine their parameters this way.
+            for projection in sigs.struct_projections.get(id).into_iter().flatten() {
+                let alias = Ty::alias(projection.alias);
+                if (0..own.len()).any(|i| !own[i] && uses_param(alias, i as u32)) {
+                    continue;
+                }
+                for (i, own) in own.iter_mut().enumerate() {
+                    *own |= uses_param(projection.ty, i as u32);
+                }
+            }
+            progress |= own != used[&id];
+            let unresolved = own.contains(&false);
+            used.insert(id, own);
+            unresolved
+        });
+        if !progress {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for id in pending {
+        let fields = sigs.structs[id];
+        if fields.contains(&Ty::ERROR) {
+            continue;
+        }
+        for (i, param) in items.structs[id].generics.params.iter().enumerate() {
+            if !used[&id][i] {
+                let recursive = fields.iter().any(|&field| uses_param(field, i as u32));
+                let how = if recursive {
+                    "only used recursively"
+                } else {
+                    "never used"
+                };
+                out.push((id, i, format!("type parameter `{}` is {how}", param.name)));
+            }
+        }
+    }
+    out
 }
 
 /// Facts guaranteed for every instantiation: zero size and alignment one.

@@ -1,14 +1,18 @@
 use super::*;
 
 pub(super) fn inner_attrs(p: &mut Parser<'_>) {
+    p.inner_docs();
     while p.at(T![#]) && p.nth(1) == T![!] {
         attr(p, true);
+        p.inner_docs();
     }
 }
 
 pub(super) fn outer_attrs(p: &mut Parser<'_>) {
+    p.outer_docs();
     while p.at(T![#]) {
         attr(p, false);
+        p.outer_docs();
     }
 }
 
@@ -41,7 +45,7 @@ pub(super) fn meta(p: &mut Parser<'_>) {
     // Forwarded type fragments carry invisible parentheses. Attribute
     // paths use the path inside them, including `#[derive($trait)]` inputs.
     let mut wrappers = 0;
-    while p.at(T!['(']) && p.input.is_invisible_paren(p.pos) {
+    while p.at(T!['(']) && p.at_fragment(TokenFlags::INVISIBLE_PAREN) {
         p.bump_any();
         wrappers += 1;
     }
@@ -77,9 +81,13 @@ fn token_tree_inner(p: &mut Parser<'_>, attribute: bool) {
         T!['{'] => T!['}'],
         _ => unreachable!("token_tree() called without an opening delimiter"),
     };
-    let invisible = attribute && p.input.is_invisible_paren(p.pos);
+    if !p.enter() {
+        return;
+    }
+    let invisible = attribute && p.at_fragment(TokenFlags::INVISIBLE_PAREN);
     let m = (!invisible).then(|| p.start());
     p.bump_any();
+    p.any_docs();
     while !p.at_end() && !p.at(close) {
         match p.current() {
             T!['('] | T!['['] | T!['{'] => token_tree_inner(p, attribute),
@@ -88,9 +96,11 @@ fn token_tree_inner(p: &mut Parser<'_>, attribute: bool) {
             T![')'] | T![']'] => p.err_and_bump("unmatched delimiter"),
             _ => p.bump_any(),
         }
+        p.any_docs();
     }
     p.expect(close);
     if let Some(m) = m {
         m.complete(p, TOKEN_TREE);
     }
+    p.leave();
 }

@@ -354,7 +354,9 @@ fn ranked_callable_output_proven(
         }
         for (&region, &var) in row.iter().zip(vars) {
             if let Region::Late(index) = region
-                && late.insert(index, var).is_some_and(|previous| previous != var)
+                && late
+                    .insert(index, var)
+                    .is_some_and(|previous| previous != var)
             {
                 return None;
             }
@@ -373,7 +375,13 @@ fn ranked_callable_output_proven(
         })
         .collect::<Option<Vec<_>>>()?;
     Some(cx.associated_value_selections(
-        projection.ty, Some(&row), &[], &scope, env, &mut FxHashMap::default(), 0,
+        projection.ty,
+        Some(&row),
+        &[],
+        &scope,
+        env,
+        &mut FxHashMap::default(),
+        0,
     ))
 }
 

@@ -49,7 +49,9 @@ pub struct DeferredFunctionSource<'a> {
 pub struct DeferredFunctions {
     archives: Vec<DeferredArchive>,
     locations: rustc_hash::FxHashMap<FunctionId, (usize, usize)>,
-    pub(crate) builtin_prefix: Option<Arc<FileMir>>,
+    pub(crate) builtin_prefix: Option<super::BuiltinPrefix>,
+    /// This file's own functions, if it is a staged built-in suite.
+    pub(crate) staged: Option<super::StagedFunctions>,
 }
 
 #[derive(Debug)]

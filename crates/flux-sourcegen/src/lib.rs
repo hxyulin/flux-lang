@@ -301,6 +301,19 @@ fn lower_node(model: &Model, grammar: &Grammar, name: &str, rule: &Rule) -> Node
             Entry::Token(field) => fields.push(field),
         }
     }
+    // Nor can labeled tokens of one kind, like the two `::` of a path segment.
+    let kind_of = |field: &Field| match field {
+        Field::Token { kind, .. } => Some(kind.clone()),
+        Field::Node { .. } => None,
+    };
+    let token_kinds: Vec<_> = fields.iter().filter_map(kind_of).collect();
+    fields.retain(|field| match field {
+        Field::Token { method, kind } if token_kinds.iter().filter(|k| *k == kind).count() > 1 => {
+            manual.push(method.clone());
+            false
+        }
+        _ => true,
+    });
 
     let (mut all_nodes, mut all_tokens) = (BTreeSet::new(), BTreeSet::new());
     collect(grammar, rule, true, &mut all_nodes, &mut all_tokens);

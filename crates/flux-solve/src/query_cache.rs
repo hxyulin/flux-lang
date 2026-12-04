@@ -13,6 +13,7 @@ use crate::{Signatures, Ty, traits};
 const MAX_QUERIES: usize = 65_536;
 
 type Selected = Option<traits::SelectedImpl>;
+type Evaluated = FxHashMap<Box<[Predicate]>, FxHashMap<Predicate, traits::Evaluation>>;
 type Normalized = FxHashMap<Box<[Projection]>, FxHashMap<Ty, Ty>>;
 
 struct Cache {
@@ -21,6 +22,7 @@ struct Cache {
     sigs: *const Signatures,
     selected: FxHashMap<Predicate, Selected>,
     normalized: Normalized,
+    evaluated: Evaluated,
     entries: usize,
 }
 
@@ -34,6 +36,7 @@ impl Cache {
             self.entries = 0;
             self.selected.clear();
             self.normalized.clear();
+            self.evaluated.clear();
         }
         self.entries += 1;
     }
@@ -76,6 +79,7 @@ pub fn remember_solver_queries<'a>(
             sigs,
             selected: FxHashMap::default(),
             normalized: FxHashMap::default(),
+            evaluated: FxHashMap::default(),
             entries: 0,
         });
         id
@@ -127,6 +131,38 @@ pub(crate) fn normalize(items: &ItemTree, sigs: &Signatures, env: &[Projection],
                     .entry(env.into())
                     .or_default()
                     .insert(ty, computed);
+            }
+        });
+    }
+    computed
+}
+
+pub(crate) fn evaluate(
+    items: &ItemTree,
+    sigs: &Signatures,
+    env: &[Predicate],
+    goal: Predicate,
+    compute: impl FnOnce() -> traits::Evaluation,
+) -> traits::Evaluation {
+    let cached = SCOPES.with_borrow(|scopes| {
+        let cache = scopes.caches.last().filter(|c| c.same(items, sigs))?;
+        let known = cache.evaluated.get(env).and_then(|goals| goals.get(&goal));
+        Some((cache.id, known.copied()))
+    });
+    if let Some((_, Some(known))) = cached {
+        return known;
+    }
+    let computed = compute();
+    if let Some((id, _)) = cached {
+        SCOPES.with_borrow_mut(|scopes| {
+            if let Some(cache) = scopes.caches.last_mut().filter(|cache| cache.id == id) {
+                cache.room();
+                if let Some(goals) = cache.evaluated.get_mut(env) {
+                    goals.insert(goal, computed);
+                } else {
+                    let goals = FxHashMap::from_iter([(goal, computed)]);
+                    cache.evaluated.insert(env.into(), goals);
+                }
             }
         });
     }

@@ -12,7 +12,7 @@ fn generated() -> i32 {
     41
 }
 
-fn value() -> i32 {
+fn value() -> i32 /* items */ {
     11
 }
 
@@ -20,8 +20,8 @@ fn sum(a@0: i32, b@1: i32) -> i32 {
     (a@0 + b@1)
 }
 
-fn main() -> () {
-    {
+fn main() -> () /* items */ {
+    /* items */ {
         {
             _print(Arguments::new_v1((&["", "\n"]), (&match ((&generated()),) {
                 args@0 => [Argument::new_display(args@0.0)],

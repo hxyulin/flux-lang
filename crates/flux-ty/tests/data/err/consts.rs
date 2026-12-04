@@ -72,3 +72,5 @@ fn main() {
     let _unstable = (UNSTABLE, UNSTABLE_GENERIC, UNSTABLE_PATH, calls_unstable(Ok(1)));
     let _wrong = (WRONG, WRONG_TUPLE, WRONG_STRUCT.value, NARROW, S::MISMATCH);
 }
+
+const METHOD_PATH: i32 = S::get(&S::make(1));

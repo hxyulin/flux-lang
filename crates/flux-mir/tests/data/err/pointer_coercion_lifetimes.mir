@@ -1,0 +1,244 @@
+fn a1<'a>(_1: &mut &u8) -> *mut &u8 {
+    let mut _0: *mut &u8;
+    let _2: &mut &u8;
+
+    bb0: {
+        _2 = &mut (*_1);
+        _0 = move _2 as *mut &u8;
+        return;
+    }
+}
+
+fn a4<'a>(_1: &mut &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: &&u8;
+
+    bb0: {
+        _2 = &(*_1);
+        _0 = copy _2 as *const &u8;
+        return;
+    }
+}
+
+fn a5<'a>(_1: &mut &u8) -> *mut &u8 {
+    let mut _0: *mut &u8;
+    let _2: *mut &u8;
+    let _3: &mut &u8;
+    let _4: *mut &u8;
+
+    bb0: {
+        _3 = &mut (*_1);
+        _2 = move _3 as *mut &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn a8<'a>(_1: *mut &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *mut &u8;
+
+    bb0: {
+        _2 = copy _1;
+        _0 = copy _2 as *const &u8;
+        return;
+    }
+}
+
+fn b2<'a>(_1: *const &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn b6<'a>(_1: &mut Vec<&u8>) -> *mut Vec<&u8> {
+    let mut _0: *mut Vec<&u8>;
+    let _2: &mut Vec<&u8>;
+
+    bb0: {
+        _2 = &mut (*_1);
+        _0 = move _2 as *mut Vec<&u8>;
+        return;
+    }
+}
+
+fn b7<'a>(_1: &mut [&u8; 3]) -> *mut [&u8] {
+    let mut _0: *mut [&u8];
+    let _2: &mut [&u8; 3];
+    let _3: *mut [&u8; 3];
+
+    bb0: {
+        _2 = &mut (*_1);
+        _3 = move _2 as *mut [&u8; 3];
+        _0 = copy _3 as *mut [&u8] (unsize);
+        return;
+    }
+}
+
+fn b9<'a>(_1: &mut [&u8]) -> *mut [&u8] {
+    let mut _0: *mut [&u8];
+    let _2: &mut [&u8];
+
+    bb0: {
+        _2 = &mut (*_1);
+        _0 = move _2 as *mut [&u8];
+        return;
+    }
+}
+
+fn c1<'a>(_1: &[&u8; 3]) -> *const [&u8] {
+    let mut _0: *const [&u8];
+    let _2: &[&u8; 3];
+    let _3: *const [&u8; 3];
+
+    bb0: {
+        _2 = copy _1;
+        _3 = copy _2 as *const [&u8; 3];
+        _0 = copy _3 as *const [&u8] (unsize);
+        return;
+    }
+}
+
+fn c2<'a>(_1: &u8) -> *mut &u8 {
+    let mut _0: *mut &u8;
+
+    bb0: {
+        _0 = &raw mut _1;
+        return;
+    }
+}
+
+fn c3<'a>(_1: &u8) -> *mut &u8 {
+    let mut _0: *mut &u8;
+    let _2: &mut &u8;
+    let _3: &mut &u8;
+
+    bb0: {
+        _3 = &mut _1;
+        _2 = &mut (*_3);
+        _0 = move _2 as *mut &u8;
+        return;
+    }
+}
+
+fn c5<'a>(_1: &mut &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *mut &u8;
+    let _3: *mut &u8;
+    let _4: &mut &u8;
+    let _5: *mut &u8;
+
+    bb0: {
+        _4 = &mut (*_1);
+        _3 = move _4 as *mut &u8;
+        _2 = copy _3;
+        _0 = copy _2 as *const &u8;
+        return;
+    }
+}
+
+fn c6<'a>(_1: *mut [&u8; 2]) -> *mut [&u8] {
+    let mut _0: *mut [&u8];
+    let _2: *mut [&u8; 2];
+
+    bb0: {
+        _2 = copy _1;
+        _0 = copy _2 as *mut [&u8] (unsize);
+        return;
+    }
+}
+
+fn c7<'a>(_1: *mut [&u8; 2]) -> *mut [&u8] {
+    let mut _0: *mut [&u8];
+    let _2: *mut [&u8; 2];
+
+    bb0: {
+        _2 = copy _1;
+        _0 = copy _2 as *mut [&u8] (unsize);
+        return;
+    }
+}
+
+fn d1<'a>(_1: &[&u8; 2]) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *const &u8;
+    let _3: &[&u8; 2];
+    let _4: *const &u8;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = copy _3 as *const &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn d2<'a>(_1: *mut *mut &u8) -> *mut *mut &u8 {
+    let mut _0: *mut *mut &u8;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn d6<'a>(_1: &mut &u8) -> AtomicPtr<&u8> {
+    let mut _0: AtomicPtr<&u8>;
+    let _2: *mut &u8;
+    let _3: &mut &u8;
+
+    bb0: {
+        _3 = &two_phase (*_1);
+        _2 = move _3 as *mut &u8;
+        _0 = new::<*mut &u8>(copy _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn d8<'a>(_1: *mut &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *const &u8; // r
+    let _3: *mut &u8;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = copy _3 as *const &u8;
+        _0 = copy _2;
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+error 275..276: lifetime may not live long enough
+error 326..327: lifetime may not live long enough
+error 375..391: lifetime may not live long enough
+error 432..441: lifetime may not live long enough
+error 488..489: lifetime may not live long enough
+error 547..548: lifetime may not live long enough
+error 603..604: lifetime may not live long enough
+error 656..657: lifetime may not live long enough
+error 710..711: lifetime may not live long enough
+error 755..765: lifetime may not live long enough
+error 809..825: lifetime may not live long enough
+error 869..893: lifetime may not live long enough
+error 943..944: lifetime may not live long enough
+error 996..997: lifetime may not live long enough
+error 1048..1061: lifetime may not live long enough
+error 1116..1117: lifetime may not live long enough
+error 1190..1226: lifetime may not live long enough
+error 1298..1299: lifetime may not live long enough

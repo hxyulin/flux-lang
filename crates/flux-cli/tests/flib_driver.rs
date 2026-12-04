@@ -467,3 +467,126 @@ pub trait Field<K> { type Type: ?Sized; }
         assert_eq!(s.path().join(artifact).exists(), accepted);
     }
 }
+
+#[test]
+fn imported_places_and_statics_keep_their_types() {
+    let s = scratch();
+    let root = s.path();
+    // A pattern of an annotated `let`, addresses inside a static whose type
+    // is projected or has a trait object tail, and a filled array.
+    std::fs::write(
+        root.join("places.rs"),
+        r#"
+pub struct Text<'a> { pub text: &'a str }
+pub fn text<'a>(value: Text<'a>) -> &'a str {
+    let Text { text }: Text<'a> = value;
+    text
+}
+pub fn first(values: [u32; 2]) -> u32 {
+    let [first, _]: [u32; 2] = values;
+    first
+}
+pub trait Marker { type Data; }
+pub struct Mark;
+pub struct Data { pub field: u32 }
+impl Marker for Mark { type Data = Data; }
+static DATA: <Mark as Marker>::Data = Data { field: 7 };
+pub const FIELD: &u32 = &DATA.field;
+pub trait Value { fn get(&self) -> u32; }
+impl Value for u32 { fn get(&self) -> u32 { *self } }
+pub struct Tail<T: ?Sized> { pub number: u32, pub value: T }
+static PLAIN: Tail<u32> = Tail { number: 1, value: 5 };
+pub static TAIL: &Tail<dyn Value + Sync> = &PLAIN;
+pub const FILLED: [i16; 1 << 20] = [-1; 1 << 20];
+pub enum Node { A(u32), B(u32), C(u32), D(u32), E }
+pub fn node<T>(node: &Node, _: T) -> u32 {
+    match node {
+        Node::A(a) => *a,
+        Node::B(b) => b + 1,
+        Node::C(c) => c + 2,
+        Node::D(d) => d + 3,
+        Node::E => 4,
+    }
+}
+"#,
+    )
+    .unwrap();
+    s.command(&[
+        "build",
+        "places.rs",
+        "--crate-type=lib",
+        "-o",
+        "places.flib",
+    ]);
+    std::fs::remove_file(root.join("places.rs")).unwrap();
+    std::fs::write(
+        root.join("main.rs"),
+        r#"
+use places::Value;
+fn main() {
+    println!("{} {}", places::text(places::Text { text: "text" }), places::first([3, 4]));
+    println!("{} {} {}", places::FIELD, places::TAIL.number, places::TAIL.value.get());
+    println!("{} {}", places::FILLED[9], places::node(&places::Node::C(5), ""));
+}
+"#,
+    )
+    .unwrap();
+    s.command(&[
+        "build",
+        "main.rs",
+        "--extern",
+        "places=places.flib",
+        "-o",
+        "program",
+    ]);
+    let output = flib_support::run(&mut Command::new(root.join("program")), "places-run");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"text 3\n7 1 5\n-1 7\n");
+}
+
+#[test]
+fn instantiation_errors_name_the_code_that_causes_them() {
+    let s = scratch();
+    let root = s.path();
+    let cases = [
+        (
+            "fn deep<F: Fn(u32) -> u32 + Copy>(n: u32, f: F) -> u32 {\n\
+             if n == 0 { f(0) } else { (move |x: u32| deep(n - 1, move |y| f(y) + x))(1) }\n}\n\
+             fn main() { println!(\"{}\", deep(3, |x| x)); }",
+            "main.rs:2:",
+            "recursion limit while instantiating",
+        ),
+        (
+            "fn main() {\nlet values = [0u64; 1 << 61];\nprintln!(\"{}\", values.len());\n}",
+            "main.rs:2:",
+            "values of the type `[u64; 2305843009213693952]` are too big for the target architecture",
+        ),
+        (
+            "fn main() {\nprintln!(\"{}\", size_of::<[u8; 1 << 61]>());\n}",
+            "",
+            "values of the type `[u8; 2305843009213693952]` are too big for the target architecture",
+        ),
+    ];
+    for (source, place, message) in cases {
+        std::fs::write(root.join("main.rs"), source).unwrap();
+        for mut compiler in [
+            Command::new("rustc"),
+            Command::new(env!("CARGO_BIN_EXE_fluxc")),
+        ] {
+            let flux = compiler.get_program() != "rustc";
+            compiler.current_dir(root).args(if flux {
+                ["build", "main.rs"]
+            } else {
+                ["--edition=2024", "main.rs"]
+            });
+            let output = flib_support::run(compiler.args(["-o", "program"]), "instantiation");
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.code() == Some(1)
+                    && errors.contains(place)
+                    && errors.contains(message),
+                "{errors}"
+            );
+        }
+    }
+}

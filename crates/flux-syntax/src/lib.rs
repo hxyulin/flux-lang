@@ -68,11 +68,12 @@ impl Parse {
     /// Assigns a physical fragment a distinct coordinate interval. Raw ranges
     /// still index its text; mapped ranges can cross body/file boundaries.
     pub fn with_source_offset(mut self, base: u32) -> Self {
-        let lexed = LexedStr::new(self.tree.text());
-        let origins: Vec<_> = (0..lexed.len())
-            .filter(|&i| !lexed.kind(i).is_trivia())
-            .map(|i| {
-                let range = lexed.token_range(i);
+        let origins: Vec<_> = self
+            .root()
+            .tokens()
+            .filter(|token| !token.kind().is_trivia())
+            .map(|token| {
+                let range = token.raw_range();
                 (
                     range.start(),
                     TokenOrigin {
@@ -96,6 +97,12 @@ impl Parse {
     /// Attaches compilation inputs without changing the source or its ranges.
     pub fn with_cfg_options(mut self, cfg: Option<std::sync::Arc<CfgOptions>>) -> Self {
         self.tree.set_cfg_options(cfg);
+        self
+    }
+
+    /// Records the call in the source that led to this macro expansion.
+    pub fn with_outermost_call(mut self, call: Option<TextRange>) -> Self {
+        self.tree.set_outermost_call(call);
         self
     }
 
@@ -148,7 +155,7 @@ pub fn parse_included_source(
     fragment: parser::Fragment,
     edition: Edition,
 ) -> Parse {
-    let lexed = LexedStr::with_edition(&text, edition);
+    let lexed = LexedStr::for_included(&text, edition);
     let input = parser::Input::from_lexed(&lexed);
     let output = parser::parse_expansion(&input, fragment);
     let (parts, errors) = build::build(lexed, output);
@@ -181,6 +188,24 @@ pub fn parse_expansion_with_edition(
     parse_expansion_with_token_kinds(text, origins, &[], call_site, fragment, edition)
 }
 
+impl TokenOrigin {
+    /// What the parser knows of a macro expander's token of kind `kind`: a
+    /// `(` may stand for the invisible delimiter of a fragment.
+    pub fn token_flags(self, kind: SyntaxKind) -> lexer::TokenFlags {
+        if kind != SyntaxKind::L_PAREN {
+            lexer::TokenFlags::default()
+        } else if self.is_type_fragment() {
+            lexer::TokenFlags::INVISIBLE_PAREN.with(lexer::TokenFlags::TYPE_PAREN)
+        } else if self.is_stmt_fragment() {
+            lexer::TokenFlags::INVISIBLE_PAREN.with(lexer::TokenFlags::STMT_PAREN)
+        } else if self.is_expr_fragment() {
+            lexer::TokenFlags::INVISIBLE_PAREN
+        } else {
+            lexer::TokenFlags::default()
+        }
+    }
+}
+
 /// Parses expanded tokens without changing identifiers from their source
 /// edition when a macro crosses a crate edition boundary.
 pub fn parse_expansion_with_token_kinds(
@@ -198,33 +223,14 @@ pub fn parse_expansion_with_token_kinds(
         if kind.is_trivia() {
             continue;
         }
-        input.push_contextual(
-            kind,
-            lexed.is_union_keyword(index),
-            lexed.is_dyn_keyword(index),
-        );
-        if lexed.is_default_keyword(index) {
-            input.set_last_default_keyword();
-        }
-        if lexed.is_safe_keyword(index) {
-            input.set_last_safe_keyword();
-        }
+        let mut flags = lexed.flags(index);
         if kind == T!['(']
             && let Ok(at) =
                 origins.binary_search_by_key(&lexed.token_start(index), |(start, _)| *start)
         {
-            let origin = origins[at].1;
-            if origin.is_type_fragment() {
-                input.set_last_type_paren();
-            } else if origin.is_stmt_fragment() {
-                input.set_last_stmt_paren();
-            } else if origin.is_expr_fragment() {
-                input.set_last_invisible_paren();
-            }
+            flags = flags.with(origins[at].1.token_flags(kind));
         }
-        if index + 1 < lexed.len() && !lexed.kind(index + 1).is_trivia() {
-            input.set_last_joint();
-        }
+        input.push(kind, flags);
     }
     let output = parser::parse_expansion(&input, fragment);
     let (parts, mut errors) = build::build(lexed, output);

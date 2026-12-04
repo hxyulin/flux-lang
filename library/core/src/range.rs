@@ -318,6 +318,19 @@ macro_rules! address_step {
             fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>) {
                 <$bits as Step>::steps_between(&start.to_bits(), &end.to_bits())
             }
+
+            fn __forward_unchecked(self, n: usize) -> Self {
+                // An open range may step past the last address.
+                let bits = match <$bits>::try_from(n) {
+                    Ok(n) => self.to_bits().checked_add(n),
+                    Err(_) => None,
+                };
+                Self::from_bits(bits.expect("overflow in `Step::forward`"))
+            }
+
+            fn __backward_unchecked(self, n: usize) -> Self {
+                Self::from_bits(self.to_bits().wrapping_sub(n as $bits))
+            }
         }
     };
 }

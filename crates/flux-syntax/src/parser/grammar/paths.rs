@@ -71,7 +71,7 @@ fn path_segment(p: &mut Parser<'_>, mode: Mode, first: bool) {
             // A `$trait:ty` capture can supply the whole trait path. Its
             // synthetic delimiters must remain outside the path type.
             let mut wrappers = 0;
-            while p.at(T!['(']) && p.input.is_type_paren(p.pos) {
+            while p.at(T!['(']) && p.at_fragment(TokenFlags::TYPE_PAREN) {
                 p.bump(T!['(']);
                 wrappers += 1;
             }
@@ -142,6 +142,13 @@ fn generic_arg_list(p: &mut Parser<'_>) {
 }
 
 fn generic_arg(p: &mut Parser<'_>) {
+    if p.enter() {
+        generic_arg_inner(p);
+        p.leave();
+    }
+}
+
+fn generic_arg_inner(p: &mut Parser<'_>) {
     let m = p.start();
     match p.current() {
         LIFETIME_IDENT => {
@@ -176,7 +183,10 @@ fn generic_arg(p: &mut Parser<'_>) {
             m.abandon(p);
             const_arg(p);
         }
-        T!['('] if p.input.is_invisible_paren(p.pos) && !p.input.is_type_paren(p.pos) => {
+        T!['(']
+            if p.at_fragment(TokenFlags::INVISIBLE_PAREN)
+                && !p.at_fragment(TokenFlags::TYPE_PAREN) =>
+        {
             m.abandon(p);
             const_arg(p);
         }
@@ -235,7 +245,10 @@ pub(super) fn const_arg(p: &mut Parser<'_>) {
 
 fn const_arg_value(p: &mut Parser<'_>, forwarded: bool) {
     match p.current() {
-        T!['('] if p.input.is_invisible_paren(p.pos) && !p.input.is_type_paren(p.pos) => {
+        T!['(']
+            if p.at_fragment(TokenFlags::INVISIBLE_PAREN)
+                && !p.at_fragment(TokenFlags::TYPE_PAREN) =>
+        {
             // Macro grouping preserves the captured expression's token
             // boundaries without making a const argument parenthesized.
             let group = p.start();

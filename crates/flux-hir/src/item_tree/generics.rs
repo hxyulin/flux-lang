@@ -3,9 +3,9 @@ use super::{
     AstChildren, AstNode, Defaults, Diagnostic, GenericParam, Generics, IN_BOUNDS, ImplParams,
     ImplTraitSite, LifetimeParam, OutlivesPredicate, ParamKind, Path, Relaxed, Symbol, TextRange,
     TypeOutlives, TypeRef, WherePredicate, apply_bound_binder, ast, attr_name, binder_names,
-    check_attr, check_attrs, desugar_bound_impl_params, expanded_type, item_enabled, lower_array_len,
-    lower_bounds, lower_const_arg, lower_dyn, lower_fn_ptr, lower_generic_path, lower_impl_trait,
-    lower_lifetime, reject_impl_trait, reject_impl_trait_in_path, unsupported,
+    check_attr, check_attrs, desugar_bound_impl_params, expanded_type, item_enabled,
+    lower_array_len, lower_bounds, lower_const_arg, lower_dyn, lower_fn_ptr, lower_generic_path,
+    lower_impl_trait, lower_lifetime, reject_impl_trait, reject_impl_trait_in_path, unsupported,
 };
 
 /// An item's generic parameter list and `where` clause: lifetime and
@@ -17,9 +17,9 @@ pub(super) fn collect_generics(
     defaults: Defaults,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Generics {
-    let mut generics =
+    let (mut generics, _) =
         collect_generics_as_written(list, where_clause, defaults, false, diagnostics);
-    check_generic_impl_traits(&mut generics, false, diagnostics);
+    check_generic_impl_traits(&mut generics, 0, IN_BOUNDS, diagnostics);
     generics
 }
 
@@ -29,48 +29,51 @@ pub(super) fn collect_impl_generics(
     trusted_drop: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Generics {
-    let mut generics =
+    let (mut generics, in_list) =
         collect_generics_as_written(list, where_clause, Defaults::No, trusted_drop, diagnostics);
-    check_generic_impl_traits(&mut generics, true, diagnostics);
+    check_generic_impl_traits(&mut generics, in_list, NOT_IN_BOUNDS, diagnostics);
     let mut impl_params = ImplParams {
         first: generics.params.len() as u32,
         ..ImplParams::default()
     };
-    for predicate in &mut generics.predicates {
-        if predicate.bound.range.end() <= generics.range.end() {
-            desugar_bound_impl_params(&mut predicate.bound.path, &mut impl_params, diagnostics);
-        }
+    for predicate in &mut generics.predicates[..in_list] {
+        desugar_bound_impl_params(&mut predicate.bound.path, &mut impl_params, diagnostics);
     }
     impl_params.append_to(&mut generics, diagnostics);
     generics
 }
 
+/// A function's generics, and how many of the predicates, which come
+/// first, are written in the parameter list.
 pub(super) fn collect_function_generics(
     list: Option<ast::GenericParamList<'_>>,
     where_clause: Option<ast::WhereClause<'_>>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Generics {
-    let mut generics =
+) -> (Generics, usize) {
+    let (mut generics, in_list) =
         collect_generics_as_written(list, where_clause, Defaults::No, false, diagnostics);
-    check_generic_impl_traits(&mut generics, true, diagnostics);
-    generics
+    check_generic_impl_traits(&mut generics, in_list, NOT_IN_BOUNDS, diagnostics);
+    (generics, in_list)
 }
 
+const NOT_IN_BOUNDS: ImplTraitSite = ImplTraitSite::NotAllowed("bounds");
+
+/// Rejects `impl Trait` types, as `site` says in bounds, except in those of
+/// the first `allowed` predicates.
 fn check_generic_impl_traits(
     generics: &mut Generics,
-    allow_parameter_bounds: bool,
+    allowed: usize,
+    site: ImplTraitSite,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let bounds = ImplTraitSite::NotAllowed("bounds");
-    for p in generics.predicates.iter_mut() {
-        reject_impl_trait(&mut p.ty, bounds, diagnostics);
-        if !allow_parameter_bounds || p.bound.range.end() > generics.range.end() {
-            let site = if allow_parameter_bounds { bounds } else { IN_BOUNDS };
+    for (i, p) in generics.predicates.iter_mut().enumerate() {
+        reject_impl_trait(&mut p.ty, NOT_IN_BOUNDS, diagnostics);
+        if i >= allowed {
             reject_impl_trait_in_path(&mut p.bound.path, site, diagnostics);
         }
     }
     for p in generics.type_outlives.iter_mut() {
-        reject_impl_trait(&mut p.ty, bounds, diagnostics);
+        reject_impl_trait(&mut p.ty, NOT_IN_BOUNDS, diagnostics);
     }
     for p in generics.params.iter_mut() {
         if let Some((ty, _)) = &mut p.default {
@@ -116,13 +119,16 @@ fn drop_param_attrs(
     found
 }
 
+/// The generics, and how many of the predicates, which come first, are
+/// written in the parameter list. Ranges cannot tell them apart: those of a
+/// macro expansion's nodes are its call's or its arguments'.
 fn collect_generics_as_written(
     list: Option<ast::GenericParamList<'_>>,
     where_clause: Option<ast::WhereClause<'_>>,
     defaults: Defaults,
     trusted_drop: bool,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Generics {
+) -> (Generics, usize) {
     let mut predicates = Vec::new();
     let mut outlives = Vec::new();
     let mut type_outlives = Vec::new();
@@ -220,11 +226,10 @@ fn collect_generics_as_written(
                         outer.extend_from_slice(&bound.bound_lifetimes);
                         bound.bound_lifetimes = outer.into();
                     }
-                } else if !bounds
-                    .iter_mut()
-                    .all(|bound| apply_bound_binder(bound, names, diagnostics))
-                {
-                    continue;
+                } else {
+                    for bound in &mut bounds {
+                        apply_bound_binder(bound, names);
+                    }
                 }
             }
             predicates.extend(bounds.into_iter().map(|bound| WherePredicate {
@@ -249,12 +254,13 @@ fn collect_generics_as_written(
         );
         expand_associated_bounds(&mut predicates, &mut type_outlives, diagnostics);
         mark_relaxed(&mut [], relaxed, diagnostics);
-        return Generics {
+        let generics = Generics {
             predicates: predicates.into(),
             outlives: outlives.into(),
             type_outlives: type_outlives.into(),
             ..Generics::default()
         };
+        return (generics, 0);
     };
     let mut params: Vec<GenericParam> = Vec::new();
     let mut lifetimes: Vec<LifetimeParam> = Vec::new();
@@ -365,7 +371,11 @@ fn collect_generics_as_written(
                         )),
                         _ => {
                             default = Some((
-                                TypeRef::Const(lower_const_arg(value.expr(), at, diagnostics)),
+                                TypeRef::Const(Box::new(lower_const_arg(
+                                    value.expr(),
+                                    at,
+                                    diagnostics,
+                                ))),
                                 at,
                             ));
                             defaulted.push(name_range);
@@ -453,23 +463,28 @@ fn collect_generics_as_written(
             }
         }
     }
+    let mut in_clause = Vec::new();
     where_predicates(
-        &mut predicates,
+        &mut in_clause,
         &mut outlives,
         &mut type_outlives,
         &mut relaxed,
         diagnostics,
     );
     expand_associated_bounds(&mut predicates, &mut type_outlives, diagnostics);
+    expand_associated_bounds(&mut in_clause, &mut type_outlives, diagnostics);
+    let in_list = predicates.len();
+    predicates.append(&mut in_clause);
     mark_relaxed(&mut params, relaxed, diagnostics);
-    Generics {
+    let generics = Generics {
         params: params.into(),
         lifetimes: lifetimes.into(),
         predicates: predicates.into(),
         outlives: outlives.into(),
         type_outlives: type_outlives.into(),
         range: list.syntax().text_range(),
-    }
+    };
+    (generics, in_list)
 }
 
 /// Marks the parameters `?Sized` bounds are on, which must be the
@@ -567,7 +582,7 @@ pub(crate) fn lower_type(ty: Option<ast::Type<'_>>, diagnostics: &mut Vec<Diagno
             let len = lower_array_len(array.expr(), ty.syntax().text_range(), diagnostics);
             return TypeRef::Array {
                 elem: Box::new(elem),
-                len,
+                len: Box::new(len),
             };
         }
         ast::Type::DynTraitType(d) => return lower_dyn(d, diagnostics),

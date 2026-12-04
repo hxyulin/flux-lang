@@ -103,7 +103,13 @@ impl Cx<'_> {
             .collect::<Option<_>>()?;
         for child in pattern.children() {
             let (child_table, rest) = table.split_at_checked(self.slots(child) as usize)?;
-            row.extend(self.projected_header_type(child, child_table, selections, inputs, depth)?);
+            row.extend(self.projected_header_type(
+                child,
+                child_table,
+                selections,
+                inputs,
+                depth,
+            )?);
             table = rest;
         }
         table.is_empty().then_some(row)
@@ -159,7 +165,8 @@ impl Cx<'_> {
             .map(map)
             .collect::<Option<Vec<_>>>()?;
         for (&ty, table) in alias.args.iter().zip(selection.args.iter()) {
-            let row = self.instantiate_sig(ty, table, &mut { map }, header.args, &header.type_rows)?;
+            let row =
+                self.instantiate_sig(ty, table, &mut { map }, header.args, &header.type_rows)?;
             let ty = self.normalize(ty.subst(header.args));
             if row.len() != self.slots(ty) as usize {
                 return None;

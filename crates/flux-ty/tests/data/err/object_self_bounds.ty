@@ -1,0 +1,2 @@
+struct Holder<'a, 'x> { 0: &dyn Tr }
+error 119..140: lifetime bound not satisfied

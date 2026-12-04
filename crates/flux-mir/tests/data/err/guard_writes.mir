@@ -1,0 +1,728 @@
+fn assign(_1: Option<String>) -> () {
+    let mut _0: ();
+    let _2: isize;
+    let _3: bool;
+    let _4: ();
+    let _5: Option<String>;
+
+    bb0: {
+        _2 = discriminant(_1);
+        switchInt(copy _2) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        drop(_1) -> bb10;
+    }
+
+    bb2: {
+        goto -> bb9;
+    }
+
+    bb3: {
+        _5 = Option::None;
+        drop(_1) -> bb7;
+    }
+
+    bb4: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb5: {
+        PlaceMention(_1);
+        goto -> bb4;
+    }
+
+    bb6: {
+        goto -> bb2;
+    }
+
+    bb7: {
+        _1 = move _5;
+        _4 = const ();
+        _3 = const true;
+        switchInt(copy _3) -> [0: bb6, otherwise: bb5];
+    }
+
+    bb8: {
+        unreachable;
+    }
+
+    bb9: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb10: {
+        return;
+    }
+}
+
+fn take(_1: Option<String>) -> () {
+    let mut _0: ();
+    let _2: isize;
+    let _3: bool;
+    let _4: Option<String>;
+    let _5: &mut Option<String>;
+
+    bb0: {
+        _2 = discriminant(_1);
+        switchInt(copy _2) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        drop(_1) -> bb11;
+    }
+
+    bb2: {
+        goto -> bb10;
+    }
+
+    bb3: {
+        _5 = &two_phase _1;
+        _4 = take::<String>(move _5) -> bb7;
+    }
+
+    bb4: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb5: {
+        PlaceMention(_1);
+        goto -> bb4;
+    }
+
+    bb6: {
+        goto -> bb2;
+    }
+
+    bb7: {
+        drop(_4) -> bb8;
+    }
+
+    bb8: {
+        _3 = const true;
+        switchInt(copy _3) -> [0: bb6, otherwise: bb5];
+    }
+
+    bb9: {
+        unreachable;
+    }
+
+    bb10: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb11: {
+        return;
+    }
+}
+
+fn later_arm(_1: Option<String>) -> () {
+    let mut _0: ();
+    let _2: bool;
+    let _3: ();
+    let _4: Option<String>;
+    let _5: isize;
+    let _6: isize;
+
+    bb0: {
+        _4 = Option::None;
+        drop(_1) -> bb6;
+    }
+
+    bb1: {
+        drop(_1) -> bb13;
+    }
+
+    bb2: {
+        _5 = discriminant(_1);
+        switchInt(copy _5) -> [1: bb8, otherwise: bb7];
+    }
+
+    bb3: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb4: {
+        goto -> bb3;
+    }
+
+    bb5: {
+        goto -> bb2;
+    }
+
+    bb6: {
+        _1 = move _4;
+        _3 = const ();
+        _2 = const false;
+        switchInt(copy _2) -> [0: bb5, otherwise: bb4];
+    }
+
+    bb7: {
+        _6 = discriminant(_1);
+        switchInt(copy _6) -> [0: bb11, otherwise: bb10];
+    }
+
+    bb8: {
+        goto -> bb9;
+    }
+
+    bb9: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb10: {
+        unreachable;
+    }
+
+    bb11: {
+        goto -> bb12;
+    }
+
+    bb12: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb13: {
+        return;
+    }
+}
+
+fn through_reference(_1: &mut Option<String>) -> () {
+    let mut _0: ();
+    let _2: isize;
+    let _3: bool;
+    let _4: ();
+    let _5: Option<String>;
+
+    bb0: {
+        _2 = discriminant((*_1));
+        switchInt(copy _2) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        return;
+    }
+
+    bb2: {
+        goto -> bb9;
+    }
+
+    bb3: {
+        _5 = Option::None;
+        drop((*_1)) -> bb7;
+    }
+
+    bb4: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb5: {
+        PlaceMention((*_1));
+        goto -> bb4;
+    }
+
+    bb6: {
+        goto -> bb2;
+    }
+
+    bb7: {
+        (*_1) = move _5;
+        _4 = const ();
+        _3 = const true;
+        switchInt(copy _3) -> [0: bb6, otherwise: bb5];
+    }
+
+    bb8: {
+        unreachable;
+    }
+
+    bb9: {
+        _0 = const ();
+        goto -> bb1;
+    }
+}
+
+fn boxed(_1: Box<Option<String>>) -> () {
+    let mut _0: ();
+    let _2: isize;
+    let _3: bool;
+    let _4: ();
+    let _5: Box<Option<String>>;
+    let _6: Option<String>;
+
+    bb0: {
+        _2 = discriminant((*_1));
+        switchInt(copy _2) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        drop(_1) -> bb11;
+    }
+
+    bb2: {
+        goto -> bb10;
+    }
+
+    bb3: {
+        _6 = Option::None;
+        _5 = new::<Option<String>>(move _6) -> bb7;
+    }
+
+    bb4: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb5: {
+        PlaceMention((*_1));
+        goto -> bb4;
+    }
+
+    bb6: {
+        goto -> bb2;
+    }
+
+    bb7: {
+        drop(_1) -> bb8;
+    }
+
+    bb8: {
+        _1 = move _5;
+        _4 = const ();
+        _3 = const true;
+        switchInt(copy _3) -> [0: bb6, otherwise: bb5];
+    }
+
+    bb9: {
+        unreachable;
+    }
+
+    bb10: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb11: {
+        return;
+    }
+}
+
+fn field(_1: S) -> () {
+    let mut _0: ();
+    let _2: bool;
+    let _3: bool;
+    let _4: ();
+    let _5: &String; // q
+    let _6: isize;
+    let _7: bool;
+    let _8: ();
+    let _9: Option<String>;
+
+    bb0: {
+        _2 = Eq(copy _1.1, const 3_u32);
+        switchInt(copy _2) -> [0: bb2, otherwise: bb3];
+    }
+
+    bb1: {
+        drop(_1) -> bb15;
+    }
+
+    bb2: {
+        _6 = discriminant(_1.0);
+        switchInt(copy _6) -> [1: bb8, otherwise: bb7];
+    }
+
+    bb3: {
+        _1.1 = const 4_u32;
+        _4 = const ();
+        _3 = const true;
+        switchInt(copy _3) -> [0: bb6, otherwise: bb5];
+    }
+
+    bb4: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb5: {
+        PlaceMention(_1);
+        goto -> bb4;
+    }
+
+    bb6: {
+        goto -> bb2;
+    }
+
+    bb7: {
+        goto -> bb14;
+    }
+
+    bb8: {
+        _5 = &(_1.0 as #1).0;
+        _9 = Option::None;
+        drop(_1.0) -> bb12;
+    }
+
+    bb9: {
+        _0 = const ();
+        StorageDead(_5);
+        goto -> bb1;
+    }
+
+    bb10: {
+        PlaceMention(_1);
+        goto -> bb9;
+    }
+
+    bb11: {
+        StorageDead(_5);
+        goto -> bb7;
+    }
+
+    bb12: {
+        _1.0 = move _9;
+        _8 = const ();
+        _7 = const true;
+        switchInt(copy _7) -> [0: bb11, otherwise: bb10];
+    }
+
+    bb13: {
+        unreachable;
+    }
+
+    bb14: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb15: {
+        return;
+    }
+}
+
+fn binding(_1: Option<String>) -> () {
+    let mut _0: ();
+    let mut _2: String; // s
+    let _3: isize;
+    let _4: bool;
+    let _5: ();
+    let _6: &mut String;
+    let _7: &mut String; // s
+    let _8: isize;
+    let _9: &mut String; // s
+    let _10: bool;
+    let _11: ();
+    let _12: String;
+    let _13: bool;
+    let _14: isize;
+
+    bb0: {
+        _13 = const true;
+        _3 = discriminant(_1);
+        switchInt(copy _3) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        _14 = discriminant(_1);
+        switchInt(copy _14) -> [1: bb21, otherwise: bb19];
+    }
+
+    bb2: {
+        _8 = discriminant(_1);
+        switchInt(copy _8) -> [1: bb10, otherwise: bb9];
+    }
+
+    bb3: {
+        _6 = &two_phase (_1 as #1).0;
+        _5 = push(move _6, const 'a') -> bb7;
+    }
+
+    bb4: {
+        _0 = const ();
+        drop(_2) -> bb8;
+    }
+
+    bb5: {
+        PlaceMention(_1);
+        _2 = move (_1 as #1).0;
+        _13 = const false;
+        goto -> bb4;
+    }
+
+    bb6: {
+        goto -> bb2;
+    }
+
+    bb7: {
+        _4 = const true;
+        switchInt(copy _4) -> [0: bb6, otherwise: bb5];
+    }
+
+    bb8: {
+        StorageDead(_2);
+        goto -> bb1;
+    }
+
+    bb9: {
+        goto -> bb17;
+    }
+
+    bb10: {
+        _9 = &mut (_1 as #1).0;
+        _12 = new() -> bb14;
+    }
+
+    bb11: {
+        _0 = const ();
+        StorageDead(_7);
+        goto -> bb1;
+    }
+
+    bb12: {
+        PlaceMention(_1);
+        StorageDead(_9);
+        _7 = &mut (_1 as #1).0;
+        goto -> bb11;
+    }
+
+    bb13: {
+        StorageDead(_9);
+        goto -> bb9;
+    }
+
+    bb14: {
+        drop((*_9)) -> bb15;
+    }
+
+    bb15: {
+        (*_9) = move _12;
+        _11 = const ();
+        _10 = const true;
+        switchInt(copy _10) -> [0: bb13, otherwise: bb12];
+    }
+
+    bb16: {
+        unreachable;
+    }
+
+    bb17: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb18: {
+        return;
+    }
+
+    bb19: {
+        _13 = const false;
+        goto -> bb18;
+    }
+
+    bb20: {
+        drop((_1 as #1).0) -> bb19;
+    }
+
+    bb21: {
+        switchInt(copy _13) -> [0: bb19, otherwise: bb20];
+    }
+}
+
+fn let_guard(_1: Option<String>) -> () {
+    let mut _0: ();
+    let _2: isize;
+    let _3: Option<i32>;
+    let _4: ();
+    let _5: Option<String>;
+    let _6: isize;
+
+    bb0: {
+        _2 = discriminant(_1);
+        switchInt(copy _2) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        drop(_1) -> bb11;
+    }
+
+    bb2: {
+        goto -> bb10;
+    }
+
+    bb3: {
+        _5 = Option::None;
+        drop(_1) -> bb7;
+    }
+
+    bb4: {
+        _0 = const ();
+        StorageDead(_3);
+        goto -> bb1;
+    }
+
+    bb5: {
+        PlaceMention(_1);
+        goto -> bb4;
+    }
+
+    bb6: {
+        StorageDead(_3);
+        goto -> bb2;
+    }
+
+    bb7: {
+        _1 = move _5;
+        _4 = const ();
+        _3 = Option::Some(const 1_i32);
+        _6 = discriminant(_3);
+        switchInt(copy _6) -> [1: bb8, otherwise: bb6];
+    }
+
+    bb8: {
+        goto -> bb5;
+    }
+
+    bb9: {
+        unreachable;
+    }
+
+    bb10: {
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb11: {
+        return;
+    }
+}
+
+fn allowed(_1: S, _2: u32) -> () {
+    let mut _0: ();
+    let _3: isize;
+    let _4: bool;
+    let _5: ();
+    let _6: u32;
+    let _7: u32;
+    let _8: bool;
+    let _9: bool;
+    let _10: u32;
+    let _11: S;
+    let _12: Option<String>;
+    let _13: Option<String>;
+
+    bb0: {
+        _3 = discriminant(_1.0);
+        switchInt(copy _3) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        drop(_1) -> bb16;
+    }
+
+    bb2: {
+        _8 = Eq(copy _1.1, const 3_u32);
+        switchInt(copy _8) -> [0: bb7, otherwise: bb8];
+    }
+
+    bb3: {
+        _6 = copy _2;
+        _2 = Add(copy _6, const 1_u32);
+        _5 = const ();
+        _7 = copy _2;
+        _4 = Gt(copy _7, const 1_u32);
+        switchInt(copy _4) -> [0: bb6, otherwise: bb5];
+    }
+
+    bb4: {
+        _1.1 = const 1_u32;
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb5: {
+        PlaceMention(_1);
+        goto -> bb4;
+    }
+
+    bb6: {
+        goto -> bb2;
+    }
+
+    bb7: {
+        goto -> bb14;
+    }
+
+    bb8: {
+        _10 = copy _1.1;
+        _9 = Eq(copy _10, const 3_u32);
+        switchInt(copy _9) -> [0: bb11, otherwise: bb10];
+    }
+
+    bb9: {
+        _12 = Option::None;
+        _11 = S { a: move _12, b: const 1_u32 };
+        drop(_1) -> bb12;
+    }
+
+    bb10: {
+        PlaceMention(_1);
+        goto -> bb9;
+    }
+
+    bb11: {
+        goto -> bb7;
+    }
+
+    bb12: {
+        _1 = move _11;
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb13: {
+        unreachable;
+    }
+
+    bb14: {
+        _13 = Option::None;
+        drop(_1.0) -> bb15;
+    }
+
+    bb15: {
+        _1.0 = move _13;
+        _0 = const ();
+        goto -> bb1;
+    }
+
+    bb16: {
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+error 177..185: cannot assign `x` in match guard
+error 293..294: cannot mutably borrow `x` in match guard
+error 408..416: cannot assign `x` in match guard
+error 565..574: cannot assign `*r` in match guard
+error 689..707: cannot assign `b` in match guard
+error 810..817: cannot assign `s.b` in match guard
+error 870..880: cannot assign `s.a` in match guard
+error 995..996: cannot borrow `s` as mutable, as it is immutable for the pattern guard
+error 1050..1068: cannot assign to `*s`, as it is immutable for the pattern guard
+error 1195..1203: cannot assign `x` in match guard

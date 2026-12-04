@@ -35,4 +35,13 @@ fn generic<T, const M: usize>() -> [T; M + 1] {
     loop {}
 }
 
+struct Borrowed<'a>(&'a u8);
+
+impl Borrowed<'_> {
+    const N: usize = 2;
+    fn elided_lifetime() -> [u8; Self::N] {
+        [0; 2]
+    }
+}
+
 fn main() {}

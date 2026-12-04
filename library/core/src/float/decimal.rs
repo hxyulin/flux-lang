@@ -401,6 +401,9 @@ impl BinaryFormat {
 /// The shortest decimal inside the exact round-to-nearest-even interval.
 pub(super) fn shortest(bits: u64, format: BinaryFormat) -> (u64, i32) {
     let (mantissa, exponent, closer_lower) = format.decode(bits);
+    if let Some(decimal) = super::grisu::shortest(mantissa, exponent, closer_lower) {
+        return decimal;
+    }
     let exact=binary(mantissa,exponent);
     let lower=binary(4*mantissa-if closer_lower {1} else {2},exponent-2);
     let upper=binary(4*mantissa+2,exponent-2);

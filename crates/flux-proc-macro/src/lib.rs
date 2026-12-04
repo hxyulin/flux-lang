@@ -609,21 +609,29 @@ pub fn is_identifier_normalized(text: &str) -> bool {
     text.is_ascii() || unicode::normalize(text) == text
 }
 
+fn is_doc_comment(text: &str) -> bool {
+    text.starts_with("//!")
+        || text.starts_with("/*!")
+        || text.starts_with("///") && !text.starts_with("////")
+        || text.starts_with("/**") && !text.starts_with("/***") && !text.starts_with("/**/")
+}
 fn is_punct(c: char) -> bool {
     ";,:.=<>!~+-*/%^&|@#?$'".contains(c)
 }
 impl FromStr for Literal {
     type Err = LexError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let stream: TokenStream = text.parse()?;
-        if let [TokenTree::Punct(p), TokenTree::Literal(l)] = stream.0.as_slice()
-            && p.ch == '-'
-            && l.text.chars().next().is_some_and(|c| c.is_ascii_digit())
-        {
-            return Ok(Self::new(format!("-{}", l.text)));
-        }
+        // Comparing the spelling with the text rejects whitespace and comments.
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        let stream: TokenStream = unsigned.parse()?;
         match stream.0.as_slice() {
-            [TokenTree::Literal(l)] => Ok(l.clone()),
+            [TokenTree::Literal(literal)]
+                if literal.text == unsigned
+                    && (unsigned.len() == text.len()
+                        || unsigned.starts_with(|c: char| c.is_ascii_digit())) =>
+            {
+                Ok(Self::new(text.into()))
+            }
             _ => Err(LexError),
         }
     }
@@ -639,7 +647,14 @@ impl FromStr for TokenStream {
                 }
             }
         }
-        let mut lexer = Lexer { text, pos: 0 };
+        // rustc reads the text as a source file.
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+        let text = text.replace("\r\n", "\n");
+        let mut lexer = Lexer {
+            text: &text,
+            pos: 0,
+        };
+        lexer.shebang();
         let mut stream = lexer.stream(None, 0)?;
         call_site(&mut stream);
         Ok(stream)
@@ -657,6 +672,110 @@ impl Lexer<'_> {
         let c = self.ch()?;
         self.pos += c.len_utf8();
         Some(c)
+    }
+    /// Skips a first line starting with `#!`, unless it starts an attribute.
+    fn shebang(&mut self) {
+        if !self.text.starts_with("#!") {
+            return;
+        }
+        self.pos = 2;
+        let attribute = self.trivia().is_ok() && self.ch() == Some('[');
+        self.pos = 0;
+        if !attribute {
+            self.line();
+        }
+    }
+    fn line(&mut self) {
+        while self.ch().is_some_and(|c| c != '\n') {
+            self.bump();
+        }
+    }
+    /// Skips whitespace and comments, stopping before a doc comment.
+    fn trivia(&mut self) -> Result<(), LexError> {
+        while let Some(c) = self.ch() {
+            let rest = &self.text[self.pos..];
+            if matches!(
+                c,
+                '\t'..='\r' | ' ' | '\u{85}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+            ) {
+                self.bump();
+            } else if is_doc_comment(rest) {
+                break;
+            } else if rest.starts_with("//") {
+                self.line();
+            } else if rest.starts_with("/*") {
+                self.block_comment()?;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn block_comment(&mut self) -> Result<(), LexError> {
+        self.pos += 2;
+        let mut nesting = 1;
+        while nesting > 0 {
+            if self.text[self.pos..].starts_with("/*") {
+                nesting += 1;
+                self.pos += 2;
+            } else if self.text[self.pos..].starts_with("*/") {
+                nesting -= 1;
+                self.pos += 2;
+            } else {
+                self.bump().ok_or(LexError)?;
+            }
+        }
+        Ok(())
+    }
+    /// Reads a doc comment as the attribute it stands for.
+    fn doc_comment(&mut self, out: &mut TokenStream) -> Result<(), LexError> {
+        let start = self.pos;
+        let rest = &self.text[start..];
+        let inner = rest[2..].starts_with('!');
+        let end = if rest.starts_with("/*") {
+            self.block_comment()?;
+            self.pos - 2
+        } else {
+            self.line();
+            self.pos
+        };
+        let text = &self.text[start + 3..end];
+        if text.contains('\r') {
+            return Err(LexError);
+        }
+        let mut literal = String::from("\"");
+        for ch in text.chars() {
+            literal.extend(ch.escape_debug());
+        }
+        literal.push('"');
+        let span = Span::new(start as u32, self.pos as u32);
+        let punct = |ch| {
+            TokenTree::Punct(Punct {
+                ch,
+                spacing: Spacing::Alone,
+                span,
+            })
+        };
+        let mut attribute = TokenStream::new();
+        attribute.0.push(TokenTree::Ident(Ident {
+            text: "doc".into(),
+            span,
+        }));
+        attribute.0.push(punct('='));
+        attribute.0.push(TokenTree::Literal(Literal {
+            text: literal,
+            span,
+        }));
+        out.0.push(punct('#'));
+        if inner {
+            out.0.push(punct('!'));
+        }
+        out.0.push(TokenTree::Group(Group {
+            delimiter: Delimiter::Bracket,
+            stream: attribute,
+            span,
+        }));
+        Ok(())
     }
     fn suffix(&mut self) {
         if self.ch().is_some_and(unicode::is_start) {
@@ -801,21 +920,12 @@ impl Lexer<'_> {
                         }
                         continue;
                     }
-                    '\r' if quote == '"' && self.ch() == Some('\n') => {
-                        self.bump();
-                        while self
-                            .ch()
-                            .is_some_and(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n'))
-                        {
-                            self.bump();
-                        }
-                        continue;
-                    }
                     _ => return Err(LexError),
                 }
             } else if (byte && !ch.is_ascii())
                 || (c_string && ch == '\0')
-                || (quote == '\'' && matches!(ch, '\n' | '\r' | '\t'))
+                || ch == '\r'
+                || (quote == '\'' && matches!(ch, '\n' | '\t'))
             {
                 return Err(LexError);
             }
@@ -832,72 +942,11 @@ impl Lexer<'_> {
             return Err(LexError);
         }
         let mut out = TokenStream::new();
-        while let Some(c) = self.ch() {
-            if matches!(
-                c,
-                '\t'..='\r' | ' ' | '\u{85}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
-            ) {
-                self.bump();
-                continue;
-            }
-            if self.text[self.pos..].starts_with("///")
-                && !self.text[self.pos..].starts_with("////")
-                || self.text[self.pos..].starts_with("//!")
-            {
-                let start = self.pos;
-                let inner = self.text[self.pos..].starts_with("//!");
-                self.pos += 3;
-                let content = self.pos;
-                while self.ch().is_some_and(|v| v != '\n') {
-                    self.bump();
-                }
-                let text = &self.text[content..self.pos];
-                let bang = if inner { "!" } else { "" };
-                let mut docs: TokenStream = format!("#{bang}[doc = {text:?}]").parse()?;
-                for token in &mut docs.0 {
-                    token.set_span(Span::new(start as u32, self.pos as u32));
-                }
-                out.extend(docs);
-                continue;
-            }
-            if self.text[self.pos..].starts_with("//") {
-                while self.ch().is_some_and(|v| v != '\n') {
-                    self.bump();
-                }
-                continue;
-            }
-            if self.text[self.pos..].starts_with("/*") {
-                let start = self.pos;
-                let doc = self.text[self.pos..].starts_with("/**")
-                    && !self.text[self.pos..].starts_with("/***")
-                    && !self.text[self.pos..].starts_with("/**/")
-                    || self.text[self.pos..].starts_with("/*!");
-                let inner = self.text[self.pos..].starts_with("/*!");
-                self.pos += 2;
-                let mut nesting = 1;
-                while nesting > 0 {
-                    if self.pos == self.text.len() {
-                        return Err(LexError);
-                    }
-                    if self.text[self.pos..].starts_with("/*") {
-                        nesting += 1;
-                        self.pos += 2;
-                    } else if self.text[self.pos..].starts_with("*/") {
-                        nesting -= 1;
-                        self.pos += 2;
-                    } else {
-                        self.bump();
-                    }
-                }
-                if doc {
-                    let content = &self.text[start + 3..self.pos - 2];
-                    let bang = if inner { "!" } else { "" };
-                    let mut docs: TokenStream = format!("#{bang}[doc = {content:?}]").parse()?;
-                    for token in &mut docs.0 {
-                        token.set_span(Span::new(start as u32, self.pos as u32));
-                    }
-                    out.extend(docs);
-                }
+        loop {
+            self.trivia()?;
+            let Some(c) = self.ch() else { break };
+            if is_doc_comment(&self.text[self.pos..]) {
+                self.doc_comment(&mut out)?;
                 continue;
             }
             if Some(c) == close {
@@ -966,6 +1015,9 @@ impl Lexer<'_> {
                     || tail.as_bytes().get(end) == Some(&b'\'')
             };
             let literal = if let Some(end) = raw_end {
+                if self.text[self.pos..end].contains('\r') {
+                    return Err(LexError);
+                }
                 self.pos = end;
                 true
             } else if quote == Some('"') || is_char {
@@ -1009,10 +1061,15 @@ impl Lexer<'_> {
             }
             if is_punct(c) {
                 self.bump();
-                let spacing = if self
-                    .ch()
-                    .is_some_and(|v| is_punct(v) || c == '\'' && unicode::is_start(v))
-                {
+                let rest = &self.text[self.pos..];
+                let joint = match self.ch() {
+                    // A quote here starts a lifetime.
+                    Some(next) if c == '\'' => unicode::is_start(next),
+                    Some('/') => !rest.starts_with("//") && !rest.starts_with("/*"),
+                    Some('\'') => false,
+                    next => next.is_some_and(is_punct),
+                };
+                let spacing = if joint {
                     Spacing::Joint
                 } else {
                     Spacing::Alone

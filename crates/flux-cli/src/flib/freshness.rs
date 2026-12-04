@@ -336,7 +336,10 @@ fn read_environment(
     environment: Option<&BTreeMap<String, String>>,
 ) -> Result<Option<String>, String> {
     if let Some(environment) = environment {
-        return Ok(environment.get(key).cloned());
+        return Ok(environment
+            .get(key)
+            .or_else(|| crate::cargo::inherited_environment().get(key))
+            .cloned());
     }
     match std::env::var(key) {
         Ok(value) => Ok(Some(value)),

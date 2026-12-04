@@ -8,6 +8,7 @@ use std::marker::PhantomData;
 use flux_hir::{ImplId, StructId, TraitId};
 use rustc_hash::FxHashMap;
 
+use crate::traits::{MAY_HOLD_RECURSION_LIMIT, TYPE_RECURSION_LIMIT};
 use crate::{ClosureArgs, Mutability, Predicate, Signatures, Ty, TyKind, max_param, traits, ty};
 
 /// The types of the fields of `ty`, a tuple or struct; none for an
@@ -183,10 +184,12 @@ pub fn field_types(sigs: &Signatures, strukt: StructId, args: &[Ty]) -> &'static
     if !fields.iter().any(|f| f.has_aliases()) {
         return fields;
     }
-    let (mut done, mut active) = (rustc_hash::FxHashMap::default(), Vec::new());
-    ty::map_list(fields, |f| {
-        normalize_known(sigs, f, 0, &mut done, &mut active)
-    })
+    let mut normalizer = FieldNormalizer {
+        sigs,
+        done: FxHashMap::default(),
+        active: Vec::new(),
+    };
+    ty::map_list(fields, |f| normalizer.go(f, 0))
 }
 
 /// The generic arguments of `imp`, a block of `trait_`, for which its
@@ -212,246 +215,291 @@ fn match_header(
         long.resize(count, None);
         &mut long[..]
     };
-    header
+    let matches = header
         .zip(args)
-        .all(|(x, &y)| traits::match_ty(x, y, binds))
-        .then(|| binds.to_vec())
-}
-
-/// Whether the bounds of `imp`, with generic arguments `binds`, hold:
-/// `Some(true)` if they surely do, `Some(false)` if they may (on
-/// parameters, or on types with the compiler's own impls, which only
-/// the items know), `None` if one does not.
-fn bounds_hold(sigs: &Signatures, imp: ImplId, binds: &[Option<Ty>], depth: u32) -> Option<bool> {
-    let preds = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
-    if preds.is_empty() {
-        return Some(true);
-    }
-    let known: Vec<Ty> = binds.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
-    let mut definite = true;
-    for p in preds {
-        let p = p.subst(&known);
-        definite &= may_hold(sigs, p, depth + 1)?;
-    }
-    Some(definite)
-}
-
-/// Whether `p` holds, as [`bounds_hold`] says: surely only if
-/// an `impl` block whose bounds surely hold is for its types; perhaps
-/// for parameters, which bounds in scope may say implement it, and
-/// types with the compiler's own impls (arrays, closures, functions,
-/// references' `Copy`), which only the items know; not at all if no
-/// block may be for its types.
-fn may_hold(sigs: &Signatures, p: Predicate, depth: u32) -> Option<bool> {
-    let rigid = |t: Ty| {
-        matches!(
-            t.kind(),
-            TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) | TyKind::Infer(_)
-        )
+        .all(|(x, &y)| traits::match_ty(x, y, binds));
+    // Its parameters are `Sized` unless bounded `?Sized`.
+    let sized = |(bind, index): (&Option<Ty>, u32)| {
+        !bind.is_some_and(|ty| sigs.is_unsized(ty)) || sigs.impl_index.maybe_unsized(imp, index)
     };
-    if p.self_ty == Ty::ERROR || p.trait_ref.args.contains(&Ty::ERROR) {
-        return Some(true);
-    }
-    if Some(p.trait_ref.trait_) == sigs.builtins.sized {
-        return Some(!sigs.is_unsized(p.self_ty));
-    }
-    if rigid(p.self_ty) || depth > 8 {
-        return Some(false);
-    }
-    // A trait object implements its trait and supertraits, with no
-    // `impl` block (`dyn Iterator<Item = u8>: Iterator`).
-    if let TyKind::Dynamic(d) = p.self_ty.kind()
-        && traits::dyn_bounds(sigs, p.self_ty, d).contains(&p)
-    {
-        return Some(true);
-    }
-    if matches!(
-        p.self_ty.kind(),
-        TyKind::Array(..)
-            | TyKind::Closure(..)
-            | TyKind::FnDef(_)
-            | TyKind::FnPtr(_)
-            | TyKind::Ref(Mutability::Not, _)
-            | TyKind::Never
-    ) {
-        return Some(false);
-    }
-    let mut args = vec![p.self_ty];
-    args.extend_from_slice(p.trait_ref.args);
-    let mut found = None;
-    for imp in sigs.impl_index.matching_of(p.trait_ref.trait_, p.self_ty) {
-        let Some(binds) = match_header(sigs, imp, p.trait_ref.trait_, &args) else {
-            continue;
-        };
-        match bounds_hold(sigs, imp, &binds, depth) {
-            Some(true) => return Some(true),
-            Some(false) => found = Some(false),
-            None => {}
-        }
-    }
-    // Structural auto traits need not have a written impl. This query only
-    // selects a field projection's candidate; it cannot disprove such a bound
-    // from the absence of explicit blocks. The trait solver checks the bound.
-    if found.is_none() && sigs.builtins.auto_traits.contains(&p.trait_ref.trait_) {
-        return Some(false);
-    }
-    if found.is_none() && p.trait_ref.args.iter().any(|&a| rigid(a)) {
-        return Some(false);
-    }
-    found
+    (matches && binds.iter().zip(0..).all(sized)).then(|| binds.to_vec())
 }
 
-/// `ty` with each associated type of known types replaced by what
-/// their trait's `impl` block for them says it is. `done` has what
-/// the types met so far normalize to, and `active` the aliases being
-/// normalized, as [`traits::normalize`] does.
-fn normalize_known(
-    sigs: &Signatures,
-    ty: Ty,
-    depth: u32,
-    done: &mut rustc_hash::FxHashMap<Ty, Ty>,
-    active: &mut Vec<Ty>,
-) -> Ty {
-    if !ty.has_aliases() || depth > 64 || active.contains(&ty) {
-        return ty;
+/// Replaces the associated types of known types in one item's fields by
+/// what their traits' `impl` blocks say, as [`traits::normalize`] does,
+/// without the items, which those who ask for fields do not have.
+struct FieldNormalizer<'a> {
+    sigs: &'a Signatures,
+    /// What the types met so far normalize to.
+    done: FxHashMap<Ty, Ty>,
+    /// The types being normalized.
+    active: Vec<Ty>,
+}
+
+impl FieldNormalizer<'_> {
+    /// Whether the bounds of `imp`, with generic arguments `binds`, hold:
+    /// `Some(true)` if they surely do, `Some(false)` if they may (on
+    /// parameters, or on types with the compiler's own impls, which only
+    /// the items know), `None` if one does not.
+    fn bounds_hold(&mut self, imp: ImplId, binds: &[Option<Ty>], depth: u32) -> Option<bool> {
+        let sigs = self.sigs;
+        let preds = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
+        let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
+        if preds.is_empty() && projections.is_empty() {
+            return Some(true);
+        }
+        let known: Vec<Ty> = binds.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
+        let mut definite = true;
+        for p in preds {
+            let p = p.subst(&known);
+            definite &= self.may_hold(p, depth + 1)?;
+        }
+        // An equality that decides one of the block's own parameters rules
+        // nothing out.
+        for p in projections {
+            let p = p.subst(&known);
+            if p.is_tautology() || p.ty.has_error() || Ty::alias(p.alias).has_error() {
+                continue;
+            }
+            let actual = self.go(Ty::alias(p.alias), depth + 1);
+            let expected = self.go(p.ty, depth + 1);
+            if !flux_ty_ir::overlap(actual, expected) {
+                return None;
+            }
+        }
+        Some(definite)
     }
-    if let Some(&done) = done.get(&ty) {
-        return done;
-    }
-    active.push(ty);
-    let mut go = |t: Ty| normalize_known(sigs, t, depth + 1, done, active);
-    let normalized = match ty.kind() {
-        TyKind::Alias(alias) => 'alias: {
-            let alias = alias.map_args(&mut go);
-            let args = alias.args;
-            // What a closure or function returns: `FnOnce`'s `Output`,
-            // the only trait with an associated type they implement.
-            if alias.name.as_str() == "Output" {
-                if let Some(sig) = args[0].fn_sig()
-                    && !sig.is_unsafe
-                {
-                    break 'alias go(sig.ret());
-                }
-                if let TyKind::Closure(_, closure) = args[0].kind() {
-                    break 'alias go(ClosureArgs::split(closure).ret());
-                }
-            }
-            // What a trait object says its trait's and supertraits'
-            // associated types are (`dyn Iterator<Item = u8>`), and
-            // what their traits imply.
-            if let TyKind::Dynamic(d) = args[0].kind() {
-                let bounds = traits::dyn_bounds(sigs, args[0], d);
-                if bounds
-                    .iter()
-                    .any(|p| p.trait_ref.trait_ == alias.trait_ && p.trait_ref.args == &args[1..])
-                    && let Some(t) = d.assoc(alias.name)
-                {
-                    break 'alias go(t);
-                }
-                if let Some(p) = traits::implied_projections(sigs, &bounds)
-                    .into_iter()
-                    .find(|p| p.alias == alias)
-                {
-                    break 'alias go(p.ty);
-                }
-            }
-            // The one block whose header matches and whose bounds can
-            // hold, as [`traits::select_impl`] picks it: one whose
-            // bounds surely hold, else, for a type whose shape picks
-            // it, the only one whose bounds may (on parameters).
-            let mut judged = Vec::new();
-            for imp in sigs.impl_index.matching_of(alias.trait_, args[0]) {
-                let Some(binds) = match_header(sigs, imp, alias.trait_, args) else {
-                    continue;
-                };
-                let Some(definite) = bounds_hold(sigs, imp, &binds, 0) else {
-                    continue;
-                };
-                judged.push((imp, binds, definite));
-            }
-            let rigid = matches!(
-                args[0].kind(),
+
+    /// Whether `p` holds, as [`Self::bounds_hold`] says: surely only if
+    /// an `impl` block whose bounds surely hold is for its types; perhaps
+    /// for parameters, which bounds in scope may say implement it, and
+    /// types with the compiler's own impls (arrays, closures, functions,
+    /// references' `Copy`), which only the items know; not at all if no
+    /// block may be for its types.
+    fn may_hold(&mut self, p: Predicate, depth: u32) -> Option<bool> {
+        let sigs = self.sigs;
+        let rigid = |t: Ty| {
+            matches!(
+                t.kind(),
                 TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) | TyKind::Infer(_)
-            );
-            let definite = judged.iter().filter(|j| j.2).count();
-            let chosen = match (definite, judged.len()) {
-                (1, _) => judged.into_iter().find(|j| j.2),
-                (0, 1) if !rigid => judged.into_iter().next(),
-                _ => None,
+            )
+        };
+        if p.self_ty == Ty::ERROR || p.trait_ref.args.contains(&Ty::ERROR) {
+            return Some(true);
+        }
+        if Some(p.trait_ref.trait_) == sigs.builtins.sized {
+            return Some(!sigs.is_unsized(p.self_ty));
+        }
+        if rigid(p.self_ty) || depth > MAY_HOLD_RECURSION_LIMIT {
+            return Some(false);
+        }
+        // A trait object implements its trait and supertraits, with no
+        // `impl` block (`dyn Iterator<Item = u8>: Iterator`).
+        if let TyKind::Dynamic(d) = p.self_ty.kind()
+            && traits::dyn_bounds(sigs, p.self_ty, d).contains(&p)
+        {
+            return Some(true);
+        }
+        if matches!(
+            p.self_ty.kind(),
+            TyKind::Array(..)
+                | TyKind::Closure(..)
+                | TyKind::FnDef(_)
+                | TyKind::FnPtr(_)
+                | TyKind::Ref(Mutability::Not, _)
+                | TyKind::Never
+        ) {
+            return Some(false);
+        }
+        let mut args = vec![p.self_ty];
+        args.extend_from_slice(p.trait_ref.args);
+        let mut found = None;
+        for imp in sigs.impl_index.matching_of(p.trait_ref.trait_, p.self_ty) {
+            let Some(binds) = match_header(sigs, imp, p.trait_ref.trait_, &args) else {
+                continue;
             };
-            if let Some((imp, binds, _)) = chosen
-                && let Some(t) = traits::impl_type(sigs, imp, alias.name)
-            {
-                let mut binds = binds;
-                // Parameters only the block's bounds' associated
-                // types decide (`T` in `impl<'a, T, I: Iterator<Item
-                // = &'a T>> Iterator for Copied<I>`), from what
-                // those are for the known ones.
-                let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
-                let rhs_owner_params = sigs
-                    .impl_families
-                    .get(imp)
-                    .and_then(|families| families.iter().find(|(name, _)| *name == alias.name))
-                    .map_or_else(|| max_param(t), |(_, family)| family.owner_params);
-                let needed = projections
-                    .iter()
-                    .map(|p| max_param(p.ty))
-                    .chain([rhs_owner_params])
-                    .max()
-                    .unwrap_or(0) as usize;
-                if binds.len() < needed {
-                    binds.resize(needed, None);
-                }
-                let mut progress = true;
-                while progress && binds.iter().any(Option::is_none) {
-                    progress = false;
-                    for p in projections {
-                        let known: Vec<Ty> = binds.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
-                        let projected = Ty::alias(p.alias).subst(&known);
-                        // Unbound impl parameters became errors during
-                        // substitution. Caller parameters are valid inputs
-                        // to a projection, including in a closure's parent
-                        // arguments when its return determines a field type.
-                        if projected.has_error() || projected.has_infer() {
-                            continue;
-                        }
-                        let ty = go(projected);
-                        if ty.has_error() || matches!(ty.kind(), TyKind::Alias(_)) {
-                            continue;
-                        }
-                        let mut found = binds.clone();
-                        if traits::match_ty(p.ty, ty, &mut found) && found != binds {
-                            binds = found;
-                            progress = true;
-                        }
+            match self.bounds_hold(imp, &binds, depth) {
+                Some(true) => return Some(true),
+                Some(false) => found = Some(false),
+                None => {}
+            }
+        }
+        // Structural auto traits need not have a written impl. This query only
+        // selects a field projection's candidate; it cannot disprove such a bound
+        // from the absence of explicit blocks. The trait solver checks the bound.
+        if found.is_none() && sigs.builtins.auto_traits.contains(&p.trait_ref.trait_) {
+            return Some(false);
+        }
+        if found.is_none() && p.trait_ref.args.iter().any(|&a| rigid(a)) {
+            return Some(false);
+        }
+        found
+    }
+
+    /// `ty` with each associated type of known types replaced by what
+    /// their trait's `impl` block for them says it is.
+    fn go(&mut self, ty: Ty, depth: u32) -> Ty {
+        if !ty.has_aliases() || depth > TYPE_RECURSION_LIMIT || self.active.contains(&ty) {
+            return ty;
+        }
+        if let Some(&done) = self.done.get(&ty) {
+            return done;
+        }
+        self.active.push(ty);
+        let normalized = self.normalize(ty, depth + 1);
+        self.active.pop();
+        self.done.insert(ty, normalized);
+        normalized
+    }
+
+    fn normalize(&mut self, ty: Ty, depth: u32) -> Ty {
+        let sigs = self.sigs;
+        match ty.kind() {
+            TyKind::Alias(alias) => 'alias: {
+                let alias = alias.map_args(|t| self.go(t, depth));
+                let args = alias.args;
+                // What a closure or function returns: `FnOnce`'s `Output`.
+                if Some(alias.trait_) == sigs.builtins.fn_once {
+                    if let Some(sig) = args[0].fn_sig()
+                        && !sig.is_unsafe
+                    {
+                        break 'alias self.go(sig.ret(), depth);
+                    }
+                    if let TyKind::Closure(_, closure) = args[0].kind() {
+                        break 'alias self.go(ClosureArgs::split(closure).ret(), depth);
                     }
                 }
-                let binds: Vec<Ty> = binds.into_iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
-                if let Some(t) = traits::instantiate_impl_type(sigs, imp, alias, &binds) {
-                    break 'alias go(t);
+                // What a trait object says its trait's and supertraits'
+                // associated types are (`dyn Iterator<Item = u8>`), and
+                // what their traits imply.
+                if let TyKind::Dynamic(d) = args[0].kind() {
+                    let bounds = traits::dyn_bounds(sigs, args[0], d);
+                    if bounds.iter().any(|p| {
+                        p.trait_ref.trait_ == alias.trait_ && p.trait_ref.args == &args[1..]
+                    }) && let Some(t) = d.assoc(alias.name)
+                    {
+                        break 'alias self.go(t, depth);
+                    }
+                    if let Some(p) = traits::implied_projections(sigs, &bounds)
+                        .into_iter()
+                        .find(|p| p.alias == alias)
+                    {
+                        break 'alias self.go(p.ty, depth);
+                    }
                 }
+                // The one block whose header matches and whose bounds can
+                // hold, as [`traits::select_impl`] picks it: one whose
+                // bounds surely hold, else, for a type whose shape picks
+                // it, the only one whose bounds may (on parameters).
+                let mut judged = Vec::new();
+                for imp in sigs.impl_index.matching_of(alias.trait_, args[0]) {
+                    let Some(binds) = match_header(sigs, imp, alias.trait_, args) else {
+                        continue;
+                    };
+                    let Some(definite) = self.bounds_hold(imp, &binds, 0) else {
+                        continue;
+                    };
+                    judged.push((imp, binds, definite));
+                }
+                let rigid = matches!(
+                    args[0].kind(),
+                    TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) | TyKind::Infer(_)
+                );
+                // Two headers can differ only in lifetimes (`fn(&'static u8)`
+                // and `for<'a> fn(&'a u8)`): then the type's own decides.
+                if judged.len() > 1 {
+                    let exact = |(imp, binds, _): &(ImplId, Vec<Option<Ty>>, bool)| {
+                        let known: Vec<Ty> = binds.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
+                        std::iter::once(&sigs.impls[*imp])
+                            .chain(sigs.impl_traits[*imp].args)
+                            .zip(args)
+                            .all(|(header, &arg)| header.subst(&known) == arg)
+                    };
+                    if judged.iter().filter(|j| exact(j)).count() == 1 {
+                        judged.retain(exact);
+                    }
+                }
+                let definite = judged.iter().filter(|j| j.2).count();
+                let chosen = match (definite, judged.len()) {
+                    (1, _) => judged.into_iter().find(|j| j.2),
+                    (0, 1) if !rigid => judged.into_iter().next(),
+                    _ => None,
+                };
+                if let Some((imp, binds, _)) = chosen
+                    && let Some(t) = traits::impl_type(sigs, imp, alias.name)
+                {
+                    let mut binds = binds;
+                    // Parameters only the block's bounds' associated
+                    // types decide (`T` in `impl<'a, T, I: Iterator<Item
+                    // = &'a T>> Iterator for Copied<I>`), from what
+                    // those are for the known ones.
+                    let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
+                    let rhs_owner_params = sigs
+                        .impl_families
+                        .get(imp)
+                        .and_then(|families| families.iter().find(|(name, _)| *name == alias.name))
+                        .map_or_else(|| max_param(t), |(_, family)| family.owner_params);
+                    let needed = projections
+                        .iter()
+                        .map(|p| max_param(p.ty))
+                        .chain([rhs_owner_params])
+                        .max()
+                        .unwrap_or(0) as usize;
+                    if binds.len() < needed {
+                        binds.resize(needed, None);
+                    }
+                    let mut progress = true;
+                    while progress && binds.iter().any(Option::is_none) {
+                        progress = false;
+                        for p in projections {
+                            let known: Vec<Ty> =
+                                binds.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
+                            let projected = Ty::alias(p.alias).subst(&known);
+                            // Unbound impl parameters became errors during
+                            // substitution. Caller parameters are valid inputs
+                            // to a projection, including in a closure's parent
+                            // arguments when its return determines a field type.
+                            if projected.has_error() || projected.has_infer() {
+                                continue;
+                            }
+                            let ty = self.go(projected, depth);
+                            if ty.has_error() || matches!(ty.kind(), TyKind::Alias(_)) {
+                                continue;
+                            }
+                            let mut found = binds.clone();
+                            if traits::match_ty(p.ty, ty, &mut found) && found != binds {
+                                binds = found;
+                                progress = true;
+                            }
+                        }
+                    }
+                    let binds: Vec<Ty> =
+                        binds.into_iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
+                    if let Some(t) = traits::instantiate_impl_type(sigs, imp, alias, &binds) {
+                        break 'alias self.go(t, depth);
+                    }
+                }
+                Ty::alias(alias)
             }
-            Ty::alias(alias)
+            TyKind::Tuple(list) => {
+                Ty::new(TyKind::Tuple(ty::map_list(list, |t| self.go(t, depth))))
+            }
+            TyKind::Adt(adt, list) => {
+                let list = ty::map_list(list, |t| self.go(t, depth));
+                Ty::new(TyKind::Adt(adt, list))
+            }
+            TyKind::Closure(id, list) => {
+                let list = ty::map_list(list, |t| self.go(t, depth));
+                Ty::new(TyKind::Closure(id, list))
+            }
+            TyKind::Ref(m, t) => Ty::new(TyKind::Ref(m, self.go(t, depth))),
+            TyKind::RawPtr(m, t) => Ty::raw_ptr(m, self.go(t, depth)),
+            TyKind::Array(t, len) => Ty::array_of(self.go(t, depth), len),
+            TyKind::Slice(t) => Ty::slice(self.go(t, depth)),
+            TyKind::FnDef(_) | TyKind::FnPtr(_) => ty.map_fn(|t| self.go(t, depth)),
+            _ => ty,
         }
-        TyKind::Tuple(list) => Ty::new(TyKind::Tuple(ty::map_list(list, go))),
-        TyKind::Adt(adt, list) => {
-            let list = ty::map_list(list, go);
-            Ty::new(TyKind::Adt(adt, list))
-        }
-        TyKind::Closure(id, list) => {
-            let list = ty::map_list(list, go);
-            Ty::new(TyKind::Closure(id, list))
-        }
-        TyKind::Ref(m, t) => Ty::new(TyKind::Ref(m, go(t))),
-        TyKind::RawPtr(m, t) => Ty::raw_ptr(m, go(t)),
-        TyKind::Array(t, len) => Ty::array_of(go(t), len),
-        TyKind::Slice(t) => Ty::slice(go(t)),
-        TyKind::FnDef(_) | TyKind::FnPtr(_) => ty.map_fn(go),
-        _ => ty,
-    };
-    active.pop();
-    done.insert(ty, normalized);
-    normalized
+    }
 }
 
 /// The array and slice element types at matching structural tails.

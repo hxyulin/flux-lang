@@ -181,13 +181,7 @@ fn expansion_inputs_keep_edition_and_contextual_qualifiers() {
         if lexed.kind(i).is_trivia() {
             continue;
         }
-        input.push(lexed.kind(i), false);
-        if lexed.token_text(i) == "safe" {
-            input.set_last_safe_keyword();
-        }
-        if i + 1 < lexed.len() && !lexed.kind(i + 1).is_trivia() {
-            input.set_last_joint();
-        }
+        input.push(lexed.kind(i), lexed.flags(i));
     }
     assert!(flux_syntax::parser::fragment_len(&input, 0, Fragment::Item).is_some());
 }

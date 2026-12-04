@@ -1,0 +1,146 @@
+fn <&'a str as Show>::show(_1: &&str) -> u32 {
+    let mut _0: u32;
+    let _2: usize;
+    let _3: &str;
+
+    bb0: {
+        _3 = &(*(*_1));
+        _2 = len(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = copy _2 as u32;
+        return;
+    }
+}
+
+fn <&'static u8 as Show>::show(_1: &&u8) -> u32 {
+    let mut _0: u32;
+
+    bb0: {
+        _0 = const 1_u32;
+        return;
+    }
+}
+
+fn a2<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn Iterator<Item = W<&u8>>>>; // _w
+    let _3: Option<Box<dyn Iterator<Item = W<&u8>>>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a3<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn Iterator<Item = W<&str>>>>; // _w
+    let _3: Option<Box<dyn Iterator<Item = W<&str>>>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a5<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn G<W<&str>>>>; // _w
+    let _3: Option<Box<dyn G<W<&str>>>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a6<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn Fn(W<&str>)>>; // _w
+    let _3: Option<Box<dyn Fn(W<&str>)>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a9<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn Fn() -> W<&str>>>; // _w
+    let _3: Option<Box<dyn Fn() -> W<&str>>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn b2<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn Fn(W<&str>)>>; // _w
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn c2<'a>(_1: Box<dyn Iterator<Item = W<&str>>>) -> Box<dyn Iterator<Item = W<&str>>> {
+    let mut _0: Box<dyn Iterator<Item = W<&str>>>;
+    let _2: Box<dyn Iterator<Item = W<&str>>>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Iterator<Item = W<&str>>> (unsize);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+

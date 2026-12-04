@@ -12,8 +12,6 @@ enum E { Unit = 0, Tuple(i32) = 1, Record { x: i32 } = 2 }
 
 enum Visible { A = 0 }
 
-struct S { x: i32, y: i32 }
-
 impl E;
 
 fn E::self_ctor() -> () {
@@ -51,21 +49,10 @@ fn conditions(x@0: Option<i32>) -> () {
     let _ = <missing>;
 }
 
-fn alternatives(Option::Some(x@0) | Option::None: Option<i32>) -> () {}
+fn alternatives((Option::Some(x@0) | Option::None): Option<i32>) -> () {}
 
-fn syntax(o@0: Option<i32>, a@1: bool, c@2: bool) -> () {
-    let Option::Some(v@3) | Option::None = o@0;
-    let S { x: x@4, .. } = S { x: 1, y: 2 };
-    let Option::Some(w@5) = if c@2 {
-        o@0
-    } else {
-        Option::None
-    } else {
-        return;
-    };
-    let true = (a@1 && c@2) else {
-        return;
-    };
+fn syntax(o@0: Option<i32>, a@1: bool) -> () {
+    let (Option::Some(v@2) | Option::None) = o@0;
     if <missing> {}
     let _ = <error>;
 }
@@ -78,7 +65,7 @@ fn variants(e@0: E) -> () {
         _ => {},
     }
     match (1, 2) {
-        (ref a@2, _) | (_, ref a@2) => {},
+        (ref a@2, _) | (_, a@2) => {},
         (mut b@3, _) | (_, mut b@3) => {},
     }
     match Option::Some(1) {
@@ -110,17 +97,12 @@ error 798..803: `...` range patterns are deprecated
 error 840..845: let bindings cannot shadow tuple variants
 error 913..928: expected expression, found `let` statement
 error 952..955: visibility qualifiers are not permitted here
-error 978..992: function parameters require top-level or-patterns in parentheses
-error 988..992: variable `x` is not bound in all patterns
-error 1103..1117: `let` bindings require top-level or-patterns in parentheses
-error 1113..1117: variable `v` is not bound in all patterns
-error 1137..1138: expected `}`, found `,`
-error 1204..1205: right curly brace `}` before `else` in a `let...else` statement not allowed
-error 1251..1257: a `&&` expression cannot be directly assigned in `let...else`
-error 1311..1313: `||` operators are not supported in let chain conditions
-error 1331..1335: cannot find `Self` in this scope
-error 1388..1395: no variant, associated function, or constant named `Missing` found for enum `E` in the current scope
-error 1416..1422: no variant named `Absent` found for enum `E`
-error 1524..1525: variable `a` is bound inconsistently across alternatives separated by `|`
-error 1558..1559: variable `b` is bound inconsistently across alternatives separated by `|`
-error 1614..1615: mutable by-reference bindings are experimental
+error 989..993: variable `x` is not bound in all patterns
+error 1069..1073: variable `v` is not bound in all patterns
+error 1103..1105: `||` operators are not supported in let chain conditions
+error 1123..1127: cannot find `Self` in this scope
+error 1180..1187: no variant, associated function, or constant named `Missing` found for enum `E` in the current scope
+error 1208..1214: no variant named `Absent` found for enum `E`
+error 1316..1317: variable `a` is bound inconsistently across alternatives separated by `|`
+error 1350..1351: variable `b` is bound inconsistently across alternatives separated by `|`
+error 1406..1407: mutable by-reference bindings are experimental

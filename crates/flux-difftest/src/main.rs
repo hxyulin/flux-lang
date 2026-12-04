@@ -191,7 +191,7 @@ fn run(command: Command) -> Result<(), String> {
             let tools = Tools::find()?;
             let dir = PathBuf::from("out/difftest/test");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let v = driver::test_program(&tools, &dir, "test", &text, &Mode::BOTH);
+            let v = driver::test_program(&tools, &dir, "test", &text, &Mode::ALL);
             print!("{}", driver::describe(&v));
             match v.signature() {
                 Some(s) => println!("signature: {s}"),
@@ -270,7 +270,7 @@ fn reduce_one(
 ) -> Result<(String, Signature), String> {
     let text = source(seed, file, cfg)?;
     let dir = reduce::scratch(out, name);
-    let v = driver::test_program(tools, &dir, "original", &text, &Mode::BOTH);
+    let v = driver::test_program(tools, &dir, "original", &text, &Mode::ALL);
     let sig = v
         .signature()
         .ok_or("the program does not fail: nothing to reduce")?;
@@ -301,6 +301,7 @@ fn validate(count: u64, start: u64, jobs: usize, cfg: &Config) -> Result<(), Str
         rustc: "rustc".to_owned(),
         run_timeout: 10,
         compile_timeout: 60,
+        library: PathBuf::new(),
     });
     tools.run_timeout = 5;
     let next = AtomicU64::new(start);
@@ -469,7 +470,7 @@ fn campaign(
                         break;
                     }
                     let (text, _) = flux_difftest::program(seed, cfg);
-                    let v = driver::test_program(tools, &dir, "p", &text, &Mode::BOTH);
+                    let v = driver::test_program(tools, &dir, "p", &text, &Mode::ALL);
                     let signature = v.signature();
                     if let Some(sig) = &signature {
                         save_case(cases, seed, &text, &v, sig, options);

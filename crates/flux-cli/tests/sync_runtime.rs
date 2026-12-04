@@ -106,6 +106,7 @@ fn actual_implementations_host_contention_and_poison() {
         "extern crate alloc as alloc_crate;\npub use std::{thread, time};\nmod sync { pub use crate::implementation::OnceLock; }\nmod implementation {\n",
     );
     for module in [
+        "futex",
         "once",
         "once_lock",
         "lazy_lock",

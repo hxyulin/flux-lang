@@ -1,0 +1,387 @@
+fn a1<'a>(_1: Box<dyn Fn() -> &u8>) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<dyn Fn() -> &u8>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn a2<'a>(_1: &dyn Fn() -> &u8) -> &dyn Fn() -> &u8 {
+    let mut _0: &dyn Fn() -> &u8;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn a3<'a>(_1: Rc<dyn Fn() -> &u8>) -> Rc<dyn Fn() -> &u8> {
+    let mut _0: Rc<dyn Fn() -> &u8>;
+    let _2: Rc<dyn Fn() -> &u8>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Rc<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn a4<'a>(_1: Box<dyn Fn() -> &u8>) -> Box<dyn FnOnce() -> &u8> {
+    let mut _0: Box<dyn FnOnce() -> &u8>;
+    let _2: Box<dyn Fn() -> &u8>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn FnOnce() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn a5<'a>(_1: Box<dyn Fn() -> &u8>) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<Box<dyn Fn() -> &u8>>;
+    let _3: Box<dyn Fn() -> &u8>;
+
+    bb0: {
+        _3 = move _1;
+        _2 = new::<Box<dyn Fn() -> &u8>>(move _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn a6<'a>(_1: &dyn Fn() -> &u8) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<&dyn Fn() -> &u8>;
+    let _3: &dyn Fn() -> &u8;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = new::<&dyn Fn() -> &u8>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn a7<'a>(_1: Box<dyn Fn(&u8)>) -> Box<dyn Fn(&u8)> {
+    let mut _0: Box<dyn Fn(&u8)>;
+    let _2: Box<dyn Fn(&u8)>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn(&u8)> (unsize);
+        return;
+    }
+}
+
+fn a9<'a>(_1: Box<dyn Fn(&u8)>) -> Box<dyn Fn(&u8)> {
+    let mut _0: Box<dyn Fn(&u8)>;
+    let _2: Box<dyn Fn(&u8)>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn(&u8)> (unsize);
+        return;
+    }
+}
+
+fn b2<'a>(_1: Box<dyn Fn(&u8) -> &u8>) -> Box<dyn Fn(&u8) -> &u8> {
+    let mut _0: Box<dyn Fn(&u8) -> &u8>;
+    let _2: Box<dyn Fn(&u8) -> &u8>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn(&u8) -> &u8> (unsize);
+        return;
+    }
+}
+
+fn b3<'a>(_1: Box<dyn Fn(&u8) -> &u8>) -> Box<dyn Fn(&u8) -> &u8> {
+    let mut _0: Box<dyn Fn(&u8) -> &u8>;
+    let _2: Box<dyn Fn(&u8) -> &u8>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn(&u8) -> &u8> (unsize);
+        return;
+    }
+}
+
+fn b4<'a>(_1: fn() -> &u8) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<fn() -> &u8>;
+    let _3: fn() -> &u8;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = new::<fn() -> &u8>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn b5<'a, F>(_1: F) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<F>;
+    let _3: F;
+
+    bb0: {
+        _3 = move _1;
+        _2 = new::<F>(move _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn b6<'a, F>(_1: &F) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<&F>;
+    let _3: &F;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = new::<&F>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn b7<'a>(_1: &u8) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<{closure}>;
+    let _3: {closure};
+
+    bb0: {
+        _3 = {closure}(copy _1);
+        _2 = new::<{closure}>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn b7<'a>::{closure#2} as Fn(_1: &{closure}, _2: ()) -> &u8 {
+    let mut _0: &u8;
+
+    bb0: {
+        _0 = copy (*_1).0;
+        return;
+    }
+}
+
+fn b7<'a>::{closure#2} as FnMut(_1: &mut {closure}, _2: ()) -> &u8 {
+    let mut _0: &u8;
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &(*_1);
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn b7<'a>::{closure#2} as FnOnce(_1: {closure}, _2: ()) -> &u8 {
+    let mut _0: &u8;
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &_1;
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn b8<'a>(_1: &mut dyn FnMut() -> &u8) -> Box<dyn FnMut() -> &u8> {
+    let mut _0: Box<dyn FnMut() -> &u8>;
+    let _2: Box<&mut dyn FnMut() -> &u8>;
+    let _3: &mut dyn FnMut() -> &u8;
+
+    bb0: {
+        _3 = move _1;
+        _2 = new::<&mut dyn FnMut() -> &u8>(move _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = move _2 as Box<dyn FnMut() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn b9<'a>(_1: Box<dyn Fn() -> &u8 + Send>) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<dyn Fn() -> &u8 + Send>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn c1<'a>(_1: &mut dyn FnMut(&mut Vec<&u8>)) -> &mut dyn FnMut(&mut Vec<&u8>) {
+    let mut _0: &mut dyn FnMut(&mut Vec<&u8>);
+
+    bb0: {
+        _0 = &mut (*_1);
+        return;
+    }
+}
+
+fn c2<'a>(_1: AssertUnwindSafe<Box<dyn Fn() -> &u8>>) -> Box<dyn FnOnce() -> &u8> {
+    let mut _0: Box<dyn FnOnce() -> &u8>;
+    let _2: Box<AssertUnwindSafe<Box<dyn Fn() -> &u8>>>;
+    let _3: AssertUnwindSafe<Box<dyn Fn() -> &u8>>;
+
+    bb0: {
+        _3 = move _1;
+        _2 = new::<AssertUnwindSafe<Box<dyn Fn() -> &u8>>>(move _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = move _2 as Box<dyn FnOnce() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn c3<'a>(_1: Option<Box<dyn Fn() -> &u8>>) -> Option<Box<dyn Fn() -> &u8>> {
+    let mut _0: Option<Box<dyn Fn() -> &u8>>;
+
+    bb0: {
+        _0 = move _1;
+        return;
+    }
+}
+
+fn c4<'a>(_1: Box<dyn Fn() -> Box<dyn Fn() -> &u8>>) -> Box<dyn Fn() -> Box<dyn Fn() -> &u8>> {
+    let mut _0: Box<dyn Fn() -> Box<dyn Fn() -> &u8>>;
+    let _2: Box<dyn Fn() -> Box<dyn Fn() -> &u8>>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn() -> Box<dyn Fn() -> &u8>> (unsize);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+fn d1<'a>(_1: Box<dyn Fn() -> &u8>) -> Box<dyn Fn() -> &u8> {
+    let mut _0: Box<dyn Fn() -> &u8>;
+    let _2: Box<dyn Fn() -> &u8>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn() -> &u8> (unsize);
+        return;
+    }
+}
+
+fn d2<'a>(_1: Box<dyn Fn(&u8)>) -> Box<dyn Fn(&u8)> {
+    let mut _0: Box<dyn Fn(&u8)>;
+    let _2: Box<dyn Fn(&u8)>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn(&u8)> (unsize);
+        return;
+    }
+}
+
+fn d3<'a>(_1: &Box<dyn Fn(&u8)>) -> &Box<dyn Fn(&u8)> {
+    let mut _0: &Box<dyn Fn(&u8)>;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn d4<'a>(_1: Box<dyn Fn(&u8) -> Vec<&u8>>) -> Box<dyn Fn(&u8) -> Vec<&u8>> {
+    let mut _0: Box<dyn Fn(&u8) -> Vec<&u8>>;
+    let _2: Box<dyn Fn(&u8) -> Vec<&u8>>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Fn(&u8) -> Vec<&u8>> (unsize);
+        return;
+    }
+}
+
+error 239..240: borrowed data escapes outside of function
+error 239..240: function pointer is not general enough
+error 321..322: borrowed data escapes outside of function
+error 321..322: function pointer is not general enough
+error 399..400: borrowed data escapes outside of function
+error 399..400: function pointer is not general enough
+error 483..484: borrowed data escapes outside of function
+error 483..484: function pointer is not general enough
+error 563..574: lifetime may not live long enough
+error 654..665: lifetime may not live long enough
+error 736..737: borrowed data escapes outside of function
+error 736..737: function pointer is not general enough
+error 805..806: function pointer is not general enough
+error 888..889: function pointer is not general enough
+error 971..972: function pointer is not general enough
+error 1037..1048: callable object pointer output regions are not supported yet
+error 1124..1135: lifetime may not live long enough
+error 1124..1135: callable is not general enough for this trait object
+error 1215..1226: lifetime may not live long enough
+error 1215..1226: callable is not general enough for this trait object
+error 1283..1302: borrowed data escapes outside of function
+error 1392..1403: lifetime may not live long enough
+error 1489..1490: borrowed data escapes outside of function
+error 1489..1490: function pointer is not general enough
+error 1597..1598: borrowed data escapes outside of function
+error 1597..1598: function pointer is not general enough
+error 1718..1729: lifetime may not live long enough
+error 1824..1825: borrowed data escapes outside of function
+error 1824..1825: function pointer is not general enough
+error 1955..1956: borrowed data escapes outside of function
+error 1955..1956: function pointer is not general enough
+error 1955..1956: function pointer is not general enough
+error 1955..1956: function pointer is not general enough
+error 2048..2049: borrowed data escapes outside of function
+error 2048..2049: function pointer is not general enough
+error 2120..2121: borrowed data escapes outside of function
+error 2120..2121: function pointer is not general enough
+error 2200..2201: borrowed data escapes outside of function
+error 2200..2201: function pointer is not general enough
+error 2296..2297: borrowed data escapes outside of function
+error 2296..2297: function pointer is not general enough

@@ -37,28 +37,30 @@ fn walk(
     if !crate::item_tree::item_enabled(node, &mut Vec::new()) {
         return Ok(());
     }
-    let mut markdown = String::new();
+    let mut fragments = Vec::new();
     for element in node.children_with_tokens() {
         if let SyntaxElement::Token(token) = element {
             let text = token.text();
             if (text.starts_with("///") && !text.starts_with("////")) || text.starts_with("//!") {
-                markdown.push_str(&text[3..]);
-                markdown.push('\n');
+                fragments.push(Fragment {
+                    text: text[3..].to_owned(),
+                    comment: true,
+                });
             } else if (text.starts_with("/**") && !text.starts_with("/***"))
                 || text.starts_with("/*!")
             {
-                for line in text[3..].strip_suffix("*/").unwrap_or(&text[3..]).lines() {
-                    markdown.push_str(line.trim_start().strip_prefix("* ").unwrap_or(line));
-                    markdown.push('\n');
-                }
+                fragments.push(Fragment {
+                    text: block_comment(text[3..].strip_suffix("*/").unwrap_or(&text[3..])),
+                    comment: true,
+                });
             }
         } else if let SyntaxElement::Node(child) = element
             && let Some(attr) = ast::Attr::cast(child)
         {
-            attribute_markdown(attr, path, &mut markdown)?;
+            attribute_markdown(attr, path, &mut fragments)?;
         }
     }
-    if !markdown.is_empty() {
+    if !fragments.is_empty() {
         result.push(Documentation {
             path: path.to_owned(),
             line: node.tree().text()
@@ -67,7 +69,7 @@ fn walk(
                 .filter(|b| *b == b'\n')
                 .count()
                 + 1,
-            markdown,
+            markdown: unindent(&fragments),
         });
     }
     for child in node.children() {
@@ -81,10 +83,70 @@ fn walk(
     Ok(())
 }
 
+/// One documentation comment or attribute.
+struct Fragment {
+    text: String,
+    comment: bool,
+}
+
+/// Removes the `*` column of a block comment. The result keeps every line, so
+/// positions in it still match the source.
+fn block_comment(text: &str) -> String {
+    let mut lines: Vec<_> = text.lines().collect();
+    let stars = |line: &str| line.chars().all(|c| c == '*');
+    if let Some(first) = lines.first_mut().filter(|line| stars(line)) {
+        *first = "";
+    }
+    if let Some(last) = lines.last_mut().filter(|line| stars(line.trim_start())) {
+        *last = "";
+    }
+    let column = |line: &str| {
+        let column = line.len() - line.trim_start_matches([' ', '\t']).len();
+        line[column..].starts_with('*').then_some(column)
+    };
+    // The text after the opening marker is on the first line, outside the column.
+    let mut columns = (lines.iter().skip(1))
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| column(line));
+    if let Some(Some(first)) = columns.next()
+        && columns.all(|column| column == Some(first))
+    {
+        for line in lines.iter_mut().skip(1) {
+            *line = line.get(first + 1..).unwrap_or("");
+        }
+    }
+    lines.join("\n")
+}
+
+/// Joins an item's documentation and removes the indentation common to all of
+/// it. A comment's text normally starts with a space that an attribute lacks.
+fn unindent(fragments: &[Fragment]) -> String {
+    let mixed = fragments.iter().any(|f| f.comment) && fragments.iter().any(|f| !f.comment);
+    let added = |fragment: &Fragment| usize::from(mixed && !fragment.comment);
+    let mut indent = usize::MAX;
+    for fragment in fragments {
+        for line in fragment.text.lines().filter(|line| !line.trim().is_empty()) {
+            indent = indent.min(line.len() - line.trim_start().len() + added(fragment));
+        }
+    }
+    let mut markdown = String::new();
+    for fragment in fragments {
+        let indent = indent.saturating_sub(added(fragment));
+        for line in fragment.text.lines() {
+            markdown.push_str(line.get(indent..).unwrap_or(""));
+            markdown.push('\n');
+        }
+        if fragment.text.is_empty() {
+            markdown.push('\n');
+        }
+    }
+    markdown
+}
+
 fn attribute_markdown(
     attr: ast::Attr<'_>,
     path: &std::path::Path,
-    markdown: &mut String,
+    fragments: &mut Vec<Fragment>,
 ) -> Result<(), String> {
     let attrs = crate::cfg::Attrs::new(std::iter::once(attr));
     for attr in attrs
@@ -92,11 +154,16 @@ fn attribute_markdown(
         .filter(|attr| crate::item_tree::attr_name(*attr) == Some("doc"))
     {
         if let Some(expr) = attr.meta().and_then(|m| m.expr()) {
+            let mut push = |text| {
+                fragments.push(Fragment {
+                    text,
+                    comment: false,
+                });
+            };
             match expr {
                 ast::Expr::Literal(literal) => {
                     if let Some(value) = literal.value() {
-                        markdown.push_str(&crate::literal::unescape_str(value.text())?);
-                        markdown.push('\n');
+                        push(crate::literal::unescape_str(value.text())?);
                     }
                 }
                 ast::Expr::MacroExpr(call)
@@ -118,11 +185,10 @@ fn attribute_markdown(
                         .parent()
                         .ok_or("documentation has no parent")?
                         .join(relative);
-                    markdown.push_str(
-                        &std::fs::read_to_string(&included)
+                    push(
+                        std::fs::read_to_string(&included)
                             .map_err(|e| format!("{}: {e}", included.display()))?,
                     );
-                    markdown.push('\n');
                 }
                 _ => {
                     return Err(format!(

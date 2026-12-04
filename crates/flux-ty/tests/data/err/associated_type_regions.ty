@@ -1,0 +1,3 @@
+struct W<'a, T> { 0: &u8, 1: T }
+error 195..205: lifetime bound not satisfied
+error 254..259: type does not fulfill the required lifetime

@@ -6,8 +6,9 @@ use flux_syntax::{
     ast::{self, AstNode},
 };
 
-const DENIED_BY_DEFAULT: [&str; 3] = [
+const DENIED_BY_DEFAULT: [&str; 4] = [
     "overflowing_literals",
+    "static_mut_refs",
     "arithmetic_overflow",
     "unconditional_panic",
 ];
@@ -77,7 +78,9 @@ impl ItemTree {
                 continue;
             };
             let syntax = source.parse.tree().node(node);
-            let attrs = crate::cfg::Attrs::new(syntax.children().filter_map(ast::Attr::cast));
+            // Attributes come first. The items or elements after them can be
+            // many, and each violation among them comes here.
+            let attrs = crate::cfg::Attrs::new(syntax.children().map_while(ast::Attr::cast));
             for attr in attrs.iter() {
                 let next = match crate::item_tree::attr_name(attr) {
                     Some("allow") => LintLevel::Allow,
@@ -141,6 +144,9 @@ impl ItemTree {
                 .descendants()
                 .filter_map(ast::Attr::cast)
             {
+                if !may_set_lints(attr, &["allow", "warn", "deny", "expect"]) {
+                    continue;
+                }
                 let attrs = crate::cfg::Attrs::new(std::iter::once(attr));
                 if !attrs.iter().any(|expanded| {
                     if !matches!(
@@ -255,7 +261,7 @@ impl ItemTree {
         self.lint_level(module, file, node, name)
     }
 
-    fn lint_node_at(&self, file: FileId, range: TextRange) -> Option<(FileId, NodeId)> {
+    pub fn lint_node_at(&self, file: FileId, range: TextRange) -> Option<(FileId, NodeId)> {
         let (file, _) = self.source_span(file, range);
         let source = self.files.get(&file)?;
         let node = source
@@ -317,6 +323,9 @@ impl ItemTree {
                 .descendants()
                 .filter_map(ast::Attr::cast)
             {
+                if !may_set_lints(raw, &["expect"]) {
+                    continue;
+                }
                 let attrs = crate::cfg::Attrs::new(std::iter::once(raw));
                 for attr in attrs.iter() {
                     if crate::item_tree::attr_name(attr) != Some("expect") {
@@ -360,6 +369,16 @@ impl ItemTree {
             }
         }
         (errors, warnings)
+    }
+}
+
+/// Whether `attr` is one of `levels`, or a `cfg_attr` that mentions one:
+/// expanding every conditional attribute costs a parse each.
+fn may_set_lints(attr: ast::Attr<'_>, levels: &[&str]) -> bool {
+    match crate::item_tree::attr_name(attr) {
+        Some("cfg_attr") => attr.syntax().tokens().any(|t| levels.contains(&t.text())),
+        Some(name) => levels.contains(&name),
+        None => false,
     }
 }
 

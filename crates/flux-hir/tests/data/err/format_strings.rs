@@ -15,4 +15,9 @@ fn main() {
     println!("{}", x, y = 3, z = 4);
     println!(r#"raw "{}" {2}"#, 1);
     println!("unicode é {} {3}", 1);
+    println!("{ 0}", 1);
+    println!("{+0}", 1);
+    println!("{0x}", 1);
+    println!("{: x}", 255);
+    println!("{65536}", 1);
 }

@@ -287,3 +287,26 @@ fn records() {
     assert_eq!(list.fields().count(), 1);
     assert_eq!(text(list.spread()), "p");
 }
+
+#[test]
+fn path_segment_colons() {
+    for (source, leading, turbofish) in [
+        ("a::<T>", None, Some(1)),
+        ("::a", Some(0), None),
+        ("::a::<T>", Some(0), Some(3)),
+        ("a", None, None),
+    ] {
+        let parse = parse(&format!("const A: u8 = {source};"));
+        let segment = parse
+            .root()
+            .descendants()
+            .filter_map(ast::PathSegment::cast)
+            .nth(1)
+            .unwrap();
+        let start = |token: Option<flux_syntax::SyntaxToken<'_>>| {
+            token.map(|token| token.raw_range().start() - "const A: u8 = ".len() as u32)
+        };
+        assert_eq!(start(segment.leading_colons()), leading, "{source}");
+        assert_eq!(start(segment.turbofish_colons()), turbofish, "{source}");
+    }
+}

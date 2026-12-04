@@ -96,6 +96,12 @@ pub(super) fn expr(p: &mut Parser<'_>) {
     expr_bp(p, DEFAULT, 1);
 }
 
+/// An argument or element, which may have a doc comment.
+fn documented_expr(p: &mut Parser<'_>) {
+    p.outer_docs();
+    expr(p);
+}
+
 fn expr_no_struct(p: &mut Parser<'_>) {
     expr_bp(p, NO_STRUCT, 1);
 }
@@ -128,12 +134,16 @@ pub(super) fn block_expr(p: &mut Parser<'_>) {
 }
 
 fn stmt_list(p: &mut Parser<'_>) {
+    if !p.enter() {
+        return;
+    }
     p.bump(T!['{']);
     attributes::inner_attrs(p);
     while !p.at(T!['}']) && !p.at_end() {
         stmt(p);
     }
     p.expect(T!['}']);
+    p.leave();
 }
 
 /// One statement. An expression at the end of a block without a `;` is
@@ -146,7 +156,7 @@ pub(super) fn stmt(p: &mut Parser<'_>) {
     let m = p.start();
     let mut has_attrs = p.at(T![#]);
     attributes::outer_attrs(p);
-    let captured = p.input.is_stmt_paren(p.pos);
+    let captured = p.at_fragment(TokenFlags::STMT_PAREN);
     if captured {
         p.bump(T!['(']);
         if p.eat(T![;]) {
@@ -211,12 +221,20 @@ pub(super) fn stmt(p: &mut Parser<'_>) {
 /// A `let` statement, whose `;` a statement fragment (`$s:stmt`) leaves out.
 fn let_stmt_with(p: &mut Parser<'_>, m: Marker, semicolon: bool) {
     p.bump(T![let]);
-    patterns::pattern(p);
+    patterns::pattern_no_or(
+        p,
+        "`let` bindings require top-level or-patterns in parentheses",
+    );
     if p.eat(T![:]) {
         types::type_(p);
     }
     if p.eat(T![=]) {
-        expr(p);
+        let error = p.start();
+        let init = expr_bp(p, DEFAULT, 1);
+        match init.filter(|_| p.at(T![else])) {
+            Some((init, _)) => let_else_init(p, init, error),
+            None => error.abandon(p),
+        }
         if p.at(T![else]) {
             let e = p.start();
             p.bump(T![else]);
@@ -237,9 +255,23 @@ fn let_stmt_with(p: &mut Parser<'_>, m: Marker, semicolon: bool) {
     m.complete(p, LET_STMT);
 }
 
+/// Checks the value before a `let...else`'s `else`: `error` is where it
+/// starts.
+fn let_else_init(p: &mut Parser<'_>, init: CompletedMarker, error: Marker) {
+    let message = match init.binary_operator(p) {
+        _ if p.input.kind(p.pos - 1) == T!['}'] => {
+            "right curly brace `}` before `else` in a `let...else` statement not allowed"
+        }
+        Some(T![&&]) => "a `&&` expression cannot be directly assigned in `let...else`",
+        Some(T![||]) => "a `||` expression cannot be directly assigned in `let...else`",
+        _ => return error.abandon(p),
+    };
+    p.error_at(error, message);
+}
+
 /// A macro's `$s:stmt` matches an empty statement or a statement without its terminator.
 pub(super) fn stmt_fragment(p: &mut Parser<'_>) {
-    if p.input.is_stmt_paren(p.pos) {
+    if p.at_fragment(TokenFlags::STMT_PAREN) {
         p.bump(T!['(']);
         stmt_fragment(p);
         p.expect(T![')']);
@@ -267,6 +299,19 @@ pub(super) fn stmt_fragment(p: &mut Parser<'_>) {
 // Operators.
 
 fn expr_bp(
+    p: &mut Parser<'_>,
+    r: Restrictions,
+    min_bp: u8,
+) -> Option<(CompletedMarker, BlockLike)> {
+    if !p.enter() {
+        return None;
+    }
+    let parsed = expr_bp_inner(p, r, min_bp);
+    p.leave();
+    parsed
+}
+
+fn expr_bp_inner(
     p: &mut Parser<'_>,
     r: Restrictions,
     min_bp: u8,
@@ -313,6 +358,9 @@ fn expr_bp(
             }
         }
         prev_op = Some(op);
+        if op == T![<] && p.nth(1) == T![-] && p.input.is_joint(p.pos) {
+            p.error("unexpected token: `<-`");
+        }
         p.bump(op);
         match op {
             T![as] => {
@@ -323,7 +371,7 @@ fn expr_bp(
                 if at_expr_start(p, r) {
                     expr_bp(p, operand_r, bp + 1);
                 } else if op == T![..=] {
-                    p.error("expected the end of the range");
+                    p.error("inclusive range with no end");
                 }
                 lhs = m.complete(p, RANGE_EXPR);
             }
@@ -419,9 +467,9 @@ fn lhs(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, BlockLik
         T![&] => {
             m = p.start();
             p.bump(T![&]);
-            // `&raw const place` and `&raw mut place`: `raw` is an
-            // identifier, and only there may `const` or `mut` follow one.
-            if p.at(IDENT) && (p.nth_at(1, T![const]) || p.nth_at(1, T![mut])) {
+            // `&raw const place` and `&raw mut place`: elsewhere `raw` is a
+            // name.
+            if p.at_raw() && (p.nth_at(1, T![const]) || p.nth_at(1, T![mut])) {
                 p.bump(IDENT);
                 if !p.eat(T![const]) {
                     p.bump(T![mut]);
@@ -439,11 +487,14 @@ fn lhs(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, BlockLik
         T![.] if p.at(T![..=]) || p.at(T![..]) => {
             // `..`, `..end` and `..=end`.
             m = p.start();
-            if !p.eat(T![..=]) {
+            let inclusive = p.eat(T![..=]);
+            if !inclusive {
                 p.bump(T![..]);
             }
             if at_expr_start(p, r) {
                 expr_bp(p, operand_r, 3);
+            } else if inclusive {
+                p.error("inclusive range with no end");
             }
             return Some((m.complete(p, RANGE_EXPR), BlockLike::NotBlock));
         }
@@ -474,7 +525,7 @@ fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
         lhs = match p.current() {
             // A forwarded expression is an operand. Its invisible delimiters
             // cannot also supply the surrounding call's argument list.
-            T!['('] if !p.input.is_invisible_paren(p.pos) => {
+            T!['('] if !p.at_fragment(TokenFlags::INVISIBLE_PAREN) => {
                 let m = lhs.precede(p);
                 arg_list(p);
                 m.complete(p, CALL_EXPR)
@@ -503,15 +554,18 @@ fn dot_expr(p: &mut Parser<'_>, lhs: CompletedMarker) -> CompletedMarker {
     match p.current() {
         T![await] => {
             p.bump(T![await]);
+            if p.at(T!['(']) && !p.at_fragment(TokenFlags::INVISIBLE_PAREN) {
+                p.error("incorrect use of `await`");
+            }
             m.complete(p, AWAIT_EXPR)
         }
         IDENT
-            if p.nth(1) == T!['('] && !p.input.is_invisible_paren(p.pos + 1)
+            if p.nth(1) == T!['('] && !p.input.has(p.pos + 1, TokenFlags::INVISIBLE_PAREN)
                 || p.nth_at(1, T![::]) =>
         {
             name_ref(p);
             paths::opt_turbofish(p);
-            if p.at(T!['(']) && !p.input.is_invisible_paren(p.pos) {
+            if p.at(T!['(']) && !p.at_fragment(TokenFlags::INVISIBLE_PAREN) {
                 arg_list(p);
             } else {
                 p.error("expected `(`");
@@ -531,7 +585,14 @@ fn dot_expr(p: &mut Parser<'_>, lhs: CompletedMarker) -> CompletedMarker {
 
 fn arg_list(p: &mut Parser<'_>) {
     let m = p.start();
-    delimited(p, T!['('], T![')'], EXPR_FIRST, "an argument", expr);
+    delimited(
+        p,
+        T!['('],
+        T![')'],
+        EXPR_FIRST,
+        "an argument",
+        documented_expr,
+    );
     m.complete(p, ARG_LIST);
 }
 
@@ -539,7 +600,7 @@ fn arg_list(p: &mut Parser<'_>) {
 
 fn atom_expr(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, BlockLike)> {
     use BlockLike::*;
-    if p.input.is_stmt_paren(p.pos) {
+    if p.at_fragment(TokenFlags::STMT_PAREN) {
         let m = p.start();
         p.error("expected an expression, found a statement fragment");
         stmt_fragment(p);
@@ -575,6 +636,11 @@ fn atom_expr(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, Bl
             (loop_or_block(p, m), Block)
         }
         T![unsafe] | T![const] | T![async] => {
+            // An `async` block is a value, which as a statement needs `;`.
+            let blocklike = match p.current() {
+                T![async] => NotBlock,
+                _ => Block,
+            };
             let m = p.start();
             p.bump_any();
             if p.at(T![move]) && p.nth(1) == T!['{'] {
@@ -585,21 +651,16 @@ fn atom_expr(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, Bl
             } else {
                 p.error("expected `{`");
             }
-            (m.complete(p, BLOCK_EXPR), Block)
+            (m.complete(p, BLOCK_EXPR), blocklike)
         }
         T![match] => (match_expr(p), Block),
         T![return] => {
             let m = p.start();
             p.bump(T![return]);
-            if at_expr_start(p, r) {
-                expr_bp(
-                    p,
-                    Restrictions {
-                        prefer_stmt: false,
-                        ..r
-                    },
-                    1,
-                );
+            // Unlike `break`'s, its value may start with `{` anywhere, even
+            // in a condition.
+            if p.at_ts(EXPR_FIRST) {
+                expr(p);
             }
             (m.complete(p, RETURN_EXPR), NotBlock)
         }
@@ -670,14 +731,12 @@ fn path_expr(p: &mut Parser<'_>, r: Restrictions) -> (CompletedMarker, BlockLike
     if struct_literal {
         p.error("struct literals are not allowed here");
     }
+    let defines = p.at_macro_rules() && r.prefer_stmt;
     paths::expr_path(p);
     match p.current() {
         T![!] if !p.at(T![!=]) => {
             p.bump(T![!]);
-            if p.at(IDENT) {
-                // `macro_rules! name { ... }`
-                name(p);
-            }
+            opt_macro_name(p, defines);
             let blocklike = if p.at(T!['{']) {
                 BlockLike::Block
             } else {
@@ -696,6 +755,17 @@ fn path_expr(p: &mut Parser<'_>, r: Restrictions) -> (CompletedMarker, BlockLike
         }
         _ => (m.complete(p, PATH_EXPR), BlockLike::NotBlock),
     }
+}
+
+/// The name in `macro_rules! name { ... }`. No other macro takes one.
+pub(super) fn opt_macro_name(p: &mut Parser<'_>, defines: bool) {
+    if !p.at(IDENT) {
+        return;
+    }
+    if !defines {
+        p.error("expected `(`, `[` or `{`");
+    }
+    name(p);
 }
 
 /// Whether a path of names, `a::S`, is next, then `{ name:`: the start
@@ -775,13 +845,14 @@ fn record_expr_field_list(p: &mut Parser<'_>) {
 
 /// `()`, `(e)`, `(e,)` or `(a, b)`.
 fn tuple_or_paren_expr(p: &mut Parser<'_>) -> (CompletedMarker, BlockLike) {
-    let invisible = p.input.is_invisible_paren(p.pos);
+    let invisible = p.at_fragment(TokenFlags::INVISIBLE_PAREN);
     let m = p.start();
     p.bump(T!['(']);
     let mut count = 0;
     let mut trailing_comma = false;
     let mut blocklike = BlockLike::NotBlock;
     while !p.at(T![')']) && !p.at_end() && p.at_ts(EXPR_FIRST) {
+        p.outer_docs();
         blocklike = expr_bp(p, DEFAULT, 1).map_or(BlockLike::NotBlock, |(_, kind)| kind);
         count += 1;
         trailing_comma = p.eat(T![,]);
@@ -808,7 +879,7 @@ fn array_expr(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     p.bump(T!['[']);
     if p.at_ts(EXPR_FIRST) {
-        expr(p);
+        documented_expr(p);
         if p.eat(T![;]) {
             expr(p);
         } else {
@@ -817,7 +888,7 @@ fn array_expr(p: &mut Parser<'_>) -> CompletedMarker {
                     p.error("expected an expression");
                     break;
                 }
-                expr(p);
+                documented_expr(p);
             }
         }
     }
@@ -849,18 +920,28 @@ fn closure_expr(p: &mut Parser<'_>, r: Restrictions) -> CompletedMarker {
 
 /// `if cond { } else if cond { } else { }`.
 fn if_expr(p: &mut Parser<'_>) -> CompletedMarker {
-    let m = p.start();
-    p.bump(T![if]);
-    expr_no_struct(p);
-    block_expr(p);
-    if p.eat(T![else]) {
-        if p.at(T![if]) {
-            if_expr(p);
-        } else {
-            else_block(p);
+    // Each `else if` is inside the one before. Chains can be long, so they
+    // do not recurse.
+    let mut outer = Vec::new();
+    let mut m = p.start();
+    loop {
+        p.bump(T![if]);
+        expr_no_struct(p);
+        block_expr(p);
+        if !p.eat(T![else]) {
+            break;
         }
+        if !p.at(T![if]) {
+            else_block(p);
+            break;
+        }
+        outer.push(std::mem::replace(&mut m, p.start()));
     }
-    m.complete(p, IF_EXPR)
+    let mut done = m.complete(p, IF_EXPR);
+    while let Some(m) = outer.pop() {
+        done = m.complete(p, IF_EXPR);
+    }
+    done
 }
 
 /// The block after `else`. Without its braces, the expression there is

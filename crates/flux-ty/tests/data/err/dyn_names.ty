@@ -1,0 +1,9 @@
+fn auto(&dyn Tr + Send + Sync, &mut dyn Fn(u8) -> u8 + Send) -> ()
+    a@0: &dyn Tr + Send + Sync
+    b@1: &mut dyn Fn(u8) -> u8 + Send
+fn user(&dyn Fn<(u8, bool)>) -> ()
+    x@0: &dyn Fn<(u8, bool)>
+fn main() -> ()
+error 250..251: mismatched types: expected `u32`, found `&dyn Tr + Send + Sync`
+error 270..271: mismatched types: expected `u32`, found `&mut dyn Fn(u8) -> u8 + Send`
+error 330..331: mismatched types: expected `u32`, found `&dyn Fn<(u8, bool)>`

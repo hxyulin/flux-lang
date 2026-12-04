@@ -82,7 +82,9 @@ pub struct Encoder {
     allocations: BTreeMap<allocations::AllocationKey, allocations::AllocationMemo>,
     next_allocation: u32,
     expanded_allocation_bytes: [usize; 2],
+    failed_item: Option<(IdKind, u32)>,
 }
+
 impl Encoder {
     pub fn new() -> Self {
         Self::default()
@@ -101,6 +103,7 @@ impl Encoder {
             allocations: BTreeMap::new(),
             next_allocation: 0,
             expanded_allocation_bytes: [0; 2],
+            failed_item: None,
         }
     }
     /// Writes a length-prefixed group with fresh reference tables and the
@@ -189,8 +192,48 @@ impl Encoder {
         self.depth -= 1;
         result
     }
+    /// Encodes the records of an item, which [`Self::describe`] names if
+    /// that fails.
+    pub fn item<T: FlibItem>(&mut self, id: Idx<T>, record: &impl Encode) -> Result<(), Error> {
+        let result = record.encode(self);
+        if result.is_err() {
+            self.failed_item = Some((T::KIND, id.into_raw()));
+        }
+        result
+    }
+    /// `error`, with the name of the item that could not be written.
+    pub fn describe(&self, error: &Error, items: &crate::ItemTree) -> String {
+        let Some((kind, raw)) = self.failed_item else {
+            return error.to_string();
+        };
+        let (kind, name) = match kind {
+            IdKind::Module => ("module", Some(items.modules[Idx::from_raw(raw)].name)),
+            IdKind::Function => ("function", Some(items.functions[Idx::from_raw(raw)].name)),
+            IdKind::Struct => ("type", Some(items.structs[Idx::from_raw(raw)].name)),
+            IdKind::Trait => ("trait", Some(items.traits[Idx::from_raw(raw)].name)),
+            IdKind::Const => ("constant", items.consts[Idx::from_raw(raw)].name),
+            IdKind::TypeAlias => ("type", Some(items.type_aliases[Idx::from_raw(raw)].name)),
+            IdKind::Macro => ("macro", Some(items.macros[Idx::from_raw(raw)].name)),
+            IdKind::Impl => {
+                let trait_ = items.impls[Idx::from_raw(raw)].trait_;
+                (
+                    "an implementation of",
+                    trait_.map(|id| items.traits[id].name),
+                )
+            }
+            IdKind::Crate | IdKind::MacroScope | IdKind::File => return error.to_string(),
+        };
+        match name {
+            Some(name) => format!("{error} in {kind} `{name}`"),
+            None => format!("{error} in an unnamed item"),
+        }
+    }
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
+    }
+    /// Returns the number of bytes already written.
+    pub fn bytes_written(&self) -> usize {
+        self.bytes.len()
     }
     /// Writes one bounded byte stream without treating bytes as collection records.
     pub fn blob(&mut self, bytes: &[u8]) -> Result<(), Error> {
@@ -399,6 +442,18 @@ impl<'a> Decoder<'a> {
     pub fn length(&mut self) -> Result<usize, Error> {
         self.bounded_length(MAX_RECORD_LENGTH)
     }
+    /// Reads `count` records. A wrong count reserves little before it fails.
+    fn records<T: Decode>(&mut self, count: usize) -> Result<Vec<T>, Error> {
+        let mut records = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            records.push(T::decode(self)?);
+        }
+        Ok(records)
+    }
+    /// How many bytes have been read, which locates an error.
+    pub fn position(&self) -> usize {
+        self.position
+    }
     fn bounded_length(&mut self, limit: usize) -> Result<usize, Error> {
         let n = u32::decode(self)? as usize;
         if n > self.remaining() || n > limit {
@@ -536,10 +591,7 @@ impl<T: Encode> Encode for Vec<T> {
 impl<T: Decode> Decode for Vec<T> {
     fn decode(d: &mut Decoder<'_>) -> Result<Self, Error> {
         let n = d.length()?;
-        d.enter()?;
-        let result = (0..n).map(|_| T::decode(d)).collect();
-        d.leave();
-        result
+        d.nested(|d| d.records(n))
     }
 }
 impl<T: Decode> Decode for Box<[T]> {

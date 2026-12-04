@@ -29,9 +29,57 @@ use crate::{
     LocalKind, Operand, Place, Rvalue, Statement, StatementKind, Terminator, TerminatorKind,
 };
 
-/// rustc's `recursion_limit`: how deep a chain of instances, each
-/// found in the one before, may be.
-const RECURSION_LIMIT: u32 = 128;
+/// rustc's `recursion_limit`: how often a chain of instances, each found in
+/// the one before, may come back to one function.
+const RECURSION_LIMIT: usize = 128;
+
+/// How the collection reached an instance.
+#[derive(Clone, Copy)]
+struct Chain {
+    length: usize,
+    caller: Option<Instance>,
+}
+
+impl Chain {
+    const ROOT: Self = Self {
+        length: 0,
+        caller: None,
+    };
+}
+
+/// Adds `callee`, found in `caller` at `range`, unless it is known.
+fn reach(
+    hir: &Hir,
+    chains: &mut FxHashMap<Instance, Chain>,
+    instances: &mut Vec<Instance>,
+    caller: Instance,
+    callee: Instance,
+    file: flux_hir::FileId,
+    range: flux_syntax::TextRange,
+) -> Result<(), Diagnostic> {
+    if chains.contains_key(&callee) {
+        return Ok(());
+    }
+    let length = chains[&caller].length + 1;
+    if length > RECURSION_LIMIT
+        && std::iter::successors(Some(caller), |instance| chains[instance].caller)
+            .filter(|instance| instance.function == callee.function)
+            .count()
+            > RECURSION_LIMIT
+    {
+        let message = format!(
+            "reached the recursion limit while instantiating `{}`",
+            instance_name(hir, callee)
+        );
+        let mut d = Diagnostic::new(range, message);
+        d.file = file;
+        return Err(d);
+    }
+    let caller = Some(caller);
+    chains.insert(callee, Chain { length, caller });
+    instances.push(callee);
+    Ok(())
+}
 
 /// The owning call uses an ordinary sized helper, or the object's owning slot.
 fn box_call_once(items: &ItemTree, args: GenericArgs) -> Instance {
@@ -374,6 +422,28 @@ enum StaticRoots<'a> {
     Items(&'a [flux_hir::ConstId]),
 }
 
+fn too_big(ty: Ty, range: flux_syntax::TextRange, file: flux_hir::FileId) -> Diagnostic {
+    Diagnostic {
+        file,
+        range,
+        message: crate::layout::too_big(ty),
+    }
+}
+
+/// Where `body` first stores a value in `local`.
+fn local_range(body: &Body, local: crate::Local) -> Option<flux_syntax::TextRange> {
+    body.blocks.values().find_map(|data| {
+        let statement = data.statements.iter().find_map(|s| match &s.kind {
+            StatementKind::Assign(dest, _) if dest.local == local => Some(s.range),
+            _ => None,
+        });
+        statement.or(match &data.terminator.kind {
+            TerminatorKind::Call { dest, .. } if dest.local == local => Some(data.terminator.range),
+            _ => None,
+        })
+    })
+}
+
 fn collect_roots(
     hir: &Hir,
     sigs: &Signatures,
@@ -385,7 +455,7 @@ fn collect_roots(
 ) -> Result<Collected, Diagnostic> {
     let mut reified = FxHashSet::default();
     let mut instances = Vec::new();
-    let mut depths: FxHashMap<Instance, u32> = FxHashMap::default();
+    let mut chains: FxHashMap<Instance, Chain> = FxHashMap::default();
     let items = &hir.items;
     let root = items.module_of(items.main_crate());
     let main = mir.bodies.iter().map(|(id, _)| id).find(|&id| {
@@ -397,7 +467,7 @@ fn collect_roots(
     });
     if let Some(roots) = roots {
         for &instance in roots {
-            if depths.insert(instance, 0).is_none() {
+            if chains.insert(instance, Chain::ROOT).is_none() {
                 instances.push(instance);
             }
         }
@@ -406,7 +476,7 @@ fn collect_roots(
             function,
             args: &[],
         };
-        depths.insert(instance, 0);
+        chains.insert(instance, Chain::ROOT);
         instances.push(instance);
         let ret = flux_solve::traits::reveal(sigs, sigs[function].ret);
         if ret != Ty::UNIT
@@ -418,7 +488,7 @@ fn collect_roots(
                 function: runner,
                 args: Ty::list(&[ret]),
             };
-            depths.insert(instance, 0);
+            chains.insert(instance, Chain::ROOT);
             instances.push(instance);
         }
         // Runtime hooks invoked around the user main function.
@@ -430,7 +500,7 @@ fn collect_roots(
                     function,
                     args: &[],
                 };
-                depths.insert(instance, 0);
+                chains.insert(instance, Chain::ROOT);
                 instances.push(instance);
             }
         }
@@ -442,22 +512,23 @@ fn collect_roots(
                     function,
                     args: &[],
                 };
-                if depths.insert(instance, 0).is_none() {
+                if chains.insert(instance, Chain::ROOT).is_none() {
                     instances.push(instance);
                 }
             }
         }
     }
     for &instance in additional_roots {
-        if depths.insert(instance, 0).is_none() {
+        if chains.insert(instance, Chain::ROOT).is_none() {
             instances.push(instance);
         }
     }
     // Static values and their vtables are fixed for this collection. Cache the
     // complete traversal result, including empty answers, but still process
-    // reification and recursion depth separately for every use below.
+    // reification and chains separately for every use below.
     let mut static_functions: FxHashMap<flux_hir::ConstId, Vec<Instance>> = FxHashMap::default();
     let object_layouts = crate::layout::Layouts::new(items, sigs, &mir.discriminants);
+    let mut measured = FxHashSet::default();
     // All statics are emitted, but an ordinary constant becomes a root only
     // when reachable code uses it. Otherwise an unused pointer could trigger
     // unbounded monomorphization of a function that is never called.
@@ -477,9 +548,9 @@ fn collect_roots(
         for instance in found {
             reified.insert(instance);
             if (mir.has_instance_body(items, instance) || is_builtin_shim(items, instance))
-                && !depths.contains_key(&instance)
+                && !chains.contains_key(&instance)
             {
-                depths.insert(instance, 0);
+                chains.insert(instance, Chain::ROOT);
                 instances.push(instance);
             }
         }
@@ -522,7 +593,6 @@ fn collect_roots(
             error.file = function.loc.file;
             return Err(error);
         }
-        let depth = depths[&caller];
         let shim;
         let (body, caller_args) =
             if let Some(generated) = crate::coroutine::body_of(hir, sigs, mir, caller) {
@@ -545,6 +615,17 @@ fn collect_roots(
                     }
                 }
             };
+        // A closure's body is in the file that defines the closure, not in
+        // that of the `Fn` method `caller` names.
+        let closure = caller.args.first().and_then(|ty| match ty.kind() {
+            TyKind::Closure(id, _) => Some(id.owner),
+            _ => None,
+        });
+        let file = match (body.owner, closure) {
+            (Some(owner), _) => items.functions[owner].loc.file,
+            (None, Some(flux_ty::ClosureOwner::Const(konst))) => items.consts[konst].loc.file,
+            (None, _) => items.functions[caller.function].loc.file,
+        };
         // A generic wrapper can acquire a vtable tail only at this instance.
         // Validate its represented prefix chain before intrinsic expansion.
         let mut types: Vec<_> = body
@@ -552,6 +633,13 @@ fn collect_roots(
             .values()
             .map(|local| flux_solve::traits::instance_ty(items, sigs, local.ty, caller_args))
             .collect();
+        for (local, &ty) in types.iter().enumerate() {
+            if measured.insert(ty) && object_layouts.of(ty).size >= crate::layout::TOO_BIG {
+                let range = local_range(body, crate::Local::from_raw(local as u32))
+                    .unwrap_or(items.functions[caller.function].def_range);
+                return Err(too_big(ty, range, file));
+            }
+        }
         let mut seen = FxHashSet::default();
         while let Some(ty) = types.pop() {
             if !seen.insert(ty) {
@@ -603,9 +691,16 @@ fn collect_roots(
                                     reified.insert(instance);
                                     let has_body = mir.has_instance_body(items, instance)
                                         || is_builtin_shim(&hir.items, instance);
-                                    if has_body && !depths.contains_key(&instance) {
-                                        depths.insert(instance, depth + 1);
-                                        instances.push(instance);
+                                    if has_body {
+                                        reach(
+                                            hir,
+                                            &mut chains,
+                                            &mut instances,
+                                            caller,
+                                            instance,
+                                            file,
+                                            data.terminator.range,
+                                        )?;
                                     }
                                 }
                                 crate::vtable::Entry::Super(sup) => {
@@ -691,7 +786,7 @@ fn collect_roots(
                                 data.terminator.range,
                             )
                             .map_err(|error| Diagnostic {
-                                file: items.functions[caller.function].loc.file,
+                                file,
                                 range: error.range,
                                 message: error.message,
                             })?;
@@ -726,22 +821,28 @@ fn collect_roots(
                     reified.insert(instance);
                     let has_body =
                         mir.has_instance_body(items, instance) || is_builtin_shim(items, instance);
-                    if has_body && !depths.contains_key(&instance) {
-                        if depth + 1 > RECURSION_LIMIT {
-                            let mut d = Diagnostic::new(
-                                data.terminator.range,
-                                format!(
-                                    "reached the recursion limit while instantiating `{}`",
-                                    instance_name(hir, instance),
-                                ),
-                            );
-                            d.file = items.functions[caller.function].loc.file;
-                            return Err(d);
-                        }
-                        depths.insert(instance, depth + 1);
-                        instances.push(instance);
+                    if has_body {
+                        reach(
+                            hir,
+                            &mut chains,
+                            &mut instances,
+                            caller,
+                            instance,
+                            file,
+                            data.terminator.range,
+                        )?;
                     }
                 }
+            }
+            if let TerminatorKind::Call {
+                func, generic_args, ..
+            } = &data.terminator.kind
+                && items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::SizeOf)
+                && let [ty] = instance_args(items, sigs, generic_args, caller_args)
+                && measured.insert(*ty)
+                && object_layouts.of(*ty).size >= crate::layout::TOO_BIG
+            {
+                return Err(too_big(*ty, data.terminator.range, file));
             }
             let single;
             let callees: Cow<'_, [Instance]> = match &data.terminator.kind {
@@ -761,7 +862,7 @@ fn collect_roots(
                     let function =
                         flux_ty::sized_dispatch::select(sigs, *func, args).map_err(|message| {
                             let mut error = Diagnostic::new(data.terminator.range, message);
-                            error.file = items.functions[caller.function].loc.file;
+                            error.file = file;
                             error
                         })?;
                     single = Instance { function, args };
@@ -862,7 +963,7 @@ fn collect_roots(
                     {
                         let mut d =
                             Diagnostic::new(data.terminator.range, "immediate out of range");
-                        d.file = hir.items.functions[caller.function].loc.file;
+                        d.file = file;
                         return Err(d);
                     }
                 }
@@ -886,7 +987,7 @@ fn collect_roots(
                     {
                         let mut d =
                             Diagnostic::new(data.terminator.range, "lane index out of range");
-                        d.file = hir.items.functions[caller.function].loc.file;
+                        d.file = file;
                         return Err(d);
                     }
                 }
@@ -919,7 +1020,7 @@ fn collect_roots(
                                     "atomic intrinsic requires naturally aligned usize storage and an exact scalar signature"
                                 },
                             );
-                            d.file = hir.items.functions[caller.function].loc.file;
+                            d.file = file;
                             return Err(d);
                         }
                     }
@@ -934,7 +1035,7 @@ fn collect_roots(
                                 data.terminator.range,
                                 "read_unaligned requires an exact sized layout",
                             );
-                            d.file = hir.items.functions[caller.function].loc.file;
+                            d.file = file;
                             return Err(d);
                         }
                     }
@@ -961,7 +1062,7 @@ fn collect_roots(
                                 data.terminator.range,
                                 "volatile operations support only scalars or aggregates up to 4096 bytes yet",
                             );
-                            d.file = hir.items.functions[caller.function].loc.file;
+                            d.file = file;
                             return Err(d);
                         }
                     }
@@ -977,7 +1078,7 @@ fn collect_roots(
                             data.terminator.range,
                             format!("`{name}` of `{ty}` is not supported yet"),
                         );
-                        d.file = hir.items.functions[caller.function].loc.file;
+                        d.file = file;
                         return Err(d);
                     }
                     if name.as_str() == "__neon_vshrn_n_u16"
@@ -987,7 +1088,7 @@ fn collect_roots(
                             data.terminator.range,
                             "shift amount out of range: expected 1..=8",
                         );
-                        d.file = hir.items.functions[caller.function].loc.file;
+                        d.file = file;
                         return Err(d);
                     }
                     continue;
@@ -995,22 +1096,15 @@ fn collect_roots(
                 if !mir.has_instance_body(items, callee) && !is_builtin_shim(&hir.items, callee) {
                     continue;
                 }
-                if depths.contains_key(&callee) {
-                    continue;
-                }
-                if depth + 1 > RECURSION_LIMIT {
-                    let mut d = Diagnostic::new(
-                        data.terminator.range,
-                        format!(
-                            "reached the recursion limit while instantiating `{}`",
-                            instance_name(hir, callee)
-                        ),
-                    );
-                    d.file = hir.items.functions[caller.function].loc.file;
-                    return Err(d);
-                }
-                depths.insert(callee, depth + 1);
-                instances.push(callee);
+                reach(
+                    hir,
+                    &mut chains,
+                    &mut instances,
+                    caller,
+                    callee,
+                    file,
+                    data.terminator.range,
+                )?;
             }
         }
     }

@@ -8,11 +8,14 @@ use serde::{Deserialize, Serialize};
 use super::Options;
 
 pub(crate) mod build;
+mod config;
 mod execute;
 mod fetch;
 mod resolve;
+mod targets;
 pub(crate) use fetch::FetchOptions;
 pub(crate) use resolve::ResolveOptions;
+use targets::Target;
 
 type Table = toml::Table;
 type Result<T> = std::result::Result<T, String>;
@@ -67,14 +70,6 @@ impl Package {
             .flat_map(Table::keys)
     }
 }
-#[derive(Clone, Serialize)]
-struct Target {
-    name: String,
-    root: PathBuf,
-    edition: String,
-    kind: String,
-    required_features: Vec<String>,
-}
 // Resolver 2/3 unify normal library and binary features, but not host/target features.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -84,6 +79,8 @@ enum Domain {
 }
 #[derive(Default, Clone, PartialEq, Eq)]
 struct Features {
+    /// Entries from the command line, in the form a feature definition uses.
+    requested: BTreeSet<String>,
     names: BTreeSet<String>,
     optional: BTreeSet<String>,
     forwarded: BTreeMap<String, BTreeSet<String>>,
@@ -100,6 +97,8 @@ struct Plan {
     units: Vec<Unit>,
     root_unit: Option<usize>,
     root_units: Vec<usize>,
+    #[serde(skip)]
+    configuration: config::Configuration,
 }
 #[derive(Serialize)]
 struct PlannedPackage {
@@ -131,6 +130,8 @@ struct Key {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct ResolvedDependency {
     alias: String,
+    /// The key that declares the dependency in the manifest.
+    key: String,
     package: usize,
     domain: Domain,
     build: bool,
@@ -159,10 +160,12 @@ fn make_plan(options: &Options) -> Result<Plan> {
         return Err("native planning requires Cargo.lock version 3 or 4".into());
     }
     let host = crate::target::host()?.to_owned();
-    let cfg = crate::target::cfg(true)?
+    let mut cfg: BTreeSet<_> = crate::target::cfg(true)?
         .iter()
         .map(|s| compact(s))
         .collect();
+    let configuration = config::Configuration::load(&workspace, &host, &cfg)?;
+    cfg.extend(configuration.cfgs.iter().map(|s| compact(s)));
     let home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cargo")))
@@ -213,14 +216,22 @@ fn make_plan(options: &Options) -> Result<Plan> {
         }
     }
     let mut roots = Vec::new();
+    let mut unknown: BTreeSet<_> = options
+        .features
+        .iter()
+        .flat_map(|features| features.split_whitespace())
+        .collect();
+    let requested = unknown.clone();
     for path in members {
+        if defaults
+            .as_ref()
+            .is_some_and(|paths| !paths.contains(&path))
+        {
+            continue;
+        }
         let mut package = load(&path)?;
         let name = string(&package.fields, "name")?;
-        if options.package.as_deref().is_some_and(|n| n != name)
-            || defaults
-                .as_ref()
-                .is_some_and(|paths| !paths.contains(&path))
-        {
+        if options.package.as_deref().is_some_and(|n| n != name) {
             continue;
         }
         if options.test_mode {
@@ -260,30 +271,24 @@ fn make_plan(options: &Options) -> Result<Plan> {
         let root = planner.identify(&package, None)?;
         roots.push(root);
         planner.packages.insert(root, package);
+        let package = &planner.packages[&root];
         let features = planner.states.entry((root, Domain::Target)).or_default();
-        for feature in options.features.iter().flat_map(|s| s.split_whitespace()) {
-            if let Some((dep, name)) = feature.split_once('/') {
-                let package = &planner.packages[&root];
-                if !package.dependencies.iter().any(|d| d.alias == dep)
-                    && !package.dev_dependency_aliases().any(|alias| alias == dep)
+        // Each package takes the requested features that it defines.
+        for &feature in &requested {
+            let entry = match feature.split_once('/') {
+                Some((dep, _))
+                    if package.dependencies.iter().any(|d| d.alias == dep)
+                        || package.dev_dependency_aliases().any(|alias| alias == dep) =>
                 {
-                    return Err(format!("unknown dependency `{dep}` in requested feature"));
+                    feature
                 }
-                features.optional.insert(dep.into());
-                features
-                    .forwarded
-                    .entry(dep.into())
-                    .or_default()
-                    .insert(name.into());
-                if planner.packages[&root]
-                    .features
-                    .get(dep)
-                    .is_some_and(|v| v == &[format!("dep:{dep}")])
-                {
-                    features.names.insert(dep.into());
-                }
-            } else {
-                features.names.insert(feature.into());
+                Some((name, own)) if string(&package.fields, "name")? == name => own,
+                Some(_) => continue,
+                None => feature,
+            };
+            if entry.contains('/') || package.features.contains_key(entry) {
+                features.requested.insert(entry.into());
+                unknown.remove(feature);
             }
         }
         if !options.no_default_features && planner.packages[&root].features.contains_key("default")
@@ -293,6 +298,11 @@ fn make_plan(options: &Options) -> Result<Plan> {
     }
     if roots.is_empty() {
         return Err("no workspace packages selected".into());
+    }
+    if let Some(feature) = unknown.first() {
+        return Err(format!(
+            "unknown feature `{feature}` in the selected packages"
+        ));
     }
     for &root in &roots {
         if planner.packages[&root]
@@ -310,115 +320,11 @@ fn make_plan(options: &Options) -> Result<Plan> {
     let mut active = BTreeSet::new();
     let mut root_units = Vec::new();
     for root in roots {
-        let package = &planner.packages[&root];
-        let mut targets = Vec::new();
-        if (options.lib || (options.bin.is_none() && !options.bins))
-            && let Some(library) = &package.library
-        {
-            targets.push(library.clone());
-        }
-        if !options.lib || options.bins || options.bin.is_some() {
-            targets.extend(
-                binaries(package)?
-                    .into_iter()
-                    .filter(|t| options.bin.as_ref().is_none_or(|name| *name == t.name)),
-            );
-        }
-        if options.doc_mode {
-            for target in &mut targets {
-                target.kind = "doctest".into();
-            }
-        }
-        if options.test_mode && !options.doc_mode {
-            if options.test_target.is_some() {
-                targets.clear();
-            }
-            for target in &mut targets {
-                target.kind = if target.kind == "bin" {
-                    "test-bin"
-                } else {
-                    "test-lib"
-                }
-                .into();
-            }
-            if !options.lib && options.bin.is_none() {
-                let base = package.manifest.parent().ok_or("manifest has no parent")?;
-                let mut explicit = Vec::new();
-                if let Some(entries) = package.table.get("test").and_then(toml::Value::as_array) {
-                    for entry in entries {
-                        let table = entry.as_table().ok_or("expected test target table")?;
-                        if !boolean(table, "harness", true)? {
-                            return Err("harness=false test targets are not supported yet".into());
-                        }
-                        let name = string(table, "name")?;
-                        let path = table.get("path").and_then(toml::Value::as_str).map_or_else(
-                            || base.join(format!("tests/{name}.rs")),
-                            |p| base.join(p),
-                        );
-                        explicit.push(path.clone());
-                        targets.push(Target {
-                            name: name.into(),
-                            root: path,
-                            edition: string(&package.fields, "edition")?.into(),
-                            kind: "test".into(),
-                            required_features: strings(table.get("required-features"))?,
-                        });
-                    }
-                }
-                if boolean(&package.fields, "autotests", true)? && base.join("tests").is_dir() {
-                    for entry in std::fs::read_dir(base.join("tests")).map_err(|e| e.to_string())? {
-                        let path = entry.map_err(|e| e.to_string())?.path();
-                        let root = if path.is_dir() {
-                            path.join("main.rs")
-                        } else {
-                            path.clone()
-                        };
-                        if root.extension().is_some_and(|s| s == "rs")
-                            && root.is_file()
-                            && !explicit.contains(&root)
-                        {
-                            let name = path
-                                .file_stem()
-                                .ok_or("test path has no name")?
-                                .to_string_lossy()
-                                .into_owned();
-                            targets.push(Target {
-                                name,
-                                root,
-                                edition: string(&package.fields, "edition")?.into(),
-                                kind: "test".into(),
-                                required_features: Vec::new(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if options.test_mode
-            && !options.doc_mode
-            && !options.test_no_run
-            && !options.tests_only
-            && !options.lib
-            && !options.bins
-            && options.bin.is_none()
-            && let Some(library) = &package.library
-        {
-            let mut target = library.clone();
-            target.kind = "doctest".into();
-            targets.push(target);
-        }
-        for target in targets {
-            if options
-                .test_target
-                .as_ref()
-                .is_some_and(|name| name != &target.name)
-            {
-                continue;
-            }
-            if target
+        for target in targets::select(&planner.packages[&root], options)? {
+            if !target
                 .required_features
                 .iter()
-                .any(|f| !planner.states[&(root, Domain::Target)].names.contains(f))
+                .all(|feature| planner.enabled(root, feature))
             {
                 if options.bin.is_some() {
                     return Err("selected binary requires disabled features".into());
@@ -450,7 +356,8 @@ fn make_plan(options: &Options) -> Result<Plan> {
             )?);
         }
     }
-    if root_units.is_empty() && (options.bin.is_some() || options.lib || options.test_mode) {
+    let named = options.bin.is_some() || options.lib || options.test_target.is_some();
+    if root_units.is_empty() && named && !options.doc_mode {
         return Err("no matching build targets selected".into());
     }
     let root_unit = root_units.first().copied();
@@ -489,6 +396,7 @@ fn make_plan(options: &Options) -> Result<Plan> {
         units,
         root_unit,
         root_units,
+        configuration,
     };
     Ok(plan)
 }
@@ -658,13 +566,28 @@ impl Planner {
         })
     }
 
+    /// Whether a target's required feature is enabled, including `dependency/feature`.
+    fn enabled(&self, package: usize, feature: &str) -> bool {
+        let Some((dependency, feature)) = feature.split_once('/') else {
+            return self.states[&(package, Domain::Target)]
+                .names
+                .contains(feature);
+        };
+        self.edges[&(package, Domain::Target)].iter().any(|edge| {
+            edge.key == dependency
+                && self.states[&(edge.package, edge.domain)]
+                    .names
+                    .contains(feature)
+        })
+    }
+
     fn resolve(&mut self) -> Result<()> {
         loop {
             let previous = self.states.clone();
             for (id, domain) in previous.keys().copied() {
                 let mut state = self.states[&(id, domain)].clone();
                 let package = &self.packages[&id];
-                expand(package, &mut state)?;
+                expand(package, &mut state, &self.host, &self.cfg)?;
                 let dependencies = package.dependencies.clone();
                 let has_script = package.script.is_some();
                 self.states.insert((id, domain), state.clone());
@@ -716,6 +639,7 @@ impl Planner {
                         .names
                         .extend(requested);
                     edges.push(ResolvedDependency {
+                        key: dep.alias.clone(),
                         alias: if dep.spec.contains_key("package") {
                             dep.alias.replace('-', "_")
                         } else {
@@ -778,13 +702,10 @@ impl Planner {
         let state = &self.states[&(key.package, key.domain)];
         let script = key.kind == "build-script";
         let target = if script {
-            Target {
-                name: "build_script_build".into(),
-                root: package.script.clone().ok_or("missing build script")?,
-                edition: string(&package.fields, "edition")?.into(),
-                kind: key.kind.clone(),
-                required_features: Vec::new(),
-            }
+            Target::build_script(
+                package.script.clone().ok_or("missing build script")?,
+                string(&package.fields, "edition")?,
+            )
         } else if let Some(binary) = binary {
             binary.clone()
         } else {
@@ -825,8 +746,13 @@ impl Planner {
         {
             let index = self.unit(
                 Key {
+                    package: key.package,
+                    domain: if library.kind == "proc-macro" {
+                        Domain::Host
+                    } else {
+                        key.domain
+                    },
                     kind: library.kind.clone(),
-                    ..key.clone()
                 },
                 None,
                 units,
@@ -874,33 +800,53 @@ fn check_path_name(package: &Package, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn expand(package: &Package, state: &mut Features) -> Result<()> {
+fn expand(
+    package: &Package,
+    state: &mut Features,
+    host: &str,
+    cfg: &BTreeSet<String>,
+) -> Result<()> {
     let mut optional = BTreeSet::new();
+    let mut active = BTreeSet::new();
     // Forwarding can name a dev dependency even in plans without dev units.
     let mut required: BTreeSet<_> = package.dev_dependency_aliases().cloned().collect();
     for dependency in &package.dependencies {
         if boolean(&dependency.spec, "optional", false)? {
             optional.insert(dependency.alias.clone());
+            if match &dependency.condition {
+                Some(condition) => condition_matches(condition, host, cfg)?,
+                None => true,
+            } {
+                active.insert(dependency.alias.clone());
+            }
         } else {
             required.insert(dependency.alias.clone());
         }
     }
-    expand_features(&package.features, &optional, &required, state)
+    expand_features(&package.features, &optional, &active, &required, state)
         .map_err(|e| format!("{e} in {}", package.manifest.display()))
 }
 
+/// Adds everything the enabled features turn on. `active` names the optional
+/// dependencies that apply to the selected platform.
 fn expand_features(
     definitions: &BTreeMap<String, Vec<String>>,
     optional: &BTreeSet<String>,
+    active: &BTreeSet<String>,
     required: &BTreeSet<String>,
     state: &mut Features,
 ) -> Result<()> {
     loop {
         let before = state.clone();
-        for feature in &before.names {
-            let entries = definitions
-                .get(feature)
-                .ok_or_else(|| format!("unknown feature `{feature}`"))?;
+        for feature in std::iter::once(None).chain(before.names.iter().map(Some)) {
+            let entries: Vec<_> = match feature {
+                None => before.requested.iter().collect(),
+                Some(feature) => definitions
+                    .get(feature)
+                    .ok_or_else(|| format!("unknown feature `{feature}`"))?
+                    .iter()
+                    .collect(),
+            };
             for entry in entries {
                 if let Some(dep) = entry.strip_prefix("dep:") {
                     if !optional.contains(dep) {
@@ -917,10 +863,9 @@ fn expand_features(
                     }
                     if !weak {
                         state.optional.insert(dep.into());
-                        if definitions
-                            .get(dep)
-                            .is_some_and(|v| v == &[format!("dep:{dep}")])
-                        {
+                        // An optional dependency also enables the feature
+                        // that shares its name.
+                        if active.contains(dep) && definitions.contains_key(dep) {
                             state.names.insert(dep.into());
                         }
                     }
@@ -940,6 +885,18 @@ fn expand_features(
             return Ok(());
         }
     }
+}
+
+/// Accepts Cargo's underscore spelling of `key`, which edition 2024 removed.
+fn hyphenate(table: &mut Table, key: &str, edition_2024: bool) -> Result<()> {
+    let old = key.replace('-', "_");
+    if let Some(value) = table.remove(&old) {
+        if edition_2024 {
+            return Err(format!("edition 2024 requires `{key}` instead of `{old}`"));
+        }
+        table.entry(key).or_insert(value);
+    }
+    Ok(())
 }
 
 fn load(path: &Path) -> Result<Package> {
@@ -969,6 +926,21 @@ fn load(path: &Path) -> Result<Package> {
         .or_insert(toml::Value::String("2015".into()));
     super::edition(string(fields, "edition")?)?;
     let fields = fields.clone();
+    let edition_2024 = string(&fields, "edition")? == "2024";
+    let targets = table.get_mut("target").and_then(toml::Value::as_table_mut);
+    for table in targets
+        .into_iter()
+        .flat_map(|targets| targets.iter_mut())
+        .filter_map(|(_, target)| target.as_table_mut())
+    {
+        hyphenate(table, "dev-dependencies", edition_2024)?;
+        hyphenate(table, "build-dependencies", edition_2024)?;
+    }
+    hyphenate(&mut table, "dev-dependencies", edition_2024)?;
+    hyphenate(&mut table, "build-dependencies", edition_2024)?;
+    if let Some(library) = table.get_mut("lib").and_then(toml::Value::as_table_mut) {
+        hyphenate(library, "proc-macro", edition_2024)?;
+    }
     let mut dependencies = Vec::new();
     dependency_tables(
         &table,
@@ -976,7 +948,7 @@ fn load(path: &Path) -> Result<Package> {
         ws.as_ref(),
         None,
         &mut dependencies,
-        string(&fields, "edition")? == "2024",
+        edition_2024,
     )?;
     if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
         for (condition, target) in targets {
@@ -988,7 +960,7 @@ fn load(path: &Path) -> Result<Package> {
                 ws.as_ref(),
                 Some(condition),
                 &mut dependencies,
-                string(&fields, "edition")? == "2024",
+                edition_2024,
             )?;
         }
     }
@@ -1019,17 +991,12 @@ fn load(path: &Path) -> Result<Package> {
             .and_then(toml::Value::as_table)
             .cloned()
             .unwrap_or_default();
-        Some(target(
-            dir,
-            &fields,
-            &lib,
-            if boolean(&lib, "proc-macro", false)? {
-                "proc-macro"
-            } else {
-                "lib"
-            },
-            "src/lib.rs",
-        )?)
+        let kind = if boolean(&lib, "proc-macro", false)? {
+            "proc-macro"
+        } else {
+            "lib"
+        };
+        Some(targets::target(dir, &fields, &lib, kind)?)
     } else {
         None
     };
@@ -1058,12 +1025,13 @@ fn dependency_tables(
     ws: Option<&toml::Value>,
     condition: Option<&str>,
     output: &mut Vec<Dependency>,
-    override_defaults: bool,
+    edition_2024: bool,
 ) -> Result<()> {
     for (key, build) in [("dependencies", false), ("build-dependencies", true)] {
         if let Some(deps) = table.get(key) {
             for (alias, value) in deps.as_table().ok_or("expected dependencies table")? {
                 let mut spec = dependency_spec(value)?;
+                hyphenate(&mut spec, "default-features", edition_2024)?;
                 for key in ["artifact", "lib", "target"] {
                     if spec.contains_key(key) {
                         return Err(format!(
@@ -1077,20 +1045,23 @@ fn dependency_tables(
                         .and_then(|d| d.get(alias))
                         .ok_or_else(|| format!("missing workspace dependency {alias}"))?;
                     let mut inherited = dependency_spec(inherited)?;
+                    hyphenate(&mut inherited, "default-features", edition_2024)?;
                     if let Some(path) = inherited.get("path").and_then(toml::Value::as_str) {
                         inherited.insert(
                             "path".into(),
                             toml::Value::String(root.join(path).to_string_lossy().into_owned()),
                         );
                     }
-                    if !override_defaults
+                    if !edition_2024
                         && spec.get("default-features").and_then(toml::Value::as_bool)
                             == Some(false)
                         && boolean(&inherited, "default-features", true)?
                     {
-                        return Err(format!(
-                            "cannot disable inherited default features for {alias}"
-                        ));
+                        eprintln!(
+                            "warning: `default-features = false` is ignored for {alias}, \
+                             which inherits its default features from the workspace"
+                        );
+                        spec.remove("default-features");
                     }
                     let mut features = strings(inherited.get("features"))?;
                     features.extend(strings(spec.get("features"))?);
@@ -1151,7 +1122,7 @@ fn workspace_from_table(manifest: &Path, table: &Table) -> Result<(PathBuf, Opti
             }
         } else if path.is_file() {
             let table = read_table(&path)?;
-            if table.contains_key("workspace") {
+            if table.contains_key("workspace") && !excluded(ancestor, &table, manifest)? {
                 return Ok((ancestor.into(), Some(table)));
             }
         }
@@ -1159,6 +1130,19 @@ fn workspace_from_table(manifest: &Path, table: &Table) -> Result<(PathBuf, Opti
     Ok((dir.into(), None))
 }
 
+/// Whether `workspace.exclude` covers a manifest that no member entry names.
+fn excluded(root: &Path, table: &Table, manifest: &Path) -> Result<bool> {
+    let listed = |key| -> Result<bool> {
+        let paths = strings(table.get("workspace").and_then(|w| w.get(key)))?;
+        Ok(paths
+            .iter()
+            .any(|path| manifest.starts_with(root.join(path))))
+    };
+    Ok(listed("exclude")? && !listed("members")?)
+}
+
+/// The manifests of a workspace: the listed members, and the packages inside
+/// it that members reach through path dependencies.
 fn members(root: &Path, table: &Table, manifest: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     if table.contains_key("package") {
@@ -1173,97 +1157,68 @@ fn members(root: &Path, table: &Table, manifest: &Path) -> Result<Vec<PathBuf>> 
     if !paths.iter().any(|p| p == manifest) && manifest != root.join("Cargo.toml") {
         paths.push(manifest.into());
     }
+    let mut index = 0;
+    while index < paths.len() {
+        let member = paths[index].clone();
+        index += 1;
+        for path in path_dependencies(root, table, &member)? {
+            // A platform-specific dependency can be absent here.
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            if path.starts_with(root)
+                && !paths.contains(&path)
+                && !excluded(root, table, &path)?
+                && workspace(&path)?.0 == root
+            {
+                paths.push(path);
+            }
+        }
+    }
     paths.sort();
     paths.dedup();
     Ok(paths)
 }
-fn binaries(package: &Package) -> Result<Vec<Target>> {
-    let dir = package.manifest.parent().ok_or("manifest has no parent")?;
-    let mut targets = BTreeMap::new();
-    if boolean(&package.fields, "autobins", true)? {
-        if dir.join("src/main.rs").is_file() {
-            let target = target(dir, &package.fields, &Table::new(), "bin", "src/main.rs")?;
-            targets.insert(target.name.clone(), target);
+
+fn path_dependencies(root: &Path, workspace: &Table, manifest: &Path) -> Result<Vec<PathBuf>> {
+    let table = read_table(manifest)?;
+    let directory = manifest.parent().ok_or("manifest has no parent")?;
+    let targets = table.get("target").and_then(toml::Value::as_table);
+    let tables = targets
+        .into_iter()
+        .flat_map(Table::values)
+        .filter_map(toml::Value::as_table)
+        .chain([&table]);
+    let mut paths = Vec::new();
+    for (key, dependencies) in tables.flatten() {
+        if !matches!(
+            key.replace('_', "-").as_str(),
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        ) {
+            continue;
         }
-        if dir.join("src/bin").is_dir() {
-            for entry in std::fs::read_dir(dir.join("src/bin")).map_err(|e| e.to_string())? {
-                let path = entry.map_err(|e| e.to_string())?.path();
-                let (name, file) = if path.is_dir() {
-                    (path.file_name(), path.join("main.rs"))
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    (path.file_stem(), path.clone())
-                } else {
-                    continue;
-                };
-                if file.is_file() {
-                    let fields = Table::from_iter([
-                        (
-                            "name".into(),
-                            toml::Value::String(
-                                name.ok_or("invalid bin filename")?
-                                    .to_string_lossy()
-                                    .into_owned(),
-                            ),
-                        ),
-                        (
-                            "path".into(),
-                            toml::Value::String(file.to_string_lossy().into_owned()),
-                        ),
-                    ]);
-                    let target = target(dir, &package.fields, &fields, "bin", "src/main.rs")?;
-                    targets.insert(target.name.clone(), target);
-                }
+        for (alias, spec) in dependencies.as_table().into_iter().flatten() {
+            let inherits = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
+            let (directory, spec) = if inherits {
+                let inherited = workspace
+                    .get("workspace")
+                    .and_then(|w| w.get("dependencies"))
+                    .and_then(|dependencies| dependencies.get(alias));
+                (root, inherited)
+            } else {
+                (directory, Some(spec))
+            };
+            if let Some(path) = spec
+                .and_then(|spec| spec.get("path"))
+                .and_then(toml::Value::as_str)
+            {
+                paths.push(directory.join(path).join("Cargo.toml"));
             }
         }
     }
-    let mut explicit = Vec::new();
-    if let Some(bins) = package.table.get("bin") {
-        for value in bins.as_array().ok_or("expected [[bin]]")? {
-            let fields = value.as_table().ok_or("expected binary table")?;
-            explicit.push(target(dir, &package.fields, fields, "bin", "src/main.rs")?);
-        }
-    }
-    targets.retain(|_, automatic| !explicit.iter().any(|target| target.root == automatic.root));
-    for target in explicit {
-        targets.insert(target.name.clone(), target);
-    }
-    Ok(targets.into_values().collect())
+    Ok(paths)
 }
 
-fn target(
-    dir: &Path,
-    package: &Table,
-    fields: &Table,
-    kind: &str,
-    default_path: &str,
-) -> Result<Target> {
-    let name = fields
-        .get("name")
-        .and_then(toml::Value::as_str)
-        .unwrap_or(string(package, "name")?);
-    Ok(Target {
-        name: if kind == "bin" {
-            name.into()
-        } else {
-            name.replace('-', "_")
-        },
-        root: canonical(
-            &dir.join(
-                fields
-                    .get("path")
-                    .and_then(toml::Value::as_str)
-                    .unwrap_or(default_path),
-            ),
-        )?,
-        edition: fields
-            .get("edition")
-            .and_then(toml::Value::as_str)
-            .unwrap_or(string(package, "edition")?)
-            .into(),
-        kind: kind.into(),
-        required_features: strings(fields.get("required-features"))?,
-    })
-}
 fn validate_overrides(root: &Path, table: &Table) -> Result<()> {
     let resolver = table
         .get("workspace")
@@ -1314,7 +1269,11 @@ fn configuration_paths(root: &Path) -> Vec<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cargo")))
     {
-        configs.extend([home.join("config"), home.join("config.toml")]);
+        for path in [home.join("config"), home.join("config.toml")] {
+            if !configs.contains(&path) {
+                configs.push(path);
+            }
+        }
     }
     configs
 }

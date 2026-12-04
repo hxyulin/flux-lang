@@ -1,0 +1,5 @@
+fn text(&Self, str) -> ()
+fn slice(&Self) -> [u8]
+fn object(&Self, dyn Debug) -> ()
+fn associated(&Self) -> <Self as Tr>::T
+fn main() -> ()

@@ -1,0 +1,711 @@
+fn <G as Drop>::drop(_1: &mut G) -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+fn <M<'_> as Drop>::drop(_1: &mut M) -> () {
+    let mut _0: ();
+    let _2: &mut Vec<String>;
+
+    bb0: {
+        _2 = &two_phase (*(*_1).0);
+        _0 = clear::<String, Global>(move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn mk<'a>(_1: &mut Vec<String>) -> M {
+    let mut _0: M;
+    let _2: &mut Vec<String>;
+
+    bb0: {
+        _2 = &mut (*_1);
+        _0 = M { s: move _2, t: const 0_u32 };
+        return;
+    }
+}
+
+fn a1(_1: G) -> &String {
+    let mut _0: &String;
+
+    bb0: {
+        _0 = &_1.0;
+        drop(_1) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a2() -> () {
+    let mut _0: ();
+    let _1: &String; // x
+    let _2: ();
+    let _3: G; // g
+    let _4: String;
+    let _5: ();
+    let _6: &String;
+    let _7: usize;
+    let _8: &String;
+
+    bb0: {
+        _4 = new() -> bb1;
+    }
+
+    bb1: {
+        _3 = G { s: move _4 };
+        _6 = &_3.0;
+        _1 = copy _6;
+        _5 = const ();
+        _2 = const ();
+        drop(_3) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_3);
+        _8 = &(*_1);
+        _7 = len(copy _8) -> bb3;
+    }
+
+    bb3: {
+        _0 = const ();
+        StorageDead(_1);
+        return;
+    }
+}
+
+fn a3(_1: &mut Vec<String>) -> () {
+    let mut _0: ();
+    let _2: &String; // x
+    let _3: ();
+    let _4: M; // g
+    let _5: &mut Vec<String>;
+    let _6: ();
+    let _7: &String;
+    let _8: &Vec<String>;
+    let _9: &String;
+    let _10: usize;
+    let _11: &String;
+
+    bb0: {
+        _5 = &mut (*_1);
+        _4 = M { s: move _5, t: const 0_u32 };
+        _8 = &(*_4.0);
+        _9 = index::<Vec<String>, usize>(move _8, const 0_usize) -> bb1;
+    }
+
+    bb1: {
+        _7 = &(*_9);
+        _2 = copy _7;
+        _6 = const ();
+        _3 = const ();
+        drop(_4) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_4);
+        _11 = &(*_2);
+        _10 = len(copy _11) -> bb3;
+    }
+
+    bb3: {
+        _0 = const ();
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a4<'a>(_1: &mut Vec<String>, _2: &mut Vec<String>) -> () {
+    let mut _0: ();
+    let mut _3: M; // g
+    let _4: &mut Vec<String>;
+    let _5: &String; // x
+    let _6: &Vec<String>;
+    let _7: &String;
+    let _8: ();
+    let _9: M;
+    let _10: &mut Vec<String>;
+    let _11: usize;
+    let _12: &String;
+
+    bb0: {
+        _4 = &mut (*_1);
+        _3 = M { s: move _4, t: const 0_u32 };
+        _6 = &(*_3.0);
+        _7 = index::<Vec<String>, usize>(move _6, const 0_usize) -> bb1;
+    }
+
+    bb1: {
+        _5 = &(*_7);
+        _10 = &mut (*_2);
+        _9 = M { s: move _10, t: const 0_u32 };
+        drop(_3) -> bb2;
+    }
+
+    bb2: {
+        _3 = move _9;
+        _8 = const ();
+        _12 = &(*_5);
+        _11 = len(copy _12) -> bb3;
+    }
+
+    bb3: {
+        _0 = const ();
+        StorageDead(_5);
+        drop(_3) -> bb4;
+    }
+
+    bb4: {
+        StorageDead(_3);
+        return;
+    }
+}
+
+fn a5<'a>(_1: &mut Vec<String>) -> &String {
+    let mut _0: &String;
+    let _2: M;
+    let _3: &mut Vec<String>;
+    let _4: &Vec<String>;
+    let _5: &String;
+
+    bb0: {
+        _3 = &two_phase (*_1);
+        _2 = mk(move _3) -> bb1;
+    }
+
+    bb1: {
+        _4 = &(*_2.0);
+        _5 = index::<Vec<String>, usize>(move _4, const 0_usize) -> bb2;
+    }
+
+    bb2: {
+        _0 = &(*_5);
+        drop(_2) -> bb3;
+    }
+
+    bb3: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a6<'a>(_1: &mut Vec<String>) -> () {
+    let mut _0: ();
+    let _2: &String; // x
+    let _3: M;
+    let _4: &mut Vec<String>;
+    let _5: &Vec<String>;
+    let _6: &String;
+    let _7: usize;
+    let _8: &String;
+
+    bb0: {
+        _4 = &two_phase (*_1);
+        _3 = mk(move _4) -> bb1;
+    }
+
+    bb1: {
+        _5 = &(*_3.0);
+        _6 = index::<Vec<String>, usize>(move _5, const 0_usize) -> bb2;
+    }
+
+    bb2: {
+        _2 = &(*_6);
+        _8 = &(*_2);
+        _7 = len(copy _8) -> bb3;
+    }
+
+    bb3: {
+        _0 = const ();
+        StorageDead(_2);
+        drop(_3) -> bb4;
+    }
+
+    bb4: {
+        StorageDead(_3);
+        return;
+    }
+}
+
+fn a7<'a>(_1: N) -> &String {
+    let mut _0: &String;
+    let _2: &Vec<String>;
+    let _3: &String;
+
+    bb0: {
+        _2 = &(*_1.0.0);
+        _3 = index::<Vec<String>, usize>(move _2, const 0_usize) -> bb1;
+    }
+
+    bb1: {
+        _0 = &(*_3);
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn a8<'a>(_1: N) -> &mut String {
+    let mut _0: &mut String;
+    let _2: &mut String;
+    let _3: &mut Vec<String>;
+    let _4: &mut String;
+
+    bb0: {
+        _3 = &mut (*(*_1.1).0);
+        _4 = index_mut::<Vec<String>, usize>(move _3, const 0_usize) -> bb1;
+    }
+
+    bb1: {
+        _2 = &mut (*_4);
+        _0 = &mut (*_2);
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn a9<'a, 'b>(_1: &mut M, _2: M) -> () {
+    let mut _0: ();
+    let _3: &String; // x
+    let _4: &Vec<String>;
+    let _5: &String;
+    let _6: ();
+    let _7: M;
+    let _8: usize;
+    let _9: &String;
+
+    bb0: {
+        _4 = &(*(*_1).0);
+        _5 = index::<Vec<String>, usize>(move _4, const 0_usize) -> bb1;
+    }
+
+    bb1: {
+        _3 = &(*_5);
+        _7 = move _2;
+        drop((*_1)) -> bb2;
+    }
+
+    bb2: {
+        (*_1) = move _7;
+        _6 = const ();
+        _9 = &(*_3);
+        _8 = len(copy _9) -> bb3;
+    }
+
+    bb3: {
+        _0 = const ();
+        StorageDead(_3);
+        return;
+    }
+}
+
+fn ok1<'a>(_1: E) -> &String {
+    let mut _0: &String;
+
+    bb0: {
+        _0 = &(*_1.0);
+        return;
+    }
+}
+
+fn ok2<'a, 'b>(_1: &mut N, _2: M) -> &mut String {
+    let mut _0: &mut String;
+    let _3: ();
+    let _4: M;
+    let _5: &mut String;
+    let _6: &mut Vec<String>;
+    let _7: &mut String;
+
+    bb0: {
+        _4 = move _2;
+        drop((*_1).0) -> bb1;
+    }
+
+    bb1: {
+        (*_1).0 = move _4;
+        _3 = const ();
+        _6 = &mut (*(*_1).0.0);
+        _7 = index_mut::<Vec<String>, usize>(move _6, const 0_usize) -> bb2;
+    }
+
+    bb2: {
+        _5 = &mut (*_7);
+        _0 = &mut (*_5);
+        return;
+    }
+}
+
+fn b1<'a>(_1: M) -> &u32 {
+    let mut _0: &u32;
+
+    bb0: {
+        _0 = &_1.1;
+        drop(_1) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn b2<'a>(_1: M) -> usize {
+    let mut _0: usize;
+    let _2: &String; // k
+    let _3: &Vec<String>;
+    let _4: &String;
+    let _5: usize; // n
+    let _6: &String;
+
+    bb0: {
+        _3 = &(*_1.0);
+        _4 = index::<Vec<String>, usize>(move _3, const 0_usize) -> bb1;
+    }
+
+    bb1: {
+        _2 = &(*_4);
+        _6 = &(*_2);
+        _5 = len(copy _6) -> bb2;
+    }
+
+    bb2: {
+        _0 = copy _5;
+        StorageDead(_5);
+        StorageDead(_2);
+        drop(_1) -> bb3;
+    }
+
+    bb3: {
+        return;
+    }
+}
+
+fn b3<'a>(_1: &mut Vec<String>, _2: bool) -> &String {
+    let mut _0: &String;
+    let _3: !;
+    let _4: M; // g
+    let _5: &mut Vec<String>;
+    let _6: ();
+    let _7: bool;
+    let _8: !;
+    let _9: M; // g2
+    let _10: !;
+    let _11: &Vec<String>;
+    let _12: &String;
+
+    bb0: {
+        _5 = &two_phase (*_1);
+        _4 = mk(move _5) -> bb1;
+    }
+
+    bb1: {
+        _7 = copy _2;
+        switchInt(copy _7) -> [0: bb3, otherwise: bb2];
+    }
+
+    bb2: {
+        _9 = move _4;
+        _11 = &(*_9.0);
+        _12 = index::<Vec<String>, usize>(move _11, const 0_usize) -> bb5;
+    }
+
+    bb3: {
+        _6 = const ();
+        goto -> bb4;
+    }
+
+    bb4: {
+        _3 = panic(const &promoted[0]) -> !;
+    }
+
+    bb5: {
+        _0 = &(*_12);
+        drop(_9) -> bb7;
+    }
+
+    bb6: {
+        return;
+    }
+
+    bb7: {
+        return;
+    }
+}
+
+fn b4<'a>(_1: Option<M>) -> Option<&String> {
+    let mut _0: Option<&String>;
+    let _2: &Option<M>;
+    let _3: &M; // m
+    let _4: isize;
+    let _5: &String;
+    let _6: &Vec<String>;
+    let _7: &String;
+    let _8: isize;
+
+    bb0: {
+        _2 = &_1;
+        _4 = discriminant((*_2));
+        switchInt(copy _4) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        StorageDead(_2);
+        drop(_1) -> bb9;
+    }
+
+    bb2: {
+        _8 = discriminant((*_2));
+        switchInt(copy _8) -> [0: bb7, otherwise: bb6];
+    }
+
+    bb3: {
+        _3 = &((*_2) as #1).0;
+        goto -> bb4;
+    }
+
+    bb4: {
+        _6 = &(*(*_3).0);
+        _7 = index::<Vec<String>, usize>(move _6, const 0_usize) -> bb5;
+    }
+
+    bb5: {
+        _5 = &(*_7);
+        _0 = Option::Some(copy _5);
+        StorageDead(_3);
+        goto -> bb1;
+    }
+
+    bb6: {
+        unreachable;
+    }
+
+    bb7: {
+        goto -> bb8;
+    }
+
+    bb8: {
+        _0 = Option::None;
+        goto -> bb1;
+    }
+
+    bb9: {
+        return;
+    }
+}
+
+fn b5<'a>(_1: Option<M>) -> Option<&String> {
+    let mut _0: Option<&String>;
+    let _2: &M; // m
+    let _3: isize;
+    let _4: &String;
+    let _5: &Vec<String>;
+    let _6: &String;
+    let _7: isize;
+
+    bb0: {
+        _3 = discriminant(_1);
+        switchInt(copy _3) -> [1: bb3, otherwise: bb2];
+    }
+
+    bb1: {
+        drop(_1) -> bb9;
+    }
+
+    bb2: {
+        _7 = discriminant(_1);
+        switchInt(copy _7) -> [0: bb7, otherwise: bb6];
+    }
+
+    bb3: {
+        _2 = &(_1 as #1).0;
+        goto -> bb4;
+    }
+
+    bb4: {
+        _5 = &(*(*_2).0);
+        _6 = index::<Vec<String>, usize>(move _5, const 0_usize) -> bb5;
+    }
+
+    bb5: {
+        _4 = &(*_6);
+        _0 = Option::Some(copy _4);
+        StorageDead(_2);
+        goto -> bb1;
+    }
+
+    bb6: {
+        unreachable;
+    }
+
+    bb7: {
+        goto -> bb8;
+    }
+
+    bb8: {
+        _0 = Option::None;
+        goto -> bb1;
+    }
+
+    bb9: {
+        return;
+    }
+}
+
+fn b6<'a>(_1: [M; 2], _2: usize) -> &String {
+    let mut _0: &String;
+    let _3: usize;
+    let _4: bool;
+    let _5: &Vec<String>;
+    let _6: &String;
+
+    bb0: {
+        _3 = copy _2;
+        _4 = Lt(copy _3, const 2_usize);
+        assert(copy _4, "index out of bounds") -> bb1;
+    }
+
+    bb1: {
+        _5 = &(*_1[_3].0);
+        _6 = index::<Vec<String>, usize>(move _5, const 0_usize) -> bb2;
+    }
+
+    bb2: {
+        _0 = &(*_6);
+        drop(_1) -> bb3;
+    }
+
+    bb3: {
+        return;
+    }
+}
+
+fn b7<'a>(_1: (M, u32)) -> &String {
+    let mut _0: &String;
+    let _2: &mut Vec<String>; // x
+    let _3: &Vec<String>;
+    let _4: &String;
+
+    bb0: {
+        _2 = &mut (*_1.0.0);
+        _3 = &(*_2);
+        _4 = index::<Vec<String>, usize>(move _3, const 0_usize) -> bb1;
+    }
+
+    bb1: {
+        _0 = &(*_4);
+        StorageDead(_2);
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn b8<'a>(_1: M) -> {closure} {
+    let mut _0: {closure};
+
+    bb0: {
+        _0 = {closure}(move _1);
+        return;
+    }
+}
+
+fn b8<'a>::{closure#5} as FnOnce(_1: {closure}, _2: ()) -> &String {
+    let mut _0: &String;
+    let _3: &Vec<String>;
+    let _4: &String;
+
+    bb0: {
+        _3 = &(*_1.0.0);
+        _4 = index::<Vec<String>, usize>(move _3, const 0_usize) -> bb1;
+    }
+
+    bb1: {
+        _0 = &(*_4);
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn b9<'a>(_1: &mut Vec<String>) -> () {
+    let mut _0: ();
+    let mut _2: M; // g
+    let _3: &mut Vec<String>;
+    let _4: &mut String; // x
+    let _5: &mut Vec<String>;
+    let _6: &mut String;
+    let _7: ();
+    let _8: M;
+    let _9: usize;
+    let _10: &String;
+
+    bb0: {
+        _3 = &two_phase (*_1);
+        _2 = mk(move _3) -> bb1;
+    }
+
+    bb1: {
+        _5 = &mut (*_2.0);
+        _6 = index_mut::<Vec<String>, usize>(move _5, const 0_usize) -> bb2;
+    }
+
+    bb2: {
+        _4 = &mut (*_6);
+        _8 = move _2;
+        _7 = drop::<M>(move _8) -> bb3;
+    }
+
+    bb3: {
+        _10 = &(*_4);
+        _9 = len(copy _10) -> bb4;
+    }
+
+    bb4: {
+        _0 = const ();
+        StorageDead(_4);
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+error 600..604: borrow may still be in use when destructor runs
+error 686..690: borrow may still be in use when destructor runs
+error 806..812: borrow may still be in use when destructor runs
+error 954..974: cannot assign to `g` because it is borrowed
+error 1046..1056: borrow may still be in use when destructor runs
+error 1176..1184: borrow may still be in use when destructor runs
+error 1236..1244: borrow may still be in use when destructor runs
+error 1316..1322: cannot assign to `*r` because it is borrowed
+error 1519..1523: borrow may still be in use when destructor runs
+error 1732..1739: borrow may still be in use when destructor runs
+error 1848..1861: cannot return value referencing function parameter `o`
+error 1982..1995: cannot return value referencing function parameter `o.0`
+error 2083..2092: borrow may still be in use when destructor runs
+error 2150..2161: borrow may still be in use when destructor runs
+error 2241..2247: borrow may still be in use when destructor runs
+error 2343..2344: cannot move out of `g` because it is borrowed

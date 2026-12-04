@@ -1,0 +1,5 @@
+struct Wrapper<T> { 0: T }
+fn field(Wrapper<IntoIter<u16>>) -> ()
+    _x@0: Wrapper<IntoIter<u16>>
+fn main() -> ()
+error 164..196: the trait bound `IntoIter<u16>: Tr` is not satisfied

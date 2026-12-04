@@ -322,7 +322,7 @@ pub(crate) fn suspension_storage(
         };
         storage.push(future);
         for &local in &live_out[block.index()] {
-            if held[block.index()].contains(local as usize) {
+            if held.at_end(block, local) {
                 storage.push(body.locals[crate::Local::from_raw(local)].ty);
             }
         }

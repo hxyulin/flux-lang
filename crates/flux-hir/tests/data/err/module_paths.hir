@@ -1,0 +1,27 @@
+fn values() -> () {
+    let _ = <error>;
+    <error>();
+    match 1 {
+        <missing> => {},
+    }
+    match 1 {
+        <missing> => {},
+        _ => {},
+    }
+}
+
+fn structs() -> () {
+    let _ = <missing>;
+    let <missing> = 1;
+    let <missing> = 1;
+    let <missing> = 1;
+}
+
+error 46..51: cannot find value `super` in this scope
+error 61..66: cannot find function `super` in this scope
+error 88..93: cannot find tuple struct or tuple variant `super` in this scope
+error 124..129: cannot find value `crate` in this scope
+error 182..187: expected struct, variant or union type, found module `crate`
+error 200..205: expected struct, variant or union type, found module `crate`
+error 222..227: cannot find tuple struct or tuple variant `crate` in this scope
+error 245..250: too many leading `super` keywords within `crate`

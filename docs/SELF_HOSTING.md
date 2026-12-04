@@ -296,7 +296,7 @@ The source milestones required compiler changes rather than algorithm rewrites:
   at thread exit. Access to a destroyed key fails, and callback references
   cannot escape. Qualified and imported std macro paths work.
 - OnceLock, LazyLock, Mutex and RwLock support static construction. The locks
-  use acquire/release spinning, expose sized guard APIs and do not promise
+  spin briefly and then sleep, expose sized guard APIs and do not promise
   fairness. Flux panics abort; separate host tests exercise unwind recovery
   and poisoning. Native contention tests call generated code from host threads.
 - Bounded NEON APIs provide the eight-byte operations used by hashbrown and

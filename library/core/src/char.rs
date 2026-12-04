@@ -103,12 +103,32 @@ impl char {
         value<=0x1f || (value>=0x7f && value<=0x9f)
     }
 
-    pub const fn is_lowercase(self) -> bool { crate::char_properties::has_case_property(self, 4) }
-    pub const fn is_uppercase(self) -> bool { crate::char_properties::has_case_property(self, 8) }
+    pub const fn is_lowercase(self) -> bool {
+        match self {
+            'a'..='z' => true,
+            c => c > '\x7f' && crate::char_properties::has_case_property(c, 4),
+        }
+    }
+    pub const fn is_uppercase(self) -> bool {
+        match self {
+            'A'..='Z' => true,
+            c => c > '\x7f' && crate::char_properties::has_case_property(c, 8),
+        }
+    }
     pub fn to_lowercase(self) -> ToLowercase { case::lower(self) }
     pub fn to_uppercase(self) -> ToUppercase { case::upper(self) }
-    pub fn is_alphabetic(self) -> bool { crate::char_properties::has_property(self, 1) }
-    pub fn is_alphanumeric(self) -> bool { crate::char_properties::has_property(self, 2) }
+    pub fn is_alphabetic(self) -> bool {
+        match self {
+            'a'..='z' | 'A'..='Z' => true,
+            c => c > '\x7f' && crate::char_properties::has_property(c, 1),
+        }
+    }
+    pub fn is_alphanumeric(self) -> bool {
+        match self {
+            'a'..='z' | 'A'..='Z' | '0'..='9' => true,
+            c => c > '\x7f' && crate::char_properties::has_property(c, 2),
+        }
+    }
     /// Decodes UTF-16, reporting each unpaired surrogate.
     pub fn decode_utf16<I: IntoIterator<Item = u16>>(iter: I) -> DecodeUtf16<I::IntoIter> { decode_utf16(iter) }
     /// Whether the character has the Unicode general category Nd, Nl or No.
@@ -597,6 +617,27 @@ impl Step for char {
         } else {
             (0, None)
         }
+    }
+
+    fn __forward_unchecked(self, n: usize) -> char {
+        // An open range may step past the last character.
+        if n > 0x10FFFF {
+            panic!("overflow in `Step::forward`");
+        }
+        let mut code = self as u32 + n as u32;
+        if (self as u32) < 0xD800 && 0xD800 <= code {
+            code += 0x800;
+        }
+        char::from_u32(code).expect("overflow in `Step::forward`")
+    }
+
+    fn __backward_unchecked(self, n: usize) -> char {
+        let mut code = (self as u32).wrapping_sub(n as u32);
+        if 0xE000 <= self as u32 && code < 0xE000 {
+            code = code.wrapping_sub(0x800);
+        }
+        // SAFETY: the caller knows that there are `n` characters before.
+        unsafe { char::from_u32_unchecked(code) }
     }
 }
 

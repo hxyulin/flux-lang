@@ -4,7 +4,7 @@ trait Invalid;
 
 impl S;
 
-fn builtin_predicates() -> () {
+fn builtin_predicates() -> () /* items */ {
     let _ = <missing>;
     let _ = <missing>;
     let _ = <missing>;

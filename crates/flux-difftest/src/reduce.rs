@@ -88,7 +88,7 @@ impl Reducer {
         {
             false
         } else {
-            let v = test_program(&self.tools, &dir, "candidate", text, &Mode::BOTH);
+            let v = test_program(&self.tools, &dir, "candidate", text, &Mode::ALL);
             v.signature().as_ref() == Some(&self.target)
         };
         self.cache.lock().unwrap().insert(key, r);

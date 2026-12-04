@@ -22,7 +22,9 @@ fn production_retain_mut_preserves_unvisited_values_on_unwind() {
         + source[extract_start..]
             .find("    /// Adds `value`")
             .unwrap();
-    let guard_start = source.find("struct RetainGuard<'a, T, A: Allocator>").unwrap();
+    let guard_start = source
+        .find("struct RetainGuard<'a, T, A: Allocator>")
+        .unwrap();
     let guard_end = guard_start
         + source[guard_start..]
             .find("/// Drops the values at `base`")

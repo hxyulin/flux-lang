@@ -390,7 +390,19 @@ pub(crate) fn is_macro_rules(node: SyntaxNode<'_>) -> bool {
             .is_some_and(|n| n.text() == "macro_rules")
 }
 
+/// Whether `node`, a macro call, is a block's `m!()` or `m![]` tail, which
+/// expands to one expression. An expansion's own last call, and any call
+/// written `m! {}`, expands to statements.
+pub(crate) fn is_tail_expr_call(node: SyntaxNode<'_>) -> bool {
+    node.parent()
+        .is_some_and(|p| p.kind() == SyntaxKind::BLOCK_EXPR)
+        && ast::MacroExpr::cast(node)
+            .and_then(|m| m.token_tree())
+            .is_some_and(|tt| tt.l_curly_token().is_none())
+}
+
 /// Where a call is, for what expanding it depends on.
+#[derive(Clone, Copy)]
 pub(crate) struct CallSite<'a> {
     pub items: &'a ItemTree,
     pub krate: CrateId,
@@ -398,6 +410,8 @@ pub(crate) struct CallSite<'a> {
     pub scope: Option<MacroScopeId>,
     /// The file the call is written in, not an expansion's.
     pub real_file: FileId,
+    /// The call in `real_file` that led to this one, which `expand` finds.
+    pub outermost_call: Option<TextRange>,
     /// Loading is supplied by the source layer, never by token formatting.
     pub read_text: fn(&crate::source::SourceFile, &str) -> Result<String, String>,
 }
@@ -410,6 +424,9 @@ pub(crate) struct Expansion {
     pub included_path: Option<std::path::PathBuf>,
     pub ctxts: Vec<(u32, u32)>,
     pub asm: Option<Arc<inline_asm::AsmLayout>>,
+    /// The file an `include_str!` or `include_bytes!` expression stands for.
+    /// The tree has an empty literal in its place.
+    pub included: Option<Arc<crate::Literal>>,
 }
 
 /// The macro a call names, if it names one: `local` is looked up in
@@ -781,11 +798,7 @@ fn macro_path(path: ast::Path<'_>) -> Option<(bool, Vec<Symbol>)> {
             return None;
         }
         let name = segment.name_ref()?;
-        if let Some(colons) = segment.colon2_token()
-            && colons.raw_range().start() < name.syntax().raw_range().start()
-        {
-            global = true;
-        }
+        global |= segment.leading_colons().is_some();
         segments.push(Symbol::intern(name.text()));
         current = p.qualifier();
     }
@@ -814,6 +827,16 @@ fn expand_at_depth(
     depth: u32,
 ) -> Option<Expansion> {
     let call_range = call_range(call);
+    let written_by_macro = call.tokens().next().is_some_and(|t| t.ctxt() != 0);
+    let outermost_call = call
+        .tree()
+        .outermost_call()
+        .filter(|_| written_by_macro)
+        .unwrap_or(call_range);
+    let site = &CallSite {
+        outermost_call: Some(outermost_call),
+        ..*site
+    };
     if depth as usize >= site.items.crates[site.krate.0 as usize].recursion_limit {
         diagnostics.push(Diagnostic::new(
             call_range,
@@ -839,6 +862,7 @@ fn expand_at_depth(
     };
     let mut ctxts = Vec::new();
     let mut asm = None;
+    let mut included = None;
     let output = match &def.kind {
         MacroKind::ProcMacro(host) => {
             if host.kind != crate::ProcMacroKind::Function {
@@ -1008,8 +1032,8 @@ fn expand_at_depth(
                     return (1, 1, String::new());
                 };
                 let text = file.text();
-                let offset =
-                    (call_range.start().saturating_sub(file.range_base) as usize).min(text.len());
+                let offset = (outermost_call.start().saturating_sub(file.range_base) as usize)
+                    .min(text.len());
                 let before = &text[..offset];
                 let line = before.matches('\n').count() as u32 + 1;
                 let line_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -1052,6 +1076,8 @@ fn expand_at_depth(
             let track_environment = |name: &str, value: Option<&str>| {
                 site.items.crates[site.krate.0 as usize].record_environment_input(name, value)
             };
+            let environment =
+                |name: &str| site.items.crates[site.krate.0 as usize].environment_variable(name);
             let edition = call
                 .children()
                 .find_map(ast::Path::cast)
@@ -1062,9 +1088,7 @@ fn expand_at_depth(
             let cx = BuiltinCx {
                 name: def.name,
                 capture_format_variables,
-                environment: site.items.crates[site.krate.0 as usize]
-                    .environment
-                    .as_deref(),
+                environment: &environment,
                 edition,
                 cfg: site.items.crates[site.krate.0 as usize].cfg.as_deref(),
                 toks: inner,
@@ -1116,6 +1140,7 @@ fn expand_at_depth(
                         included_path: Some(path),
                         ctxts: Vec::new(),
                         asm: None,
+                        included: None,
                     })
                 })();
                 return match result {
@@ -1126,7 +1151,17 @@ fn expand_at_depth(
                     }
                 };
             }
-            match builtin::expand(builtin, &cx, fragment) {
+            let expanded = if fragment == Fragment::Expr
+                && matches!(builtin, Builtin::IncludeStr | Builtin::IncludeBytes)
+            {
+                builtin::included(builtin, &cx).map(|literal| {
+                    included = Some(Arc::new(literal));
+                    (vec![cx.string("", cx.origin())], None)
+                })
+            } else {
+                builtin::expand(builtin, &cx, fragment)
+            };
+            match expanded {
                 Ok((out, layout)) => {
                     asm = layout.map(Arc::new);
                     out
@@ -1138,33 +1173,7 @@ fn expand_at_depth(
             }
         }
     };
-    let mut starts = Vec::with_capacity(output.len());
-    let text = tt::write_text(&output, &mut starts);
-    let origins: Vec<(u32, TokenOrigin)> = starts
-        .iter()
-        .zip(&output)
-        .map(|(&s, t)| (s, t.origin))
-        .collect();
-    let kinds: Vec<_> = starts
-        .iter()
-        .zip(&output)
-        .map(|(&start, token)| (start, token.kind))
-        .collect();
-    let editions: Vec<_> = starts
-        .iter()
-        .zip(&output)
-        .map(|(&start, token)| (start, token.edition))
-        .collect();
-    let parse = flux_syntax::parse_expansion_with_token_kinds(
-        text.into(),
-        &origins,
-        &kinds,
-        call_range,
-        fragment,
-        site.items.edition(site.module),
-    )
-    .with_token_editions(&editions)
-    .with_cfg_options(site.items.crates[site.krate.0 as usize].cfg.clone());
+    let parse = tt::parse(&output, site, call_range, fragment);
     for error in parse.errors() {
         let message = if error.message == EXPANSION_IGNORES {
             let tree = parse.tree();
@@ -1194,6 +1203,7 @@ fn expand_at_depth(
         ctxts,
         included_path: None,
         asm,
+        included,
     })
 }
 
@@ -1296,13 +1306,10 @@ fn eager_arguments(
     depth: u32,
     mode: Eager,
 ) -> Option<Vec<Tok>> {
-    let mut input = flux_syntax::parser::Input::default();
-    for t in toks {
-        input.push(t.kind, t.is_union_keyword());
-        if t.joint {
-            input.set_last_joint();
-        }
+    if !toks.iter().any(|token| token.kind == T![!]) {
+        return Some(toks.to_vec());
     }
+    let input = tt::parser_input(toks);
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < toks.len() {
@@ -1326,6 +1333,8 @@ fn eager_arguments(
             out.extend_from_slice(&toks[pos..]);
             break;
         }
+        // Only a macro call needs a syntax tree.
+        let call = written.iter().any(|token| token.kind == T![!]);
         // A forwarded `expr` fragment keeps the invisible parentheses
         // that hold it together; a macro call inside is expanded anyway.
         let mut arg = written;
@@ -1343,34 +1352,12 @@ fn eager_arguments(
         {
             arg = inner;
         }
-        let mut starts = Vec::new();
-        let text = tt::write_text(arg, &mut starts);
-        let origins: Vec<_> = starts
-            .into_iter()
-            .zip(arg.iter().map(|t| t.origin))
-            .collect();
-        let kinds: Vec<_> = origins
-            .iter()
-            .zip(arg)
-            .map(|(&(start, _), token)| (start, token.kind))
-            .collect();
-        let editions: Vec<_> = origins
-            .iter()
-            .zip(arg)
-            .map(|(&(start, _), token)| (start, token.edition))
-            .collect();
-        let parse = flux_syntax::parse_expansion_with_token_kinds(
-            text.into(),
-            &origins,
-            &kinds,
-            arg[0].range(),
-            Fragment::Expr,
-            site.items.edition(site.module),
-        )
-        .with_token_editions(&editions)
-        .with_cfg_options(site.items.crates[site.krate.0 as usize].cfg.clone());
-        let node = parse.tree().root().children().next()?;
-        if node.kind() == SyntaxKind::MACRO_EXPR {
+        let parse = call.then(|| tt::parse(arg, site, arg[0].range(), Fragment::Expr));
+        let node = match &parse {
+            Some(parse) => Some(parse.tree().root().children().next()?),
+            None => None,
+        };
+        if let Some(node) = node.filter(|node| node.kind() == SyntaxKind::MACRO_EXPR) {
             let path = node.children().find_map(ast::Path::cast)?;
             let def = match resolve::<()>(site.items, path, &[], site.scope, site.module) {
                 Ok(Resolved::Def(id)) => &site.items.macros[id],
@@ -1384,6 +1371,11 @@ fn eager_arguments(
             let expanded = expansion.parse.tree().root().children().next()?;
             let mut tokens = Vec::new();
             tokens_of(expanded, &mut tokens);
+            if let Some(literal) = &expansion.included
+                && let [token] = &mut tokens[..]
+            {
+                (token.kind, token.text) = builtin::literal_text(literal);
+            }
             // A declarative macro can itself produce a macro invocation.
             if expanded.kind() == SyntaxKind::MACRO_EXPR {
                 if depth as usize >= site.items.crates[site.krate.0 as usize].recursion_limit {
@@ -1469,8 +1461,8 @@ pub(crate) fn describe_kind(kind: SyntaxKind, text: &str) -> String {
 }
 
 fn describe_token(kind: SyntaxKind, text: Symbol, toks: &[Tok], g: tt::Glued) -> String {
-    if toks[g.raw as usize].is_empty_vis() {
-        return "`vis` metavariable".to_owned();
+    if let Some(kind) = toks[g.raw as usize].fragment_start() {
+        return format!("`{}` metavariable", kind.name());
     }
     if g.len > 1 {
         return tt::describe(toks, g);
@@ -1571,33 +1563,7 @@ pub(crate) fn parse_proc_output(
     range: TextRange,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Parse> {
-    let mut starts = Vec::new();
-    let text = tt::write_text(tokens, &mut starts);
-    let origins: Vec<_> = starts
-        .iter()
-        .zip(tokens)
-        .map(|(&start, t)| (start, t.origin))
-        .collect();
-    let kinds: Vec<_> = starts
-        .iter()
-        .zip(tokens)
-        .map(|(&start, t)| (start, t.kind))
-        .collect();
-    let editions: Vec<_> = starts
-        .iter()
-        .zip(tokens)
-        .map(|(&start, t)| (start, t.edition))
-        .collect();
-    let parse = flux_syntax::parse_expansion_with_token_kinds(
-        text.into(),
-        &origins,
-        &kinds,
-        range,
-        Fragment::Items,
-        site.items.edition(site.module),
-    )
-    .with_token_editions(&editions)
-    .with_cfg_options(site.items.crates[site.krate.0 as usize].cfg.clone());
+    let parse = tt::parse(tokens, site, range, Fragment::Items);
     for error in parse.errors() {
         diagnostics.push(Diagnostic::new(error.range, error.message.clone()));
     }

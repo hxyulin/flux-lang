@@ -98,6 +98,41 @@ pub(crate) fn compile_native(
     )
 }
 
+fn warnings_path(output: &Path) -> std::path::PathBuf {
+    let mut path = output.as_os_str().to_owned();
+    path.push(".warnings");
+    path.into()
+}
+
+/// Outputs whose warnings this process has printed. Several roots can reuse
+/// one library.
+static SHOWN_WARNINGS: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn first_report(output: &Path) -> bool {
+    let mut shown = SHOWN_WARNINGS.lock().expect("no panic while recording");
+    shown.insert(output.to_owned())
+}
+
+/// Keeps the warnings of a compilation for builds that reuse its output.
+fn save_warnings(output: &Path, warnings: &str) {
+    first_report(output);
+    let path = warnings_path(output);
+    let _ = if warnings.is_empty() {
+        std::fs::remove_file(path)
+    } else {
+        std::fs::write(path, warnings)
+    };
+}
+
+pub(crate) fn replay_warnings(output: &Path) {
+    if first_report(output)
+        && let Ok(warnings) = std::fs::read_to_string(warnings_path(output))
+    {
+        eprint!("{warnings}");
+    }
+}
+
 pub(crate) type PublishMetadata<'a> = dyn Fn(&[u8]) -> Result<(), String> + 'a;
 
 pub(crate) struct ArtifactOutput<'a> {
@@ -348,11 +383,21 @@ pub(crate) fn compile_native_pipelined(
     state.db.set_panic_strategy(options.panic_strategy);
     state.db.set_crate_cfg(root, input.cfg.clone())?;
     state.db.override_crate_output(root)?;
+    // Rustc sets this cfg only for procedural macro crates. Their unit tests
+    // compile the crate itself, not a host for its macros.
+    if input.host_macros.is_none()
+        && (input.cfg.names).contains(&flux_intern::Symbol::intern("proc_macro"))
+    {
+        state.db.set_native_macro_host(root);
+    }
     if let Some(directory) = &input.compilation_dir {
         state.db.set_crate_directory(root, directory.clone())?;
     }
     if let Some(environment) = &input.environment {
         state.db.set_crate_env(root, environment.clone())?;
+        state
+            .db
+            .inherit_env(crate::cargo::inherited_environment().clone());
     }
     let collected = timings.time("hir (includes module load/parse)", || {
         flux_hir::collect_source_on(
@@ -404,6 +449,7 @@ pub(crate) fn compile_native_pipelined(
             && crate::identifiers::diagnostics(&state.db).is_empty()
         {
             eprintln!("Reused {} after expansion", input.name);
+            replay_warnings(output);
             return Ok(true);
         }
         Some(hash)
@@ -440,6 +486,7 @@ pub(crate) fn compile_native_pipelined(
         };
         if reusable {
             eprintln!("Reused {} after expansion", input.name);
+            replay_warnings(output);
             return Ok(true);
         }
     }
@@ -493,7 +540,15 @@ pub(crate) fn compile_native_pipelined(
     errors.extend(crate::identifiers::diagnostics(&state.db));
     errors.extend(hir.diagnostics.iter().cloned());
     errors.extend(typed.diagnostics.iter().cloned());
-    crate::driver::report_warnings(&state.db, &typed.warnings);
+    let mut warnings = String::new();
+    let mut report_warnings = |new: &[_]| {
+        if !input.hide_warnings {
+            let new = crate::driver::render_warnings(&state.db, new);
+            eprint!("{new}");
+            warnings += &new;
+        }
+    };
+    report_warnings(&typed.warnings);
     if kind == CrateType::Bin
         && let Some(error) = flux_ty::check_main(&hir.items, &typed.sigs)
     {
@@ -526,7 +581,7 @@ pub(crate) fn compile_native_pipelined(
         return Err(error.to_string());
     }
     errors.extend(local_mir.diagnostics.iter().cloned());
-    crate::driver::report_warnings(&state.db, &local_mir.warnings);
+    report_warnings(&local_mir.warnings);
     if !errors.is_empty() {
         report_all(&state.db, &mut errors);
         return Ok(false);
@@ -884,6 +939,9 @@ pub(crate) fn compile_native_pipelined(
         let destination = pipeline.as_ref().map_or(output, |stage| stage.output);
         crate::flib::write_atomic(destination, &bytes)
             .map_err(|e| format!("cannot write {}: {e}", destination.display()))?;
+    }
+    if libraries.cache.is_some() {
+        save_warnings(output, &warnings);
     }
     if options.timings {
         let (read, indexed) = mir.deferred_functions.chunk_counts();

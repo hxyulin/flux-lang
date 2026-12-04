@@ -1,0 +1,24 @@
+fn one() -> () {}
+
+fn tail_statements() -> i32 /* items */ {
+    <missing>
+}
+
+fn tail_empty() -> () /* items */ {
+    <missing>
+}
+
+fn tail_two() -> () /* items */ {
+    <missing>
+}
+
+fn braced() -> i32 /* items */ {
+    one();
+    one()
+    let x@0 = 1;
+    x@0
+}
+
+error 45..46: macro expansion ignores `x` and any tokens following
+error 117..120: macro expansion ignores `one` and any tokens following
+error 204..204: expected an expression

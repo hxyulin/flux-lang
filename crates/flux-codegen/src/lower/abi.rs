@@ -434,6 +434,20 @@ pub(super) fn check_c_abi(
         if native.contains(&instance) {
             continue;
         }
+        // Substitution adds no calls through C pointers and no variadic calls,
+        // so most bodies need not be built a second time here.
+        if let Some((body, _)) = mir.instance_body(&hir.items, instance)
+            && !body
+                .blocks
+                .values()
+                .any(|block| match block.terminator.kind {
+                    TerminatorKind::CallIndirect { .. } => true,
+                    TerminatorKind::Call { func, .. } => hir.items.functions[func].is_variadic,
+                    _ => false,
+                })
+        {
+            continue;
+        }
         let body = flux_mir::mono::body_of(hir, &typed.sigs, mir, instance);
         let file = hir.items.functions[body.owner.unwrap_or(instance.function)]
             .loc

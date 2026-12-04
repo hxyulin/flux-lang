@@ -1,0 +1,298 @@
+fn id<T>(_1: T) -> T {
+    let mut _0: T;
+
+    bb0: {
+        _0 = move _1;
+        return;
+    }
+}
+
+fn assigned() -> () {
+    let mut _0: ();
+    let _1: fn(&u8) -> &u8 {id::<&u8>}; // f
+    let _2: u8; // c0
+    let mut _3: &u8; // slot
+    let mut _4: (u8, &u8); // data
+    let _5: &u8;
+    let _6: ();
+    let _7: &mut &u8; // s
+    let _8: &mut (u8, &u8); // t
+    let _9: {closure}; // c
+    let _10: ();
+    let _11: {closure};
+    let _12: ();
+    let _13: ();
+    let _14: ();
+    let _15: ();
+    let _16: Arguments;
+    let _17: &[&str];
+    let _18: &[&str; 2];
+    let _19: &[Argument; 1];
+    let _20: [Argument; 1];
+    let _21: (&&u8,);
+    let _22: &&u8;
+    let _23: (&&u8,); // args
+    let _24: Argument;
+    let _25: &&u8;
+
+    bb0: {
+        _1 = const id::<&u8>;
+        _2 = const 0_u8;
+        _3 = &_2;
+        _5 = &_2;
+        _4 = (const 1_u8, copy _5);
+        _7 = &mut _3;
+        _8 = &mut _4;
+        _9 = {closure}(copy _1, move _7, move _8);
+        _11 = move _9;
+        _12 = ();
+        _10 = call_once::<{closure}, ()>(move _11, move _12) -> bb1;
+    }
+
+    bb1: {
+        _6 = const ();
+        StorageDead(_9);
+        StorageDead(_8);
+        StorageDead(_7);
+        _4.0 = const 9_u8;
+        _13 = const ();
+        _18 = const &promoted[0];
+        _17 = copy _18 as &[&str] (unsize);
+        _22 = &_3;
+        _21 = (copy _22,);
+        _23 = copy _21;
+        goto -> bb4;
+    }
+
+    bb2: {
+        _19 = &_20;
+        _16 = new_v1::<1>(copy _17, copy _19) -> bb6;
+    }
+
+    bb3: {
+        unreachable;
+    }
+
+    bb4: {
+        _25 = copy _23.0;
+        _24 = new_display::<&u8>(copy _25) -> bb5;
+    }
+
+    bb5: {
+        _20 = [copy _24];
+        StorageDead(_23);
+        goto -> bb2;
+    }
+
+    bb6: {
+        _15 = _print(copy _16) -> bb7;
+    }
+
+    bb7: {
+        StorageDead(_20);
+        StorageDead(_21);
+        _14 = const ();
+        _0 = const ();
+        StorageDead(_4);
+        StorageDead(_3);
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}
+
+fn assigned::{closure#23} as FnOnce(_1: {closure}, _2: ()) -> () {
+    let mut _0: ();
+    let _3: fn(&u8) -> &u8 {id::<&u8>}; // g
+    let _4: &mut &u8; // s2
+    let _5: &mut (u8, &u8); // t2
+    let _6: ();
+    let _7: &u8;
+
+    bb0: {
+        _3 = copy _1.0;
+        PlaceMention(_3);
+        _4 = move _1.1;
+        _5 = move _1.2;
+        _7 = &(*_5).0;
+        (*_4) = copy _7;
+        _6 = const ();
+        _0 = const ();
+        StorageDead(_5);
+        StorageDead(_4);
+        StorageDead(_3);
+        return;
+    }
+}
+
+fn dropped() -> () {
+    let mut _0: ();
+    let _1: fn(&u8) -> &u8 {id::<&u8>}; // f
+    let _2: String; // c0
+    let mut _3: &String; // slot
+    let _4: ();
+    let mut _5: (String, &String); // data
+    let _6: String;
+    let _7: &String;
+    let _8: &mut &String; // s
+    let _9: &mut (String, &String); // t
+    let _10: {closure}; // c
+    let _11: ();
+    let _12: {closure};
+    let _13: ();
+    let _14: String; // other
+    let _15: ();
+    let _16: ();
+    let _17: Arguments;
+    let _18: &[&str];
+    let _19: &[&str; 3];
+    let _20: &[Argument; 2];
+    let _21: [Argument; 2];
+    let _22: (&&String, &String);
+    let _23: &&String;
+    let _24: &String;
+    let _25: (&&String, &String); // args
+    let _26: Argument;
+    let _27: &&String;
+    let _28: Argument;
+    let _29: &String;
+
+    bb0: {
+        _1 = const id::<&u8>;
+        _2 = from::<String, &str>(const &promoted[0]) -> bb1;
+    }
+
+    bb1: {
+        _3 = &_2;
+        _6 = from::<String, &str>(const &promoted[1]) -> bb2;
+    }
+
+    bb2: {
+        _7 = &_2;
+        _5 = (move _6, copy _7);
+        _8 = &mut _3;
+        _9 = &mut _5;
+        _10 = {closure}(copy _1, move _8, move _9);
+        _12 = move _10;
+        _13 = ();
+        _11 = call_once::<{closure}, ()>(move _12, move _13) -> bb3;
+    }
+
+    bb3: {
+        _4 = const ();
+        StorageDead(_10);
+        StorageDead(_9);
+        StorageDead(_8);
+        drop(_5) -> bb4;
+    }
+
+    bb4: {
+        StorageDead(_5);
+        _14 = from::<String, &str>(const &promoted[2]) -> bb5;
+    }
+
+    bb5: {
+        _19 = const &promoted[3];
+        _18 = copy _19 as &[&str] (unsize);
+        _23 = &_3;
+        _24 = &_14;
+        _22 = (copy _23, copy _24);
+        _25 = copy _22;
+        goto -> bb8;
+    }
+
+    bb6: {
+        _20 = &_21;
+        _17 = new_v1::<2>(copy _18, copy _20) -> bb11;
+    }
+
+    bb7: {
+        unreachable;
+    }
+
+    bb8: {
+        _27 = copy _25.0;
+        _26 = new_display::<&String>(copy _27) -> bb9;
+    }
+
+    bb9: {
+        _29 = copy _25.1;
+        _28 = new_display::<String>(copy _29) -> bb10;
+    }
+
+    bb10: {
+        _21 = [copy _26, copy _28];
+        StorageDead(_25);
+        goto -> bb6;
+    }
+
+    bb11: {
+        _16 = _print(copy _17) -> bb12;
+    }
+
+    bb12: {
+        StorageDead(_21);
+        StorageDead(_22);
+        _15 = const ();
+        _0 = const ();
+        drop(_14) -> bb13;
+    }
+
+    bb13: {
+        StorageDead(_14);
+        StorageDead(_3);
+        drop(_2) -> bb14;
+    }
+
+    bb14: {
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}
+
+fn dropped::{closure#27} as FnOnce(_1: {closure}, _2: ()) -> () {
+    let mut _0: ();
+    let _3: fn(&u8) -> &u8 {id::<&u8>}; // g
+    let _4: &mut &String; // s2
+    let _5: &mut (String, &String); // t2
+    let _6: ();
+    let _7: &String;
+
+    bb0: {
+        _3 = copy _1.0;
+        PlaceMention(_3);
+        _4 = move _1.1;
+        _5 = move _1.2;
+        _7 = &(*_5).0;
+        (*_4) = copy _7;
+        _6 = const ();
+        _0 = const ();
+        StorageDead(_5);
+        StorageDead(_4);
+        StorageDead(_3);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+    let _1: ();
+    let _2: ();
+
+    bb0: {
+        _1 = assigned() -> bb1;
+    }
+
+    bb1: {
+        _2 = dropped() -> bb2;
+    }
+
+    bb2: {
+        _0 = const ();
+        return;
+    }
+}
+
+error 466..476: cannot assign to `data.0` because it is borrowed
+error 715..724: `data` does not live long enough

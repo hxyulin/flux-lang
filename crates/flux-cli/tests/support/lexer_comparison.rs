@@ -1,5 +1,5 @@
 //! Executed by both compilers inside the restricted production library.
-use crate::{Edition, SyntaxKind, lexer::LexedStr};
+use crate::{Edition, SyntaxKind, lexer::{LexedStr, TokenFlags}};
 mod corpus;
 
 fn check(text: &str, edition: Edition) -> u64 {
@@ -16,11 +16,7 @@ fn check(text: &str, edition: Edition) -> u64 {
         assert_eq!(tokens.token_start(i), range.start());
         let token = tokens.token_text(i);
         assert_eq!(token, &text[range.start() as usize..range.end() as usize]);
-        let context = tokens.is_union_keyword(i);
-        assert_eq!(
-            context,
-            tokens.kind(i) == SyntaxKind::IDENT && token == "union"
-        );
+        let context = tokens.flags(i) != TokenFlags::default();
         hash = hash.rotate_left(7) ^ tokens.kind(i) as u64;
         hash = hash.wrapping_mul(31) ^ range.start() as u64;
         hash = hash.wrapping_mul(31) ^ range.end() as u64 ^ context as u64;
@@ -90,7 +86,7 @@ pub fn run() {
                     tokens.kind(i),
                     tokens.token_range(i),
                     tokens.token_text(i),
-                    tokens.is_union_keyword(i)
+                    tokens.flags(i) != TokenFlags::default()
                 );
             }
             for error in tokens.errors() {

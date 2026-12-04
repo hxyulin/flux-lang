@@ -5,7 +5,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::ops::{Deref, Range};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 const CHUNK_ELEMENTS: usize = 256;
 
@@ -14,7 +14,7 @@ struct Chunk<T> {
 }
 
 // SAFETY: Only the pool writes to the chunk, through its exclusive borrow,
-// and only to slots never previously exposed. Published slices are immutable
+// and only to slots no live slice exposes. Published slices are immutable
 // and keep their chunk alive. Moving a chunk requires its elements to be Send.
 unsafe impl<T: Send> Send for Chunk<T> {}
 // SAFETY: Readers access only initialized, immutable slots. The pool's
@@ -25,18 +25,18 @@ unsafe impl<T: Send + Sync> Sync for Chunk<T> {}
 /// Batches immutable `Copy` slices into chunks. Unlike a reference arena,
 /// each returned slice owns its storage and can outlive the pool.
 ///
-/// The pool retains only a weak reference to its current chunk: dropping
-/// all slices releases the storage immediately, even if the pool is cached
-/// on a thread. Large slices get dedicated chunks.
+/// The pool keeps its current chunk, and reuses it once it is full if no
+/// slice in it is left, so a run of temporary slices allocates nothing.
+/// Large slices get dedicated chunks.
 pub struct SharedSlicePool<T: Copy> {
-    current: Weak<Chunk<T>>,
+    current: Option<Arc<Chunk<T>>>,
     used: usize,
 }
 
 impl<T: Copy> Default for SharedSlicePool<T> {
     fn default() -> Self {
         Self {
-            current: Weak::new(),
+            current: None,
             used: 0,
         }
     }
@@ -61,14 +61,15 @@ impl<T: Copy> SharedSlicePool<T> {
         } else {
             let chunk = self
                 .current
-                .upgrade()
-                .filter(|c| len <= c.data.len() - self.used);
-            let chunk = chunk.unwrap_or_else(|| {
-                let chunk = Self::chunk(CHUNK_ELEMENTS);
-                self.current = Arc::downgrade(&chunk);
+                .get_or_insert_with(|| Self::chunk(CHUNK_ELEMENTS));
+            if len > CHUNK_ELEMENTS - self.used {
+                // Without other owners, no slice exposes the chunk's slots.
+                if Arc::get_mut(chunk).is_none() {
+                    *chunk = Self::chunk(CHUNK_ELEMENTS);
+                }
                 self.used = 0;
-                chunk
-            });
+            }
+            let chunk = chunk.clone();
             let start = self.used;
             // Reserve before iterating, so unwinding cannot reuse slots.
             self.used += len;
@@ -80,7 +81,7 @@ impl<T: Copy> SharedSlicePool<T> {
             // must panic instead of causing an out-of-bounds write.
             assert!(written < len, "incorrect iterator length");
             // SAFETY: The slot is in the reserved range, is not exposed by
-            // any slice, and this pool exclusively owns the write cursor.
+            // any live slice, and this pool exclusively owns the write cursor.
             unsafe {
                 (*chunk.data[start + written].get()).write(value);
             }
@@ -104,7 +105,7 @@ impl<T: Copy> SharedSlicePool<T> {
 }
 
 /// An immutable slice whose clones and subslices share one allocation.
-/// Empty slices allocate nothing. Dropping the last slice of a chunk frees
+/// Empty slices allocate nothing. Dropping the last owner of a chunk frees
 /// it; `Copy` elements require no individual destructors.
 pub struct SharedSlice<T: Copy> {
     chunk: Option<Arc<Chunk<T>>>,
@@ -153,8 +154,9 @@ impl<T: Copy> Deref for SharedSlice<T> {
         let Some(chunk) = &self.chunk else { return &[] };
         // SAFETY: UnsafeCell and MaybeUninit have T's layout. Construction
         // initializes every slot of this range before exposing the slice,
-        // and no published slot is ever written again. The Arc keeps the
-        // allocation alive for the lifetime of this borrow.
+        // and the pool writes no slot of a chunk that a slice still owns
+        // after exposing it. The Arc keeps the allocation alive for the
+        // lifetime of this borrow.
         unsafe {
             std::slice::from_raw_parts(
                 chunk.data.as_ptr().cast::<T>().add(self.start as usize),
@@ -203,7 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batches_slices_and_releases_the_last_chunk() {
+    fn batches_slices_and_reuses_a_chunk_without_slices() {
         let mut pool = SharedSlicePool::default();
         let a = pool.alloc([1u32, 2]);
         let b = pool.alloc([3u32, 4]);
@@ -211,13 +213,27 @@ mod tests {
             a.chunk.as_ref().unwrap(),
             b.chunk.as_ref().unwrap()
         ));
-        let weak = pool.current.clone();
+        let chunk = Arc::as_ptr(a.chunk.as_ref().unwrap());
         let copy = a.clone();
         drop((a, b));
         assert_eq!(&*copy, &[1, 2]);
         drop(copy);
+        // Temporary slices fill the chunk any number of times.
+        for i in 0..CHUNK_ELEMENTS as u32 * 3 {
+            let slice = pool.alloc([i]);
+            assert_eq!(&*slice, &[i]);
+            assert_eq!(Arc::as_ptr(slice.chunk.as_ref().unwrap()), chunk);
+        }
+        // A slice that is left keeps its chunk from being written again.
+        let kept = pool.alloc([7]);
+        for i in 0..CHUNK_ELEMENTS as u32 * 3 {
+            pool.alloc([i]);
+        }
+        assert_eq!(&*kept, &[7]);
+        // The pool frees its chunk.
+        let weak = Arc::downgrade(pool.current.as_ref().unwrap());
+        drop(pool);
         assert!(weak.upgrade().is_none());
-        assert_eq!(&*pool.alloc([5]), &[5]);
     }
 
     #[test]
@@ -254,7 +270,7 @@ mod tests {
     fn empty_and_zero_sized_slices() {
         let mut pool = SharedSlicePool::<()>::default();
         assert!(pool.alloc([]).is_empty());
-        assert!(pool.current.upgrade().is_none());
+        assert!(pool.current.is_none());
         assert_eq!(pool.alloc([(); 300]).len(), 300);
     }
 

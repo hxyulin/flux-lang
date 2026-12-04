@@ -57,7 +57,7 @@ impl str {
 
     /// The string, `n` times over.
     pub fn repeat(&self, n: usize) -> String {
-        let mut s = String::with_capacity(self.len() * n);
+        let mut s = String::with_capacity(self.len().checked_mul(n).expect("capacity overflow"));
         for _ in 0..n {
             s.push_str(self);
         }

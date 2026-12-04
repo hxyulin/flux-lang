@@ -57,6 +57,10 @@ fn main() {
     assert!(map.get(Idx::from_raw(998)).is_none());
     let cloned=map.clone();
     assert!(cloned==map);
+    map.insert(Idx::from_raw(2000),String::new());
+    assert!(cloned!=map);
+    map.remove(Idx::from_raw(2000));
+    assert!(cloned==map);
     println!("map {:?}",map);
     println!("values {}",copy.into_values().count());
     let raw=Idx::<NotClone>::from_raw(3);

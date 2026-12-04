@@ -40,3 +40,19 @@ fn f(s: &[u8]) {
 }
 
 fn main() {}
+
+fn array_prefix(x: [bool; 4]) {
+    match x {
+        [true, ..] => {}
+    }
+}
+
+fn array_in_tuple(x: (u8, [bool; 3])) {
+    match x {
+        (0, [true, ..]) => {}
+    }
+}
+
+fn array_binding(x: [Option<u8>; 2]) {
+    let [Some(_), ..] = x;
+}

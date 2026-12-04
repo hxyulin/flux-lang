@@ -15,7 +15,7 @@
 
 use flux_hir::{FunctionId, ItemTree, Owner};
 use flux_ty::traits::Predicate;
-use flux_ty::{DynTy, Instance, Signatures, Ty, TyKind};
+use flux_ty::{DynTy, GenericArgs, Instance, Signatures, Ty, TyKind};
 
 /// The words before the slots: drop, size, align.
 pub const HEADER: usize = 3;
@@ -148,30 +148,66 @@ pub fn drop_entry(items: &ItemTree, sigs: &Signatures, concrete: Ty) -> Option<I
     })
 }
 
-/// The index, in words, of method `f` in vtables of trait object
-/// `object`, header included.
+/// The index, in words, of the method `args` instantiates `f` at (the
+/// object, then its trait's arguments) in vtables of `args[0]`, header
+/// included.
 pub fn method_index(
     items: &ItemTree,
     sigs: &Signatures,
-    object: Ty,
     f: FunctionId,
+    args: GenericArgs,
 ) -> Option<usize> {
-    let d = as_dyn(object)?;
-    let i = slots(items, sigs, object, d)
-        .iter()
-        .position(|s| matches!(s, Slot::Method(_, g) if *g == f))?;
-    Some(HEADER + i)
+    let object = *args.first()?;
+    find_slot(items, sigs, object, &args[1..], |slot| match slot {
+        Slot::Method(p, g) if *g == f => Some(p),
+        _ => None,
+    })
 }
 
 /// The index, in words, of the vtable of supertrait object `target` in
 /// vtables of trait object `object`, header included.
 pub fn super_index(items: &ItemTree, sigs: &Signatures, object: Ty, target: Ty) -> Option<usize> {
-    let d = as_dyn(object)?;
     let t = as_dyn(target)?;
-    let i = slots(items, sigs, object, d)
+    find_slot(items, sigs, object, t.args, |slot| match slot {
+        Slot::Super(p) if p.trait_ref.trait_ == t.trait_ => Some(p),
+        _ => None,
+    })
+}
+
+/// The slot whose bound, as `candidate` gives it, has trait arguments that
+/// start `args`. A trait can be a supertrait more than once, with different
+/// arguments; one that is not needs no comparison.
+fn find_slot(
+    items: &ItemTree,
+    sigs: &Signatures,
+    object: Ty,
+    args: &[Ty],
+    candidate: impl Fn(&Slot) -> Option<&Predicate>,
+) -> Option<usize> {
+    let d = as_dyn(object)?;
+    let slots = slots(items, sigs, object, d);
+    let mut found = slots
         .iter()
-        .position(|s| matches!(s, Slot::Super(p) if p.trait_ref.trait_ == t.trait_))?;
-    Some(HEADER + i)
+        .enumerate()
+        .filter_map(|(i, slot)| Some((i, candidate(slot)?)));
+    let first = found.next()?;
+    let Some(second) = found.next() else {
+        return Some(HEADER + first.0);
+    };
+    let given = flux_solve::traits::dyn_projections(items, sigs, object, d);
+    let normalize = |ty| flux_solve::traits::normalize_revealed(items, sigs, &given, ty);
+    [first, second]
+        .into_iter()
+        .chain(found)
+        .find(|(_, p)| {
+            let bound = p.trait_ref.args;
+            bound.len() <= args.len()
+                && bound
+                    .iter()
+                    .zip(args)
+                    .all(|(&a, &b)| normalize(a) == normalize(b))
+        })
+        .map(|(i, _)| HEADER + i)
 }
 
 /// The trait object a call of `instance` dispatches on, if it is a

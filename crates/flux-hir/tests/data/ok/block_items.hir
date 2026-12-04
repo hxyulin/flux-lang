@@ -14,10 +14,10 @@ fn far() -> i32 {
     2
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     let s@0 = Square { side: early() };
     let k@1 = Kind::B(far());
-    let inner@2 = {
+    let inner@2 = /* items */ {
         (helper() + deep())
     };
     let outer@3 = helper();

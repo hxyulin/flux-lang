@@ -39,7 +39,7 @@ fn pick(_1: E) -> i32 {
 
     bb0: {
         _2 = discriminant(_1);
-        switchInt(copy _2) -> [4: bb3, otherwise: bb2];
+        switchInt(copy _2) -> [4: bb3, 11: bb7, 12: bb8, 6: bb11, otherwise: bb10];
     }
 
     bb1: {
@@ -47,8 +47,7 @@ fn pick(_1: E) -> i32 {
     }
 
     bb2: {
-        _3 = discriminant(_1);
-        switchInt(copy _3) -> [11: bb7, otherwise: bb6];
+        unreachable;
     }
 
     bb3: {
@@ -61,13 +60,11 @@ fn pick(_1: E) -> i32 {
     }
 
     bb5: {
-        _5 = discriminant(_1);
-        switchInt(copy _5) -> [6: bb11, otherwise: bb10];
+        unreachable;
     }
 
     bb6: {
-        _4 = discriminant(_1);
-        switchInt(copy _4) -> [12: bb8, otherwise: bb5];
+        unreachable;
     }
 
     bb7: {
@@ -155,7 +152,7 @@ fn <E as $crate0::clone::Clone>::clone(_1: &E) -> E {
 
     bb0: {
         _3 = discriminant((*_1));
-        switchInt(copy _3) -> [4: bb3, otherwise: bb2];
+        switchInt(copy _3) -> [4: bb3, 11: bb6, 12: bb9, 6: bb12, otherwise: bb11];
     }
 
     bb1: {
@@ -164,8 +161,7 @@ fn <E as $crate0::clone::Clone>::clone(_1: &E) -> E {
     }
 
     bb2: {
-        _4 = discriminant((*_1));
-        switchInt(copy _4) -> [11: bb6, otherwise: bb5];
+        unreachable;
     }
 
     bb3: {
@@ -178,8 +174,7 @@ fn <E as $crate0::clone::Clone>::clone(_1: &E) -> E {
     }
 
     bb5: {
-        _5 = discriminant((*_1));
-        switchInt(copy _5) -> [12: bb9, otherwise: bb8];
+        unreachable;
     }
 
     bb6: {
@@ -192,8 +187,7 @@ fn <E as $crate0::clone::Clone>::clone(_1: &E) -> E {
     }
 
     bb8: {
-        _6 = discriminant((*_1));
-        switchInt(copy _6) -> [6: bb12, otherwise: bb11];
+        unreachable;
     }
 
     bb9: {

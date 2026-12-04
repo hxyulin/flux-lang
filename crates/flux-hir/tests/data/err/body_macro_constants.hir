@@ -1,8 +1,8 @@
-fn generic<const N: usize>() -> () {
+fn generic<const N: usize>() -> () /* items */ {
     let _: [u8; {const}] = [0; 4];
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     let _: [u8; {const}] = [0; 4];
     generic::<3>();
 }

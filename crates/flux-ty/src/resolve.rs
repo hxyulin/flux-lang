@@ -3,7 +3,8 @@ use super::{
     ArgTys, ConstId, Def, Diagnostic, FloatTy, FnSigTy, FunctionId, Generics, Hir, ImplTarget,
     IntTy, ItemTree, LayeredArenaMap, LenValues, ModuleId, Mutability, Ns, OpaqueTy, Owner, Path,
     Predicate, ResolveError, Resolved, Signatures, Struct, StructId, Symbol, TextRange, TraitRef,
-    Ty, TyKind, TypeRef, fn_regions, kw, objects, params_of_names, regions, sym, traits, ty,
+    Ty, TyKind, TypeRef, alias_cache, fn_regions, kw, objects, params_of_names, regions, sym,
+    traits, ty,
 };
 
 /// What the names in a type mean besides items: `Self`, if anything,
@@ -80,6 +81,8 @@ pub struct ArrayLens<'a> {
     pub arg_tys: &'a ArgTys,
     /// Those found as types were resolved that `arg_tys` lacks.
     pub new_arg_tys: std::cell::RefCell<Vec<(ConstId, Ty)>>,
+    /// Whether resolving a type used any of the above.
+    used: std::cell::Cell<bool>,
 }
 
 /// Evaluates the constants array lengths name, given the signatures
@@ -96,6 +99,7 @@ impl<'a> ArrayLens<'a> {
             missing: Default::default(),
             arg_tys,
             new_arg_tys: Default::default(),
+            used: Default::default(),
         }
     }
 
@@ -108,6 +112,7 @@ impl<'a> ArrayLens<'a> {
     /// Notes that `konst`, the anonymous constant of a const generic
     /// argument, has type `ty`.
     fn found_arg_ty(&self, konst: ConstId, ty: Ty) {
+        self.used.set(true);
         if ty != Ty::ERROR && !self.arg_tys.contains_key(&konst) {
             let mut new = self.new_arg_tys.borrow_mut();
             if !new.iter().any(|&(k, _)| k == konst) {
@@ -119,6 +124,7 @@ impl<'a> ArrayLens<'a> {
     /// The value of constant `konst`, if known; one not evaluated yet is
     /// noted as missing.
     fn value(&self, konst: ConstId) -> Option<u128> {
+        self.used.set(true);
         match self.values.get(&konst) {
             Some(value) => *value,
             None => {
@@ -363,7 +369,7 @@ pub fn resolve_generic_arg(
         return Ty::ERROR;
     }
     let value = match arg {
-        TypeRef::Const(value) => value.clone(),
+        TypeRef::Const(value) => (**value).clone(),
         TypeRef::Infer if scope.signature_of.is_none() => {
             return Ty::infer(ty::InferVar::PLACEHOLDER);
         }
@@ -1135,6 +1141,9 @@ pub fn const_value(
     };
     let value = |bits: u128| Some(Ty::value(want, bits));
     let literal_overflow = |errors: &mut Vec<(TextRange, String)>| {
+        if let Some(lens) = scope.lens {
+            lens.used.set(true);
+        }
         let file = scope.function.map_or(items.modules[module].file, |id| {
             items.functions[id].loc.file
         });
@@ -1802,9 +1811,11 @@ fn written_has_pointer_binder(
         TypeRef::Path(path) => {
             // Qualification selects an associated value without binding the
             // lifetimes in its input type. Look for a written pointer there.
-            if path.qself.as_ref().is_some_and(|qself| {
-                written_has_pointer_binder(items, module, &qself.ty, seen)
-            }) {
+            if path
+                .qself
+                .as_ref()
+                .is_some_and(|qself| written_has_pointer_binder(items, module, &qself.ty, seen))
+            {
                 return true;
             }
             let qualifier = path.qself.as_ref().and_then(|qself| qself.trait_.as_ref());
@@ -1813,7 +1824,11 @@ fn written_has_pointer_binder(
                 .iter()
                 .chain(qualifier.into_iter().flat_map(|path| path.args.iter()))
                 .flatten()
-                .flat_map(|a| a.types.iter().chain(a.bindings.iter().map(|binding| &binding.ty)))
+                .flat_map(|a| {
+                    a.types
+                        .iter()
+                        .chain(a.bindings.iter().map(|binding| &binding.ty))
+                })
                 .any(|t| written_has_pointer_binder(items, module, t, seen))
             {
                 return true;
@@ -2043,7 +2058,8 @@ pub fn alias_type(
         }
     };
     fill_type_defaults(items, Def::TypeAlias(alias), &mut args, scope, errors);
-    let ty = expand_alias(items, alias, scope.lens, scope.defaults, &mut Vec::new());
+    let ty = alias_cache::expanded(items, alias, scope.lens, scope.defaults)
+        .unwrap_or_else(|| expand_alias(items, alias, scope.lens, scope.defaults, &mut Vec::new()));
     if args.contains(&Ty::ERROR) {
         return Ty::ERROR;
     }
@@ -2074,6 +2090,8 @@ pub(crate) fn expand_alias(
     if cycle {
         return Ty::ERROR;
     }
+    // Whether this expansion uses a constant's value.
+    let used = lens.map(|lens| lens.used.replace(false));
     let def = &items.type_aliases[alias];
     let generics: Vec<Symbol> = def.generics.params.iter().map(|p| p.name).collect();
     let scope = TypeScope {
@@ -2093,16 +2111,24 @@ pub(crate) fn expand_alias(
     };
     let ty = resolve_type(items, def.loc.module, &def.ty, scope, def.ty_range, errors);
     EXPANDING.with(|stack| stack.borrow_mut().pop());
+    if !lens.is_some_and(|lens| lens.used.get()) && !ty.has_error() {
+        alias_cache::insert_expanded(items, alias, lens, defaults, ty);
+    }
+    if let (Some(lens), Some(true)) = (lens, used) {
+        lens.used.set(true);
+    }
     ty
 }
 
-/// Whether expanding type alias `alias` meets `alias` again.
-pub(super) fn alias_cycle(items: &ItemTree, alias: flux_hir::TypeAliasId) -> bool {
-    let def = &items.type_aliases[alias];
-    let mut found = false;
+/// The aliases that the type alias `id` names, through no other alias.
+pub(crate) fn alias_targets(
+    items: &ItemTree,
+    id: flux_hir::TypeAliasId,
+) -> Vec<flux_hir::TypeAliasId> {
+    let def = &items.type_aliases[id];
+    let mut out = Vec::new();
     visit_paths(&def.ty, &mut |path: &Path| {
-        if !found
-            && path.qself.is_none()
+        if path.qself.is_none()
             && !(path.anchor == flux_hir::PathAnchor::Plain
                 && path
                     .segments
@@ -2111,10 +2137,17 @@ pub(super) fn alias_cycle(items: &ItemTree, alias: flux_hir::TypeAliasId) -> boo
             && let Ok(Resolved::Def(Def::TypeAlias(next))) =
                 items.resolve(def.loc.module, path, Ns::Types)
         {
-            found = reaches_alias(items, next, alias, &mut Vec::new());
+            out.push(next);
         }
     });
-    found
+    out
+}
+
+/// Whether expanding type alias `alias` meets `alias` again.
+pub(super) fn alias_cycle(items: &ItemTree, alias: flux_hir::TypeAliasId) -> bool {
+    alias_targets(items, alias)
+        .into_iter()
+        .any(|next| reaches_alias(items, next, alias))
 }
 
 /// Whether type alias `from` names `target`, through other aliases.
@@ -2122,32 +2155,18 @@ pub(super) fn reaches_alias(
     items: &ItemTree,
     from: flux_hir::TypeAliasId,
     target: flux_hir::TypeAliasId,
-    seen: &mut Vec<flux_hir::TypeAliasId>,
 ) -> bool {
-    if from == target {
-        return true;
-    }
-    if seen.contains(&from) {
-        return false;
-    }
-    seen.push(from);
-    let def = &items.type_aliases[from];
-    let mut found = false;
-    visit_paths(&def.ty, &mut |path: &Path| {
-        if !found
-            && path.qself.is_none()
-            && !(path.anchor == flux_hir::PathAnchor::Plain
-                && path
-                    .segments
-                    .first()
-                    .is_some_and(|name| def.generics.params.iter().any(|p| p.name == *name)))
-            && let Ok(Resolved::Def(Def::TypeAlias(next))) =
-                items.resolve(def.loc.module, path, Ns::Types)
-        {
-            found = reaches_alias(items, next, target, seen);
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut stack = vec![from];
+    while let Some(next) = stack.pop() {
+        if next == target {
+            return true;
         }
-    });
-    found
+        if seen.insert(next) {
+            stack.extend(alias_targets(items, next));
+        }
+    }
+    false
 }
 
 /// Calls `f` on every path in `ty`, generic arguments included.

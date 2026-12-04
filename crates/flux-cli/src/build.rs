@@ -129,6 +129,8 @@ pub(crate) struct SourceInput {
     pub dependencies: Vec<(String, usize)>,
     pub cfg: flux_hir::CrateCfg,
     pub environment: Option<std::collections::BTreeMap<String, String>>,
+    /// Cargo does not show warnings from registry and Git packages.
+    pub hide_warnings: bool,
 }
 
 impl SourceInput {
@@ -143,6 +145,7 @@ impl SourceInput {
             dependencies: Vec::new(),
             cfg: flux_hir::CrateCfg::default(),
             environment: None,
+            hide_warnings: false,
         }
     }
 }
@@ -277,6 +280,7 @@ fn load_sources(
             }
             if let Some(environment) = &source.environment {
                 db.set_crate_env(source_root, environment.clone())?;
+                db.inherit_env(crate::cargo::inherited_environment().clone());
             }
             graph.push(flux_hir::SourceCrate {
                 root: source_root,

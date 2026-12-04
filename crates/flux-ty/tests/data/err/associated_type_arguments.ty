@@ -1,0 +1,12 @@
+struct S {}
+fn take<F>(<F as Family>::Out<u8>) -> u64
+fn give<F>() -> <F as Family>::Out<u64>
+fn same<F>(<F as Family>::Out<u8>) -> <F as Family>::Out<u64>
+fn take<F>(<F as Family>::Out<u64>) -> u64
+    x@0: <F as Family>::Out<u64>
+fn give<F>() -> <F as Family>::Out<i64>
+fn same<F>(<F as Family>::Out<u8>) -> <F as Family>::Out<u64>
+    x@0: <F as Family>::Out<u8>
+fn main() -> ()
+error 313..324: method `take` has an incompatible type for trait
+error 386..397: method `give` has an incompatible type for trait

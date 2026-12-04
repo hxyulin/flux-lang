@@ -24,9 +24,17 @@ pub(super) fn mod_contents(p: &mut Parser<'_>, in_braces: bool) {
     while !p.at_end() && !(in_braces && p.at(T!['}'])) {
         item_or_macro(p, in_braces);
     }
+    p.reject_docs("expected item after doc comment");
 }
 
 pub(super) fn item_or_macro(p: &mut Parser<'_>, in_braces: bool) {
+    if p.enter() {
+        item_or_macro_inner(p, in_braces);
+        p.leave();
+    }
+}
+
+fn item_or_macro_inner(p: &mut Parser<'_>, in_braces: bool) {
     let m = p.start();
     let has_attrs = p.at(T![#]);
     attributes::outer_attrs(p);
@@ -432,7 +440,9 @@ fn impl_(p: &mut Parser<'_>, m: Marker) {
     if p.at(T![<]) && !generics::at_qualified_path(p) {
         generics::generic_param_list(p);
     }
-    if p.at(T![!]) && matches!(p.nth(1), IDENT | T![::] | T![self] | T![super] | T![crate]) {
+    if p.at(T![!])
+        && (matches!(p.nth(1), IDENT | T![self] | T![super] | T![crate]) || p.nth_at(1, T![::]))
+    {
         p.bump(T![!]);
     }
     types::type_(p);
@@ -562,6 +572,13 @@ fn use_(p: &mut Parser<'_>, m: Marker) {
 
 /// `a::b`, `a::b as c`, `a::*`, `a::{b, c::d}`, `::{a}` or `*`.
 fn use_tree(p: &mut Parser<'_>) {
+    if p.enter() {
+        use_tree_inner(p);
+        p.leave();
+    }
+}
+
+fn use_tree_inner(p: &mut Parser<'_>) {
     let m = p.start();
     match p.current() {
         T![*] => p.bump(T![*]),
@@ -615,7 +632,7 @@ fn use_tree(p: &mut Parser<'_>) {
 }
 
 fn at_use_fragment(p: &mut Parser<'_>) -> bool {
-    p.at(T!['(']) && p.input.is_type_paren(p.pos)
+    p.at(T!['(']) && p.at_fragment(TokenFlags::TYPE_PAREN)
 }
 
 fn use_tree_list(p: &mut Parser<'_>) {
@@ -633,16 +650,13 @@ fn use_tree_list(p: &mut Parser<'_>) {
 
 /// `path!(tokens);`, `path! { tokens }` or `macro_rules! name { rules }`.
 fn macro_call_item(p: &mut Parser<'_>, m: Marker) {
+    let defines = p.at_macro_rules();
     paths::use_path(p);
     if !p.expect(T![!]) {
         m.complete(p, ERROR);
         return;
     }
-    // `macro_rules! name`: the defined macro's name sits between `!` and
-    // the body.
-    if p.at(IDENT) {
-        name(p);
-    }
+    expressions::opt_macro_name(p, defines);
     match p.current() {
         T!['{'] => attributes::token_tree(p),
         T!['('] | T!['['] => {

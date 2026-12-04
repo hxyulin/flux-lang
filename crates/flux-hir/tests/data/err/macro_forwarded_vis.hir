@@ -1,8 +1,8 @@
-fn forwarded() -> i32 {
+fn forwarded() -> i32 /* items */ {
     <missing>
 }
 
-fn direct() -> i32 {
+fn direct() -> i32 /* items */ {
     <missing>
 }
 

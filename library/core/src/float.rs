@@ -172,6 +172,8 @@ float_impl!(f32,u32,0x80000000u32,0x7f800000u32,0x007fffffu32,0x7f7fffffu32,0x00
 float_impl!(f64,u64,0x8000000000000000u64,0x7ff0000000000000u64,0x000fffffffffffffu64,0x7fefffffffffffffu64,0x0010000000000000u64,0x3cb0000000000000u64);
 
 mod decimal;
+mod grisu;
+mod lemire;
 use self::decimal::DecimalSeq;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FloatErrorKind { Empty, Invalid }
@@ -200,7 +202,11 @@ fn parse_bits(text: &str, single: bool) -> Result<u64, ParseFloatError> {
     let inf=if single { 0x7f800000u64 } else { 0x7ff0000000000000u64 };
     if special(rest,b"inf") || special(rest,b"infinity") { return Ok(sign|inf); }
     if special(rest,b"nan") { return Ok(sign|inf|if single { 1u64<<22 } else { 1u64<<51 }); }
-    let mut d=DecimalSeq::default();
+    let number=&bytes[i..];
+    // The first 19 significant digits, and whether one after them is not 0.
+    let mut mantissa=0u64;
+    let mut significant=0u32;
+    let mut truncated=false;
     let mut digits=0usize;
     let mut before=0usize;
     let mut leading=0usize;
@@ -211,9 +217,9 @@ fn parse_bits(text: &str, single: bool) -> Result<u64, ParseFloatError> {
         if c<b'0' || c>b'9' { break; }
         digits+=1;
         if !dot { before+=1; }
-        if c==b'0' && d.num_digits==0 { leading+=1; }
-        else if d.num_digits<DecimalSeq::MAX_DIGITS { d.digits[d.num_digits]=c-b'0'; d.num_digits+=1; }
-        else if c!=b'0' { d.truncated=true; }
+        if c==b'0' && significant==0 { leading+=1; }
+        else if significant<19 { mantissa=mantissa*10+(c-b'0') as u64; significant+=1; }
+        else if c!=b'0' { truncated=true; }
         i+=1;
     }
     if digits==0 { return Err(invalid); }
@@ -230,10 +236,28 @@ fn parse_bits(text: &str, single: bool) -> Result<u64, ParseFloatError> {
         if exp_negative { exponent=-exponent; }
     }
     if i!=bytes.len() { return Err(invalid); }
-    let point=before as i128-leading as i128+exponent as i128;
-    d.decimal_point=point.max(-10000).min(10000) as i32;
+    let point=(before as i128-leading as i128+exponent as i128).max(-10000).min(10000);
+    let power=point as i64-significant as i64;
+    // With digits left out, the number is between two mantissas.
+    if let Some(bits)=lemire::to_bits(power,mantissa,single)
+        && (!truncated || lemire::to_bits(power,mantissa+1,single)==Some(bits)) {
+        return Ok(sign|bits);
+    }
+    Ok(sign|decimal::to_bits(decimal_digits(number,point as i32),single))
+}
+/// The digits that `number` starts with, without its leading zeros.
+fn decimal_digits(number: &[u8], point: i32) -> DecimalSeq {
+    let mut d=DecimalSeq::default();
+    for &c in number {
+        if c==b'.' { continue; }
+        if c<b'0' || c>b'9' { break; }
+        if c==b'0' && d.num_digits==0 { continue; }
+        if d.num_digits<DecimalSeq::MAX_DIGITS { d.digits[d.num_digits]=c-b'0'; d.num_digits+=1; }
+        else if c!=b'0' { d.truncated=true; }
+    }
+    d.decimal_point=point;
     d.trim();
-    Ok(sign|decimal::to_bits(d,single))
+    d
 }
 impl crate::str::FromStr for f32 {
     type Err=ParseFloatError;

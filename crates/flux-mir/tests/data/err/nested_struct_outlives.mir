@@ -1,0 +1,23 @@
+fn escape<'b>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<A0<&u8>>; // _v
+    let _3: Option<A0<&u8>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+error 1112..1114: lifetime may not live long enough

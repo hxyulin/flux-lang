@@ -58,6 +58,27 @@ impl<'t> NameRef<'t> {
     }
 }
 
+impl<'t> PathSegment<'t> {
+    /// The `::` a path starts with: `::a`.
+    pub fn leading_colons(self) -> Option<SyntaxToken<'t>> {
+        self.colons().find(|&colons| self.is_before_name(colons))
+    }
+
+    /// The `::` before generic arguments: `a::<T>`.
+    pub fn turbofish_colons(self) -> Option<SyntaxToken<'t>> {
+        self.colons().find(|&colons| !self.is_before_name(colons))
+    }
+
+    fn colons(self) -> impl Iterator<Item = SyntaxToken<'t>> {
+        support::direct_tokens(self.syntax).filter(|token| token.kind() == T![::])
+    }
+
+    fn is_before_name(self, token: SyntaxToken<'t>) -> bool {
+        self.name_ref()
+            .is_some_and(|name| token.raw_range().start() < name.syntax().raw_range().start())
+    }
+}
+
 fn unraw(text: &str) -> &str {
     text.strip_prefix("r#").unwrap_or(text)
 }

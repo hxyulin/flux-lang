@@ -11,29 +11,31 @@ struct CountingSystem;
 
 // SAFETY: every operation retains the original layout and delegates to System.
 unsafe impl GlobalAlloc for CountingSystem {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    unsafe fn alloc(&self, requested: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Relaxed);
-        unsafe { System.alloc(layout) }
+        unsafe { System.alloc(requested) }
     }
 
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+    unsafe fn alloc_zeroed(&self, requested: Layout) -> *mut u8 {
         ZEROED.fetch_add(1, Relaxed);
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { System.alloc_zeroed(requested) }
     }
 
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+    unsafe fn dealloc(&self, pointer: *mut u8, requested: Layout) {
         DEALLOCATIONS.fetch_add(1, Relaxed);
-        unsafe { System.dealloc(pointer, layout) };
+        unsafe { System.dealloc(pointer, requested) };
     }
 
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    unsafe fn realloc(&self, pointer: *mut u8, requested: Layout, size: usize) -> *mut u8 {
         RESIZES.fetch_add(1, Relaxed);
-        unsafe { System.realloc(pointer, layout, size) }
+        unsafe { System.realloc(pointer, requested, size) }
     }
 }
 
+// Named as a local of a typical allocation function.
+#[allow(non_upper_case_globals)]
 #[select_allocator]
-static ALLOCATOR: CountingSystem = CountingSystem;
+static layout: CountingSystem = CountingSystem;
 
 fn main() {
     let before = [

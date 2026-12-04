@@ -1,0 +1,260 @@
+fn a2<'a>(_1: &mut &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: &&u8;
+
+    bb0: {
+        _2 = &(*_1);
+        _0 = copy _2 as *const &u8;
+        return;
+    }
+}
+
+fn a3<'a>(_1: &&u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: &&u8;
+
+    bb0: {
+        _2 = copy _1;
+        _0 = copy _2 as *const &u8;
+        return;
+    }
+}
+
+fn a6<'a>(_1: &mut &u8) -> *mut &u8 {
+    let mut _0: *mut &u8;
+    let _2: *mut &u8;
+    let _3: *mut &u8;
+    let _4: *mut &u8;
+    let _5: &mut &u8;
+    let _6: *mut &u8;
+    let _7: *mut &u8;
+
+    bb0: {
+        _5 = &mut (*_1);
+        _4 = move _5 as *mut &u8;
+        _3 = copy _4;
+        _2 = copy _3 as *mut &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn a7<'a>(_1: *mut &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *mut &u8;
+
+    bb0: {
+        _2 = copy _1;
+        _0 = copy _2 as *const &u8;
+        return;
+    }
+}
+
+fn a9<'a>(_1: *mut &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *const &u8;
+    let _3: *mut &u8;
+    let _4: *const &u8;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = copy _3 as *const &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn b1<'a>(_1: *const &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *const &u8;
+    let _3: *const &u8;
+    let _4: *const &u8;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = copy _3 as *const &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn b3<'a>(_1: *const &u8) -> *mut &u8 {
+    let mut _0: *mut &u8;
+    let _2: *mut &u8;
+    let _3: *const &u8;
+    let _4: *mut &u8;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = copy _3 as *mut &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn b4<'a>(_1: *const &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *const &u8;
+
+    bb0: {
+        _2 = copy _1;
+        _0 = cast::<&u8, &u8>(copy _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn b5<'a>(_1: *const &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *const &u8;
+    let _3: *const u8;
+    let _4: *const &u8;
+    let _5: *const &u8;
+
+    bb0: {
+        _4 = copy _1;
+        _3 = copy _4 as *const u8;
+        _2 = copy _3 as *const &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn b8<'a>(_1: &mut [&u8; 3]) -> *const [&u8] {
+    let mut _0: *const [&u8];
+    let _2: &[&u8; 3];
+    let _3: *const [&u8; 3];
+
+    bb0: {
+        _2 = &(*_1);
+        _3 = copy _2 as *const [&u8; 3];
+        _0 = copy _3 as *const [&u8] (unsize);
+        return;
+    }
+}
+
+fn c4<'a>(_1: &mut &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *mut &u8;
+    let _3: *mut &u8;
+    let _4: &mut &u8;
+    let _5: *mut &u8;
+
+    bb0: {
+        _4 = &mut (*_1);
+        _3 = move _4 as *mut &u8;
+        _2 = copy _3;
+        _0 = copy _2 as *const &u8;
+        return;
+    }
+}
+
+fn c8<'a>(_1: *mut [&u8; 2]) -> *mut &u8 {
+    let mut _0: *mut &u8;
+    let _2: *mut &u8;
+    let _3: *mut [&u8; 2];
+    let _4: *mut &u8;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = copy _3 as *mut &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn c9<'a>(_1: &mut [&u8; 2]) -> *mut &u8 {
+    let mut _0: *mut &u8;
+    let _2: *mut &u8;
+    let _3: &mut [&u8; 2];
+    let _4: *mut &u8;
+
+    bb0: {
+        _3 = &mut (*_1);
+        _2 = move _3 as *mut &u8;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn d3<'a>(_1: NonNull<&u8>) -> NonNull<&u8> {
+    let mut _0: NonNull<&u8>;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn d4<'a>(_1: &mut &u8) -> NonNull<&u8> {
+    let mut _0: NonNull<&u8>;
+    let _2: &mut &u8;
+
+    bb0: {
+        _2 = &two_phase (*_1);
+        _0 = into::<&mut &u8, NonNull<&u8>>(move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn d5<'a>(_1: &mut &u8) -> NonNull<&u8> {
+    let mut _0: NonNull<&u8>;
+    let _2: &mut &u8;
+
+    bb0: {
+        _2 = move _1;
+        _0 = from::<NonNull<&u8>, &mut &u8>(move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn d7<'a>(_1: &u8) -> *const &u8 {
+    let mut _0: *const &u8;
+    let _2: *const &u8; // q
+    let _3: &&u8;
+    let _4: *const &u8;
+    let _5: *const &u8;
+    let _6: *const &u8;
+
+    bb0: {
+        _3 = &_1;
+        _2 = copy _3 as *const &u8;
+        _5 = copy _2;
+        _4 = copy _5 as *const &u8;
+        _0 = copy _4;
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn d9<'a>(_1: *mut &u8) -> *mut Cell<&u8> {
+    let mut _0: *mut Cell<&u8>;
+    let _2: *mut Cell<&u8>;
+    let _3: *mut &u8;
+    let _4: *mut Cell<&u8>;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = copy _3 as *mut Cell<&u8>;
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+

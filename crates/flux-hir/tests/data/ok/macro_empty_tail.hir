@@ -1,14 +1,14 @@
-fn chosen() -> u32 {
+fn chosen() -> u32 /* items */ {
     42u32
 }
 
-fn block() -> u32 {
+fn block() -> u32 /* items */ {
     {
         42u32
     }
 }
 
-fn conditional(flag@0: bool) -> u32 {
+fn conditional(flag@0: bool) -> u32 /* items */ {
     if flag@0 {
         42
     } else {
@@ -16,7 +16,7 @@ fn conditional(flag@0: bool) -> u32 {
     }
 }
 
-fn ordered(log@0: &mut Vec<u32>) -> u32 {
+fn ordered(log@0: &mut Vec<u32>) -> u32 /* items */ {
     {
         log@0.push(1);
     }
@@ -27,7 +27,7 @@ fn ordered(log@0: &mut Vec<u32>) -> u32 {
     (value@1 + 2)
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     let mut log@0 = <Vec>::new();
     {
         match ((&chosen()), (&42)) {

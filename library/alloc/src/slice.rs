@@ -4,10 +4,39 @@
 use crate::string::String;
 use crate::vec::Vec;
 use core::borrow::Borrow;
+use core::cmp::Ordering;
 
 pub use core::slice::*;
 
+/// Sorts `v` stably, through a buffer for half of its elements.
+fn stable_sort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
+    let mut buffer = Vec::new();
+    if v.len() > 20 {
+        buffer.reserve_exact(v.len() / 2);
+    }
+    core::slice::__stable_sort(v, buffer.spare_capacity_mut(), is_less);
+}
+
 impl<T> [T] {
+    /// Sorts the slice, keeping equal elements in order.
+    pub fn sort(&mut self)
+    where
+        T: Ord,
+    {
+        stable_sort(self, &mut |a: &T, b: &T| a.lt(b));
+    }
+
+    /// Sorts the slice by `compare`, keeping equal elements in order.
+    pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut compare: F) {
+        stable_sort(self, &mut |a: &T, b: &T| compare(a, b) == Ordering::Less);
+    }
+
+    /// Sorts the slice by the keys `f` gives, keeping equal elements in
+    /// order.
+    pub fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
+        stable_sort(self, &mut |a: &T, b: &T| f(a).lt(&f(b)));
+    }
+
     /// Sorts stably while evaluating each element's key at most once.
     pub fn sort_by_cached_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
         let mut indices = Vec::with_capacity(self.len());
@@ -41,7 +70,7 @@ impl<T> [T] {
     where
         T: Copy,
     {
-        let mut v = Vec::with_capacity(self.len() * n);
+        let mut v = Vec::with_capacity(self.len().checked_mul(n).expect("capacity overflow"));
         for _ in 0..n {
             v.extend_from_slice(self);
         }

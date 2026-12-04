@@ -159,6 +159,8 @@ pub struct SyntaxTree {
     /// For a macro expansion, where its tokens and nodes came from.
     spans: Option<Box<Spans>>,
     cfg: Option<Arc<CfgOptions>>,
+    /// For a macro expansion, the call in the source that led to it.
+    outermost_call: Option<TextRange>,
     parents: Parents,
 }
 
@@ -300,6 +302,7 @@ impl SyntaxTree {
             nodes,
             spans: None,
             cfg: None,
+            outermost_call: None,
             parents: Parents::default(),
         }
     }
@@ -310,6 +313,15 @@ impl SyntaxTree {
 
     pub(crate) fn set_cfg_options(&mut self, cfg: Option<Arc<CfgOptions>>) {
         self.cfg = cfg;
+    }
+
+    /// For a macro expansion, the call in the source that led to it.
+    pub fn outermost_call(&self) -> Option<TextRange> {
+        self.outermost_call
+    }
+
+    pub(crate) fn set_outermost_call(&mut self, call: Option<TextRange>) {
+        self.outermost_call = call;
     }
 
     pub(crate) fn set_remapped_tokens(&mut self, tokens: Vec<(u32, SyntaxKind)>) {

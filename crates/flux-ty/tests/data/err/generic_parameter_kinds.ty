@@ -1,0 +1,14 @@
+struct S {}
+fn constant<const N: usize>(&Self) -> usize
+fn ty<T>(&Self) -> usize
+fn wide<const N: u64>(&Self) -> ()
+fn constant<T>(&S) -> usize
+    self@0: &S
+fn ty<const N: usize>(&S) -> usize
+    self@0: &S
+fn wide<const N: u8>(&S) -> ()
+    self@0: &S
+fn main() -> ()
+error 243..244: method `constant` has an incompatible generic parameter for trait `Tr`
+error 297..298: method `ty` has an incompatible generic parameter for trait `Tr`
+error 360..361: method `wide` has an incompatible generic parameter for trait `Tr`

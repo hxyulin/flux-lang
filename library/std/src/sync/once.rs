@@ -1,10 +1,10 @@
 //! One-time initialization and blocking waiters.
-use super::{OnceLock, native::Native};
+use super::futex;
 use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
-use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::Ordering::{AcqRel, Acquire};
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 
 pub struct Once {
     state: Initialization,
@@ -73,28 +73,25 @@ impl fmt::Debug for OnceState {
 #[deprecated(note = "the `Once::new()` function is now preferred")]
 pub const ONCE_INIT: Once = Once::new();
 
-const EMPTY: usize = 0;
-const RUNNING: usize = 1;
-const COMPLETE: usize = 2;
-const POISONED: usize = 3;
-const PHASE_MASK: usize = 3;
-const WAITING: usize = 4;
-
-// Most cells never have a blocking waiter. Share one condition variable so
-// they need no extra storage and uncontended initialization doesn't allocate.
-static WAITERS: OnceLock<Native> = OnceLock::new();
+const EMPTY: u32 = 0;
+const RUNNING: u32 = 1;
+const COMPLETE: u32 = 2;
+const POISONED: u32 = 3;
+const PHASE_MASK: u32 = 3;
+/// Whether threads may be asleep, waiting for another phase.
+const WAITING: u32 = 4;
 
 pub(super) struct Initialization {
-    state: AtomicUsize,
+    state: AtomicU32,
 }
 
 impl Initialization {
     pub(super) const fn new() -> Self {
-        Self { state: AtomicUsize::new(EMPTY) }
+        Self { state: AtomicU32::new(EMPTY) }
     }
 
     pub(super) const fn completed() -> Self {
-        Self { state: AtomicUsize::new(COMPLETE) }
+        Self { state: AtomicU32::new(COMPLETE) }
     }
 
     pub(super) fn is_completed(&self) -> bool {
@@ -112,7 +109,12 @@ impl Initialization {
             match phase {
                 COMPLETE => return,
                 POISONED if !ignore_poison => poisoned(),
-                RUNNING => core::hint::spin_loop(),
+                RUNNING => {
+                    let state = futex::spin(&self.state, |state| state == RUNNING);
+                    if state & PHASE_MASK == RUNNING {
+                        self.sleep(state);
+                    }
+                }
                 _ => {
                     let running = RUNNING | (state & WAITING);
                     if self.state.compare_exchange(state, running, Acquire, Acquire).is_ok() {
@@ -127,24 +129,24 @@ impl Initialization {
     }
 
     pub(super) fn wait(&self, ignore_poison: bool) {
-        if self.is_completed() {
-            return;
-        }
-        let pool = WAITERS.get_or_init(Native::new);
-        let mut locked = pool.lock();
         loop {
-            // Publish registration while holding the same mutex the notifier
-            // takes. The old state also covers a publication before registration.
-            match self.state.fetch_or(WAITING, AcqRel) & PHASE_MASK {
+            let state = self.state.load(Acquire);
+            match state & PHASE_MASK {
                 COMPLETE => return,
-                POISONED if !ignore_poison => {
-                    drop(locked);
-                    poisoned();
-                }
-                _ => {
-                    locked.wait(None);
-                }
+                POISONED if !ignore_poison => poisoned(),
+                _ => self.sleep(state),
             }
+        }
+    }
+
+    /// Sleeps until an initializer ends, unless `state` is out of date. May
+    /// return early.
+    fn sleep(&self, state: u32) {
+        let waiting = state | WAITING;
+        if state == waiting
+            || self.state.compare_exchange(state, waiting, Relaxed, Relaxed).is_ok()
+        {
+            futex::wait(&self.state, waiting);
         }
     }
 }
@@ -155,15 +157,15 @@ fn poisoned() -> ! {
 
 struct Publish<'a> {
     once: &'a Initialization,
-    phase: usize,
+    phase: u32,
 }
 
 impl Drop for Publish<'_> {
     fn drop(&mut self) {
+        // Another thread may free the cell once it is initialized.
+        let futex: *const AtomicU32 = &self.once.state;
         if self.once.state.swap(self.phase, AcqRel) & WAITING != 0 {
-            let pool = WAITERS.get().unwrap();
-            let _locked = pool.lock();
-            pool.notify_all();
+            futex::wake_all(futex);
         }
     }
 }

@@ -16,7 +16,12 @@ fn not_the_pointee() -> ()
     x@2: &i32
 fn function_item() -> ()
 fn main() -> ()
+fn pair<T>() -> (T, T)
+fn second(&(u8, u64)) -> u64
+    p@0: &(u8, u64)
+fn unresolved_pointee() -> ()
 error 227..228: mismatched types: expected `&mut F`, found `&&mut F`
 error 318..320: mismatched types: expected `&[i32]`, found `&&[{integer}; 3]`
 error 421..423: mismatched types: expected `&i32`, found `&&F`
 error 508..511: can't pass a function item to a variadic function
+error 753..761: mismatched types: expected `&(u8, u64)`, found `&&(_, _)`

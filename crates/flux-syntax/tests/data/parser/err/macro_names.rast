@@ -1,0 +1,87 @@
+SOURCE_FILE@0..99
+  MACRO_CALL@0..11
+    PATH@0..3
+      PATH_SEGMENT@0..3
+        NAME_REF@0..3
+          IDENT@0..3 "foo"
+    BANG@3..4 "!"
+    WHITESPACE@4..5 " "
+    NAME@5..8
+      IDENT@5..8 "bar"
+    WHITESPACE@8..9 " "
+    TOKEN_TREE@9..11
+      L_CURLY@9..10 "{"
+      R_CURLY@10..11 "}"
+  WHITESPACE@11..13 "\n\n"
+  FN@13..98
+    FN_KW@13..15 "fn"
+    WHITESPACE@15..16 " "
+    NAME@16..17
+      IDENT@16..17 "f"
+    PARAM_LIST@17..19
+      L_PAREN@17..18 "("
+      R_PAREN@18..19 ")"
+    WHITESPACE@19..20 " "
+    BLOCK_EXPR@20..98
+      L_CURLY@20..21 "{"
+      WHITESPACE@21..26 "\n    "
+      EXPR_STMT@26..37
+        MACRO_EXPR@26..37
+          PATH@26..29
+            PATH_SEGMENT@26..29
+              NAME_REF@26..29
+                IDENT@26..29 "foo"
+          BANG@29..30 "!"
+          WHITESPACE@30..31 " "
+          NAME@31..34
+            IDENT@31..34 "bar"
+          WHITESPACE@34..35 " "
+          TOKEN_TREE@35..37
+            L_CURLY@35..36 "{"
+            R_CURLY@36..37 "}"
+      WHITESPACE@37..42 "\n    "
+      EXPR_STMT@42..63
+        MACRO_EXPR@42..63
+          PATH@42..55
+            PATH_SEGMENT@42..55
+              NAME_REF@42..55
+                IDENT@42..55 "r#macro_rules"
+          BANG@55..56 "!"
+          WHITESPACE@56..57 " "
+          NAME@57..60
+            IDENT@57..60 "bar"
+          WHITESPACE@60..61 " "
+          TOKEN_TREE@61..63
+            L_CURLY@61..62 "{"
+            R_CURLY@62..63 "}"
+      WHITESPACE@63..68 "\n    "
+      LET_STMT@68..96
+        LET_KW@68..71 "let"
+        WHITESPACE@71..72 " "
+        IDENT_PAT@72..73
+          NAME@72..73
+            IDENT@72..73 "x"
+        WHITESPACE@73..74 " "
+        EQ@74..75 "="
+        WHITESPACE@75..76 " "
+        MACRO_EXPR@76..95
+          PATH@76..87
+            PATH_SEGMENT@76..87
+              NAME_REF@76..87
+                IDENT@76..87 "macro_rules"
+          BANG@87..88 "!"
+          WHITESPACE@88..89 " "
+          NAME@89..92
+            IDENT@89..92 "bar"
+          WHITESPACE@92..93 " "
+          TOKEN_TREE@93..95
+            L_CURLY@93..94 "{"
+            R_CURLY@94..95 "}"
+        SEMICOLON@95..96 ";"
+      WHITESPACE@96..97 "\n"
+      R_CURLY@97..98 "}"
+  WHITESPACE@98..99 "\n"
+error 4..4: expected `(`, `[` or `{`
+error 30..30: expected `(`, `[` or `{`
+error 56..56: expected `(`, `[` or `{`
+error 88..88: expected `(`, `[` or `{`

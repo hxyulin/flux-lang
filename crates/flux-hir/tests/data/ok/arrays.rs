@@ -16,6 +16,26 @@ fn total(values: &[i32], counts: &mut [u8]) -> i32 {
     values[0] + values[values.len() - 1]
 }
 
+trait Bytes<'a, T> {
+    const N: usize;
+    fn bytes(&self) -> [u8; 2];
+}
+
+// The parameters are the trait's arguments, not in `Self`.
+impl<'a, T> Bytes<'a, T> for &'static str {
+    const N: usize = 2;
+    fn bytes(&self) -> [u8; Self::N] {
+        [0; 2]
+    }
+}
+
+impl<'a, T> Bytes<'a, T> for fn(&u8) -> &u8 {
+    const N: usize = 1 + 1;
+    fn bytes(&self) -> [u8; Self::N] {
+        [0; Self::N]
+    }
+}
+
 fn main() {
     let a = [1, 2, 3];
     let b = [0u8; N];

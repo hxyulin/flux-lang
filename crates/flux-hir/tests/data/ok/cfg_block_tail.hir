@@ -17,7 +17,7 @@ fn forms(x@0: u32) -> u32 {
 }
 
 fn nested(x@0: u32) -> u32 {
-    {
+    /* items */ {
         match x@0 {
             0 => 12,
             _ => return 13,
@@ -26,7 +26,7 @@ fn nested(x@0: u32) -> u32 {
 }
 
 fn explicit_semicolon() -> () {
-    {
+    /* items */ {
         {
             _print(Arguments::new_const((&["semicolon\n"])));
         };
@@ -35,26 +35,26 @@ fn explicit_semicolon() -> () {
 
 fn empty() -> () {}
 
-fn item_barrier() -> () {
-    {
+fn item_barrier() -> () /* items */ {
+    /* items */ {
         {
             _print(Arguments::new_const((&["item\n"])));
         };
     }
 }
 
-fn expanded(value@0: u32) -> Option<u32> {
+fn expanded(value@0: u32) -> Option<u32> /* items */ {
     {
         let value@1 = value@0;
         Option::Some(value@1)
     }
 }
 
-fn macro_predecessor() -> u32 {
+fn macro_predecessor() -> u32 /* items */ {
     14
 }
 
-fn <Trace as Drop>::drop(self@0: &mut Self) -> () {
+fn <Trace as Drop>::drop(self@0: &mut Self) -> () /* items */ {
     {
         _print(Arguments::new_v1((&["drop ", "\n"]), (&match ((&self@0.0),) {
             args@1 => [Argument::new_display(args@1.0)],
@@ -70,7 +70,7 @@ fn drops() -> Trace {
     }
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     {
         _print(Arguments::new_v1((&["", " ", " ", " ", " ", "\n"]), (&match ((&choose()), (&forms(0)), (&forms(1)), (&nested(0)), (&nested(1))) {
             args@0 => [Argument::new_display(args@0.0), Argument::new_display(args@0.1), Argument::new_display(args@0.2), Argument::new_display(args@0.3), Argument::new_display(args@0.4)],

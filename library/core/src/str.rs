@@ -15,7 +15,11 @@ use crate::ops::{Bound, FnMut, Index, IndexMut, Range, RangeFrom, RangeFull, Ran
 use crate::option::Option::{self, None, Some};
 use crate::panicking::panic;
 use crate::result::Result::{self, Err, Ok};
-use crate::slice::SliceIndex;
+use crate::slice::{bytes, SliceIndex};
+
+mod search;
+#[doc(hidden)]
+pub use self::search::State as SearchState;
 
 /// The `str` the bytes are, if they are UTF-8.
 pub const fn from_utf8(v: &[u8]) -> Result<&str, Utf8Error> {
@@ -260,31 +264,13 @@ const fn decode_at(v: &[u8], at: usize) -> (char, usize) {
     (unsafe { char::from_u32_unchecked(code) }, width)
 }
 
-/// Whether `haystack` has `needle` at `at`.
-const fn bytes_at(haystack: &[u8], at: usize, needle: &[u8]) -> bool {
-    if at > haystack.len() || haystack.len() - at < needle.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < needle.len() {
-        if haystack[at + i] != needle[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Where `needle` first occurs in `haystack`.
-const fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let mut at = 0;
-    while at + needle.len() <= haystack.len() {
-        if bytes_at(haystack, at, needle) {
-            return Some(at);
-        }
-        at += 1;
-    }
-    None
+/// Whether the `needle.len()` bytes of `haystack` from `at` on are
+/// `needle`'s, if there are as many.
+fn bytes_at(haystack: &[u8], at: usize, needle: &[u8]) -> bool {
+    at <= haystack.len()
+        && haystack.len() - at >= needle.len()
+        // SAFETY: both have as many bytes as `needle`.
+        && unsafe { bytes::equal(haystack.as_ptr().add(at), needle.as_ptr(), needle.len()) }
 }
 
 /// `c`'s UTF-8 bytes, in the first `c.len_utf8()` of the array.
@@ -328,53 +314,15 @@ pub trait Pattern: Sized {
     fn prefix_len(&mut self, haystack: &str) -> Option<usize>;
     /// How long the match `haystack` ends with is, if it ends with one.
     fn suffix_len(&mut self, haystack: &str) -> Option<usize>;
+    /// Prints what rustc's `Searcher` for the pattern prints.
+    #[doc(hidden)]
+    fn fmt_searcher(&self, state: &SearchState<'_>, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result;
 }
 
 /// A pattern of single characters, whose matches are the same searched
 /// for from either end: rustc's `DoubleEndedSearcher`, which
 /// `trim_matches` and the back ends of `split` and `matches` need.
 pub trait CharPattern: Pattern {}
-
-/// The first match of `needle` within `haystack[lo..hi]`.
-fn str_next_match(haystack: &str, needle: &str, lo: usize, hi: usize) -> Option<(usize, usize)> {
-    let n = needle.len();
-    if lo > hi || hi - lo < n {
-        return None;
-    }
-    let (h, m) = (haystack.as_bytes(), needle.as_bytes());
-    let mut at = lo;
-    while at + n <= hi {
-        if bytes_at(h, at, m) {
-            return Some((at, at + n));
-        }
-        at += 1;
-    }
-    None
-}
-
-/// The last match of `needle` within `haystack[lo..hi]`.
-fn str_next_match_back(
-    haystack: &str,
-    needle: &str,
-    lo: usize,
-    hi: usize,
-) -> Option<(usize, usize)> {
-    let n = needle.len();
-    if lo > hi || hi - lo < n {
-        return None;
-    }
-    let (h, m) = (haystack.as_bytes(), needle.as_bytes());
-    let mut at = hi - n;
-    loop {
-        if bytes_at(h, at, m) {
-            return Some((at, at + n));
-        }
-        if at == lo {
-            return None;
-        }
-        at -= 1;
-    }
-}
 
 /// The character that ends at `v[end]` (exclusive), valid UTF-8, and
 /// where it starts.
@@ -388,7 +336,7 @@ fn decode_before(v: &[u8], end: usize) -> (char, usize) {
 
 impl Pattern for &str {
     fn next_match_in(&mut self, haystack: &str, lo: usize, hi: usize) -> Option<(usize, usize)> {
-        str_next_match(haystack, self, lo, hi)
+        search::find(haystack, self, lo, hi)
     }
 
     fn next_match_back_in(
@@ -397,7 +345,7 @@ impl Pattern for &str {
         lo: usize,
         hi: usize,
     ) -> Option<(usize, usize)> {
-        str_next_match_back(haystack, self, lo, hi)
+        search::rfind(haystack, self, lo, hi)
     }
 
     fn prefix_len(&mut self, haystack: &str) -> Option<usize> {
@@ -412,11 +360,15 @@ impl Pattern for &str {
             None
         }
     }
+
+    fn fmt_searcher(&self, state: &SearchState<'_>, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        state.fmt_str(self, f)
+    }
 }
 
 impl Pattern for &&str {
     fn next_match_in(&mut self, haystack: &str, lo: usize, hi: usize) -> Option<(usize, usize)> {
-        str_next_match(haystack, *self, lo, hi)
+        search::find(haystack, *self, lo, hi)
     }
 
     fn next_match_back_in(
@@ -425,7 +377,7 @@ impl Pattern for &&str {
         lo: usize,
         hi: usize,
     ) -> Option<(usize, usize)> {
-        str_next_match_back(haystack, *self, lo, hi)
+        search::rfind(haystack, *self, lo, hi)
     }
 
     fn prefix_len(&mut self, haystack: &str) -> Option<usize> {
@@ -437,13 +389,17 @@ impl Pattern for &&str {
         let mut s: &str = *self;
         s.suffix_len(haystack)
     }
+
+    fn fmt_searcher(&self, state: &SearchState<'_>, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        state.fmt_str(self, f)
+    }
 }
 
 impl Pattern for char {
     fn next_match_in(&mut self, haystack: &str, lo: usize, hi: usize) -> Option<(usize, usize)> {
         let bytes = encode_utf8(*self);
         let needle = unsafe { from_utf8_unchecked(&bytes[..self.len_utf8()]) };
-        str_next_match(haystack, needle, lo, hi)
+        search::find(haystack, needle, lo, hi)
     }
 
     fn next_match_back_in(
@@ -454,7 +410,7 @@ impl Pattern for char {
     ) -> Option<(usize, usize)> {
         let bytes = encode_utf8(*self);
         let needle = unsafe { from_utf8_unchecked(&bytes[..self.len_utf8()]) };
-        str_next_match_back(haystack, needle, lo, hi)
+        search::rfind(haystack, needle, lo, hi)
     }
 
     fn prefix_len(&mut self, haystack: &str) -> Option<usize> {
@@ -469,6 +425,10 @@ impl Pattern for char {
             Some(c) if c == *self => Some(c.len_utf8()),
             _ => None,
         }
+    }
+
+    fn fmt_searcher(&self, state: &SearchState<'_>, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        state.fmt_char(*self, f)
     }
 }
 
@@ -580,6 +540,10 @@ impl<F: FnMut(char) -> bool> Pattern for F {
     fn suffix_len(&mut self, haystack: &str) -> Option<usize> {
         char_eq_suffix(self, haystack)
     }
+
+    fn fmt_searcher(&self, state: &SearchState<'_>, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        state.fmt_predicate(f)
+    }
 }
 
 impl<F: FnMut(char) -> bool> CharPattern for F {}
@@ -604,6 +568,10 @@ impl<const N: usize> Pattern for [char; N] {
 
     fn suffix_len(&mut self, haystack: &str) -> Option<usize> {
         char_eq_suffix(&mut CharSet { set: self }, haystack)
+    }
+
+    fn fmt_searcher(&self, state: &SearchState<'_>, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        state.fmt_set("CharArraySearcher", self, f)
     }
 }
 
@@ -630,6 +598,10 @@ impl<const N: usize> Pattern for &[char; N] {
     fn suffix_len(&mut self, haystack: &str) -> Option<usize> {
         char_eq_suffix(&mut CharSet { set: *self }, haystack)
     }
+
+    fn fmt_searcher(&self, state: &SearchState<'_>, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        state.fmt_set("CharArrayRefSearcher", *self, f)
+    }
 }
 
 impl<const N: usize> CharPattern for &[char; N] {}
@@ -654,6 +626,10 @@ impl Pattern for &[char] {
 
     fn suffix_len(&mut self, haystack: &str) -> Option<usize> {
         char_eq_suffix(&mut CharSet { set: *self }, haystack)
+    }
+
+    fn fmt_searcher(&self, state: &SearchState<'_>, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        state.fmt_set("CharSliceSearcher", *self, f)
     }
 }
 
@@ -1562,7 +1538,10 @@ impl<'a, P: Pattern> Searcher<'a, P> {
         if self.done {
             return None;
         }
-        let (a, b) = self.pat.next_match_in(self.haystack, self.front, self.back)?;
+        let Some((a, b)) = self.pat.next_match_in(self.haystack, self.front, self.back) else {
+            self.front = self.back;
+            return None;
+        };
         if a != b {
             self.front = b;
         } else if b < self.back {
@@ -1578,7 +1557,10 @@ impl<'a, P: Pattern> Searcher<'a, P> {
         if self.done {
             return None;
         }
-        let (a, b) = self.pat.next_match_back_in(self.haystack, self.front, self.back)?;
+        let Some((a, b)) = self.pat.next_match_back_in(self.haystack, self.front, self.back) else {
+            self.back = self.front;
+            return None;
+        };
         if a != b {
             self.back = a;
         } else if a > self.front {
@@ -1599,6 +1581,14 @@ impl<'a, P: Clone> Clone for Searcher<'a, P> {
             back: self.back,
             done: self.done,
         }
+    }
+}
+
+impl<P: Pattern> crate::fmt::Debug for Searcher<'_, P> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        let state =
+            SearchState { haystack: self.haystack, rest: self.front..self.back, done: self.done };
+        self.pat.fmt_searcher(&state, f)
     }
 }
 
@@ -1731,6 +1721,70 @@ impl<'a, P: Clone> Clone for SplitInternal<'a, P> {
             allow_trailing_empty: self.allow_trailing_empty,
             finished: self.finished,
         }
+    }
+}
+
+impl<P: Pattern> crate::fmt::Debug for SplitInternal<'_, P> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("SplitInternal")
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .field("matcher", &self.searcher)
+            .field("allow_trailing_empty", &self.allow_trailing_empty)
+            .field("finished", &self.finished)
+            .finish()
+    }
+}
+
+/// Prints the pattern iterators as rustc's, which are tuples around their
+/// internal iterators.
+macro_rules! debug_pattern_iterators {
+    ($($name:ident),+) => {$(
+        impl<P: Pattern> crate::fmt::Debug for $name<'_, P> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+                f.debug_tuple(stringify!($name)).field(&self.inner).finish()
+            }
+        }
+    )+};
+    (counted $($name:ident),+) => {$(
+        impl<P: Pattern> crate::fmt::Debug for $name<'_, P> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+                let inner = SplitNInternal { iter: &self.inner, count: self.count };
+                f.debug_tuple(stringify!($name)).field(&inner).finish()
+            }
+        }
+    )+};
+    (matches $internal:literal $($name:ident),+) => {$(
+        impl<P: Pattern> crate::fmt::Debug for $name<'_, P> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+                f.debug_tuple(stringify!($name))
+                    .field(&MatchesDebug($internal, &self.inner.searcher))
+                    .finish()
+            }
+        }
+    )+};
+}
+debug_pattern_iterators!(Split, RSplit, SplitTerminator, RSplitTerminator);
+debug_pattern_iterators!(counted SplitN, RSplitN);
+debug_pattern_iterators!(matches "MatchesInternal" Matches, RMatches);
+debug_pattern_iterators!(matches "MatchIndicesInternal" MatchIndices, RMatchIndices);
+
+impl<P: Pattern> crate::fmt::Debug for SplitInclusive<'_, P> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_struct("SplitInclusive").field("0", &self.inner).finish()
+    }
+}
+
+#[derive(Debug)]
+struct SplitNInternal<'a, I> {
+    iter: &'a I,
+    count: usize,
+}
+
+struct MatchesDebug<'a, S>(&'static str, &'a S);
+impl<S: crate::fmt::Debug> crate::fmt::Debug for MatchesDebug<'_, S> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        f.debug_tuple(self.0).field(self.1).finish()
     }
 }
 
@@ -2069,7 +2123,7 @@ impl<'a> Iterator for Lines<'a> {
         if len == 0 {
             return None;
         }
-        let (line, rest) = match find_bytes(self.rest.as_bytes(), b"\n") {
+        let (line, rest) = match bytes::find(b'\n', self.rest.as_bytes(), 0, self.rest.len()) {
             Some(i) => {
                 let end = if i > 0 && self.rest.as_bytes()[i - 1] == b'\r' { i - 1 } else { i };
                 (substr(self.rest, 0, end), substr(self.rest, i + 1, len))
@@ -2374,21 +2428,7 @@ impl PartialOrd for str {
 /// Byte by byte, which for UTF-8 is by code point.
 impl Ord for str {
     fn cmp(&self, other: &str) -> Ordering {
-        let (a, b) = (self.as_bytes(), other.as_bytes());
-        let mut i = 0;
-        while i < a.len() && i < b.len() {
-            if a[i] != b[i] {
-                return if a[i] < b[i] { Less } else { Greater };
-            }
-            i += 1;
-        }
-        if a.len() < b.len() {
-            Less
-        } else if a.len() == b.len() {
-            Equal
-        } else {
-            Greater
-        }
+        bytes::compare(self.as_bytes(), other.as_bytes())
     }
 }
 

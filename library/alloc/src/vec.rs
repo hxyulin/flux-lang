@@ -66,6 +66,16 @@ impl<T> Vec<T> {
         values
     }
 
+    /// `length` values whose bytes are zero, in memory that the allocator
+    /// need not touch.
+    ///
+    /// # Safety
+    ///
+    /// Zero bytes must be a valid `T`.
+    pub(crate) unsafe fn zeroed(length: usize) -> Vec<T> {
+        Vec { buf: RawVec::with_capacity_zeroed_in(length, Global), len: length }
+    }
+
     /// `vec![a, b, c]`: the array's elements, with room for them alone.
     #[doc(hidden)]
     pub fn __from_array<const N: usize>(array: [T; N]) -> Vec<T> {
@@ -798,6 +808,10 @@ pub(crate) unsafe fn drop_range<T>(base: *mut T, start: usize, end: usize) {
 /// for exactly them.
 #[doc(hidden)]
 pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
+    if core::slice::__is_zero(&elem) {
+        // SAFETY: zero bytes are `elem`, and its type has nothing to clone.
+        return unsafe { Vec::zeroed(n) };
+    }
     let mut v = Vec::with_capacity(n);
     v.extend_with(n, elem);
     v
@@ -1233,6 +1247,22 @@ impl<T, A: Allocator> Iterator for IntoIter<T, A> {
         let n = self.end - self.start;
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<T> {
+        let skipped = self.start;
+        self.start += core::cmp::min(n, self.end - self.start);
+        // SAFETY: the iterator no longer owns the elements before `start`.
+        unsafe { drop_range(self.buf.ptr(), skipped, self.start) };
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
@@ -1242,6 +1272,15 @@ impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
         }
         self.end -= 1;
         Some(unsafe { ptr::read(self.buf.ptr().add(self.end)) })
+    }
+
+    /// Drops the elements it skips front to back, as rustc's does.
+    fn nth_back(&mut self, n: usize) -> Option<T> {
+        let end = self.end;
+        self.end -= core::cmp::min(n, end - self.start);
+        // SAFETY: the iterator no longer owns the elements from `end` on.
+        unsafe { drop_range(self.buf.ptr(), self.end, end) };
+        self.next_back()
     }
 }
 

@@ -2,8 +2,8 @@
 //!
 //! The public subset follows `BTreeMap`, but storage is an AVL tree in a flat
 //! vector, not the standard library's private B-tree layout. Links are indices;
-//! rotations never move keys or values between slots. Iterators use a stack
-//! bounded by tree height. Removed slots are reused through an index free list.
+//! rotations never move keys or values between slots. Iterators follow the
+//! links from slot to slot. Maps built from iterators have their slots in order. Removed slots are reused through an index free list.
 //! Allocator-parameter APIs remain outside this subset.
 use crate::vec::Vec;
 use core::borrow::Borrow;
@@ -82,15 +82,12 @@ impl<K, V> BTreeMap<K, V> {
     pub fn into_values(self) -> IntoValues<K, V> { IntoValues { inner: self.into_iter() } }
 
     pub fn iter(&self) -> Iter<'_, K, V> {
-        let mut iter = Iter {
-            nodes: &self.nodes,
-            stack: Vec::new(),
-            back_stack: Vec::new(),
-            remaining: self.len,
-        };
-        iter.descend(self.root);
-        iter.descend_back(self.root);
-        iter
+        Iter { walk: Walk::new(&self.nodes, self.span()), remaining: self.len }
+    }
+
+    /// All slots.
+    fn span(&self) -> Span {
+        Span { front: self.end_index(self.root, true), back: self.end_index(self.root, false) }
     }
 
     fn find<Q: ?Sized>(&self, key: &Q) -> usize
@@ -234,8 +231,13 @@ impl<K, V> BTreeMap<K, V> {
         while index != NONE {
             let parent = self.nodes[index].parent;
             let left = parent != NONE && self.nodes[parent].left == index;
+            let height = self.nodes[index].height;
             let root = self.balance(index);
             self.set_link(parent, left, root);
+            if self.nodes[root].height == height {
+                // Nothing above can tell the difference.
+                break;
+            }
             index = parent;
         }
     }
@@ -252,17 +254,161 @@ impl<K, V> BTreeMap<K, V> {
         index
     }
 
-    fn successor(&self, mut index: usize) -> usize {
-        let right = self.nodes[index].right;
-        if right != NONE {
-            return self.end_index(right, true);
+    fn successor(&self, index: usize) -> usize {
+        // SAFETY: the links of the map's slots name slots of the map.
+        unsafe { neighbour(self.nodes.as_ptr(), index, true) }
+    }
+
+    /// A map of entries in ascending order. Of equal keys, the last stays.
+    fn from_sorted(entries: Vec<(K, V)>) -> Self where K: PartialEq {
+        let mut map = Self::new();
+        map.nodes.reserve(entries.len());
+        let mut entries = entries.into_iter().peekable();
+        while let Some(entry) = entries.next() {
+            if entries.peek().is_some_and(|next| entry.0 == next.0) { continue; }
+            map.nodes.push(Node { entry: Some(entry), parent: NONE, left: NONE, right: NONE, height: 1 });
         }
-        let mut parent = self.nodes[index].parent;
-        while parent != NONE && self.nodes[parent].right == index {
-            index = parent;
-            parent = self.nodes[parent].parent;
+        map.len = map.nodes.len();
+        map.root = map.link_sorted(0, map.len, NONE);
+        map
+    }
+
+    /// Links the slots, in ascending order, to a balanced tree.
+    fn link_sorted(&mut self, start: usize, end: usize, parent: usize) -> usize {
+        if start == end { return NONE; }
+        let root = start + (end - start) / 2;
+        self.nodes[root].parent = parent;
+        self.nodes[root].left = self.link_sorted(start, root, root);
+        self.nodes[root].right = self.link_sorted(root + 1, end, root);
+        self.update_height(root);
+        root
+    }
+}
+
+/// The slot after `index` in key order, or the one before.
+///
+/// # Safety
+/// `index` and the links of occupied slots must name slots in `nodes`. Their
+/// entries are not accessed, and may be borrowed.
+unsafe fn neighbour<K, V>(nodes: *const Node<K, V>, mut index: usize, after: bool) -> usize {
+    // SAFETY: as the caller guarantees.
+    unsafe {
+        let link = |index: usize, right: bool| {
+            let node = nodes.add(index);
+            if right { (*node).right } else { (*node).left }
+        };
+        let mut next = link(index, after);
+        if next != NONE {
+            loop {
+                let inner = link(next, !after);
+                if inner == NONE { return next; }
+                next = inner;
+            }
         }
-        parent
+        loop {
+            next = (*nodes.add(index)).parent;
+            if next == NONE || link(next, after) != index { return next; }
+            index = next;
+        }
+    }
+}
+
+/// The slots from `front` to `back` in key order, or none if either is `NONE`.
+#[derive(Clone, Copy)]
+struct Span {
+    front: usize,
+    back: usize,
+}
+
+impl Span {
+    const EMPTY: Span = Span { front: NONE, back: NONE };
+
+    /// Takes the first slot, or the last.
+    ///
+    /// # Safety
+    /// As for `neighbour`.
+    unsafe fn take<K, V>(&mut self, nodes: *const Node<K, V>, first: bool) -> Option<usize> {
+        if self.front == NONE || self.back == NONE { return None; }
+        let index = if first { self.front } else { self.back };
+        if self.front == self.back {
+            *self = Span::EMPTY;
+        } else {
+            // SAFETY: as the caller guarantees.
+            let next = unsafe { neighbour(nodes, index, first) };
+            if first { self.front = next; } else { self.back = next; }
+        }
+        Some(index)
+    }
+}
+
+/// Borrows the entries of a span, and of no other slot.
+struct Walk<'a, K, V> {
+    nodes: *const Node<K, V>,
+    span: Span,
+    marker: core::marker::PhantomData<&'a (K, V)>,
+}
+
+// SAFETY: this is a shared borrow of the entries.
+unsafe impl<K: Sync, V: Sync> Send for Walk<'_, K, V> {}
+// SAFETY: this is a shared borrow of the entries.
+unsafe impl<K: Sync, V: Sync> Sync for Walk<'_, K, V> {}
+
+impl<K, V> Clone for Walk<'_, K, V> {
+    fn clone(&self) -> Self { Self { nodes: self.nodes, span: self.span, marker: self.marker } }
+}
+
+impl<K, V> Default for Walk<'_, K, V> {
+    fn default() -> Self { Walk::new(&[], Span::EMPTY) }
+}
+
+impl<'a, K, V> Walk<'a, K, V> {
+    fn new(nodes: &'a [Node<K, V>], span: Span) -> Self {
+        Walk { nodes: nodes.as_ptr(), span, marker: core::marker::PhantomData }
+    }
+
+    fn take(&mut self, first: bool) -> Option<(&'a K, &'a V)> {
+        // SAFETY: the span is of the map's slots, which are borrowed. Nothing
+        // changes their links.
+        unsafe {
+            let index = self.span.take(self.nodes, first)?;
+            (*self.nodes.add(index)).entry.as_ref().map(|(key, value)| (key, value))
+        }
+    }
+}
+
+/// Borrows the entries of a span exclusively. Each is given once.
+struct WalkMut<'a, K, V> {
+    nodes: *mut Node<K, V>,
+    span: Span,
+    marker: core::marker::PhantomData<&'a mut (K, V)>,
+}
+
+// SAFETY: this is an exclusive borrow of the entries not given yet.
+unsafe impl<K: Send, V: Send> Send for WalkMut<'_, K, V> {}
+// SAFETY: sharing it only shares the entries not given yet.
+unsafe impl<K: Sync, V: Sync> Sync for WalkMut<'_, K, V> {}
+
+impl<K, V> Default for WalkMut<'_, K, V> {
+    fn default() -> Self { WalkMut::new(&mut [], Span::EMPTY) }
+}
+
+impl<'a, K, V> WalkMut<'a, K, V> {
+    fn new(nodes: &'a mut [Node<K, V>], span: Span) -> Self {
+        WalkMut { nodes: nodes.as_mut_ptr(), span, marker: core::marker::PhantomData }
+    }
+
+    fn take(&mut self, first: bool) -> Option<(&'a K, &'a mut V)> {
+        // SAFETY: the span is of the map's slots, which are borrowed. This
+        // slot leaves it, so its entry is not given again.
+        unsafe {
+            let index = self.span.take(self.nodes, first)?;
+            (*self.nodes.add(index)).entry.as_mut().map(|(key, value)| (&*key, value))
+        }
+    }
+
+    /// The entries not given yet.
+    fn rest(&self) -> Range<'_, K, V> {
+        Range { walk: Walk { nodes: self.nodes, span: self.span, marker: core::marker::PhantomData } }
     }
 }
 
@@ -306,80 +452,46 @@ impl<K: Ord, V> BTreeMap<K, V> {
 }
 
 pub struct Iter<'a, K, V> {
-    nodes: &'a [Node<K, V>],
-    stack: Vec<usize>,
-    back_stack: Vec<usize>,
+    walk: Walk<'a, K, V>,
     remaining: usize,
 }
 
 impl<K, V> Default for Iter<'_, K, V> {
     fn default() -> Self {
-        Self { nodes: &[], stack: Vec::new(), back_stack: Vec::new(), remaining: 0 }
-    }
-}
-
-impl<K, V> Iter<'_, K, V> {
-    fn descend_back(&mut self, mut index: usize) {
-        while index != NONE {
-            self.back_stack.push(index);
-            index = self.nodes[index].right;
-        }
-    }
-    fn descend(&mut self, mut index: usize) {
-        while index != NONE {
-            self.stack.push(index);
-            index = self.nodes[index].left;
-        }
+        Self { walk: Walk::default(), remaining: 0 }
     }
 }
 
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 { return None; }
-        let index = self.stack.pop()?;
-        let node = &self.nodes[index];
+        let entry = self.walk.take(true)?;
         self.remaining -= 1;
-        self.descend(node.right);
-        let entry = node.entry.as_ref().unwrap();
-        Some((&entry.0, &entry.1))
+        Some(entry)
     }
     fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
 }
 
 impl<'a, K, V> core::iter::DoubleEndedIterator for Iter<'a, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 { return None; }
-        let index = self.back_stack.pop()?;
-        let node = &self.nodes[index];
+        let entry = self.walk.take(false)?;
         self.remaining -= 1;
-        self.descend_back(node.left);
-        node.entry.as_ref().map(|(key, value)| (key, value))
+        Some(entry)
     }
 }
 
 /// Unvisited entries remain owned by the vector and are dropped with it.
 pub struct IntoIter<K, V> {
     map: BTreeMap<K, V>,
-    stack: Vec<usize>,
-    back_stack: Vec<usize>,
+    span: Span,
 }
 
 impl<K, V> IntoIter<K, V> {
-    fn descend(&mut self, mut index: usize) {
-        while index != NONE {
-            self.stack.push(index);
-            index = self.map.nodes[index].left;
-        }
-    }
-}
-
-impl<K, V> IntoIter<K, V> {
-    fn descend_back(&mut self, mut index: usize) {
-        while index != NONE {
-            self.back_stack.push(index);
-            index = self.map.nodes[index].right;
-        }
+    fn take(&mut self, first: bool) -> Option<(K, V)> {
+        // SAFETY: the span is of the map's slots, whose links stay.
+        let index = unsafe { self.span.take(self.map.nodes.as_ptr(), first)? };
+        self.map.len -= 1;
+        self.map.nodes[index].entry.take()
     }
 }
 
@@ -387,39 +499,18 @@ impl<K, V> IntoIterator for BTreeMap<K, V> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V>;
     fn into_iter(self) -> Self::IntoIter {
-        let root = self.root;
-        let mut iter = IntoIter {
-            map: self,
-            stack: Vec::new(),
-            back_stack: Vec::new(),
-        };
-        iter.descend(root);
-        iter.descend_back(root);
-        iter
+        let span = self.span();
+        IntoIter { map: self, span }
     }
 }
 
 impl<K, V> Iterator for IntoIter<K, V> {
     type Item = (K, V);
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.map.len == 0 { return None; }
-        let index = self.stack.pop()?;
-        let right = self.map.nodes[index].right;
-        self.descend(right);
-        self.map.len -= 1;
-        self.map.nodes[index].entry.take()
-    }
+    fn next(&mut self) -> Option<Self::Item> { self.take(true) }
     fn size_hint(&self) -> (usize, Option<usize>) { (self.map.len, Some(self.map.len)) }
 }
 impl<K, V> core::iter::DoubleEndedIterator for IntoIter<K, V> {
-    fn next_back(&mut self) -> Option<(K, V)> {
-        if self.map.len == 0 { return None; }
-        let index = self.back_stack.pop()?;
-        let left = self.map.nodes[index].left;
-        self.descend_back(left);
-        self.map.len -= 1;
-        self.map.nodes[index].entry.take()
-    }
+    fn next_back(&mut self) -> Option<(K, V)> { self.take(false) }
 }
 impl<K, V> core::iter::ExactSizeIterator for IntoIter<K, V> {}
 impl<K, V> core::iter::FusedIterator for IntoIter<K, V> {}
@@ -449,27 +540,9 @@ impl<K, V> core::iter::ExactSizeIterator for IntoValues<K, V> {}
 impl<K, V> core::iter::FusedIterator for IntoValues<K, V> {}
 
 impl<K, V> BTreeMap<K, V> {
-    fn iteration_order(&self) -> Vec<usize> {
-        let mut order = Vec::new();
-        let mut stack = Vec::new();
-        let mut at = self.root;
-        while at != NONE || !stack.is_empty() {
-            while at != NONE { stack.push(at); at = self.nodes[at].left; }
-            at = stack.pop().unwrap();
-            order.push(at);
-            at = self.nodes[at].right;
-        }
-        order
-    }
-
-    /// Every occupied slot is borrowed exclusively once. Taking its tuple
-    /// prevents either iterator end from yielding the same value twice.
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
-        let order = self.iteration_order().into_iter();
-        let entries = self.nodes.iter_mut().map(|node| {
-            node.entry.as_mut().map(|(key, value)| (&*key, value))
-        }).collect();
-        IterMut { order, entries, keys: core::marker::PhantomData }
+        let span = self.span();
+        IterMut { remaining: self.len, walk: WalkMut::new(&mut self.nodes, span) }
     }
     pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
         ValuesMut { inner: self.iter_mut() }
@@ -477,29 +550,26 @@ impl<K, V> BTreeMap<K, V> {
 }
 
 pub struct IterMut<'a, K, V> {
-    order: crate::vec::IntoIter<usize>,
-    entries: Vec<Option<(&'a K, &'a mut V)>>,
-    keys: core::marker::PhantomData<&'a mut K>,
+    walk: WalkMut<'a, K, V>,
+    remaining: usize,
 }
 impl<K, V> Default for IterMut<'_, K, V> {
-    fn default() -> Self {
-        Self { order: Default::default(), entries: Vec::new(), keys: core::marker::PhantomData }
-    }
+    fn default() -> Self { Self { walk: WalkMut::default(), remaining: 0 } }
 }
-// SAFETY: each remaining tuple owns an exclusive node borrow from iter_mut.
-// Already yielded nodes have been removed, so moving the remaining disjoint
-// nodes needs K: Send, not K: Sync, even though their keys are read-only.
-unsafe impl<K: Send, V: Send> Send for IterMut<'_, K, V> {}
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
     fn next(&mut self) -> Option<Self::Item> {
-        self.order.next().and_then(|index| self.entries[index].take())
+        let entry = self.walk.take(true)?;
+        self.remaining -= 1;
+        Some(entry)
     }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.order.size_hint() }
+    fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
 }
 impl<'a, K, V> core::iter::DoubleEndedIterator for IterMut<'a, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.order.next_back().and_then(|index| self.entries[index].take())
+        let entry = self.walk.take(false)?;
+        self.remaining -= 1;
+        Some(entry)
     }
 }
 impl<K, V> core::iter::ExactSizeIterator for IterMut<'_, K, V> {}
@@ -627,10 +697,15 @@ impl<K, V> BTreeMap<K, V> {
     /// Panics for reversed bounds or two equal excluded bounds.
     pub fn range<Q: ?Sized, R>(&self, range: R) -> Range<'_, K, V>
     where K: Borrow<Q> + Ord, Q: Ord, R: core::ops::RangeBounds<Q> {
+        Range { walk: Walk::new(&self.nodes, self.range_span(range)) }
+    }
+
+    fn range_span<Q: ?Sized, R>(&self, range: R) -> Span
+    where K: Borrow<Q> + Ord, Q: Ord, R: core::ops::RangeBounds<Q> {
         use core::ops::Bound::{Included, Excluded, Unbounded};
         // As in Rust's map, an empty tree has no interval to validate.
         if self.root == NONE {
-            return Range::default();
+            return Span::EMPTY;
         }
         let start = range.start_bound();
         let end = range.end_bound();
@@ -645,27 +720,27 @@ impl<K, V> BTreeMap<K, V> {
             }
             _ => {},
         }
-        let mut front = Vec::new();
+        // The first slot within the start, and the last within the end.
+        let mut span = Span::EMPTY;
         let mut at = self.root;
         while at != NONE {
             let key: &Q = self.nodes[at].entry.as_ref().unwrap().0.borrow();
             let accept = match start { Included(bound) => key >= bound, Excluded(bound) => key > bound, Unbounded => true };
-            if accept { front.push(at); at = self.nodes[at].left; }
+            if accept { span.front = at; at = self.nodes[at].left; }
             else { at = self.nodes[at].right; }
         }
-        let mut back = Vec::new();
         at = self.root;
         while at != NONE {
             let key: &Q = self.nodes[at].entry.as_ref().unwrap().0.borrow();
             let accept = match end { Included(bound) => key <= bound, Excluded(bound) => key < bound, Unbounded => true };
-            if accept { back.push(at); at = self.nodes[at].right; }
+            if accept { span.back = at; at = self.nodes[at].right; }
             else { at = self.nodes[at].left; }
         }
-        let finished = match (front.last(), back.last()) {
-            (Some(&a), Some(&b)) => self.nodes[a].entry.as_ref().unwrap().0 > self.nodes[b].entry.as_ref().unwrap().0,
-            _ => true,
-        };
-        Range { nodes: &self.nodes, front, back, finished }
+        // Without a key between the bounds, they are the wrong way round.
+        if span.back != NONE && self.successor(span.back) == span.front {
+            span = Span::EMPTY;
+        }
+        span
     }
 
     /// Iterates over the keys and mutable values in the given bounds.
@@ -674,27 +749,8 @@ impl<K, V> BTreeMap<K, V> {
     /// Panics for reversed bounds or two equal excluded bounds.
     pub fn range_mut<Q: ?Sized, R>(&mut self, range: R) -> RangeMut<'_, K, V>
     where K: Borrow<Q> + Ord, Q: Ord, R: core::ops::RangeBounds<Q> {
-        let mut indices = Vec::new();
-        let mut positions = self.range(range);
-        while let Some(index) = positions.next_index() {
-            indices.push((index, indices.len()));
-        }
-        // The in-order walk visits distinct slots. Borrow them in physical
-        // order by successively taking disjoint parts of the node slice.
-        indices.sort_unstable_by_key(|&(index, _)| index);
-        let mut entries = Vec::new();
-        entries.resize_with(indices.len(), || None);
-        let mut nodes = self.nodes.as_mut_slice();
-        let mut start = 0;
-        for (index, position) in indices {
-            let (_, tail) = nodes.split_at_mut(index - start);
-            let (node, rest) = tail.split_first_mut().unwrap();
-            let (key, value) = node.entry.as_mut().unwrap();
-            entries[position] = Some((&*key, value));
-            nodes = rest;
-            start = index + 1;
-        }
-        RangeMut { entries: entries.into_iter(), keys: core::marker::PhantomData }
+        let span = self.range_span(range);
+        RangeMut { walk: WalkMut::new(&mut self.nodes, span) }
     }
 
     pub fn remove<Q: ?Sized>(&mut self, key: &Q) -> Option<V>
@@ -751,7 +807,7 @@ impl<K, V> BTreeMap<K, V> {
 
 impl<K, V> Clone for Iter<'_, K, V> {
     fn clone(&self) -> Self {
-        Self { nodes: self.nodes, stack: self.stack.clone(), back_stack: self.back_stack.clone(), remaining: self.remaining }
+        Self { walk: self.walk.clone(), remaining: self.remaining }
     }
 }
 impl<K, V> core::iter::ExactSizeIterator for Iter<'_, K, V> {}
@@ -820,9 +876,9 @@ impl<K: Ord, V> core::iter::Extend<(K, V)> for BTreeMap<K, V> {
 }
 impl<K: Ord, V> core::iter::FromIterator<(K, V)> for BTreeMap<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(entries: I) -> Self {
-        let mut map = Self::new();
-        map.extend(entries);
-        map
+        let mut entries: Vec<(K, V)> = entries.into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Self::from_sorted(entries)
     }
 }
 impl<K: PartialEq, V: PartialEq> PartialEq for BTreeMap<K, V> {
@@ -986,7 +1042,7 @@ impl<K: Ord + core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Occupi
 
 impl<K, V> IntoIter<K, V> {
     fn remaining(&self) -> Iter<'_, K, V> {
-        Iter { nodes: &self.map.nodes, stack: self.stack.clone(), back_stack: self.back_stack.clone(), remaining: self.map.len }
+        Iter { walk: Walk::new(&self.map.nodes, self.span), remaining: self.map.len }
     }
 }
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Iter<'_, K, V> {
@@ -994,10 +1050,7 @@ impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Iter<'_, K, 
 }
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for IterMut<'_, K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.order.as_slice().iter().map(|index| {
-            let (key, value) = self.entries[*index].as_ref().unwrap();
-            (*key, &**value)
-        })).finish()
+        f.debug_list().entries(self.walk.rest()).finish()
     }
 }
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for IntoIter<K, V> {
@@ -1011,9 +1064,7 @@ impl<K, V: core::fmt::Debug> core::fmt::Debug for Values<'_, K, V> {
 }
 impl<K, V: core::fmt::Debug> core::fmt::Debug for ValuesMut<'_, K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.inner.order.as_slice().iter().map(|index| {
-            &*self.inner.entries[*index].as_ref().unwrap().1
-        })).finish()
+        f.debug_list().entries(self.inner.walk.rest().map(|(_, value)| value)).finish()
     }
 }
 impl<K, V: core::fmt::Debug> core::fmt::Debug for IntoValues<K, V> {
@@ -1345,47 +1396,20 @@ mod tests {
 
 /// A borrowed, double-ended view over an ordered key interval.
 pub struct Range<'a, K, V> {
-    nodes: &'a [Node<K, V>],
-    front: Vec<usize>,
-    back: Vec<usize>,
-    finished: bool,
+    walk: Walk<'a, K, V>,
 }
 impl<K, V> Clone for Range<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self { nodes: self.nodes, front: self.front.clone(), back: self.back.clone(), finished: self.finished }
-    }
+    fn clone(&self) -> Self { Self { walk: self.walk.clone() } }
 }
 impl<K, V> Default for Range<'_, K, V> {
-    fn default() -> Self {
-        Self { nodes: &[], front: Vec::new(), back: Vec::new(), finished: true }
-    }
-}
-impl<K, V> Range<'_, K, V> {
-    fn next_index(&mut self) -> Option<usize> {
-        if self.finished { return None; }
-        let index = self.front.pop()?;
-        if self.back.last() == Some(&index) { self.finished = true; }
-        let mut at = self.nodes[index].right;
-        while at != NONE { self.front.push(at); at = self.nodes[at].left; }
-        Some(index)
-    }
+    fn default() -> Self { Self { walk: Walk::default() } }
 }
 impl<'a, K, V> Iterator for Range<'a, K, V> {
     type Item = (&'a K, &'a V);
-    fn next(&mut self) -> Option<Self::Item> {
-        let index = self.next_index()?;
-        self.nodes[index].entry.as_ref().map(|(key, value)| (key, value))
-    }
+    fn next(&mut self) -> Option<Self::Item> { self.walk.take(true) }
 }
 impl<'a, K, V> core::iter::DoubleEndedIterator for Range<'a, K, V> {
-    fn next_back(&mut self) -> Option<(&'a K, &'a V)> {
-        if self.finished { return None; }
-        let index = self.back.pop()?;
-        if self.front.last() == Some(&index) { self.finished = true; }
-        let mut at = self.nodes[index].left;
-        while at != NONE { self.back.push(at); at = self.nodes[at].right; }
-        self.nodes[index].entry.as_ref().map(|(key, value)| (key, value))
-    }
+    fn next_back(&mut self) -> Option<Self::Item> { self.walk.take(false) }
 }
 impl<K, V> core::iter::FusedIterator for Range<'_, K, V> {}
 
@@ -1397,31 +1421,22 @@ impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Range<'_, K,
 
 /// A mutable, double-ended view over an ordered key interval.
 pub struct RangeMut<'a, K, V> {
-    entries: crate::vec::IntoIter<Option<(&'a K, &'a mut V)>>,
-    keys: core::marker::PhantomData<&'a mut K>,
+    walk: WalkMut<'a, K, V>,
 }
 impl<K, V> Default for RangeMut<'_, K, V> {
-    fn default() -> Self {
-        Self { entries: Default::default(), keys: core::marker::PhantomData }
-    }
+    fn default() -> Self { Self { walk: WalkMut::default() } }
 }
-// SAFETY: the remaining entries hold disjoint exclusive borrows, just as
-// IterMut does. Keys are only exposed as shared references when yielded.
-unsafe impl<K: Send, V: Send> Send for RangeMut<'_, K, V> {}
 impl<'a, K, V> Iterator for RangeMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
-    fn next(&mut self) -> Option<Self::Item> { self.entries.next().flatten() }
+    fn next(&mut self) -> Option<Self::Item> { self.walk.take(true) }
 }
 impl<'a, K, V> core::iter::DoubleEndedIterator for RangeMut<'a, K, V> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.entries.next_back().flatten() }
+    fn next_back(&mut self) -> Option<Self::Item> { self.walk.take(false) }
 }
 impl<K, V> core::iter::FusedIterator for RangeMut<'_, K, V> {}
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for RangeMut<'_, K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.entries.as_slice().iter().map(|entry| {
-            let (key, value) = entry.as_ref().unwrap();
-            (*key, &**value)
-        })).finish()
+        f.debug_list().entries(self.walk.rest()).finish()
     }
 }
 

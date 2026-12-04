@@ -1,0 +1,15 @@
+struct Text { 0: u8 }
+struct Two {}
+struct Any {}
+fn deref(&Text) -> &u8
+    self@0: &Text
+fn index(&Two, &u8) -> &u32
+    self@0: &Two
+fn index(&Two, bool) -> &u32
+    self@0: &Two
+fn index(&Any, &K) -> &u32
+    self@0: &Any
+fn keys(Text) -> ()
+    text@0: Text
+error 664..669: the type `Two` cannot be indexed by `&Text`
+error 698..703: the type `Any` cannot be indexed by `&Text`

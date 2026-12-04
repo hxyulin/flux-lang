@@ -1,0 +1,3 @@
+struct W<T> { 0: T }
+struct S<'a, T> { x: &<T as Tr>::Item, y: Option<Box<S<W<T>>>> }
+error 161..173: overflow computing implied lifetime bounds for `S`

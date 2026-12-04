@@ -1,0 +1,13 @@
+struct S {}
+fn fmt(&u8, &mut Formatter) -> Result<(), Error>
+    self@0: &u8
+    _f@1: &mut Formatter
+fn default() -> T
+fn clone(&S) -> S
+    self@0: &S
+fn clone(&S) -> S
+    self@0: &S
+fn main() -> ()
+error 71..99: only traits defined in the current crate can be implemented for primitive types
+error 205..206: type parameter `T` must be used as an argument to some local type (e.g., `MyStruct<T>`)
+error 349..365: conflicting implementations of trait `Clone` for type `S`

@@ -44,6 +44,11 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
     typed.sigs.encode_flib(&mut encoder).unwrap();
     mir.encode_flib(&mut encoder).unwrap();
     let bytes = encoder.into_bytes();
+    let mut encoder = Encoder::new();
+    write_builtin_suite(&core.items, &SourceDb::new(), &mut encoder).unwrap();
+    mir.encode_builtin_suite(&mut encoder, &core.items, &typed.sigs)
+        .unwrap();
+    let staged_bytes = encoder.into_bytes();
     let mut decoder = Decoder::new(&bytes);
     let (mut db, items) = read_builtin_suite(&mut decoder).unwrap();
     let mut signatures = Signatures::default();
@@ -109,6 +114,18 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
             assert_eq!(mapped.len(), 3);
         }
     "#;
+    let staged = |lazy| {
+        let mut decoder = Decoder::new(&staged_bytes);
+        read_builtin_suite(&mut decoder).unwrap();
+        let mut mir = empty_mir();
+        mir.decode_builtin_suite(&mut decoder, &items, loaded.signatures(), lazy)
+            .unwrap();
+        decoder.finish().unwrap();
+        Arc::new(mir)
+    };
+    assert_eq!(staged(false).bodies.iter().count(), functions.len());
+    let staged = staged(true);
+    let lent = ImportedMir::with_builtin_prefix(&items, empty_mir(), Arc::clone(&staged)).unwrap();
     let root = db.add("main.rs", source);
     let hir = flux_hir::lower_source_on(&mut db, items, root, Symbol::intern("main"), Vec::new());
     assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
@@ -153,4 +170,25 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
     );
     assert_eq!(checked.debug_dump(&hir), normal_typed.debug_dump(&normal));
     assert_eq!(result.debug_dump(&hir), normal_mir.debug_dump(&normal));
+
+    // The staged suite gives the same program, and lends its functions to it
+    // instead of copying them.
+    let roots = lent.required_functions(&hir.items, loaded.signatures());
+    let checked = flux_mir::check_file_from(&hir, &loaded, &lent, &roots.functions);
+    let lent = flux_mir::build_file_from(&hir, &checked, &lent, &roots.functions);
+    assert!(lent.diagnostics.is_empty(), "{:?}", lent.diagnostics);
+    assert_eq!(lent.debug_dump(&hir), normal_mir.debug_dump(&normal));
+    assert!(lent.bodies.iter().all(|(id, _)| hir.is_program(id)));
+    for &id in &functions {
+        assert_eq!(lent.has_function_body(id), result.has_function_body(id));
+    }
+    let decoded = || staged.staged_functions().unwrap().decoded();
+    let before = decoded();
+    assert!(before < functions.len() / 20, "decoded {before} bodies");
+    for (id, body) in result.bodies.iter().filter(|&(id, _)| !hir.is_program(id)) {
+        let lent = lent.function_body(&hir.items, &checked.sigs, id).unwrap();
+        assert_eq!(format!("{:?}", lent.unwrap()), format!("{body:?}"));
+    }
+    assert!(decoded() > before);
+    assert!(lent.deferred_error().is_none());
 }

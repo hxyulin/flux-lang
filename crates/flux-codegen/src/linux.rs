@@ -221,6 +221,41 @@ mod native {
         Ok((executable.warnings, consumed))
     }
 
+    // Replace only a complete executable, preserving the old destination on
+    // failure and allowing a running compiler to rebuild its own path.
+    fn install(bytes: &[u8], output: &Path) -> Result<(), Error> {
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        for n in 0..100 {
+            let temp = parent.join(format!(".flux-link-{}-{n}", std::process::id()));
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::io(Stage::Write, "cannot create executable", e)),
+            };
+            let result = (|| {
+                file.write_all(bytes)?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+                drop(file);
+                std::fs::rename(&temp, output)
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+            return result.map_err(|e| Error::io(Stage::Write, "cannot install executable", e));
+        }
+        Err(Error::message(
+            Stage::Write,
+            "cannot allocate executable temporary file",
+        ))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -259,40 +294,5 @@ mod native {
             assert_eq!(tracked.files.last(), Some(&resolved.interpreter));
             assert!(!tracked.context.is_empty());
         }
-    }
-
-    // Replace only a complete executable, preserving the old destination on
-    // failure and allowing a running compiler to rebuild its own path.
-    fn install(bytes: &[u8], output: &Path) -> Result<(), Error> {
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        for n in 0..100 {
-            let temp = parent.join(format!(".flux-link-{}-{n}", std::process::id()));
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(Error::io(Stage::Write, "cannot create executable", e)),
-            };
-            let result = (|| {
-                file.write_all(bytes)?;
-                file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-                drop(file);
-                std::fs::rename(&temp, output)
-            })();
-            if result.is_err() {
-                let _ = std::fs::remove_file(&temp);
-            }
-            return result.map_err(|e| Error::io(Stage::Write, "cannot install executable", e));
-        }
-        Err(Error::message(
-            Stage::Write,
-            "cannot allocate executable temporary file",
-        ))
     }
 }

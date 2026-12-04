@@ -664,7 +664,12 @@ fn direct_expansion_contracts_match_rustc() {
         };
         let output = run(
             Command::new("rustc")
-                .args([edition_arg, "--crate-type=lib", "--emit=metadata", "--extern"])
+                .args([
+                    edition_arg,
+                    "--crate-type=lib",
+                    "--emit=metadata",
+                    "--extern",
+                ])
                 .arg(format!("host={}", dylib.display()))
                 .arg(&file)
                 .arg("-o")

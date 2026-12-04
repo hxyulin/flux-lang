@@ -32,11 +32,13 @@ pub use addr_of;
 pub use addr_of_mut;
 
 /// A null pointer, which points to nothing.
+#[lang = "ptr_null"]
 pub const fn null<T>() -> *const T {
     0 as *const T
 }
 
 /// A null mutable pointer.
+#[lang = "ptr_null_mut"]
 pub const fn null_mut<T>() -> *mut T {
     0 as *mut T
 }

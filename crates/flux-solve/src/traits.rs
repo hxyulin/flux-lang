@@ -13,7 +13,7 @@ mod caller;
 use caller::BoundMatching;
 
 use flux_hir::{FunctionId, ImplId, ItemTree, Owner, StructId, TraitId};
-use flux_intern::{Symbol, kw};
+use flux_intern::{Symbol, kw, sym};
 
 use crate::ty::{AliasTy, ClosureArgs, GenericArgs, Mutability, OpaqueTy, Ty, TyKind};
 use crate::{ConstInstance, Instance, Signatures};
@@ -309,12 +309,34 @@ pub struct RigidSolver<'a> {
     memberships_proven: std::cell::RefCell<rustc_hash::FxHashMap<Predicate, bool>>,
     proof_cuts: std::cell::Cell<u32>,
     overflowed: std::cell::Cell<bool>,
+    /// How many queries of this context are running, each inside the last.
+    running: std::cell::Cell<u32>,
+    /// Whether the outermost running query reached the recursion limit.
+    /// It gives up then, as rustc does: searching on would visit a tree as
+    /// deep as the limit.
+    exhausted: std::cell::Cell<bool>,
     normalizing: std::cell::RefCell<rustc_hash::FxHashSet<(Ty, Option<AliasTy>)>>,
 }
 
-// Structural auto-trait proofs can cross several library containers per field.
-// Keep normalization re-entry and predicate recursion under the same budget.
+/// How deep a rigid proof goes. `CoinductiveMemo` has one bit for each
+/// active goal. Normalization re-entry shares the limit: an auto-trait
+/// proof can cross several library containers per field.
 const RIGID_RECURSION_LIMIT: usize = u128::BITS as usize;
+
+/// How deep a global proof goes: a goal that keeps growing gets this far.
+const GLOBAL_RECURSION_LIMIT: usize = 256;
+
+/// How many selections can be inside each other. Each one is many stack
+/// frames, as it judges bounds and normalizes their types.
+const SELECTION_RECURSION_LIMIT: usize = 32;
+
+/// How deep types are normalized, revealed and matched. A deeper associated
+/// or opaque type stays as it is, and matches nothing.
+pub(crate) const TYPE_RECURSION_LIMIT: u32 = 64;
+
+/// How deep `may_hold` follows the bounds of `impl` blocks before it
+/// answers "perhaps".
+pub(crate) const MAY_HOLD_RECURSION_LIMIT: u32 = 8;
 
 /// Reuse proofs that depend on the same still-active coinductive hypotheses.
 pub struct CoinductiveMemo<Goal> {
@@ -525,6 +547,8 @@ impl<'a> RigidSolver<'a> {
             memberships_proven: Default::default(),
             proof_cuts: std::cell::Cell::new(0),
             overflowed: std::cell::Cell::new(false),
+            running: std::cell::Cell::new(0),
+            exhausted: std::cell::Cell::new(false),
             normalizing: Default::default(),
         }
     }
@@ -642,6 +666,26 @@ impl<'a> RigidSolver<'a> {
     }
 
     pub fn normalize_ty(&self, ty: Ty, guard: Option<AliasTy>) -> Ty {
+        self.run(ty, || self.normalize_running(ty, guard))
+    }
+
+    /// The answer of `query`, one of this context's, or `exhausted` once the
+    /// query it is part of reached the recursion limit.
+    fn run<R>(&self, exhausted: R, query: impl FnOnce() -> R) -> R {
+        if self.exhausted.get() {
+            return exhausted;
+        }
+        let outer = self.running.get();
+        self.running.set(outer + 1);
+        let answer = query();
+        self.running.set(outer);
+        if outer == 0 {
+            self.exhausted.set(false);
+        }
+        answer
+    }
+
+    fn normalize_running(&self, ty: Ty, guard: Option<AliasTy>) -> Ty {
         let key = (ty, guard);
         if let Some(&known) = self.normalizations.borrow().get(&key) {
             return known;
@@ -709,14 +753,23 @@ impl<'a> RigidSolver<'a> {
         self.overflowed.set(true);
     }
 
+    fn exhaust(&self) {
+        self.record_overflow();
+        self.exhausted.set(true);
+    }
+
     pub fn holds(&self, goal: Predicate, stack: &mut Vec<Predicate>) -> bool {
         self.holds_at(goal, &mut ProofPath::new(stack))
     }
 
     fn holds_at(&self, goal: Predicate, path: &mut ProofPath<'_>) -> bool {
+        self.run(false, || self.holds_running(goal, path))
+    }
+
+    fn holds_running(&self, goal: Predicate, path: &mut ProofPath<'_>) -> bool {
         if in_env(self.sigs, self.memberships, goal)
             || is_builtin_trait(self.items, goal.trait_ref.trait_, goal.self_ty)
-            || (self.items.traits[goal.trait_ref.trait_].lang == Some(flux_intern::sym::sized)
+            || (self.items.traits[goal.trait_ref.trait_].lang == Some(sym::sized)
                 && !crate::maybe_unsized(
                     self.items,
                     self.sigs,
@@ -744,13 +797,18 @@ impl<'a> RigidSolver<'a> {
             return coinductive;
         }
         if path.stack.len() >= RIGID_RECURSION_LIMIT {
-            self.record_overflow();
+            self.exhaust();
             return false;
         }
         if let Some(&known) = self.memberships_proven.borrow().get(&goal) {
             return known;
         }
         if let Some(dependencies) = path.reusable_dependencies(self.items, goal) {
+            if dependencies == 0 {
+                // A complete proof, which holds outside this path too.
+                self.memberships_proven.borrow_mut().insert(goal, true);
+                return true;
+            }
             self.proof_cuts.set(self.proof_cuts.get().wrapping_add(1));
             path.memo.use_dependencies(dependencies);
             return true;
@@ -821,8 +879,12 @@ impl<'a> RigidSolver<'a> {
     }
 
     fn select(&self, goal: Predicate, path: &mut ProofPath<'_>) -> Option<(ImplId, Vec<Ty>)> {
-        if path.stack.len() >= RIGID_RECURSION_LIMIT || path.stack.contains(&goal) {
+        if path.stack.contains(&goal) {
             self.record_overflow();
+            return None;
+        }
+        if path.stack.len() >= RIGID_RECURSION_LIMIT {
+            self.exhaust();
             return None;
         }
         path.push(goal);
@@ -831,21 +893,29 @@ impl<'a> RigidSolver<'a> {
         result
     }
 
-    fn select_in_frame(&self, goal: Predicate, path: &mut ProofPath<'_>) -> Option<(ImplId, Vec<Ty>)> {
+    fn select_in_frame(
+        &self,
+        goal: Predicate,
+        path: &mut ProofPath<'_>,
+    ) -> Option<(ImplId, Vec<Ty>)> {
         // Normalizing an associated requirement can re-enter selection with a
         // fresh goal stack. Bound that path as well as membership recursion.
         let depth = self.depth.get();
         if depth as usize >= RIGID_RECURSION_LIMIT {
-            self.record_overflow();
+            self.exhaust();
             return None;
         }
         self.depth.set(depth + 1);
-        let result = self.select_candidates(goal, path);
+        let result = self.run(None, || self.select_candidates(goal, path));
         self.depth.set(depth);
         result
     }
 
-    fn select_candidates(&self, goal: Predicate, path: &mut ProofPath<'_>) -> Option<(ImplId, Vec<Ty>)> {
+    fn select_candidates(
+        &self,
+        goal: Predicate,
+        path: &mut ProofPath<'_>,
+    ) -> Option<(ImplId, Vec<Ty>)> {
         let mut found = None;
         for imp in self
             .sigs
@@ -1275,7 +1345,7 @@ pub fn reveal_own(sigs: &Signatures, function: FunctionId, ty: Ty) -> Ty {
 }
 
 fn reveal_at(sigs: &Signatures, ty: Ty, depth: u32) -> Ty {
-    if !ty.has_opaques() || depth > 64 {
+    if !ty.has_opaques() || depth > TYPE_RECURSION_LIMIT {
         return ty;
     }
     ty.map_opaques(&mut |o| match sigs.hidden.get(&(o.function, o.index)) {
@@ -1325,7 +1395,7 @@ pub fn family_requirements(items: &ItemTree, sigs: &Signatures, alias: AliasTy) 
             .map(|projection| projection.subst(&args))
             .collect(),
     };
-    if let Some(&sized) = items.lang_traits.get(&flux_intern::sym::sized)
+    if let Some(&sized) = items.lang_traits.get(&sym::sized)
         && let Some(declaration) = items.traits[alias.trait_]
             .types
             .iter()
@@ -1720,7 +1790,7 @@ pub fn opaque_return_type(declared: Ty, actual: Ty, index: u32) -> Option<Ty> {
 
 impl Normalizer<'_> {
     fn go(&mut self, ty: Ty, depth: u32) -> Ty {
-        if (!ty.has_aliases() && !ty.has_opaques()) || depth > 64 {
+        if (!ty.has_aliases() && !ty.has_opaques()) || depth > TYPE_RECURSION_LIMIT {
             return ty;
         }
         if let Some(&done) = self.done.get(&ty) {
@@ -1979,8 +2049,8 @@ pub(crate) fn select_impl_uncached(
         if depth == 0 {
             s.sigs = sigs_id;
         }
-        if depth > 32 {
-            s.cut = 0;
+        if depth > SELECTION_RECURSION_LIMIT {
+            s.limited = true;
             return Err(None);
         }
         if let Some(start) = s.active.iter().position(|p| *p == goal) {
@@ -1991,9 +2061,22 @@ pub(crate) fn select_impl_uncached(
         if remember && let Some(known) = s.memo.get(&goal) {
             return Err(known.clone());
         }
-        Ok((depth, remember, std::mem::replace(&mut s.cut, usize::MAX)))
+        // Searching again from here could not go any deeper.
+        if remember
+            && let Some((known_at, known)) = s.limited_memo.get(&goal)
+            && *known_at <= depth
+        {
+            let known = known.clone();
+            s.limited = true;
+            return Err(known);
+        }
+        let outer = (
+            std::mem::replace(&mut s.cut, usize::MAX),
+            std::mem::take(&mut s.limited),
+        );
+        Ok((depth, remember, outer))
     });
-    let (depth, remember, outer) = match entered {
+    let (depth, remember, (outer_cut, outer_limited)) = match entered {
         Ok(entered) => entered,
         Err(known) => return known,
     };
@@ -2006,11 +2089,16 @@ pub(crate) fn select_impl_uncached(
         // depends on the goals being selected, not on `goal` alone. The
         // outermost goal is not asked again.
         if remember && s.cut >= depth && depth > 0 {
-            s.memo.insert(goal, chosen.clone());
+            if s.limited {
+                s.limited_memo.insert(goal, (depth, chosen.clone()));
+            } else {
+                s.memo.insert(goal, chosen.clone());
+            }
         }
-        s.cut = s.cut.min(outer);
-        if depth == 0 && !s.memo.is_empty() {
-            s.memo.clear();
+        s.cut = s.cut.min(outer_cut);
+        s.limited |= outer_limited;
+        if depth == 0 {
+            s.forget();
         }
     });
     chosen
@@ -2021,20 +2109,39 @@ pub(crate) fn select_impl_uncached(
 /// outermost selection: `Signatures` grows between them.
 struct Selection {
     active: Vec<Predicate>,
-    /// The lowest index in `active` that a cycle or the depth limit cut
-    /// at since the innermost selection started.
+    /// The lowest index in `active` that a cycle cut at since the innermost
+    /// selection started.
     cut: usize,
+    /// Whether the depth limit cut since the innermost selection started.
+    limited: bool,
     memo: rustc_hash::FxHashMap<Predicate, Option<SelectedImpl>>,
+    /// Answers that the depth limit cut, with the depth they were asked at.
+    limited_memo: rustc_hash::FxHashMap<Predicate, (usize, Option<SelectedImpl>)>,
     /// The `Signatures` the outermost selection is in, by address; a
     /// nested one in others (none so far) neither reads nor writes `memo`.
     sigs: usize,
+}
+
+impl Selection {
+    /// Drops what the outermost selection found.
+    fn forget(&mut self) {
+        self.limited = false;
+        if !self.memo.is_empty() {
+            self.memo.clear();
+        }
+        if !self.limited_memo.is_empty() {
+            self.limited_memo.clear();
+        }
+    }
 }
 
 thread_local! {
     static SELECTION: std::cell::RefCell<Selection> = std::cell::RefCell::new(Selection {
         active: Vec::new(),
         cut: usize::MAX,
+        limited: false,
         memo: rustc_hash::FxHashMap::default(),
+        limited_memo: rustc_hash::FxHashMap::default(),
         sigs: 0,
     });
 }
@@ -2047,7 +2154,7 @@ impl Drop for Selecting {
     fn drop(&mut self) {
         SELECTION.with_borrow_mut(|s| {
             s.active.clear();
-            s.memo.clear();
+            s.forget();
             s.cut = usize::MAX;
         });
     }
@@ -2118,47 +2225,29 @@ fn impl_bounds(
     for p in preds {
         definite &= may_hold(items, sigs, p.subst(args), depth + 1)?;
     }
-    // Substituting the header can turn a blanket's equality into a concrete
-    // mismatch. Drop that candidate before resolving the method or constant.
-    // Caller-owned equalities can still decide open projections.
+    (!equality_refuted(items, sigs, imp, args)).then_some(definite)
+}
+
+/// Whether an associated type that the bounds of `imp`, with generic
+/// arguments `args`, fix (`T: Src<Out = u8>`) is surely another type.
+/// Bounds in scope can still decide those of open types.
+fn equality_refuted(items: &ItemTree, sigs: &Signatures, imp: ImplId, args: &[Ty]) -> bool {
     let closed =
         |ty: Ty| !ty.has_params() && !ty.has_infer() && !ty.has_opaques() && !has_error(ty);
-    for projection in sigs.impl_projections.get(imp).into_iter().flatten() {
-        let projection = projection.subst(args);
-        if projection.is_tautology()
-            || !projection
-                .alias
-                .args
-                .iter()
-                .chain(projection.alias.family_args)
-                .copied()
-                .all(closed)
-            || !closed(projection.ty)
-        {
-            continue;
-        }
-        let expected = normalize_projection_rhs(items, sigs, &[], projection);
-        let actual = normalize(items, sigs, &[], Ty::alias(projection.alias));
-        // A different outer constructor cannot match at any lifetime. Types
-        // with bound projection lifetimes still need their occurrence rows.
-        let distinct_constructors = projection.alias.owner_lifetimes == 0
-            && projection.alias.family_lifetimes == 0
-            && projection.alias.family_args.is_empty()
-            && std::mem::discriminant(&actual.kind()) != std::mem::discriminant(&expected.kind());
-        if actual != expected
-            && closed(actual)
-            && closed(expected)
-            && !actual.has_aliases()
-            && !expected.has_aliases()
-            && (distinct_constructors
-                || (crate::regions::slots(items, actual) == 0
-                    && crate::regions::slots(items, expected) == 0
-                    && !crate::fn_regions::same_shape(actual, expected)))
-        {
-            return None;
-        }
-    }
-    Some(definite)
+    sigs.impl_projections
+        .get(imp)
+        .into_iter()
+        .flatten()
+        .any(|p| {
+            let p = p.subst(args);
+            if p.is_tautology() || !closed(Ty::alias(p.alias)) || !closed(p.ty) {
+                return false;
+            }
+            let expected = normalize_projection_rhs(items, sigs, &[], p);
+            let actual = normalize(items, sigs, &[], Ty::alias(p.alias));
+            // Lifetimes, which the region checker compares, do not matter here.
+            !flux_ty_ir::overlap(actual, expected)
+        })
 }
 
 /// Whether `p` holds without the bounds in scope, as [`impl_bounds`]
@@ -2185,7 +2274,7 @@ fn may_hold(items: &ItemTree, sigs: &Signatures, p: Predicate, depth: u32) -> Op
     if !open(p.self_ty) && !p.trait_ref.args.iter().any(|&a| open(a)) {
         return None;
     }
-    if is_rigid(p.self_ty) || depth > 8 {
+    if is_rigid(p.self_ty) || depth > MAY_HOLD_RECURSION_LIMIT {
         return Some(false);
     }
     if matches!(
@@ -2343,7 +2432,7 @@ fn match_impl_argument(
     deferred: &mut Vec<(Ty, Ty)>,
     depth: u32,
 ) -> bool {
-    if depth > 64 {
+    if depth > TYPE_RECURSION_LIMIT {
         return false;
     }
     if !pattern.has_aliases() {
@@ -2424,7 +2513,7 @@ fn bind_by_projections_with(
         let mut progress = false;
         for &p in projections {
             if !(0..binds.len())
-                .any(|i| binds[i].is_none() && crate::mentions_param(p.ty, i as u32))
+                .any(|i| binds[i].is_none() && crate::constrains_param(p.ty, i as u32))
             {
                 continue;
             }
@@ -2535,18 +2624,25 @@ fn evaluate_with(
     goal: Predicate,
     bound_matching: BoundMatching,
 ) -> Evaluation {
-    let mut proof = Holds {
-        items,
-        sigs,
-        env,
-        unsized_params,
-        memo: Default::default(),
-        cut: usize::MAX,
-        overflowed: false,
-        bound_matching,
+    let prove = || {
+        let mut proof = Holds {
+            items,
+            sigs,
+            env,
+            unsized_params,
+            memo: Default::default(),
+            cut: usize::MAX,
+            overflowed: false,
+            bound_matching,
+        };
+        let proven = proof.holds_at(goal, &mut ProofPath::new(&mut Vec::new()));
+        Evaluation::from_proof(proven, proof.overflowed)
     };
-    let proven = proof.holds_at(goal, &mut ProofPath::new(&mut Vec::new()));
-    Evaluation::from_proof(proven, proof.overflowed)
+    if unsized_params.is_empty() && matches!(bound_matching, BoundMatching::Normalized) {
+        crate::query_cache::evaluate(items, sigs, env, goal, prove)
+    } else {
+        prove()
+    }
 }
 
 /// Check a projection input without caller Sized information. Declaration
@@ -2609,9 +2705,8 @@ impl Holds<'_> {
         let dependencies = path.memo.end_proof(parent_dependencies);
         // A failed inductive proof can discharge cycles wholly within its
         // own search. Only cycles through an ancestor can change the result.
-        let local_failure = !holds
-            && !is_auto_trait(self.items, goal.trait_ref.trait_)
-            && cut >= path.stack.len();
+        let local_failure =
+            !holds && !is_auto_trait(self.items, goal.trait_ref.trait_) && cut >= path.stack.len();
         if (cut == usize::MAX || local_failure) && (holds || coinductive_uses == path.memo.uses()) {
             if dependencies == 0 {
                 self.memo.insert(goal, holds);
@@ -2644,7 +2739,7 @@ impl Holds<'_> {
             self.overflowed |= !coinductive;
             return coinductive;
         }
-        if path.stack.len() > 256 {
+        if path.stack.len() > GLOBAL_RECURSION_LIMIT {
             self.cut = 0;
             self.overflowed = true;
             return false;
@@ -2668,7 +2763,7 @@ impl Holds<'_> {
             return true;
         }
         // A declaration's parameter table distinguishes implicit Sized from ?Sized.
-        if items.traits[goal.trait_ref.trait_].lang == Some(flux_intern::sym::sized) {
+        if items.traits[goal.trait_ref.trait_].lang == Some(sym::sized) {
             return !crate::maybe_unsized(items, sigs, goal.self_ty, self.unsized_params, env);
         }
         if is_builtin_trait(items, goal.trait_ref.trait_, goal.self_ty) {
@@ -2726,6 +2821,7 @@ impl Holds<'_> {
             nested
                 .copied()
                 .all(|p| self.holds_at(normalize_predicate(items, sigs, p.subst(&args)), path))
+                && !equality_refuted(items, sigs, imp, &args)
         });
         if holds {
             return true;
@@ -2741,27 +2837,26 @@ impl Holds<'_> {
 
 /// Built-in auto traits, identified by core's lang items, never by name.
 pub fn is_auto_trait(items: &ItemTree, t: TraitId) -> bool {
-    items.traits[t].lang.is_some_and(|l| {
-        matches!(
-            l.as_str(),
-            "send" | "sync" | "unpin" | "unwind_safe" | "ref_unwind_safe"
-        )
-    })
+    matches!(
+        items.traits[t].lang,
+        Some(sym::send | sym::sync | sym::unpin | sym::unwind_safe | sym::ref_unwind_safe)
+    )
 }
 
 /// Whether a Send/Sync goal needs a checked coroutine storage witness.
 /// This is a deferral query, never evidence that the goal holds.
 pub fn requires_coroutine_witness(items: &ItemTree, sigs: &Signatures, goal: Predicate) -> bool {
-    let send_sync = items.traits[goal.trait_ref.trait_]
-        .lang
-        .is_some_and(|lang| matches!(lang.as_str(), "send" | "sync"));
+    let send_sync = matches!(
+        items.traits[goal.trait_ref.trait_].lang,
+        Some(sym::send | sym::sync)
+    );
     if !send_sync {
         return false;
     }
     let mut ty = goal.self_ty;
     for _ in 0..128 {
         match ty.kind() {
-            TyKind::Adt(adt, args) if crate::is_lang_struct(items, adt.strukt, "coroutine") => {
+            TyKind::Adt(adt, args) if crate::is_lang(items, adt.strukt, sym::coroutine) => {
                 return args.first().is_some_and(|closure| match closure.kind() {
                     TyKind::Closure(id, _) => !sigs.coroutine_witnesses.contains_key(&id),
                     _ => false,
@@ -2793,15 +2888,9 @@ pub fn auto_trait_requirements(
         return None;
     }
     let mut trait_ref = goal.trait_ref;
-    let unwind_safe = items.traits[t]
-        .lang
-        .is_some_and(|l| l.as_str() == "unwind_safe");
-    let ref_unwind_safe = items.traits[t]
-        .lang
-        .is_some_and(|l| l.as_str() == "ref_unwind_safe");
-    let send_sync = items.traits[t]
-        .lang
-        .is_some_and(|lang| matches!(lang.as_str(), "send" | "sync"));
+    let unwind_safe = items.traits[t].lang == Some(sym::unwind_safe);
+    let ref_unwind_safe = items.traits[t].lang == Some(sym::ref_unwind_safe);
+    let send_sync = matches!(items.traits[t].lang, Some(sym::send | sym::sync));
     let types = match goal.self_ty.kind() {
         TyKind::Int(_)
         | TyKind::Float(_)
@@ -2812,9 +2901,7 @@ pub fn auto_trait_requirements(
         | TyKind::CStr
         | TyKind::FnDef(_)
         | TyKind::FnPtr(_) => Vec::new(),
-        TyKind::Ref(_, _) | TyKind::RawPtr(_, _)
-            if items.traits[t].lang.is_some_and(|l| l.as_str() == "unpin") =>
-        {
+        TyKind::Ref(_, _) | TyKind::RawPtr(_, _) if items.traits[t].lang == Some(sym::unpin) => {
             Vec::new()
         }
         TyKind::Dynamic(object) if object.auto_traits.iter().any(|bound| bound.trait_ == t) => {
@@ -2834,7 +2921,7 @@ pub fn auto_trait_requirements(
         TyKind::Array(ty, _) | TyKind::Slice(ty) => vec![ty],
         TyKind::Ref(Mutability::Mut, _) if unwind_safe => return None,
         TyKind::Ref(_, ty) | TyKind::RawPtr(_, ty) if unwind_safe => {
-            let shared = *items.lang_traits.get(&Symbol::intern("ref_unwind_safe"))?;
+            let shared = *items.lang_traits.get(&sym::ref_unwind_safe)?;
             trait_ref = TraitRef {
                 trait_: shared,
                 name: items.traits[shared].name,
@@ -2847,7 +2934,7 @@ pub fn auto_trait_requirements(
             // &T: Send requires T: Sync; &mut T: Send requires T: Send.
             // Both reference kinds are Sync exactly when T is Sync.
             if m == Mutability::Not {
-                let sync = *items.lang_traits.get(&Symbol::intern("sync"))?;
+                let sync = *items.lang_traits.get(&sym::sync)?;
                 trait_ref = TraitRef {
                     trait_: sync,
                     name: items.traits[sync].name,
@@ -2860,7 +2947,7 @@ pub fn auto_trait_requirements(
         // still be a variable, and must not look like an empty capture list.
         TyKind::Closure(_, args) => vec![ClosureArgs::split(args).upvars],
         TyKind::Adt(adt, args)
-            if send_sync && crate::is_lang_struct(items, adt.strukt, "coroutine") =>
+            if send_sync && crate::is_lang(items, adt.strukt, sym::coroutine) =>
         {
             let TyKind::Closure(id, closure_args) = args.first()?.kind() else {
                 return None;
@@ -2876,27 +2963,27 @@ pub fn auto_trait_requirements(
             if sigs.impl_index.has_nominal_impl(t, adt.strukt) {
                 return None;
             }
-            if crate::is_lang_struct(items, adt.strukt, "phantom_pinned")
-                && items.traits[t].lang.is_some_and(|l| l.as_str() == "unpin")
+            if crate::is_lang(items, adt.strukt, sym::phantom_pinned)
+                && items.traits[t].lang == Some(sym::unpin)
             {
                 return None;
             }
             // The direct interior-mutability primitives are never structurally Sync.
-            if (crate::is_lang_struct(items, adt.strukt, "cell")
-                || crate::is_lang_struct(items, adt.strukt, "unsafe_cell"))
-                && items.traits[t].lang.is_some_and(|l| l.as_str() == "sync")
+            if (crate::is_lang(items, adt.strukt, sym::cell)
+                || crate::is_lang(items, adt.strukt, sym::unsafe_cell))
+                && items.traits[t].lang == Some(sym::sync)
             {
                 return None;
             }
             // Cell stores T directly in this facade, but has UnsafeCell's
             // shared-mutation contract just like Rust's representation.
-            if (crate::is_lang_struct(items, adt.strukt, "unsafe_cell")
-                || crate::is_lang_struct(items, adt.strukt, "cell"))
+            if (crate::is_lang(items, adt.strukt, sym::unsafe_cell)
+                || crate::is_lang(items, adt.strukt, sym::cell))
                 && ref_unwind_safe
             {
                 return None;
             }
-            if crate::is_lang_struct(items, adt.strukt, "phantom_data") {
+            if crate::is_lang(items, adt.strukt, sym::phantom_data) {
                 args.to_vec()
             } else {
                 sigs.structs[adt.strukt]
@@ -2931,12 +3018,12 @@ pub fn is_builtin_copy(items: &ItemTree, t: TraitId, ty: Ty) -> bool {
         // `!` is too, as rustc's `core` has it, which the hidden type
         // of a function that only calls itself is.
         TyKind::Ref(Mutability::Not, _) | TyKind::Never => {
-            matches!(lang, Some(l) if l.as_str() == "copy" || l.as_str() == "clone")
+            matches!(lang, Some(sym::copy | sym::clone))
         }
         // Cloning copies the value without calling it or relating its
         // signature's types or higher-ranked input lifetimes.
         TyKind::FnDef(_) | TyKind::FnPtr(_) => {
-            matches!(lang, Some(l) if l.as_str() == "copy" || l.as_str() == "clone")
+            matches!(lang, Some(sym::copy | sym::clone))
         }
         _ => false,
     }
@@ -2946,9 +3033,7 @@ pub fn is_builtin_copy(items: &ItemTree, t: TraitId, ty: Ty) -> bool {
 pub fn is_builtin_trait(items: &ItemTree, t: TraitId, ty: Ty) -> bool {
     is_builtin_copy(items, t, ty)
         || (matches!(ty.kind(), TyKind::FnPtr(_))
-            && items.traits[t]
-                .lang
-                .is_some_and(|lang| matches!(lang.as_str(), "Debug" | "fn_ptr_trait")))
+            && matches!(items.traits[t].lang, Some(sym::Debug | sym::fn_ptr_trait)))
 }
 
 /// Whether values of `ty` are copied rather than moved, given `env`, the
@@ -2964,7 +3049,7 @@ pub fn is_copy(items: &ItemTree, sigs: &Signatures, env: &[Predicate], ty: Ty) -
             .all(|&t| is_copy(items, sigs, env, t)),
         TyKind::Ref(Mutability::Mut, _) => false,
         TyKind::Adt(..) | TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) => {
-            let Some(&copy) = items.lang_traits.get(&flux_intern::sym::copy) else {
+            let Some(&copy) = items.lang_traits.get(&sym::copy) else {
                 return false;
             };
             let goal = Predicate {
@@ -3011,16 +3096,14 @@ pub fn closure_goal(items: &ItemTree, t: TraitId, args: GenericArgs) -> ClosureG
     }
     // Copy and Clone each propagate through the captured values.
     match items.traits[t].lang {
-        Some(l) if l.as_str() == "copy" || l.as_str() == "clone" => {
-            ClosureGoal::Upvars(parts.upvar_types())
-        }
+        Some(sym::copy | sym::clone) => ClosureGoal::Upvars(parts.upvar_types()),
         _ => ClosureGoal::No,
     }
 }
 
 /// The built-in Copy trait reference.
 pub fn copy_trait_ref(items: &ItemTree) -> Option<TraitRef> {
-    let copy = *items.lang_traits.get(&flux_intern::sym::copy)?;
+    let copy = *items.lang_traits.get(&sym::copy)?;
     Some(TraitRef {
         trait_: copy,
         name: items.traits[copy].name,
@@ -3047,7 +3130,7 @@ pub fn closure_output(items: &ItemTree, alias: AliasTy) -> Option<Ty> {
 
 /// The `impl Drop` block of `strukt`, if it has one.
 pub fn drop_impl(items: &ItemTree, sigs: &Signatures, strukt: StructId) -> Option<ImplId> {
-    let drop = *items.lang_traits.get(&flux_intern::sym::drop)?;
+    let drop = *items.lang_traits.get(&sym::drop)?;
     let head = Some(crate::impl_index::Head::Adt(strukt));
     sigs.impl_index.impls_with_head(items, drop, head).find(|&imp| {
         matches!(sigs.impls.get(imp).map(|t| t.kind()), Some(TyKind::Adt(adt, _)) if adt.strukt == strukt)
@@ -3097,9 +3180,7 @@ impl DropWalk<'_> {
                 .iter()
                 .any(|&e| self.needs_drop(e)),
             // Holds a value it never drops.
-            TyKind::Adt(adt, _) if crate::is_lang_struct(items, adt.strukt, "manually_drop") => {
-                false
-            }
+            TyKind::Adt(adt, _) if crate::is_lang(items, adt.strukt, sym::manually_drop) => false,
             TyKind::Adt(adt, args) => {
                 self.structs += 1;
                 let remember = self.structs > Self::UNREMEMBERED;
@@ -3137,7 +3218,7 @@ pub fn is_destructor(items: &ItemTree, function: FunctionId) -> bool {
         None => None,
     };
     t.and_then(|t| items.traits[t].lang)
-        .is_some_and(|lang| lang == flux_intern::sym::drop)
+        .is_some_and(|lang| lang == sym::drop)
 }
 
 /// The function a call of `instance` calls: for a trait's method with
@@ -3253,9 +3334,9 @@ pub fn has_interior_mutability(items: &ItemTree, sigs: &Signatures, ty: Ty) -> b
         }
         match ty.kind() {
             TyKind::Adt(adt, _)
-                if ["cell", "ref_cell", "unsafe_cell"]
+                if [sym::cell, sym::ref_cell, sym::unsafe_cell]
                     .iter()
-                    .any(|lang| crate::is_lang_struct(items, adt.strukt, lang)) =>
+                    .any(|&lang| crate::is_lang(items, adt.strukt, lang)) =>
             {
                 true
             }

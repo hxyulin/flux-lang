@@ -44,8 +44,10 @@ pub(crate) fn check(
         if from == to {
             continue;
         }
-        if let (TyKind::Ref(_, a) | TyKind::RawPtr(_, a), TyKind::Ref(_, b) | TyKind::RawPtr(_, b)) =
-            (from.kind(), to.kind())
+        if let (
+            TyKind::Ref(_, a) | TyKind::RawPtr(_, a),
+            TyKind::Ref(_, b) | TyKind::RawPtr(_, b),
+        ) = (from.kind(), to.kind())
         {
             // A shared unsized tail gives both pointers the same metadata
             // width. Reference validity remains the caller's responsibility.

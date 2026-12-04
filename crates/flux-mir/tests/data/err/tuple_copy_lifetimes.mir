@@ -1,0 +1,192 @@
+fn a1<'a>(_1: (X,)) -> ((X,), (X,)) {
+    let mut _0: ((X,), (X,));
+    let _2: (X,);
+    let _3: (X,);
+
+    bb0: {
+        _2 = copy _1;
+        _3 = copy _1;
+        _0 = (copy _2, copy _3);
+        return;
+    }
+}
+
+fn a2<'a>(_1: X) -> (X, X) {
+    let mut _0: (X, X);
+    let _2: X;
+    let _3: X;
+
+    bb0: {
+        _2 = copy _1;
+        _3 = copy _1;
+        _0 = (copy _2, copy _3);
+        return;
+    }
+}
+
+fn a3<'a>(_1: [(X, u8); 2]) -> [[(X, u8); 2]; 2] {
+    let mut _0: [[(X, u8); 2]; 2];
+    let _2: [(X, u8); 2];
+    let _3: [(X, u8); 2];
+
+    bb0: {
+        _2 = copy _1;
+        _3 = copy _1;
+        _0 = [copy _2, copy _3];
+        return;
+    }
+}
+
+fn a5<'a>(_1: (u8, (u8, X))) -> () {
+    let mut _0: ();
+    let _2: (u8, X); // y
+    let _3: (u8, X); // z
+
+    bb0: {
+        _2 = copy _1.1;
+        _3 = copy _1.1;
+        _0 = const ();
+        StorageDead(_3);
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a6<'a>(_1: X) -> () {
+    let mut _0: ();
+    let _2: {closure}; // c
+    let _3: {closure}; // d
+    let _4: {closure}; // e
+
+    bb0: {
+        _2 = {closure}(copy _1);
+        _3 = copy _2;
+        _4 = copy _2;
+        _0 = const ();
+        StorageDead(_4);
+        StorageDead(_3);
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a6<'a>::{closure#3} as Fn(_1: &{closure}, _2: ()) -> () {
+    let mut _0: ();
+    let _3: &X; // _y
+
+    bb0: {
+        _3 = &(*_1).0;
+        _0 = const ();
+        StorageDead(_3);
+        return;
+    }
+}
+
+fn a6<'a>::{closure#3} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+    let mut _0: ();
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &(*_1);
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a6<'a>::{closure#3} as FnOnce(_1: {closure}, _2: ()) -> () {
+    let mut _0: ();
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &_1;
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn a9<'a>(_1: Option<(X,)>) -> (Option<(X,)>, Option<(X,)>) {
+    let mut _0: (Option<(X,)>, Option<(X,)>);
+    let _2: Option<(X,)>;
+    let _3: Option<(X,)>;
+
+    bb0: {
+        _2 = copy _1;
+        _3 = copy _1;
+        _0 = (copy _2, copy _3);
+        return;
+    }
+}
+
+fn b1<'a>(_1: (X,)) -> X {
+    let mut _0: X;
+
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+
+fn b2<'a>(_1: (X,)) -> [(X,); 3] {
+    let mut _0: [(X,); 3];
+    let _2: (X,);
+
+    bb0: {
+        _2 = copy _1;
+        _0 = [copy _2; 3];
+        return;
+    }
+}
+
+fn b4<'a>(_1: &(X,)) -> (X,) {
+    let mut _0: (X,);
+
+    bb0: {
+        _0 = copy (*_1);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+fn <X<'a> as $crate0::clone::Clone>::clone(_1: &X) -> X {
+    let mut _0: X;
+    let _2: &u8;
+    let _3: &&u8;
+
+    bb0: {
+        _3 = &(*_1).0;
+        _2 = clone::<&u8>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = X(copy _2);
+        return;
+    }
+}
+
+error 242..243: lifetime may not live long enough
+error 295..296: lifetime may not live long enough
+error 366..367: lifetime may not live long enough
+error 420..423: lifetime may not live long enough
+error 478..514: lifetime may not live long enough
+error 626..627: lifetime may not live long enough
+error 672..675: lifetime may not live long enough
+error 725..726: lifetime may not live long enough
+error 775..777: lifetime may not live long enough

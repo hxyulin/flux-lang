@@ -33,17 +33,16 @@ fn check(_1: u32) -> u32 {
         _5 = copy _2;
         _4 = Option::Some(copy _5);
         _8 = discriminant(_2);
-        switchInt(copy _8) -> [1: bb4, otherwise: bb3];
+        switchInt(copy _8) -> [1: bb4, 0: bb7, otherwise: bb6];
     }
 
     bb2: {
         _12 = discriminant(_4);
-        switchInt(copy _12) -> [0: bb11, otherwise: bb10];
+        switchInt(copy _12) -> [0: bb11, 1: bb14, otherwise: bb17];
     }
 
     bb3: {
-        _10 = discriminant(_2);
-        switchInt(copy _10) -> [0: bb7, otherwise: bb6];
+        unreachable;
     }
 
     bb4: {
@@ -73,12 +72,11 @@ fn check(_1: u32) -> u32 {
 
     bb9: {
         _19 = discriminant(_6);
-        switchInt(copy _19) -> [0: bb24, otherwise: bb23];
+        switchInt(copy _19) -> [0: bb24, 1: bb27, otherwise: bb26];
     }
 
     bb10: {
-        _13 = discriminant(_4);
-        switchInt(copy _13) -> [1: bb14, otherwise: bb13];
+        unreachable;
     }
 
     bb11: {
@@ -91,13 +89,12 @@ fn check(_1: u32) -> u32 {
     }
 
     bb13: {
-        _16 = discriminant(_4);
-        switchInt(copy _16) -> [1: bb18, otherwise: bb17];
+        unreachable;
     }
 
     bb14: {
         _14 = discriminant((_4 as #1).0);
-        switchInt(copy _14) -> [0: bb15, otherwise: bb13];
+        switchInt(copy _14) -> [0: bb15, 1: bb19, otherwise: bb17];
     }
 
     bb15: {
@@ -114,8 +111,7 @@ fn check(_1: u32) -> u32 {
     }
 
     bb18: {
-        _17 = discriminant((_4 as #1).0);
-        switchInt(copy _17) -> [1: bb19, otherwise: bb17];
+        unreachable;
     }
 
     bb19: {
@@ -142,8 +138,7 @@ fn check(_1: u32) -> u32 {
     }
 
     bb23: {
-        _21 = discriminant(_6);
-        switchInt(copy _21) -> [1: bb27, otherwise: bb26];
+        unreachable;
     }
 
     bb24: {

@@ -62,16 +62,25 @@ impl Collector<'_> {
                     Some("ignore") => ignored = true,
                     Some("should_panic") => {
                         expected = "Some(None)".into();
-                        if let Some(tree) = attr.meta().and_then(|meta| meta.token_tree()) {
-                            let mut tokens = Vec::new();
-                            macros::tt::tokens_of(tree.syntax(), &mut tokens);
-                            if let Some(token) =
-                                tokens.iter().find(|token| token.kind == SyntaxKind::STRING)
-                                && let Ok(message) =
-                                    crate::literal::unescape_str(token.text.as_str())
-                            {
-                                expected = format!("Some(Some({message:?}))");
+                        let Some(meta) = attr.meta() else {
+                            continue;
+                        };
+                        let message: Option<String> = match meta.token_tree() {
+                            Some(tree) => {
+                                let mut tokens = Vec::new();
+                                macros::tt::tokens_of(tree.syntax(), &mut tokens);
+                                tokens
+                                    .iter()
+                                    .find(|token| token.kind == SyntaxKind::STRING)
+                                    .map(|token| token.text.to_string())
                             }
+                            None => super::super::attributes::string_value(meta)
+                                .map(|token| token.text().to_owned()),
+                        };
+                        if let Some(message) = message
+                            && let Ok(message) = crate::literal::unescape_str(&message)
+                        {
+                            expected = format!("Some(Some({message:?}))");
                         }
                     }
                     _ => {}

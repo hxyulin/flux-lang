@@ -24,25 +24,29 @@ fn native_atomic_ir_and_instructions_survive_optimization() {
         for function in &module.functions {
             for (_, inst) in function.layout_insts() {
                 // Entry-point argument capture adds pointer atomics, and the
-                // panic backtrace hint uses an AtomicBool. Neither belongs to
-                // the AtomicUsize operations checked below.
+                // panic backtrace hint uses an AtomicBool, and std's locks use
+                // AtomicU32. None of them belong to the AtomicUsize operations
+                // checked below.
                 match function.inst_data(inst) {
                     InstData::AtomicLoad {
-                        ty: Type::Ptr | Type::I8,
+                        ty: Type::Ptr | Type::I8 | Type::I32,
                         ..
                     } => continue,
                     InstData::AtomicStore { value, .. }
-                        if matches!(function.value_type(*value), Type::Ptr | Type::I8) =>
+                        if matches!(
+                            function.value_type(*value),
+                            Type::Ptr | Type::I8 | Type::I32
+                        ) =>
                     {
                         continue;
                     }
                     InstData::AtomicRmw { args, .. }
-                        if function.value_type(args[1]) == Type::I8 =>
+                        if matches!(function.value_type(args[1]), Type::I8 | Type::I32) =>
                     {
                         continue;
                     }
                     InstData::AtomicCas { args, .. }
-                        if function.value_type(args[1]) == Type::I8 =>
+                        if matches!(function.value_type(args[1]), Type::I8 | Type::I32) =>
                     {
                         continue;
                     }

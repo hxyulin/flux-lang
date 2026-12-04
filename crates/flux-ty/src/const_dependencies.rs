@@ -45,8 +45,7 @@ pub fn stores_adt(
 /// Rust's null-pointer constructors query pointer metadata, unlike an ordinary
 /// generic function whose signature merely mentions its type parameter.
 pub fn queries_pointer_metadata(items: &ItemTree, function: flux_hir::FunctionId) -> bool {
-    let function = &items.functions[function];
-    items.is_core(function.loc.module)
-        && items.modules[function.loc.module].name.as_str() == "ptr"
-        && matches!(function.name.as_str(), "null" | "null_mut")
+    ["ptr_null", "ptr_null_mut"]
+        .iter()
+        .any(|lang| items.lang_fns.get(&flux_intern::Symbol::intern(lang)) == Some(&function))
 }

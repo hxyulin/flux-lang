@@ -32,7 +32,8 @@ Path =
   (qualifier:Path '::')? segment:PathSegment
 
 PathSegment =
-  '::'? NameRef ('::'? GenericArgList | ParenthesizedArgList RetType?)?
+  leading_colons:'::'? NameRef
+  (turbofish_colons:'::'? GenericArgList | ParenthesizedArgList RetType?)?
 | '<' self_ty:Type ('as' trait_ty:PathType)? '>'
 
 GenericArgList =

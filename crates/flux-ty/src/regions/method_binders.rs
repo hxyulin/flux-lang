@@ -127,19 +127,11 @@ fn constrained_inputs(
         out.extend_from_slice(row);
         return Some(());
     }
-    let direct = match ty.kind() {
-        TyKind::Ref(..) => 1,
-        TyKind::Adt(adt, _) => items.structs[adt.strukt].generics.lifetimes.len(),
-        _ => 0,
-    };
-    out.extend_from_slice(row.get(..direct)?);
-    let mut at = direct;
-    for child in ty.children() {
-        let count = slots(items, child);
-        constrained_inputs(items, child, row.get(at..at + count)?, out)?;
-        at += count;
-    }
-    (at == row.len()).then_some(())
+    let (own, types) = split_row(items, ty, row)?;
+    out.extend(own);
+    types
+        .into_iter()
+        .try_for_each(|(ty, row)| constrained_inputs(items, ty, row, out))
 }
 
 /// Keep the written return's lifetime occurrences while removing placeholders

@@ -19,9 +19,9 @@ pub struct SipHasher13 {
 }
 
 trait Sip {
-    const COMPRESS: usize;
-    const FINALIZE: usize;
     const MARKER: &'static str;
+    fn compress(state: State) -> State;
+    fn finalize(state: State) -> State;
 }
 
 #[derive(Clone, Debug)]
@@ -30,15 +30,19 @@ struct Sip13Rounds;
 struct Sip24Rounds;
 
 impl Sip for Sip13Rounds {
-    const COMPRESS: usize = 1;
-    const FINALIZE: usize = 3;
     const MARKER: &'static str = "core::hash::sip::Sip13Rounds";
+    #[inline(always)]
+    fn compress(state: State) -> State { state.round() }
+    #[inline(always)]
+    fn finalize(state: State) -> State { state.round().round().round() }
 }
 
 impl Sip for Sip24Rounds {
-    const COMPRESS: usize = 2;
-    const FINALIZE: usize = 4;
     const MARKER: &'static str = "core::hash::sip::Sip24Rounds";
+    #[inline(always)]
+    fn compress(state: State) -> State { state.round().round() }
+    #[inline(always)]
+    fn finalize(state: State) -> State { state.round().round().round().round() }
 }
 
 #[derive(Clone)]
@@ -76,23 +80,28 @@ struct State {
 }
 
 impl State {
-    fn round(&mut self) {
-        self.v0 = self.v0.wrapping_add(self.v1);
-        self.v1 = self.v1.rotate_left(13) ^ self.v0;
-        self.v0 = self.v0.rotate_left(32);
-        self.v2 = self.v2.wrapping_add(self.v3);
-        self.v3 = self.v3.rotate_left(16) ^ self.v2;
-        self.v0 = self.v0.wrapping_add(self.v3);
-        self.v3 = self.v3.rotate_left(21) ^ self.v0;
-        self.v2 = self.v2.wrapping_add(self.v1);
-        self.v1 = self.v1.rotate_left(17) ^ self.v2;
-        self.v2 = self.v2.rotate_left(32);
+    #[inline(always)]
+    fn round(self) -> State {
+        let State { mut v0, mut v2, mut v1, mut v3 } = self;
+        v0 = v0.wrapping_add(v1);
+        v1 = v1.rotate_left(13) ^ v0;
+        v0 = v0.rotate_left(32);
+        v2 = v2.wrapping_add(v3);
+        v3 = v3.rotate_left(16) ^ v2;
+        v0 = v0.wrapping_add(v3);
+        v3 = v3.rotate_left(21) ^ v0;
+        v2 = v2.wrapping_add(v1);
+        v1 = v1.rotate_left(17) ^ v2;
+        v2 = v2.rotate_left(32);
+        State { v0, v2, v1, v3 }
     }
 
-    fn compress<S: Sip>(&mut self, word: u64) {
+    #[inline(always)]
+    fn compress<S: Sip>(mut self, word: u64) -> State {
         self.v3 ^= word;
-        for _ in 0..S::COMPRESS { self.round(); }
-        self.v0 ^= word;
+        let mut state = S::compress(self);
+        state.v0 ^= word;
+        state
     }
 }
 
@@ -115,23 +124,44 @@ impl<S: Sip> Hasher<S> {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        self.length = self.length.wrapping_add(bytes.len());
-        for &byte in bytes {
-            self.tail |= (byte as u64) << (self.ntail * 8);
-            self.ntail += 1;
-            if self.ntail == 8 {
-                self.state.compress::<S>(self.tail);
-                self.tail = 0;
-                self.ntail = 0;
+        let mut bytes = bytes;
+        while let Some((word, rest)) = bytes.split_first_chunk::<8>() {
+            self.write_word(u64::from_le_bytes(*word), 8);
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            let mut word = 0;
+            for (i, &byte) in bytes.iter().enumerate() {
+                word |= (byte as u64) << (i * 8);
             }
+            self.write_word(word, bytes.len());
+        }
+    }
+
+    /// Writes the `size` low bytes of `word`, whose others are zero.
+    #[inline(always)]
+    fn write_word(&mut self, word: u64, size: usize) {
+        self.length = self.length.wrapping_add(size);
+        if size == 8 && self.ntail == 0 {
+            self.state = self.state.compress::<S>(word);
+            return;
+        }
+        let filled = self.ntail * 8;
+        self.tail |= word << filled;
+        self.ntail += size;
+        if self.ntail >= 8 {
+            self.state = self.state.compress::<S>(self.tail);
+            self.ntail -= 8;
+            // `filled` is not 0, or `size` would be 8.
+            self.tail = word >> (64 - filled);
         }
     }
 
     fn finish(&self) -> u64 {
-        let mut state = self.state;
-        state.compress::<S>(self.tail | ((self.length as u64 & 0xff) << 56));
+        let last = self.tail | ((self.length as u64 & 0xff) << 56);
+        let mut state = self.state.compress::<S>(last);
         state.v2 ^= 0xff;
-        for _ in 0..S::FINALIZE { state.round(); }
+        let state = S::finalize(state);
         state.v0 ^ state.v1 ^ state.v2 ^ state.v3
     }
 }
@@ -152,6 +182,16 @@ impl Default for SipHasher {
 
 impl WriteHash for SipHasher {
     fn write(&mut self, bytes: &[u8]) { self.0.hasher.write(bytes); }
+    #[inline]
+    fn write_u8(&mut self, i: u8) { self.0.hasher.write_word(i as u64, 1); }
+    #[inline]
+    fn write_u16(&mut self, i: u16) { self.0.hasher.write_word(i.to_le() as u64, 2); }
+    #[inline]
+    fn write_u32(&mut self, i: u32) { self.0.hasher.write_word(i.to_le() as u64, 4); }
+    #[inline]
+    fn write_u64(&mut self, i: u64) { self.0.hasher.write_word(i.to_le(), 8); }
+    #[inline]
+    fn write_usize(&mut self, i: usize) { self.write_u64(i as u64); }
     fn finish(&self) -> u64 { self.0.hasher.finish() }
 }
 
@@ -167,5 +207,15 @@ impl Default for SipHasher13 {
 
 impl WriteHash for SipHasher13 {
     fn write(&mut self, bytes: &[u8]) { self.hasher.write(bytes); }
+    #[inline]
+    fn write_u8(&mut self, i: u8) { self.hasher.write_word(i as u64, 1); }
+    #[inline]
+    fn write_u16(&mut self, i: u16) { self.hasher.write_word(i.to_le() as u64, 2); }
+    #[inline]
+    fn write_u32(&mut self, i: u32) { self.hasher.write_word(i.to_le() as u64, 4); }
+    #[inline]
+    fn write_u64(&mut self, i: u64) { self.hasher.write_word(i.to_le(), 8); }
+    #[inline]
+    fn write_usize(&mut self, i: usize) { self.write_u64(i as u64); }
     fn finish(&self) -> u64 { self.hasher.finish() }
 }

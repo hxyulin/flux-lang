@@ -43,13 +43,15 @@ fn panicking_drops_preserve_collection_counts() {
             }))
             .is_err()
         );
-        assert_eq!(map.len(), 19);
+        // `clear` leaks the entries after the one that panics, as std does.
+        let left = if clear { 0 } else { 19 };
+        assert_eq!(map.len(), left);
         assert_eq!(map.iter().count(), map.len());
         assert_eq!(map.iter().len(), map.len());
         for key in 20..40 {
             map.insert(key, Owner(&panic));
         }
-        assert_eq!(map.len(), 39);
+        assert_eq!(map.len(), left + 20);
         map.clear();
         assert!(map.is_empty());
         map.insert(99, Owner(&panic));

@@ -7,6 +7,7 @@ use flux_hir::{ConstId, FunctionId, ItemCounts, ItemTree};
 use flux_ty::{ClosureId, ClosureKind, ClosureOwner};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::flib::BuiltinPrefix;
 use crate::mono::{ValueReference, visit_value_references};
 use crate::{Body, FileMir};
 
@@ -235,7 +236,7 @@ impl ImportedMir {
             return Err(Error::new("invalid built-in MIR prefix"));
         }
         for (id, function) in items.functions.iter().take(items.core.functions as usize) {
-            if function.has_body && suite.bodies.get(id).is_none() {
+            if function.has_body && !suite.has_own_body(id) {
                 return Err(Error::new("missing built-in function MIR"));
             }
         }
@@ -323,8 +324,35 @@ impl ImportedMir {
     /// Keeps the checked builtin templates accessible to separate code
     /// generation without cloning them into the consumer's MIR.
     pub fn share_builtin_templates(mut self) -> Self {
-        self.mir.deferred_functions.builtin_prefix = self.builtins.clone();
+        self.mir.deferred_functions.builtin_prefix = self.builtin_prefix(None);
         self
+    }
+
+    fn builtin_prefix(&self, reached: Option<FxHashSet<FunctionId>>) -> Option<BuiltinPrefix> {
+        let suite = self.builtins.clone()?;
+        Some(BuiltinPrefix { suite, reached })
+    }
+
+    /// What a staged suite's function names, so that a compilation can borrow
+    /// the function without reading its body.
+    pub(crate) fn staged_callees(
+        &self,
+        id: FunctionId,
+    ) -> Option<impl Iterator<Item = FunctionId>> {
+        let staged = self.builtins.as_ref()?.staged_functions()?;
+        staged.contains(id).then(|| staged.callees(id))
+    }
+
+    /// Lends the suite functions that `mir` reached to it.
+    pub(crate) fn lend_builtins(&self, mir: &mut FileMir, reached: FxHashSet<FunctionId>) {
+        if self.mir.shared_builtin_mir().is_none()
+            && self
+                .builtins
+                .as_ref()
+                .is_some_and(|suite| suite.staged_functions().is_some())
+        {
+            mir.deferred_functions.builtin_prefix = self.builtin_prefix(Some(reached));
+        }
     }
 
     /// Supplies checked dependency MIR and explicit object requirements for codegen.
@@ -332,10 +360,8 @@ impl ImportedMir {
         &mut self,
         f: impl FnOnce(&FileMir, &[flux_ty::Instance]) -> T,
     ) -> T {
-        let previous = std::mem::replace(
-            &mut self.mir.deferred_functions.builtin_prefix,
-            self.builtins.clone(),
-        );
+        let every = self.builtin_prefix(None);
+        let previous = std::mem::replace(&mut self.mir.deferred_functions.builtin_prefix, every);
         let output = f(&self.mir, &self.required_instances);
         self.mir.deferred_functions.builtin_prefix = previous;
         output
@@ -367,10 +393,10 @@ impl ImportedMir {
         sigs: &flux_ty::Signatures,
         id: FunctionId,
     ) -> Result<Option<&Body>, Error> {
-        Ok(self
-            .mir
-            .function_body(items, sigs, id)?
-            .or_else(|| self.builtins.as_ref()?.bodies.get(id)))
+        match (self.mir.function_body(items, sigs, id)?, &self.builtins) {
+            (None, Some(suite)) => suite.own_body(id),
+            (body, _) => Ok(body),
+        }
     }
 
     /// A dependency constant's checked initializer.
@@ -425,15 +451,30 @@ impl ImportedMir {
                     .map(ClosureOwner::Function),
             );
         }
+        let staged = self
+            .builtins
+            .as_ref()
+            .and_then(|suite| suite.staged_functions());
+        if let Some(staged) = staged {
+            owners.extend(
+                staged
+                    .coroutines()
+                    .iter()
+                    .copied()
+                    .map(ClosureOwner::Function),
+            );
+        }
+        // The staged suite's constants and their closures are also in `mir`.
+        let suite = self.builtins.as_deref().filter(|_| staged.is_none());
         for (id, body) in self
             .unsummarized_functions()
-            .chain(self.builtins.iter().flat_map(|suite| suite.bodies.iter()))
+            .chain(suite.into_iter().flat_map(|suite| suite.bodies.iter()))
         {
             if crate::auto_traits::constructs_coroutine(items, body) {
                 owners.insert(ClosureOwner::Function(id));
             }
         }
-        for mir in std::iter::once(&self.mir).chain(self.builtins.iter().map(|mir| mir.as_ref())) {
+        for mir in std::iter::once(&self.mir).chain(suite) {
             for (id, body) in mir.consts.iter() {
                 if crate::auto_traits::constructs_coroutine(items, body) {
                     owners.insert(ClosureOwner::Const(id));
@@ -518,10 +559,9 @@ impl ImportedMir {
             self.mir.panic_strategy, target.panic_strategy,
             "checked dependency strategy"
         );
-        target
-            .deferred_functions
-            .builtin_prefix
-            .clone_from(&self.mir.deferred_functions.builtin_prefix);
+        if let Some(prefix) = &self.mir.deferred_functions.builtin_prefix {
+            target.deferred_functions.builtin_prefix = Some(prefix.clone());
+        }
         for (id, body) in self.mir.bodies.iter() {
             target.bodies.insert(id, body.clone());
         }
@@ -545,6 +585,9 @@ impl ImportedMir {
             }
         }
         let mut mir = self.mir;
+        if let Some(prefix) = source.deferred_functions.builtin_prefix {
+            mir.deferred_functions.builtin_prefix = Some(prefix);
+        }
         append(&mut mir.bodies, source.bodies);
         append(&mut mir.consts, source.consts);
         mir.closures.extend(source.closures);

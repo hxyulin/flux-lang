@@ -224,7 +224,55 @@ fn project_static_value(
     Ok(value)
 }
 
+/// Whether an array of type `ty` may be kept as storage filled with `byte`:
+/// a large one, whose elements are valid with those bytes.
+pub(crate) fn keeps_array_fill(ty: Ty, byte: u8) -> bool {
+    match ty.kind() {
+        TyKind::Array(element, len) if len.as_usize().is_some_and(|len| len >= MIN_FILL) => {
+            match element.kind() {
+                TyKind::Int(_) | TyKind::Float(_) => true,
+                TyKind::Bool => byte <= 1,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 impl Value {
+    /// An array of type `ty` whose elements are all `self`, or `None` if it
+    /// has too many.
+    pub(crate) fn repeated(self, ty: Ty) -> Option<Value> {
+        let count = ty.array_len().unwrap_or(0);
+        let byte = match self {
+            Value::Int { bits, .. } => bits as u8,
+            Value::Float { bits, .. } => bits as u8,
+            Value::Bool(b) => u8::from(b),
+            _ => 0,
+        };
+        let pattern = u128::from_ne_bytes([byte; 16]);
+        let filled = match self {
+            Value::Int { bits, ty } => truncate(pattern, ty) == bits,
+            Value::Float { bits, ty } => pattern as u64 >> (64 - ty.bits()) == bits,
+            Value::Bool(_) => true,
+            _ => false,
+        };
+        if filled && count <= MAX_FILL && keeps_array_fill(ty, byte) {
+            return Some(Value::ByteFill { ty, byte });
+        }
+        (count <= MAX_ELEMENTS)
+            .then(|| Value::Aggregate(std::iter::repeat_n(self, count as usize).collect()))
+    }
+
+    /// How many elements the array or slice `self` has.
+    pub fn array_len(&self) -> Option<u64> {
+        match self {
+            Value::Aggregate(elements) => Some(elements.len() as u64),
+            Value::ByteFill { ty, .. } => ty.array_len(),
+            _ => None,
+        }
+    }
+
     /// Substitute function instances stored in qualified promotion trees.
     /// The builder admits functions only inside immutable aggregates/references.
     pub fn map_functions(&self, mapper: &impl Fn(flux_ty::Instance) -> flux_ty::Instance) -> Self {
@@ -385,11 +433,37 @@ const CONST_DEPTH_LIMIT: usize = 128;
 /// How many statements a constant may run before evaluation gives up;
 /// rustc allows loops of millions of iterations.
 const STEP_LIMIT: u64 = 50_000_000;
-/// How deep calls may nest: rustc allows 128 frames, the constant's own
-/// included.
+/// How deep the types evaluation walks may nest.
 const DEPTH_LIMIT: u32 = 127;
-/// The most elements a repeat expression may make, each a value.
+
+thread_local! {
+    /// How much of this thread's stack evaluation may use. Evaluation
+    /// recurses, and constants that need others add up their frames.
+    static STACK_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(6 << 20) };
+}
+
+/// Runs `f` on a thread with a stack of `bytes`, for constants that need
+/// deeper calls than the default stack holds.
+pub fn with_stack<R: Send + 'static>(
+    bytes: usize,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> std::thread::Result<R> {
+    std::thread::Builder::new()
+        .name("main".to_owned())
+        .stack_size(bytes)
+        .spawn(move || {
+            STACK_BUDGET.set(bytes - bytes / 4);
+            f()
+        })
+        .expect("the system can start a thread")
+        .join()
+}
+/// The most elements an array in a constant may have, each a value.
 const MAX_ELEMENTS: u64 = 1 << 24;
+/// From how many elements on an array of equal numbers is kept as a fill.
+const MIN_FILL: u64 = 1 << 20;
+/// The most elements a fill may have: code generation writes them all.
+const MAX_FILL: u64 = 1 << 32;
 
 /// Evaluates constants on demand, each instance once.
 pub struct Evaluator<'a> {
@@ -409,6 +483,11 @@ pub struct Evaluator<'a> {
     promoted: Vec<&'a [Value]>,
     inline_constants: Vec<&'a [Body]>,
     inline_depth: u32,
+    /// How deep calls in a constant may nest: the crate's recursion limit
+    /// counts the constant's own frame too.
+    depth_limit: u32,
+    /// Where the outermost running frame is on this thread's stack.
+    stack_base: usize,
     /// Cleared frame storage, reused after a call returns (including errors).
     frames: Vec<Vec<Option<Value>>>,
     arguments: Vec<Vec<Value>>,
@@ -467,6 +546,11 @@ impl<'a> Evaluator<'a> {
             promoted: Vec::new(),
             inline_constants: Vec::new(),
             inline_depth: 0,
+            // An item tree without crates is a test's.
+            depth_limit: (items.crates.last()).map_or(DEPTH_LIMIT, |own| {
+                (own.recursion_limit.min(u32::MAX as usize) as u32).saturating_sub(1)
+            }),
+            stack_base: 0,
             frames: Vec::new(),
             arguments: Vec::new(),
             local_borrows: Vec::new(),
@@ -518,16 +602,18 @@ impl<'a> Evaluator<'a> {
         generics: GenericArgs,
         range: TextRange,
     ) -> Result<Value, EvalError> {
-        if self.inline_depth >= DEPTH_LIMIT {
+        if self.inline_depth >= self.depth_limit {
             return Err(error(
                 range,
                 "reached the configured maximum number of stack frames".into(),
             ));
         }
         self.inline_depth += 1;
+        // A promoted operand's arithmetic is its function's, which wraps.
+        let checked = body.inherits_overflow_checks;
         let result = self
             .switched(body)
-            .and_then(|()| self.run(body, Vec::new(), generics, self.inline_depth, true, None))
+            .and_then(|()| self.run(body, Vec::new(), generics, self.inline_depth, checked, None))
             .and_then(|value| {
                 let ty = flux_solve::traits::normalize(
                     self.items,
@@ -845,8 +931,8 @@ impl<'a> Evaluator<'a> {
             }
         };
         Ok(match (ty.kind(), inner.map(|v| &**v)) {
-            (TyKind::Slice(element), Some(Value::Aggregate(elements))) => {
-                Ty::array(element, elements.len() as u64)
+            (TyKind::Slice(element), Some(value)) if let Some(len) = value.array_len() => {
+                Ty::array(element, len)
             }
             (TyKind::Str | TyKind::CStr, Some(Value::Aggregate(elements))) => {
                 Ty::array(Ty::int(IntTy::U8), elements.len() as u64)
@@ -1104,10 +1190,7 @@ impl<'a> Evaluator<'a> {
             Value::PointerOffset { len: Some(len), .. } => Some(*len),
             Value::Ref(inner)
             | Value::InteriorRef(inner)
-            | Value::LocalRef { value: inner, .. } => match &**inner {
-                Value::Aggregate(elements) => Some(elements.len() as u64),
-                _ => None,
-            },
+            | Value::LocalRef { value: inner, .. } => inner.array_len(),
             Value::Static(id) => self.sigs.consts[*id].array_len(),
             Value::StaticPart { id, path } => {
                 static_path_type(self.items, self.sigs, self.sigs.consts[*id], path)
@@ -1140,10 +1223,7 @@ impl<'a> Evaluator<'a> {
             Value::FramePointer { ty, .. } => ty.array_len(),
             Value::Ref(inner)
             | Value::InteriorRef(inner)
-            | Value::LocalRef { value: inner, .. } => match &**inner {
-                Value::Aggregate(elements) => Some(elements.len() as u64),
-                _ => None,
-            },
+            | Value::LocalRef { value: inner, .. } => inner.array_len(),
             _ => None,
         });
         let (mut pointer, source, mut offset) = self.pointer_origin(value, source_ty, range)?;
@@ -2531,10 +2611,7 @@ impl<'a> Evaluator<'a> {
                 let count = match &value {
                     Value::Ref(inner)
                     | Value::InteriorRef(inner)
-                    | Value::LocalRef { value: inner, .. } => match &**inner {
-                        Value::Aggregate(elements) => Some(elements.len() as u64),
-                        _ => None,
-                    },
+                    | Value::LocalRef { value: inner, .. } => inner.array_len(),
                     _ => None,
                 };
                 (element, count)
@@ -2706,6 +2783,9 @@ impl<'a> Evaluator<'a> {
                 ));
             }
             let value = if name.as_str() == "size_of" {
+                if layout.size >= crate::layout::TOO_BIG {
+                    return Err(error(range, crate::layout::too_big(ty)));
+                }
                 layout.size
             } else {
                 layout.align
@@ -2887,6 +2967,17 @@ impl<'a> Evaluator<'a> {
         checked: bool,
         caller_location: Option<(FileId, u32)>,
     ) -> Result<Value, EvalError> {
+        let frame = 0u8;
+        let address = &raw const frame as usize;
+        if self.promoted.is_empty() {
+            self.stack_base = address;
+        }
+        if self.stack_base.abs_diff(address) > STACK_BUDGET.get() {
+            return Err(error(
+                body.blocks[Body::entry()].terminator.range,
+                "reached the configured maximum number of stack frames".to_owned(),
+            ));
+        }
         self.promoted.push(&body.promoted);
         self.inline_constants.push(&body.inline_constants);
         let mut locals = self.frames.pop().unwrap_or_default();
@@ -3682,7 +3773,7 @@ impl<'a> Evaluator<'a> {
             self.switched(callee).map_err(|e| at_call(e, range))?;
             self.switched.insert(func);
         }
-        if depth >= DEPTH_LIMIT {
+        if depth >= self.depth_limit {
             return Err(error(
                 range,
                 "reached the configured maximum number of stack frames".to_owned(),
@@ -4166,14 +4257,19 @@ impl<'a> Evaluator<'a> {
             }
             Rvalue::Repeat(op, count) => {
                 let value = self.operand(body, locals, generics, op, range)?;
+                let element = flux_solve::traits::normalize(
+                    self.items,
+                    self.sigs,
+                    &[],
+                    body.operand_ty(op, self.sigs).subst(generics),
+                );
                 let count = count.subst(generics).as_usize().unwrap_or(0);
-                if count > MAX_ELEMENTS {
-                    return Err(error(
+                value.repeated(Ty::array(element, count)).ok_or_else(|| {
+                    error(
                         range,
                         "arrays this large in constants are not supported yet".to_owned(),
-                    ));
-                }
-                Ok(Value::Aggregate(vec![value; count as usize].into()))
+                    )
+                })
             }
             // An array's length is its type's; a slice is behind a
             // reference.
@@ -4226,8 +4322,8 @@ impl<'a> Evaluator<'a> {
                         &Operand::Copy(place.clone()),
                         range,
                     )? {
-                        Value::Aggregate(elements) => Ok(Value::Int {
-                            bits: elements.len() as u128,
+                        value if let Some(len) = value.array_len() => Ok(Value::Int {
+                            bits: u128::from(len),
                             ty: IntTy::Usize,
                         }),
                         _ => Err(error(
@@ -4318,7 +4414,11 @@ impl<'a> Evaluator<'a> {
                                 mark_raw_origin(&mut pointer);
                             } else {
                                 match &pointer {
-                                    Value::PointerView { pointer, source, target } => {
+                                    Value::PointerView {
+                                        pointer,
+                                        source,
+                                        target,
+                                    } => {
                                         self.pointer_value(pointer, *source, *target, range)?;
                                     }
                                     _ => {
@@ -5182,6 +5282,24 @@ fn project_with_reader(
                 return project_with_reader(
                     locals,
                     &part,
+                    &projection[k + 1..],
+                    range,
+                    origin,
+                    reader,
+                );
+            }
+            // An element needs none of the others.
+            (
+                ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. },
+                Value::ByteFill { ty, byte },
+            ) if let TyKind::Array(element, _) = ty.kind() => {
+                let element = Value::ByteFill {
+                    ty: element,
+                    byte: *byte,
+                };
+                return project_with_reader(
+                    locals,
+                    &element,
                     &projection[k + 1..],
                     range,
                     origin,

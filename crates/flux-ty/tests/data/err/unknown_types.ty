@@ -1,0 +1,21 @@
+fn negation() -> ()
+    a@0: f64
+    neg@1: {closure}
+fn not() -> ()
+    b@0: bool
+    not@1: {closure}
+fn let_slice() -> ()
+    a@0: u8
+    b@1: u8
+    x@2: u8
+    y@3: u8
+fn let_else_slice() -> ()
+    a@0: {error}
+    x@1: u8
+fn match_slice() -> u8
+    a@0: {error}
+    b@1: {error}
+error 85..86: type annotations needed
+error 135..136: type annotations needed
+error 285..288: type annotations needed
+error 413..419: type annotations needed

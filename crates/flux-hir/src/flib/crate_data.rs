@@ -12,7 +12,10 @@ impl Encode for CrateData {
         self.name.encode(e)?;
         self.root.encode(e)?;
         self.edition.encode(e)?;
-        self.recursion_limit.encode(e)?;
+        // A limit, not the length of a record.
+        u32::try_from(self.recursion_limit)
+            .unwrap_or(u32::MAX)
+            .encode(e)?;
         self.externs.encode(e)?;
         self.extern_aliases.encode(e)?;
         self.dependencies.encode(e)?;
@@ -40,7 +43,7 @@ impl Decode for CrateData {
         let name = Decode::decode(d)?;
         let root = Decode::decode(d)?;
         let edition = Decode::decode(d)?;
-        let recursion_limit = Decode::decode(d)?;
+        let recursion_limit = u32::decode(d)? as usize;
         let externs = Decode::decode(d)?;
         let extern_aliases = Decode::decode(d)?;
         let dependencies = Decode::decode(d)?;

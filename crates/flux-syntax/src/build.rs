@@ -46,10 +46,11 @@ pub(crate) fn build(lexed: LexedStr<'_>, output: Output) -> (TreeParts, Vec<Synt
     let Output {
         mut events,
         errors: mut messages,
+        misplaced_docs,
     } = output;
     let text = lexed.text();
     let edition = lexed.edition();
-    // Lexer errors name raw token indices, which compaction invalidates.
+    // These name raw token indices, which compaction invalidates.
     let mut errors: Vec<SyntaxError> = lexed
         .errors()
         .iter()
@@ -58,6 +59,14 @@ pub(crate) fn build(lexed: LexedStr<'_>, output: Output) -> (TreeParts, Vec<Synt
             range: lexed.token_range(e.token),
         })
         .collect();
+    errors.extend(
+        misplaced_docs
+            .into_iter()
+            .map(|(token, message)| SyntaxError {
+                message: message.to_owned(),
+                range: lexed.token_range(token as usize),
+            }),
+    );
     let (kinds, starts, _) = lexed.into_parts();
     let mut builder = Builder {
         text,

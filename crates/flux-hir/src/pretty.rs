@@ -7,8 +7,9 @@ use std::fmt::Write;
 use flux_syntax::ast::{ArithOp, BinaryOp, CmpOp, LogicOp, UnaryOp};
 
 use crate::{
-    Body, Diagnostic, Discriminant, Expr, ExprId, Function, Hir, Literal, LoopSource, Pat, PatId,
-    RecordTarget, Res, Stmt, StructKind, TypeRef, VariantPatternFields,
+    AsmOptions, AsmTemplatePiece, Body, Diagnostic, Discriminant, Expr, ExprId, Function, Hir,
+    Literal, LoopSource, Pat, PatId, PathGenerics, RecordTarget, Res, Stmt, StructKind, TypeRef,
+    VariantPatternFields,
 };
 
 pub(crate) fn file(hir: &Hir) -> String {
@@ -243,10 +244,14 @@ impl Printer<'_> {
         self.out.push('\n');
     }
 
-    /// The generic arguments written in expression `id`: `::<A>` for the
-    /// item, then `[Self<B>]` for its type's, if any.
+    /// The generic arguments written in expression `id`.
     fn generic_args(&mut self, id: ExprId) {
-        let Some(generics) = self.body.generic_args.get(id) else {
+        self.path_generics(self.body.generic_args.get(id));
+    }
+
+    /// `::<A>` for the item, then `[Self<B>]` for its type's, if any.
+    fn path_generics(&mut self, generics: Option<&PathGenerics>) {
+        let Some(generics) = generics else {
             return;
         };
         let list = |args: &crate::SegmentArgs| {
@@ -276,21 +281,38 @@ impl Printer<'_> {
         }
     }
 
+    /// A pattern, an or-pattern in parentheses.
     fn pat(&mut self, pat: PatId) {
+        let alternatives = matches!(self.body.pats[pat], Pat::Or(_));
+        if alternatives {
+            self.out.push('(');
+        }
+        self.top_pat(pat);
+        if alternatives {
+            self.out.push(')');
+        }
+    }
+
+    fn top_pat(&mut self, pat: PatId) {
         match &self.body.pats[pat] {
             Pat::Missing => self.out.push_str("<missing>"),
             Pat::Wild => self.out.push('_'),
             Pat::Bind { binding, sub } => {
                 let b = &self.body.bindings[*binding];
-                let by_ref = match b.by_ref {
+                let by_ref = self.body.alt_by_ref.get(pat).copied();
+                let by_ref = match by_ref.unwrap_or(b.by_ref) {
                     Some(true) => "ref mut ",
                     Some(false) => "ref ",
                     None => "",
                 };
                 let mutability = if b.mutable { "mut " } else { "" };
+                let captured = match self.body.move_captures.get(*binding) {
+                    Some(()) => "/* captured */ ",
+                    None => "",
+                };
                 write!(
                     self.out,
-                    "{by_ref}{mutability}{}@{}",
+                    "{captured}{by_ref}{mutability}{}@{}",
                     b.name,
                     binding.index()
                 )
@@ -379,7 +401,10 @@ impl Printer<'_> {
                 pats,
                 rest,
             } => {
-                write!(self.out, "{}(", self.variant_path(*strukt, *variant)).unwrap();
+                let path = self.variant_path(*strukt, *variant);
+                self.out.push_str(&path);
+                self.path_generics(self.body.pat_generic_args.get(pat));
+                self.out.push('(');
                 self.tuple_pats(&self.body.lists[*pats], *rest);
                 self.out.push(')');
             }
@@ -391,13 +416,19 @@ impl Printer<'_> {
             } => {
                 let path = self.variant_path(*strukt, *variant);
                 self.out.push_str(&path);
+                self.path_generics(self.body.pat_generic_args.get(pat));
                 self.record_pat(&self.body.lists[*fields], *rest);
             }
             Pat::Unit(strukt, variant) => {
                 let path = self.variant_path(*strukt, *variant);
                 self.out.push_str(&path);
+                self.path_generics(self.body.pat_generic_args.get(pat));
             }
-            Pat::ProjectedVariant { owner, name, fields } => {
+            Pat::ProjectedVariant {
+                owner,
+                name,
+                fields,
+            } => {
                 write!(self.out, "{}::{name}", type_ref(&self.body.types[*owner])).unwrap();
                 match fields {
                     VariantPatternFields::Tuple { pats, rest } => {
@@ -423,7 +454,8 @@ impl Printer<'_> {
             self.pat(pat);
         }
         if rest {
-            self.out.push_str(if fields.is_empty() { ".." } else { ", .." });
+            self.out
+                .push_str(if fields.is_empty() { ".." } else { ", .." });
         }
         self.out.push_str(" }");
     }
@@ -546,10 +578,26 @@ impl Printer<'_> {
                 .unwrap();
             }
             Expr::InlineAsm(asm) => {
-                self.out.push_str("asm!(");
+                self.out.push_str("asm!(\"");
+                for piece in &asm.template {
+                    match piece {
+                        AsmTemplatePiece::Text(text) => {
+                            write!(self.out, "{}", text.as_str().escape_debug()).unwrap()
+                        }
+                        AsmTemplatePiece::Operand { index, modifier } => {
+                            write!(self.out, "{{{index}").unwrap();
+                            if let Some(modifier) = modifier {
+                                write!(self.out, ":{modifier}").unwrap();
+                            }
+                            self.out.push('}');
+                        }
+                    }
+                }
+                self.out.push('"');
                 for (i, &expr) in self.body.lists[asm.operands].iter().enumerate() {
-                    if i != 0 {
-                        self.out.push_str(", ");
+                    self.out.push_str(", ");
+                    if let Some(register) = asm.registers.get(i) {
+                        write!(self.out, "{register:?} ").unwrap();
                     }
                     self.expr(expr);
                     if let Some((_, output)) =
@@ -561,6 +609,27 @@ impl Printer<'_> {
                             None => self.out.push('_'),
                         }
                     }
+                }
+                let AsmOptions {
+                    nomem,
+                    readonly,
+                    preserves_flags,
+                    nostack,
+                    pure,
+                    noreturn,
+                    naked,
+                } = asm.options;
+                let options = [
+                    (nomem, "nomem"),
+                    (readonly, "readonly"),
+                    (preserves_flags, "preserves_flags"),
+                    (nostack, "nostack"),
+                    (pure, "pure"),
+                    (noreturn, "noreturn"),
+                    (naked, "naked"),
+                ];
+                for (_, name) in options.into_iter().filter(|(set, _)| *set) {
+                    write!(self.out, ", {name}").unwrap();
                 }
                 self.out.push(')');
             }
@@ -577,6 +646,12 @@ impl Printer<'_> {
                 tail,
                 is_unsafe,
             } => {
+                if self.body.block_modules.get(id).is_some() {
+                    self.out.push_str("/* items */ ");
+                }
+                if self.body.const_blocks.get(id).is_some() {
+                    self.out.push_str("const ");
+                }
                 if *is_unsafe {
                     self.out.push_str("unsafe ");
                 }
@@ -646,7 +721,7 @@ impl Printer<'_> {
             }
             Expr::Let { pat, expr } => {
                 self.out.push_str("let ");
-                self.pat(*pat);
+                self.top_pat(*pat);
                 self.out.push_str(" = ");
                 self.expr(*expr);
             }
@@ -657,7 +732,7 @@ impl Printer<'_> {
                 self.indent += 1;
                 for arm in self.body.lists[*arms].iter() {
                     self.newline();
-                    self.pat(arm.pat);
+                    self.top_pat(arm.pat);
                     if let Some(guard) = arm.guard {
                         self.out.push_str(" if ");
                         self.expr(guard);
@@ -833,6 +908,11 @@ impl Printer<'_> {
             } => {
                 if *is_async {
                     self.out.push_str("async ");
+                }
+                match self.body.async_closure_bodies.get(id) {
+                    Some(true) => self.out.push_str("/* move closure */ "),
+                    Some(false) => self.out.push_str("/* closure */ "),
+                    None => {}
                 }
                 if *is_move {
                     self.out.push_str("move ");

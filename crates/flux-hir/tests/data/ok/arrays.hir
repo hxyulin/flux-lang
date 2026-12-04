@@ -1,8 +1,24 @@
 struct Buffer { bytes: [u8; {const}], rows: [[i32; N]; 3usize] }
 
+trait Bytes<'a, T>;
+
+impl<'a, T> Bytes<'a, T> for &'static str;
+
+impl<'a, T> Bytes<'a, T> for fn(&u8) -> &u8;
+
 fn total(values@0: &[i32], counts@1: &mut [u8]) -> i32 {
     (counts@1[0] += 1);
     (values@0[0] + values@0[(values@0.len() - 1)])
+}
+
+fn bytes(&Self) -> [u8; 2];
+
+fn <&'static str as Bytes<'a, T>>::bytes(self@0: &Self) -> [u8; {const}] {
+    [0; 2]
+}
+
+fn <fn(&u8) -> &u8 as Bytes<'a, T>>::bytes(self@0: &Self) -> [u8; {const}] {
+    [0; {const}]
 }
 
 fn main() -> () {

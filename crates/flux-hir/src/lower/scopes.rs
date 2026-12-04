@@ -61,12 +61,14 @@ impl Scopes {
         &self,
         start: usize,
         checkpoint: usize,
-    ) -> impl Iterator<Item = Symbol> + '_ {
+    ) -> impl Iterator<Item = (Symbol, BindingId)> + '_ {
         self.stack[checkpoint..]
             .iter()
-            .filter_map(move |(name, _, shadowed)| {
+            .filter_map(move |&(name, binding, shadowed)| {
                 let previous = shadowed.map(|index| index as usize)?;
-                (start..checkpoint).contains(&previous).then_some(name.name)
+                (start..checkpoint)
+                    .contains(&previous)
+                    .then_some((name.name, binding))
             })
     }
 

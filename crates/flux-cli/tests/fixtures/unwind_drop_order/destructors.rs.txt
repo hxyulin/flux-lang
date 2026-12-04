@@ -1,0 +1,108 @@
+// What drops when a destructor or an operand panics, and in which order.
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+struct D(u32, Box<u32>);
+
+impl Drop for D {
+    fn drop(&mut self) {
+        println!("drop {} {}", self.0, self.1);
+        if self.0 == 1 {
+            panic!("drop");
+        }
+    }
+}
+
+impl D {
+    fn fail(&self) -> D {
+        panic!("operand")
+    }
+
+    fn by_ref(&self) -> &D {
+        self
+    }
+}
+
+struct Two {
+    a: D,
+    b: D,
+}
+
+fn d(i: u32) -> D {
+    D(i, Box::new(i * 10))
+}
+
+fn caught(f: impl FnOnce()) {
+    println!("{}", catch_unwind(AssertUnwindSafe(f)).is_err());
+}
+
+fn two(_: D, _: D) {}
+
+fn keep(_: &D, _: D) -> D {
+    d(90)
+}
+
+fn local(branch: bool) {
+    let mut x = d(1);
+    if branch {
+        let y = d(8);
+        x = y;
+    } else {
+        x = d(9);
+    }
+    println!("end {}", x.0);
+}
+
+fn conditional(branch: bool) {
+    let x;
+    let mut z = d(3);
+    if branch {
+        x = d(5);
+        z = x;
+    } else {
+        z = d(1);
+    }
+    z = d(4);
+    println!("{}", z.0);
+}
+
+fn exits(n: u32) -> Option<u32> {
+    let _a = d(2);
+    if n == 0 {
+        return None;
+    }
+    let _b = d(if n == 1 { 1 } else { 3 });
+    if n < 3 {
+        return Some(1);
+    }
+    let _c = d(1);
+    Some(2)
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut a = d(1);
+    caught(|| a = d(2));
+    println!("{}", a.0);
+    let mut pair = (d(1), d(3));
+    caught(|| (pair.0, pair.1) = (d(5), d(6)));
+    println!("{} {}", pair.0.0, pair.1.0);
+    let mut fields = Two { a: d(1), b: d(2) };
+    caught(|| fields.a = d(7));
+    println!("{} {}", fields.a.0, fields.b.0);
+    let mut option = Some(d(1));
+    caught(|| option = None);
+    println!("{}", option.is_none());
+    let mut boxed = Box::new(d(1));
+    caught(|| *boxed = d(11));
+    println!("{}", boxed.0);
+    for branch in [true, false] {
+        caught(|| local(branch));
+        caught(|| conditional(branch));
+    }
+    caught(|| two(d(20), d(21).fail()));
+    caught(|| two(d(22), keep(d(23).by_ref(), d(24).fail())));
+    caught(|| drop((d(25), d(26), d(27).fail())));
+    for n in 0..4 {
+        caught(|| println!("{:?}", exits(n)));
+    }
+}

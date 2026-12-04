@@ -1,5 +1,6 @@
 //! Byte-preserving Unix source-file reads and canonical paths.
 use crate::alloc_crate::string::String;
+use crate::alloc_crate::sync::Arc;
 use crate::alloc_crate::vec::Vec;
 use crate::ffi::OsString;
 use crate::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
@@ -505,6 +506,12 @@ impl Write for &File{
 }
 impl Seek for File{fn seek(&mut self,position:SeekFrom)->Result<u64>{self.seek_position(position)}}
 impl Seek for &File{fn seek(&mut self,position:SeekFrom)->Result<u64>{self.seek_position(position)}}
+impl Read for Arc<File>{fn read(&mut self,buffer:&mut[u8])->Result<usize>{self.read_buffer(buffer)}}
+impl Write for Arc<File>{
+    fn write(&mut self,buffer:&[u8])->Result<usize>{self.write_buffer(buffer)}
+    fn flush(&mut self)->Result<()>{Ok(())}
+}
+impl Seek for Arc<File>{fn seek(&mut self,position:SeekFrom)->Result<u64>{self.seek_position(position)}}
 
 /// Options applied atomically when opening a file.
 #[derive(Clone,Debug)]

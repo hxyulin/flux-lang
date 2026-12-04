@@ -453,6 +453,7 @@ fn guards(_1: Option<i32>, _2: Option<i32>, _3: Option<S>) -> () {
     }
 
     bb5: {
+        PlaceMention(_1);
         goto -> bb4;
     }
 
@@ -494,6 +495,7 @@ fn guards(_1: Option<i32>, _2: Option<i32>, _3: Option<S>) -> () {
     }
 
     bb13: {
+        PlaceMention(_2);
         StorageDead(_12);
         _10 = &mut (_2 as #1).0;
         goto -> bb12;
@@ -533,6 +535,7 @@ fn guards(_1: Option<i32>, _2: Option<i32>, _3: Option<S>) -> () {
     }
 
     bb21: {
+        PlaceMention(_3);
         _16 = move (_3 as #1).0;
         goto -> bb20;
     }

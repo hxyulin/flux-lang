@@ -1,0 +1,732 @@
+fn a3<'a, 'b>(_1: &u32, _2: &u32) -> &u32 {
+    let mut _0: &u32;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn a4<'a, 'b>(_1: &Cell<&u32>) -> &Cell<&u32> {
+    let mut _0: &Cell<&u32>;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn a5<'a, 'b>(_1: &Cell<&u32>) -> &Cell<&u32> {
+    let mut _0: &Cell<&u32>;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn a6<'a, 'b>(_1: &u32, _2: &u32) -> &u32 {
+    let mut _0: &u32;
+
+    bb0: {
+        PlaceMention(_2);
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn a8(_1: &u32) -> &u32 {
+    let mut _0: &u32;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn a9(_1: &u32, _2: &u32) -> &u32 {
+    let mut _0: &u32;
+    let _3: (&u32, &u32);
+    let _4: &u32;
+    let _5: &u32;
+
+    bb0: {
+        _4 = copy _1;
+        _5 = copy _2;
+        _3 = (copy _4, copy _5);
+        StorageDead(_3);
+        _0 = const &promoted[0];
+        return;
+    }
+}
+
+fn b1<'a>(_1: &u32, _2: &u32) -> (Vec<&u32>,) {
+    let mut _0: (Vec<&u32>,);
+    let _3: Vec<&u32>;
+    let _4: [&u32; 1];
+    let _5: &u32;
+
+    bb0: {
+        PlaceMention(_2);
+        _5 = copy _1;
+        _4 = [copy _5];
+        _3 = __from_array::<&u32, 1>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        _0 = (move _3,);
+        return;
+    }
+}
+
+fn b2<'a, 'b>(_1: &u32, _2: &u32) -> (&u32, &u32) {
+    let mut _0: (&u32, &u32);
+    let _3: &u32;
+    let _4: &u32;
+
+    bb0: {
+        _3 = copy _1;
+        _4 = copy _2;
+        _0 = (copy _3, copy _4);
+        return;
+    }
+}
+
+fn b3<'a, 'b>(_1: &u32, _2: &u32) -> (&u32, &u32) {
+    let mut _0: (&u32, &u32);
+    let _3: &u32;
+    let _4: &u32;
+
+    bb0: {
+        _3 = copy _1;
+        _4 = copy _2;
+        _0 = (copy _3, copy _4);
+        return;
+    }
+}
+
+fn b4<'a, 'b>(_1: &u32, _2: &Cell<&u32>) -> &Cell<&u32> {
+    let mut _0: &Cell<&u32>;
+
+    bb0: {
+        PlaceMention(_1);
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn b5<'a, 'b, 'c>(_1: &u32, _2: &u32, _3: &u32) -> &u32 {
+    let mut _0: &u32;
+    let _4: (&u32, &u32);
+    let _5: &u32;
+    let _6: &u32;
+
+    bb0: {
+        _5 = copy _1;
+        _6 = copy _2;
+        _4 = (copy _5, copy _6);
+        StorageDead(_4);
+        _0 = copy _3;
+        return;
+    }
+}
+
+fn b6<'a, 'b>(_1: &u32, _2: &u32) -> &u32 {
+    let mut _0: &u32;
+
+    bb0: {
+        PlaceMention(_2);
+        _0 = const &promoted[0];
+        return;
+    }
+}
+
+fn b7<'a>(_1: &u32) -> Map<Range<u32>, {closure}> {
+    let mut _0: Map<Range<u32>, {closure}>;
+    let _2: Range<u32>;
+    let _3: Range<u32>;
+    let _4: {closure};
+
+    bb0: {
+        _2 = Range { start: const 0_u32, end: const 3_u32 };
+        _3 = move _2;
+        _4 = {closure}(copy _1);
+        _0 = map::<Range<u32>, u32, {closure}>(move _3, copy _4) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn b7<'a>::{closure#7} as FnMut(_1: &mut {closure}, _2: (u32,)) -> u32 {
+    let mut _0: u32;
+    let _3: u32; // i
+    let _4: u32;
+    let _5: u32;
+
+    bb0: {
+        _3 = copy _2.0;
+        _4 = copy _3;
+        _5 = copy (*(*_1).0);
+        _0 = Add(copy _4, copy _5);
+        return;
+    }
+}
+
+fn b7<'a>::{closure#7} as FnOnce(_1: {closure}, _2: (u32,)) -> u32 {
+    let mut _0: u32;
+    let _3: &mut {closure};
+
+    bb0: {
+        _3 = &mut _1;
+        _0 = call_mut::<{closure}, (u32,)>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn b8<'a>(_1: &[u32], _2: &u32) -> Filter<Iter<u32>, {closure}> {
+    let mut _0: Filter<Iter<u32>, {closure}>;
+    let _3: Iter<u32>;
+    let _4: &[u32];
+    let _5: Iter<u32>;
+    let _6: {closure};
+
+    bb0: {
+        _4 = &(*_1);
+        _3 = iter::<u32>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        _5 = move _3;
+        _6 = {closure}(copy _2);
+        _0 = filter::<Iter<u32>, {closure}>(move _5, copy _6) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_3);
+        return;
+    }
+}
+
+fn b8<'a>::{closure#8} as FnMut(_1: &mut {closure}, _2: (&&u32,)) -> bool {
+    let mut _0: bool;
+    let _3: &&u32; // i
+    let _4: u32;
+    let _5: u32;
+
+    bb0: {
+        _3 = copy _2.0;
+        _4 = copy (*(*_3));
+        _5 = copy (*(*_1).0);
+        _0 = Gt(copy _4, copy _5);
+        return;
+    }
+}
+
+fn b8<'a>::{closure#8} as FnOnce(_1: {closure}, _2: (&&u32,)) -> bool {
+    let mut _0: bool;
+    let _3: &mut {closure};
+
+    bb0: {
+        _3 = &mut _1;
+        _0 = call_mut::<{closure}, (&&u32,)>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn b9<'a, 'b>(_1: &[&u32]) -> Copied<Iter<&u32>> {
+    let mut _0: Copied<Iter<&u32>>;
+    let _2: Iter<&u32>;
+    let _3: &[&u32];
+    let _4: Iter<&u32>;
+
+    bb0: {
+        _3 = &(*_1);
+        _2 = iter::<&u32>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _4 = move _2;
+        _0 = copied::<Iter<&u32>, &u32>(move _4) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn c1<'a, T>(_1: T, _2: &u32) -> Chain<T, Once<&u32>> {
+    let mut _0: Chain<T, Once<&u32>>;
+    let _3: T;
+    let _4: Once<&u32>;
+    let _5: &u32;
+
+    bb0: {
+        _3 = move _1;
+        _5 = copy _2;
+        _4 = once::<&u32>(copy _5) -> bb1;
+    }
+
+    bb1: {
+        _0 = chain::<T, Once<&u32>>(move _3, move _4) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn c2<'a, T>(_1: &T) -> {closure} {
+    let mut _0: {closure};
+
+    bb0: {
+        _0 = {closure}(copy _1);
+        return;
+    }
+}
+
+fn c2<'a, T>::{closure#1} as Fn(_1: &{closure}, _2: ()) -> &T {
+    let mut _0: &T;
+
+    bb0: {
+        _0 = copy (*_1).0;
+        return;
+    }
+}
+
+fn c2<'a, T>::{closure#1} as FnMut(_1: &mut {closure}, _2: ()) -> &T {
+    let mut _0: &T;
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &(*_1);
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn c2<'a, T>::{closure#1} as FnOnce(_1: {closure}, _2: ()) -> &T {
+    let mut _0: &T;
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &_1;
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn c3<'a>(_1: &Vec<String>) -> Iter<String> {
+    let mut _0: Iter<String>;
+    let _2: &Vec<String>;
+    let _3: &[String];
+    let _4: &[String];
+
+    bb0: {
+        _2 = &(*_1);
+        _3 = deref::<Vec<String>>(move _2) -> bb1;
+    }
+
+    bb1: {
+        _4 = &(*_3);
+        _0 = iter::<String>(copy _4) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn W::it(_1: &W) -> Chars {
+    let mut _0: Chars;
+    let _2: &str;
+
+    bb0: {
+        _2 = &(*(*_1).0);
+        _0 = chars(copy _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn W::i2<'s>(_1: &W) -> Filter<Chars, {closure}> {
+    let mut _0: Filter<Chars, {closure}>;
+    let _2: Chars;
+    let _3: &str;
+    let _4: Chars;
+    let _5: {closure};
+    let _6: &str;
+
+    bb0: {
+        _3 = &(*(*_1).0);
+        _2 = chars(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _4 = move _2;
+        _6 = &(*(*_1).0);
+        _5 = {closure}(move _6);
+        _0 = filter::<Chars, {closure}>(move _4, copy _5) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn W::i2<'s>::{closure#8} as FnMut(_1: &mut {closure}, _2: (&char,)) -> bool {
+    let mut _0: bool;
+    let _3: &char; // c
+    let _4: &str;
+    let _5: char;
+
+    bb0: {
+        _3 = copy _2.0;
+        _4 = &(*(*_1).0);
+        _5 = copy (*_3);
+        _0 = contains::<char>(copy _4, copy _5) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn W::i2<'s>::{closure#8} as FnOnce(_1: {closure}, _2: (&char,)) -> bool {
+    let mut _0: bool;
+    let _3: &mut {closure};
+
+    bb0: {
+        _3 = &mut _1;
+        _0 = call_mut::<{closure}, (&char,)>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn W::i3(_1: &W) -> Chars {
+    let mut _0: Chars;
+    let _2: &str;
+
+    bb0: {
+        _2 = &(*(*_1).0);
+        _0 = chars(copy _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn W::i4(_1: &W) -> Chars {
+    let mut _0: Chars;
+    let _2: &str;
+
+    bb0: {
+        _2 = &(*(*_1).0);
+        _0 = chars(copy _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn W::i5(_1: &W) -> Chars {
+    let mut _0: Chars;
+    let _2: &str;
+
+    bb0: {
+        _2 = &(*(*_1).0);
+        _0 = chars(copy _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a2<'a, 'b, T>(_1: &u32, _2: &T) -> Once<&u32> {
+    let mut _0: Once<&u32>;
+    let _3: &u32;
+
+    bb0: {
+        _3 = copy _1;
+        _0 = once::<&u32>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a4<'a, 'b, T>(_1: &u32, _2: &u32, _3: &T) -> Once<(&u32, &u32)> {
+    let mut _0: Once<(&u32, &u32)>;
+    let _4: (&u32, &u32);
+    let _5: &u32;
+    let _6: &u32;
+
+    bb0: {
+        _5 = copy _1;
+        _6 = copy _2;
+        _4 = (copy _5, copy _6);
+        _0 = once::<(&u32, &u32)>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a5<'a, 'b, T>(_1: &u32, _2: &u32, _3: &T) -> {closure} {
+    let mut _0: {closure};
+
+    bb0: {
+        _0 = {closure}(copy _1, copy _2);
+        return;
+    }
+}
+
+fn a5<'a, 'b, T>::{closure#3} as Fn(_1: &{closure}, _2: ()) -> (&u32, &u32) {
+    let mut _0: (&u32, &u32);
+    let _3: &u32;
+    let _4: &u32;
+
+    bb0: {
+        _3 = copy (*_1).0;
+        _4 = copy (*_1).1;
+        _0 = (copy _3, copy _4);
+        return;
+    }
+}
+
+fn a5<'a, 'b, T>::{closure#3} as FnMut(_1: &mut {closure}, _2: ()) -> (&u32, &u32) {
+    let mut _0: (&u32, &u32);
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &(*_1);
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a5<'a, 'b, T>::{closure#3} as FnOnce(_1: {closure}, _2: ()) -> (&u32, &u32) {
+    let mut _0: (&u32, &u32);
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &_1;
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn a8<'a, 'b, T>(_1: <T as Tr>::A) -> Once<<T as Tr>::A> {
+    let mut _0: Once<<T as Tr>::A>;
+    let _2: <T as Tr>::A;
+
+    bb0: {
+        _2 = move _1;
+        _0 = once::<<T as Tr>::A>(move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a9<'a, 'b, T>(_1: &u32, _2: <T as Tr>::A) -> Once<(&u32, <T as Tr>::A)> {
+    let mut _0: Once<(&u32, <T as Tr>::A)>;
+    let _3: (&u32, <T as Tr>::A);
+    let _4: &u32;
+    let _5: <T as Tr>::A;
+
+    bb0: {
+        _4 = copy _1;
+        _5 = move _2;
+        _3 = (copy _4, move _5);
+        _0 = once::<(&u32, <T as Tr>::A)>(move _3) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn b2<'a, 'b, T>(_1: &u32, _2: &T) -> Once<&u32> {
+    let mut _0: Once<&u32>;
+    let _3: &u32;
+
+    bb0: {
+        _3 = copy _1;
+        _0 = once::<&u32>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn b3<'a, 'b, T>(_1: <T as Tr2<&u32>>::A, _2: &T) -> Once<<T as Tr2<&u32>>::A> {
+    let mut _0: Once<<T as Tr2<&u32>>::A>;
+    let _3: <T as Tr2<&u32>>::A;
+
+    bb0: {
+        _3 = move _1;
+        _0 = once::<<T as Tr2<&u32>>::A>(move _3) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn b4<'a, T>(_1: T) -> T {
+    let mut _0: T;
+
+    bb0: {
+        _0 = move _1;
+        return;
+    }
+}
+
+fn b6<'a, T>(_1: T) -> Map<<T as IntoIterator>::IntoIter, fn(&u32) -> Option<&u32> {Option::Some::<&u32>}> {
+    let mut _0: Map<<T as IntoIterator>::IntoIter, fn(&u32) -> Option<&u32> {Option::Some::<&u32>}>;
+    let _2: <T as IntoIterator>::IntoIter;
+    let _3: T;
+    let _4: <T as IntoIterator>::IntoIter;
+    let _5: fn(&u32) -> Option<&u32> {Option::Some::<&u32>};
+
+    bb0: {
+        _3 = move _1;
+        _2 = into_iter::<T>(move _3) -> bb1;
+    }
+
+    bb1: {
+        _4 = move _2;
+        _5 = const Option::Some::<&u32>;
+        _0 = map::<<T as IntoIterator>::IntoIter, Option<&u32>, fn(&u32) -> Option<&u32> {Option::Some::<&u32>}>(move _4, copy _5) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn b9<'a, 'b, T>(_1: &u32, _2: &u32, _3: &T) -> Once<Result<&u32, &u32>> {
+    let mut _0: Once<Result<&u32, &u32>>;
+    let _4: Result<&u32, &u32>;
+    let _5: &u32;
+
+    bb0: {
+        PlaceMention(_2);
+        _5 = copy _1;
+        _4 = Result::Err(copy _5);
+        _0 = once::<Result<&u32, &u32>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn c1<T>(_1: T) -> Enumerate<<T as IntoIterator>::IntoIter> {
+    let mut _0: Enumerate<<T as IntoIterator>::IntoIter>;
+    let _2: <T as IntoIterator>::IntoIter;
+    let _3: T;
+    let _4: <T as IntoIterator>::IntoIter;
+
+    bb0: {
+        _3 = move _1;
+        _2 = into_iter::<T>(move _3) -> bb1;
+    }
+
+    bb1: {
+        _4 = move _2;
+        _0 = enumerate::<<T as IntoIterator>::IntoIter>(move _4) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn c2<'a, T>(_1: &Vec<T>) -> Iter<T> {
+    let mut _0: Iter<T>;
+    let _2: &Vec<T>;
+    let _3: &[T];
+    let _4: &[T];
+
+    bb0: {
+        _2 = &(*_1);
+        _3 = deref::<Vec<T>>(move _2) -> bb1;
+    }
+
+    bb1: {
+        _4 = &(*_3);
+        _0 = iter::<T>(copy _4) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+

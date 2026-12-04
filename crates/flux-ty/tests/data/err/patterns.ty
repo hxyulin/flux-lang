@@ -2,6 +2,7 @@ enum E { A, B { 0: i32, 1: bool }, C { x: i32, y: bool }, D }
 enum Void {  }
 struct S { a: bool, b: bool }
 struct T { 0: bool, 1: u8 }
+struct Hidden { v: Void }
 fn variants(E) -> ()
     e@0: E
 fn nested(Option<Option<bool>>) -> ()
@@ -46,6 +47,18 @@ fn modes(&Option<i32>) -> ()
 fn main() -> ()
 fn empty_float_ranges(f32) -> ()
     x@0: f32
+fn empty_exclusive_ranges(i8, char, usize) -> ()
+    a@0: i8
+    b@1: char
+    c@2: usize
+fn closure_parameter() -> ()
+    x@0: u8
+    f@1: {closure}
+fn behind_references(&Result<u8, Void>, Option<&Void>) -> ()
+    x@0: &Result<u8, Void>
+    y@1: Option<&Void>
+fn private_field(Option<Hidden>) -> ()
+    x@0: Option<Hidden>
 error 348..349: non-exhaustive patterns: `E::B(_, _)`, `E::C { .. }` and `E::D` not covered
 error 427..428: non-exhaustive patterns: `Some(Some(_))` not covered
 error 552..553: non-exhaustive patterns: `i32::MIN..=-1_i32` and `1_i32..=i32::MAX` not covered
@@ -73,3 +86,10 @@ error 1788..1791: cannot explicitly borrow within an implicitly-borrowing patter
 error 1814..1817: cannot mutably bind by value within an implicitly-borrowing pattern
 error 1923..1932: lower bound for range pattern must be less than or equal to upper bound
 error 1947..1956: lower bound for range pattern must be less than upper bound
+error 2064..2072: exclusive upper bound for a range bound cannot be the minimum
+error 2123..2129: exclusive upper bound for a range bound cannot be the minimum
+error 2180..2183: exclusive upper bound for a range bound cannot be the minimum
+error 2253..2260: refutable pattern in closure argument: pattern `None` not covered
+error 2449..2454: refutable pattern in local binding: pattern `Err(_)` not covered
+error 2469..2473: refutable pattern in local binding: pattern `Some(_)` not covered
+error 2608..2612: refutable pattern in local binding: pattern `Some(_)` not covered

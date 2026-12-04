@@ -106,24 +106,15 @@ pub(super) fn load(manifest: &Path) -> Result<Package, String> {
         &table,
         &package,
         "bin",
-        "src/bin",
-        package.autobins != Some(false),
+        package.autobins,
         &mut targets,
     )?;
-    for (kind, directory, enabled) in [
-        ("example", "examples", package.autoexamples),
-        ("test", "tests", package.autotests),
-        ("bench", "benches", package.autobenches),
+    for (kind, automatic) in [
+        ("example", package.autoexamples),
+        ("test", package.autotests),
+        ("bench", package.autobenches),
     ] {
-        discover_targets(
-            root,
-            &table,
-            &package,
-            kind,
-            directory,
-            enabled != Some(false),
-            &mut targets,
-        )?;
+        discover_targets(root, &table, &package, kind, automatic, &mut targets)?;
     }
     if targets.is_empty() {
         return Err("no targets specified in the manifest".into());
@@ -373,84 +364,150 @@ fn discover_targets(
     table: &toml::Table,
     package: &PackageFields,
     kind: &str,
-    directory: &str,
-    automatic: bool,
+    automatic: Option<bool>,
     targets: &mut Vec<Target>,
 ) -> Result<(), String> {
-    let mut inferred = discover_directory(root, directory)?;
-    if kind == "bin" && root.join("src/main.rs").is_file() {
-        inferred.push((package.name.clone(), "src/main.rs".to_owned()));
+    for source in target_sources(
+        root,
+        table,
+        &package.name,
+        &package.edition,
+        kind,
+        automatic,
+    )? {
+        let fields = match &source.declaration {
+            Some(declaration) => target_fields(declaration)?,
+            None => TargetFields::default(),
+        };
+        targets.push(target(
+            root,
+            &package.edition,
+            kind,
+            source.name,
+            &source.path,
+            &fields,
+        )?);
     }
-    let mut selected = Vec::new();
+    Ok(())
+}
+
+/// A `bin`, `test`, `example` or `bench` target and its source file, relative to the package.
+pub(crate) struct TargetSource {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    /// The target's manifest table, when the manifest declares it.
+    pub(crate) declaration: Option<toml::Value>,
+}
+
+/// Finds the targets of one kind as Cargo does: those the manifest declares,
+/// and, if `automatic` discovery is on, the files in the kind's directory.
+pub(crate) fn target_sources(
+    root: &Path,
+    table: &toml::Table,
+    package: &str,
+    edition: &str,
+    kind: &str,
+    automatic: Option<bool>,
+) -> Result<Vec<TargetSource>, String> {
+    let mut inferred = discover_directory(
+        root,
+        match kind {
+            "bin" => "src/bin",
+            "test" => "tests",
+            "example" => "examples",
+            _ => "benches",
+        },
+    )?;
+    if kind == "bin" && root.join("src/main.rs").is_file() {
+        inferred.push((package.to_owned(), "src/main.rs".to_owned()));
+    }
+    let mut declared: Vec<TargetSource> = Vec::new();
     if let Some(declarations) = table.get(kind) {
         for declaration in declarations
             .as_array()
             .ok_or_else(|| format!("expected [[{kind}]] declarations"))?
         {
-            let fields = target_fields(declaration)?;
-            let name = fields
-                .name
-                .as_deref()
+            let name = declaration
+                .get("name")
+                .and_then(toml::Value::as_str)
                 .ok_or_else(|| format!("expected a {kind} target name"))?;
-            let path = if let Some(path) = &fields.path {
-                path.clone()
+            let path = if let Some(path) = declaration.get("path") {
+                path.as_str()
+                    .ok_or_else(|| format!("expected a path for {kind} target `{name}`"))?
+                    .to_owned()
             } else {
-                let candidates: Vec<_> = inferred
-                    .iter()
-                    .filter(|(candidate, _)| candidate == name)
-                    .collect();
-                match candidates.as_slice() {
-                    [(_, path)] => path.clone(),
-                    [] => {
-                        return Err(format!(
-                            "cannot infer source path for {kind} target `{name}`"
-                        ));
-                    }
-                    _ => return Err(format!("ambiguous source path for {kind} target `{name}`")),
+                let mut candidates = inferred.iter().filter(|(candidate, _)| candidate == name);
+                match (candidates.next(), candidates.next()) {
+                    (Some((_, path)), None) => path.clone(),
+                    (first, _) => match legacy_source(root, table, name, edition, kind) {
+                        Some(path) => path,
+                        None if first.is_some() => {
+                            return Err(format!(
+                                "ambiguous source path for {kind} target `{name}`"
+                            ));
+                        }
+                        None => {
+                            return Err(format!(
+                                "cannot infer source path for {kind} target `{name}`"
+                            ));
+                        }
+                    },
                 }
             };
-            if selected.iter().any(|target: &Target| target.name == name) {
+            if declared.iter().any(|target| target.name == name) {
                 return Err(format!("duplicate {kind} target name `{name}`"));
             }
-            selected.push(target(
-                root,
-                &package.edition,
-                kind,
-                name.to_owned(),
-                &path,
-                &fields,
-            )?);
+            declared.push(TargetSource {
+                name: name.to_owned(),
+                path,
+                declaration: Some(declaration.clone()),
+            });
         }
     }
-    if automatic {
+    let mut targets: Vec<TargetSource> = Vec::new();
+    // Edition 2015 stops discovery once the manifest declares a target.
+    if automatic.unwrap_or(edition != "2015" || declared.is_empty()) {
         for (name, path) in inferred {
             let source = root.join(&path);
-            if selected
+            if declared
                 .iter()
-                .any(|target| target.name == name || target.src_path == source)
+                .any(|target| target.name == name || root.join(&target.path) == source)
             {
                 continue;
             }
             // Inferred names must also be unique, rather than silently choosing
             // between `src/bin/name.rs` and `src/bin/name/main.rs`.
-            if targets
-                .iter()
-                .any(|target| target.kind == [kind] && target.name == name)
-            {
+            if targets.iter().any(|target| target.name == name) {
                 return Err(format!("duplicate {kind} target name `{name}`"));
             }
-            targets.push(target(
-                root,
-                &package.edition,
-                kind,
+            targets.push(TargetSource {
                 name,
-                &path,
-                &TargetFields::default(),
-            )?);
+                path,
+                declaration: None,
+            });
         }
     }
-    targets.extend(selected);
-    Ok(())
+    targets.extend(declared);
+    Ok(targets)
+}
+
+/// Where edition 2015 also looks for a declared binary without a `path`.
+fn legacy_source(
+    root: &Path,
+    table: &toml::Table,
+    name: &str,
+    edition: &str,
+    kind: &str,
+) -> Option<String> {
+    if edition != "2015" || kind != "bin" {
+        return None;
+    }
+    let library = table.contains_key("lib") || root.join("src/lib.rs").is_file();
+    let named = (!library).then(|| format!("src/{name}.rs"));
+    named
+        .into_iter()
+        .chain(["src/main.rs".to_owned(), "src/bin/main.rs".to_owned()])
+        .find(|path| root.join(path).is_file())
 }
 
 fn discover_directory(root: &Path, directory: &str) -> Result<Vec<(String, String)>, String> {
@@ -465,6 +522,13 @@ fn discover_directory(root: &Path, directory: &str) -> Result<Vec<(String, Strin
         let path = entry
             .map_err(|error| format!("cannot read target directory: {error}"))?
             .path();
+        // Editors leave lock files such as `.#main.rs` beside the sources.
+        if path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+        {
+            continue;
+        }
         let (name, source) =
             if path.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
                 (path.file_stem(), path.clone())

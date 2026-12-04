@@ -14,17 +14,8 @@ const LITERAL_PAT_FIRST: TokenSet = TokenSet::new(&[
 ]);
 
 /// What may follow a pattern, where a malformed one stops.
-const PATTERN_RECOVERY: TokenSet = TokenSet::new(&[
-    T![,],
-    T![=],
-    T![:],
-    T![|],
-    T![')'],
-    T![']'],
-    T![if],
-    T![in],
-    T![=>],
-]);
+const PATTERN_RECOVERY: TokenSet =
+    TokenSet::new(&[T![,], T![=], T![:], T![|], T![')'], T![']'], T![if], T![in]]);
 
 pub(super) const PATTERN_FIRST: TokenSet =
     paths::PATH_FIRST
@@ -44,6 +35,22 @@ pub(super) const PATTERN_FIRST: TokenSet =
 /// A pattern that may be an or-pattern, with an optional leading `|`:
 /// `| A | B(x)`.
 pub(super) fn pattern(p: &mut Parser<'_>) {
+    pattern_top(p);
+}
+
+/// The pattern of a `let` or a parameter, which rustc requires to have
+/// parentheses around an or-pattern: `message` says so.
+pub(super) fn pattern_no_or(p: &mut Parser<'_>, message: &str) {
+    let error = p.start();
+    if pattern_top(p) {
+        p.error_at(error, message);
+    } else {
+        error.abandon(p);
+    }
+}
+
+/// Parses a pattern and returns whether it is an or-pattern.
+fn pattern_top(p: &mut Parser<'_>) -> bool {
     let m = p.start();
     let leading_pipe = p.eat(T![|]);
     pattern_single(p);
@@ -53,7 +60,7 @@ pub(super) fn pattern(p: &mut Parser<'_>) {
         } else {
             m.abandon(p);
         }
-        return;
+        return leading_pipe;
     }
     while p.at(T![|]) && !p.at(T![||]) {
         if !PATTERN_FIRST.contains(p.nth(1)) {
@@ -64,11 +71,19 @@ pub(super) fn pattern(p: &mut Parser<'_>) {
         pattern_single(p);
     }
     m.complete(p, OR_PAT);
+    true
 }
 
 /// A pattern without a top-level `|`, as in closure and function
 /// parameters where `|` would be ambiguous.
 pub(super) fn pattern_single(p: &mut Parser<'_>) {
+    if p.enter() {
+        pattern_single_inner(p);
+        p.leave();
+    }
+}
+
+fn pattern_single_inner(p: &mut Parser<'_>) {
     match p.current() {
         T![_] => {
             let m = p.start();
@@ -78,6 +93,9 @@ pub(super) fn pattern_single(p: &mut Parser<'_>) {
         T![.] if p.at(T![..=]) || p.at(T![...]) || (p.at(T![..]) && at_range_end(p, 2)) => {
             // `..=5` or `..5`: a range with no start.
             let m = p.start();
+            if p.at(T![...]) {
+                p.error("range-to patterns with `...` are not allowed");
+            }
             if !p.eat(T![..=]) && !p.eat(T![...]) {
                 p.bump(T![..]);
             }
@@ -269,6 +287,9 @@ fn record_pat_field_list(p: &mut Parser<'_>) {
                 let m = p.start();
                 p.bump(T![..]);
                 m.complete(p, REST_PAT);
+                if p.at(T![,]) {
+                    p.error("expected `}`, found `,`");
+                }
                 return;
             }
             let m = p.start();

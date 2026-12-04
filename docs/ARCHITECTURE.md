@@ -132,8 +132,10 @@ text ──lexer──▶ LexedStr ──Input──▶ parser ──▶ Output 
    context. It works on bytes and decodes a `char` only for non-ASCII
    input, and skips comment and string bodies with `memchr`.
 2. **Parsing.** [`parser/`](../crates/flux-syntax/src/parser/mod.rs) reads an
-   `Input`: the significant token kinds, plus a bit per token saying whether
-   the next token touches it ("joint"). The parser glues joint punctuation
+   `Input`: the significant token kinds, the doc comments between them, and
+   flags per token. One flag says whether the next token touches it
+   ("joint"); others mark names with a contextual meaning, such as `union`.
+   The parser glues joint punctuation
    into composite tokens (`::`, `>>=`) where the grammar wants them. It is a
    recursive-descent parser with precedence climbing for binary operators,
    and it emits a flat list of events (`Start`, `Token`, `Finish`, `Error`)
@@ -719,8 +721,9 @@ for each type in a function's, struct's, `impl` block's or constant's
 signature, the lifetime of each of its *region slots*, in a fixed
 order (a reference's own, then its pointee's; a struct's lifetime
 arguments, then its type arguments'; a closure's captures'; a generic
-parameter and an associated type have none, an instance gets its
-arguments' at their places). A signature's lifetimes are its
+parameter has none, an instance gets its argument's at its place).
+`slot_parts` in [`flux-ty-ir`](../crates/flux-ty-ir/src/regions.rs)
+defines the order. A signature's lifetimes are its
 parameters (its owner's, then its own, then one per lifetime elided
 in a function's inputs or an `impl` block's header), `'static` or, in
 bodies, ones to infer. Resolving them applies rustc's elision rules
@@ -1028,6 +1031,12 @@ alignment. In a constant or `const fn`, a drop
 that may find a value, even part of one, is E0493, as rustc checks
 before elaborating: `Drop` impls cannot run at compile time.
 
+Two last steps shrink the blocks. [`switches`](../crates/flux-mir/src/switches.rs)
+joins the discriminant tests that the arms of a `match` make one after
+another into one switch, and skips tests whose result is known.
+`drops::share_exits` joins the ends of a function's exits that drop the
+same locals.
+
 ## Code generation
 
 [`flux-codegen`](../crates/flux-codegen/src/lib.rs) does everything after
@@ -1140,9 +1149,10 @@ executable. No C compiler or system linker is involved.
   `main`, then `core::io::flush_stdout` (std's runtime writes out
   what stdout holds as `main` returns), and returns 0.
 - A `#[track_caller]` function takes a pointer to a
-  `core::panic::Location` after its parameters (unless its address is
-  taken: a pointer's signature has no room for it), which every call
-  of it passes: the caller's own, if the caller takes one, else a
+  `core::panic::Location` after its parameters. A pointer's signature has
+  no room for it, so pointers name a second copy of the function, its
+  symbol followed by `.__flux_reify`, which is located at its definition.
+  Every direct call passes the location: the caller's own, if the caller takes one, else a
   read-only data object of the call's file, line and column, counted
   in characters as rustc counts them. Which function a call reaches is
   known only once it is resolved for its instance, so code generation

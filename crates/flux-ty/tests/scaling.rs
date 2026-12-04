@@ -45,6 +45,19 @@ fn many_impls() {
     assert_scales("impl blocks", 300, make, |hir| check(hir, false));
 }
 
+/// Type aliases that each name the next. Each use once expanded every alias
+/// after it again, and a long chain overflowed the stack.
+#[test]
+fn alias_chain() {
+    let make = |n| {
+        let aliases = repeat(n, |i| format!("type A{i}<'a> = A{}<'a>;\n", i + 1));
+        lowered(format!(
+            "{aliases}type A{n}<'a> = &'a u8;\nfn f(x: A0<'_>) -> u8 {{ *x }}\nfn main() {{}}\n"
+        ))
+    };
+    assert_scales("aliases", 2000, make, |hir| check(hir, false));
+}
+
 /// Traits in one module, each with a method called in a body of its
 /// own. Each body once listed the traits in scope, comparing each with
 /// those found before it, and each call looked through them all for the

@@ -1,17 +1,23 @@
-//! A spin-waiting mutex. Recursive locking deadlocks; scheduling is not fair.
+//! A mutex whose waiters spin briefly and then sleep. Recursive locking
+//! deadlocks; scheduling is not fair.
 
 use core::cell::UnsafeCell;
 use core::default::Default;
 use core::marker::{PhantomData, Send, Sync};
 use core::ops::{Deref, DerefMut, Drop};
 use core::result::Result::{Err, Ok};
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU32, AtomicUsize};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-use super::{LockResult, PoisonError, native};
+use super::{LockResult, PoisonError, futex, native};
+
+const UNLOCKED: u32 = 0;
+const LOCKED: u32 = 1;
+/// Locked, and threads may be asleep waiting for it.
+const CONTENDED: u32 = 2;
 
 pub struct Mutex<T: ?Sized> {
-    locked: AtomicUsize,
+    locked: AtomicU32,
     poisoned: AtomicUsize,
     value: UnsafeCell<T>,
 }
@@ -24,7 +30,7 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Mutex<T> {
         Mutex {
-            locked: AtomicUsize::new(0),
+            locked: AtomicU32::new(UNLOCKED),
             poisoned: AtomicUsize::new(0),
             value: UnsafeCell::new(value),
         }
@@ -40,8 +46,37 @@ impl<T> Mutex<T> {
 }
 
 impl<T: ?Sized> Mutex<T> {
+    /// Locks it unless it is locked.
+    fn acquire(&self) -> bool {
+        self.locked.compare_exchange(UNLOCKED, LOCKED, Acquire, Relaxed).is_ok()
+    }
+
+    /// Waits until it has locked it.
+    #[cold]
+    fn acquire_contended(&self) {
+        // Others asleep are worth no spinning: there is a queue.
+        if futex::spin(&self.locked, |state| state == LOCKED) == UNLOCKED && self.acquire() {
+            return;
+        }
+        // Having slept, this cannot tell whether others still do.
+        while self.locked.swap(CONTENDED, Acquire) != UNLOCKED {
+            futex::wait(&self.locked, CONTENDED);
+            futex::spin(&self.locked, |state| state == LOCKED);
+        }
+    }
+
+    fn release(&self) {
+        // Another thread may free the mutex once it is unlocked.
+        let futex: *const AtomicU32 = &self.locked;
+        if self.locked.swap(UNLOCKED, Release) == CONTENDED {
+            futex::wake_one(futex);
+        }
+    }
+
     pub fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
-        while self.locked.compare_exchange(0, 1, Acquire, Relaxed).is_err() {}
+        if !self.acquire() {
+            self.acquire_contended();
+        }
         let guard = MutexGuard {
             lock: self,
             panicking: crate::thread::panicking(),
@@ -74,7 +109,7 @@ impl<T: Default> Default for Mutex<T> {
 impl<T: ?Sized + core::fmt::Debug> core::fmt::Debug for Mutex<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut debug = f.debug_struct("Mutex");
-        if self.locked.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
+        if self.acquire() {
             let guard = MutexGuard {
                 lock: self,
                 panicking: crate::thread::panicking(),
@@ -118,7 +153,7 @@ impl<T: ?Sized> Drop for MutexGuard<'_, T> {
         if !self.panicking && crate::thread::panicking() {
             self.lock.poisoned.store(1, Relaxed);
         }
-        self.lock.locked.store(0, Release);
+        self.lock.release();
     }
 }
 
@@ -128,7 +163,7 @@ impl<T: ?Sized> core::panic::RefUnwindSafe for Mutex<T> {}
 impl<T: ?Sized> Mutex<T> {
     /// Acquires the lock only if no other guard holds it.
     pub fn try_lock(&self) -> super::TryLockResult<MutexGuard<'_, T>> {
-        if self.locked.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
+        if !self.acquire() {
             return Err(super::TryLockError::WouldBlock);
         }
         let guard = MutexGuard { lock: self, panicking: crate::thread::panicking(), marker: PhantomData };

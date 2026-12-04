@@ -94,6 +94,7 @@ pub struct SourceDb {
     proc_macros: rustc_hash::FxHashMap<FileId, Vec<crate::ProcMacro>>,
     metadata_proc_macros: bool,
     environments: rustc_hash::FxHashMap<FileId, Arc<std::collections::BTreeMap<String, String>>>,
+    inherited_environment: Arc<std::collections::BTreeMap<String, String>>,
     configured: rustc_hash::FxHashMap<(FileId, Option<Arc<flux_syntax::CfgOptions>>), FileId>,
     /// Applied to crate roots configured after it is set; on by default.
     debug_assertions: bool,
@@ -247,6 +248,10 @@ const STD_FILES: &[(&str, &str)] = &[
         include_str!("../../../library/std/src/sync/mutex.rs"),
     ),
     (
+        "sync/futex.rs",
+        include_str!("../../../library/std/src/sync/futex.rs"),
+    ),
+    (
         "sync/native.rs",
         include_str!("../../../library/std/src/sync/native.rs"),
     ),
@@ -370,6 +375,14 @@ const CORE_FILES: &[(&str, &str)] = &[
     (
         "float/decimal.rs",
         include_str!("../../../library/core/src/float/decimal.rs"),
+    ),
+    (
+        "float/grisu.rs",
+        include_str!("../../../library/core/src/float/grisu.rs"),
+    ),
+    (
+        "float/lemire.rs",
+        include_str!("../../../library/core/src/float/lemire.rs"),
     ),
     (
         "float.rs",
@@ -656,6 +669,10 @@ const CORE_FILES: &[(&str, &str)] = &[
     ),
     ("str.rs", include_str!("../../../library/core/src/str.rs")),
     (
+        "str/search.rs",
+        include_str!("../../../library/core/src/str/search.rs"),
+    ),
+    (
         "unicode.rs",
         include_str!("../../../library/core/src/unicode.rs"),
     ),
@@ -760,6 +777,10 @@ const CORE_FILES: &[(&str, &str)] = &[
         include_str!("../../../library/core/src/slice.rs"),
     ),
     (
+        "slice/bytes.rs",
+        include_str!("../../../library/core/src/slice/bytes.rs"),
+    ),
+    (
         "slice/sort.rs",
         include_str!("../../../library/core/src/slice/sort.rs"),
     ),
@@ -834,6 +855,7 @@ impl SourceDb {
             proc_macros: self.proc_macros.clone(),
             metadata_proc_macros: self.metadata_proc_macros,
             environments: self.environments.clone(),
+            inherited_environment: self.inherited_environment.clone(),
             configured: self.configured.clone(),
             debug_assertions: self.debug_assertions,
             panic_strategy: self.panic_strategy,
@@ -866,6 +888,7 @@ impl SourceDb {
             proc_macros: Default::default(),
             metadata_proc_macros: false,
             environments: Default::default(),
+            inherited_environment: Default::default(),
             configured: Default::default(),
             debug_assertions: true,
             panic_strategy: flux_syntax::PanicStrategy::Abort,
@@ -928,7 +951,8 @@ impl SourceDb {
     }
 
     /// Sets an isolated compile-time environment for one physical crate root.
-    /// An explicit empty map hides the process environment. Without a map,
+    /// An explicit empty map hides the process environment, except for values
+    /// given to [`SourceDb::inherit_env`]. Without a map,
     /// standalone compilations retain their process-environment behavior.
     /// Call this before lowering; modules, includes and macro invocations use
     /// the calling crate's snapshot, not the macro definition's environment.
@@ -951,6 +975,16 @@ impl SourceDb {
         }
         self.environments.insert(root, Arc::new(environment));
         Ok(())
+    }
+
+    /// Supplies `env!` values for names that a crate's own environment lacks.
+    /// They are inputs only of the crates that read them.
+    pub fn inherit_env(&mut self, environment: Arc<std::collections::BTreeMap<String, String>>) {
+        self.inherited_environment = environment;
+    }
+
+    pub(crate) fn inherited_env(&self) -> Arc<std::collections::BTreeMap<String, String>> {
+        self.inherited_environment.clone()
     }
 
     pub(crate) fn crate_env(

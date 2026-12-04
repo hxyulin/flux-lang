@@ -97,7 +97,114 @@ enum AdtUseContext<'a> {
     Declaration(&'a [ImplRegionGoal]),
 }
 
+/// A declared bound with the lifetimes of its subject and trait reference.
+type DeclaredBound = (flux_ty::Predicate, Box<[Region]>, TraitRefRegions);
+
 impl Cx<'_> {
+    /// A trait's lifetimes and what its declaration lets its items assume.
+    fn trait_environment(
+        &mut self,
+        owner: flux_hir::TraitId,
+    ) -> Option<(Vec<Var>, Vec<ImplRegionGoal>)> {
+        self.new_universal("'static".into());
+        let regions = self.sigs.regions.traits.get(owner)?;
+        let lifetimes: Vec<_> = (0..regions.names.len())
+            .map(|i| self.new_universal(format!("'{i}")))
+            .collect();
+        let map = |r| match r {
+            Region::Static => Some(STATIC),
+            Region::Param(i) => lifetimes.get(i as usize).copied(),
+            _ => None,
+        };
+        for bound in &regions.outlives {
+            match *bound {
+                Outlives::Region(a, b) => self.known_pairs.extend(map(a).zip(map(b))),
+                Outlives::Type(ty, b) => self.known_types.extend(map(b).map(|b| (ty, b))),
+            }
+        }
+        let mut env = Vec::new();
+        let bounds = self.trait_owner_bounds(owner, &lifetimes, &mut env)?;
+        self.assume_declared_bounds(bounds, &lifetimes, &mut env)
+            .then_some((lifetimes, env))
+    }
+
+    /// Assumes `Self: owner` in `env`, and returns the trait's other bounds.
+    fn trait_owner_bounds(
+        &mut self,
+        owner: flux_hir::TraitId,
+        lifetimes: &[Var],
+        env: &mut Vec<ImplRegionGoal>,
+    ) -> Option<Vec<DeclaredBound>> {
+        let (items, sigs) = (self.items, self.sigs);
+        let mut bounds = Vec::new();
+        let declared = sigs.trait_predicates.get(owner).map_or(&[][..], |p| p);
+        if !declared.is_empty() {
+            let (subjects, traits, _) = flux_ty::regions::trait_bound_regions(items, sigs, owner)?;
+            if subjects.len() != declared.len() || traits.len() != declared.len() {
+                return None;
+            }
+            bounds.extend(
+                declared
+                    .iter()
+                    .copied()
+                    .zip(subjects)
+                    .zip(traits)
+                    .map(|((predicate, row), traits)| (predicate, row, traits)),
+            );
+            self.normalization
+                .memberships_mut()
+                .extend(flux_solve::traits::elaborate(sigs, declared));
+        }
+        let predicate = flux_solve::traits::trait_self_predicate(items, owner);
+        let trait_regions = TraitRefRegions {
+            associated_inputs: Box::default(),
+            bound: 0,
+            lifetimes: (0..lifetimes.len() as u32).map(Region::Param).collect(),
+            args: vec![Box::default(); predicate.trait_ref.args.len()].into(),
+        };
+        self.normalization
+            .memberships_mut()
+            .extend(flux_solve::traits::elaborate(sigs, &[predicate]));
+        let goal = self.impl_region_goal(predicate, &[], &trait_regions, lifetimes, &[], &[])?;
+        self.impl_super_goals(goal, env, 0).then_some(bounds)
+    }
+
+    /// Adds declared bounds to `env`, each once those its types need are in.
+    fn assume_declared_bounds(
+        &mut self,
+        mut pending: Vec<DeclaredBound>,
+        lifetimes: &[Var],
+        env: &mut Vec<ImplRegionGoal>,
+    ) -> bool {
+        let mut complete = true;
+        while !pending.is_empty() {
+            let count = pending.len();
+            let mut remaining = Vec::new();
+            for (predicate, row, traits) in pending {
+                match self.impl_region_goal_with_inputs(
+                    predicate,
+                    &row,
+                    &traits,
+                    lifetimes,
+                    &[],
+                    &[],
+                    None,
+                    true,
+                    Some(&*env),
+                    None,
+                ) {
+                    Some(goal) => complete &= self.impl_super_goals(goal, env, 0),
+                    None => remaining.push((predicate, row, traits)),
+                }
+            }
+            if remaining.len() == count {
+                return false;
+            }
+            pending = remaining;
+        }
+        complete
+    }
+
     /// Walk type arguments, never nominal field definitions. Fields are checked
     /// once at their declaration, so recursive nominal graphs stay bounded.
     fn adt_uses(
@@ -200,6 +307,28 @@ impl Cx<'_> {
                 }
                 next += alias.family_lifetimes as usize;
                 for &arg in alias.family_args {
+                    let n = self.slots(arg) as usize;
+                    let Some(row) = vars.get(next..next + n) else {
+                        return false;
+                    };
+                    if !self.adt_uses(arg, row, out, context, depth + 1) {
+                        return false;
+                    }
+                    next += n;
+                }
+            }
+            // A callable object's types are its signature's, in its binder.
+            TyKind::Dynamic(object)
+                if let Some(signature) = self.callable_object_signature(object) =>
+            {
+                let signature = Ty::new(TyKind::FnPtr(signature));
+                return vars
+                    .get(1..)
+                    .is_some_and(|own| self.adt_uses(signature, own, out, context, depth + 1));
+            }
+            TyKind::Dynamic(object) => {
+                let mut next = flux_ty::regions::object_own_slots(self.items, object);
+                for arg in flux_ty::regions::object_region_types(self.items, object) {
                     let n = self.slots(arg) as usize;
                     let Some(row) = vars.get(next..next + n) else {
                         return false;
@@ -837,39 +966,12 @@ pub(crate) fn check_adt_declarations(
                 row.names.len() == metadata.owner as usize
                     && metadata.names.get(..row.names.len()) == Some(&row.names[..])
             });
-            let declared = sigs.trait_predicates.get(owner).map_or(&[][..], |p| p);
-            if !declared.is_empty() {
-                if let Some((subjects, traits, _)) =
-                    flux_ty::regions::trait_bound_regions(items, sigs, owner)
-                {
-                    complete &= subjects.len() == declared.len() && traits.len() == declared.len();
-                    owner_bounds.extend(
-                        declared
-                            .iter()
-                            .copied()
-                            .zip(subjects)
-                            .zip(traits)
-                            .map(|((predicate, row), traits)| (predicate, row, traits)),
-                    );
-                    cx.normalization
-                        .memberships_mut()
-                        .extend(flux_solve::traits::elaborate(sigs, declared));
-                } else {
-                    complete = false;
-                }
-            }
-            let predicate = flux_solve::traits::trait_self_predicate(items, owner);
-            let trait_regions = TraitRefRegions {
-                associated_inputs: Box::default(),
-                bound: 0,
-                lifetimes: (0..metadata.owner).map(Region::Param).collect(),
-                args: vec![Box::default(); predicate.trait_ref.args.len()].into(),
-            };
-            cx.normalization
-                .memberships_mut()
-                .extend(flux_solve::traits::elaborate(sigs, &[predicate]));
-            match cx.impl_region_goal(predicate, &[], &trait_regions, &lifetimes, &[], &[]) {
-                Some(goal) => complete &= cx.impl_super_goals(goal, &mut env, 0),
+            match cx.trait_owner_bounds(
+                owner,
+                lifetimes.get(..metadata.owner as usize).unwrap_or(&[]),
+                &mut env,
+            ) {
+                Some(bounds) => owner_bounds = bounds,
                 None => complete = false,
             }
         }
@@ -927,32 +1029,7 @@ pub(crate) fn check_adt_declarations(
                 None => complete = false,
             }
         }
-        while !pending.is_empty() {
-            let count = pending.len();
-            let mut remaining = Vec::new();
-            for (predicate, row, traits) in pending {
-                match cx.impl_region_goal_with_inputs(
-                    predicate,
-                    &row,
-                    &traits,
-                    &lifetimes,
-                    &[],
-                    &[],
-                    None,
-                    true,
-                    Some(&env),
-                    None,
-                ) {
-                    Some(goal) => complete &= cx.impl_super_goals(goal, &mut env, 0),
-                    None => remaining.push((predicate, row, traits)),
-                }
-            }
-            if remaining.len() == count {
-                complete = false;
-                break;
-            }
-            pending = remaining;
-        }
+        complete &= cx.assume_declared_bounds(pending, &lifetimes, &mut env);
         for (projection, table) in own_projections.iter().zip(metadata.projections.iter()) {
             if let Some(row) = cx.instantiate_sig(projection.ty, table, &mut { map }, &[], &[]) {
                 outputs.push((projection.ty, row.clone()));
@@ -1010,7 +1087,7 @@ pub(crate) fn check_adt_declarations(
                 cx.new_universal("'static".into());
                 Some((Vec::new(), Vec::new()))
             }
-            Some(flux_hir::Owner::Trait(_)) => None,
+            Some(flux_hir::Owner::Trait(owner)) => cx.trait_environment(owner),
         };
         let valid = if let Some((lifetimes, env)) = owner {
             let map = |r| match r {

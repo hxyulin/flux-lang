@@ -328,7 +328,12 @@ fn execute(session: &mut Session, task: Task) -> Result<Reply, String> {
             Response::ListMacros(result) => result.map(Reply::List),
             _ => Err("unexpected proc-macro list response".into()),
         },
-        Task::Expand { dylib, name, edition, input } => {
+        Task::Expand {
+            dylib,
+            name,
+            edition,
+            input,
+        } => {
             let mut codec = tokens::Codec::new(&input, edition)?;
             let body = codec.encode(&input.tokens)?;
             let attributes = input

@@ -440,6 +440,78 @@ fn default_flux_macro_host_with_dependency_rebuilds_consumers() {
 }
 
 #[test]
+fn builds_use_cargo_configuration_and_the_caller_environment() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+    );
+    f.write(
+        ".cargo/config.toml",
+        "[env]\nCONFIGURED='yes'\n[build]\nrustflags=['--cfg','flagged']\n",
+    );
+    f.write(
+        "build.rs",
+        "fn main() {\n\
+         println!(\"  cargo::rustc-cfg=indented\");\n\
+         for name in [\"CARGO\", \"RUSTDOC\"] { std::env::var_os(name).unwrap(); }\n\
+         }\n",
+    );
+    f.write(
+        "src/main.rs",
+        "fn main() {\n\
+         println!(\"{} {}\", env!(\"CONFIGURED\"), env!(\"BUILD_VALUE\"));\n\
+         println!(\"{} {}\", cfg!(flagged), cfg!(indented));\n\
+         println!(\"{:?}\", option_env!(\"CARGO_PKG_UNKNOWN\"));\n\
+         }\n",
+    );
+    f.success(&[], "one");
+    f.run(b"yes one\ntrue true\nNone\n");
+    assert!(f.success(&[], "one").contains("Fresh app"));
+    // The source reads this variable, so a new value rebuilds it.
+    assert!(f.success(&[], "two").contains("Compiling app"));
+    f.run(b"yes two\ntrue true\nNone\n");
+
+    f.write(
+        ".cargo/config.toml",
+        "[build]\nrustflags=['-Cdebuginfo=1','-Zunknown']\n",
+    );
+    let rejected = f.build(&[], "two");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("-Zunknown"));
+}
+
+#[test]
+fn fresh_crates_repeat_warnings_and_killed_builds_leave_no_stages() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+    );
+    let library = "#![warn(arithmetic_overflow)]\npub fn f() -> u8 { let x: u8 = 255; x + 1 }\n";
+    f.write("src/lib.rs", library);
+    f.write("src/main.rs", "fn main() { let _ = app::f; }\n");
+    let warnings = |log: String| log.matches("warning: this arithmetic operation").count();
+    assert_eq!(warnings(f.success(&[], "")), 1);
+    let stage = f.path().join("target/flux/debug/deps/.flux-pipeline-1-2");
+    std::fs::create_dir_all(&stage).unwrap();
+    f.write("src/main.rs", "fn main() { let _ = app::f(); }\n");
+    assert_eq!(warnings(f.success(&[], "")), 1);
+    assert!(!stage.exists());
+    f.write("src/lib.rs", &library.replace("x + 1", "x"));
+    assert_eq!(warnings(f.success(&[], "")), 0);
+    assert_eq!(warnings(f.success(&[], "")), 0);
+}
+
+#[test]
 fn workspace_defaults_build_libraries_and_all_enabled_binaries_in_separate_profiles() {
     let f = Fixture::new();
     f.write("Cargo.toml", "[workspace]\nmembers=['app','helper','excluded']\ndefault-members=['app','helper']\nresolver='3'\n[workspace.package]\ndescription='workspace description'\n");

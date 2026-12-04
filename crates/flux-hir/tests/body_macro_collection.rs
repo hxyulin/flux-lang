@@ -211,3 +211,27 @@ fn delayed_import_keeps_definition_edition() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn expansions_stop_before_the_stack_ends() {
+    let source = format!(
+        "#![recursion_limit = \"1000000\"]
+        macro_rules! count {{ () => {{}}; ($a:tt $($rest:tt)*) => {{ count!($($rest)*); }}; }}
+        count!({});",
+        "a ".repeat(3_000)
+    );
+    let diagnostics = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut db = flux_hir::SourceDb::new();
+            let root = db.add("deep.rs", source);
+            flux_hir::lower(&mut db, root, flux_intern::Symbol::intern("deep")).diagnostics
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(
+        (diagnostics.iter()).any(|d| d.message.contains("recursion limit reached")),
+        "{diagnostics:?}"
+    );
+}

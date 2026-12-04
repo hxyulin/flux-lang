@@ -1,0 +1,7 @@
+struct S {}
+fn f() -> ()
+fn fine() -> ()
+fn main() -> ()
+error 151..168: type mismatch resolving `<u8 as Tr>::Out == u32`
+error 193..200: the trait bound `u16: Tr` is not satisfied
+error 224..241: type mismatch resolving `<u8 as Tr>::Out == u32`

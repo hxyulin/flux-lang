@@ -57,10 +57,10 @@ pub fn comprehensive_consumer(generated: &str) -> String {
         }
     }
     // Review coverage explicitly if sourcegen changes its inventory. These are
-    // 408 trait interface calls, 542 accessors and 83 conversion call sites.
+    // 408 trait interface calls, 541 accessors and 83 conversion call sites.
     assert_eq!(
         (structs, enums, nodes, accessors, conversions),
-        (129, 7, 136, 542, 83)
+        (129, 7, 136, 541, 83)
     );
     let template = include_str!("../fixtures/typed_ast_readiness/consumer.rs.txt");
     assert_eq!(template.matches("// GENERATED_INTERFACES").count(), 1);

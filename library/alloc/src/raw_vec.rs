@@ -69,6 +69,24 @@ impl<T, A: Allocator> RawVec<T, A> {
         buffer
     }
 
+    /// Room for exactly `capacity` values, all zero bytes.
+    pub(crate) fn with_capacity_zeroed_in(capacity: usize, allocator: A) -> Self {
+        let mut buffer = Self::new_in(allocator);
+        if size_of::<T>() != 0 && capacity != 0 {
+            let Ok(layout) = Layout::array::<T>(capacity) else {
+                capacity_overflow();
+            };
+            match buffer.allocator.allocate_zeroed(layout) {
+                Ok(block) => {
+                    buffer.ptr = block.cast::<T>();
+                    buffer.cap = capacity;
+                }
+                Err(_) => TryReserveError::alloc_error(layout).handle(),
+            }
+        }
+        buffer
+    }
+
     /// Takes over `ptr`'s memory, room for `capacity` values.
     pub(crate) unsafe fn from_raw_parts_in(ptr: *mut T, capacity: usize, allocator: A) -> Self {
         RawVec {

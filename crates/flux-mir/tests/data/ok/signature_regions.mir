@@ -1,0 +1,94 @@
+fn named_static(_1: &u8, _2: &u8) -> &u8 {
+    let mut _0: &u8;
+
+    bb0: {
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn pair(_1: (&u8, &u8)) -> &u8 {
+    let mut _0: &u8;
+
+    bb0: {
+        _0 = copy _1.0;
+        return;
+    }
+}
+
+fn S::f(_1: &S, _2: &u8) -> &u8 {
+    let mut _0: &u8;
+
+    bb0: {
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn longer<'a, 'x>(_1: &dyn Tr) -> &dyn Tr {
+    let mut _0: &dyn Tr;
+
+    bb0: {
+        _0 = copy _1;
+        return;
+    }
+}
+
+fn boxed<'a, 'x>(_1: Box<dyn Sub>) -> Box<dyn Sub> {
+    let mut _0: Box<dyn Sub>;
+    let _2: Box<dyn Sub>;
+
+    bb0: {
+        _2 = move _1;
+        _0 = move _2 as Box<dyn Sub> (unsize);
+        return;
+    }
+}
+
+fn implied<'a, 'x>(_1: &dyn Tr, _2: &mut &u8, _3: &u8) -> () {
+    let mut _0: ();
+    let _4: ();
+    let _5: &u8;
+
+    bb0: {
+        PlaceMention(_1);
+        _5 = copy _3;
+        (*_2) = copy _5;
+        _4 = const ();
+        _0 = const ();
+        return;
+    }
+}
+
+fn swap<'a, 'b>(_1: Swap, _2: &u8) -> &u8 {
+    let mut _0: &u8;
+
+    bb0: {
+        PlaceMention(_1);
+        _0 = copy _2;
+        drop(_1) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn implied<'a, 'b>(_1: A0<&u8>, _2: &u8) -> &u8 {
+    let mut _0: &u8;
+
+    bb0: {
+        _0 = copy _2;
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+

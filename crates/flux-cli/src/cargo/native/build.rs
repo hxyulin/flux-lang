@@ -48,6 +48,8 @@ struct Request {
     package: Option<(PathBuf, String, Option<String>)>,
     cfg: Vec<String>,
     environment: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    hide_warnings: bool,
     macros: Option<Vec<Macro>>,
     externs: Vec<(String, PathBuf)>,
     output: PathBuf,
@@ -144,6 +146,7 @@ impl Request {
             package: source.package_identity.clone(),
             cfg,
             environment: source.environment.clone(),
+            hide_warnings: source.hide_warnings,
             macros,
             externs: Vec::new(),
             output: PathBuf::new(),
@@ -201,6 +204,7 @@ impl Request {
             environment: self.environment.clone(),
             host_macros: macros,
             dependencies: Vec::new(),
+            hide_warnings: self.hide_warnings,
         })
     }
 }
@@ -284,6 +288,7 @@ fn compile_request_pipelined(
     };
     if fresh {
         eprintln!("Fresh {}", request.name);
+        crate::flib_build::replay_warnings(&request.output);
         return Ok(true);
     }
     eprintln!("Compiling {}", request.name);

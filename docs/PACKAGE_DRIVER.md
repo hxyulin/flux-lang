@@ -155,6 +155,10 @@ does. `flux build` reads the same setting from the workspace manifest and also
 applies it to build scripts and their `CARGO_CFG_DEBUG_ASSERTIONS`. Other
 profile settings are not applied.
 
+`flux build` also reads `[env]` and `rustflags` from Cargo configuration, and
+`RUSTFLAGS`. It applies `--cfg` flags, ignores flags for lints, linking and
+debug information, and rejects the rest.
+
 The executable is written to `<package>/target/flux/<binary-name>`, separate
 from Cargo's own artifacts. Every invocation rebuilds, including all
 source modules and dependencies; no freshness or incremental cache is

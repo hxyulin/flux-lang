@@ -15,8 +15,7 @@ use flux_arena::ArenaMap;
 use crate::body::TypeRefId;
 use crate::body::{
     Binding, BindingId, Body, BodyLists, BodySourceMap, Expr, ExprId, Literal, LoopSource,
-    MatchArm, Pat, PatId, PathGenerics, RecordTarget, Res, SegmentArgs, Stmt,
-    VariantPatternFields,
+    MatchArm, Pat, PatId, PathGenerics, RecordTarget, Res, SegmentArgs, Stmt, VariantPatternFields,
 };
 use crate::def_map::{Def, Ns, ResolveError, Resolved};
 use crate::item_tree::{GenericArgs, PathAnchor, lower_generic_args, lower_generic_path};
@@ -48,6 +47,8 @@ macro_rules! alloc_pat {
         $ctx.alloc_pat(pat, $range)
     }};
 }
+// After the macros it uses.
+mod derive;
 use scopes::{Ident, Scopes};
 
 /// Where a pattern binds, for "cannot shadow" messages.
@@ -56,6 +57,25 @@ enum PatSite {
     Let,
     Param,
     Match,
+}
+
+impl PatSite {
+    fn describe(self) -> &'static str {
+        match self {
+            PatSite::Let => "let bindings",
+            PatSite::Param => "function parameters",
+            PatSite::Match => "match bindings",
+        }
+    }
+}
+
+/// The innermost body around an expression.
+#[derive(Clone, Copy, PartialEq)]
+enum BodyKind {
+    Function,
+    Closure,
+    /// A constant's value, which `return` cannot leave.
+    Constant,
 }
 
 enum PatternVariant {
@@ -81,6 +101,7 @@ pub fn lower_const<'a>(tree: &'a SyntaxTree, items: &'a ItemTree, konst: ConstId
         // enum, which is not generic (reported otherwise).
         let v = ast::Variant::cast(tree.node(data.node)).expect("discriminants point at variants");
         let mut ctx = Ctx::new(items, data.loc.module, None, None);
+        ctx.body_kind = BodyKind::Constant;
         ctx.macro_scope = data.macro_scope;
         ctx.place = Some(Place {
             tree,
@@ -95,6 +116,7 @@ pub fn lower_const<'a>(tree: &'a SyntaxTree, items: &'a ItemTree, konst: ConstId
     }
     let node = tree.node(data.node);
     let mut ctx = Ctx::new(items, data.loc.module, data.owner, None);
+    ctx.body_kind = BodyKind::Constant;
     ctx.macro_scope = data.macro_scope;
     ctx.place = Some(Place {
         tree,
@@ -130,7 +152,7 @@ pub fn lower_body<'a>(
 ) -> LoweredBody {
     let data = &items.functions[function];
     if let Some((strukt, derive)) = data.derived {
-        return derived_body(items, function, strukt, derive);
+        return derive::derived_body(items, function, strukt, derive);
     }
     let _file = crate::item_tree::TypesFile::enter(data.loc.file);
     if let Some((strukt, variant)) = data.ctor {
@@ -175,62 +197,9 @@ pub fn lower_body<'a>(
                 }
                 continue;
             }
-            if let Some(pat @ ast::Pat::OrPat(_)) = param.pat() {
-                ctx.error(
-                    pat.syntax().text_range(),
-                    "function parameters require top-level or-patterns in parentheses",
-                );
-            }
+            let bound = ctx.scopes.len();
             params.push(ctx.lower_top_pat(param.pat(), param.syntax(), PatSite::Param));
-        }
-        // Each name may be bound by one parameter only. Most parameters
-        // are names, compared without allocating.
-        let name = |ctx: &Ctx<'_>, p: PatId| match ctx.pats[p] {
-            Pat::Bind { binding, sub: None } => Some(ctx.bindings[binding].name),
-            _ => None,
-        };
-        let simple = params.iter().all(|&p| {
-            matches!(
-                ctx.pats[p],
-                Pat::Bind { sub: None, .. } | Pat::Wild | Pat::Missing
-            )
-        });
-        if simple {
-            for i in 1..params.len() {
-                let Some(n) = name(&ctx, params[i]) else {
-                    continue;
-                };
-                if params[..i].iter().any(|&q| name(&ctx, q) == Some(n)) {
-                    let range = ctx.source_map.pats.get(params[i]).copied();
-                    ctx.error(
-                        range.unwrap_or_default(),
-                        format!("identifier `{n}` is bound more than once in this parameter list"),
-                    );
-                }
-            }
-        } else if params.len() > 1 {
-            let mut binds = Vec::new();
-            let mut stack: Vec<PatId> = params.iter().rev().copied().collect();
-            while let Some(p) = stack.pop() {
-                if let Pat::Bind { binding, .. } = ctx.pats[p] {
-                    binds.push((ctx.bindings[binding].name, p));
-                }
-                let first = stack.len();
-                stack.extend(ctx.pats[p].children(&ctx.lists));
-                stack[first..].reverse();
-            }
-            for i in 1..binds.len() {
-                let (name, p) = binds[i];
-                if binds[..i].iter().any(|&(n, _)| n == name) {
-                    let range = ctx.source_map.pats.get(p).copied().unwrap_or_default();
-                    ctx.error(
-                        range,
-                        format!(
-                            "identifier `{name}` is bound more than once in this parameter list"
-                        ),
-                    );
-                }
-            }
+            ctx.check_duplicate_params(0, bound);
         }
     }
     let root = match f.body() {
@@ -257,7 +226,11 @@ pub fn lower_body<'a>(
             };
             if !allowed {
                 ctx.error(
-                    ctx.source_map.pats.get(param).copied().unwrap_or(data.sig_range),
+                    ctx.source_map
+                        .pats
+                        .get(param)
+                        .copied()
+                        .unwrap_or(data.sig_range),
                     "patterns not allowed in naked function parameters",
                 );
             }
@@ -274,809 +247,12 @@ pub fn lower_body<'a>(
             && !matches!(ctx.exprs[sole], Expr::Missing)
         {
             ctx.error(
-                f.body().map_or(data.item_range, |body| body.syntax().text_range()),
+                f.body()
+                    .map_or(data.item_range, |body| body.syntax().text_range()),
                 "naked function bodies must contain a single `naked_asm!` invocation",
             );
         }
     }
-    ctx.finish(params, root)
-}
-
-/// Rust's packed derives copy each field into aligned temporary storage.
-fn derived_field_value(ctx: &mut Ctx<'_>, packed: bool, place: ExprId, at: TextRange) -> ExprId {
-    if packed {
-        let stmts = ctx.lists.alloc([]);
-        ctx.alloc_expr(
-            Expr::Block {
-                stmts,
-                tail: Some(place),
-                is_unsafe: false,
-            },
-            at,
-        )
-    } else {
-        place
-    }
-}
-
-/// The body of the method `#[derive]` makes for `strukt`, from its
-/// fields: `S { a: Clone::clone(&self.a), .. }` for `Clone`,
-/// `self.a == other.a && ..` for `PartialEq`, and a call of
-/// `Eq::assert_receiver_is_total_eq(&self.a)` per field for `Eq`. Each
-/// field's part is at the field, where rustc reports one that does not
-/// implement the trait.
-fn derived_body(
-    items: &ItemTree,
-    function: FunctionId,
-    strukt: StructId,
-    derive: Derive,
-) -> LoweredBody {
-    let data = &items.functions[function];
-    let s = &items.structs[strukt];
-    if matches!(derive, Derive::PartialOrd | Derive::Ord) {
-        return derived_ord_body(items, function, strukt, derive);
-    }
-    if derive == Derive::Default {
-        return derived_default_body(items, function, strukt);
-    }
-    if derive == Derive::Debug {
-        return derived_debug_body(items, function, strukt);
-    }
-    if derive == Derive::Hash {
-        return derived_hash_body(items, function, strukt);
-    }
-    if s.is_enum() {
-        if derive == Derive::PartialEq
-            && s.variants.as_deref().is_some_and(|v| v.len() > 1)
-            && let Some(discriminant) = discriminant_value_fn(items, data.loc.module)
-        {
-            return derived_enum_eq_body(items, function, strukt, discriminant);
-        }
-        return derived_enum_body(items, function, strukt, derive);
-    }
-    let mut ctx = Ctx::new(items, data.loc.module, data.owner, Some(&data.generics));
-    let mut params = Vec::new();
-    let mut bindings = Vec::new();
-    for name in [kw::SelfLower, Symbol::intern("other")]
-        .into_iter()
-        .take(data.params.len())
-    {
-        let binding = ctx.bindings.alloc(Binding {
-            name,
-            mutable: false,
-            by_ref: None,
-        });
-        params.push(ctx.alloc_pat(Pat::Bind { binding, sub: None }, data.def_range));
-        bindings.push(binding);
-    }
-    // `binding.field`, at the field.
-    let field_of = |ctx: &mut Ctx<'_>, binding: BindingId, field: &crate::Field| {
-        let at = field.def_range;
-        let base = ctx.alloc_expr(Expr::Path(Res::Local(binding)), at);
-        let place = ctx.alloc_expr(
-            Expr::Field {
-                expr: base,
-                name: field.name,
-            },
-            at,
-        );
-        ctx.source_map.expr_fields.insert(place, [field.name_range]);
-        derived_field_value(ctx, s.repr_pack.is_some(), place, at)
-    };
-    // `Tr::method(&self.field)`, for the lang trait `lang`.
-    let call = |ctx: &mut Ctx<'_>, lang: &str, method: &str, field: &crate::Field| {
-        let at = field.def_range;
-        let place = field_of(ctx, bindings[0], field);
-        let arg = ctx.alloc_expr(
-            Expr::Ref {
-                mutable: false,
-                expr: place,
-            },
-            at,
-        );
-        let res = match items.lang_traits.get(&Symbol::intern(lang)) {
-            Some(&t) => Res::Assoc {
-                ty: None,
-                trait_: Some(t),
-                name: Symbol::intern(method),
-            },
-            None => Res::Err,
-        };
-        let callee = ctx.alloc_expr(Expr::Path(res), at);
-        ctx.source_map.segments.insert(callee, at);
-        alloc_expr!(
-            ctx,
-            Expr::Call {
-                callee,
-                args: ctx.lists.alloc([arg]),
-            },
-            at,
-        )
-    };
-    let whole = s.name_range;
-    let (stmts, tail) = match derive {
-        Derive::Clone => {
-            let fields: Vec<(Symbol, ExprId)> = s
-                .fields
-                .iter()
-                .map(|f| (f.name, call(&mut ctx, "clone", "clone", f)))
-                .collect();
-            let record = alloc_expr!(
-                ctx,
-                Expr::Record {
-                    target: RecordTarget::Nominal(strukt, 0),
-                    fields: ctx.lists.alloc(fields),
-                    spread: None,
-                },
-                whole,
-            );
-            let names: Vec<TextRange> = s.fields.iter().map(|f| f.name_range).collect();
-            ctx.source_map.expr_fields.insert(record, names);
-            ctx.source_map.paths.insert(record, whole);
-            (Vec::new(), Some(record))
-        }
-        Derive::PartialEq => {
-            let mut all: Option<ExprId> = None;
-            for f in s.fields.iter() {
-                let lhs = field_of(&mut ctx, bindings[0], f);
-                let rhs = field_of(&mut ctx, bindings[1], f);
-                let eq = ctx.alloc_expr(
-                    Expr::Binary {
-                        op: BinaryOp::Cmp(CmpOp::Eq),
-                        lhs,
-                        rhs,
-                    },
-                    f.def_range,
-                );
-                ctx.source_map.ops.insert(eq, f.def_range);
-                all = Some(match all {
-                    None => eq,
-                    Some(prev) => {
-                        let and = ctx.alloc_expr(
-                            Expr::Binary {
-                                op: BinaryOp::Logic(LogicOp::And),
-                                lhs: prev,
-                                rhs: eq,
-                            },
-                            f.def_range,
-                        );
-                        ctx.source_map.ops.insert(and, f.def_range);
-                        and
-                    }
-                });
-            }
-            let tail =
-                all.unwrap_or_else(|| ctx.alloc_expr(Expr::Literal(Literal::Bool(true)), whole));
-            (Vec::new(), Some(tail))
-        }
-        Derive::Eq if s.is_union => {
-            // Prove the field bounds without reading an inactive field.
-            let stmts = s
-                .fields
-                .iter()
-                .map(|field| {
-                    let at = field.def_range;
-                    let ty = ctx.alloc_type(TypeRef::Path(Path {
-                        edition: None,
-                        bare_trait_object: None,
-                        anchor: PathAnchor::DefinitionCrate(crate::CrateId(0)),
-                        qself: None,
-                        segments: ["cmp", "AssertParamIsEq"].map(Symbol::intern).into(),
-                        ranges: Box::default(),
-                        anchor_ranges: Box::default(),
-                        args: Box::new([
-                            None,
-                            Some(crate::GenericArgs {
-                                range: at,
-                                types: Box::new([field.ty.clone()]),
-                                ranges: Box::new([at]),
-                                bounds: Box::default(),
-                                lifetimes: Box::default(),
-                                bindings: Box::default(),
-                                parenthesized: false,
-                                bound_lifetimes: Box::default(),
-                            }),
-                        ]),
-                    }));
-                    ctx.source_map.types.insert(ty, at);
-                    Stmt::Let {
-                        pat: ctx.alloc_pat(Pat::Wild, at),
-                        ty: Some(ty),
-                        init: None,
-                        else_branch: None,
-                    }
-                })
-                .collect();
-            (stmts, None)
-        }
-        Derive::Eq => {
-            let stmts = s
-                .fields
-                .iter()
-                .map(|f| Stmt::Expr {
-                    expr: call(&mut ctx, "total_eq", "assert_receiver_is_total_eq", f),
-                    has_semicolon: true,
-                })
-                .collect();
-            (stmts, None)
-        }
-        Derive::PartialOrd | Derive::Ord => unreachable!("made by `derived_ord_body`"),
-        Derive::Default => unreachable!("made by `derived_default_body`"),
-        Derive::Debug => unreachable!("made by `derived_debug_body`"),
-        Derive::Hash => unreachable!("made by `derived_hash_body`"),
-        Derive::Copy => {
-            // `{ assert_param_is_clone(&self.a); ..; *self }`
-            let res = assert_param_is_clone(items, data.loc.module);
-            let mut stmts = Vec::new();
-            // Copy the union as a whole so no inactive field is borrowed.
-            for f in s.fields.iter().filter(|_| !s.is_union) {
-                let at = f.def_range;
-                let place = field_of(&mut ctx, bindings[0], f);
-                let arg = ctx.alloc_expr(
-                    Expr::Ref {
-                        mutable: false,
-                        expr: place,
-                    },
-                    at,
-                );
-                let callee = ctx.alloc_expr(Expr::Path(res), at);
-                let call = alloc_expr!(
-                    ctx,
-                    Expr::Call {
-                        callee,
-                        args: ctx.lists.alloc([arg]),
-                    },
-                    at,
-                );
-                stmts.push(Stmt::Expr {
-                    expr: call,
-                    has_semicolon: true,
-                });
-            }
-            let this = ctx.alloc_expr(Expr::Path(Res::Local(bindings[0])), whole);
-            let copy = ctx.alloc_expr(
-                Expr::Unary {
-                    op: ast::UnaryOp::Deref,
-                    operand: this,
-                },
-                whole,
-            );
-            (stmts, Some(copy))
-        }
-    };
-    let root = alloc_expr!(
-        ctx,
-        Expr::Block {
-            stmts: ctx.lists.alloc(stmts),
-            tail,
-            is_unsafe: false,
-        },
-        whole,
-    );
-    ctx.finish(params, root)
-}
-
-/// The physical core helper used to check every field of a derived `Clone`.
-fn assert_param_is_clone(items: &ItemTree, module: ModuleId) -> Res {
-    let anchor = PathAnchor::DefinitionCrate(crate::CrateId(0));
-    let segments = ["clone", "assert_param_is_clone"]
-        .map(Symbol::intern)
-        .into();
-
-    let path = Path {
-        edition: None,
-        bare_trait_object: None,
-        anchor,
-        qself: None,
-        segments,
-        ranges: Box::default(),
-        anchor_ranges: Box::default(),
-        args: Box::default(),
-    };
-    match items.resolve(module, &path, Ns::Values) {
-        Ok(Resolved::Def(Def::Function(f))) => Res::Function(f),
-        _ => Res::Err,
-    }
-}
-
-/// `core::intrinsics::discriminant_value`, which derived code calls from
-/// any crate, as rustc's derives do, though the module is private.
-fn discriminant_value_fn(items: &ItemTree, module: ModuleId) -> Option<FunctionId> {
-    let path = Path {
-        edition: None,
-        bare_trait_object: None,
-        anchor: PathAnchor::DefinitionCrate(crate::CrateId(0)),
-        qself: None,
-        segments: ["intrinsics", "discriminant_value"]
-            .map(Symbol::intern)
-            .into(),
-        ranges: Box::default(),
-        anchor_ranges: Box::default(),
-        args: Box::default(),
-    };
-    match items.resolve(module, &path, Ns::Values) {
-        Ok(Resolved::Def(Def::Function(f)))
-        | Err(ResolveError::Private {
-            resolved: Resolved::Def(Def::Function(f)),
-            ..
-        }) => Some(f),
-        _ => None,
-    }
-}
-
-/// The discriminant of the enum `strukt` that `receiver` (a reference)
-/// points to, as a value of its `repr` type, for derived `Hash`,
-/// `PartialOrd` and `Ord`: `discriminant_value(receiver) as
-/// core::primitive::isize`, as rustc expands it, or else a `match` on
-/// the variants, `E::A(..) => 0isize`.
-fn derived_discriminant(
-    ctx: &mut Ctx<'_>,
-    strukt: StructId,
-    receiver: BindingId,
-    at: TextRange,
-) -> ExprId {
-    let items = ctx.items;
-    let s = &items.structs[strukt];
-    let repr = s.repr.unwrap_or_else(|| Symbol::intern("isize"));
-    let scrutinee = ctx.alloc_expr(Expr::Path(Res::Local(receiver)), at);
-    if let Some(function) = discriminant_value_fn(items, ctx.module) {
-        let callee = ctx.alloc_expr(Expr::Path(Res::Function(function)), at);
-        let bits = alloc_expr!(
-            ctx,
-            Expr::Call {
-                callee,
-                args: ctx.lists.alloc([scrutinee]),
-            },
-            at,
-        );
-        let ty = ctx.alloc_type(TypeRef::Path(Path {
-            edition: None,
-            bare_trait_object: None,
-            anchor: PathAnchor::DefinitionCrate(crate::CrateId(0)),
-            qself: None,
-            segments: [Symbol::intern("primitive"), repr].into(),
-            ranges: Box::default(),
-            anchor_ranges: Box::default(),
-            args: Box::default(),
-        }));
-        return ctx.alloc_expr(Expr::Cast { expr: bits, ty }, at);
-    }
-    let mut arms = Vec::new();
-    for (v, variant) in s.variants.as_deref().unwrap_or_default().iter().enumerate() {
-        let at = variant.def_range;
-        let pat = match variant.kind {
-            StructKind::Tuple => Pat::TupleStruct {
-                strukt,
-                variant: v as u32,
-                pats: ctx.lists.alloc([]),
-                rest: Some(0),
-            },
-            StructKind::Record => Pat::Record {
-                strukt,
-                variant: v as u32,
-                fields: ctx.lists.alloc([]),
-                rest: true,
-            },
-            StructKind::Unit => Pat::Unit(strukt, v as u32),
-        };
-        let pat = ctx.alloc_pat(pat, at);
-        let body = discriminant(ctx, variant.discriminant, repr, at);
-        arms.push(MatchArm {
-            pat,
-            guard: None,
-            body,
-        });
-    }
-    alloc_expr!(
-        ctx,
-        Expr::Match {
-            scrutinee,
-            arms: ctx.lists.alloc(arms),
-        },
-        at,
-    )
-}
-
-/// The body of `default` that `#[derive(Default)]` makes for `strukt`:
-/// a struct of its fields' defaults (`S { a: Default::default(), .. }`,
-/// each at its field, where rustc reports one without a default), or
-/// an enum's `#[default]` variant.
-fn derived_default_body(items: &ItemTree, function: FunctionId, strukt: StructId) -> LoweredBody {
-    let data = &items.functions[function];
-    let s = &items.structs[strukt];
-    let mut ctx = Ctx::new(items, data.loc.module, data.owner, Some(&data.generics));
-    let whole = s.name_range;
-    let value = match s.variants.as_deref() {
-        Some(variants) => {
-            let v = items.default_variants.get(&strukt).copied().unwrap_or(0);
-            let at = variants.get(v as usize).map_or(whole, |v| v.def_range);
-            build_variant(&mut ctx, strukt, v, Vec::new(), at)
-        }
-        None => {
-            let default = match items.lang_traits.get(&Symbol::intern("Default")) {
-                Some(&t) => Res::Assoc {
-                    ty: None,
-                    trait_: Some(t),
-                    name: Symbol::intern("default"),
-                },
-                None => Res::Err,
-            };
-            let fields: Vec<(Symbol, ExprId)> = s
-                .fields
-                .iter()
-                .map(|f| {
-                    let at = f.def_range;
-                    let callee = ctx.alloc_expr(Expr::Path(default), at);
-                    ctx.source_map.segments.insert(callee, at);
-                    let call = alloc_expr!(
-                        ctx,
-                        Expr::Call {
-                            callee,
-                            args: ctx.lists.alloc([]),
-                        },
-                        at,
-                    );
-                    (f.name, call)
-                })
-                .collect();
-            let record = alloc_expr!(
-                ctx,
-                Expr::Record {
-                    target: RecordTarget::Nominal(strukt, 0),
-                    fields: ctx.lists.alloc(fields),
-                    spread: None,
-                },
-                whole,
-            );
-            let names: Vec<TextRange> = s.fields.iter().map(|f| f.name_range).collect();
-            ctx.source_map.expr_fields.insert(record, names);
-            ctx.source_map.paths.insert(record, whole);
-            record
-        }
-    };
-    let root = alloc_expr!(
-        ctx,
-        Expr::Block {
-            stmts: ctx.lists.alloc([]),
-            tail: Some(value),
-            is_unsafe: false,
-        },
-        whole,
-    );
-    ctx.finish(Vec::new(), root)
-}
-
-/// The body of `fmt` that `#[derive(Debug)]` makes for `strukt`, as
-/// rustc's expansion writes it: `f.write_str("Unit")` for a unit
-/// struct or variant, `f.debug_tuple("Name").field(&self.0).finish()`
-/// for a tuple one and `f.debug_struct("Name").field("a",
-/// &self.a).finish()` for one with named fields, each field's part at
-/// the field, where rustc reports one that does not implement `Debug`;
-/// for an enum, a `match` on the variant `self` holds.
-fn derived_debug_body(items: &ItemTree, function: FunctionId, strukt: StructId) -> LoweredBody {
-    let data = &items.functions[function];
-    let s = &items.structs[strukt];
-    let mut ctx = Ctx::new(items, data.loc.module, data.owner, Some(&data.generics));
-    let whole = s.name_range;
-    let mut params = Vec::new();
-    let mut bindings = Vec::new();
-    for name in [kw::SelfLower, Symbol::intern("f")] {
-        let binding = ctx.bindings.alloc(Binding {
-            name,
-            mutable: false,
-            by_ref: None,
-        });
-        params.push(ctx.alloc_pat(Pat::Bind { binding, sub: None }, data.def_range));
-        bindings.push(binding);
-    }
-    let formatter = bindings[1];
-    // `receiver.method(args)`, at `at`.
-    let method =
-        |ctx: &mut Ctx<'_>, receiver: ExprId, name: &str, args: Vec<ExprId>, at: TextRange| {
-            let call = alloc_expr!(
-                ctx,
-                Expr::MethodCall {
-                    receiver,
-                    method: Symbol::intern(name),
-                    args: ctx.lists.alloc(args),
-                },
-                at,
-            );
-            ctx.source_map.expr_fields.insert(call, [at]);
-            call
-        };
-    let string = |ctx: &mut Ctx<'_>, text: &str, at: TextRange| {
-        ctx.alloc_expr(Expr::Literal(Literal::Str(text.into())), at)
-    };
-    // What one struct or variant with fields `fields` writes, each
-    // field's value given by `value`.
-    let write = |ctx: &mut Ctx<'_>,
-                 name: Symbol,
-                 kind: StructKind,
-                 fields: &[crate::item_tree::Field],
-                 at: TextRange,
-                 value: &mut dyn FnMut(&mut Ctx<'_>, usize, TextRange) -> ExprId| {
-        let f = ctx.alloc_expr(Expr::Path(Res::Local(formatter)), at);
-        let name_expr = string(ctx, name.as_str(), at);
-        if kind == StructKind::Unit || (fields.is_empty() && kind != StructKind::Record) {
-            return method(ctx, f, "write_str", vec![name_expr], at);
-        }
-        let record = kind == StructKind::Record;
-        let builder = if record {
-            "debug_struct"
-        } else {
-            "debug_tuple"
-        };
-        let mut chain = method(ctx, f, builder, vec![name_expr], at);
-        for (i, field) in fields.iter().enumerate() {
-            let fat = field.def_range;
-            let v = value(ctx, i, fat);
-            let mut args = Vec::new();
-            if record {
-                args.push(string(ctx, field.name.as_str(), fat));
-            }
-            args.push(v);
-            chain = method(ctx, chain, "field", args, fat);
-        }
-        method(ctx, chain, "finish", Vec::new(), at)
-    };
-    let value = match s.variants.as_deref() {
-        None => {
-            let this = bindings[0];
-            let mut field_value = |ctx: &mut Ctx<'_>, i: usize, at: TextRange| {
-                let field = &s.fields[i];
-                let base = ctx.alloc_expr(Expr::Path(Res::Local(this)), at);
-                let place = ctx.alloc_expr(
-                    Expr::Field {
-                        expr: base,
-                        name: field.name,
-                    },
-                    at,
-                );
-                ctx.source_map.expr_fields.insert(place, [field.name_range]);
-                let place = derived_field_value(ctx, s.repr_pack.is_some(), place, at);
-                let reference = ctx.alloc_expr(
-                    Expr::Ref {
-                        mutable: false,
-                        expr: place,
-                    },
-                    at,
-                );
-                if i + 1 < s.fields.len() {
-                    return reference;
-                }
-                // An unsized last field is passed as `&&self.x`, as rustc
-                // passes every last field: a `&&T` coerces to `&dyn Debug`
-                // where a `&T` cannot.
-                ctx.alloc_expr(
-                    Expr::Ref {
-                        mutable: false,
-                        expr: reference,
-                    },
-                    at,
-                )
-            };
-            write(&mut ctx, s.name, s.kind, &s.fields, whole, &mut field_value)
-        }
-        Some(variants) => {
-            let mut arms = Vec::new();
-            for (v, variant) in variants.iter().enumerate() {
-                let (pat, mine) = variant_pat(&mut ctx, strukt, v as u32, "__self_");
-                let mut field_value = |ctx: &mut Ctx<'_>, i: usize, at: TextRange| {
-                    ctx.alloc_expr(Expr::Path(Res::Local(mine[i])), at)
-                };
-                let body = write(
-                    &mut ctx,
-                    variant.name,
-                    variant.kind,
-                    &variant.fields,
-                    variant.def_range,
-                    &mut field_value,
-                );
-                arms.push(MatchArm {
-                    pat,
-                    guard: None,
-                    body,
-                });
-            }
-            let mut scrutinee = ctx.alloc_expr(Expr::Path(Res::Local(bindings[0])), whole);
-            if variants.is_empty() {
-                // `match *self {}`, as a reference is never empty.
-                let operand = scrutinee;
-                scrutinee = ctx.alloc_expr(
-                    Expr::Unary {
-                        op: ast::UnaryOp::Deref,
-                        operand,
-                    },
-                    whole,
-                );
-            }
-            alloc_expr!(
-                ctx,
-                Expr::Match {
-                    scrutinee,
-                    arms: ctx.lists.alloc(arms),
-                },
-                whole,
-            )
-        }
-    };
-    let root = alloc_expr!(
-        ctx,
-        Expr::Block {
-            stmts: ctx.lists.alloc([]),
-            tail: Some(value),
-            is_unsafe: false,
-        },
-        whole,
-    );
-    ctx.finish(params, root)
-}
-
-/// The body of `hash` that `#[derive(Hash)]` makes for `strukt`, as
-/// rustc expands it: for an enum of more than one variant, `Hash::hash`
-/// of its discriminant (of its `repr` type, `isize` by default), then of
-/// each field of the struct or of the variant `self` holds, in order,
-/// each at its field, where rustc reports one that does not implement
-/// `Hash`.
-fn derived_hash_body(items: &ItemTree, function: FunctionId, strukt: StructId) -> LoweredBody {
-    let data = &items.functions[function];
-    let s = &items.structs[strukt];
-    let mut ctx = Ctx::new(items, data.loc.module, data.owner, Some(&data.generics));
-    let whole = s.name_range;
-    let mut params = Vec::new();
-    let mut bindings = Vec::new();
-    for name in [kw::SelfLower, Symbol::intern("state")] {
-        let binding = ctx.bindings.alloc(Binding {
-            name,
-            mutable: false,
-            by_ref: None,
-        });
-        params.push(ctx.alloc_pat(Pat::Bind { binding, sub: None }, data.def_range));
-        bindings.push(binding);
-    }
-    let hash = match items.lang_traits.get(&Symbol::intern("Hash")) {
-        Some(&t) => Res::Assoc {
-            ty: None,
-            trait_: Some(t),
-            name: Symbol::intern("hash"),
-        },
-        None => Res::Err,
-    };
-    let state = bindings[1];
-    // `Hash::hash(value, state);`
-    let call = |ctx: &mut Ctx<'_>, value: ExprId, at: TextRange| {
-        let callee = ctx.alloc_expr(Expr::Path(hash), at);
-        ctx.source_map.segments.insert(callee, at);
-        let f = ctx.alloc_expr(Expr::Path(Res::Local(state)), at);
-        let expr = alloc_expr!(
-            ctx,
-            Expr::Call {
-                callee,
-                args: ctx.lists.alloc([value, f]),
-            },
-            at,
-        );
-        Stmt::Expr {
-            expr,
-            has_semicolon: true,
-        }
-    };
-    let mut stmts = Vec::new();
-    match s.variants.as_deref() {
-        None => {
-            for field in s.fields.iter() {
-                let at = field.def_range;
-                let base = ctx.alloc_expr(Expr::Path(Res::Local(bindings[0])), at);
-                let place = ctx.alloc_expr(
-                    Expr::Field {
-                        expr: base,
-                        name: field.name,
-                    },
-                    at,
-                );
-                ctx.source_map.expr_fields.insert(place, [field.name_range]);
-                let place = derived_field_value(&mut ctx, s.repr_pack.is_some(), place, at);
-                let value = ctx.alloc_expr(
-                    Expr::Ref {
-                        mutable: false,
-                        expr: place,
-                    },
-                    at,
-                );
-                stmts.push(call(&mut ctx, value, at));
-            }
-        }
-        Some(variants) => {
-            if variants.len() > 1 {
-                // `let __self_discr = discriminant_value(self) as isize;
-                // Hash::hash(&__self_discr, state);`
-                let init = derived_discriminant(&mut ctx, strukt, bindings[0], whole);
-                let binding = ctx.bindings.alloc(Binding {
-                    name: Symbol::intern("__self_discr"),
-                    mutable: false,
-                    by_ref: None,
-                });
-                let pat = ctx.alloc_pat(Pat::Bind { binding, sub: None }, whole);
-                stmts.push(Stmt::Let {
-                    pat,
-                    ty: None,
-                    init: Some(init),
-                    else_branch: None,
-                });
-                let discr = ctx.alloc_expr(Expr::Path(Res::Local(binding)), whole);
-                let value = ctx.alloc_expr(
-                    Expr::Ref {
-                        mutable: false,
-                        expr: discr,
-                    },
-                    whole,
-                );
-                stmts.push(call(&mut ctx, value, whole));
-            }
-            let mut arms = Vec::new();
-            for (v, variant) in variants.iter().enumerate() {
-                let (pat, mine) = variant_pat(&mut ctx, strukt, v as u32, "__self_");
-                let calls: Vec<Stmt> = variant
-                    .fields
-                    .iter()
-                    .zip(&mine)
-                    .map(|(field, &b)| {
-                        let at = field.def_range;
-                        let value = ctx.alloc_expr(Expr::Path(Res::Local(b)), at);
-                        call(&mut ctx, value, at)
-                    })
-                    .collect();
-                let body = alloc_expr!(
-                    ctx,
-                    Expr::Block {
-                        stmts: ctx.lists.alloc(calls),
-                        tail: None,
-                        is_unsafe: false,
-                    },
-                    variant.def_range,
-                );
-                arms.push(MatchArm {
-                    pat,
-                    guard: None,
-                    body,
-                });
-            }
-            let mut scrutinee = ctx.alloc_expr(Expr::Path(Res::Local(bindings[0])), whole);
-            if variants.is_empty() {
-                // `match *self {}`, as a reference is never empty.
-                let operand = scrutinee;
-                scrutinee = ctx.alloc_expr(
-                    Expr::Unary {
-                        op: ast::UnaryOp::Deref,
-                        operand,
-                    },
-                    whole,
-                );
-            }
-            let matched = alloc_expr!(
-                ctx,
-                Expr::Match {
-                    scrutinee,
-                    arms: ctx.lists.alloc(arms),
-                },
-                whole,
-            );
-            stmts.push(Stmt::Expr {
-                expr: matched,
-                has_semicolon: true,
-            });
-        }
-    }
-    let root = alloc_expr!(
-        ctx,
-        Expr::Block {
-            stmts: ctx.lists.alloc(stmts),
-            tail: None,
-            is_unsafe: false,
-        },
-        whole,
-    );
     ctx.finish(params, root)
 }
 
@@ -1126,867 +302,6 @@ fn ctor_body(
         at,
     );
     ctx.finish(params, root)
-}
-
-/// The body of `eq` that `#[derive(PartialEq)]` makes for an enum of more
-/// than one variant, as rustc expands it: the discriminants compared
-/// first, then the fields of the variants that have any.
-///
-/// ```text
-/// let __self_discr = discriminant_value(self);
-/// let __arg1_discr = discriminant_value(other);
-/// __self_discr == __arg1_discr
-///     && match self { E::A(a) => match other { E::A(b) => *a == *b, _ => true }, _ => true }
-/// ```
-fn derived_enum_eq_body(
-    items: &ItemTree,
-    function: FunctionId,
-    strukt: StructId,
-    discriminant: FunctionId,
-) -> LoweredBody {
-    let data = &items.functions[function];
-    let s = &items.structs[strukt];
-    let variants = s.variants.as_deref().unwrap_or_default();
-    let mut ctx = Ctx::new(items, data.loc.module, data.owner, Some(&data.generics));
-    let whole = s.name_range;
-    let mut params = Vec::new();
-    let mut receivers = Vec::new();
-    for name in [kw::SelfLower, Symbol::intern("other")] {
-        let binding = ctx.bindings.alloc(Binding {
-            name,
-            mutable: false,
-            by_ref: None,
-        });
-        params.push(ctx.alloc_pat(Pat::Bind { binding, sub: None }, data.def_range));
-        receivers.push(binding);
-    }
-    let local = |ctx: &mut Ctx<'_>, binding: BindingId, at: TextRange| {
-        ctx.alloc_expr(Expr::Path(Res::Local(binding)), at)
-    };
-    let binary = |ctx: &mut Ctx<'_>, op: BinaryOp, lhs: ExprId, rhs: ExprId, at: TextRange| {
-        let expr = ctx.alloc_expr(Expr::Binary { op, lhs, rhs }, at);
-        ctx.source_map.ops.insert(expr, at);
-        expr
-    };
-    let truth =
-        |ctx: &mut Ctx<'_>, at: TextRange| ctx.alloc_expr(Expr::Literal(Literal::Bool(true)), at);
-    let mut stmts = Vec::new();
-    let mut discriminants = Vec::new();
-    for (&receiver, name) in receivers.iter().zip(["__self_discr", "__arg1_discr"]) {
-        let callee = ctx.alloc_expr(Expr::Path(Res::Function(discriminant)), whole);
-        let arg = local(&mut ctx, receiver, whole);
-        let init = alloc_expr!(
-            ctx,
-            Expr::Call {
-                callee,
-                args: ctx.lists.alloc([arg]),
-            },
-            whole,
-        );
-        let binding = ctx.bindings.alloc(Binding {
-            name: Symbol::intern(name),
-            mutable: false,
-            by_ref: None,
-        });
-        let pat = ctx.alloc_pat(Pat::Bind { binding, sub: None }, whole);
-        stmts.push(Stmt::Let {
-            pat,
-            ty: None,
-            init: Some(init),
-            else_branch: None,
-        });
-        discriminants.push(local(&mut ctx, binding, whole));
-    }
-    let same = binary(
-        &mut ctx,
-        BinaryOp::Cmp(CmpOp::Eq),
-        discriminants[0],
-        discriminants[1],
-        whole,
-    );
-    let mut arms = Vec::new();
-    for (v, variant) in variants.iter().enumerate() {
-        if variant.fields.is_empty() {
-            continue;
-        }
-        let at = variant.def_range;
-        let (pat, mine) = variant_pat(&mut ctx, strukt, v as u32, "__self_");
-        let (other_pat, theirs) = variant_pat(&mut ctx, strukt, v as u32, "__arg1_");
-        let mut all: Option<ExprId> = None;
-        for ((f, &a), &b) in variant.fields.iter().zip(&mine).zip(&theirs) {
-            let at = f.def_range;
-            let [lhs, rhs] = [a, b].map(|binding| {
-                let operand = local(&mut ctx, binding, at);
-                ctx.alloc_expr(
-                    Expr::Unary {
-                        op: ast::UnaryOp::Deref,
-                        operand,
-                    },
-                    at,
-                )
-            });
-            let eq = binary(&mut ctx, BinaryOp::Cmp(CmpOp::Eq), lhs, rhs, at);
-            all = Some(match all {
-                None => eq,
-                Some(prev) => binary(&mut ctx, BinaryOp::Logic(LogicOp::And), prev, eq, at),
-            });
-        }
-        let equal = all.expect("a variant with fields");
-        // Another variant is not there: the discriminants are the same.
-        let wild = ctx.alloc_pat(Pat::Wild, at);
-        let unreached = truth(&mut ctx, at);
-        let other = local(&mut ctx, receivers[1], at);
-        let inner = [
-            MatchArm {
-                pat: other_pat,
-                guard: None,
-                body: equal,
-            },
-            MatchArm {
-                pat: wild,
-                guard: None,
-                body: unreached,
-            },
-        ];
-        let body = alloc_expr!(
-            ctx,
-            Expr::Match {
-                scrutinee: other,
-                arms: ctx.lists.alloc(inner),
-            },
-            at,
-        );
-        arms.push(MatchArm {
-            pat,
-            guard: None,
-            body,
-        });
-    }
-    let tail = if arms.is_empty() {
-        same
-    } else {
-        // The variants without fields are equal once their discriminants are.
-        let wild = ctx.alloc_pat(Pat::Wild, whole);
-        let body = truth(&mut ctx, whole);
-        arms.push(MatchArm {
-            pat: wild,
-            guard: None,
-            body,
-        });
-        let scrutinee = local(&mut ctx, receivers[0], whole);
-        let fields = alloc_expr!(
-            ctx,
-            Expr::Match {
-                scrutinee,
-                arms: ctx.lists.alloc(arms),
-            },
-            whole,
-        );
-        binary(&mut ctx, BinaryOp::Logic(LogicOp::And), same, fields, whole)
-    };
-    let root = alloc_expr!(
-        ctx,
-        Expr::Block {
-            stmts: ctx.lists.alloc(stmts),
-            tail: Some(tail),
-            is_unsafe: false,
-        },
-        whole,
-    );
-    ctx.finish(params, root)
-}
-
-/// The body of the method `#[derive]` makes for enum `strukt`: a `match`
-/// on its variants, with a binding for each field. `Clone` builds the
-/// variant from the fields' clones, `PartialEq` compares the fields of
-/// the same variants (`E::A(a) => match other { E::A(b) => *a == *b, _
-/// => false }`),
-/// `Eq` checks each field's type, and `Clone` for an enum that derives
-/// `Copy` too checks its fields are `Clone`, then copies.
-fn derived_enum_body(
-    items: &ItemTree,
-    function: FunctionId,
-    strukt: StructId,
-    derive: Derive,
-) -> LoweredBody {
-    let data = &items.functions[function];
-    let s = &items.structs[strukt];
-    let variants = s.variants.as_deref().unwrap_or_default();
-    let mut ctx = Ctx::new(items, data.loc.module, data.owner, Some(&data.generics));
-    let whole = s.name_range;
-    let mut params = Vec::new();
-    let mut receivers = Vec::new();
-    for name in [kw::SelfLower, Symbol::intern("other")]
-        .into_iter()
-        .take(data.params.len())
-    {
-        let binding = ctx.bindings.alloc(Binding {
-            name,
-            mutable: false,
-            by_ref: None,
-        });
-        params.push(ctx.alloc_pat(Pat::Bind { binding, sub: None }, data.def_range));
-        receivers.push(binding);
-    }
-    let local = |ctx: &mut Ctx<'_>, binding: BindingId, at: TextRange| {
-        ctx.alloc_expr(Expr::Path(Res::Local(binding)), at)
-    };
-    // `Tr::method(arg)`, for the lang trait `lang` or the function at
-    // `path` in `core`.
-    let call = |ctx: &mut Ctx<'_>, callee: Res, arg: ExprId, at: TextRange| {
-        let callee = ctx.alloc_expr(Expr::Path(callee), at);
-        ctx.source_map.segments.insert(callee, at);
-        alloc_expr!(
-            ctx,
-            Expr::Call {
-                callee,
-                args: ctx.lists.alloc([arg]),
-            },
-            at,
-        )
-    };
-    let lang_method = |lang: &str, method: &str| match items.lang_traits.get(&Symbol::intern(lang))
-    {
-        Some(&t) => Res::Assoc {
-            ty: None,
-            trait_: Some(t),
-            name: Symbol::intern(method),
-        },
-        None => Res::Err,
-    };
-    let assert_clone = assert_param_is_clone(items, data.loc.module);
-    let copies = derive == Derive::Copy;
-    let mut arms = Vec::new();
-    for (v, variant) in variants.iter().enumerate() {
-        let v = v as u32;
-        let (pat, mine) = variant_pat(&mut ctx, strukt, v, "__self_");
-        let body = match derive {
-            Derive::Clone => {
-                let values: Vec<ExprId> = variant
-                    .fields
-                    .iter()
-                    .zip(&mine)
-                    .map(|(f, &b)| {
-                        let arg = local(&mut ctx, b, f.def_range);
-                        call(&mut ctx, lang_method("clone", "clone"), arg, f.def_range)
-                    })
-                    .collect();
-                build_variant(&mut ctx, strukt, v, values, variant.def_range)
-            }
-            Derive::PartialEq => {
-                let (other_pat, theirs) = variant_pat(&mut ctx, strukt, v, "__other_");
-                let mut all: Option<ExprId> = None;
-                for ((f, &a), &b) in variant.fields.iter().zip(&mine).zip(&theirs) {
-                    let at = f.def_range;
-                    let deref = |ctx: &mut Ctx<'_>, binding| {
-                        let operand = local(ctx, binding, at);
-                        ctx.alloc_expr(
-                            Expr::Unary {
-                                op: ast::UnaryOp::Deref,
-                                operand,
-                            },
-                            at,
-                        )
-                    };
-                    let (lhs, rhs) = (deref(&mut ctx, a), deref(&mut ctx, b));
-                    let eq = ctx.alloc_expr(
-                        Expr::Binary {
-                            op: BinaryOp::Cmp(CmpOp::Eq),
-                            lhs,
-                            rhs,
-                        },
-                        at,
-                    );
-                    ctx.source_map.ops.insert(eq, at);
-                    all = Some(match all {
-                        None => eq,
-                        Some(prev) => {
-                            let and = ctx.alloc_expr(
-                                Expr::Binary {
-                                    op: BinaryOp::Logic(LogicOp::And),
-                                    lhs: prev,
-                                    rhs: eq,
-                                },
-                                at,
-                            );
-                            ctx.source_map.ops.insert(and, at);
-                            and
-                        }
-                    });
-                }
-                let at = variant.def_range;
-                let equal =
-                    all.unwrap_or_else(|| ctx.alloc_expr(Expr::Literal(Literal::Bool(true)), at));
-                // Another variant is unequal.
-                let wild = ctx.alloc_pat(Pat::Wild, at);
-                let unequal = ctx.alloc_expr(Expr::Literal(Literal::Bool(false)), at);
-                let other = local(&mut ctx, receivers[1], at);
-                let arms = [
-                    MatchArm {
-                        pat: other_pat,
-                        guard: None,
-                        body: equal,
-                    },
-                    MatchArm {
-                        pat: wild,
-                        guard: None,
-                        body: unequal,
-                    },
-                ];
-                alloc_expr!(
-                    ctx,
-                    Expr::Match {
-                        scrutinee: other,
-                        arms: ctx.lists.alloc(arms),
-                    },
-                    at,
-                )
-            }
-            Derive::PartialOrd | Derive::Ord => unreachable!("made by `derived_ord_body`"),
-            Derive::Default => unreachable!("made by `derived_default_body`"),
-            Derive::Debug => unreachable!("made by `derived_debug_body`"),
-            Derive::Hash => unreachable!("made by `derived_hash_body`"),
-            Derive::Eq | Derive::Copy => {
-                let check = if copies {
-                    assert_clone
-                } else {
-                    lang_method("total_eq", "assert_receiver_is_total_eq")
-                };
-                let stmts: Vec<Stmt> = variant
-                    .fields
-                    .iter()
-                    .zip(&mine)
-                    .map(|(f, &b)| {
-                        let arg = local(&mut ctx, b, f.def_range);
-                        Stmt::Expr {
-                            expr: call(&mut ctx, check, arg, f.def_range),
-                            has_semicolon: true,
-                        }
-                    })
-                    .collect();
-                alloc_expr!(
-                    ctx,
-                    Expr::Block {
-                        stmts: ctx.lists.alloc(stmts),
-                        tail: None,
-                        is_unsafe: false,
-                    },
-                    variant.def_range,
-                )
-            }
-        };
-        arms.push(MatchArm {
-            pat,
-            guard: None,
-            body,
-        });
-    }
-    let mut scrutinee = local(&mut ctx, receivers[0], whole);
-    if variants.is_empty() {
-        // `match *self {}`, as a reference is never empty.
-        let operand = scrutinee;
-        scrutinee = ctx.alloc_expr(
-            Expr::Unary {
-                op: ast::UnaryOp::Deref,
-                operand,
-            },
-            whole,
-        );
-    }
-    let matched = alloc_expr!(
-        ctx,
-        Expr::Match {
-            scrutinee,
-            arms: ctx.lists.alloc(arms),
-        },
-        whole,
-    );
-    let root = if copies {
-        // `{ match self { .. }; *self }`
-        let this = local(&mut ctx, receivers[0], whole);
-        let copy = ctx.alloc_expr(
-            Expr::Unary {
-                op: ast::UnaryOp::Deref,
-                operand: this,
-            },
-            whole,
-        );
-        alloc_expr!(
-            ctx,
-            Expr::Block {
-                stmts: ctx.lists.alloc([Stmt::Expr {
-                    expr: matched,
-                    has_semicolon: true,
-                }]),
-                tail: Some(copy),
-                is_unsafe: false,
-            },
-            whole,
-        )
-    } else {
-        alloc_expr!(
-            ctx,
-            Expr::Block {
-                stmts: ctx.lists.alloc([]),
-                tail: Some(matched),
-                is_unsafe: false,
-            },
-            whole,
-        )
-    };
-    ctx.finish(params, root)
-}
-
-/// The body of the `partial_cmp` or `cmp` that `#[derive(PartialOrd)]` or
-/// `#[derive(Ord)]` makes for `strukt`, as rustc expands them: a struct's
-/// fields compared in order, the first unequal one deciding
-/// (`match PartialOrd::partial_cmp(&self.a, &other.a) { Some(Equal) =>
-/// .., cmp => cmp }`); an enum's discriminants, unless both are the same
-/// variant, whose fields are compared the same way. Each field's
-/// comparison is at the field, where rustc reports one that does not
-/// implement the trait.
-fn derived_ord_body(
-    items: &ItemTree,
-    function: FunctionId,
-    strukt: StructId,
-    derive: Derive,
-) -> LoweredBody {
-    let data = &items.functions[function];
-    let s = &items.structs[strukt];
-    let mut ctx = Ctx::new(items, data.loc.module, data.owner, Some(&data.generics));
-    let whole = s.name_range;
-    let mut params = Vec::new();
-    let mut receivers = Vec::new();
-    for name in [kw::SelfLower, Symbol::intern("other")] {
-        let binding = ctx.bindings.alloc(Binding {
-            name,
-            mutable: false,
-            by_ref: None,
-        });
-        params.push(ctx.alloc_pat(Pat::Bind { binding, sub: None }, data.def_range));
-        receivers.push(binding);
-    }
-    let partial = derive == Derive::PartialOrd;
-    let (lang, method) = if partial {
-        ("partial_ord", "partial_cmp")
-    } else {
-        ("Ord", "cmp")
-    };
-    let compare = match items.lang_traits.get(&Symbol::intern(lang)) {
-        Some(&t) => Res::Assoc {
-            ty: None,
-            trait_: Some(t),
-            name: Symbol::intern(method),
-        },
-        None => Res::Err,
-    };
-    let variant_of = |lang: &str, name: &str| {
-        let strukt = *items.lang_enums.get(&Symbol::intern(lang))?;
-        Some((
-            strukt,
-            items.structs[strukt].variant_named(Symbol::intern(name))?,
-        ))
-    };
-    let (some, equal) = (
-        variant_of("Option", "Some"),
-        variant_of("Ordering", "Equal"),
-    );
-    let local = |ctx: &mut Ctx<'_>, binding: BindingId, at: TextRange| {
-        ctx.alloc_expr(Expr::Path(Res::Local(binding)), at)
-    };
-    let borrow = |ctx: &mut Ctx<'_>, expr: ExprId, at: TextRange| {
-        ctx.alloc_expr(
-            Expr::Ref {
-                mutable: false,
-                expr,
-            },
-            at,
-        )
-    };
-    // `PartialOrd::partial_cmp(a, b)`
-    let call = |ctx: &mut Ctx<'_>, a: ExprId, b: ExprId, at: TextRange| {
-        let callee = ctx.alloc_expr(Expr::Path(compare), at);
-        ctx.source_map.segments.insert(callee, at);
-        alloc_expr!(
-            ctx,
-            Expr::Call {
-                callee,
-                args: ctx.lists.alloc([a, b]),
-            },
-            at,
-        )
-    };
-    // `Some(Equal)` or `Equal`, as a pattern or a value.
-    let equal_pat = |ctx: &mut Ctx<'_>, at: TextRange| {
-        let Some((ordering, v)) = equal else {
-            return ctx.alloc_pat(Pat::Missing, at);
-        };
-        let inner = ctx.alloc_pat(Pat::Unit(ordering, v), at);
-        match some {
-            Some((option, some)) if partial => alloc_pat!(
-                ctx,
-                Pat::TupleStruct {
-                    strukt: option,
-                    variant: some,
-                    pats: ctx.lists.alloc([inner]),
-                    rest: None,
-                },
-                at,
-            ),
-            _ => inner,
-        }
-    };
-    let equal_value = |ctx: &mut Ctx<'_>, at: TextRange| {
-        let Some((ordering, v)) = equal else {
-            return ctx.alloc_expr(Expr::Missing, at);
-        };
-        let inner = ctx.alloc_expr(Expr::Path(Res::Variant(ordering, v)), at);
-        match some {
-            Some((option, some)) if partial => {
-                let callee = ctx.alloc_expr(Expr::Path(Res::Variant(option, some)), at);
-                alloc_expr!(
-                    ctx,
-                    Expr::Call {
-                        callee,
-                        args: ctx.lists.alloc([inner]),
-                    },
-                    at,
-                )
-            }
-            _ => inner,
-        }
-    };
-    // The comparisons of fields, the first unequal one deciding.
-    let chain = |ctx: &mut Ctx<'_>, comparisons: Vec<(ExprId, TextRange)>, at: TextRange| {
-        let Some(&(last, _)) = comparisons.last() else {
-            return equal_value(ctx, at);
-        };
-        let mut result = last;
-        for &(comparison, at) in comparisons.iter().rev().skip(1) {
-            let same = equal_pat(ctx, at);
-            let binding = ctx.bindings.alloc(Binding {
-                name: Symbol::intern("cmp"),
-                mutable: false,
-                by_ref: None,
-            });
-            let unequal = ctx.alloc_pat(Pat::Bind { binding, sub: None }, at);
-            let decided = local(ctx, binding, at);
-            let arms = [
-                MatchArm {
-                    pat: same,
-                    guard: None,
-                    body: result,
-                },
-                MatchArm {
-                    pat: unequal,
-                    guard: None,
-                    body: decided,
-                },
-            ];
-            result = alloc_expr!(
-                ctx,
-                Expr::Match {
-                    scrutinee: comparison,
-                    arms: ctx.lists.alloc(arms),
-                },
-                at,
-            );
-        }
-        result
-    };
-    let (stmts, tail) = match s.variants.as_deref() {
-        None => {
-            let mut comparisons = Vec::new();
-            for f in s.fields.iter() {
-                let at = f.def_range;
-                let [a, b] = [receivers[0], receivers[1]].map(|binding| {
-                    let base = local(&mut ctx, binding, at);
-                    let place = ctx.alloc_expr(
-                        Expr::Field {
-                            expr: base,
-                            name: f.name,
-                        },
-                        at,
-                    );
-                    ctx.source_map.expr_fields.insert(place, [f.name_range]);
-                    let place = derived_field_value(&mut ctx, s.repr_pack.is_some(), place, at);
-                    borrow(&mut ctx, place, at)
-                });
-                comparisons.push((call(&mut ctx, a, b, at), at));
-            }
-            (Vec::new(), chain(&mut ctx, comparisons, whole))
-        }
-        Some([]) => {
-            // `match *self {}`, as a reference is never empty.
-            let operand = local(&mut ctx, receivers[0], whole);
-            let scrutinee = ctx.alloc_expr(
-                Expr::Unary {
-                    op: ast::UnaryOp::Deref,
-                    operand,
-                },
-                whole,
-            );
-            let empty = Expr::Match {
-                scrutinee,
-                arms: ctx.lists.alloc([]),
-            };
-            (Vec::new(), ctx.alloc_expr(empty, whole))
-        }
-        Some(variants) => {
-            // `let __self_discr = discriminant_value(self) as isize;`,
-            // unless there is one variant.
-            let single = variants.len() == 1;
-            let names: &[&str] = if single {
-                &[]
-            } else {
-                &["__self_discr", "__arg1_discr"]
-            };
-            let mut stmts = Vec::new();
-            let mut discriminants = Vec::new();
-            for (receiver, name) in receivers.iter().zip(names) {
-                let init = derived_discriminant(&mut ctx, strukt, *receiver, whole);
-                let binding = ctx.bindings.alloc(Binding {
-                    name: Symbol::intern(name),
-                    mutable: false,
-                    by_ref: None,
-                });
-                let pat = ctx.alloc_pat(Pat::Bind { binding, sub: None }, whole);
-                stmts.push(Stmt::Let {
-                    pat,
-                    ty: None,
-                    init: Some(init),
-                    else_branch: None,
-                });
-                discriminants.push(binding);
-            }
-            let by_discriminant = |ctx: &mut Ctx<'_>, at: TextRange| {
-                let [a, b] = [discriminants[0], discriminants[1]].map(|binding| {
-                    let value = local(ctx, binding, at);
-                    borrow(ctx, value, at)
-                });
-                call(ctx, a, b, at)
-            };
-            let mut arms = Vec::new();
-            for (v, variant) in variants.iter().enumerate() {
-                if variant.fields.is_empty() {
-                    continue;
-                }
-                let at = variant.def_range;
-                let (pat, mine) = variant_pat(&mut ctx, strukt, v as u32, "__self_");
-                let (other_pat, theirs) = variant_pat(&mut ctx, strukt, v as u32, "__arg1_");
-                let comparisons = variant
-                    .fields
-                    .iter()
-                    .zip(mine.iter().zip(&theirs))
-                    .map(|(f, (&a, &b))| {
-                        let at = f.def_range;
-                        let (a, b) = (local(&mut ctx, a, at), local(&mut ctx, b, at));
-                        (call(&mut ctx, a, b, at), at)
-                    })
-                    .collect();
-                let same = chain(&mut ctx, comparisons, at);
-                let mut inner = vec![MatchArm {
-                    pat: other_pat,
-                    guard: None,
-                    body: same,
-                }];
-                if !single {
-                    let wild = ctx.alloc_pat(Pat::Wild, at);
-                    let different = by_discriminant(&mut ctx, at);
-                    inner.push(MatchArm {
-                        pat: wild,
-                        guard: None,
-                        body: different,
-                    });
-                }
-                let other = local(&mut ctx, receivers[1], at);
-                let body = alloc_expr!(
-                    ctx,
-                    Expr::Match {
-                        scrutinee: other,
-                        arms: ctx.lists.alloc(inner),
-                    },
-                    at,
-                );
-                arms.push(MatchArm {
-                    pat,
-                    guard: None,
-                    body,
-                });
-            }
-            let tail = if arms.is_empty() && single {
-                equal_value(&mut ctx, whole)
-            } else if arms.is_empty() {
-                by_discriminant(&mut ctx, whole)
-            } else {
-                if arms.len() < variants.len() {
-                    let wild = ctx.alloc_pat(Pat::Wild, whole);
-                    let body = by_discriminant(&mut ctx, whole);
-                    arms.push(MatchArm {
-                        pat: wild,
-                        guard: None,
-                        body,
-                    });
-                }
-                let scrutinee = local(&mut ctx, receivers[0], whole);
-                alloc_expr!(
-                    ctx,
-                    Expr::Match {
-                        scrutinee,
-                        arms: ctx.lists.alloc(arms),
-                    },
-                    whole,
-                )
-            };
-            (stmts, tail)
-        }
-    };
-    let root = alloc_expr!(
-        ctx,
-        Expr::Block {
-            stmts: ctx.lists.alloc(stmts),
-            tail: Some(tail),
-            is_unsafe: false,
-        },
-        whole,
-    );
-    ctx.finish(params, root)
-}
-
-/// A variant's discriminant as a value of the enum's `repr` type: a
-/// literal (`-1isize`), or its constant plus the variants since.
-fn discriminant(
-    ctx: &mut Ctx<'_>,
-    value: crate::Discriminant,
-    repr: Symbol,
-    at: TextRange,
-) -> ExprId {
-    let literal = |ctx: &mut Ctx<'_>, value: i128| {
-        let int = Literal::Int {
-            value: value.unsigned_abs(),
-            suffix: Some(repr),
-        };
-        let int = ctx.alloc_expr(Expr::Literal(int), at);
-        if value >= 0 {
-            return int;
-        }
-        ctx.alloc_expr(
-            Expr::Unary {
-                op: ast::UnaryOp::Neg,
-                operand: int,
-            },
-            at,
-        )
-    };
-    match value {
-        crate::Discriminant::Value(value) => literal(ctx, value),
-        crate::Discriminant::Const { konst, offset } => {
-            let base = ctx.alloc_expr(Expr::Path(Res::Const(konst)), at);
-            if offset == 0 {
-                return base;
-            }
-            let offset = literal(ctx, offset.into());
-            let sum = ctx.alloc_expr(
-                Expr::Binary {
-                    op: BinaryOp::Arith(ast::ArithOp::Add),
-                    lhs: base,
-                    rhs: offset,
-                },
-                at,
-            );
-            ctx.source_map.ops.insert(sum, at);
-            sum
-        }
-    }
-}
-
-/// A pattern matching variant `v` of enum `strukt`, binding each field
-/// to a name made from `prefix`, and the bindings, in field order.
-fn variant_pat(
-    ctx: &mut Ctx<'_>,
-    strukt: StructId,
-    v: u32,
-    prefix: &str,
-) -> (PatId, Vec<BindingId>) {
-    let variant = &ctx.items.structs[strukt]
-        .variants
-        .as_deref()
-        .unwrap_or_default()[v as usize];
-    let mut bindings = Vec::new();
-    let mut pats = Vec::new();
-    for (i, f) in variant.fields.iter().enumerate() {
-        let binding = ctx.bindings.alloc(Binding {
-            name: Symbol::intern(&format!("{prefix}{i}")),
-            mutable: false,
-            by_ref: None,
-        });
-        bindings.push(binding);
-        pats.push((
-            f.name,
-            ctx.alloc_pat(Pat::Bind { binding, sub: None }, f.def_range),
-        ));
-    }
-    let at = variant.def_range;
-    let pat = match variant.kind {
-        StructKind::Tuple => Pat::TupleStruct {
-            strukt,
-            variant: v,
-            pats: ctx.lists.alloc(pats.into_iter().map(|(_, p)| p)),
-            rest: None,
-        },
-        StructKind::Record => Pat::Record {
-            strukt,
-            variant: v,
-            fields: ctx.lists.alloc(pats),
-            rest: false,
-        },
-        StructKind::Unit => Pat::Unit(strukt, v),
-    };
-    (ctx.alloc_pat(pat, at), bindings)
-}
-
-/// Variant `v` of enum `strukt` built from `values`, one per field.
-fn build_variant(
-    ctx: &mut Ctx<'_>,
-    strukt: StructId,
-    v: u32,
-    values: Vec<ExprId>,
-    at: TextRange,
-) -> ExprId {
-    let variant = &ctx.items.structs[strukt]
-        .variants
-        .as_deref()
-        .unwrap_or_default()[v as usize];
-    match variant.kind {
-        StructKind::Unit => ctx.alloc_expr(Expr::Path(Res::Variant(strukt, v)), at),
-        StructKind::Tuple => {
-            let callee = ctx.alloc_expr(Expr::Path(Res::Variant(strukt, v)), at);
-            alloc_expr!(
-                ctx,
-                Expr::Call {
-                    callee,
-                    args: ctx.lists.alloc(values),
-                },
-                at,
-            )
-        }
-        StructKind::Record => {
-            let names: Vec<Symbol> = variant.fields.iter().map(|f| f.name).collect();
-            let ranges: Vec<TextRange> = variant.fields.iter().map(|f| f.name_range).collect();
-            let id = alloc_expr!(
-                ctx,
-                Expr::Record {
-                    target: RecordTarget::Nominal(strukt, v),
-                    fields: ctx.lists.alloc(names.into_iter().zip(values)),
-                    spread: None,
-                },
-                at,
-            );
-            ctx.source_map.expr_fields.insert(id, ranges);
-            ctx.source_map.paths.insert(id, at);
-            id
-        }
-    }
 }
 
 /// The names `node`'s parameters and `let` statements bind before
@@ -2066,6 +381,7 @@ struct ExpandedBody<'a> {
     file: Option<FileId>,
     builtin: Option<crate::Builtin>,
     asm: Option<Arc<macros::inline_asm::AsmLayout>>,
+    included: Option<Arc<Literal>>,
 }
 
 /// Expansion can leave no tokens, statements without a value, or a tail
@@ -2145,9 +461,10 @@ struct Ctx<'a> {
     /// The enclosing break targets, their labels and whether they are blocks; a
     /// closure's body starts without any.
     loops: Vec<(Option<Ident>, ExprId, bool)>,
-    /// Lowering a closure's body, where `break` cannot leave a loop
-    /// outside it.
-    in_closure: bool,
+    /// The loop whose `while` condition is being lowered.
+    while_condition: Option<ExprId>,
+    /// What `return` leaves, and a loop outside `break` cannot.
+    body_kind: BodyKind,
     in_async: bool,
     /// Lowering an anonymous constant in this function's signature or
     /// body, whose locals it cannot use (E0435).
@@ -2162,8 +479,6 @@ struct Ctx<'a> {
     elidable_expansion_root: Option<(*const SyntaxTree, flux_syntax::NodeId)>,
     /// File of the retained expansion currently being lowered.
     expansion_file: Option<FileId>,
-    /// A tail macro invocation requires an expression until a block is entered.
-    macro_tail_is_expr: bool,
     /// For each hygiene context an expansion made, the context its
     /// tokens had in the definition, and for a macro defined in this
     /// body, how many bindings and loops were in scope there: its
@@ -2173,8 +488,6 @@ struct Ctx<'a> {
     path_ctxt: u32,
 }
 
-/// A macro defined in the body being lowered, with how many bindings
-/// and loops were in scope at its definition.
 /// What lowering a macro expansion in a body changed, to restore after.
 struct ExpansionScope {
     outer_file: Option<FileId>,
@@ -2182,6 +495,8 @@ struct ExpansionScope {
     types: Option<crate::item_tree::TypesFile>,
 }
 
+/// A macro defined in the body being lowered, with how many bindings
+/// and loops were in scope at its definition.
 struct LocalMacro {
     def: MacroDef,
     bindings: usize,
@@ -2262,7 +577,8 @@ impl<'a> Ctx<'a> {
             alt_by_ref: ArenaMap::new(),
             alt_mode: None,
             loops: Vec::new(),
-            in_closure: false,
+            while_condition: None,
+            body_kind: BodyKind::Function,
             in_async: false,
             anon_in: None,
             diagnostics: Vec::new(),
@@ -2271,7 +587,6 @@ impl<'a> Ctx<'a> {
             expansion_depth: 0,
             elidable_expansion_root: None,
             expansion_file: None,
-            macro_tail_is_expr: false,
             ctxt_parents: FxHashMap::default(),
             path_ctxt: 0,
         }
@@ -2300,6 +615,34 @@ impl<'a> Ctx<'a> {
             diagnostics: self.diagnostics,
         }
     }
+
+    /// The number of locals outside the innermost block in this body that
+    /// declares or imports `name`, which hides them and the generic
+    /// parameters.
+    fn block_item(&self, name: Symbol, ns: Ns) -> Option<usize> {
+        self.item_scopes.iter().rev().find_map(|&(module, start)| {
+            let scope = &self.items.def_map.scopes[module.index()];
+            let names = match ns {
+                Ns::Types => &scope.types,
+                Ns::Values => &scope.values,
+                Ns::Macros => &scope.macros,
+            };
+            (names.contains_key(&name)
+                || self.items.def_map.failed_imports.contains(&(module, name)))
+            .then_some(start)
+        })
+    }
+
+    /// Whether `name` is a const parameter's as a value.
+    fn is_const_param(&self, name: Symbol) -> bool {
+        self.const_params.contains(&name) && self.block_item(name, Ns::Values).is_none()
+    }
+
+    /// Whether `name` is a generic parameter's as a type.
+    fn is_generic_param(&self, name: Symbol) -> bool {
+        self.generics.contains(&name) && self.block_item(name, Ns::Types).is_none()
+    }
+
     /// The local `name` written with hygiene context `ctxt`: one bound
     /// with that context, or, for a token of a macro defined in this
     /// body, one in scope at the definition, as its tokens had there.
@@ -2308,18 +651,7 @@ impl<'a> Ctx<'a> {
         let mut limit = usize::MAX;
         // Block items are unhygienic: they also shadow definition-site
         // locals of a macro called inside the block.
-        let start = self
-            .item_scopes
-            .iter()
-            .rev()
-            .find_map(|&(module, start)| {
-                (self.items.def_map.scopes[module.index()]
-                    .values
-                    .contains_key(&name)
-                    || self.items.def_map.failed_imports.contains(&(module, name)))
-                .then_some(start)
-            })
-            .unwrap_or(0);
+        let start = self.block_item(name, Ns::Values).unwrap_or(0);
         loop {
             if let Some(binding) = self.scopes.get_between(ident, start, limit) {
                 return Some(binding);
@@ -2357,7 +689,6 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The file whose node identities `node` uses, if it was retained.
     /// Starts lowering the expansion of `call`, in `file` if collection
     /// retained it. Types there use the anonymous constants collection
     /// found in it; others cannot have any.
@@ -2387,6 +718,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The file whose node identities `node` uses, if it was retained.
     fn syntax_file(&self, node: SyntaxNode<'_>) -> Option<FileId> {
         self.expansion_file
             .filter(|file| std::ptr::eq(node.tree(), self.items.files[file].parse.tree()))
@@ -2434,7 +766,7 @@ impl<'a> Ctx<'a> {
             }
         };
         let builtin = def.kind.builtin();
-        if self.expansion_depth as usize >= self.items.macro_recursion_limit(self.module) {
+        if (self.items).expansion_too_deep(self.module, self.expansion_depth) {
             self.error(
                 node.text_range(),
                 format!("recursion limit reached while expanding `{}!`", def.name),
@@ -2448,6 +780,7 @@ impl<'a> Ctx<'a> {
             krate: self.items.modules[self.module].krate,
             module: self.module,
             real_file: self.real_file(),
+            outermost_call: None,
         };
         if let Some(cached) = file.and_then(|f| self.items.body_expansions.get(&(f, node.id())))
             && cached.fragment == fragment
@@ -2475,6 +808,7 @@ impl<'a> Ctx<'a> {
                 file: Some(cached.file),
                 builtin,
                 asm: cached.asm.clone(),
+                included: cached.included.clone(),
             });
         }
         let expansion = macros::expand(&def, node, &site, fragment, &mut self.diagnostics)?;
@@ -2493,6 +827,7 @@ impl<'a> Ctx<'a> {
             file: None,
             builtin,
             asm: expansion.asm,
+            included: expansion.included,
         })
     }
 
@@ -2587,6 +922,7 @@ impl<'a> Ctx<'a> {
             file,
             builtin,
             asm,
+            included,
         }) = self.expand(m.syntax(), Fragment::Expr)
         else {
             return Some(self.alloc_expr(Expr::Missing, range));
@@ -2594,7 +930,9 @@ impl<'a> Ctx<'a> {
         let root = parse.tree().root();
         let expr = root.children().find_map(ast::Expr::cast);
         let expansion = self.enter_expansion(m.syntax(), file);
-        let id = if builtin == Some(crate::Builtin::Pin) {
+        let id = if let Some(literal) = included {
+            self.alloc_expr(Expr::Literal(Arc::unwrap_or_clone(literal)), range)
+        } else if builtin == Some(crate::Builtin::Pin) {
             let value = self.lower_opt(expr, root);
             self.alloc_expr(Expr::Pin(value), range)
         } else if builtin == Some(crate::Builtin::OffsetOf) {
@@ -2625,7 +963,9 @@ impl<'a> Ctx<'a> {
             }
         } else if let Some(asm) = asm {
             if asm.options.naked
-                && !self.place.and_then(|p| p.function)
+                && !self
+                    .place
+                    .and_then(|p| p.function)
                     .is_some_and(|f| self.items.functions[f].is_naked)
             {
                 self.error(range, "`naked_asm!` can only be used in naked functions");
@@ -2702,13 +1042,8 @@ impl<'a> Ctx<'a> {
 
     /// A macro call in statement position, `semicolon` if one follows
     /// it: its expansion's statements go into `stmts`. Its last
-    /// expression is the block's value if `is_tail`, and returned.
-    fn lower_macro_stmts(
-        &mut self,
-        m: ast::MacroExpr<'_>,
-        semicolon: bool,
-        is_tail: bool,
-    ) -> StmtExpansion {
+    /// expression may be the block's value, and is returned.
+    fn lower_macro_stmts(&mut self, m: ast::MacroExpr<'_>, semicolon: bool) -> StmtExpansion {
         if macros::is_macro_rules(m.syntax()) {
             self.define_local_macro(m.syntax());
             return StmtExpansion::Unit;
@@ -2744,15 +1079,7 @@ impl<'a> Ctx<'a> {
             return StmtExpansion::Unit;
         };
         let expansion = self.enter_expansion(m.syntax(), file);
-        let outer_tail = self.macro_tail_is_expr;
-        self.macro_tail_is_expr |= is_tail
-            && !semicolon
-            && m.token_tree()
-                .is_some_and(|tt| tt.l_curly_token().is_none());
-        // A macro invoked as a statement can forward a final macro that
-        // emits items, even if that inner call has no semicolon.
-        let tail = self.lower_stmts(root.syntax(), root.tail_expr(), self.macro_tail_is_expr);
-        self.macro_tail_is_expr = outer_tail;
+        let tail = self.lower_stmts(root.syntax(), root.tail_expr());
         self.leave_expansion(expansion);
         match tail {
             StmtExpansion::Expr(tail) if !semicolon => StmtExpansion::Expr(tail),
@@ -2828,7 +1155,7 @@ impl<'a> Ctx<'a> {
             && path
                 .segments
                 .first()
-                .is_some_and(|n| self.generics.contains(n)))
+                .is_some_and(|&n| self.is_generic_param(n)))
         {
             // Ignore errors here; inference reports them with the full type
             // scope. Successful external prefixes still load their metadata.
@@ -2866,7 +1193,10 @@ impl<'a> Ctx<'a> {
 
     /// Attributes on an expression node.
     fn check_attrs(&mut self, node: SyntaxNode<'_>) {
-        let attrs = crate::cfg::Attrs::new(node.children().filter_map(ast::Attr::cast));
+        if crate::item_tree::attrs(node).next().is_none() {
+            return;
+        }
+        let attrs = crate::cfg::Attrs::new(crate::item_tree::attrs(node));
         self.diagnostics.extend(
             attrs
                 .errors
@@ -2915,7 +1245,10 @@ impl<'a> Ctx<'a> {
     fn lower_expr(&mut self, expr: ast::Expr<'_>) -> ExprId {
         let edition = self.syntax_edition(expr.syntax());
         let id = self.lower_expr_inner(expr);
-        if matches!(expr, ast::Expr::Literal(_))
+        // Parentheses and macro calls have the expression in them.
+        let recorded = self.source_map.lint_nodes.last().is_some_and(|n| n.0 == id);
+        if !recorded
+            && (matches!(expr, ast::Expr::Literal(_)) || self.borrows_static(id))
             && let Some(file) = self.syntax_file(expr.syntax())
         {
             self.source_map
@@ -2926,6 +1259,19 @@ impl<'a> Ctx<'a> {
             self.source_map.editions.insert(id, edition);
         }
         id
+    }
+
+    /// Whether `expr` borrows a static or a field of one, which type
+    /// checking may lint.
+    fn borrows_static(&self, expr: ExprId) -> bool {
+        let mut place = match self.exprs[expr] {
+            Expr::Ref { expr, .. } | Expr::MethodCall { receiver: expr, .. } => expr,
+            _ => return false,
+        };
+        while let Expr::Field { expr, .. } = self.exprs[place] {
+            place = expr;
+        }
+        matches!(self.exprs[place], Expr::Path(Res::Static(_)))
     }
 
     fn lower_expr_inner(&mut self, expr: ast::Expr<'_>) -> ExprId {
@@ -2991,7 +1337,16 @@ impl<'a> Ctx<'a> {
             }
             ast::Expr::ReturnExpr(return_expr) => {
                 let value = return_expr.expr().map(|e| self.lower_expr(e));
-                Expr::Return { value }
+                if self.body_kind == BodyKind::Constant {
+                    self.error(range, "return statement outside of function body");
+                    // Control does not continue past it, wherever it leaves.
+                    Expr::Break {
+                        value,
+                        target: None,
+                    }
+                } else {
+                    Expr::Return { value }
+                }
             }
             ast::Expr::CallExpr(call) => {
                 let callee = match call.expr() {
@@ -3202,24 +1557,10 @@ impl<'a> Ctx<'a> {
                 let expr = self.lower_opt(r.expr(), syntax);
                 match r.ident_token() {
                     // `&raw const place`, `&raw mut place`.
-                    Some(raw) if raw.text() == "raw" => Expr::RawRef {
+                    Some(_) => Expr::RawRef {
                         mutable: r.mut_token().is_some(),
                         expr,
                     },
-                    Some(ident) => {
-                        let keyword = if r.mut_token().is_some() {
-                            "mut"
-                        } else {
-                            "const"
-                        };
-                        self.error(
-                            ident.text_range(),
-                            format!(
-                                "expected one of `!`, `.`, `::`, `;`, `?`, `{{`, `}}`, or an operator, found keyword `{keyword}`"
-                            ),
-                        );
-                        Expr::Missing
-                    }
                     None => Expr::Ref {
                         mutable: r.mut_token().is_some(),
                         expr,
@@ -3317,13 +1658,13 @@ impl<'a> Ctx<'a> {
                         Some(_) => TypeRef::Infer,
                         None => TypeRef::Array {
                             elem: Box::new(TypeRef::Infer),
-                            len: crate::ArrayLen {
+                            len: Box::new(crate::ArrayLen {
                                 kind: crate::ArrayLenKind::Lit {
                                     value: fields.len() as u128,
                                     suffix: None,
                                 },
                                 range,
-                            },
+                            }),
                         },
                     };
                     let split = rest.map_or(fields.len(), |(split, _)| split);
@@ -3411,10 +1752,14 @@ impl<'a> Ctx<'a> {
                     if let Some(list) = record.record_expr_field_list() {
                         rest = list.dot2_token().is_some();
                         if let Some(base) = list.spread() {
-                            ctx.error(base.syntax().text_range(), "invalid left-hand side of assignment");
+                            ctx.error(
+                                base.syntax().text_range(),
+                                "invalid left-hand side of assignment",
+                            );
                         }
                         for field in list.fields() {
-                            if !crate::item_tree::item_enabled(field.syntax(), &mut ctx.diagnostics) {
+                            if !crate::item_tree::item_enabled(field.syntax(), &mut ctx.diagnostics)
+                            {
                                 continue;
                             }
                             check_attrs(field.attrs(), &mut ctx.diagnostics);
@@ -3570,7 +1915,7 @@ impl<'a> Ctx<'a> {
                     let constant = source_args[position as usize];
                     let value = self.lower_legacy_const_arg(constant);
                     let at = constant.syntax().text_range();
-                    let ty = self.alloc_type(TypeRef::Const(value));
+                    let ty = self.alloc_type(TypeRef::Const(Box::new(value)));
                     self.source_map.types.insert(ty, at);
                     types.push(ty);
                     range =
@@ -3746,10 +2091,8 @@ impl<'a> Ctx<'a> {
             (Some(_), Some(_), false) => "Range",
             (Some(_), Some(_), true) => "RangeInclusive",
             (None, Some(_), true) => "RangeToInclusive",
-            (_, None, true) => {
-                self.error(range, "inclusive range with no end");
-                return self.alloc_expr(Expr::Missing, range);
-            }
+            // The parser reported the missing end.
+            (_, None, true) => return self.alloc_expr(Expr::Missing, range),
         };
         let Some(&strukt) = self.items.lang_enums.get(&Symbol::intern(lang)) else {
             return self.unsupported_expr_id(range, "ranges");
@@ -3896,7 +2239,7 @@ impl<'a> Ctx<'a> {
                                 .any(|ty| ty.name == name && !ty.generics.lifetimes.is_empty())
                         }))
             } else {
-                self.generics.contains(&prefix)
+                self.is_generic_param(prefix)
             };
             if associated {
                 let ty = self.alloc_type(TypeRef::Path(path.clone()));
@@ -4067,7 +2410,10 @@ impl<'a> Ctx<'a> {
             && let Some(owner) = self.alias_prefix(&path, last, range)
         {
             if let Some(args) = path.args(last) {
-                self.error(args.range, "generic arguments are not allowed on this variant");
+                self.error(
+                    args.range,
+                    "generic arguments are not allowed on this variant",
+                );
             }
             let name = path.segments[last];
             return Some((PatternVariant::Projected(owner, name), path));
@@ -4109,6 +2455,16 @@ impl<'a> Ctx<'a> {
         range: TextRange,
         record: bool,
     ) -> Option<Result<(StructId, u32), StructId>> {
+        if path.segments.is_empty() {
+            self.error_module_path(path, range, |name| {
+                if record {
+                    format!("expected struct, variant or union type, found module `{name}`")
+                } else {
+                    format!("cannot find tuple struct or tuple variant `{name}` in this scope")
+                }
+            });
+            return None;
+        }
         let found = |items: &ItemTree, strukt: StructId| {
             if items.structs[strukt].is_enum() {
                 Err(strukt)
@@ -4171,7 +2527,7 @@ impl<'a> Ctx<'a> {
         // generic type parameter with the same name cannot shadow it.
         if path.anchor == PathAnchor::Plain
             && (record || path.segments.len() > 1)
-            && self.generics.contains(&path.segments[0])
+            && self.is_generic_param(path.segments[0])
         {
             let message = match path.segments.len() {
                 1 => format!(
@@ -4420,10 +2776,10 @@ impl<'a> Ctx<'a> {
         let range = block.syntax().text_range();
         let statements = self.async_parameter_bindings(params, range);
         let saved_async = std::mem::replace(&mut self.in_async, true);
-        let saved_closure = std::mem::replace(&mut self.in_closure, true);
+        let saved_kind = std::mem::replace(&mut self.body_kind, BodyKind::Closure);
         let body = self.lower_block_inner(block);
         self.in_async = saved_async;
-        self.in_closure = saved_closure;
+        self.body_kind = saved_kind;
         self.async_future(statements, body, None, None, range)
     }
 
@@ -4463,7 +2819,11 @@ impl<'a> Ctx<'a> {
         self.coroutine_call("coroutine_new", closure, range)
     }
 
-    fn lower_variadic_function(&mut self, block: ast::BlockExpr<'_>, param: ast::Param<'_>) -> ExprId {
+    fn lower_variadic_function(
+        &mut self,
+        block: ast::BlockExpr<'_>,
+        param: ast::Param<'_>,
+    ) -> ExprId {
         let range = param.syntax().text_range();
         let start = self.items.lang_fns[&Symbol::intern("va_start")];
         // The compiler-owned local ties the cursor to this invocation. Its
@@ -4473,31 +2833,61 @@ impl<'a> Ctx<'a> {
             mutable: true,
             by_ref: None,
         });
-        let scope_pat = self.alloc_pat(Pat::Bind { binding: scope, sub: None }, range);
+        let scope_pat = self.alloc_pat(
+            Pat::Bind {
+                binding: scope,
+                sub: None,
+            },
+            range,
+        );
         let empty = self.lists.alloc([]);
         let scope_init = self.alloc_expr(Expr::Tuple(empty), range);
         let local = self.alloc_expr(Expr::Path(Res::Local(scope)), range);
-        let lifetime = self.alloc_expr(Expr::Ref { mutable: true, expr: local }, range);
+        let lifetime = self.alloc_expr(
+            Expr::Ref {
+                mutable: true,
+                expr: local,
+            },
+            range,
+        );
         let callee = self.alloc_expr(Expr::Path(Res::Function(start)), range);
         let args = self.lists.alloc([lifetime]);
         let call = self.alloc_expr(Expr::Call { callee, args }, range);
         let stmts = self.lists.alloc([]);
-        let init = self.alloc_expr(Expr::Block { stmts, tail: Some(call), is_unsafe: true }, range);
+        let init = self.alloc_expr(
+            Expr::Block {
+                stmts,
+                tail: Some(call),
+                is_unsafe: true,
+            },
+            range,
+        );
         let checkpoint = self.scopes.len();
         let pat = self.lower_top_pat(param.pat(), param.syntax(), PatSite::Let);
-        let duplicates: Vec<_> = self.scopes.names_shadowing(0, checkpoint).collect();
-        for name in duplicates {
-            self.error(
-                range,
-                format!("identifier `{name}` is bound more than once in this parameter list"),
-            );
-        }
+        self.check_duplicate_params(0, checkpoint);
         let body = self.lower_block(block);
         let stmts = self.lists.alloc([
-            Stmt::Let { pat: scope_pat, ty: None, init: Some(scope_init), else_branch: None },
-            Stmt::Let { pat, ty: None, init: Some(init), else_branch: None },
+            Stmt::Let {
+                pat: scope_pat,
+                ty: None,
+                init: Some(scope_init),
+                else_branch: None,
+            },
+            Stmt::Let {
+                pat,
+                ty: None,
+                init: Some(init),
+                else_branch: None,
+            },
         ]);
-        self.alloc_expr(Expr::Block { stmts, tail: Some(body), is_unsafe: false }, range)
+        self.alloc_expr(
+            Expr::Block {
+                stmts,
+                tail: Some(body),
+                is_unsafe: false,
+            },
+            range,
+        )
     }
 
     fn lower_block(&mut self, block: ast::BlockExpr<'_>) -> ExprId {
@@ -4505,12 +2895,12 @@ impl<'a> Ctx<'a> {
             let range = block.syntax().text_range();
             let scope = self.scopes.len();
             let loops = std::mem::take(&mut self.loops);
-            let in_closure = std::mem::replace(&mut self.in_closure, true);
+            let body_kind = std::mem::replace(&mut self.body_kind, BodyKind::Closure);
             let in_async = std::mem::replace(&mut self.in_async, true);
             let body = self.lower_block_inner(block);
             self.scopes.truncate(scope);
             self.loops = loops;
-            self.in_closure = in_closure;
+            self.body_kind = body_kind;
             self.in_async = in_async;
             let params = self.lists.alloc([]);
             let param_types = self.lists.alloc([]);
@@ -4564,6 +2954,13 @@ impl<'a> Ctx<'a> {
         }
         let is_const = block.const_token().is_some() && block.async_token().is_none();
         let (expr_start, binding_start) = (self.exprs.len(), self.bindings.len());
+        let outer = is_const.then(|| {
+            (
+                std::mem::take(&mut self.loops),
+                std::mem::replace(&mut self.body_kind, BodyKind::Constant),
+                std::mem::replace(&mut self.in_async, false),
+            )
+        });
         let scope = self.scopes.len();
         // A block with items is a module of its own, where its names
         // are resolved.
@@ -4580,9 +2977,10 @@ impl<'a> Ctx<'a> {
         }
         let macros = self.local_macros.len();
         let stmts_start = self.stmt_scratch.len();
-        let outer_tail = std::mem::replace(&mut self.macro_tail_is_expr, false);
-        let tail = self.lower_stmts(syntax, block.tail_expr(), true).tail();
-        self.macro_tail_is_expr = outer_tail;
+        let tail = self.lower_stmts(syntax, block.tail_expr()).tail();
+        if let Some(outer) = outer {
+            (self.loops, self.body_kind, self.in_async) = outer;
+        }
         self.local_macros.truncate(macros);
         self.item_scopes.truncate(item_scopes);
         self.scopes.truncate(scope);
@@ -4623,7 +3021,6 @@ impl<'a> Ctx<'a> {
         &mut self,
         syntax: SyntaxNode<'t>,
         tail: Option<ast::Expr<'t>>,
-        tail_requires_expression: bool,
     ) -> StmtExpansion {
         // Cfg removal precedes tail selection. Keep items and bare `;`
         // tokens as barriers, even though neither produces a HIR statement.
@@ -4685,18 +3082,9 @@ impl<'a> Ctx<'a> {
                     // bindings it cannot see: `let x = x + 1;`, and so is
                     // the `else` block.
                     let init = let_stmt.initializer().map(|e| self.lower_expr(e));
-                    if let (Some(init), Some(_)) = (let_stmt.initializer(), let_stmt.let_else()) {
-                        self.check_let_else_init(init);
-                    }
                     let else_branch = let_stmt
                         .let_else()
                         .map(|e| self.lower_opt_block(e.block_expr(), e.syntax()));
-                    if let Some(pat @ ast::Pat::OrPat(_)) = let_stmt.pat() {
-                        self.error(
-                            pat.syntax().text_range(),
-                            "`let` bindings require top-level or-patterns in parentheses",
-                        );
-                    }
                     let ty = let_stmt.ty().map(|ty| {
                         let range = ty.syntax().text_range();
                         let mut ty = self.lower_body_type(Some(ty));
@@ -4719,7 +3107,7 @@ impl<'a> Ctx<'a> {
                     let semicolon = expr_stmt.semicolon_token().is_some();
                     let at = self.stmt_scratch.len();
                     if let Some(ast::Expr::MacroExpr(m)) = expr_stmt.expr() {
-                        let expansion = self.lower_macro_stmts(m, semicolon, false);
+                        let expansion = self.lower_macro_stmts(m, semicolon);
                         self.merge_stmt_expansion(&mut result, expansion, at);
                         continue;
                     }
@@ -4742,9 +3130,7 @@ impl<'a> Ctx<'a> {
                         StmtExpansion::Unit,
                         self.stmt_scratch.len(),
                     );
-                    if self.expansion_depth > 0 && self.macro_tail_is_expr {
-                        self.error(item.syntax().text_range(), "expected an expression");
-                    } else if self.expansion_depth > 0
+                    if self.expansion_depth > 0
                         && !self
                             .expansion_file
                             .is_some_and(|file| self.syntax_file(item.syntax()) == Some(file))
@@ -4760,10 +3146,14 @@ impl<'a> Ctx<'a> {
         if let Some(tail) = tail {
             let at = self.stmt_scratch.len();
             let expansion = match tail {
-                ast::Expr::MacroExpr(m) => {
+                ast::Expr::MacroExpr(m) if !macros::is_tail_expr_call(m.syntax()) => {
                     self.check_attrs(m.syntax());
-                    self.lower_macro_stmts(m, false, tail_requires_expression)
+                    self.lower_macro_stmts(m, false)
                 }
+                // A false `cfg` on what the call expands to removes the tail.
+                expr @ ast::Expr::MacroExpr(_) => self
+                    .lower_elidable_expr(expr)
+                    .map_or(StmtExpansion::Empty, StmtExpansion::Expr),
                 expr => StmtExpansion::Expr(self.lower_expr(expr)),
             };
             self.merge_stmt_expansion(&mut result, expansion, at);
@@ -4823,7 +3213,9 @@ impl<'a> Ctx<'a> {
         let id = self.alloc_expr(Expr::Missing, range);
         self.loops.push((label, id, false));
         let scope = self.scopes.len();
+        let outer = self.while_condition.replace(id);
         let condition = self.lower_condition(while_expr.condition(), syntax);
+        self.while_condition = outer;
         let then_branch = self.lower_opt_block(while_expr.loop_body(), syntax);
         self.scopes.truncate(scope);
         self.loops.pop();
@@ -4856,33 +3248,6 @@ impl<'a> Ctx<'a> {
             source: LoopSource::While,
         };
         id
-    }
-
-    /// What rustc forbids before the `else` of a `let`-`else`: an
-    /// initializer ending in `}`, which reads as an `if`'s, and one that is
-    /// `a && b` or `a || b`, which reads as a `let` chain.
-    fn check_let_else_init(&mut self, init: ast::Expr<'_>) {
-        let last = init
-            .syntax()
-            .tokens()
-            .filter(|t| !t.kind().is_trivia())
-            .last();
-        if let Some(last) = last
-            && last.kind() == flux_syntax::T!['}']
-        {
-            self.error(
-                last.text_range(),
-                "right curly brace `}` before `else` in a `let...else` statement not allowed",
-            );
-        } else if let ast::Expr::BinExpr(bin) = init
-            && let Some(BinaryOp::Logic(op)) = bin.op_kind()
-        {
-            let op = if op == LogicOp::And { "&&" } else { "||" };
-            self.error(
-                init.syntax().text_range(),
-                format!("a `{op}` expression cannot be directly assigned in `let...else`"),
-            );
-        }
     }
 
     /// The condition of an `if` or `while`: an expression, a `let`, or a
@@ -5037,11 +3402,17 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let target = self.loops.last().map(|&(_, id, _)| id);
+        if target.is_some() && target == self.while_condition {
+            self.error(
+                range,
+                "`break` or `continue` with no label in the condition of a `while` loop",
+            );
+            return None;
+        }
         if target.is_none() {
-            let place = if self.in_closure {
-                "inside of a closure"
-            } else {
-                "outside of a loop"
+            let place = match self.body_kind {
+                BodyKind::Closure => "inside of a closure",
+                BodyKind::Function | BodyKind::Constant => "outside of a loop",
             };
             self.error(range, format!("`{keyword}` {place}"));
         }
@@ -5224,6 +3595,23 @@ impl<'a> Ctx<'a> {
         )
     }
 
+    /// Reports the names one parameter binds, those after the first `bound`
+    /// bindings in scope, that a parameter before it binds: one after the
+    /// first `start`.
+    fn check_duplicate_params(&mut self, start: usize, bound: usize) {
+        let duplicates: Vec<_> = self.scopes.names_shadowing(start, bound).collect();
+        for (name, duplicate) in duplicates {
+            let pat = self.pats.iter().find_map(|(id, pat)| {
+                matches!(pat, Pat::Bind { binding, .. } if *binding == duplicate).then_some(id)
+            });
+            let range = pat.and_then(|pat| self.source_map.pats.get(pat)).copied();
+            self.error(
+                range.unwrap_or_default(),
+                format!("identifier `{name}` is bound more than once in this parameter list"),
+            );
+        }
+    }
+
     /// `|a, b: T| body` or `move |x| -> R { .. }`, whose body sees the
     /// bindings in scope here but not the loops.
     fn lower_closure(&mut self, closure: ast::ClosureExpr<'_>) -> ExprId {
@@ -5233,7 +3621,7 @@ impl<'a> Ctx<'a> {
         let is_move = closure.move_token().is_some();
         let scope = self.scopes.len();
         let loops = std::mem::take(&mut self.loops);
-        let in_closure = std::mem::replace(&mut self.in_closure, true);
+        let body_kind = std::mem::replace(&mut self.body_kind, BodyKind::Closure);
         let in_async = std::mem::replace(&mut self.in_async, is_async);
         let params_start = self.pat_scratch.len();
         let types_start = self.param_type_scratch.len();
@@ -5244,14 +3632,7 @@ impl<'a> Ctx<'a> {
             check_attrs(param.attrs(), &mut self.diagnostics);
             let checkpoint = self.scopes.len();
             let pat = self.lower_top_pat(param.pat(), param.syntax(), PatSite::Param);
-            let duplicates: Vec<_> = self.scopes.names_shadowing(scope, checkpoint).collect();
-            for name in duplicates {
-                let at = self.source_map.pats.get(pat).copied().unwrap_or(range);
-                self.error(
-                    at,
-                    format!("identifier `{name}` is bound more than once in this parameter list"),
-                );
-            }
+            self.check_duplicate_params(scope, checkpoint);
             let ty = param.ty().map(|ty| {
                 let at = ty.syntax().text_range();
                 let mut ty = self.lower_body_type(Some(ty));
@@ -5278,7 +3659,7 @@ impl<'a> Ctx<'a> {
         let body = self.lower_opt(closure.body(), syntax);
         self.scopes.truncate(scope);
         self.loops = loops;
-        self.in_closure = in_closure;
+        self.body_kind = body_kind;
         self.in_async = in_async;
         let (params, body, ret) = if is_async {
             let mut params: Vec<_> = self.pat_scratch.drain(params_start..).collect();
@@ -5286,7 +3667,11 @@ impl<'a> Ctx<'a> {
             let body = self.async_future(statements, body, ret, Some(is_move), range);
             (self.lists.alloc(params), body, None)
         } else {
-            (self.lists.alloc(self.pat_scratch.drain(params_start..)), body, ret)
+            (
+                self.lists.alloc(self.pat_scratch.drain(params_start..)),
+                body,
+                ret,
+            )
         };
         alloc_expr!(
             self,
@@ -5331,6 +3716,21 @@ impl<'a> Ctx<'a> {
         id
     }
 
+    /// Reports `path`, a lone `crate` or `super`, where it cannot name a
+    /// module. `message` makes the error from the path's text.
+    fn error_module_path(
+        &mut self,
+        path: &Path,
+        range: TextRange,
+        message: impl FnOnce(&str) -> String,
+    ) {
+        let message = match self.items.resolve(self.module, path, Ns::Types) {
+            Err(ResolveError::Failed { message, .. }) => message.to_string(),
+            _ => message(path.to_string().trim_end_matches("::")),
+        };
+        self.error(range, message);
+    }
+
     /// A path expression's meaning and generic arguments.
     fn resolve_path(
         &mut self,
@@ -5339,9 +3739,23 @@ impl<'a> Ctx<'a> {
         call: Option<TextRange>,
     ) -> (Res, Option<PathGenerics>) {
         self.path_ctxt = path.map_or(0, |p| p.syntax().ctxt());
+        // Most paths are one token naming a local, and need no `Path`.
+        if let Some(path) = path.filter(|p| p.syntax().tokens().len() == 1)
+            && let Some(name) = path.segment().and_then(|s| s.name_ref())
+            && let Some(binding) = self.lookup_local(Symbol::intern(name.text()), self.path_ctxt)
+        {
+            return (Res::Local(binding), None);
+        }
         let Some(path) = path.and_then(|p| self.lower_body_path(p)) else {
             return (Res::Err, None);
         };
+        if path.segments.is_empty() {
+            let what = if call.is_some() { "function" } else { "value" };
+            self.error_module_path(&path, range, |name| {
+                format!("cannot find {what} `{name}` in this scope")
+            });
+            return (Res::Err, None);
+        }
         path.reject_bindings(&mut self.diagnostics);
         if let Some(candidate) = self.qualified_variant_path(&path) {
             if let Some(args) = path
@@ -5562,7 +3976,7 @@ impl<'a> Ctx<'a> {
             if let Some(binding) = self.lookup_local(name, self.path_ctxt) {
                 return Res::Local(binding);
             }
-            if self.const_params.contains(&name) {
+            if self.is_const_param(name) {
                 return Res::ConstParam(name);
             }
             if name == kw::SelfLower {
@@ -5606,7 +4020,7 @@ impl<'a> Ctx<'a> {
         // a trait, or of `Self`'s type, that type checking finds.
         if path.anchor == PathAnchor::Plain
             && path.segments.len() > 1
-            && (self.generics.contains(&path.segments[0])
+            && (self.is_generic_param(path.segments[0])
                 || (path.segments[0] == kw::SelfUpper
                     && self.self_is_any
                     && !concrete_self_variant))
@@ -6234,7 +4648,9 @@ impl<'a> Ctx<'a> {
         if path.qself.is_some() {
             return true;
         }
-        let first = path.segments[0];
+        let Some(&first) = path.segments.first() else {
+            return false;
+        };
         if path.anchor == PathAnchor::Plain && path.segments.len() > 1 {
             // Known variants of a concrete impl Self lower as structural
             // variant patterns, including units. Associated constants and
@@ -6252,7 +4668,7 @@ impl<'a> Ctx<'a> {
                 return false;
             }
             // `T::N`, and `Self::N` in a trait.
-            if self.generics.contains(&first) || (first == kw::SelfUpper && self.self_is_any) {
+            if self.is_generic_param(first) || (first == kw::SelfUpper && self.self_is_any) {
                 return true;
             }
             if first == kw::SelfUpper {
@@ -6360,19 +4776,15 @@ impl<'a> Ctx<'a> {
             return Pat::Missing;
         };
         // `a...b` is `a..=b`, which edition 2021 made an error.
-        if op.kind() == flux_syntax::T![...] {
-            if pat.start().is_none() {
-                self.error(range, "range-to patterns with `...` are not allowed");
-                return Pat::Missing;
-            }
-            if !matches!(
+        if op.kind() == flux_syntax::T![...]
+            && pat.end().is_some()
+            && !matches!(
                 op.edition(),
                 flux_syntax::Edition::E2015 | flux_syntax::Edition::E2018
-            ) && pat.end().is_some()
-            {
-                self.error(range, "`...` range patterns are deprecated");
-                return Pat::Missing;
-            }
+            )
+        {
+            self.error(range, "`...` range patterns are deprecated");
+            return Pat::Missing;
         }
         let inclusive = pat.op_kind() == Some(ast::RangeOp::Inclusive);
         let end = |this: &mut Self, end: Option<ast::Pat<'_>>| -> Result<Option<ExprId>, ()> {
@@ -6486,18 +4898,14 @@ impl<'a> Ctx<'a> {
         // A local of the name hides the items, as rustc's ribs do: the
         // pattern binds anew.
         let local = self.lookup_local(name, ctxt).is_some();
-        if !local && self.const_params.contains(&name) {
+        if !local && self.is_const_param(name) {
             if plain {
                 self.error(
                     range,
                     "constant parameters cannot be referenced in patterns",
                 );
             } else {
-                let site = match site {
-                    PatSite::Let => "let bindings",
-                    PatSite::Param => "function parameters",
-                    PatSite::Match => "match bindings",
-                };
+                let site = site.describe();
                 self.error(range, format!("{site} cannot shadow const parameters"));
             }
             return Pat::Missing;
@@ -6516,20 +4924,12 @@ impl<'a> Ctx<'a> {
                 return Pat::Expr(expr);
             }
             Some(Resolved::Def(Def::Const(_))) => {
-                let site = match site {
-                    PatSite::Let => "let bindings",
-                    PatSite::Param => "function parameters",
-                    PatSite::Match => "match bindings",
-                };
+                let site = site.describe();
                 self.error(range, format!("{site} cannot shadow constants"));
                 None
             }
             Some(Resolved::Def(Def::Static(_))) => {
-                let site = match site {
-                    PatSite::Let => "let bindings",
-                    PatSite::Param => "function parameters",
-                    PatSite::Match => "match bindings",
-                };
+                let site = site.describe();
                 self.error(range, format!("{site} cannot shadow statics"));
                 None
             }
@@ -6540,11 +4940,7 @@ impl<'a> Ctx<'a> {
             if v.kind == StructKind::Unit && plain {
                 return Pat::Unit(id, variant);
             }
-            let site = match site {
-                PatSite::Let => "let bindings",
-                PatSite::Param => "function parameters",
-                PatSite::Match => "match bindings",
-            };
+            let site = site.describe();
             let what = match (v.kind, v.enum_name.is_some()) {
                 (StructKind::Unit, false) => "unit structs",
                 (StructKind::Unit, true) => "unit variants",
@@ -6578,6 +4974,12 @@ impl<'a> Ctx<'a> {
             self.error(range, "mutable by-reference bindings are experimental");
         }
         let by_ref = ref_start.map(|_| ref_mut);
+        if self.pat_binds.iter().any(|&(n, _)| n == ident_name) {
+            self.error(
+                range,
+                format!("identifier `{name}` is bound more than once in the same pattern"),
+            );
+        }
         let binding = match reused {
             Some(binding) => {
                 let first = &self.bindings[binding];
@@ -6596,12 +4998,6 @@ impl<'a> Ctx<'a> {
                 binding
             }
             None => {
-                if self.pat_binds.iter().any(|&(n, _)| n == ident_name) {
-                    self.error(
-                        range,
-                        format!("identifier `{name}` is bound more than once in the same pattern"),
-                    );
-                }
                 let binding = self.bindings.alloc(Binding {
                     name,
                     mutable: ident.mut_token().is_some(),
@@ -6703,20 +5099,6 @@ impl<'a> Ctx<'a> {
         let mut rest = false;
         if let Some(list) = record.record_pat_field_list() {
             rest = list.rest_pat().is_some();
-            // `..` must come last: rustc reports what follows it.
-            if let Some(dots) = list.rest_pat() {
-                let after = list
-                    .syntax()
-                    .tokens()
-                    .filter(|t| !t.kind().is_trivia())
-                    .find(|t| t.raw_range().start() >= dots.syntax().raw_range().end());
-                if let Some(token) = after
-                    && token.kind() != flux_syntax::T!['}']
-                {
-                    let message = format!("expected `}}`, found `{}`", token.text());
-                    self.error(token.text_range(), message);
-                }
-            }
             for field in list.fields() {
                 if !crate::item_tree::item_enabled(field.syntax(), &mut self.diagnostics) {
                     continue;
@@ -6742,13 +5124,16 @@ impl<'a> Ctx<'a> {
             self.pat_field_range_scratch.truncate(ranges_start);
             return self.alloc_pat(Pat::Missing, range);
         };
-        if matches!(target, PatternVariant::Nominal(strukt, _) if self.items.structs[strukt].is_union) {
+        if matches!(target, PatternVariant::Nominal(strukt, _) if self.items.structs[strukt].is_union)
+        {
             self.pat_field_scratch.truncate(fields_start);
             self.pat_field_range_scratch.truncate(ranges_start);
             self.error(range, "union patterns are not supported yet");
             return self.alloc_pat(Pat::Missing, range);
         }
-        let fields = self.lists.alloc(self.pat_field_scratch.drain(fields_start..));
+        let fields = self
+            .lists
+            .alloc(self.pat_field_scratch.drain(fields_start..));
         let pattern = match target {
             PatternVariant::Nominal(strukt, variant) => Pat::Record {
                 strukt,

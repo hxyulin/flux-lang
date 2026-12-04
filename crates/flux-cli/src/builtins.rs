@@ -18,7 +18,7 @@ use crate::flib::executable::{CheckMethod, CheckedIdentity, ExecutableIdentity};
 use crate::flib::{Archive, ArchiveIndex, write_atomic};
 
 const MAGIC: &[u8; 8] = b"FLUXSUIT";
-const VERSION: u32 = 20;
+const VERSION: u32 = 21;
 const NAME: &str = "flux-builtins.flib";
 const UNWIND_NAME: &str = "flux-builtins-unwind.flib";
 static ABORT: OnceLock<Option<PreparedSuite>> = OnceLock::new();
@@ -245,7 +245,11 @@ impl PreparedSuite {
         .flatten()
     }
 
-    fn decode(&self, work: Option<InterfaceWork<'_>>) -> Result<BuiltinSuite, String> {
+    fn decode(
+        &self,
+        checks: BodyChecks,
+        work: Option<InterfaceWork<'_>>,
+    ) -> Result<BuiltinSuite, String> {
         let archive = self
             .archive
             .lock()
@@ -255,8 +259,8 @@ impl PreparedSuite {
         let (_, payload, _) =
             envelope(archive.index.metadata(&archive.bytes)).map_err(|e| invalid(&self.path, e))?;
         let object = archive.index.object(&archive.bytes).map(<[u8]>::to_vec);
-        let mut suite =
-            decode_payload_with(payload, object, true, work).map_err(|e| invalid(&self.path, e))?;
+        let mut suite = decode_payload_with(payload, object, checks, work)
+            .map_err(|e| invalid(&self.path, e))?;
         suite.compiler = self.compiler.hash;
         if let Some(stamp) = archive.stamp {
             let _ = write_stamp_record(&self.path, &stamp.suite, stamp.executable);
@@ -270,19 +274,20 @@ impl PreparedSuite {
 
     fn activate_with(&self, work: Option<InterfaceWork<'_>>) -> Result<(), String> {
         self.decoded
-            .get_or_init(|| self.decode(work).map(Arc::new))
+            .get_or_init(|| self.decode(BodyChecks::Staged, work).map(Arc::new))
             .as_ref()
             .map(|_| ())
             .map_err(Clone::clone)
     }
 }
 
-/// Loads matching metadata, or returns source fallback for a missing/stale suite.
+/// Loads matching metadata with every function body decoded, or returns source
+/// fallback for a missing/stale suite.
 pub fn load(path: &Path, executable: &Path) -> Result<Option<(BuiltinSuite, CheckMethod)>, String> {
     prepare(path, executable)?
         .map(|suite| {
             suite
-                .decode(None)
+                .decode(BodyChecks::Structure, None)
                 .map(|decoded| (decoded, suite.compiler.method))
         })
         .transpose()
@@ -496,7 +501,7 @@ fn already_staged(
         }
         // Restaging can refresh the validation stamp. Check the semantic payload
         // before letting subsequent package builds defer its decode.
-        decode_payload(payload, archive.object, true)?;
+        decode_payload(payload, archive.object, BodyChecks::Structure)?;
         Ok(Some(bytes))
     })();
     check.ok().flatten()
@@ -553,9 +558,20 @@ fn read_payload_options(
 fn decode_payload(
     payload: &[u8],
     object: Option<Vec<u8>>,
-    staged: bool,
+    checks: BodyChecks,
 ) -> Result<BuiltinSuite, String> {
-    decode_payload_with(payload, object, staged, None)
+    decode_payload_with(payload, object, checks, None)
+}
+
+/// How a load treats the suite's function bodies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyChecks {
+    /// Decodes and type checks them all, before staging.
+    Types,
+    /// Decodes them all and checks their structure.
+    Structure,
+    /// Decodes each one when a compilation first needs it.
+    Staged,
 }
 
 type InterfaceWork<'a> = &'a mut dyn FnMut(&SourceDb, &ItemTree, &Signatures);
@@ -563,11 +579,11 @@ type InterfaceWork<'a> = &'a mut dyn FnMut(&SourceDb, &ItemTree, &Signatures);
 fn decode_payload_with(
     payload: &[u8],
     object: Option<Vec<u8>>,
-    staged: bool,
+    checks: BodyChecks,
     work: Option<InterfaceWork<'_>>,
 ) -> Result<BuiltinSuite, String> {
     let mut d = Decoder::new(payload);
-    if staged {
+    if checks != BodyChecks::Types {
         d.skip_staged_mir_typing();
     }
     let SuiteOptions {
@@ -589,7 +605,7 @@ fn decode_payload_with(
         let mut mir = empty_mir();
         mir.panic_strategy = strategy;
         measured("mir-and-values", || {
-            mir.decode_flib_into(d, &items, &sigs)
+            mir.decode_builtin_suite(d, &items, &sigs, checks == BodyChecks::Staged)
                 .map_err(|e| e.to_string())
         })?;
         Ok::<_, String>(mir)
@@ -796,10 +812,11 @@ pub(crate) fn stage_with_strategy(
         .map_err(|e| e.to_string())?;
     flux_hir::flib::write_builtin_suite(&hir.items, &db, &mut e).map_err(|e| e.to_string())?;
     typed.sigs.encode_flib(&mut e).map_err(|e| e.to_string())?;
-    mir.encode_flib(&mut e).map_err(|e| e.to_string())?;
+    mir.encode_builtin_suite(&mut e, &hir.items, &typed.sigs)
+        .map_err(|e| e.to_string())?;
     let payload = e.into_bytes();
     // Loading skips MIR type checks, so check the exact bytes here, once.
-    decode_payload(&payload, object.clone(), false)
+    decode_payload(&payload, object.clone(), BodyChecks::Types)
         .map_err(|e| format!("staged built-in suite does not load: {e}"))?;
     let mut header = Encoder::new();
     header.write(MAGIC);

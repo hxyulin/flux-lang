@@ -278,7 +278,11 @@ fn same_shape_in(a: Ty, b: Ty, items: Option<&ItemTree>) -> bool {
         (TyKind::Closure(a, x), TyKind::Closure(b, y)) => a == b && all(x, y),
         (TyKind::FnDef(a), TyKind::FnDef(b)) => a.function == b.function && all(a.args, b.args),
         (TyKind::Alias(a), TyKind::Alias(b)) => {
-            a.trait_ == b.trait_ && a.name == b.name && all(a.args, b.args)
+            a.trait_ == b.trait_
+                && a.name == b.name
+                && a.family_lifetimes == b.family_lifetimes
+                && all(a.args, b.args)
+                && all(a.family_args, b.family_args)
         }
         (TyKind::Dynamic(a), TyKind::Dynamic(b)) if let Some(items) = items => {
             a.trait_ == b.trait_

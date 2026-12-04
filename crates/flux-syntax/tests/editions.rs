@@ -108,3 +108,62 @@ fn rust_2015_keywords_and_contextual_dyn_preserve_lexical_identity() {
             .any(|n| n.kind() == SyntaxKind::DYN_TRAIT_TYPE)
     );
 }
+
+#[test]
+fn reserved_prefixes_follow_the_edition() {
+    let errors = |source: &str, edition| {
+        parse_source_text_with_edition(source.into(), edition)
+            .errors()
+            .len()
+    };
+    for (source, reserved_in) in [
+        ("m!(k\"a\");", Edition::E2021),
+        ("m!(k#a);", Edition::E2021),
+        ("m!('a#b);", Edition::E2021),
+        ("m!(#\"a\"#);", Edition::E2024),
+        ("m!(##);", Edition::E2024),
+    ] {
+        let mut reserved = false;
+        for edition in [
+            Edition::E2015,
+            Edition::E2018,
+            Edition::E2021,
+            Edition::E2024,
+        ] {
+            reserved |= edition == reserved_in;
+            let found = errors(source, edition);
+            assert_eq!(found, usize::from(reserved), "{source} {edition:?}");
+        }
+    }
+    // Macro expansions are written from tokens of any edition.
+    let expansion = flux_syntax::parse_expansion_with_edition(
+        "m!(k\"a\" ##);".into(),
+        &[],
+        flux_syntax::TextRange::empty(0),
+        flux_syntax::parser::Fragment::Items,
+        Edition::E2024,
+    );
+    assert!(expansion.errors().is_empty(), "{}", expansion.debug_dump());
+}
+
+#[test]
+fn included_files_start_like_source_files() {
+    use flux_syntax::{parse_included_source, parser::Fragment};
+    for source in [
+        "\u{feff}fn f() {}",
+        "#!/usr/bin/env fluxc\nfn f() {}",
+        "\u{feff}#!/usr/bin/env fluxc\nfn f() {}",
+        "#![allow(unused)]",
+    ] {
+        let parse = parse_included_source(source.into(), Fragment::Items, Edition::E2024);
+        // An inner attribute is no shebang, and not an item either.
+        let is_attribute = source.starts_with("#![");
+        assert_eq!(parse.errors().is_empty(), !is_attribute, "{source}");
+        let placed = parse.with_source_offset(100);
+        let last = placed.root().tokens().last().unwrap();
+        assert_eq!(last.text_range().end(), 100 + source.len() as u32);
+    }
+    // Frontmatter is a file's, not an included expression's.
+    let negated = parse_included_source("---1".into(), Fragment::Expr, Edition::E2024);
+    assert!(negated.errors().is_empty(), "{}", negated.debug_dump());
+}

@@ -103,7 +103,7 @@ artifacts even when source and host executable contents stay the same.
 Use a specified deterministic digest (SHA-256) over canonical bytes, rather than
 Rust's process or implementation-dependent hashers. The crate hash covers the
 package/source identity, target kind, edition, cfg/features, semantic and codegen
-options, source contents and logical paths, compiler identity and exact dependency
+options, the compilation directory, source contents and paths, compiler identity and exact dependency
 hashes. Include macro-host inputs and other tracked environment/generated inputs
 when supported. HIR records the actual paths and SHA-256 contents read by
 `include!`, `include_str!` and `include_bytes!`, and the observed values or absence
@@ -248,8 +248,16 @@ matching suites name the artifact and instruct the user to run
 Staging validates an existing matching suite without rebuilding it. New contents
 are written to a temporary file in the same directory and renamed into place.
 Before writing, staging decodes the new payload with every check, including
-MIR type checking. The loader then skips only the MIR type checks: a suite
-loads only for the compiler binary that staged it, with a matching checksum.
+MIR type checking. A suite loads only for the compiler binary that staged it,
+with a matching checksum, so the loader skips the MIR type checks.
+
+Each function body has its own record, which the loader decodes when a
+compilation first reads that body. Beside the records, the suite stores what a
+compilation needs to know about every function: the functions it names, whether
+it constructs a coroutine, and which type parameters it can drop. A compilation
+finds what it reaches from those rows and borrows the suite's bodies. Closures,
+constants, values, signatures and the item tree are decoded when the suite loads.
+
 An atomically written `flux-builtins.flib.stamp` caches the suite file's own stat
 fields after staging, and the stat fields and hash of the executable that last
 loaded the suite. The loader compares the suite fields with its opened file and
@@ -293,20 +301,13 @@ The Full native-suite executable was 2,366,336 bytes. The MIR suite loaded in
 about 197 ms and occupied 12.92 MB on disk. Cold MIR staging took 2.122 seconds;
 its matching no-op took 41.5 ms and left the file unchanged. Native staging took
 2.418–2.736 seconds and its no-op about 50 ms. These are local measurements, not
-a statistical performance guarantee. Decoding every built-in MIR body increases
-memory even when hello reaches only a small subset; indexed, lazy MIR decoding
-is follow-up work.
+a statistical performance guarantee.
 
 Before suite stat caching, a separate three-process trace measured 194.8 ms of loading: 1.7 ms for file
 reading/archive framing, 0.010 ms for executable identity, 36.0 ms for checksum,
 19.8 ms for HIR/source records, 10.4 ms for types/signatures, and 128.1 ms for
-MIR/values. The phase medians need not sum exactly to the median total. Deferring
-all MIR work would save at most 128 ms; actual savings are smaller because
-constants, allocations, required bodies and validation remain necessary.
-An indexed body format is a proposal, not implemented here. It needs an owner
-index, independent type/allocation decoding state, and validation when each
-function/closure bundle is requested. Constants and their required roots must
-remain available eagerly.
+MIR/values. The phase medians need not sum exactly to the median total. These
+figures predate decoding function bodies on first use.
 
 With the suite stat cache, three fresh None builds measured 0.202 seconds and
 220 MB peak RSS, against a 0.681-second/169 MB source control. Loading took

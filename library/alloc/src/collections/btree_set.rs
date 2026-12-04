@@ -47,13 +47,10 @@ impl<T: Ord> BTreeSet<T> {
     /// Borrows the largest element without removing it.
     pub fn last(&self) -> Option<&T> { self.map.last_key_value().map(|(key, _)| key) }
     /// Whether the sets have no elements in common.
-    pub fn is_disjoint(&self, other: &Self) -> bool {
-        let (small, large) = if self.len() <= other.len() { (self, other) } else { (other, self) };
-        small.iter().all(|value| !large.contains(value))
-    }
+    pub fn is_disjoint(&self, other: &Self) -> bool { self.intersection(other).next().is_none() }
     /// Whether every element in this set is also in `other`.
     pub fn is_subset(&self, other: &Self) -> bool {
-        self.len() <= other.len() && self.iter().all(|value| other.contains(value))
+        self.len() <= other.len() && self.difference(other).next().is_none()
     }
     /// Whether this set contains every element in `other`.
     pub fn is_superset(&self, other: &Self) -> bool {
@@ -61,7 +58,24 @@ impl<T: Ord> BTreeSet<T> {
     }
     /// Visits the elements of this set that are absent from `other` in order.
     pub fn difference<'a>(&'a self, other: &'a Self) -> Difference<'a, T> {
-        Difference { left: self.iter(), right: other.iter().peekable() }
+        let mut left = self.iter();
+        Difference(match Overlap::new(self, other) {
+            Overlap::None => DifferenceInner::Iterate(left),
+            Overlap::First => {
+                left.next();
+                DifferenceInner::Iterate(left)
+            }
+            Overlap::Last => {
+                left.next_back();
+                DifferenceInner::Iterate(left)
+            }
+            Overlap::Many if self.len() <= other.len() / SEARCH_RATIO => {
+                DifferenceInner::Search { self_iter: left, other_iter: other }
+            }
+            Overlap::Many => {
+                DifferenceInner::Stitch { self_iter: left, other_iter: other.iter().peekable() }
+            }
+        })
     }
     /// Visits all elements in either set in ascending order, without duplicates.
     pub fn union<'a>(&'a self, other: &'a Self) -> Union<'a, T> {
@@ -69,7 +83,18 @@ impl<T: Ord> BTreeSet<T> {
     }
     /// Visits the elements that are in both sets in ascending order.
     pub fn intersection<'a>(&'a self, other: &'a Self) -> Intersection<'a, T> {
-        Intersection(Merge::new(self, other))
+        Intersection(match Overlap::new(self, other) {
+            Overlap::None => IntersectionInner::Answer(None),
+            Overlap::First => IntersectionInner::Answer(self.first()),
+            Overlap::Last => IntersectionInner::Answer(self.last()),
+            Overlap::Many if self.len() <= other.len() / SEARCH_RATIO => {
+                IntersectionInner::Search { small_iter: self.iter(), large_set: other }
+            }
+            Overlap::Many if other.len() <= self.len() / SEARCH_RATIO => {
+                IntersectionInner::Search { small_iter: other.iter(), large_set: self }
+            }
+            Overlap::Many => IntersectionInner::Stitch { a: self.iter(), b: other.iter() },
+        })
     }
     /// Visits the elements that are in exactly one of the sets in ascending order.
     pub fn symmetric_difference<'a>(&'a self, other: &'a Self) -> SymmetricDifference<'a, T> {
@@ -112,6 +137,30 @@ impl<T: PartialEq> PartialEq for BTreeSet<T> {
     fn eq(&self, other: &Self) -> bool { self.map == other.map }
 }
 impl<T: Eq> Eq for BTreeSet<T> {}
+impl<T: PartialOrd> PartialOrd for BTreeSet<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        self.iter().partial_cmp(other.iter())
+    }
+}
+impl<T: Ord> Ord for BTreeSet<T> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering { self.iter().cmp(other.iter()) }
+}
+macro_rules! set_operators {
+    ($($trait:ident $operator:ident $method:ident)+) => {$(
+        impl<T: Ord + Clone> core::ops::$trait<&BTreeSet<T>> for &BTreeSet<T> {
+            type Output = BTreeSet<T>;
+            fn $operator(self, other: &BTreeSet<T>) -> BTreeSet<T> {
+                self.$method(other).cloned().collect()
+            }
+        }
+    )+};
+}
+set_operators! {
+    BitOr bitor union
+    BitAnd bitand intersection
+    BitXor bitxor symmetric_difference
+    Sub sub difference
+}
 impl<T: Hash> Hash for BTreeSet<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_usize(self.len());
@@ -132,9 +181,7 @@ impl<T: Ord> core::iter::Extend<T> for BTreeSet<T> {
 }
 impl<T: Ord> core::iter::FromIterator<T> for BTreeSet<T> {
     fn from_iter<I: IntoIterator<Item = T>>(values: I) -> Self {
-        let mut set = Self::new();
-        set.extend(values);
-        set
+        Self { map: values.into_iter().map(|value| (value, SetValZST)).collect() }
     }
 }
 impl<T: Ord, const N: usize> From<[T; N]> for BTreeSet<T> {
@@ -185,30 +232,108 @@ impl<'a, T> core::iter::DoubleEndedIterator for Range<'a, T> {
 }
 impl<T> core::iter::FusedIterator for Range<'_, T> {}
 
+/// How many times smaller a set must be for looking its elements up in the
+/// other to take less time than going through both: rustc's estimate.
+const SEARCH_RATIO: usize = 16;
+
+/// Which elements two sets can share, judging by their ends.
+enum Overlap {
+    None,
+    /// Only the first set's first element, the other's last.
+    First,
+    /// Only the first set's last element, the other's first.
+    Last,
+    Many,
+}
+
+impl Overlap {
+    fn new<T: Ord>(left: &BTreeSet<T>, right: &BTreeSet<T>) -> Overlap {
+        use core::cmp::Ordering::{Equal, Greater, Less};
+
+        let (Some(first), Some(last)) = (left.first(), left.last()) else { return Overlap::None };
+        let (Some(other_first), Some(other_last)) = (right.first(), right.last()) else {
+            return Overlap::None;
+        };
+        match (first.cmp(other_last), last.cmp(other_first)) {
+            (Greater, _) | (_, Less) => Overlap::None,
+            (Equal, _) => Overlap::First,
+            (_, Equal) => Overlap::Last,
+            _ => Overlap::Many,
+        }
+    }
+}
+
 /// A sorted iterator over elements present only in the first set.
-pub struct Difference<'a, T: Ord + 'a> {
-    left: Iter<'a, T>,
-    right: Peekable<Iter<'a, T>>,
+pub struct Difference<'a, T: 'a>(DifferenceInner<'a, T>);
+
+#[derive(Debug)]
+enum DifferenceInner<'a, T> {
+    /// Goes through both sets together.
+    Stitch { self_iter: Iter<'a, T>, other_iter: Peekable<Iter<'a, T>> },
+    /// Looks each element up in the other set, which `Debug` calls
+    /// `other_iter` as rustc's does.
+    Search { self_iter: Iter<'a, T>, other_iter: &'a BTreeSet<T> },
+    Iterate(Iter<'a, T>),
 }
 
 impl<'a, T: Ord> Iterator for Difference<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        for value in &mut self.left {
-            while self.right.peek().is_some_and(|other| *other < value) {
-                self.right.next();
+        use core::cmp::Ordering::{Equal, Greater, Less};
+
+        match &mut self.0 {
+            DifferenceInner::Stitch { self_iter, other_iter } => {
+                let mut value = self_iter.next()?;
+                loop {
+                    match other_iter.peek().map_or(Less, |other| value.cmp(*other)) {
+                        Less => return Some(value),
+                        Equal => {
+                            value = self_iter.next()?;
+                            other_iter.next();
+                        }
+                        Greater => {
+                            other_iter.next();
+                        }
+                    }
+                }
             }
-            if self.right.peek().is_none_or(|other| *other != value) {
-                return Some(value);
+            DifferenceInner::Search { self_iter, other_iter } => {
+                self_iter.find(|value| !other_iter.contains(*value))
             }
-            self.right.next();
+            DifferenceInner::Iterate(iter) => iter.next(),
         }
-        None
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.left.len()))
+        let (len, other) = match &self.0 {
+            DifferenceInner::Stitch { self_iter, other_iter } => (self_iter.len(), other_iter.len()),
+            DifferenceInner::Search { self_iter, other_iter } => (self_iter.len(), other_iter.len()),
+            DifferenceInner::Iterate(iter) => (iter.len(), 0),
+        };
+        (len.saturating_sub(other), Some(len))
+    }
+
+    fn min(mut self) -> Option<Self::Item> { self.next() }
+}
+
+impl<T> Clone for Difference<'_, T> {
+    fn clone(&self) -> Self {
+        Self(match &self.0 {
+            DifferenceInner::Stitch { self_iter, other_iter } => DifferenceInner::Stitch {
+                self_iter: self_iter.clone(), other_iter: other_iter.clone(),
+            },
+            DifferenceInner::Search { self_iter, other_iter } => {
+                DifferenceInner::Search { self_iter: self_iter.clone(), other_iter: *other_iter }
+            }
+            DifferenceInner::Iterate(iter) => DifferenceInner::Iterate(iter.clone()),
+        })
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Difference<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Difference").field(&self.0).finish()
     }
 }
 
@@ -316,7 +441,28 @@ impl<T: core::fmt::Debug> core::fmt::Debug for Merge<'_, T> {
 pub struct Union<'a, T>(Merge<'a, T>);
 
 /// A sorted iterator over the intersection of two sets.
-pub struct Intersection<'a, T>(Merge<'a, T>);
+pub struct Intersection<'a, T>(IntersectionInner<'a, T>);
+
+#[derive(Debug)]
+enum IntersectionInner<'a, T> {
+    /// Goes through both sets together.
+    Stitch { a: Iter<'a, T>, b: Iter<'a, T> },
+    /// Looks each element of the small set up in the large one.
+    Search { small_iter: Iter<'a, T>, large_set: &'a BTreeSet<T> },
+    Answer(Option<&'a T>),
+}
+
+impl<T> Clone for IntersectionInner<'_, T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Stitch { a, b } => Self::Stitch { a: a.clone(), b: b.clone() },
+            Self::Search { small_iter, large_set } => {
+                Self::Search { small_iter: small_iter.clone(), large_set: *large_set }
+            }
+            Self::Answer(value) => Self::Answer(*value),
+        }
+    }
+}
 
 /// A sorted iterator over the symmetric difference of two sets.
 pub struct SymmetricDifference<'a, T>(Merge<'a, T>);
@@ -336,20 +482,38 @@ impl<'a, T: Ord> Iterator for Intersection<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while {
-            let (left, right) = self.0.lengths();
-            left != 0 && right != 0
-        } {
-            let (value, shared) = self.0.next()?;
-            if shared { return Some(value); }
+        use core::cmp::Ordering::{Equal, Greater, Less};
+
+        match &mut self.0 {
+            IntersectionInner::Stitch { a, b } => {
+                let (mut left, mut right) = (a.next()?, b.next()?);
+                loop {
+                    match left.cmp(right) {
+                        Less => left = a.next()?,
+                        Greater => right = b.next()?,
+                        Equal => return Some(left),
+                    }
+                }
+            }
+            IntersectionInner::Search { small_iter, large_set } => {
+                small_iter.find(|value| large_set.contains(*value))
+            }
+            IntersectionInner::Answer(value) => value.take(),
         }
-        None
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let (left, right) = self.0.lengths();
-        (0, Some(left.min(right)))
+        match &self.0 {
+            IntersectionInner::Stitch { a, b } => (0, Some(a.len().min(b.len()))),
+            IntersectionInner::Search { small_iter, .. } => (0, Some(small_iter.len())),
+            IntersectionInner::Answer(value) => {
+                let len = value.is_some() as usize;
+                (len, Some(len))
+            }
+        }
     }
+
+    fn min(mut self) -> Option<Self::Item> { self.next() }
 }
 
 impl<'a, T: Ord> Iterator for SymmetricDifference<'a, T> {
@@ -384,6 +548,12 @@ impl<T: core::fmt::Debug> core::fmt::Debug for Union<'_, T> {
     }
 }
 
+impl<T: core::fmt::Debug> core::fmt::Debug for Intersection<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("Intersection").field(&self.0).finish()
+    }
+}
+
 impl<T: core::fmt::Debug> core::fmt::Debug for SymmetricDifference<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("SymmetricDifference").field(&self.0).finish()
@@ -402,6 +572,11 @@ impl<T> Iterator for IntoIter<T> {
     fn next(&mut self) -> Option<T> { self.inner.next().map(|(key, _)| key) }
 }
 impl<T> core::iter::FusedIterator for IntoIter<T> {}
+impl<T: core::fmt::Debug> core::fmt::Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IntoIter").field("iter", &self.inner).finish()
+    }
+}
 impl<T> IntoIterator for BTreeSet<T> {
     type Item = T;
     type IntoIter = IntoIter<T>;

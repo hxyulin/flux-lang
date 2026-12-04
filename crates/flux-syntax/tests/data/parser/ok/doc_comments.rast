@@ -1,0 +1,220 @@
+SOURCE_FILE@0..605
+  COMMENT@0..16 "//! Of the file."
+  WHITESPACE@16..17 "\n"
+  ATTR@17..34
+    POUND@17..18 "#"
+    BANG@18..19 "!"
+    L_BRACK@19..20 "["
+    META@20..33
+      PATH@20..25
+        PATH_SEGMENT@20..25
+          NAME_REF@20..25
+            IDENT@20..25 "allow"
+      TOKEN_TREE@25..33
+        L_PAREN@25..26 "("
+        IDENT@26..32 "unused"
+        R_PAREN@32..33 ")"
+    R_BRACK@33..34 "]"
+  WHITESPACE@34..35 "\n"
+  COMMENT@35..64 "//! After an inner at ..."
+  WHITESPACE@64..66 "\n\n"
+  STRUCT@66..199
+    COMMENT@66..82 "/// Of a struct."
+    WHITESPACE@82..83 "\n"
+    ATTR@83..99
+      POUND@83..84 "#"
+      L_BRACK@84..85 "["
+      META@85..98
+        PATH@85..91
+          PATH_SEGMENT@85..91
+            NAME_REF@85..91
+              IDENT@85..91 "derive"
+        TOKEN_TREE@91..98
+          L_PAREN@91..92 "("
+          IDENT@92..97 "Clone"
+          R_PAREN@97..98 ")"
+      R_BRACK@98..99 "]"
+    WHITESPACE@99..100 "\n"
+    COMMENT@100..123 "/// After an attribute."
+    WHITESPACE@123..124 "\n"
+    VISIBILITY@124..127
+      PUB_KW@124..127 "pub"
+    WHITESPACE@127..128 " "
+    STRUCT_KW@128..134 "struct"
+    WHITESPACE@134..135 " "
+    NAME@135..136
+      IDENT@135..136 "S"
+    WHITESPACE@136..137 " "
+    RECORD_FIELD_LIST@137..199
+      L_CURLY@137..138 "{"
+      WHITESPACE@138..143 "\n    "
+      RECORD_FIELD@143..168
+        COMMENT@143..158 "/// Of a field."
+        WHITESPACE@158..163 "\n    "
+        NAME@163..164
+          IDENT@163..164 "a"
+        COLON@164..165 ":"
+        WHITESPACE@165..166 " "
+        PATH_TYPE@166..168
+          PATH@166..168
+            PATH_SEGMENT@166..168
+              NAME_REF@166..168
+                IDENT@166..168 "u8"
+      COMMA@168..169 ","
+      WHITESPACE@169..174 "\n    "
+      COMMENT@174..197 "//// Not a doc comment."
+      WHITESPACE@197..198 "\n"
+      R_CURLY@198..199 "}"
+  WHITESPACE@199..201 "\n\n"
+  ENUM@201..299
+    COMMENT@201..219 "/** Of an enum. */"
+    WHITESPACE@219..220 "\n"
+    ENUM_KW@220..224 "enum"
+    WHITESPACE@224..225 " "
+    NAME@225..226
+      IDENT@225..226 "E"
+    WHITESPACE@226..227 " "
+    VARIANT_LIST@227..299
+      L_CURLY@227..228 "{"
+      WHITESPACE@228..233 "\n    "
+      VARIANT@233..256
+        COMMENT@233..250 "/// Of a variant."
+        WHITESPACE@250..255 "\n    "
+        NAME@255..256
+          IDENT@255..256 "A"
+      COMMA@256..257 ","
+      WHITESPACE@257..262 "\n    "
+      COMMENT@262..288 "/*** Not a doc commen ..."
+      WHITESPACE@288..293 "\n    "
+      COMMENT@293..297 "/**/"
+      WHITESPACE@297..298 "\n"
+      R_CURLY@298..299 "}"
+  WHITESPACE@299..301 "\n\n"
+  FN@301..604
+    FN_KW@301..303 "fn"
+    WHITESPACE@303..304 " "
+    NAME@304..305
+      IDENT@304..305 "f"
+    PARAM_LIST@305..334
+      L_PAREN@305..306 "("
+      COMMENT@306..327 "/** of a parameter */"
+      WHITESPACE@327..328 " "
+      PARAM@328..333
+        IDENT_PAT@328..329
+          NAME@328..329
+            IDENT@328..329 "a"
+        COLON@329..330 ":"
+        WHITESPACE@330..331 " "
+        PATH_TYPE@331..333
+          PATH@331..333
+            PATH_SEGMENT@331..333
+              NAME_REF@331..333
+                IDENT@331..333 "u8"
+      R_PAREN@333..334 ")"
+    WHITESPACE@334..335 " "
+    RET_TYPE@335..340
+      THIN_ARROW@335..337 "->"
+      WHITESPACE@337..338 " "
+      PATH_TYPE@338..340
+        PATH@338..340
+          PATH_SEGMENT@338..340
+            NAME_REF@338..340
+              IDENT@338..340 "u8"
+    WHITESPACE@340..341 " "
+    BLOCK_EXPR@341..604
+      L_CURLY@341..342 "{"
+      WHITESPACE@342..347 "\n    "
+      COMMENT@347..367 "//! Of the function."
+      WHITESPACE@367..372 "\n    "
+      COMMENT@372..391 "/// Of a statement."
+      WHITESPACE@391..396 "\n    "
+      LET_STMT@396..457
+        LET_KW@396..399 "let"
+        WHITESPACE@399..400 " "
+        IDENT_PAT@400..401
+          NAME@400..401
+            IDENT@400..401 "x"
+        WHITESPACE@401..402 " "
+        EQ@402..403 "="
+        WHITESPACE@403..404 " "
+        CALL_EXPR@404..456
+          PATH_EXPR@404..405
+            PATH@404..405
+              PATH_SEGMENT@404..405
+                NAME_REF@404..405
+                  IDENT@404..405 "g"
+          ARG_LIST@405..456
+            L_PAREN@405..406 "("
+            COMMENT@406..427 "/** of an argument */"
+            WHITESPACE@427..428 " "
+            PATH_EXPR@428..429
+              PATH@428..429
+                PATH_SEGMENT@428..429
+                  NAME_REF@428..429
+                    IDENT@428..429 "a"
+            COMMA@429..430 ","
+            WHITESPACE@430..431 " "
+            ARRAY_EXPR@431..455
+              L_BRACK@431..432 "["
+              COMMENT@432..452 "/** of an element */"
+              WHITESPACE@452..453 " "
+              LITERAL@453..454
+                INT_NUMBER@453..454 "1"
+              R_BRACK@454..455 "]"
+            R_PAREN@455..456 ")"
+        SEMICOLON@456..457 ";"
+      WHITESPACE@457..462 "\n    "
+      EXPR_STMT@462..542
+        MATCH_EXPR@462..542
+          MATCH_KW@462..467 "match"
+          WHITESPACE@467..468 " "
+          PATH_EXPR@468..469
+            PATH@468..469
+              PATH_SEGMENT@468..469
+                NAME_REF@468..469
+                  IDENT@468..469 "x"
+          WHITESPACE@469..470 " "
+          MATCH_ARM_LIST@470..542
+            L_CURLY@470..471 "{"
+            WHITESPACE@471..480 "\n        "
+            COMMENT@480..497 "//! Of the match."
+            WHITESPACE@497..506 "\n        "
+            COMMENT@506..520 "/// Of an arm."
+            WHITESPACE@520..529 "\n        "
+            MATCH_ARM@529..536
+              WILDCARD_PAT@529..530
+                UNDERSCORE@529..530 "_"
+              WHITESPACE@530..531 " "
+              FAT_ARROW@531..533 "=>"
+              WHITESPACE@533..534 " "
+              BLOCK_EXPR@534..536
+                L_CURLY@534..535 "{"
+                R_CURLY@535..536 "}"
+            WHITESPACE@536..541 "\n    "
+            R_CURLY@541..542 "}"
+      WHITESPACE@542..547 "\n    "
+      EXPR_STMT@547..574
+        MACRO_EXPR@547..574
+          PATH@547..548
+            PATH_SEGMENT@547..548
+              NAME_REF@547..548
+                IDENT@547..548 "m"
+          BANG@548..549 "!"
+          WHITESPACE@549..550 " "
+          TOKEN_TREE@550..574
+            L_CURLY@550..551 "{"
+            WHITESPACE@551..552 " "
+            COMMENT@552..568 "/// Of anything."
+            WHITESPACE@568..573 "\n    "
+            R_CURLY@573..574 "}"
+      WHITESPACE@574..579 "\n    "
+      COMMENT@579..596 "/// Of the value."
+      WHITESPACE@596..601 "\n    "
+      PATH_EXPR@601..602
+        PATH@601..602
+          PATH_SEGMENT@601..602
+            NAME_REF@601..602
+              IDENT@601..602 "x"
+      WHITESPACE@602..603 "\n"
+      R_CURLY@603..604 "}"
+  WHITESPACE@604..605 "\n"

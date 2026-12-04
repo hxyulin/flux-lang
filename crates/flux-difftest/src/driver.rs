@@ -21,6 +21,8 @@ pub struct Tools {
     pub run_timeout: u32,
     /// Seconds a compiler may take.
     pub compile_timeout: u32,
+    /// An empty flux library, for [`Mode::Linked`].
+    pub library: PathBuf,
 }
 
 impl Tools {
@@ -40,29 +42,67 @@ impl Tools {
                 flux.display()
             ));
         }
+        let library = empty_library(&flux)?;
         Ok(Tools {
             flux,
             rustc: std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned()),
             run_timeout: 10,
             compile_timeout: 60,
+            library,
         })
     }
 }
 
-/// flux without or with `-O`.
+/// Builds an empty library with `flux`, outside the working directories,
+/// which may hold one from an older compiler.
+fn empty_library(flux: &Path) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("flux-difftest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let source = dir.join("empty.rs");
+    let library = dir.join("empty.flib");
+    std::fs::write(&source, "").map_err(|e| e.to_string())?;
+    let output = Command::new(flux)
+        .args([
+            "build",
+            "-O",
+            "--crate-type",
+            "lib",
+            "--crate-name",
+            "empty",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .map_err(|e| format!("cannot start flux: {e}"))?;
+    if output.status.success() {
+        Ok(library)
+    } else {
+        Err(format!(
+            "cannot build an empty library: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+/// How flux builds a program: without `-O`, with it, or with it and a
+/// library dependency, which lowers through passes that a standalone
+/// program skips.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Debug,
     Opt,
+    Linked,
 }
 
 impl Mode {
-    pub const BOTH: [Mode; 2] = [Mode::Debug, Mode::Opt];
+    pub const ALL: [Mode; 3] = [Mode::Debug, Mode::Opt, Mode::Linked];
 
     pub fn name(self) -> &'static str {
         match self {
             Mode::Debug => "debug",
             Mode::Opt => "opt",
+            Mode::Linked => "linked",
         }
     }
 }
@@ -212,11 +252,7 @@ impl std::fmt::Display for Signature {
 }
 
 fn modes_name(modes: &[Mode]) -> String {
-    match modes {
-        [Mode::Debug] => "debug".to_owned(),
-        [Mode::Opt] => "opt".to_owned(),
-        _ => "debug+opt".to_owned(),
-    }
+    modes.iter().map(|m| m.name()).collect::<Vec<_>>().join("+")
 }
 
 fn first_line(s: &str) -> String {
@@ -372,8 +408,12 @@ pub fn rustc(tools: &Tools, src: &Path, exe: &Path) -> Result<(), String> {
 fn flux_build(tools: &Tools, src: &Path, exe: &Path, mode: Mode) -> Result<(), FluxOutcome> {
     let mut cmd = gtimeout(tools.compile_timeout, &tools.flux);
     cmd.arg("build").arg(src).arg("-o").arg(exe);
-    if mode == Mode::Opt {
+    if mode != Mode::Debug {
         cmd.args(["-O", "-C", "debug-assertions"]);
+    }
+    if mode == Mode::Linked {
+        cmd.arg("--extern")
+            .arg(format!("empty={}", tools.library.display()));
     }
     let (status, out, err) = timed(&mut cmd, tools.compile_timeout)
         .map_err(|e| FluxOutcome::Crashed(format!("cannot start flux: {e}")))?;
@@ -396,7 +436,7 @@ fn flux_build(tools: &Tools, src: &Path, exe: &Path, mode: Mode) -> Result<(), F
 
 /// What flux alone says about `text`, building but not running it: the
 /// signature of a compile-time failure (a rejection, crash, backend error
-/// or timeout), or `None` if both builds succeed. Cheap, for the reducer
+/// or timeout), or `None` if every build succeeds. Cheap, for the reducer
 /// to discard candidates before asking rustc.
 pub fn flux_compile_signature(
     tools: &Tools,
@@ -407,7 +447,7 @@ pub fn flux_compile_signature(
     let src = dir.join(format!("{name}.rs"));
     std::fs::write(&src, text).ok()?;
     let mut flux = Vec::new();
-    for mode in Mode::BOTH {
+    for mode in Mode::ALL {
         let exe = dir.join(format!("{name}-flux-{}", mode.name()));
         let outcome = match flux_build(tools, &src, &exe, mode) {
             Ok(()) => FluxOutcome::Same,

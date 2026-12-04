@@ -162,6 +162,41 @@ fn ty_at(
     Ok(())
 }
 
+/// Whether every parameter `ty` names is one of its owner's first `count`.
+fn known_parameters(ty: Ty, count: usize) -> bool {
+    match ty.kind() {
+        TyKind::Param(param) => (param.index as usize) < count,
+        _ => !ty.has_params() || ty.children().all(|child| known_parameters(child, count)),
+    }
+}
+
+/// The type of `p` with its projections normalized in `body`'s owner.
+fn normalized_place(
+    p: &Place,
+    body: &Body,
+    items: &ItemTree,
+    sigs: &Signatures,
+) -> Result<Ty, Error> {
+    let ty = place(p, body, items, sigs)?;
+    if !ty.has_aliases() {
+        return Ok(ty);
+    }
+    let env = body.owner.map_or_else(Vec::new, |f| {
+        flux_solve::traits::projections_of(items, sigs, f)
+    });
+    Ok(flux_solve::traits::normalize(items, sigs, &env, ty))
+}
+
+/// Whether `bits` is the bit pattern of a value of the scalar type `ty`.
+fn is_case(bits: u128, ty: Ty) -> bool {
+    match ty.kind() {
+        TyKind::Int(int) => crate::eval::truncate(bits, int) == bits,
+        TyKind::Bool => bits <= 1,
+        TyKind::Char => u32::try_from(bits).is_ok_and(|c| char::from_u32(c).is_some()),
+        _ => false,
+    }
+}
+
 fn place(p: &Place, body: &Body, items: &ItemTree, sigs: &Signatures) -> Result<Ty, Error> {
     let mut ty = body.locals.get(p.local).ok_or_else(invalid)?.ty;
     let mut selected = None;
@@ -406,7 +441,9 @@ fn operand_type_args(
                 && body.operand_type_args.get(dest.local).is_some()
             {
                 let Rvalue::Use(Operand::Const(
-                    operand @ (Constant::Fn { .. } | Constant::Item { .. } | Constant::ItemRef { .. }),
+                    operand @ (Constant::Fn { .. }
+                    | Constant::Item { .. }
+                    | Constant::ItemRef { .. }),
                 )) = value
                 else {
                     return Err(Error::new("invalid MIR annotated operand assignment"));
@@ -452,7 +489,8 @@ fn operand_type_args(
                         items.traits.get(trait_).ok_or_else(invalid)?.generics.len() + 1
                     }
                     Some(flux_hir::Owner::Impl(imp))
-                        if matches!(&**rows, [(flux_ty::regions::IMPL_SELF_ARG, _)]) => {
+                        if matches!(&**rows, [(flux_ty::regions::IMPL_SELF_ARG, _)]) =>
+                    {
                         let data = items.impls.get(imp).ok_or_else(invalid)?;
                         if data.trait_ref.is_some() {
                             return Err(Error::new("invalid MIR associated constant owner"));
@@ -589,8 +627,12 @@ pub(super) fn body_for_owner(
     for capture in &body.capture_uses {
         source_range(capture.range)?;
     }
+    let parameters = crate::inline_consts::parameters(items, owner);
     for local in body.locals.values() {
         ty_at(local.ty, items, sigs, 0, validated_types)?;
+        if !known_parameters(local.ty, parameters) {
+            return Err(invalid());
+        }
     }
     if let Some(up) = &body.upvars {
         if up.names.len() != up.by_ref.len() || up.names.len() != up.mutable.len() {
@@ -611,7 +653,7 @@ pub(super) fn body_for_owner(
             || inner.param_count != 0
             || inner.upvars.is_some()
             || inner.locals.get(Body::RETURN).is_none()
-            || !crate::inline_consts::closed(inner, crate::inline_consts::parameters(items, owner))
+            || !crate::inline_consts::closed(inner, parameters)
         {
             return Err(invalid());
         }
@@ -700,10 +742,14 @@ pub(super) fn body_for_owner(
                                 operand(o)?;
                             }
                         }
-                        Rvalue::Discriminant(p)
-                        | Rvalue::DiscriminantForDrop(p)
-                        | Rvalue::Ref { place: p, .. }
-                        | Rvalue::Len { place: p, .. } => {
+                        Rvalue::Discriminant(p) | Rvalue::DiscriminantForDrop(p) => {
+                            let ty = normalized_place(p, body, items, sigs)?;
+                            if !matches!(ty.kind(), TyKind::Adt(adt, _) if items.structs[adt.strukt].variants.is_some())
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                        Rvalue::Ref { place: p, .. } | Rvalue::Len { place: p, .. } => {
                             place(p, body, items, sigs)?;
                         }
                         Rvalue::Subslice { slice, start, end } => {
@@ -730,6 +776,16 @@ pub(super) fn body_for_owner(
                 if let Some(s) = variants {
                     for (v, _) in targets {
                         variant(items, *s, u32::try_from(*v).map_err(|_| invalid())?)?;
+                    }
+                } else {
+                    let ty = match discr {
+                        Operand::Copy(p) | Operand::Move(p) => {
+                            normalized_place(p, body, items, sigs)?
+                        }
+                        Operand::Const(c) => c.ty(),
+                    };
+                    if !targets.iter().all(|&(v, _)| is_case(v, ty)) {
+                        return Err(invalid());
                     }
                 }
             }
@@ -807,7 +863,7 @@ pub(super) fn value(
     depth: u32,
 ) -> Result<(), Error> {
     if matches!(v, Value::Uninit(t) if !matches!(t.kind(), TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "maybe_uninit")))
-        || matches!(v, Value::ByteFill { ty, .. } if !matches!(ty.kind(), TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt) || flux_solve::is_lang_struct(items, adt.strukt, "maybe_uninit")))
+        || matches!(v, Value::ByteFill { ty, byte } if !crate::eval::keeps_array_fill(*ty, *byte) && !matches!(ty.kind(), TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt) || flux_solve::is_lang_struct(items, adt.strukt, "maybe_uninit")))
     {
         return Err(invalid());
     }
@@ -881,6 +937,7 @@ fn value_at(
             let mut ty = *sigs.consts.get(*id).ok_or_else(invalid)?;
             let mut selected = None;
             for p in path.iter() {
+                ty = flux_solve::traits::normalize(items, sigs, &[], ty);
                 match *p {
                     StaticProjection::Downcast(v) => {
                         let TyKind::Adt(adt, _) = ty.kind() else {
@@ -922,7 +979,8 @@ fn value_at(
         } => {
             ty_at(*concrete, items, sigs, 0, &mut memo.types)?;
             ty_at(*object, items, sigs, 0, &mut memo.types)?;
-            if !matches!(object.kind(), TyKind::Dynamic(_)) {
+            // A trait object, or a struct whose tail is one.
+            if sigs.metadata(*object) != flux_ty::Metadata::VTable {
                 return Err(invalid());
             }
             value_at(pointer, items, sigs, depth + 1, memo)?;
@@ -993,8 +1051,9 @@ fn value_for_storage(
         value_at(v, items, sigs, depth, memo)?;
     }
     match (v, expected.kind()) {
-        (Value::ByteFill { ty, .. }, _)
+        (Value::ByteFill { ty, byte }, _)
             if (storage
+                || crate::eval::keeps_array_fill(*ty, *byte)
                 || matches!(expected.kind(), TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt)))
                 && (*ty == expected
                     || (expected.has_aliases()
@@ -1292,6 +1351,50 @@ mod value_dag_tests {
 #[cfg(test)]
 mod inline_constant_tests {
     use super::*;
+
+    #[test]
+    fn imported_switches_reject_impossible_values() {
+        let (_, _, hir) = flux_hir::lower_text(
+            "switch.rs",
+            "enum E{A(u8),B}pub fn value<T>(e:E,n:u8,b:bool,_:T)->u8{if b{return 1}match n{1=>return 2,_=>{}}match e{E::A(n)=>n,E::B=>0}}",
+        );
+        let typed = crate::check_file(&hir);
+        assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+        let mir = crate::build_file(&hir, &typed);
+        let main = hir.items.module_of(hir.items.main_crate());
+        let (id, _) = (hir.items.functions.iter())
+            .find(|(_, f)| f.name.as_str() == "value" && f.loc.module == main)
+            .unwrap();
+        let original = &mir.bodies[id];
+        assert!(body(original, &hir.items, &typed.sigs, true).is_ok());
+        let mut cases = 0;
+        for (block, data) in original.blocks.iter() {
+            if let TerminatorKind::SwitchInt { targets, .. } = &data.terminator.kind {
+                for i in 0..targets.len() {
+                    let mut changed = original.clone();
+                    let TerminatorKind::SwitchInt { targets, .. } =
+                        &mut changed.blocks[block].terminator.kind
+                    else {
+                        unreachable!()
+                    };
+                    targets[i].0 = 256;
+                    assert!(body(&changed, &hir.items, &typed.sigs, true).is_err());
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases >= 3);
+        let mut changed = original.clone();
+        changed.locals[Local::from_raw(4)].ty = Ty::param(9, flux_intern::Symbol::intern("T"));
+        assert!(body(&changed, &hir.items, &typed.sigs, false).is_err());
+        let mut changed = original.clone();
+        for statement in (changed.blocks.values_mut()).flat_map(|b| &mut b.statements) {
+            if let StatementKind::Assign(_, Rvalue::Discriminant(place)) = &mut statement.kind {
+                *place = Local::from_raw(2).into();
+            }
+        }
+        assert!(body(&changed, &hir.items, &typed.sigs, true).is_err());
+    }
 
     #[test]
     fn imported_inline_frames_reject_corrupt_structure() {

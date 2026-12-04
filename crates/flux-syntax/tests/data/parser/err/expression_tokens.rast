@@ -1,0 +1,85 @@
+SOURCE_FILE@0..86
+  FN@0..85
+    FN_KW@0..2 "fn"
+    WHITESPACE@2..3 " "
+    NAME@3..4
+      IDENT@3..4 "f"
+    PARAM_LIST@4..6
+      L_PAREN@4..5 "("
+      R_PAREN@5..6 ")"
+    WHITESPACE@6..7 " "
+    BLOCK_EXPR@7..85
+      L_CURLY@7..8 "{"
+      WHITESPACE@8..13 "\n    "
+      EXPR_STMT@13..18
+        BIN_EXPR@13..17
+          PATH_EXPR@13..14
+            PATH@13..14
+              PATH_SEGMENT@13..14
+                NAME_REF@13..14
+                  IDENT@13..14 "x"
+          L_ANGLE@14..15 "<"
+          PREFIX_EXPR@15..17
+            MINUS@15..16 "-"
+            LITERAL@16..17
+              INT_NUMBER@16..17 "1"
+        SEMICOLON@17..18 ";"
+      WHITESPACE@18..23 "\n    "
+      EXPR_STMT@23..31
+        BLOCK_EXPR@23..31
+          ASYNC_KW@23..28 "async"
+          WHITESPACE@28..29 " "
+          L_CURLY@29..30 "{"
+          R_CURLY@30..31 "}"
+      WHITESPACE@31..32 " "
+      EXPR_STMT@32..40
+        BLOCK_EXPR@32..40
+          CONST_KW@32..37 "const"
+          WHITESPACE@37..38 " "
+          L_CURLY@38..39 "{"
+          R_CURLY@39..40 "}"
+      WHITESPACE@40..45 "\n    "
+      EXPR_STMT@45..50
+        REF_EXPR@45..50
+          AMP@45..46 "&"
+          PATH_EXPR@46..50
+            PATH@46..50
+              PATH_SEGMENT@46..50
+                NAME_REF@46..50
+                  IDENT@46..50 "name"
+      WHITESPACE@50..51 " "
+      CONST@51..59
+        CONST_KW@51..56 "const"
+        WHITESPACE@56..57 " "
+        NAME@57..58
+          IDENT@57..58 "x"
+        SEMICOLON@58..59 ";"
+      WHITESPACE@59..64 "\n    "
+      EXPR_STMT@64..68
+        RANGE_EXPR@64..67
+          DOT2EQ@64..67 "..="
+        SEMICOLON@67..68 ";"
+      WHITESPACE@68..73 "\n    "
+      EXPR_STMT@73..83
+        CALL_EXPR@73..82
+          AWAIT_EXPR@73..80
+            PATH_EXPR@73..74
+              PATH@73..74
+                PATH_SEGMENT@73..74
+                  NAME_REF@73..74
+                    IDENT@73..74 "x"
+            DOT@74..75 "."
+            AWAIT_KW@75..80 "await"
+          ARG_LIST@80..82
+            L_PAREN@80..81 "("
+            R_PAREN@81..82 ")"
+        SEMICOLON@82..83 ";"
+      WHITESPACE@83..84 "\n"
+      R_CURLY@84..85 "}"
+  WHITESPACE@85..86 "\n"
+error 14..14: unexpected token: `<-`
+error 31..31: expected `;`
+error 50..50: expected `;`
+error 58..58: expected `:` and a type
+error 67..67: inclusive range with no end
+error 80..80: incorrect use of `await`

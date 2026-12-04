@@ -1,6 +1,7 @@
 //! Markdown examples compiled with the package's real source dependency graph.
 use crate::build::SourceInput;
 use flux_syntax::ast::AstNode;
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -11,101 +12,82 @@ struct Example {
     no_run: bool,
     compile_fail: bool,
     should_panic: bool,
+    test_harness: bool,
     line: usize,
     edition: Option<flux_syntax::Edition>,
 }
 
+/// The examples rustdoc would run: every fenced or indented Rust code block.
 fn markdown(docs: &str) -> Vec<Example> {
-    let mut result = Vec::new();
-    let mut active: Option<(String, Example)> = None;
-    let mut foreign_fence: Option<String> = None;
-    for (line, text) in docs.lines().enumerate() {
-        let trimmed = text
-            .trim_start()
-            .strip_prefix("* ")
-            .unwrap_or(text.trim_start());
-        if let Some(fence) = &foreign_fence {
-            if trimmed.starts_with(fence.as_str()) {
-                foreign_fence = None;
-            }
+    let mut examples = Vec::new();
+    let mut events = Parser::new(docs).into_offset_iter();
+    while let Some((event, range)) = events.next() {
+        let Event::Start(Tag::CodeBlock(kind)) = event else {
             continue;
+        };
+        let info = match &kind {
+            CodeBlockKind::Fenced(info) => info,
+            CodeBlockKind::Indented => "",
+        };
+        let Some(mut example) = Example::new(info) else {
+            continue;
+        };
+        example.line = docs[..range.start].matches('\n').count() + 1;
+        let mut text = String::new();
+        while let Some((Event::Text(part), _)) = events.next() {
+            text.push_str(&part);
         }
-        if let Some((fence, example)) = &mut active {
-            if trimmed.starts_with(fence.as_str()) {
-                let (_, example) = active.take().unwrap();
-                result.push(example);
-                continue;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("##") {
+                example.code.push_str(&line.replacen("##", "#", 1));
+            } else if trimmed != "#" {
+                example
+                    .code
+                    .push_str(trimmed.strip_prefix("# ").unwrap_or(line));
             }
-            let code = trimmed
-                .strip_prefix("# ")
-                .unwrap_or(if trimmed == "#" { "" } else { text });
-            example.code.push_str(if code.starts_with("##") {
-                &code[1..]
-            } else {
-                code
-            });
             example.code.push('\n');
-        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let mark = trimmed.chars().next().unwrap();
-            let len = trimmed.chars().take_while(|&c| c == mark).count();
-            let info = trimmed[len..].trim();
-            let flags: Vec<_> = info
-                .split([',', ' ', '\t'])
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !flags.contains(&"rust")
-                && !flags.iter().all(|s| {
-                    matches!(
-                        *s,
-                        "rust"
-                            | "no_run"
-                            | "should_panic"
-                            | "compile_fail"
-                            | "ignore"
-                            | "edition2015"
-                            | "edition2018"
-                            | "edition2021"
-                            | "edition2024"
-                    ) || s.starts_with("ignore-")
-                        || (s.len() == 5
-                            && s.starts_with('E')
-                            && s[1..].bytes().all(|b| b.is_ascii_digit()))
-                })
-            {
-                foreign_fence = Some(mark.to_string().repeat(len));
-                continue;
-            }
-            let edition = flags
-                .iter()
-                .find_map(|s| s.strip_prefix("edition"))
-                .and_then(|s| match s {
-                    "2015" => Some(flux_syntax::Edition::E2015),
-                    "2018" => Some(flux_syntax::Edition::E2018),
-                    "2021" => Some(flux_syntax::Edition::E2021),
-                    "2024" => Some(flux_syntax::Edition::E2024),
-                    _ => None,
-                });
-            active = Some((
-                mark.to_string().repeat(len),
-                Example {
-                    line: line + 1,
-                    ignore: flags.iter().any(|s| {
-                        *s == "ignore"
-                            || s.strip_prefix("ignore-").is_some_and(|s| {
-                                std::env::consts::OS.contains(s)
-                                    || std::env::consts::ARCH.contains(s)
-                            })
-                    }),
-                    no_run: flags.contains(&"no_run"),
-                    compile_fail: flags.contains(&"compile_fail"),
-                    should_panic: flags.contains(&"should_panic"),
-                    edition,
-                    ..Example::default()
-                },
-            ));
         }
+        examples.push(example);
     }
-    result
+    examples
+}
+
+impl Example {
+    /// Reads a code block's info string. Returns `None` for other languages.
+    fn new(info: &str) -> Option<Self> {
+        let mut example = Self::default();
+        // A Rust flag counts only before the first tag of another language.
+        let (mut rust, mut other, mut custom) = (false, false, false);
+        for flag in info.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+            match flag {
+                "rust" => rust = true,
+                "custom" => custom = true,
+                "should_panic" => example.should_panic = true,
+                "no_run" => example.no_run = true,
+                "compile_fail" => example.compile_fail = true,
+                "test_harness" => example.test_harness = true,
+                // Each example is already a crate of its own.
+                "standalone" | "standalone_crate" => {}
+                "ignore" => example.ignore = true,
+                _ => {
+                    if let Some(target) = flag.strip_prefix("ignore-") {
+                        example.ignore |= std::env::consts::OS.contains(target)
+                            || std::env::consts::ARCH.contains(target);
+                    } else if let Some(edition) = flag.strip_prefix("edition") {
+                        example.edition = crate::cargo::edition(edition).ok();
+                        continue;
+                    } else {
+                        // `{.class}` only styles the block.
+                        other |= !flag.starts_with('{');
+                        continue;
+                    }
+                }
+            }
+            rust |= !other;
+        }
+        (!custom && (rust || !other)).then_some(example)
+    }
 }
 
 pub(crate) fn run(
@@ -134,6 +116,7 @@ pub(crate) fn run(
         db.set_crate_cfg(file, cfg)?;
         if let Some(env) = &source.environment {
             db.set_crate_env(file, env.clone())?;
+            db.inherit_env(super::cargo::inherited_environment().clone());
         }
         graph.push(flux_hir::SourceCrate {
             root: file,
@@ -183,7 +166,7 @@ pub(crate) fn run(
             let binary = directory.join(format!("example-{index}"));
             let parse = flux_syntax::parse_source_file(&example.code);
             let has_main=flux_syntax::ast::SourceFile::cast(parse.tree().root()).is_some_and(|s|s.items().any(|i|matches!(i,flux_syntax::ast::Item::Fn(f) if f.name().is_some_and(|n|n.text()=="main"))));
-            let code = if has_main {
+            let code = if has_main || example.test_harness {
                 example.code
             } else {
                 let root_node =
@@ -197,9 +180,9 @@ pub(crate) fn run(
                     header = format!("{text}\n{header}");
                     body.replace_range(range.start() as usize..range.end() as usize, "");
                 }
-                if body.contains("Ok::<") {
+                if body.trim_end().ends_with("(())") {
                     format!(
-                        "{header}fn main() {{let result=(||{{\n{body}\n}})();result.unwrap();}}\n"
+                        "{header}fn main() {{ fn inner() -> core::result::Result<(), impl core::fmt::Debug> {{\n{body}\n}} inner().unwrap() }}\n"
                     )
                 } else {
                     format!("{header}fn main() {{\n{body}\n}}\n")
@@ -210,6 +193,12 @@ pub(crate) fn run(
             let mut input = SourceInput::standalone(&path, "doctest");
             input.edition = example.edition.unwrap_or(sources[root].edition);
             input.cfg = sources[root].cfg.clone();
+            if example.test_harness {
+                input.cfg.names.extend([
+                    flux_intern::Symbol::intern("test"),
+                    flux_intern::Symbol::intern("__flux_test_harness"),
+                ]);
+            }
             input.environment = sources[root].environment.clone();
             input.compilation_dir = sources[root].compilation_dir.clone();
             input.dependencies = dependencies.to_vec();

@@ -1,5 +1,7 @@
 //! Compiles every program in `tests/run` with rustc and with flux
-//! (unoptimized and with `-O`), runs each, and compares their output,
+//! (unoptimized, with `-O`, with `--fast-build`, and with `-O` and a library
+//! dependency, which lowers through passes that a standalone program
+//! skips), runs each, and compares their output,
 //! panic messages and exit status. rustc gets `-C overflow-checks=off
 //! -C panic=abort`, the semantics flux implements. Debug assertions are
 //! on without `-O` and off with it in both compilers; a program that
@@ -304,6 +306,21 @@ fn trait_required_lifetime_matches_rustc() {
 }
 
 fn compare_programs(root: &Path, dir: &Path, programs: &[PathBuf]) {
+    let source = dir.join("empty.rs");
+    std::fs::write(&source, "").unwrap();
+    let mut flux = Command::new(env!("CARGO_BIN_EXE_fluxc"));
+    flux.args([
+        "build",
+        "-O",
+        "--crate-type",
+        "lib",
+        "--crate-name",
+        "empty",
+    ])
+    .arg(&source)
+    .arg("-o")
+    .arg(dir.join("empty.flib"));
+    compile(&mut flux, "flux").unwrap();
     // Keep compiler processes bounded while avoiding a serial build of every fixture.
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -390,8 +407,15 @@ fn compare_program(root: &Path, dir: &Path, program: &Path) -> Vec<String> {
     } else {
         None
     };
-    for suffix in ["", "-O", "--fast-build"] {
-        let optimize = !suffix.is_empty();
+    let dependency = format!("empty={}", dir.join("empty.flib").display());
+    let linked = ["-O", "--extern", &dependency];
+    for (suffix, flags) in [
+        ("", &[][..]),
+        ("-O", &["-O"]),
+        ("--fast-build", &["--fast-build"]),
+        ("-linked", &linked),
+    ] {
+        let optimize = !flags.is_empty();
         let expected = match &release {
             Some(release) if optimize => release,
             _ => &debug,
@@ -402,10 +426,8 @@ fn compare_program(root: &Path, dir: &Path, program: &Path) -> Vec<String> {
             .arg("build")
             .arg(program)
             .arg("-o")
-            .arg(&executable);
-        if optimize {
-            flux.arg(suffix);
-        }
+            .arg(&executable)
+            .args(flags);
         if let Err(message) = compile(&mut flux, "flux") {
             failures.push(format!("{name}{suffix}: {message}"));
             continue;

@@ -221,8 +221,8 @@ fn expansion_observations(
         })
         .collect();
     implicit.sort_by_key(|(_, data)| data.name.as_str());
-    let mut ids = IdMap::for_dependencies(dependencies.len() + implicit.len())
-        .map_err(|e| e.to_string())?;
+    let mut ids =
+        IdMap::for_dependencies(dependencies.len() + implicit.len()).map_err(|e| e.to_string())?;
     own.add_origin_mapping(&mut ids, krate, 0)
         .map_err(|e| e.to_string())?;
     for (slot, dependency) in dependencies.iter().enumerate() {
@@ -324,9 +324,10 @@ pub(crate) fn write_checked_with_indices(
     super::time("HIR encode", || {
         flux_hir::flib::write_items_with_indices(items, krate, indices, &mut names)
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| names.describe(&e, items))?;
     let mut types = Encoder::with_ids(std::mem::take(&mut names.ids));
-    super::time("signature encode", || sigs.encode_flib(&mut types)).map_err(|e| e.to_string())?;
+    super::time("signature encode", || sigs.encode_flib(&mut types))
+        .map_err(|e| types.describe(&e, items))?;
     validate_required_instances(items, required_instances)?;
     let mut requirements = Encoder::with_ids(std::mem::take(&mut types.ids));
     required_instances
@@ -488,6 +489,11 @@ fn load_hir(
     })
 }
 
+/// `error`, with where reading `section` stopped.
+fn located(error: &flux_hir::flib::Error, at: &Decoder<'_>, section: &str) -> String {
+    format!("{error} at byte {} of the {section} records", at.position())
+}
+
 fn prepare_hir<'a, 'dep>(
     artifact: ArtifactView<'a>,
     dependency: impl Fn(&[u8; 32]) -> Option<(CrateId, &'dep CrateIndices)>,
@@ -515,7 +521,9 @@ fn prepare_hir<'a, 'dep>(
     }
     let mut names = Decoder::with_ids(section(3)?, ids);
     names.set_proc_macro_resolver(resolver);
-    let prepared = layout.prepare(db, &mut names).map_err(|e| e.to_string())?;
+    let prepared = layout
+        .prepare(db, &mut names)
+        .map_err(|e| located(&e, &names, "item"))?;
     Ok(PreparedHir {
         name,
         hash,
@@ -542,7 +550,7 @@ impl<'a> PreparedHir<'a> {
         let records = self.prepared.decode(&mut self.names).map_err(|e| {
             self.names
                 .proc_macro_error()
-                .map_or_else(|| e.to_string(), str::to_owned)
+                .map_or_else(|| located(&e, &self.names, "item"), str::to_owned)
         })?;
         Ok(DecodedHir {
             header: (self.name, self.hash),
@@ -610,7 +618,7 @@ fn load_ir(
                 SignatureInput::Standalone => sigs.decode_flib_into(&mut types, items),
                 SignatureInput::Append(_) => sigs.decode_appended_flib_into(&mut types, items),
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| located(&e, &types, "signature"))?;
             types.finish().map_err(|e| e.to_string())?;
             types.ids
         }
@@ -697,7 +705,8 @@ impl<'a> DependencyWork<'a> {
         self.hir.decode().map(|hir| {
             let signatures = self.signature_bytes.map(|bytes| {
                 let mut types = Decoder::with_ids(bytes?, hir.names.ids.clone());
-                DecodedSignatureRows::decode(&mut types).map_err(|error| error.to_string())
+                DecodedSignatureRows::decode(&mut types)
+                    .map_err(|error| located(&error, &types, "signature"))
             });
             DecodedDependency { hir, signatures }
         })

@@ -24,7 +24,7 @@ fn labels() -> () {
 
 fn params(f@0: i32) -> () {
     let c@3 = |x@1: i32, x@2: i32| x@2;
-    let d@4 = || __coroutine_new(async || {
+    let d@4 = || __coroutine_new(async /* closure */ || {
         1
     });
 }

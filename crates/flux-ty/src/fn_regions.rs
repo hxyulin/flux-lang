@@ -44,6 +44,9 @@ struct Builder<'a> {
     captures: Vec<(TypeRef, Ty)>,
     projections: Vec<(crate::AliasTy, Vec<FnRegion>)>,
     inputs: Vec<FnRegion>,
+    /// The lifetimes written or elided in each parameter, each once per
+    /// parameter: an elided output lifetime is the only one, if known.
+    elision: Vec<Option<FnRegion>>,
     nested_constraints: Vec<FnRegion>,
     nested: &'a mut NestedDescriptions,
     output: bool,
@@ -88,14 +91,6 @@ fn describe_with_nested(
     errors: &mut Vec<(TextRange, String)>,
     nested: &mut NestedDescriptions,
 ) -> Description {
-    for (i, name) in names.iter().enumerate() {
-        if names[..i].contains(name) {
-            errors.push((
-                TextRange::default(),
-                "lifetime name is already in use".into(),
-            ));
-        }
-    }
     let mut cx = Builder {
         items,
         scope,
@@ -105,6 +100,7 @@ fn describe_with_nested(
         captures: Vec::new(),
         projections: Vec::new(),
         inputs: Vec::new(),
+        elision: Vec::new(),
         nested_constraints: Vec::new(),
         nested,
         output: false,
@@ -116,7 +112,9 @@ fn describe_with_nested(
     let mut rows = Vec::new();
     for (written, &ty) in params.iter().zip(signature.params()) {
         let candidates = cx.elision_regions(written, ty);
+        let first = cx.bound;
         let row = cx.walk(written, ty);
+        cx.elision_candidates(written, first);
         for &region in &candidates {
             if !matches!(region, FnRegion::Type(_) | FnRegion::Projection(_))
                 && !cx.inputs.contains(&region)
@@ -166,8 +164,15 @@ fn describe_with_nested(
             )
         })
     }) {
+        // Only a named binder lifetime can be missing from the inputs.
+        let mut written = Vec::new();
+        crate::regions::lifetimes_in(ret, &mut written);
+        let range = written
+            .iter()
+            .find(|l| names.contains(&l.name))
+            .map(|l| l.range);
         cx.errors.push((
-            TextRange::default(),
+            range.unwrap_or_default(),
             "return lifetime is not constrained by the function inputs".into(),
         ));
     }
@@ -235,8 +240,8 @@ impl Builder<'_> {
             return FnRegion::Static;
         }
         if self.output {
-            if let [region] = &*self.inputs {
-                return *region;
+            if let [Some(region)] = *self.elision {
+                return region;
             }
             self.errors.push((at, "missing lifetime specifier".into()));
             // The error prevents admission; this placeholder is never a proof.
@@ -299,7 +304,10 @@ impl Builder<'_> {
         }
         let mut resolved = Vec::new();
         arguments(alias_ty, ty, &mut resolved);
-        let resolved_args: Vec<_> = resolved.iter().map(|arg| arg.unwrap_or(Ty::ERROR)).collect();
+        let resolved_args: Vec<_> = resolved
+            .iter()
+            .map(|arg| arg.unwrap_or(Ty::ERROR))
+            .collect();
         let mut types = Vec::new();
         for i in 0..def.generics.params.len() {
             let Some(arg) = resolved.get(i).copied().flatten() else {
@@ -498,6 +506,34 @@ impl Builder<'_> {
         Some(out)
     }
 
+    /// Add the candidates of the parameter just walked, whose own bound
+    /// lifetimes start at `first`.
+    fn elision_candidates(&mut self, written: &TypeRef, first: u32) {
+        let elided = |bound: &u32| self.names.iter().all(|(_, named)| *named != Some(*bound));
+        let mut own: Vec<_> = (first..self.bound)
+            .filter(elided)
+            .map(|bound| Some(FnRegion::Bound(bound)))
+            .collect();
+        let mut named = Vec::new();
+        crate::regions::written_lifetimes(written, false, &mut named);
+        for lifetime in named.into_iter().filter(|l| !l.is_anonymous()) {
+            let region = if lifetime.is_static() {
+                Some(FnRegion::Static)
+            } else if let Some((_, bound)) =
+                self.names.iter().find(|(name, _)| *name == lifetime.name)
+            {
+                bound.map(FnRegion::Bound)
+            } else {
+                let free = self.free.iter().position(|l| l.name == lifetime.name);
+                free.map(|i| FnRegion::Free(i as u32))
+            };
+            if !own.contains(&region) {
+                own.push(region);
+            }
+        }
+        self.elision.extend(own);
+    }
+
     fn elision_regions(&mut self, written: &TypeRef, ty: Ty) -> Vec<FnRegion> {
         let mut errors = Vec::new();
         let mut view = Builder {
@@ -509,6 +545,7 @@ impl Builder<'_> {
             captures: self.captures.clone(),
             projections: self.projections.clone(),
             inputs: self.inputs.clone(),
+            elision: self.elision.clone(),
             nested_constraints: Vec::new(),
             nested: self.nested,
             output: self.output,
@@ -566,13 +603,20 @@ impl Builder<'_> {
                 row
             }
             (TypeRef::Dyn(d), TyKind::Dynamic(dynamic)) => {
+                use crate::regions::Region;
+                let default = match d.lifetime {
+                    None if !self.elision_only => {
+                        crate::regions::object_default_lifetime(self.items, dynamic.trait_)
+                    }
+                    _ => Ok(None),
+                };
                 let region = match d.lifetime {
                     Some(l) => Some(self.lifetime(Some(l), l.range)),
                     None if self.elision_only => None,
-                    None if crate::regions::object_has_static_self(self.items, dynamic.trait_) => {
-                        Some(FnRegion::Static)
-                    }
-                    None => Some(enclosing.unwrap_or(FnRegion::Static)),
+                    None => Some(match default {
+                        Ok(Some(Region::Static)) => FnRegion::Static,
+                        _ => enclosing.unwrap_or(FnRegion::Static),
+                    }),
                 };
                 let mut row: Vec<_> = region.into_iter().collect();
                 if crate::fn_trait_kind(self.items, dynamic.trait_).is_some() {
@@ -608,7 +652,7 @@ impl Builder<'_> {
                             ty.has_params() || crate::regions::slots(self.items, ty) != 0
                         })
                     {
-                        self.errors.push((TextRange::default(),
+                        self.errors.push((d.range,
                             "callable trait object argument regions inside function pointers are not supported yet".into()));
                     }
                     return row;
@@ -625,10 +669,17 @@ impl Builder<'_> {
                             let written = args.and_then(|args| args.lifetimes.get(index)).copied();
                             row.push(self.lifetime(written, bound.range));
                         }
+                        match default {
+                            Ok(Some(Region::Param(i))) => row[0] = row[1 + i as usize],
+                            Err(()) => self
+                                .errors
+                                .push((d.range, "ambiguous object lifetime bound".into())),
+                            Ok(_) => {}
+                        }
                     }
                     for (index, &ty) in dynamic.args.iter().enumerate() {
                         let written = args.and_then(|args| args.types.get(index));
-                        row.extend(self.object_argument(written, ty));
+                        row.extend(self.object_argument(written, ty, bound.range));
                     }
                     for (&name, &ty) in dynamic.assoc_names.iter().zip(dynamic.assoc_tys) {
                         let written = args
@@ -636,7 +687,7 @@ impl Builder<'_> {
                                 args.bindings.iter().find(|binding| binding.name == name)
                             })
                             .map(|binding| &binding.ty);
-                        row.extend(self.object_argument(written, ty));
+                        row.extend(self.object_argument(written, ty, bound.range));
                     }
                 }
                 row
@@ -688,8 +739,7 @@ impl Builder<'_> {
                         i,
                         &row[..root],
                         &types,
-                    )
-                    {
+                    ) {
                         regions
                     } else {
                         if crate::regions::slots(self.items, arg) != 0 {
@@ -757,7 +807,12 @@ impl Builder<'_> {
         }
     }
 
-    fn object_argument(&mut self, written: Option<&TypeRef>, ty: Ty) -> Vec<FnRegion> {
+    fn object_argument(
+        &mut self,
+        written: Option<&TypeRef>,
+        ty: Ty,
+        at: TextRange,
+    ) -> Vec<FnRegion> {
         if let Some(written) = written {
             return self.walk(written, ty);
         }
@@ -766,7 +821,7 @@ impl Builder<'_> {
             || ty.has_infer()
             || crate::regions::slots(self.items, ty) != 0
         {
-            self.errors.push((TextRange::default(),
+            self.errors.push((at,
                 "inherited trait object argument regions inside function pointers are not supported yet".into()));
         }
         Vec::new()
@@ -781,7 +836,7 @@ pub fn variances(
     sigs: &crate::Signatures,
     sig: crate::FnSigTy,
 ) -> Option<(Vec<crate::regions::Variance>, Vec<crate::regions::Variance>)> {
-    use crate::regions::Variance as V;
+    use crate::regions::{PartVariances, SlotPart, Variance as V, slot_parts};
     struct Walk<'a> {
         items: &'a ItemTree,
         sigs: &'a crate::Signatures,
@@ -837,75 +892,26 @@ pub fn variances(
                 *at += 1;
                 return Some(());
             }
-            match ty.kind() {
-                TyKind::Ref(m, inner) => {
-                    self.slot(row, at, variance)?;
-                    self.go(
-                        inner,
-                        row,
-                        at,
-                        variance.xform(if m == crate::Mutability::Mut {
-                            V::Invariant
-                        } else {
-                            V::Covariant
-                        }),
-                    )?;
-                }
-                TyKind::RawPtr(m, inner) => self.go(
-                    inner,
-                    row,
-                    at,
-                    variance.xform(if m == crate::Mutability::Mut {
-                        V::Invariant
-                    } else {
-                        V::Covariant
-                    }),
-                )?,
-                TyKind::Array(inner, _) | TyKind::Slice(inner) => {
-                    self.go(inner, row, at, variance)?
-                }
-                TyKind::Tuple(types) => {
-                    for &ty in types {
-                        self.go(ty, row, at, variance)?;
-                    }
-                }
-                TyKind::FnPtr(sig) => {
-                    if let Some(regions) = sig.regions {
-                        let (free, types) = variances(self.items, self.sigs, sig)?;
-                        for inner in free {
-                            self.slot(row, at, variance.xform(inner))?;
-                        }
-                        for (&ty, inner) in regions.types.iter().zip(types) {
-                            self.go(ty, row, at, variance.xform(inner))?;
-                        }
-                    }
-                }
-                TyKind::Dynamic(object) => {
-                    self.slot(row, at, variance)?;
-                    for ty in crate::regions::object_region_types(self.items, object) {
-                        self.go(ty, row, at, variance.xform(V::Invariant))?;
-                    }
-                }
-                TyKind::Adt(adt, args) => {
-                    let lifetimes = self.items.structs[adt.strukt].generics.lifetimes.len();
-                    let table = self.sigs.regions.structs.get(adt.strukt);
-                    let of = |i| {
-                        table
-                            .and_then(|t| t.variances.get(i))
-                            .copied()
-                            .unwrap_or(V::Invariant)
-                    };
-                    for i in 0..lifetimes {
-                        self.slot(row, at, variance.xform(of(i)))?;
-                    }
-                    for (i, &ty) in args.iter().enumerate() {
-                        self.go(ty, row, at, variance.xform(of(lifetimes + i)))?;
-                    }
-                }
-                _ if crate::regions::slots(self.items, ty) != 0 => return None,
-                _ => {}
+            if matches!(
+                ty.kind(),
+                TyKind::Alias(_) | TyKind::Opaque(_) | TyKind::Closure(..) | TyKind::FnDef(_)
+            ) {
+                return (crate::regions::slots(self.items, ty) == 0).then_some(());
             }
-            Some(())
+            let mut inner = PartVariances::of(self.items, self.sigs, ty)?;
+            let mut result = Some(());
+            slot_parts(self.items, ty, |part| {
+                if result.is_none() {
+                    return;
+                }
+                result = match part {
+                    SlotPart::Own(own) => {
+                        (0..own).try_for_each(|_| self.slot(row, at, variance.xform(inner.next())))
+                    }
+                    SlotPart::Type(ty) => self.go(ty, row, at, variance.xform(inner.next())),
+                };
+            });
+            result
         }
     }
     let r = sig.regions?;

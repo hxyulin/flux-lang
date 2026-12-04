@@ -161,10 +161,12 @@ fn main(){
     assert!(!std::thread::panicking());
     std::panic::set_hook(Box::new(|_|{}));
     resource_checks::run();
+    library_checks::run();
     println!("owned payloads, resume, hooks, cleanup and poisoning passed");
 }
 "#,
-    include_str!("fixtures/unwind_resources.rs.txt")
+    include_str!("fixtures/unwind_resources.rs.txt"),
+    include_str!("fixtures/unwind_library.rs.txt")
 );
 
 #[test]

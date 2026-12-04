@@ -322,7 +322,10 @@ fn stored_item_keeps_its_early_lifetimes() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&rustc.stderr);
     assert!(!rustc.status.success(), "{stderr}");
-    assert!(stderr.contains("`first` does not live long enough"), "{stderr}");
+    assert!(
+        stderr.contains("`first` does not live long enough"),
+        "{stderr}"
+    );
 
     let (db, _, hir) = flux_hir::lower_text(&path, source);
     assert!(db.syntax_errors().is_empty(), "{:?}", db.syntax_errors());

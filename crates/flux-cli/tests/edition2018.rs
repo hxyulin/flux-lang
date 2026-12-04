@@ -462,7 +462,12 @@ impl OnlyUnit for () {}
 fn take<T: OnlyUnit>(_: T) {}
 fn main() { take(panic!()); }
 "#;
-    for edition in [Edition::E2015, Edition::E2018, Edition::E2021, Edition::E2024] {
+    for edition in [
+        Edition::E2015,
+        Edition::E2018,
+        Edition::E2021,
+        Edition::E2024,
+    ] {
         case.check(infallible, edition, true);
         case.check(unit_only, edition, false);
         #[cfg(any(

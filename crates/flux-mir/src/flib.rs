@@ -12,10 +12,14 @@ mod chunks;
 mod closures;
 #[path = "flib_integers.rs"]
 mod integers;
+#[path = "flib_suite.rs"]
+mod suite;
 #[path = "flib_values.rs"]
 mod values;
 pub(crate) use chunks::MIN_INDEXED_FUNCTIONS;
 pub use chunks::{DeferredFunctionSource, DeferredFunctions};
+pub(crate) use suite::BuiltinPrefix;
+pub use suite::StagedFunctions;
 pub(crate) use values::DeferredValues;
 
 impl FlibItem for LocalDecl {
@@ -1134,7 +1138,10 @@ impl Decode for Value {
                     len: Decode::decode(d)?,
                 }),
                 14 => Ok(Self::Uninit(Decode::decode(d)?)),
-                16 => Ok(Self::ByteFill { ty: Decode::decode(d)?, byte: Decode::decode(d)? }),
+                16 => Ok(Self::ByteFill {
+                    ty: Decode::decode(d)?,
+                    byte: Decode::decode(d)?,
+                }),
                 17 => Ok(Self::UnionBytes(Vec::<u8>::decode(d)?.into())),
                 _ => Err(Error::new("invalid MIR metadata tag")),
             }?;
@@ -1558,9 +1565,7 @@ impl FileMir {
         indexed: bool,
         crate_context: Option<(&flux_hir::ItemTree, &Signatures)>,
     ) -> Result<(), Error> {
-        if !self.diagnostics.is_empty() || !self.bugs.is_empty() {
-            return Err(Error::new("cannot serialize erroneous MIR"));
-        }
+        self.check_encodable()?;
         let bodies: Vec<_> = self
             .bodies
             .iter()
@@ -1586,6 +1591,23 @@ impl FileMir {
                 body.encode(e)?;
             }
         }
+        self.encode_after_functions(e, index_values, crate_context)
+    }
+
+    fn check_encodable(&self) -> Result<(), Error> {
+        if !self.diagnostics.is_empty() || !self.bugs.is_empty() {
+            return Err(Error::new("cannot serialize erroneous MIR"));
+        }
+        Ok(())
+    }
+
+    /// Stores closures, constants, values and discriminants.
+    fn encode_after_functions(
+        &self,
+        e: &mut Encoder,
+        index_values: bool,
+        crate_context: Option<(&flux_hir::ItemTree, &Signatures)>,
+    ) -> Result<(), Error> {
         let mut closures: Vec<_> = self
             .closures
             .iter()
@@ -1751,6 +1773,20 @@ impl FileMir {
                 self.bodies.insert(id, body);
             }
         }
+        self.decode_after_functions(d, items, sigs, workers, source, &mut validated_types)
+    }
+
+    /// Reads what [`Self::encode_after_functions`] stored.
+    fn decode_after_functions(
+        &mut self,
+        d: &mut Decoder<'_>,
+        items: &flux_hir::ItemTree,
+        sigs: &Signatures,
+        workers: usize,
+        source: Option<DeferredFunctionSource<'_>>,
+        validated_types: &mut rustc_hash::FxHashSet<(Ty, u32)>,
+    ) -> Result<(), Error> {
+        let check_types = !d.mir_typing_staged();
         let prefix = u32::decode(d)?;
         if prefix == closures::HEADER {
             closures::decode(self, d, items, sigs, workers)?;
@@ -1759,7 +1795,7 @@ impl FileMir {
             if n > flux_hir::flib::MAX_RECORD_LENGTH || n > d.remaining() {
                 return Err(Error::new("metadata allocation limit exceeded"));
             }
-            self.decode_serial_closures(d, items, sigs, n, workers, &mut validated_types)?;
+            self.decode_serial_closures(d, items, sigs, n, workers, validated_types)?;
         }
         let consts = decode_map::<flux_hir::Const, Body>(d)?;
         for (id, body) in consts.into_entries() {
@@ -1775,7 +1811,7 @@ impl FileMir {
                 sigs,
                 flux_ty::ClosureOwner::Const(id),
                 check_types,
-                &mut validated_types,
+                validated_types,
             )?;
             if self.consts.get(id).is_some() {
                 return Err(Error::new("duplicate imported constant body"));

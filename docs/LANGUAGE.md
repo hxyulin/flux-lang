@@ -167,7 +167,7 @@ reported as "not supported yet":
   (`id::<u8>`, `Pair::<i32>::new`, `x.m::<u8>()`), method calls,
   borrows (`&x`, `&mut x`), raw pointers to places (`&raw const x`,
   `&raw mut s.f`, which make no reference, so they may point to a
-  `static mut` outside `unsafe`, as `core::ptr::{addr_of, addr_of_mut}`
+  whole `static mut` outside `unsafe`, as `core::ptr::{addr_of, addr_of_mut}`
   do), dereferences (`*r`), blocks (including `unsafe`, and inline
   constants, `const { .. }`, checked as constants are, without the
   locals around them, and which a repeat expression may repeat whatever
@@ -450,6 +450,8 @@ uses Cargo/rustc for host preparation and passes supplied source-graph inputs.
 `SourceDb::set_crate_env` provides isolated per-crate `env!`/`option_env!` values,
 including separate OUT_DIR paths; an explicit empty environment hides process
 values. Standalone compilations without that input retain process lookup.
+Package builds also read the caller's variables through `SourceDb::inherit_env`,
+except names that Cargo sets itself.
 
 Values are dropped as in rustc: a binding at the end of its block, in
 reverse order of declaration, then the function's parameters; a
@@ -546,11 +548,10 @@ zero gives the complete prefix and an empty suffix),
 `into_remainder`), `rchunks`, `rchunks_exact` (iterators from both
 ends), `copy_within` (with any range, `core::ops::RangeBounds`), `binary_search`
 (`_by`, `_by_key`, rustc's algorithm, so it finds the same one of equal
-elements), `is_sorted`, and `sort`, `sort_by`, `sort_by_key` (in
-rustc's `alloc`, which flux has none of) and their `sort_unstable`
-forms: one stable merge sort that allocates nothing, so equal elements
-keep their order, as rustc's unstable sort keeps them only up to 20
-elements (it may order them differently beyond). Slices are
+elements), `is_sorted`, and the `sort_unstable` forms, an in-place
+quicksort that sorts up to 20 elements by insertion as rustc does, and
+may order equal elements differently beyond. `sort`, `sort_by` and
+`sort_by_key` are in `alloc`: a stable merge sort through a buffer. Slices are
 `PartialEq`, `Eq`, `PartialOrd` and `Ord`, comparing elements in turn
 (`a[..2] == b[..2]`, `s < t`). The slice and array iterators are `ExactSizeIterator`s (see
 `core::iter` below). Slices'' methods are found on arrays, and references to them,
@@ -701,11 +702,12 @@ and `b`.
 Generic associated types keep their own lifetime, type and const arguments
 separate from their trait's arguments. A selected impl substitutes its header
 parameters before the family's parameters. Declaration and impl bounds, required
-`Self: 'a` bounds, output lifetime bounds and represented associated output
-equalities are checked. Lending methods can return shared or mutable references;
-the borrow checker preserves independent owner-data and receiver lifetimes through
-iterator items and nested associated families. Family-local type parameters retain
-their implicit `Sized` bound unless declared `?Sized`.
+`Self: 'a`, `T: 'a` and `'b: 'a` bounds, output lifetime bounds and represented
+associated output equalities are checked. Lending methods can return shared or
+mutable references; the borrow checker preserves independent owner-data and
+receiver lifetimes through iterator items and nested associated families.
+Family-local type parameters retain their implicit `Sized` bound unless declared
+`?Sized`.
 
 Associated equality bindings can supply family-local type and const arguments,
 such as `ArraySize<ArrayType<T> = [T; N]>`. Owner arguments and family arguments
@@ -1136,15 +1138,15 @@ Other atomic APIs, 128-bit atomics, const get_mut/into_inner and compiler_fence
 remain unsupported. The target advertises atomic cfgs for 8, 16, 32, 64 and pointer
 widths, not 128.
 `std::sync::Once` supports `new`, `is_completed`, `call_once` and
-`call_once_force`. It shares OnceLock's spin-waiting initialization and
-reentrant-deadlock behavior. Poisoning and force recovery are checked with the
+`call_once_force`. Like OnceLock, it blocks callers during initialization and
+deadlocks when it is reentered. Poisoning and force recovery are checked with the
 actual implementation under a host unwinding runtime; Flux panics still abort.
 `std::thread::current().id()` returns a stable, process-unique `ThreadId`,
 including for externally created threads. IDs are not reused after thread exit.
 The current thread handle supports cloning and identity queries, not parking.
 `std::sync::OnceLock<T>` supports sized payloads with `new`, `Default`,
 `get`, `get_or_init` and destruction. `get` does not wait during initialization;
-`get_or_init` spins until one initializer publishes its payload with
+`get_or_init` blocks until one initializer publishes its payload with
 release/acquire ordering. Reentrant initialization deadlocks. Flux panics
 abort; a reset guard permits retry when testing the implementation under
 host unwinding. Empty cells support static construction. `Vec<T>` and
@@ -1158,8 +1160,9 @@ const-evaluated. Calling a closure during const evaluation remains rejected.
 `Mutex` and `RwLock` provide locking guards and `get_mut` for supported
 possibly unsized payloads, including slices and str. Const construction,
 `into_inner` and Default retain their sized payload requirements. The locks
-also provide poison queries and clearing, PoisonError and LockResult. Locks spin with
-acquire/release atomics; fairness and recursive locking are not provided.
+also provide poison queries and clearing, PoisonError and LockResult. Waiters spin
+briefly, then sleep in the kernel (`__ulock_wait` on macOS, futexes on Linux);
+fairness and recursive locking are not provided.
 Guard destruction releases locks. Poisoning follows the abort-only runtime;
 the library implementations also have host-unwinding tests. Scoped thread
 creation is described below.
@@ -1321,9 +1324,9 @@ supports const `new`, bound-free `Default`, `is_empty`, heterogeneous
 `first_key_value`, ordered `iter`/`keys`/`values`, borrowed and owned iteration,
 entry insertion/mutation, `FromIterator`, equality, Debug, and `Clone` for
 cloneable keys/values without an `Ord` bound. Replacement
-retains the original key. Storage uses a safe AVL tree with indices into a
-vector; lookup, insertion and removal follow logarithmic tree paths. Removed
-slots are reused. Range and allocator APIs, remaining entry conveniences,
+retains the original key; maps built from iterators keep the last of equal
+keys, as std's do. Storage is an AVL tree with indices into a vector; lookup,
+insertion and removal follow logarithmic tree paths. Removed slots are reused. Range and allocator APIs, remaining entry conveniences,
 and `String::drain` remain unsupported. Collecting an owning iterator does not
 reuse its source allocation as rustc sometimes does, so capacities can differ in those
 cases; a panic inside `alloc` that rustc reports at its own
@@ -2058,11 +2061,9 @@ synchronization follow the bounded APIs described above.
 
 ## Not supported yet
 
-- Contextual keywords: `auto trait`, `default fn`, `safe` items in
-  `extern` blocks. The parser sees only token kinds, so these need the
-  lexer to mark candidate identifiers first, as it does for `union` and
-  `dyn` (`&raw const` needs none: only there may `const` or `mut` follow
-  an identifier).
+- `auto trait` and specialization (`default fn`).
+- Items, types, patterns or expressions nested more than about 2,000 levels
+  deep.
 - Negative impls (`impl !Send for T`), `yield` and `gen`
   blocks, `try` blocks.
 - Cargo single-file package execution. The source parser preserves shebang

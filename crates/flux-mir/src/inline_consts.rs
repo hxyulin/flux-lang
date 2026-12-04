@@ -62,7 +62,9 @@ pub(crate) fn closed(body: &Body, parameters: usize) -> bool {
         return false;
     }
     let operand_open = |operand: &Operand| match operand {
-        Operand::Const(crate::Constant::TyConst { value, .. }) => !valid_argument(*value, parameters),
+        Operand::Const(crate::Constant::TyConst { value, .. }) => {
+            !valid_argument(*value, parameters)
+        }
         Operand::Const(
             crate::Constant::Item { args, .. }
             | crate::Constant::ItemRef { args, .. }
@@ -73,7 +75,9 @@ pub(crate) fn closed(body: &Body, parameters: usize) -> bool {
     };
     for data in body.blocks.values() {
         if let TerminatorKind::Call { generic_args, .. } = &data.terminator.kind
-            && generic_args.iter().any(|&arg| !valid_argument(arg, parameters))
+            && generic_args
+                .iter()
+                .any(|&arg| !valid_argument(arg, parameters))
         {
             return false;
         }

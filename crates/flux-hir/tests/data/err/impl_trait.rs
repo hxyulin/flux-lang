@@ -42,6 +42,13 @@ fn nested() -> impl Iterator<Item = impl Copy> {
     0..1
 }
 
+macro_rules! where_clause {
+    ($name:ident, $t:ident) => {
+        fn $name<$t>(x: $t) where $t: PartialEq<impl Copy> {}
+    };
+}
+where_clause!(in_where_clause, T);
+
 fn use_in_argument(x: impl Copy + use<>) {}
 
 fn no_trait() -> impl 'static {}

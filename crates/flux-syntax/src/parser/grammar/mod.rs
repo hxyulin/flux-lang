@@ -18,7 +18,7 @@ mod paths;
 mod patterns;
 mod types;
 
-use super::{CompletedMarker, Fragment, Marker, Parser, TokenSet};
+use super::{CompletedMarker, Fragment, Marker, Parser, TokenFlags, TokenSet};
 use crate::SyntaxKind::{self, *};
 use crate::T;
 

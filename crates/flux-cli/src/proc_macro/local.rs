@@ -32,7 +32,7 @@ pub fn build_host(
         .map_err(|e| format!("cannot create procedural macro host directory: {e}"))?;
     let output = output.canonicalize().map_err(|e| e.to_string())?;
     let source = source.canonicalize().map_err(|e| e.to_string())?;
-    let edition = match edition {
+    let edition_name = match edition {
         Edition::E2015 => "2015",
         Edition::E2018 => "2018",
         Edition::E2021 => "2021",
@@ -41,7 +41,7 @@ pub fn build_host(
 
     // Let rustc enforce proc-macro crate/export rules before transforming the crate
     // into a host executable. Ordinary executable compilation cannot enforce them.
-    let mut validate = rustc(edition, dependencies, search_paths);
+    let mut validate = rustc(edition_name, dependencies, search_paths);
     validate
         .current_dir(manifest_dir)
         .env("CARGO_MANIFEST_DIR", manifest_dir);
@@ -60,7 +60,7 @@ pub fn build_host(
         ])
         .arg(output.join("validated.rmeta"));
     run(&mut validate, "validate procedural macro crate")?;
-    let prepared = prepare_source(&source, &output)?;
+    let prepared = prepare_source(&source, edition, &output)?;
     let exports = prepared.exports;
     let transformed = prepared.text;
     let api = output.join("libflux_proc_macro.rlib");
@@ -119,7 +119,7 @@ fn main() {{
     let runner_path = prepared.path;
     std::fs::write(&runner_path, runner).map_err(|e| e.to_string())?;
     let executable = output.join("host");
-    let mut compile = rustc(edition, dependencies, search_paths);
+    let mut compile = rustc(edition_name, dependencies, search_paths);
     compile
         .current_dir(manifest_dir)
         .env("CARGO_MANIFEST_DIR", manifest_dir);
@@ -182,18 +182,23 @@ pub struct PreparedSource {
 }
 
 /// Prepares an output-owned source mirror so rustc retains source-relative loading.
-pub fn prepare_source(source: &Path, output: &Path) -> Result<PreparedSource, String> {
-    prepare_source_with_cfg(source, output, &host_cfg()?)
+pub fn prepare_source(
+    source: &Path,
+    edition: Edition,
+    output: &Path,
+) -> Result<PreparedSource, String> {
+    prepare_source_with_cfg(source, edition, output, &host_cfg()?)
 }
 
 fn prepare_source_with_cfg(
     source: &Path,
+    edition: Edition,
     output: &Path,
     cfg: &HashSet<String>,
 ) -> Result<PreparedSource, String> {
     let text = std::fs::read_to_string(source)
         .map_err(|e| format!("cannot read procedural macro source: {e}"))?;
-    let (text, exports) = transform(&text, cfg)?;
+    let (text, exports) = transform(&text, edition, cfg)?;
     let mirror = output.join("sources");
     let parent = source
         .parent()
@@ -367,8 +372,12 @@ fn expand_attribute(
     Ok(())
 }
 
-fn transform(text: &str, cfg: &HashSet<String>) -> Result<(String, Vec<Export>), String> {
-    let parse = flux_syntax::parse_source_file(text);
+fn transform(
+    text: &str,
+    edition: Edition,
+    cfg: &HashSet<String>,
+) -> Result<(String, Vec<Export>), String> {
+    let parse = flux_syntax::parse_source_text_with_edition(text.into(), edition);
     if !parse.errors().is_empty() {
         return Err("procedural macro source uses syntax not supported yet".into());
     }

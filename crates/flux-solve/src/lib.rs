@@ -29,8 +29,8 @@ use flux_hir::{Generics, ItemTree, Owner, Struct, StructId, TypeRef};
 use flux_intern::{Symbol, kw, sym};
 use flux_ty_ir::{
     ClosureArgs, ClosureKind, ConstInstance, DynTy, FnPtrRegions, FnRegion, FnSig, FnSigTy,
-    Instance, Mutability, OpaqueSig, Predicate, Signatures, Ty, TyKind, fn_trait_kind, impl_index,
-    max_param, mentions_param, metadata, params_of, regions, ty,
+    Instance, Mutability, OpaqueSig, Predicate, Signatures, Ty, TyKind, constrains_param,
+    fn_trait_kind, impl_index, max_param, metadata, params_of, regions, ty,
 };
 
 /// Which generic parameters of an item in `owner` with its own
@@ -155,7 +155,7 @@ pub fn pin_pointer(items: &ItemTree, ty: Ty) -> Option<Ty> {
     let TyKind::Adt(adt, args) = ty.kind() else {
         return None;
     };
-    if !is_lang_struct(items, adt.strukt, "pin") {
+    if !is_lang(items, adt.strukt, sym::pin) {
         return None;
     }
     args.first().copied()
@@ -187,11 +187,11 @@ pub fn receiver_wrap(items: &ItemTree, ty: Ty) -> Option<(ReceiverWrap, Ty)> {
         TyKind::Ref(m, pointee) => Some((ReceiverWrap::Ref(m), pointee)),
         _ if let Some(pointee) = box_pointee(ty) => Some((ReceiverWrap::Box, pointee)),
         TyKind::Adt(adt, args) if args.len() == 1 => {
-            let wrap = if is_lang_struct(items, adt.strukt, "arc") {
+            let wrap = if is_lang(items, adt.strukt, sym::arc) {
                 ReceiverWrap::Arc
-            } else if is_lang_struct(items, adt.strukt, "rc") {
+            } else if is_lang(items, adt.strukt, sym::rc) {
                 ReceiverWrap::Rc
-            } else if is_lang_struct(items, adt.strukt, "pin") {
+            } else if is_lang(items, adt.strukt, sym::pin) {
                 ReceiverWrap::Pin
             } else {
                 return None;
@@ -232,5 +232,9 @@ pub fn strip_receiver(items: &ItemTree, ty: Ty, shape: &[ReceiverWrap]) -> Optio
 
 /// Whether `strukt` is `core`'s struct with `#[lang = "{lang}"]`.
 pub fn is_lang_struct(items: &ItemTree, strukt: StructId, lang: &str) -> bool {
-    items.lang_enums.get(&Symbol::intern(lang)) == Some(&strukt)
+    is_lang(items, strukt, Symbol::intern(lang))
+}
+
+pub(crate) fn is_lang(items: &ItemTree, strukt: StructId, lang: Symbol) -> bool {
+    items.lang_enums.get(&lang) == Some(&strukt)
 }

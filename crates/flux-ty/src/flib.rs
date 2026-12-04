@@ -1,7 +1,7 @@
 //! Checked dependency signatures and ownership for source-only type checking.
 
 use flux_hir::flib::{CrateIndices, Error};
-use flux_hir::{ConstId, CrateId, FunctionId, ItemCounts, ItemTree};
+use flux_hir::{ConstId, CrateId, FunctionId, ItemCounts, ItemTree, ModuleId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{ArrayLens, Diagnostic, Signatures};
@@ -71,10 +71,38 @@ impl LoadedTypes {
         loaded: &[(CrateId, [u8; 32])],
         builtins: bool,
     ) -> Result<Self, Error> {
-        let indices: Vec<_> = loaded
-            .iter()
-            .map(|&(id, _)| CrateIndices::collect(items, id))
-            .collect();
+        // One pass over the tables that `checked` reads; the other indices,
+        // such as a crate's files, take longer to find and stay empty.
+        let mut indices = vec![CrateIndices::default(); loaded.len()];
+        let position = |module: ModuleId| {
+            let krate = items.modules[module].krate;
+            loaded.iter().position(|&(id, _)| id == krate)
+        };
+        for (id, function) in items.functions.iter() {
+            if let Some(at) = position(function.loc.module) {
+                indices[at].functions.push(id.into_raw());
+            }
+        }
+        for (id, konst) in items.consts.iter() {
+            if let Some(at) = position(konst.loc.module) {
+                indices[at].consts.push(id.into_raw());
+            }
+        }
+        for (id, strukt) in items.structs.iter() {
+            if let Some(at) = position(strukt.loc.module) {
+                indices[at].structs.push(id.into_raw());
+            }
+        }
+        for (id, trait_) in items.traits.iter() {
+            if let Some(at) = position(trait_.loc.module) {
+                indices[at].traits.push(id.into_raw());
+            }
+        }
+        for (id, imp) in items.impls.iter() {
+            if let Some(at) = position(imp.module) {
+                indices[at].impls.push(id.into_raw());
+            }
+        }
         let loaded: Vec<_> = loaded
             .iter()
             .zip(&indices)

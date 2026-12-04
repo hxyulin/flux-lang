@@ -10,3 +10,6 @@ fn r#match() {
     let f = 1.max(2) + 1.0.max(2.0) as i32;
     let unicode = "héllo";
 }
+
+// A name that touches a string is its suffix, not an unknown prefix.
+m!("a"x"b" "c"x# r#"d"#);

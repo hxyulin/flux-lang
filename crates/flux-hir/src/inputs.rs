@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Actual file contents and environment values consumed by macro expansion.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,9 +22,17 @@ pub(crate) struct InputTrace {
     observations: AtomicU64,
     macro_invocations: AtomicU32,
     macro_needs_expansion: AtomicBool,
+    inherited_environment: Arc<BTreeMap<String, String>>,
 }
 
 impl InputTrace {
+    pub(crate) fn inheriting(environment: Arc<BTreeMap<String, String>>) -> Self {
+        Self {
+            inherited_environment: environment,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn from_inputs(inputs: TrackedInputs) -> Self {
         // An archive preserves the outputs, but cannot certify the host's report.
         let needs_expansion = !inputs.macro_outputs.is_empty();
@@ -34,6 +42,7 @@ impl InputTrace {
             observations: AtomicU64::default(),
             macro_invocations: AtomicU32::new(macro_invocations),
             macro_needs_expansion: AtomicBool::new(needs_expansion),
+            inherited_environment: Arc::default(),
         }
     }
 }
@@ -47,11 +56,23 @@ impl Clone for InputTrace {
             macro_needs_expansion: AtomicBool::new(
                 self.macro_needs_expansion.load(Ordering::Relaxed),
             ),
+            inherited_environment: self.inherited_environment.clone(),
         }
     }
 }
 
 impl crate::CrateData {
+    pub(crate) fn environment_variable(&self, name: &str) -> Result<String, std::env::VarError> {
+        let Some(environment) = &self.environment else {
+            return std::env::var(name);
+        };
+        environment
+            .get(name)
+            .or_else(|| self.input_trace.inherited_environment.get(name))
+            .cloned()
+            .ok_or(std::env::VarError::NotPresent)
+    }
+
     /// Counts external read and host expansion attempts, including repeats.
     /// Compare within one compilation before and after a lowering phase.
     pub fn observation_count(&self) -> u64 {

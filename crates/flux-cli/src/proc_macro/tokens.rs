@@ -102,7 +102,13 @@ impl<'a> Codec<'a> {
                 self.contexts.push(context);
                 id
             });
-        let row = [self.file, anchor as u32, start, end, self.wire_context(ctxt)?];
+        let row = [
+            self.file,
+            anchor as u32,
+            start,
+            end,
+            self.wire_context(ctxt)?,
+        ];
         if let Some(&id) = self.span_ids.get(&row) {
             return Ok(id);
         }

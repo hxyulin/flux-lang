@@ -1,0 +1,198 @@
+SOURCE_FILE@0..189
+  FN@0..57
+    FN_KW@0..2 "fn"
+    WHITESPACE@2..3 " "
+    NAME@3..15
+      IDENT@3..15 "alternatives"
+    PARAM_LIST@15..54
+      L_PAREN@15..16 "("
+      PARAM@16..43
+        OR_PAT@16..30
+          TUPLE_STRUCT_PAT@16..23
+            PATH@16..20
+              PATH_SEGMENT@16..20
+                NAME_REF@16..20
+                  IDENT@16..20 "Some"
+            L_PAREN@20..21 "("
+            IDENT_PAT@21..22
+              NAME@21..22
+                IDENT@21..22 "x"
+            R_PAREN@22..23 ")"
+          WHITESPACE@23..24 " "
+          PIPE@24..25 "|"
+          WHITESPACE@25..26 " "
+          IDENT_PAT@26..30
+            NAME@26..30
+              IDENT@26..30 "None"
+        COLON@30..31 ":"
+        WHITESPACE@31..32 " "
+        PATH_TYPE@32..43
+          PATH@32..43
+            PATH_SEGMENT@32..43
+              NAME_REF@32..38
+                IDENT@32..38 "Option"
+              GENERIC_ARG_LIST@38..43
+                L_ANGLE@38..39 "<"
+                TYPE_ARG@39..42
+                  PATH_TYPE@39..42
+                    PATH@39..42
+                      PATH_SEGMENT@39..42
+                        NAME_REF@39..42
+                          IDENT@39..42 "i32"
+                R_ANGLE@42..43 ">"
+      COMMA@43..44 ","
+      WHITESPACE@44..45 " "
+      PARAM@45..53
+        OR_PAT@45..48
+          PIPE@45..46 "|"
+          WHITESPACE@46..47 " "
+          IDENT_PAT@47..48
+            NAME@47..48
+              IDENT@47..48 "y"
+        COLON@48..49 ":"
+        WHITESPACE@49..50 " "
+        PATH_TYPE@50..53
+          PATH@50..53
+            PATH_SEGMENT@50..53
+              NAME_REF@50..53
+                IDENT@50..53 "i32"
+      R_PAREN@53..54 ")"
+    WHITESPACE@54..55 " "
+    BLOCK_EXPR@55..57
+      L_CURLY@55..56 "{"
+      R_CURLY@56..57 "}"
+  WHITESPACE@57..59 "\n\n"
+  FN@59..188
+    FN_KW@59..61 "fn"
+    WHITESPACE@61..62 " "
+    NAME@62..70
+      IDENT@62..70 "bindings"
+    PARAM_LIST@70..72
+      L_PAREN@70..71 "("
+      R_PAREN@71..72 ")"
+    WHITESPACE@72..73 " "
+    BLOCK_EXPR@73..188
+      L_CURLY@73..74 "{"
+      WHITESPACE@74..79 "\n    "
+      LET_STMT@79..102
+        LET_KW@79..82 "let"
+        WHITESPACE@82..83 " "
+        OR_PAT@83..97
+          TUPLE_STRUCT_PAT@83..90
+            PATH@83..87
+              PATH_SEGMENT@83..87
+                NAME_REF@83..87
+                  IDENT@83..87 "Some"
+            L_PAREN@87..88 "("
+            IDENT_PAT@88..89
+              NAME@88..89
+                IDENT@88..89 "v"
+            R_PAREN@89..90 ")"
+          WHITESPACE@90..91 " "
+          PIPE@91..92 "|"
+          WHITESPACE@92..93 " "
+          IDENT_PAT@93..97
+            NAME@93..97
+              IDENT@93..97 "None"
+        WHITESPACE@97..98 " "
+        EQ@98..99 "="
+        WHITESPACE@99..100 " "
+        PATH_EXPR@100..101
+          PATH@100..101
+            PATH_SEGMENT@100..101
+              NAME_REF@100..101
+                IDENT@100..101 "o"
+        SEMICOLON@101..102 ";"
+      WHITESPACE@102..107 "\n    "
+      LET_STMT@107..119
+        LET_KW@107..110 "let"
+        WHITESPACE@110..111 " "
+        OR_PAT@111..114
+          PIPE@111..112 "|"
+          WHITESPACE@112..113 " "
+          IDENT_PAT@113..114
+            NAME@113..114
+              IDENT@113..114 "v"
+        WHITESPACE@114..115 " "
+        EQ@115..116 "="
+        WHITESPACE@116..117 " "
+        PATH_EXPR@117..118
+          PATH@117..118
+            PATH_SEGMENT@117..118
+              NAME_REF@117..118
+                IDENT@117..118 "o"
+        SEMICOLON@118..119 ";"
+      WHITESPACE@119..124 "\n    "
+      LET_STMT@124..147
+        LET_KW@124..127 "let"
+        WHITESPACE@127..128 " "
+        RECORD_PAT@128..142
+          PATH@128..129
+            PATH_SEGMENT@128..129
+              NAME_REF@128..129
+                IDENT@128..129 "S"
+          WHITESPACE@129..130 " "
+          RECORD_PAT_FIELD_LIST@130..142
+            L_CURLY@130..131 "{"
+            WHITESPACE@131..132 " "
+            RECORD_PAT_FIELD@132..133
+              IDENT_PAT@132..133
+                NAME@132..133
+                  IDENT@132..133 "a"
+            COMMA@133..134 ","
+            WHITESPACE@134..135 " "
+            REST_PAT@135..137
+              DOT2@135..137 ".."
+            COMMA@137..138 ","
+            WHITESPACE@138..139 " "
+            RECORD_PAT_FIELD@139..140
+              IDENT_PAT@139..140
+                NAME@139..140
+                  IDENT@139..140 "b"
+            WHITESPACE@140..141 " "
+            R_CURLY@141..142 "}"
+        WHITESPACE@142..143 " "
+        EQ@143..144 "="
+        WHITESPACE@144..145 " "
+        PATH_EXPR@145..146
+          PATH@145..146
+            PATH_SEGMENT@145..146
+              NAME_REF@145..146
+                IDENT@145..146 "s"
+        SEMICOLON@146..147 ";"
+      WHITESPACE@147..152 "\n    "
+      MATCH_EXPR@152..186
+        MATCH_KW@152..157 "match"
+        WHITESPACE@157..158 " "
+        PATH_EXPR@158..159
+          PATH@158..159
+            PATH_SEGMENT@158..159
+              NAME_REF@158..159
+                IDENT@158..159 "x"
+        WHITESPACE@159..160 " "
+        MATCH_ARM_LIST@160..186
+          L_CURLY@160..161 "{"
+          WHITESPACE@161..170 "\n        "
+          MATCH_ARM@170..180
+            RANGE_PAT@170..174
+              DOT3@170..173 "..."
+              LITERAL_PAT@173..174
+                LITERAL@173..174
+                  INT_NUMBER@173..174 "9"
+            WHITESPACE@174..175 " "
+            FAT_ARROW@175..177 "=>"
+            WHITESPACE@177..178 " "
+            BLOCK_EXPR@178..180
+              L_CURLY@178..179 "{"
+              R_CURLY@179..180 "}"
+          WHITESPACE@180..185 "\n    "
+          R_CURLY@185..186 "}"
+      WHITESPACE@186..187 "\n"
+      R_CURLY@187..188 "}"
+  WHITESPACE@188..189 "\n"
+error 16..16: function parameters require top-level or-patterns in parentheses
+error 45..45: function parameters require top-level or-patterns in parentheses
+error 82..82: `let` bindings require top-level or-patterns in parentheses
+error 110..110: `let` bindings require top-level or-patterns in parentheses
+error 137..137: expected `}`, found `,`
+error 170..170: range-to patterns with `...` are not allowed

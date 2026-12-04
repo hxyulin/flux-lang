@@ -185,7 +185,17 @@ fn select(
         && let Ok(Resolved::Def(Def::TypeAlias(alias))) = items.resolve(module, path, Ns::Types)
     {
         return select_alias(
-            items, sigs, module, path, alias, ty, regions, inputs, assumptions, memberships, next,
+            items,
+            sigs,
+            module,
+            path,
+            alias,
+            ty,
+            regions,
+            inputs,
+            assumptions,
+            memberships,
+            next,
             selections,
         );
     }
@@ -342,10 +352,16 @@ fn select_alias(
     next: &mut usize,
     selections: &mut Vec<(crate::AliasTy, Box<[Region]>)>,
 ) -> Option<SelectedSignatureType> {
-    let Some(written) = path.args(path.segments.len() - 1).filter(|args| !args.types.is_empty()) else {
+    let Some(written) = path
+        .args(path.segments.len() - 1)
+        .filter(|args| !args.types.is_empty())
+    else {
         // Projections from the alias definition are not written selections
         // of this signature and do not consume its occurrence table.
-        return Some(SelectedSignatureType { ty, regions: regions.into() });
+        return Some(SelectedSignatureType {
+            ty,
+            regions: regions.into(),
+        });
     };
     let mut errors = Vec::new();
     let metadata = alias_regions(items, alias, Some(&sigs.trait_defaults), &mut errors);
@@ -373,7 +389,9 @@ fn select_alias(
         &mut |_| Slot::Alias,
         &|i| {
             let index = i as usize;
-            (0..counts[index]).map(|slot| Slot::Argument(index, slot)).collect()
+            (0..counts[index])
+                .map(|slot| Slot::Argument(index, slot))
+                .collect()
         },
         &mut positions,
     );
@@ -386,7 +404,10 @@ fn select_alias(
         match position {
             Slot::Alias => own.push(region),
             Slot::Argument(argument, index) => {
-                if rows[argument][index].replace(region).is_some_and(|old| old != region) {
+                if rows[argument][index]
+                    .replace(region)
+                    .is_some_and(|old| old != region)
+                {
                     return None;
                 }
             }
@@ -400,7 +421,16 @@ fn select_alias(
         let argument = arguments.get_mut(index)?;
         let row = rows.get_mut(index)?;
         let selected = select(
-            items, sigs, module, written, *argument, row, inputs, assumptions, memberships, next,
+            items,
+            sigs,
+            module,
+            written,
+            *argument,
+            row,
+            inputs,
+            assumptions,
+            memberships,
+            next,
             selections,
         )?;
         *argument = selected.ty;
@@ -417,7 +447,10 @@ fn select_alias(
         &mut regions,
     );
     let ty = template.subst(&arguments);
-    (regions.len() == slots(items, ty)).then_some(SelectedSignatureType { ty, regions: regions.into() })
+    (regions.len() == slots(items, ty)).then_some(SelectedSignatureType {
+        ty,
+        regions: regions.into(),
+    })
 }
 
 #[cfg(test)]

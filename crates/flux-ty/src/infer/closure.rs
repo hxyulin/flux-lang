@@ -324,6 +324,8 @@ impl Ctx<'_> {
         self.expect(body, ret_ty);
         let outer_context = self.const_context.take();
         let body_ty = self.infer_expr(body);
+        // Making the closure does not run it.
+        self.diverges = false;
         self.coerce(body_ty, ret_ty, body);
         self.const_context = outer_context;
         let locals = self.closure_locals.pop().unwrap_or_default();
@@ -384,10 +386,7 @@ impl Ctx<'_> {
         args: &[Ty],
         param: Ty,
     ) -> Option<Hint> {
-        let mut param = self.shallow(param);
-        while let TyKind::Ref(_, inner) = param.kind() {
-            param = self.shallow(inner);
-        }
+        let param = self.shallow(param);
         if !matches!(param.kind(), TyKind::Infer(_) | TyKind::Param(_)) {
             return None;
         }
@@ -534,21 +533,18 @@ impl Ctx<'_> {
             }
             return;
         }
-        let mut shared = false;
-        let mut borrowed = false;
-        while let Expr::Ref { mutable, expr } = self.body.exprs[closure] {
-            borrowed = true;
-            shared |= !mutable;
+        // A borrowed closure is expected to be what a reference refers to.
+        let mut param = param;
+        while let Expr::Ref { expr, .. } = self.body.exprs[closure] {
+            let TyKind::Ref(_, inner) = self.shallow(param).kind() else {
+                return;
+            };
+            param = inner;
             closure = expr;
         }
         if matches!(self.body.exprs[closure], Expr::Closure { .. })
-            && let Some(mut hint) = hint(self, param)
+            && let Some(hint) = hint(self, param)
         {
-            if shared {
-                hint.kind = ClosureKind::Fn;
-            } else if borrowed {
-                hint.kind = hint.kind.min(ClosureKind::FnMut);
-            }
             self.closure_hints.insert(closure, Hint { at, ..hint });
         }
     }
@@ -695,15 +691,21 @@ impl Ctx<'_> {
         };
         let kinds = [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce];
         let find = |kind, t| {
-            let bound = self.param_env.iter().chain(&own).find(|p| {
-                p.trait_ref.trait_ == t && p.self_ty == base
-            })?;
+            let bound = self
+                .param_env
+                .iter()
+                .chain(&own)
+                .find(|p| p.trait_ref.trait_ == t && p.self_ty == base)?;
             Some((kind, bound.trait_ref))
         };
-        kinds.into_iter().find_map(|kind| find(kind, crate::fn_trait(items, kind)?))
-            .or_else(|| kinds.into_iter().find_map(|kind| {
-                find(kind, flux_ty_ir::async_fn_trait(items, kind)?)
-            }))
+        kinds
+            .into_iter()
+            .find_map(|kind| find(kind, crate::fn_trait(items, kind)?))
+            .or_else(|| {
+                kinds
+                    .into_iter()
+                    .find_map(|kind| find(kind, flux_ty_ir::async_fn_trait(items, kind)?))
+            })
     }
 
     /// A call of a value, `f(x)`: of a closure, or of a type parameter
@@ -753,11 +755,16 @@ impl Ctx<'_> {
                         .find_map(|kind| {
                             let trait_ = crate::fn_trait(self.items, kind)?;
                             self.probe(|cx| cx.may_hold(base, trait_, Some(args), 0))
-                                .then(|| (kind, TraitRef {
-                                    trait_,
-                                    name: self.items.traits[trait_].name,
-                                    args,
-                                }))
+                                .then(|| {
+                                    (
+                                        kind,
+                                        TraitRef {
+                                            trait_,
+                                            name: self.items.traits[trait_].name,
+                                            args,
+                                        },
+                                    )
+                                })
                         });
                     if let Some((kind, trait_ref)) = direct {
                         self.register(
@@ -848,7 +855,10 @@ impl Ctx<'_> {
                     args: Ty::list(&[tupled]),
                 };
                 let output = flux_solve::traits::alias_of(
-                    items, output_trait, base, Symbol::intern(output_name),
+                    items,
+                    output_trait,
+                    base,
+                    Symbol::intern(output_name),
                 );
                 self.normalize(Ty::alias(output), self.range(id))
             }
@@ -860,7 +870,7 @@ impl Ctx<'_> {
                 self.infer_args(args);
                 Ty::ERROR
             }
-            TyKind::Infer(var) if !self.unknown(var).0 => {
+            TyKind::Infer(var) if self.general_var(var) => {
                 self.annotations_needed(callee, var, range);
                 self.infer_args(args);
                 Ty::ERROR
@@ -875,18 +885,12 @@ impl Ctx<'_> {
 
     /// The arguments of a call of a value whose parameters are `params`.
     fn check_value_call_args(&mut self, callee: ExprId, params: &[Ty], args: &[ExprId]) {
-        if params.len() != args.len() {
-            let (want, got) = (params.len(), args.len());
-            let verb = if got == 1 { "was" } else { "were" };
-            self.error(
-                self.range(callee),
-                format!(
-                    "this function takes {want} argument{} but {got} argument{} {verb} supplied",
-                    super::plural(want),
-                    super::plural(got)
-                ),
-            );
-        }
+        self.check_arity(
+            self.range(callee),
+            "function",
+            (params.len(), args.len()),
+            false,
+        );
         for (i, &arg) in args.iter().enumerate() {
             if let Some(&param) = params.get(i) {
                 self.expect(arg, param);
@@ -910,14 +914,17 @@ impl Ctx<'_> {
     ) {
         let items = self.items;
         let async_kind = flux_ty_ir::async_fn_trait_kind(items, trait_);
-        let kind = async_kind.or_else(|| crate::fn_trait_kind(items, trait_))
+        let kind = async_kind
+            .or_else(|| crate::fn_trait_kind(items, trait_))
             .expect("a callable has a call trait");
         let (name, autoref) = match kind {
             ClosureKind::Fn => ("call", Some(Mutability::Not)),
             ClosureKind::FnMut => ("call_mut", Some(Mutability::Mut)),
             ClosureKind::FnOnce => ("call_once", None),
         };
-        let name = if async_kind.is_some() { Symbol::intern(&format!("async_{name}")) } else {
+        let name = if async_kind.is_some() {
+            Symbol::intern(&format!("async_{name}"))
+        } else {
             Symbol::intern(name)
         };
         let Some(function) = items.traits[trait_].function(items, name) else {
@@ -1101,20 +1108,28 @@ impl Ctx<'_> {
             }
         }
         if let Some(&is_move) = body.async_closure_bodies.get(closure.expr) {
-            let mut captures = found.iter().filter(|(place, _, _)| {
-                body.move_captures.get(place.0).is_none()
-            });
+            let mut captures = found
+                .iter()
+                .filter(|(place, _, _)| body.move_captures.get(place.0).is_none());
             let lends = if is_move {
-                !captures.clone().any(|(_, use_kind, _)| *use_kind == UseKind::Move)
+                !captures
+                    .clone()
+                    .any(|(_, use_kind, _)| *use_kind == UseKind::Move)
                     && captures.any(|(place, _, _)| {
                         // A dereference can use a copy of the shared reference
                         // in the future without borrowing the closure's storage.
                         place.1.first() != Some(&CaptureProj::Deref)
-                            || !matches!(self.known_binding_ty(place.0).kind(), TyKind::Ref(Mutability::Not, _))
+                            || !matches!(
+                                self.known_binding_ty(place.0).kind(),
+                                TyKind::Ref(Mutability::Not, _)
+                            )
                     })
             } else {
                 captures.any(|(_, use_kind, _)| {
-                    matches!(use_kind, UseKind::Borrow(Mutability::Mut) | UseKind::Unique | UseKind::Assign)
+                    matches!(
+                        use_kind,
+                        UseKind::Borrow(Mutability::Mut) | UseKind::Unique | UseKind::Assign
+                    )
                 })
             };
             if lends {
@@ -1126,10 +1141,11 @@ impl Ctx<'_> {
         // values. Consuming that closure lets the future take those values.
         let once_only = matches!(body.exprs[*closure_body], Expr::Call { args, .. }
             if matches!(&body.lists[args], [future] if self.async_once_only.contains(future)));
-        let mut kind = if once_only || matches!(
-            body.exprs[closure.expr],
-            Expr::Closure { is_async: true, .. }
-        ) {
+        let mut kind = if once_only
+            || matches!(
+                body.exprs[closure.expr],
+                Expr::Closure { is_async: true, .. }
+            ) {
             ClosureKind::FnOnce
         } else {
             ClosureKind::Fn
@@ -1147,36 +1163,24 @@ impl Ctx<'_> {
         // The places, as few and as short as rustc's.
         let mut captures = PendingCaptures::default();
         for (mut place, use_kind, range) in found {
-            let legacy_unique =
-                matches!(use_kind, UseKind::Borrow(Mutability::Mut) | UseKind::Assign)
-                    && place.1.first() == Some(&CaptureProj::Deref)
-                    && matches!(
-                        self.known_binding_ty(place.0).kind(),
-                        TyKind::Ref(Mutability::Mut, _)
-                    );
-            let legacy = matches!(
-                self.expression_edition(closure.expr),
-                flux_syntax::Edition::E2015 | flux_syntax::Edition::E2018
-            );
-            if legacy {
-                place.1.clear();
-            }
-            let mode = match use_kind {
-                _ if legacy && legacy_unique => CaptureMode::Unique,
+            let mut mode = match use_kind {
                 UseKind::Unique => CaptureMode::Unique,
                 UseKind::Move => CaptureMode::ByValue,
                 UseKind::Copy => CaptureMode::ByRef(Mutability::Not),
                 UseKind::Borrow(m) => CaptureMode::ByRef(m),
                 UseKind::Assign => CaptureMode::ByRef(Mutability::Mut),
             };
+            if matches!(
+                self.expression_edition(closure.expr),
+                flux_syntax::Edition::E2015 | flux_syntax::Edition::E2018
+            ) {
+                self.shorten_capture(&mut place, &mut mode, 0);
+            }
             let move_capture = closure.is_move || body.move_captures.get(place.0).is_some();
             let (place, mode) = self.truncate_capture(place, mode, move_capture);
             let assigned = use_kind == UseKind::Assign;
-            captures.insert((place, mode, range, assigned), |(binding, projection)| {
-                matches!(
-                    self.capture_place_ty(*binding, projection).kind(),
-                    TyKind::Ref(Mutability::Mut, _)
-                )
+            captures.insert((place, mode, range, assigned), |place, len| {
+                self.reborrows_mut(place, len)
             });
         }
         let captures = captures.ordered();
@@ -1215,37 +1219,76 @@ impl Ctx<'_> {
         false
     }
 
+    /// Whether the part of `place` after its first `len` projections
+    /// dereferences a `&mut`. To change what that refers to from a shorter
+    /// place needs a unique borrow of that place, not a mutable one.
+    fn reborrows_mut(&mut self, (binding, proj): &Place, len: usize) -> bool {
+        let mut ty = self.capture_place_ty(*binding, &proj[..len]);
+        for &p in &proj[len..] {
+            if p == CaptureProj::Deref && matches!(ty.kind(), TyKind::Ref(Mutability::Mut, _)) {
+                return true;
+            }
+            ty = self.project_ty(ty, p);
+        }
+        false
+    }
+
+    /// Cuts `place`, captured in `mode`, to its first `len` projections
+    /// (rustc's `truncate_place_to_len_and_update_capture_kind`).
+    fn shorten_capture(&mut self, place: &mut Place, mode: &mut CaptureMode, len: usize) {
+        if len < place.1.len() {
+            if *mode == CaptureMode::ByRef(Mutability::Mut) && self.reborrows_mut(place, len) {
+                *mode = CaptureMode::Unique;
+            }
+            place.1.truncate(len);
+        }
+    }
+
     /// `place`, used in `mode`, as rustc captures it (its
-    /// `process_collected_capture_information`): cut before a dereference
-    /// of a raw pointer; after the last dereference if that is of a shared
+    /// `process_collected_capture_information`): unless moved, cut before a
+    /// field of a packed struct, which cannot be borrowed; cut before a
+    /// dereference of a raw pointer; after the last dereference if that is of a shared
     /// reference, as what is behind it can only be read; by value (all
     /// places with `move`), before the first dereference and before a
     /// field of a type with a `Drop` impl, which cannot be moved out of
     /// unless it is `Copy`.
     fn truncate_capture(
         &mut self,
-        (binding, mut proj): Place,
+        mut place: Place,
         mut mode: CaptureMode,
         is_move: bool,
     ) -> (Place, CaptureMode) {
         // The type before each projection.
-        let mut tys = Vec::with_capacity(proj.len());
-        let mut ty = self.known_binding_ty(binding);
-        for &p in &proj {
+        let mut tys = Vec::with_capacity(place.1.len());
+        let mut ty = self.known_binding_ty(place.0);
+        for &p in &place.1 {
             tys.push(ty);
             ty = self.project_ty(ty, p);
         }
+        // The first field of a struct that is so.
+        let field_of = |tys: &[Ty], proj: &[CaptureProj], test: &dyn Fn(StructId) -> bool| {
+            proj.iter().zip(tys).position(|(p, ty)| {
+                matches!(p, CaptureProj::Field(_))
+                    && matches!(ty.kind(), TyKind::Adt(adt, _) if test(adt.strukt))
+            })
+        };
+        if mode != CaptureMode::ByValue
+            && let Some(i) = field_of(&tys, &place.1, &|s| {
+                self.items.structs[s].repr_pack.is_some()
+            })
+        {
+            self.shorten_capture(&mut place, &mut mode, i);
+        }
+        // Capturing an integer field separately would eagerly read bytes
+        // that a union has not necessarily initialized. Capture its storage.
+        if let Some(i) = field_of(&tys, &place.1, &|s| self.items.structs[s].is_union) {
+            self.shorten_capture(&mut place, &mut mode, i);
+        }
+        let (binding, mut proj) = place;
         let raw = (0..proj.len()).find(|&i| {
             proj[i] == CaptureProj::Deref && matches!(tys[i].kind(), TyKind::RawPtr(..))
         });
         if let Some(i) = raw {
-            proj.truncate(i);
-        }
-        // Capturing an integer field separately would eagerly read bytes
-        // that a union has not necessarily initialized. Capture its storage.
-        if let Some(i) = (0..proj.len()).find(|&i| {
-            matches!(tys[i].kind(), TyKind::Adt(adt, _) if self.items.structs[adt.strukt].is_union)
-        }) {
             proj.truncate(i);
         }
         if let Some(i) = proj.iter().rposition(|&p| p == CaptureProj::Deref)
@@ -1298,7 +1341,7 @@ impl Ctx<'_> {
                 self.known(t)
             }
             (CaptureProj::Field(i), _) => {
-                let field = flux_solve::fields(self.sigs, ty)
+                let field = flux_solve::variant_fields(self.sigs, ty, 0)
                     .and_then(|f| f.get(i as usize).copied())
                     .unwrap_or(Ty::ERROR);
                 let field = self.normalize(field, TextRange::default());
@@ -1610,7 +1653,7 @@ impl Ctx<'_> {
                     self.consume(f, uses);
                 }
                 if let Some(spread) = spread {
-                    self.consume(*spread, uses);
+                    self.walk_update_base(expr, *spread, &self.body.lists[*fields], uses);
                 }
             }
             Expr::Block { stmts, tail, .. } => {
@@ -1693,10 +1736,6 @@ impl Ctx<'_> {
                     .copied();
                 if let Some(m) = self.methods.get(expr).copied() {
                     self.adjusted(*receiver, (m.derefs, first.as_ref()), m.autoref, uses);
-                } else if let Some(&(_, derefs)) = self.builtin_methods.get(expr) {
-                    // `len` and `is_empty` of arrays and slices take `&self`.
-                    let adjust = (derefs, first.as_ref());
-                    self.adjusted(*receiver, adjust, Some(Mutability::Not), uses);
                 } else {
                     self.consume(*receiver, uses);
                 }
@@ -1772,6 +1811,39 @@ impl Ctx<'_> {
         }
     }
 
+    /// The base of struct update `expr`: of a place, only the fields that
+    /// `listed` does not give are used.
+    fn walk_update_base(
+        &mut self,
+        expr: ExprId,
+        base: ExprId,
+        listed: &[(Symbol, ExprId)],
+        uses: &mut Uses<'_>,
+    ) {
+        let ty = self.expr_types.get(expr).copied().unwrap_or(Ty::ERROR);
+        let (Some((place, None)), TyKind::Adt(adt, _)) =
+            (self.capture_place_in(base), self.known(ty).kind())
+        else {
+            return self.consume(base, uses);
+        };
+        let items = self.items;
+        let range = self.range(base);
+        for (i, field) in items.structs[adt.strukt]
+            .variant(0)
+            .fields
+            .iter()
+            .enumerate()
+        {
+            if listed.iter().all(|&(name, _)| name != field.name) {
+                let mut place = place.clone();
+                place.1.push(CaptureProj::Field(i as u32));
+                let ty = self.capture_place_ty(place.0, &place.1);
+                let kind = self.by_value(ty);
+                uses.add(place, kind, range);
+            }
+        }
+    }
+
     /// `let pat = init`: a place matched by the pattern, or a value.
     fn walk_let(&mut self, pat: PatId, init: ExprId, uses: &mut Uses<'_>) {
         if let Some(place) = self.scrutinee(init, &[pat], uses) {
@@ -1809,8 +1881,8 @@ impl Ctx<'_> {
     }
 
     /// Matching `place` with `pat`: what its bindings bind and what its
-    /// tests read. The fields of an enum's variant are not captured
-    /// apart from the enum, as in rustc.
+    /// tests read. The fields of an enum are not captured apart from it if
+    /// its discriminant is read, as in rustc.
     fn walk_pat(&mut self, pat: PatId, place: Place, uses: &mut Uses<'_>) {
         let body = self.body;
         let range = self.source_map.pats.get(pat).copied().unwrap_or_default();
@@ -1847,7 +1919,7 @@ impl Ctx<'_> {
                     .chain(slice.iter())
                     .chain(self.body.lists[*suffix].iter())
                 {
-                    self.walk_pat_whole(p, &place, uses);
+                    self.walk_pat_whole(p, &place, false, uses);
                 }
             }
             Pat::Tuple { pats, rest } => {
@@ -1861,10 +1933,10 @@ impl Ctx<'_> {
             Pat::TupleStruct {
                 strukt, pats, rest, ..
             } => {
-                if self.items.structs[*strukt].is_enum() {
-                    self.read_discriminant(*strukt, &place, range, uses);
+                if self.has_discriminant(*strukt) {
+                    uses.add(place.clone(), UseKind::Borrow(Mutability::Not), range);
                     for &p in self.body.lists[*pats].iter() {
-                        self.walk_pat_whole(p, &place, uses);
+                        self.walk_pat_whole(p, &place, false, uses);
                     }
                 } else {
                     let count = self.place_field_count(&place);
@@ -1881,10 +1953,10 @@ impl Ctx<'_> {
                 fields,
                 ..
             } => {
-                if self.items.structs[*strukt].is_enum() {
-                    self.read_discriminant(*strukt, &place, range, uses);
+                if self.has_discriminant(*strukt) {
+                    uses.add(place.clone(), UseKind::Borrow(Mutability::Not), range);
                     for &(_, p) in self.body.lists[*fields].iter() {
-                        self.walk_pat_whole(p, &place, uses);
+                        self.walk_pat_whole(p, &place, false, uses);
                     }
                 } else {
                     for &(name, p) in self.body.lists[*fields].iter() {
@@ -1898,8 +1970,8 @@ impl Ctx<'_> {
                 }
             }
             Pat::Unit(strukt, _) => {
-                if self.items.structs[*strukt].is_enum() {
-                    self.read_discriminant(*strukt, &place, range, uses);
+                if self.has_discriminant(*strukt) {
+                    uses.add(place, UseKind::Borrow(Mutability::Not), range);
                 }
             }
             Pat::Expr(_) | Pat::Range { .. } => {
@@ -1918,34 +1990,27 @@ impl Ctx<'_> {
         }
     }
 
-    /// Testing which variant of enum `strukt` `place` holds reads it, if
-    /// it has more than one.
-    fn read_discriminant(
-        &mut self,
-        strukt: StructId,
-        place: &Place,
-        range: TextRange,
-        uses: &mut Uses<'_>,
-    ) {
-        let variants = self.items.structs[strukt]
-            .variants
-            .as_ref()
-            .map_or(0, |v| v.len());
-        if variants > 1 {
-            uses.add(place.clone(), UseKind::Borrow(Mutability::Not), range);
-        }
+    /// Whether matching a variant of `strukt` reads which one it is.
+    fn has_discriminant(&self, strukt: StructId) -> bool {
+        let data = &self.items.structs[strukt];
+        data.is_enum()
+            && (data.variant_count() != 1
+                || self.items.externally_non_exhaustive(strukt, self.module))
     }
 
     /// A pattern inside an enum's variant at `place`: its uses are of
-    /// the whole enum.
-    fn walk_pat_whole(&mut self, pat: PatId, place: &Place, uses: &mut Uses<'_>) {
+    /// the whole enum; `behind` a reference if it goes through one there.
+    fn walk_pat_whole(&mut self, pat: PatId, place: &Place, behind: bool, uses: &mut Uses<'_>) {
         let body = self.body;
+        let behind = behind || self.pat_derefs.get(pat).is_some_and(|&derefs| derefs > 0);
         let range = self.source_map.pats.get(pat).copied().unwrap_or_default();
         let resolved = self.resolved_patterns.get(pat).cloned();
         match resolved.as_ref().unwrap_or(&body.pats[pat]) {
             Pat::Missing | Pat::Wild => {}
             Pat::Bind { binding, sub } => {
                 let kind = match self.pat_refs.get(pat) {
+                    // What a `&mut` in the enum refers to.
+                    Some(Mutability::Mut) if behind => UseKind::Unique,
                     Some(&m) => UseKind::Borrow(m),
                     None => {
                         let ty = self.known_binding_ty(*binding);
@@ -1958,15 +2023,16 @@ impl Ctx<'_> {
                 };
                 uses.add(place.clone(), kind, range);
                 if let Some(sub) = sub {
-                    self.walk_pat_whole(*sub, place, uses);
+                    self.walk_pat_whole(*sub, place, behind, uses);
                 }
             }
             Pat::Expr(_) | Pat::Range { .. } | Pat::Unit(..) => {
                 uses.add(place.clone(), UseKind::Borrow(Mutability::Not), range);
             }
             other => {
+                let behind = behind || matches!(other, Pat::Ref { .. });
                 for child in other.children(&body.lists) {
-                    self.walk_pat_whole(child, place, uses);
+                    self.walk_pat_whole(child, place, behind, uses);
                 }
             }
         }
@@ -1990,7 +2056,7 @@ impl Ctx<'_> {
 
     fn place_field_count(&mut self, place: &Place) -> usize {
         let ty = self.capture_place_ty(place.0, &place.1);
-        flux_solve::fields(self.sigs, ty).map_or(0, <[Ty]>::len)
+        flux_solve::variant_fields(self.sigs, ty, 0).map_or(0, <[Ty]>::len)
     }
 
     /// For the solver: whether `pred`, on a closure's type, holds: a
@@ -2047,14 +2113,18 @@ struct PendingCaptures {
 }
 
 impl PendingCaptures {
-    fn insert(&mut self, capture: PendingCapture, is_mut_ref: impl FnMut(&Place) -> bool) {
+    fn insert(
+        &mut self,
+        capture: PendingCapture,
+        reborrows_mut: impl FnMut(&Place, usize) -> bool,
+    ) {
         let next = self.groups.len();
         let index = *self.bindings.entry(capture.0.0).or_insert(next);
         if index == next {
             self.groups.push(Vec::new());
         }
         let group = &mut self.groups[index];
-        insert_capture(group, capture, is_mut_ref);
+        insert_capture(group, capture, reborrows_mut);
     }
 
     /// Grouped by binding in first-use order, then by field within each
@@ -2080,7 +2150,7 @@ impl PendingCaptures {
 fn insert_capture(
     captures: &mut Vec<PendingCapture>,
     new: PendingCapture,
-    mut is_mut_ref: impl FnMut(&Place) -> bool,
+    mut reborrows_mut: impl FnMut(&Place, usize) -> bool,
 ) {
     let is_prefix = |a: &Place, b: &Place| {
         #[cfg(test)]
@@ -2093,8 +2163,7 @@ fn insert_capture(
         // reference, not permission to replace its binding. A shared use of
         // that reference can shorten the captured place to this ancestor.
         let mode = if other.1 == CaptureMode::ByRef(Mutability::Mut)
-            && other.0.1.get(into.0.1.len()) == Some(&CaptureProj::Deref)
-            && is_mut_ref(&into.0)
+            && reborrows_mut(&other.0, into.0.1.len())
         {
             CaptureMode::Unique
         } else {
@@ -2312,7 +2381,7 @@ mod tests {
                         TextRange::default(),
                         pass == 3,
                     ),
-                    |_| false,
+                    |_, _| false,
                 );
             }
         }
@@ -2338,17 +2407,17 @@ mod tests {
         let range = TextRange::default();
         captures.insert(
             ((a, vec![CaptureProj::Field(2)]), shared, range, false),
-            |_| false,
+            |_, _| false,
         );
         captures.insert(
             ((b, vec![CaptureProj::Field(1)]), mutable, range, true),
-            |_| false,
+            |_, _| false,
         );
         captures.insert(
             ((a, vec![CaptureProj::Field(0)]), shared, range, false),
-            |_| false,
+            |_, _| false,
         );
-        captures.insert(((b, vec![]), shared, range, false), |_| false);
+        captures.insert(((b, vec![]), shared, range, false), |_, _| false);
         let ordered = captures.ordered();
         assert_eq!(
             ordered,

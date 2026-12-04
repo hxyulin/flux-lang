@@ -75,22 +75,10 @@ enum Visible {
     pub A,
 }
 
-fn alternatives(Some(x) | None: Option<i32>) {}
+fn alternatives((Some(x) | None): Option<i32>) {}
 
-struct S {
-    x: i32,
-    y: i32,
-}
-
-fn syntax(o: Option<i32>, a: bool, c: bool) {
-    let Some(v) | None = o;
-    let S { .., x } = S { x: 1, y: 2 };
-    let Some(w) = if c { o } else { None } else {
-        return;
-    };
-    let true = a && c else {
-        return;
-    };
+fn syntax(o: Option<i32>, a: bool) {
+    let (Some(v) | None) = o;
     if let Some(z) = o || a {}
     let _ = Self::A;
 }

@@ -26,6 +26,8 @@ fn nested() -> <opaque 1> {
     Range { start: 0, end: 1 }
 }
 
+fn in_where_clause<T>(x@0: T) -> () where T: PartialEq<<error>> {}
+
 fn use_in_argument<impl Copy>(x@0: <impl param 0>) -> () where <impl param 0>: Copy {}
 
 fn no_trait() -> <error> {}
@@ -54,12 +56,13 @@ error 391..400: `impl Trait` is not allowed in `fn` pointer return types
 error 442..451: `impl Trait` is not allowed in the return type of `Fn` trait bounds
 error 459..468: `impl Trait` is not allowed in the parameters of `Fn` trait bounds
 error 515..524: `impl Trait` is not allowed in bounds
-error 630..635: `use<...>` precise capturing syntax not allowed in argument-position `impl Trait`
-error 658..670: at least one trait must be specified
-error 709..718: `impl Trait` is not allowed in `extern fn` parameters
-error 723..732: `impl Trait` is not allowed in `extern fn` return types
-error 762..771: `impl Trait` is not allowed in the type of variable bindings
-error 795..804: `impl Trait` is not allowed in the type of variable bindings
-error 830..839: `impl Trait` is not allowed in closure parameters
-error 844..853: `impl Trait` is not allowed in closure return types
-error 878..887: `impl Trait` is not allowed in cast expression types
+error 705..714: `impl Trait` is not allowed in bounds
+error 798..803: `use<...>` precise capturing syntax not allowed in argument-position `impl Trait`
+error 826..838: at least one trait must be specified
+error 877..886: `impl Trait` is not allowed in `extern fn` parameters
+error 891..900: `impl Trait` is not allowed in `extern fn` return types
+error 930..939: `impl Trait` is not allowed in the type of variable bindings
+error 963..972: `impl Trait` is not allowed in the type of variable bindings
+error 998..1007: `impl Trait` is not allowed in closure parameters
+error 1012..1021: `impl Trait` is not allowed in closure return types
+error 1046..1055: `impl Trait` is not allowed in cast expression types

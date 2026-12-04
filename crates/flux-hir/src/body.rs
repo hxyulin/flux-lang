@@ -102,9 +102,9 @@ pub enum Expr {
     Literal(Literal),
     /// An opaque, always-returning target assembly operation.
     InlineAsm(InlineAsm),
-    /// A layout query that does not construct or borrow a value.
     /// A moved value borrowed in compiler-owned pinned temporary storage.
     Pin(ExprId),
+    /// A layout query that does not construct or borrow a value.
     OffsetOf {
         container: TypeRefId,
         fields: Box<[Symbol]>,
@@ -572,9 +572,7 @@ impl Pat {
                 fields: VariantPatternFields::Tuple { pats, .. },
                 ..
             }
-            | Pat::Or(pats) => {
-                (&lists[*pats], None, empty_pats, empty_fields)
-            }
+            | Pat::Or(pats) => (&lists[*pats], None, empty_pats, empty_fields),
             Pat::Slice {
                 prefix,
                 slice,

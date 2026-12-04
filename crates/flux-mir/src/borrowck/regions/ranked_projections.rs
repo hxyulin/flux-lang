@@ -27,24 +27,36 @@ impl ProjectionEquality {
         let mut from_right = vec![None; right.traits.bound as usize];
         let mut equivalent = |left: &[Region], right: &[Region]| {
             left.len() == right.len()
-                && left.iter().zip(right).all(|(&left, &right)| match (left, right) {
-                    (Region::Late(a), Region::Late(b)) => {
-                        let Some(l) = from_left.get_mut(a as usize) else {
-                            return false;
-                        };
-                        let Some(r) = from_right.get_mut(b as usize) else {
-                            return false;
-                        };
-                        *l.get_or_insert(b) == b && *r.get_or_insert(a) == a
-                    }
-                    _ => left == right,
-                })
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(&left, &right)| match (left, right) {
+                        (Region::Late(a), Region::Late(b)) => {
+                            let Some(l) = from_left.get_mut(a as usize) else {
+                                return false;
+                            };
+                            let Some(r) = from_right.get_mut(b as usize) else {
+                                return false;
+                            };
+                            *l.get_or_insert(b) == b && *r.get_or_insert(a) == a
+                        }
+                        _ => left == right,
+                    })
         };
         equivalent(&left.subject, &right.subject)
             && equivalent(&left.traits.lifetimes, &right.traits.lifetimes)
             && equivalent(&left.family, &right.family)
-            && left.traits.args.iter().zip(&right.traits.args).all(|(a, b)| equivalent(a, b))
-            && left.traits.associated_inputs.iter().zip(&right.traits.associated_inputs)
+            && left
+                .traits
+                .args
+                .iter()
+                .zip(&right.traits.args)
+                .all(|(a, b)| equivalent(a, b))
+            && left
+                .traits
+                .associated_inputs
+                .iter()
+                .zip(&right.traits.associated_inputs)
                 .all(|(a, b)| equivalent(a, b))
             && equivalent(&self.row, &other.row)
     }

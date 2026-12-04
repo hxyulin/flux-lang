@@ -39,3 +39,15 @@ fn explicit_output_overrides_only_valid_crate_types() {
         }
     }
 }
+
+/// The parser reports these; lowering still runs.
+#[test]
+fn unclosed_link_attributes_are_not_read() {
+    for source in ["#![link(", "#![link(name", "#![link(name = \"c\""] {
+        let mut db = SourceDb::new();
+        let root = db.add("link.rs", source);
+        assert!(!db.file(root).parse.errors().is_empty(), "{source}");
+        let hir = lower(&mut db, root, Symbol::intern("link"));
+        assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    }
+}

@@ -317,6 +317,7 @@ pub fn compiler_main() -> ExitCode {
             let output = output
                 .clone()
                 .unwrap_or_else(|| file.with_extension("test"));
+            keep_input(file, &output)?;
             let mut source = build::SourceInput::standalone(file, &build::crate_name(file));
             source.cfg.names.extend([
                 flux_intern::Symbol::intern("test"),
@@ -512,12 +513,14 @@ fn run(command: Command) -> Result<bool, String> {
             let name = crate_name.unwrap_or_else(|| build::crate_name(&file));
             if crate_type == Some(CrateType::Lib) {
                 let output = output.unwrap_or_else(|| PathBuf::from(format!("{name}.flib")));
+                keep_input(&file, &output)?;
                 flib_build::library(&file, &output, &name, options, metadata_only, &externs)
             } else {
                 if metadata_only {
                     return Err("metadata-only output requires --crate-type lib".into());
                 }
                 let output = output.unwrap_or_else(|| PathBuf::from(&name));
+                keep_input(&file, &output)?;
                 if !externs.is_empty() || crate_type.is_some() {
                     return flib_build::compile(
                         &build::SourceInput::standalone(&file, &name),
@@ -559,6 +562,19 @@ fn run(command: Command) -> Result<bool, String> {
     }
 }
 
+/// Rejects an output path that names the source file.
+fn keep_input(file: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
+    if let (Ok(input), Ok(existing)) = (file.canonicalize(), output.canonicalize())
+        && input == existing
+    {
+        return Err(format!(
+            "the input file `{}` would be overwritten by the output",
+            file.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Reads the program whose root is `file`, with its modules' files, and
 /// lowers it.
 fn load(file: &std::path::Path) -> Result<(SourceDb, Hir), String> {
@@ -576,17 +592,23 @@ fn load(file: &std::path::Path) -> Result<(SourceDb, Hir), String> {
 
 /// Warnings do not affect the compilation's success status.
 pub(crate) fn report_warnings(db: &SourceDb, warnings: &[Diagnostic]) {
+    eprint!("{}", render_warnings(db, warnings));
+}
+
+pub(crate) fn render_warnings(db: &SourceDb, warnings: &[Diagnostic]) -> String {
+    let mut text = String::new();
     for warning in warnings {
         let mut warning = warning.clone();
         db.resolve_diagnostic(&mut warning);
         let file = db.file(warning.file);
         let (line, column) = line_column(file.text(), warning.range.start());
-        eprintln!(
-            "{}:{line}:{column}: warning: {}",
+        text += &format!(
+            "{}:{line}:{column}: warning: {}\n",
             file.path.display(),
             warning.message
         );
     }
+    text
 }
 
 /// Reports `diagnostics` in order of file and position; whether there

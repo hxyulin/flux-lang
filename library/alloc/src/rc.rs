@@ -217,30 +217,73 @@ impl<T: ?Sized> Rc<T> {
     }
 }
 
-impl<T: Clone> Rc<T> {
+// The payloads `make_mut` copies, as `Arc`'s `ClonePayload`.
+trait ClonePayload {
+    fn clone_rc(&self) -> Rc<Self>;
+    /// Moves the payload at `raw` to an allocation of its own.
+    unsafe fn move_rc(raw: *const Self) -> Rc<Self>;
+}
+impl<T: Clone> ClonePayload for T {
+    fn clone_rc(&self) -> Rc<T> {
+        Rc::new(self.clone())
+    }
+    unsafe fn move_rc(raw: *const T) -> Rc<T> {
+        let data = allocate(Layout::new::<T>()) as *mut T;
+        // SAFETY: the fresh aligned storage receives the caller's payload.
+        unsafe {
+            ptr::copy_nonoverlapping(raw, data, 1);
+            Rc {
+                data: NonNull::new_unchecked(data),
+                owner: PhantomData,
+            }
+        }
+    }
+}
+impl<T: Clone> ClonePayload for [T] {
+    fn clone_rc(&self) -> Rc<[T]> {
+        Rc::from(self)
+    }
+    unsafe fn move_rc(raw: *const [T]) -> Rc<[T]> {
+        let len = raw.len();
+        // SAFETY: the existing payload shows that its layout is valid. The
+        // fresh aligned storage receives its elements.
+        unsafe {
+            let data = allocate(Layout::for_value(&*raw)) as *mut T;
+            ptr::copy_nonoverlapping(raw as *const T, data, len);
+            let slice = ptr::slice_from_raw_parts_mut(data, len);
+            Rc {
+                data: NonNull::new_unchecked(slice),
+                owner: PhantomData,
+            }
+        }
+    }
+}
+
+#[allow(private_bounds)]
+impl<T: ?Sized + ClonePayload> Rc<T> {
     pub fn make_mut(this: &mut Rc<T>) -> &mut T {
         if Rc::strong_count(this) != 1 {
             // Complete cloning/allocation before releasing this owner; a Clone
             // panic leaves the original handle and reference count intact.
-            let replacement = Rc::new((**this).clone());
+            let replacement = (**this).clone_rc();
             *this = replacement;
         } else if Rc::weak_count(this) != 0 {
-            let raw = allocate(Layout::new::<T>());
-            // SAFETY: allocation succeeded before changing this handle. The
-            // sole payload moves into fresh aligned storage; weak owners of the
-            // old header subsequently observe strong == 0.
+            // SAFETY: allocation succeeds before this handle changes. The sole
+            // payload moves out; weak owners of the old header subsequently
+            // observe strong == 0.
             unsafe {
-                let data = raw as *mut T;
-                ptr::write(data, ptr::read(this.data.as_ptr()));
+                let replacement = <T as ClonePayload>::move_rc(this.data.as_ptr() as *const T);
                 let old = this.header();
                 (*old.as_ptr()).strong.set(0);
-                this.data = NonNull::new_unchecked(data);
+                ptr::write(this, replacement);
                 drop(Release { ptr: old });
             }
         }
         Rc::get_mut(this).unwrap()
     }
+}
 
+impl<T: Clone> Rc<T> {
     pub fn unwrap_or_clone(this: Rc<T>) -> T {
         match Rc::try_unwrap(this) {
             Ok(value) => value,
@@ -468,7 +511,10 @@ impl<T, const N: usize> TryFrom<Rc<[T]>> for Rc<[T; N]> {
         // The array has the same payload layout. Transfer the strong handle
         // without changing its allocation or reference count.
         let value = core::mem::ManuallyDrop::new(value);
-        Ok(Self { data: value.data.cast(), owner: PhantomData })
+        Ok(Self {
+            data: value.data.cast(),
+            owner: PhantomData,
+        })
     }
 }
 
@@ -624,7 +670,10 @@ impl<T: Default> Default for Rc<T> {
     }
 }
 
-impl<T: ?Sized> Default for core::pin::Pin<Rc<T>> where Rc<T>: Default {
+impl<T: ?Sized> Default for core::pin::Pin<Rc<T>>
+where
+    Rc<T>: Default,
+{
     fn default() -> Self {
         // SAFETY: This pins the allocation created by Rc::default.
         unsafe { core::pin::Pin::new_unchecked(Rc::<T>::default()) }

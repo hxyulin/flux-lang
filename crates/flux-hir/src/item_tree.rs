@@ -10,6 +10,7 @@ mod generics;
 mod imports;
 mod sized_dispatch;
 
+pub use attributes::enables_target_feature;
 pub(crate) use attributes::{attr_name, check_attr, check_attrs};
 use attributes::{
     check_inert_attrs, check_inner_attrs, enum_repr, non_exhaustive_attr, repr_attr, struct_repr,
@@ -244,6 +245,7 @@ pub(crate) struct BodyExpansion {
     pub ctxts: Vec<(u32, u32)>,
     pub fragment: flux_syntax::parser::Fragment,
     pub asm: Option<Arc<macros::inline_asm::AsmLayout>>,
+    pub included: Option<Arc<crate::Literal>>,
     /// Whether the item tree has collected the anonymous constants in `file`.
     pub anon_consts: bool,
 }
@@ -1400,7 +1402,10 @@ pub enum TypeRef {
         pointee: Box<TypeRef>,
     },
     /// `[T; N]`.
-    Array { elem: Box<TypeRef>, len: ArrayLen },
+    Array {
+        elem: Box<TypeRef>,
+        len: Box<ArrayLen>,
+    },
     /// `[T]`.
     Slice(Box<TypeRef>),
     /// `_`: a type to infer, in a body.
@@ -1430,7 +1435,7 @@ pub enum TypeRef {
     /// A const generic argument written as other than a path (`3`,
     /// `{ N + 1 }`); a path (`N`) is a [`TypeRef::Path`] until it is
     /// resolved, as in rustc.
-    Const(ArrayLen),
+    Const(Box<ArrayLen>),
     /// Unsupported or malformed; already reported.
     Error,
 }
@@ -1808,6 +1813,25 @@ impl ItemTree {
         self.crates[self.modules[module].krate.0 as usize].recursion_limit
     }
 
+    /// Whether macro expansions nested `depth` deep in `module` reach its
+    /// recursion limit, or the end of the stack when that is raised.
+    pub(crate) fn expansion_too_deep(&self, module: ModuleId, depth: u32) -> bool {
+        /// Every thread that compiles has 8 MiB, and one expansion needs
+        /// much less than what this leaves.
+        const MAX_STACK: usize = 7 * 1024 * 1024;
+        thread_local! {
+            /// The highest address seen: the stack grows down from there.
+            static STACK_START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let here = 0u8;
+        let here = std::ptr::from_ref(&here).addr();
+        let start = STACK_START.with(|start| {
+            start.set(start.get().max(here));
+            start.get()
+        });
+        depth as usize >= self.macro_recursion_limit(module) || start - here > MAX_STACK
+    }
+
     pub fn module_of(&self, krate: CrateId) -> ModuleId {
         self.crates[krate.0 as usize].root
     }
@@ -2125,6 +2149,14 @@ pub(crate) fn item_enabled(node: SyntaxNode<'_>, diagnostics: &mut Vec<Diagnosti
     })
 }
 
+/// The attributes of `node`. They come before its other children, except a
+/// block's inner ones, which follow its label.
+pub(crate) fn attrs(node: SyntaxNode<'_>) -> impl Iterator<Item = ast::Attr<'_>> {
+    node.children()
+        .take_while(|child| matches!(child.kind(), SyntaxKind::ATTR | SyntaxKind::LABEL))
+        .filter_map(ast::Attr::cast)
+}
+
 /// Macro-expanded impl items have a fragment root rather than their impl as
 /// syntax parent. Their collector supplies the actual item context explicitly.
 fn item_enabled_with_test_context(
@@ -2133,7 +2165,13 @@ fn item_enabled_with_test_context(
     free_test_function: Option<bool>,
     is_test: impl Fn(ast::Attr<'_>) -> bool,
 ) -> bool {
-    let attrs = crate::cfg::Attrs::new(node.children().filter_map(ast::Attr::cast));
+    // Most nodes of a body have no attributes, and no contents that could
+    // remove them.
+    let mut attrs = attrs(node).peekable();
+    if attrs.peek().is_none() {
+        return contents_enabled(node, diagnostics);
+    }
+    let attrs = crate::cfg::Attrs::new(attrs);
     let mut enabled = attrs.errors.is_empty();
     diagnostics.extend(
         attrs
@@ -2201,18 +2239,19 @@ fn item_enabled_with_test_context(
             });
         }
     }
-    // Inner attributes belong to the enclosing module, and can remove it
-    // before its name, imports, or macros are collected.
-    if matches!(
+    enabled & contents_enabled(node, diagnostics)
+}
+
+/// Inner attributes belong to the enclosing module, and can remove it
+/// before its name, imports, or macros are collected.
+fn contents_enabled(node: SyntaxNode<'_>, diagnostics: &mut Vec<Diagnostic>) -> bool {
+    !matches!(
         node.kind(),
         SyntaxKind::MODULE | SyntaxKind::FN | SyntaxKind::IMPL | SyntaxKind::TRAIT
-    ) && let Some(list) = node
+    ) || node
         .children()
         .find(|n| matches!(n.kind(), SyntaxKind::ITEM_LIST | SyntaxKind::BLOCK_EXPR))
-    {
-        enabled &= item_enabled(list, diagnostics);
-    }
-    enabled
+        .is_none_or(|list| item_enabled(list, diagnostics))
 }
 
 /// Positions whose enclosing lowering step can remove the attributed node.
@@ -2265,8 +2304,6 @@ pub(crate) fn invisible_expr(node: SyntaxNode<'_>) -> Option<ast::Expr<'_>> {
     }
 }
 
-/// A path to a trait, as [`lower_generic_path`], where the last segment
-/// may have `Fn`-family arguments: `Fn(i32) -> i32`.
 /// A path as written, without generic arguments; `None` (reported) if it
 /// has any or is malformed. For `use` declarations and visibilities.
 pub(crate) fn lower_path(path: ast::Path<'_>, diagnostics: &mut Vec<Diagnostic>) -> Option<Path> {
@@ -2295,6 +2332,8 @@ pub(crate) fn lower_generic_path(
     lower_path_with(path, false, diagnostics)
 }
 
+/// A path to a trait, as [`lower_generic_path`], where the last segment
+/// may have `Fn`-family arguments: `Fn(i32) -> i32`.
 fn lower_trait_path(path: ast::Path<'_>, diagnostics: &mut Vec<Diagnostic>) -> Option<Path> {
     lower_path_with(path, true, diagnostics)
 }
@@ -2358,13 +2397,7 @@ fn lower_path_with(
             return None;
         }
     }
-    // A leading `::`, not a turbofish's.
-    let leading = |segment: &ast::PathSegment<'_>| {
-        let colons = segment.colon2_token()?;
-        let name = segment.name_ref()?;
-        Some(colons.raw_range().start() < name.syntax().raw_range().start())
-    };
-    let mut anchor = if qself.is_none() && leading(&segments[0]) == Some(true) {
+    let mut anchor = if qself.is_none() && segments[0].leading_colons().is_some() {
         PathAnchor::Global
     } else {
         PathAnchor::Plain
@@ -2422,6 +2455,11 @@ fn lower_path_with(
             };
             anchors += 1;
         } else if kind == Some(T![self]) && i == 0 && count > 1 {
+            if anchor == PathAnchor::Global {
+                let message = "global paths cannot start with `self`";
+                diagnostics.push(Diagnostic::new(range, message));
+                return None;
+            }
             anchor = PathAnchor::SelfModule;
             anchors += 1;
         } else if kind == Some(T![self]) && i != 0 && i + 1 != count {
@@ -2531,11 +2569,11 @@ pub(crate) fn lower_generic_args(
                 continue;
             }
             ast::GenericArg::ConstArg(arg) => {
-                types.push(TypeRef::Const(lower_const_arg(
+                types.push(TypeRef::Const(Box::new(lower_const_arg(
                     arg.expr(),
                     range,
                     diagnostics,
-                )));
+                ))));
                 ranges.push(range);
                 continue;
             }
@@ -2692,9 +2730,6 @@ fn param_projections(ty: &TypeRef, params: &[GenericParam], out: &mut Vec<TypeRe
     }
 }
 
-/// The value of an enum discriminant written as an integer literal,
-/// optionally negated, without a suffix or with `isize`'s, the type rustc
-/// gives discriminants by default.
 /// A discriminant written as an integer literal, `5` or `-5`: whether it
 /// is negated, its value, and its suffix and the literal's range if it
 /// has one.
@@ -2769,7 +2804,7 @@ const REPR_INTS: &[&str] = &[
 
 /// A path into physical embedded core, as `#[derive]` names its traits and their
 /// types.
-fn core_path(module: &str, name: &str, _in_core: bool) -> Path {
+fn core_path(module: &str, name: &str) -> Path {
     // Compiler-generated paths name the physical embedded core crate even
     // when edition-2015 user code cannot name it through the crate root.
     let anchor = PathAnchor::DefinitionCrate(CrateId(0));
@@ -3103,8 +3138,8 @@ fn lower_bounds(
                     range,
                 };
                 match binder {
-                    Some(Some(names)) if apply_bound_binder(&mut lowered, &names, diagnostics) => {}
-                    Some(_) => {
+                    Some(Some(names)) => apply_bound_binder(&mut lowered, &names),
+                    Some(None) => {
                         unsupported(diagnostics, range, "higher-ranked bounds");
                         continue;
                     }
@@ -3288,10 +3323,9 @@ fn lower_impl_trait(it: ast::ImplTraitType<'_>, diagnostics: &mut Vec<Diagnostic
                     path,
                     range: bound_range,
                 };
-                if apply_bound_binder(&mut lowered, &bound_names, diagnostics) {
-                    bounds.push(lowered);
-                    names.push(collapse(bound.syntax().text()));
-                }
+                apply_bound_binder(&mut lowered, &bound_names);
+                bounds.push(lowered);
+                names.push(collapse(bound.syntax().text()));
             }
             continue;
         } else {
@@ -3384,6 +3418,80 @@ fn visit_impl_traits(ty: &mut TypeRef, at: Nested, f: &mut dyn FnMut(&mut TypeRe
         | TypeRef::Const(_)
         | TypeRef::Error => {}
     }
+}
+
+/// Whether `ty`, an `impl` block's self type, mentions one of the block's
+/// parameters or an elided lifetime, which is one too. `bound` says that
+/// elided lifetimes here belong to a function type around them.
+fn mentions_params(ty: &TypeRef, generics: &Generics, bound: bool) -> bool {
+    let lifetime = |l: Option<LifetimeRef>| match l {
+        Some(l) if !l.is_anonymous() => generics.lifetimes.iter().any(|p| p.name == l.name),
+        _ => !bound,
+    };
+    let len = |len: &ArrayLen| match &len.kind {
+        ArrayLenKind::Path(path) => path_mentions_params(path, generics, bound),
+        _ => false,
+    };
+    match ty {
+        TypeRef::Path(path) => path_mentions_params(path, generics, bound),
+        TypeRef::Tuple(types) => types.iter().any(|t| mentions_params(t, generics, bound)),
+        TypeRef::Ref {
+            lifetime: l,
+            pointee,
+            ..
+        } => lifetime(*l) || mentions_params(pointee, generics, bound),
+        TypeRef::Ptr { pointee, .. } | TypeRef::Slice(pointee) => {
+            mentions_params(pointee, generics, bound)
+        }
+        TypeRef::Array { elem, len: n } => len(n) || mentions_params(elem, generics, bound),
+        TypeRef::Const(n) => len(n),
+        TypeRef::FnPtr { params, ret, .. } => params
+            .iter()
+            .chain([&**ret])
+            .any(|t| mentions_params(t, generics, true)),
+        TypeRef::Dyn(d) => {
+            d.lifetime.is_some_and(|l| lifetime(Some(l)))
+                || (d.bounds.iter()).any(|b| path_mentions_params(&b.path, generics, bound))
+        }
+        TypeRef::Never
+        | TypeRef::Infer
+        | TypeRef::ImplTrait(_)
+        | TypeRef::ImplParam(_)
+        | TypeRef::Opaque(_)
+        | TypeRef::Error => false,
+    }
+}
+
+/// [`mentions_params`] for a path.
+fn path_mentions_params(path: &Path, generics: &Generics, bound: bool) -> bool {
+    fn args_mention(args: &GenericArgs, generics: &Generics, bound: bool) -> bool {
+        let bound = bound || args.parenthesized;
+        args.lifetimes.iter().any(|l| match l.is_anonymous() {
+            true => !bound,
+            false => generics.lifetimes.iter().any(|p| p.name == l.name),
+        }) || args
+            .types
+            .iter()
+            .any(|t| mentions_params(t, generics, bound))
+            || args.bindings.iter().any(|b| {
+                mentions_params(&b.ty, generics, bound)
+                    || (b.args.as_ref()).is_some_and(|a| args_mention(a, generics, bound))
+            })
+    }
+    let first = match (path.anchor, path.segments.first()) {
+        (PathAnchor::Plain, Some(&first)) if path.qself.is_none() => Some(first),
+        _ => None,
+    };
+    first.is_some_and(|name| generics.params.iter().any(|p| p.name == name))
+        || path.qself.as_ref().is_some_and(|q| {
+            mentions_params(&q.ty, generics, bound)
+                || (q.trait_.as_ref()).is_some_and(|t| path_mentions_params(t, generics, bound))
+        })
+        || path
+            .args
+            .iter()
+            .flatten()
+            .any(|args| args_mention(args, generics, bound))
 }
 
 /// [`visit_impl_traits`] for the types in `path`.
@@ -3631,7 +3739,10 @@ fn bind_async_parameter_lifetimes(path: &mut Path, lifetimes: &mut Vec<LifetimeP
         match ty {
             TypeRef::Path(path) => bind_async_parameter_lifetimes(path, lifetimes),
             TypeRef::Ref {
-                lifetime, amp, pointee, ..
+                lifetime,
+                amp,
+                pointee,
+                ..
             } => {
                 if lifetime.is_none_or(|l| l.is_anonymous()) {
                     let range = lifetime.map_or(*amp, |l| l.range);
@@ -4094,7 +4205,6 @@ fn lower_fn_ptr(ptr: ast::FnPtrType<'_>, diagnostics: &mut Vec<Diagnostic>) -> T
     }
 }
 
-/// Whether `name` is a primitive type's.
 /// The [`ImplTarget::Primitive`] name of `core`'s `impl<T> [T]` blocks,
 /// which no path can name.
 pub fn slice_target() -> Symbol {
@@ -4113,6 +4223,7 @@ pub fn raw_ptr_target(mutable: bool) -> Symbol {
     Symbol::intern(if mutable { "mut_ptr" } else { "const_ptr" })
 }
 
+/// Whether `name` is a primitive type's.
 pub fn is_primitive(name: Symbol) -> bool {
     [
         sym::bool,
@@ -4217,38 +4328,16 @@ fn binder_names(
     Some(names)
 }
 
-fn apply_bound_binder(
-    bound: &mut Bound,
-    names: &[Symbol],
-    diagnostics: &mut Vec<Diagnostic>,
-) -> bool {
-    if bind_fn_lifetimes(&mut bound.path, names, diagnostics) {
-        return true;
-    }
-    let mut combined = names.to_vec();
-    combined.extend_from_slice(&bound.bound_lifetimes);
-    bound.bound_lifetimes = combined.into();
-    true
-}
-
-/// Retains a Fn-family binder so region lowering can correlate repeated
-/// occurrences on references and nested generic arguments.
-fn bind_fn_lifetimes(
-    path: &mut Path,
-    names: &[Symbol],
-    _diagnostics: &mut Vec<Diagnostic>,
-) -> bool {
-    let last = path.segments.len().saturating_sub(1);
-    let Some(Some(args)) = path.args.get_mut(last) else {
-        return false;
+/// Adds the lifetimes a `for<..>` binder declares to `bound`. A Fn-family
+/// trait's argument list keeps them, so that region lowering can correlate
+/// repeated occurrences on references and nested generic arguments.
+fn apply_bound_binder(bound: &mut Bound, names: &[Symbol]) {
+    let last = bound.path.segments.len().saturating_sub(1);
+    let lifetimes = match bound.path.args.get_mut(last) {
+        Some(Some(args)) if args.parenthesized => &mut args.bound_lifetimes,
+        _ => &mut bound.bound_lifetimes,
     };
-    if !args.parenthesized {
-        return false;
-    }
-    let mut combined = names.to_vec();
-    combined.extend_from_slice(&args.bound_lifetimes);
-    args.bound_lifetimes = combined.into();
-    true
+    *lifetimes = names.iter().chain(lifetimes.iter()).copied().collect();
 }
 
 /// The ABI of `extern "name"`, `extern` (C) or no `extern` (Rust), with
@@ -4313,12 +4402,7 @@ mod drop_parameter_tests {
         assert!(parsed.errors().is_empty());
         let imp = parsed.root().children().find_map(ast::Impl::cast).unwrap();
         let mut errors = Vec::new();
-        let generics = collect_impl_generics(
-            imp.generic_param_list(),
-            None,
-            true,
-            &mut errors,
-        );
+        let generics = collect_impl_generics(imp.generic_param_list(), None, true, &mut errors);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             generics

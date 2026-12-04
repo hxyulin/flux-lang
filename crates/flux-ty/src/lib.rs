@@ -16,6 +16,7 @@
 //! checking: calls to `unsafe` functions need an `unsafe` block, and
 //! assignments need a `mut` binding.
 
+mod alias_cache;
 pub mod const_dependencies;
 pub mod entry;
 pub mod flib;
@@ -63,13 +64,13 @@ pub use flux_ty_ir::{
     AdtId, AliasTy, ArgTys, Builtins, ClosureArgs, ClosureId, ClosureKind, ClosureOwner,
     ConstInstance, DeferredAutoTrait, DynTy, FloatTy, FnDefTy, FnProjection, FnPtrRegions,
     FnRegion, FnSig, FnSigTy, GenericArgs, InferVar, Instance, IntTy, LenValues, Metadata,
-    Mutability, OpaqueSig, OpaqueTy, ParamTy, Signatures, Ty, TyKind, async_fn_trait_kind, fn_trait,
-    fn_trait_kind, is_call_trait, params_of, subst_list, symbol_list,
+    Mutability, OpaqueSig, OpaqueTy, ParamTy, Signatures, Ty, TyKind, async_fn_trait_kind,
+    fn_trait, fn_trait_kind, is_call_trait, params_of, subst_list, symbol_list,
 };
-use flux_ty_ir::{impl_index, in_scope, mentions_param, overlap, ty};
+use flux_ty_ir::{constrains_param, impl_index, in_scope, overlap, ty, uses_param};
 pub use infer::{
-    BuiltinMethod, Capture, CaptureMode, CaptureProj, ClosureInfo, InferenceResult, Method,
-    OverloadedDeref, c_char_ptr, c_str_ref, infer_body, infer_const,
+    Capture, CaptureMode, CaptureProj, ClosureInfo, InferenceResult, Method, OverloadedDeref,
+    c_str_ref, infer_body, infer_const,
 };
 pub use traits::{Predicate, Projection, TraitRef, TraitSig};
 
@@ -128,27 +129,6 @@ fn duplicate_assoc_items(
     }
 }
 
-/// Whether `ty` uses generic parameter `index`, through associated types
-/// (`T::Out`) too, as a struct's fields may.
-fn uses_param(ty: Ty, index: u32) -> bool {
-    match ty.kind() {
-        TyKind::Alias(alias) => alias
-            .args
-            .iter()
-            .chain(alias.family_args)
-            .any(|&t| uses_param(t, index)),
-        TyKind::Opaque(opaque) => opaque.args.iter().any(|&t| uses_param(t, index)),
-        TyKind::RawPtr(_, t) | TyKind::Ref(_, t) | TyKind::Slice(t) => uses_param(t, index),
-        TyKind::Array(t, len) => uses_param(t, index) || mentions_param(len, index),
-        TyKind::Tuple(list) | TyKind::Adt(_, list) | TyKind::Closure(_, list) => {
-            list.iter().any(|&t| uses_param(t, index))
-        }
-        TyKind::FnPtr(_) | TyKind::Dynamic(_) => ty.children().any(|t| uses_param(t, index)),
-        _ => mentions_param(ty, index),
-    }
-}
-
-/// The parameters of `generics` as types, numbered from `first`.
 /// The bounds of `function`'s opaque types, resolved in `scope`, its
 /// signature's: each in terms of the function's generic parameters and,
 /// for the opaque type itself, one after them.
@@ -251,15 +231,20 @@ fn check_alias(
             push(range, message);
         }
     }
-    if alias_cycle(items, id) {
+    let mut expansion_errors = Vec::new();
+    let ty = expand_alias(
+        items,
+        id,
+        lens,
+        Some(&sigs.trait_defaults),
+        &mut expansion_errors,
+    );
+    if ty.has_error() && alias_cycle(items, id) {
         let earlier = items
             .type_aliases
             .iter()
             .take(id.index())
-            .any(|(other, _)| {
-                reaches_alias(items, other, id, &mut Vec::new())
-                    && reaches_alias(items, id, other, &mut Vec::new())
-            });
+            .any(|(other, _)| reaches_alias(items, other, id) && reaches_alias(items, id, other));
         if !earlier {
             push(
                 alias.ty_range,
@@ -294,7 +279,7 @@ fn check_alias(
         },
         &mut errors,
     );
-    let ty = expand_alias(items, id, lens, Some(&sigs.trait_defaults), &mut errors);
+    errors.append(&mut expansion_errors);
     for (range, message) in errors {
         push(range, message);
     }
@@ -511,11 +496,15 @@ pub fn check_main(items: &ItemTree, sigs: &Signatures) -> Option<Diagnostic> {
     if items.uses_native_entry(krate) {
         if data.no_std && !items.std_available(root) {
             let dispatch = Symbol::intern("__flux_dispatch_panic");
-            let count = items.functions.values().filter(|function| {
-                function.link_name == Some(dispatch)
-                    && !function.is_extern
-                    && !items.is_core(function.loc.module)
-            }).count();
+            let count = items
+                .functions
+                .values()
+                .filter(|function| {
+                    function.link_name == Some(dispatch)
+                        && !function.is_extern
+                        && !items.is_core(function.loc.module)
+                })
+                .count();
             if count != 1 {
                 let message = if count == 0 {
                     "`#[panic_handler]` function required, but not found"
@@ -907,6 +896,7 @@ fn check(
         };
     }
     let items = &hir.items;
+    let _aliases = alias_cache::reuse_aliases(items, &sigs.trait_defaults);
     let mut queue: Vec<FunctionId> = Vec::new();
     // The functions whose targets are queued already: a trait method
     // called from every body would queue all its blocks' for each.
@@ -1189,7 +1179,7 @@ fn check(
     }
     Diagnostic::sort(&mut diagnostics);
     let (expectation_errors, mut warnings) =
-        items.lint_expectation_diagnostics(&["overflowing_literals"]);
+        items.lint_expectation_diagnostics(&["overflowing_literals", "static_mut_refs"]);
     diagnostics.extend(expectation_errors.into_iter().map(|mut d| {
         items.resolve_diagnostic(&mut d);
         d
@@ -1375,6 +1365,7 @@ pub fn check_deferred_patterns(
             &result.resolved_patterns,
             &result.pat_derefs,
             &result.expr_types,
+            &result.field_derefs,
             &values,
             &[],
         );
@@ -1568,7 +1559,9 @@ fn supported_union_field(
                 && supported_union_field(items, sigs, elem, checked, depth + 1)
         }
         // PhantomData has no storage, even when its argument carries a region.
-        TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "phantom_data") => true,
+        TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "phantom_data") => {
+            true
+        }
         // NonNull stores its raw pointer, including when the pointee is an
         // associated type. Apply the same metadata and region checks as for
         // a raw pointer field, without treating the pointee as stored data.
@@ -1583,20 +1576,11 @@ fn supported_union_field(
             args.iter().all(|&arg| {
                 matches!(arg.kind(), TyKind::Value(_))
                     || supported_union_field(items, sigs, arg, checked, depth + 1)
-            })
-                && flux_solve::contents(sigs, ty).is_some_and(|fields| {
-                    fields.iter().enumerate().all(|(i, &field)| {
-                        supported_union_member(
-                            items,
-                            sigs,
-                            adt.strukt,
-                            i,
-                            field,
-                            checked,
-                            depth + 1,
-                        )
-                    })
+            }) && flux_solve::contents(sigs, ty).is_some_and(|fields| {
+                fields.iter().enumerate().all(|(i, &field)| {
+                    supported_union_member(items, sigs, adt.strukt, i, field, checked, depth + 1)
                 })
+            })
         }
         _ => false,
     };

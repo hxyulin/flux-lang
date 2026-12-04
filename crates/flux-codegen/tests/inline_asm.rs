@@ -98,7 +98,10 @@ fn standard_hints_survive_optimization() {
     );
     assert!(spin_hint, "spin_loop must emit the processor hint");
     for (target, instruction) in [
-        (flux_codegen::Target::Aarch64AppleDarwin, &b"\xdf\x3f\x03\xd5"[..]),
+        (
+            flux_codegen::Target::Aarch64AppleDarwin,
+            &b"\xdf\x3f\x03\xd5"[..],
+        ),
         (flux_codegen::Target::X86_64LinuxGnu, &b"\xf3\x90"[..]),
     ] {
         let object = flux_codegen::compile_object(
@@ -107,6 +110,10 @@ fn standard_hints_survive_optimization() {
             keel_opt::OptimizationTier::None,
         )
         .unwrap();
-        assert!(object.windows(instruction.len()).any(|bytes| bytes == instruction));
+        assert!(
+            object
+                .windows(instruction.len())
+                .any(|bytes| bytes == instruction)
+        );
     }
 }

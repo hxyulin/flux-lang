@@ -10,6 +10,7 @@ mod event;
 mod grammar;
 mod input;
 
+pub use crate::lexer::TokenFlags;
 pub use event::{Event, Output};
 pub use input::Input;
 
@@ -22,7 +23,7 @@ use crate::T;
 pub fn parse_source_file(input: &Input) -> Output {
     let mut p = Parser::new(input);
     grammar::source_file(&mut p);
-    p.output
+    p.finish()
 }
 
 /// A kind of syntax a macro's matcher can name (`$e:expr`), or that a
@@ -64,7 +65,7 @@ pub fn parse_expansion(input: &Input, fragment: Fragment) -> Output {
     let mut p = Parser::new(input);
     p.eof_ends_block = true;
     grammar::expansion(&mut p, fragment);
-    p.output
+    p.finish()
 }
 
 /// The error a fragment with tokens after it has, at the first of them.
@@ -81,6 +82,10 @@ pub fn fragment_len(input: &Input, start: usize, fragment: Fragment) -> Option<u
 pub fn fragment_or_error(input: &Input, start: usize, fragment: Fragment) -> Result<usize, usize> {
     let mut p = Parser::starting_at(input, start);
     grammar::fragment(&mut p, fragment);
+    if let Some(&(token, _)) = p.output.misplaced_docs.first() {
+        let doc = input.docs().iter().find(|doc| doc.token == token);
+        return Err(doc.map_or(start, |doc| doc.before as usize));
+    }
     let mut pos = start;
     for e in &p.output.events {
         match *e {
@@ -104,6 +109,10 @@ impl TokenSet {
         let mut i = 0;
         while i < kinds.len() {
             let k = kinds[i] as usize;
+            assert!(
+                kinds[i].composite_parts().is_none(),
+                "lookahead sees the parts of composite tokens"
+            );
             bits[k / 64] |= 1 << (k % 64);
             i += 1;
         }
@@ -141,39 +150,148 @@ pub(crate) struct Parser<'i> {
     /// Owner grammar for foreign qualifiers and legacy anonymous parameters.
     /// Item fragments have no enclosing owner until their expansion is placed.
     item_owner: SyntaxKind,
+    /// The first of the input's doc comments not yet passed, and the token
+    /// it is before (`u32::MAX` when there is none).
+    doc: usize,
+    doc_before: u32,
+    /// How many constructs enclose the current token; see [`Parser::enter`].
+    depth: u32,
+    /// Nesting was too deep: the rest of the input is skipped and has no
+    /// errors of its own.
+    abandoned: bool,
 }
 
 const STEP_LIMIT: u32 = 15_000_000;
 
+/// How deeply constructs may nest. Each level takes native stack, here and
+/// in later phases, which overflow at about this depth.
+const DEPTH_LIMIT: u32 = 4096;
+
 impl<'i> Parser<'i> {
     fn new(input: &'i Input) -> Parser<'i> {
-        Parser {
-            input,
-            pos: 0,
-            output: Output {
-                // About two events per token.
-                events: Vec::with_capacity(input.len() * 2 + 2),
-                errors: Vec::new(),
-            },
-            steps: 0,
-            eof_ends_block: false,
-            item_owner: SOURCE_FILE,
-        }
+        // About two events per token.
+        Parser::with_capacity(input, 0, input.len() * 2 + 2)
     }
 
     /// A parser for a fragment starting at token `start`, which does not
     /// expect to read the rest of the input.
     fn starting_at(input: &'i Input, start: usize) -> Parser<'i> {
+        Parser::with_capacity(input, start, 16)
+    }
+
+    fn with_capacity(input: &'i Input, start: usize, events: usize) -> Parser<'i> {
+        let doc = input
+            .docs()
+            .partition_point(|doc| (doc.before as usize) < start);
         Parser {
             input,
             pos: start,
             output: Output {
-                events: Vec::with_capacity(16),
+                events: Vec::with_capacity(events),
                 errors: Vec::new(),
+                misplaced_docs: Vec::new(),
             },
             steps: 0,
             eof_ends_block: false,
             item_owner: SOURCE_FILE,
+            doc,
+            doc_before: input.docs().get(doc).map_or(u32::MAX, |doc| doc.before),
+            depth: 0,
+            abandoned: false,
+        }
+    }
+
+    /// The output, once all of the input is parsed.
+    fn finish(mut self) -> Output {
+        self.reject_docs("expected item after doc comment");
+        self.output
+    }
+
+    /// Enters a construct that can contain itself, which [`Parser::leave`]
+    /// ends. Returns `false` when too many are open: the parser then
+    /// reports it and skips the rest of the input, so that it cannot
+    /// overflow the stack.
+    pub(crate) fn enter(&mut self) -> bool {
+        if self.depth == DEPTH_LIMIT {
+            self.abandon_input();
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    #[cold]
+    fn abandon_input(&mut self) {
+        if self.abandoned {
+            return;
+        }
+        let m = self.start();
+        self.error("nesting too deep");
+        self.abandoned = true;
+        while !self.at_end() {
+            self.bump_any();
+        }
+        m.complete(self, ERROR);
+    }
+
+    // Doc comments are attributes to rustc, so they may stand only where
+    // attributes may. The grammar calls these functions there; passing a
+    // doc comment anywhere else reports it.
+
+    /// Accepts the inner doc comments (`//!`) before the next token.
+    pub(crate) fn inner_docs(&mut self) {
+        while self.at_doc() && self.input.docs()[self.doc].inner {
+            self.pass_doc();
+        }
+    }
+
+    /// Accepts the outer doc comments (`///`) before the next token.
+    pub(crate) fn outer_docs(&mut self) {
+        while self.at_doc() {
+            if self.input.docs()[self.doc].inner {
+                self.misplaced_doc("expected outer doc comment");
+            }
+            self.pass_doc();
+        }
+    }
+
+    /// Accepts every doc comment before the next token, as macros do.
+    pub(crate) fn any_docs(&mut self) {
+        while self.at_doc() {
+            self.pass_doc();
+        }
+    }
+
+    /// Reports the doc comments before the next token, which document
+    /// nothing.
+    #[inline]
+    pub(crate) fn reject_docs(&mut self, message: &'static str) {
+        if self.at_doc() {
+            self.misplaced_doc(message);
+            self.any_docs();
+        }
+    }
+
+    #[inline]
+    fn at_doc(&self) -> bool {
+        self.doc_before as usize <= self.pos
+    }
+
+    fn pass_doc(&mut self) {
+        self.doc += 1;
+        let next = self.input.docs().get(self.doc);
+        self.doc_before = next.map_or(u32::MAX, |doc| doc.before);
+    }
+
+    #[cold]
+    fn misplaced_doc(&mut self, message: &'static str) {
+        if !self.abandoned {
+            let token = self.input.docs()[self.doc].token;
+            self.output.misplaced_docs.push((token, message));
         }
     }
 
@@ -255,7 +373,7 @@ impl<'i> Parser<'i> {
     }
 
     pub(crate) fn at_union(&mut self) -> bool {
-        self.at(IDENT) && self.input.is_union_keyword(self.pos)
+        self.at(IDENT) && self.input.has(self.pos, TokenFlags::UNION)
     }
 
     pub(crate) fn bump_union(&mut self) {
@@ -264,7 +382,7 @@ impl<'i> Parser<'i> {
     }
 
     pub(crate) fn at_contextual_dyn(&mut self) -> bool {
-        self.at(IDENT) && self.input.is_dyn_keyword(self.pos)
+        self.at(IDENT) && self.input.has(self.pos, TokenFlags::DYN)
     }
 
     pub(crate) fn bump_contextual_dyn(&mut self) {
@@ -272,8 +390,24 @@ impl<'i> Parser<'i> {
         self.do_bump(DYN_KW, 1);
     }
 
+    /// At the `raw` of `&raw const place`.
+    pub(crate) fn at_raw(&mut self) -> bool {
+        self.at(IDENT) && self.input.has(self.pos, TokenFlags::RAW)
+    }
+
+    /// At `macro_rules`, which a `!` and a name may follow.
+    pub(crate) fn at_macro_rules(&mut self) -> bool {
+        self.at(IDENT) && self.input.has(self.pos, TokenFlags::MACRO_RULES)
+    }
+
+    /// At the delimiter a macro expander wrote around a fragment, with
+    /// [`TokenFlags::TYPE_PAREN`] and the like for a kind of fragment.
+    pub(crate) fn at_fragment(&self, flags: TokenFlags) -> bool {
+        self.input.has(self.pos, flags)
+    }
+
     pub(crate) fn at_safe(&mut self) -> bool {
-        self.at(IDENT) && self.input.is_safe_keyword(self.pos)
+        self.at(IDENT) && self.input.has(self.pos, TokenFlags::SAFE)
     }
 
     pub(crate) fn bump_safe(&mut self) {
@@ -282,7 +416,7 @@ impl<'i> Parser<'i> {
     }
 
     pub(crate) fn at_default(&mut self) -> bool {
-        self.at(IDENT) && self.input.is_default_keyword(self.pos)
+        self.at(IDENT) && self.input.has(self.pos, TokenFlags::DEFAULT)
     }
 
     pub(crate) fn bump_default(&mut self) {
@@ -299,6 +433,7 @@ impl<'i> Parser<'i> {
     }
 
     fn do_bump(&mut self, kind: SyntaxKind, n_raw_tokens: u8) {
+        self.reject_docs("found a documentation comment that doesn't document anything");
         self.pos += n_raw_tokens as usize;
         self.steps = 0;
         self.output.events.push(Event::Token { kind, n_raw_tokens });
@@ -314,6 +449,9 @@ impl<'i> Parser<'i> {
     }
 
     pub(crate) fn error(&mut self, message: impl Into<String>) {
+        if self.abandoned {
+            return;
+        }
         let index = self.output.errors.len() as u32;
         self.output.errors.push(message.into());
         self.output.events.push(Event::Error { index });
@@ -355,6 +493,17 @@ impl<'i> Parser<'i> {
             self.bump_any();
             m.complete(self, ERROR);
         }
+    }
+
+    /// Reports an error where `m` was started, instead of making a node.
+    pub(crate) fn error_at(&mut self, mut m: Marker, message: &str) {
+        m.armed = false;
+        if self.abandoned {
+            return;
+        }
+        let index = self.output.errors.len() as u32;
+        self.output.errors.push(message.to_owned());
+        self.output.events[m.pos as usize] = Event::Error { index };
     }
 
     pub(crate) fn start(&mut self) -> Marker {
@@ -421,6 +570,19 @@ impl CompletedMarker {
             _ => unreachable!("completed marker does not point at a Start event"),
         }
         new
+    }
+
+    /// The operator, if this is a binary expression. `precede` started its
+    /// node after the left operand, right before the operator.
+    pub(crate) fn binary_operator(self, p: &Parser<'_>) -> Option<SyntaxKind> {
+        match p.output.events[self.pos as usize..] {
+            [
+                Event::Start { kind: BIN_EXPR, .. },
+                Event::Token { kind, .. },
+                ..,
+            ] => Some(kind),
+            _ => None,
+        }
     }
 
     /// Makes this node start where `m` was started instead, so that it

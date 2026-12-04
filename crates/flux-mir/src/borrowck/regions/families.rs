@@ -1046,7 +1046,9 @@ impl Cx<'_> {
         for (index, row) in binding.types.into_iter().enumerate() {
             match row {
                 Some(row) => types.push(row),
-                None if self.slots(self.normalize(header_args[index])) == 0 => types.push(Vec::new()),
+                None if self.slots(self.normalize(header_args[index])) == 0 => {
+                    types.push(Vec::new())
+                }
                 None => return None,
             }
         }
@@ -1469,11 +1471,18 @@ pub(super) fn impl_family_values_match(
                         .iter()
                         .filter(|previous| previous.bound == output.bound)
                         .count();
-                    let family = owner_table.associated_inputs.get(binding).map_or(&[][..], |row| row);
+                    let family = owner_table
+                        .associated_inputs
+                        .get(binding)
+                        .map_or(&[][..], |row| row);
                     if family.len() != alias.family_lifetimes as usize {
                         return None;
                     }
-                    let family = family.iter().copied().map(map_output).collect::<Option<Vec<_>>>()?;
+                    let family = family
+                        .iter()
+                        .copied()
+                        .map(map_output)
+                        .collect::<Option<Vec<_>>>()?;
                     let actual_ty = cx.normalize(Ty::alias(alias));
                     let expected_ty = cx.normalize(projection.ty.subst(&args));
                     if actual_ty != expected_ty {
@@ -1706,7 +1715,10 @@ impl Cx<'_> {
             .iter()
             .filter(|previous| previous.bound == output.bound)
             .count();
-        let bound_family = bound.associated_inputs.get(binding).map_or(&[][..], |row| row);
+        let bound_family = bound
+            .associated_inputs
+            .get(binding)
+            .map_or(&[][..], |row| row);
         if (bound_trait.trait_ != alias.trait_
             && (!bound.lifetimes.is_empty() || alias.args.len() != 1))
             || bound.lifetimes.len() != outer_owner.len()

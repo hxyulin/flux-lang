@@ -483,7 +483,7 @@ pub trait Read {
     }
 
     fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
-    fn take(self, limit: u64) -> Take<Self> where Self: Sized { Take { inner: self, limit } }
+    fn take(self, limit: u64) -> Take<Self> where Self: Sized { Take { inner: self, len: limit, limit } }
     fn bytes(self) -> Bytes<Self> where Self: Sized { Bytes { inner: self } }
 }
 

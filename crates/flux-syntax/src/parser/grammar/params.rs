@@ -29,7 +29,10 @@ pub(super) fn fn_param_list(p: &mut Parser<'_>, anonymous: bool) {
         } else {
             // An or-pattern is not allowed without parentheses, but is
             // parsed, as rustc does, to say so.
-            patterns::pattern(p);
+            patterns::pattern_no_or(
+                p,
+                "function parameters require top-level or-patterns in parentheses",
+            );
             p.expect(T![:]);
             if !p.eat(T![...]) {
                 types::type_(p);

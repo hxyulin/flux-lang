@@ -12,7 +12,8 @@
 //!
 //! Imports are resolved together by iterating until nothing changes,
 //! since one import can depend on another (`use a::b;` where `a` is
-//! itself imported). Glob imports bring in every name visible to the
+//! itself imported). An import waits while another unresolved one could
+//! bind a name in its path. Glob imports bring in every name visible to the
 //! importing module, below explicit items and imports; a name two globs
 //! disagree on is ambiguous, an error only where it is used.
 
@@ -121,6 +122,20 @@ pub struct DefMap {
     /// Names whose import failed, by module: uses of them are not
     /// reported again.
     pub failed_imports: FxHashSet<(ModuleId, Symbol)>,
+    /// How many unresolved imports could still bind each name, while
+    /// imports are being resolved: what the name means otherwise, through
+    /// a glob or from outside the module, is not known yet.
+    undetermined: FxHashMap<(ModuleId, Symbol), u32>,
+}
+
+impl DefMap {
+    /// Whether an unresolved import could bind `name` in `module` over
+    /// `binding`, what it means there now.
+    fn is_undetermined(&self, module: ModuleId, name: Symbol, binding: Option<&Binding>) -> bool {
+        !self.undetermined.is_empty()
+            && !binding.is_some_and(|b| matches!(b.kind, BindingKind::Item | BindingKind::Import))
+            && self.undetermined.contains_key(&(module, name))
+    }
 }
 
 /// What a path means.
@@ -214,7 +229,7 @@ impl ItemTree {
         !self.is_core(from)
             && matches!(def, Def::Variant(id, _)
             if self.is_core(self.structs[id].loc.module)
-                && self.structs[id].name.as_str() == "c_void")
+                && crate::library::is_c_void(id))
     }
 
     fn variant_resolution(
@@ -339,6 +354,7 @@ impl ItemTree {
                     });
                     if let Some(name) = implicit
                         && self.scope_binding(root, name, Ns::Types).is_none()
+                        && !self.import_may_bind(root, name, Ns::Types)
                         && let Some(module) = self.loaded_extern_crate(name, from)
                     {
                         (module, 1)
@@ -373,6 +389,12 @@ impl ItemTree {
                     return Err(fail(At::Segment(0), "expected a path".into()));
                 };
                 let first_ns = if segments.len() == 1 { ns } else { Ns::Types };
+                if self.import_may_bind(from, first, first_ns) {
+                    return Err(ResolveError::NotFound {
+                        segment: 0,
+                        module: None,
+                    });
+                }
                 if let Some(binding) = self.scope_binding(from, first, first_ns)
                     && binding.kind == BindingKind::AmbiguousGlob
                 {
@@ -430,11 +452,14 @@ impl ItemTree {
             let name = segments[i];
             let last = i + 1 == segments.len();
             let ns_here = if last { ns } else { Ns::Types };
-            let Some(binding) = self.def_map.scopes[module.index()]
-                .ns(ns_here)
-                .get(&name)
-                .copied()
-            else {
+            let binding = self.def_map.scopes[module.index()].ns(ns_here).get(&name);
+            if self.def_map.is_undetermined(module, name, binding) {
+                return Err(ResolveError::NotFound {
+                    segment: i,
+                    module: Some(module),
+                });
+            }
+            let Some(binding) = binding.copied() else {
                 // flux's `core` is a small part of Rust's.
                 if self.is_core(module) && !self.is_core(from) {
                     let shown: Vec<String> = segments[..=i].iter().map(|s| s.to_string()).collect();
@@ -724,6 +749,24 @@ impl ItemTree {
                 _ => return None,
             }
         }
+    }
+
+    /// Whether an unresolved import could still change what `name` means
+    /// in the scope of `module`.
+    fn import_may_bind(&self, module: ModuleId, name: Symbol, ns: Ns) -> bool {
+        let mut module = module;
+        while !self.def_map.undetermined.is_empty() {
+            let binding = self.def_map.scopes[module.index()].ns(ns).get(&name);
+            if self.def_map.is_undetermined(module, name, binding) {
+                return true;
+            }
+            let data = &self.modules[module];
+            match (binding, data.block, data.parent) {
+                (None, Some(_), Some(parent)) => module = parent,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Whether importing `name` failed in `module` or a module around
@@ -1155,10 +1198,24 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
     };
     let mut private_imports = FxHashMap::default();
     let mut reexports = vec![(false, None); items.uses.len() - from];
+    for u in &items.uses[from..] {
+        if let UseKind::Named(name) | UseKind::Module(name) = u.kind {
+            let key = (u.module, name);
+            *items.def_map.undetermined.entry(key).or_default() += 1;
+        }
+    }
     loop {
         let mut progress = false;
         let mut still = Vec::new();
         for &(i, mut remaining) in &pending {
+            // An import does not shadow the names of its own path.
+            let binds = match items.uses[i].kind {
+                UseKind::Named(name) | UseKind::Module(name) => Some((items.uses[i].module, name)),
+                _ => None,
+            };
+            let held = binds.is_some_and(|key| {
+                remaining == 0b111 && release_import(&mut items.def_map.undetermined, key)
+            });
             let u = &items.uses[i];
             let module_only = matches!(
                 u.kind,
@@ -1212,6 +1269,9 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
                 }
             }
             if found.iter().all(Option::is_none) {
+                if let Some(key) = binds.filter(|_| held) {
+                    *items.def_map.undetermined.entry(key).or_default() += 1;
+                }
                 still.push((i, remaining));
                 continue;
             }
@@ -1262,7 +1322,14 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
             }
         }
         if !progress {
-            break;
+            if items.def_map.undetermined.is_empty() {
+                break;
+            }
+            // The rest wait for imports that fail, or for each other.
+            items.def_map.undetermined.clear();
+            for (_, previous) in &mut globs {
+                *previous = None;
+            }
         }
     }
     // A single import can name several namespaces. Report a visibility error
@@ -1317,6 +1384,22 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
                 error(items, u.file, range, message);
             }
             _ => report_unresolved(items, g),
+        }
+    }
+}
+
+/// Takes one import that binds `key` out of `undetermined`; whether there
+/// was one.
+fn release_import(
+    undetermined: &mut FxHashMap<(ModuleId, Symbol), u32>,
+    key: (ModuleId, Symbol),
+) -> bool {
+    match undetermined.get_mut(&key) {
+        None => false,
+        Some(1) => undetermined.remove(&key).is_some(),
+        Some(count) => {
+            *count -= 1;
+            true
         }
     }
 }
@@ -1622,8 +1705,9 @@ fn apply_glob(items: &mut ItemTree, index: usize, source: GlobSource) -> bool {
             GlobSource::Module(source) => items.def_map.scopes[source.index()]
                 .ns(ns)
                 .iter()
-                .filter(|(_, b)| {
+                .filter(|(name, b)| {
                     b.kind != BindingKind::AmbiguousGlob
+                        && !items.def_map.is_undetermined(source, **name, Some(b))
                         && items.is_visible(b.vis, module)
                         && (ns != Ns::Values || constructor_importable(items, b.def, module))
                 })
@@ -1634,38 +1718,81 @@ fn apply_glob(items: &mut ItemTree, index: usize, source: GlobSource) -> bool {
         for (name, binding) in names {
             let vis = restrict_reexport(items, vis, binding.vis);
             let vis = non_exhaustive_ctor_vis(items, ns, binding.def, vis);
-            let scope = items.def_map.scopes[module.index()].ns_mut(ns);
-            match scope.get(&name) {
-                None => {
-                    scope.insert(
-                        name,
-                        Binding {
-                            def: binding.def,
-                            vis,
-                            kind: BindingKind::Glob,
-                            file: u_file,
-                            range: u_range,
-                        },
-                    );
-                    changed = true;
-                }
+            // What the name means here now, and after this glob.
+            let existing = items.def_map.scopes[module.index()]
+                .ns(ns)
+                .get(&name)
+                .copied();
+            let bound = match existing {
+                None => Binding {
+                    def: binding.def,
+                    vis,
+                    kind: BindingKind::Glob,
+                    file: u_file,
+                    range: u_range,
+                },
+                Some(existing) if existing.kind != BindingKind::Glob => continue,
                 Some(existing)
-                    if existing.kind == BindingKind::Glob && existing.def != binding.def =>
+                    if existing.def != binding.def
+                        && glob_provides(items, module, index, ns, name, existing.def) =>
                 {
-                    scope.insert(
-                        name,
-                        Binding {
-                            kind: BindingKind::AmbiguousGlob,
-                            ..*existing
-                        },
-                    );
-                    changed = true;
+                    Binding {
+                        kind: BindingKind::AmbiguousGlob,
+                        ..existing
+                    }
                 }
-                Some(_) => {}
-            }
+                // This glob made it, and its source means another item now.
+                Some(existing) if existing.def != binding.def => Binding {
+                    def: binding.def,
+                    vis,
+                    ..existing
+                },
+                // The same item again: the more visible import counts.
+                Some(existing)
+                    if existing.vis != vis
+                        && restrict_reexport(items, existing.vis, vis) == existing.vis =>
+                {
+                    Binding {
+                        vis,
+                        file: u_file,
+                        range: u_range,
+                        ..existing
+                    }
+                }
+                Some(_) => continue,
+            };
+            items.def_map.scopes[module.index()]
+                .ns_mut(ns)
+                .insert(name, bound);
+            changed = true;
         }
     }
     changed
+}
+
+/// Whether a glob of `module` other than import `except` brings in `def` as
+/// `name`.
+fn glob_provides(
+    items: &ItemTree,
+    module: ModuleId,
+    except: usize,
+    ns: Ns,
+    name: Symbol,
+    def: Def,
+) -> bool {
+    items.uses.globs(module).any(|(index, u)| {
+        index != except
+            && match items.resolve(module, &u.path, Ns::Types) {
+                Ok(Resolved::Def(Def::Module(source))) => items.def_map.scopes[source.index()]
+                    .ns(ns)
+                    .get(&name)
+                    .is_some_and(|binding| binding.def == def),
+                Ok(Resolved::Def(Def::Struct(e))) => {
+                    matches!(def, Def::Variant(of, _) if of == e)
+                }
+                _ => false,
+            }
+    })
 }
 
 /// The variants of enum `e` in namespace `ns`, as bindings in its scope.
@@ -1859,6 +1986,18 @@ fn resolve_impls(items: &mut ItemTree, from: usize) {
             target
         };
         items.impls[id].target = target;
+    }
+    // A trait method's `#[track_caller]` is its implementations' too.
+    for imp in items.impls.values().skip(from) {
+        let Some(t) = imp.trait_ else {
+            continue;
+        };
+        for &f in &imp.functions {
+            let declared = items.traits[t].function(items, items.functions[f].name);
+            if declared.is_some_and(|declared| items.functions[declared].track_caller) {
+                items.functions[f].track_caller = true;
+            }
+        }
     }
     for imp in items.impls.values().skip(from) {
         let Some(target) = imp.target else {

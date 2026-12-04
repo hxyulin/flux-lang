@@ -1,0 +1,164 @@
+//! Comparing, searching and filling slices whose elements are their bytes.
+
+use crate::cmp::Ordering;
+use crate::intrinsics::{read_unaligned, size_of, write_bytes};
+use crate::option::Option::{self, None, Some};
+use crate::ptr;
+
+unsafe extern "C" {
+    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+}
+
+/// The identity of `T`, a constant once `T` is known. Lifetimes do not
+/// matter: the types it is compared with have none.
+#[rustc_intrinsic]
+const fn type_id<T>() -> u128 {
+    loop {}
+}
+
+pub(crate) const fn is_same<T, U>() -> bool {
+    type_id::<T>() == type_id::<U>()
+}
+
+/// Whether `T` is an integer type, `bool` or `char`: its values are equal
+/// when their bytes are, and cloning one copies them. This stands in for
+/// rustc's specializations of slices' methods.
+pub(crate) const fn is_scalar<T>() -> bool {
+    match size_of::<T>() {
+        1 => is_same::<T, u8>() || is_same::<T, i8>() || is_same::<T, bool>(),
+        2 => is_same::<T, u16>() || is_same::<T, i16>(),
+        4 => is_same::<T, u32>() || is_same::<T, i32>() || is_same::<T, char>(),
+        8 => {
+            is_same::<T, u64>()
+                || is_same::<T, i64>()
+                || is_same::<T, usize>()
+                || is_same::<T, isize>()
+        }
+        16 => is_same::<T, u128>() || is_same::<T, i128>(),
+        _ => false,
+    }
+}
+
+/// Whether `value` is a number, `bool` or `char` whose bytes are all zero,
+/// so that zeroed memory holds copies of it.
+#[inline]
+pub fn is_zero<T>(value: &T) -> bool {
+    if !is_scalar::<T>() && !is_same::<T, f32>() && !is_same::<T, f64>() {
+        return false;
+    }
+    let bytes = value as *const T as *const u8;
+    let mut i = 0;
+    // SAFETY: these types have `size_of::<T>()` initialized bytes.
+    while i < size_of::<T>() && unsafe { *bytes.add(i) } == 0 {
+        i += 1;
+    }
+    i == size_of::<T>()
+}
+
+/// Whether ordering `T` is ordering its one byte, unsigned.
+pub(crate) const fn is_unsigned_byte<T>() -> bool {
+    is_same::<T, u8>() || is_same::<T, bool>()
+}
+
+/// Whether the `count` elements at `a` and at `b` have the same bytes.
+///
+/// # Safety
+/// Both must be initialized elements of a type `is_scalar` accepts.
+pub(crate) unsafe fn equal<T, U>(a: *const T, b: *const U, count: usize) -> bool {
+    // SAFETY: the caller gives readable memory without padding.
+    count == 0 || unsafe { memcmp(a as *const u8, b as *const u8, count * size_of::<T>()) } == 0
+}
+
+/// The order of two byte strings: by their first different byte, then by
+/// their length.
+pub(crate) fn compare(a: &[u8], b: &[u8]) -> Ordering {
+    let common = if a.len() < b.len() { a.len() } else { b.len() };
+    // SAFETY: both slices have `common` bytes.
+    let order = if common == 0 { 0 } else { unsafe { memcmp(a.as_ptr(), b.as_ptr(), common) } };
+    if order != 0 { order.cmp(&0) } else { a.len().cmp(&b.len()) }
+}
+
+/// Sets `count` elements to `value`.
+///
+/// # Safety
+/// `is_scalar` must accept `T`, and `dst` must be valid for `count` writes.
+pub(crate) unsafe fn fill<T>(dst: *mut T, value: &T, count: usize) {
+    let bytes = value as *const T as *const u8;
+    let mut same = 1;
+    // SAFETY: a scalar has `size_of::<T>()` initialized bytes.
+    let first = unsafe { *bytes };
+    while same < size_of::<T>() && unsafe { *bytes.add(same) } == first {
+        same += 1;
+    }
+    if same == size_of::<T>() {
+        // SAFETY: repeating `first` gives `value`'s bytes.
+        unsafe { write_bytes(dst, first, count) };
+        return;
+    }
+    let mut i = 0;
+    while i < count {
+        // SAFETY: `i` is below `count`, and a scalar's copy is a clone.
+        unsafe { ptr::write(dst.add(i), ptr::read(value)) };
+        i += 1;
+    }
+}
+
+const LOW: u64 = 0x0101_0101_0101_0101;
+const HIGH: u64 = 0x8080_8080_8080_8080;
+
+/// The high bit of each byte of `word` that is zero, exact for the lowest
+/// such byte; above it, a byte of 1 may be marked as well.
+const fn zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(LOW) & !word & HIGH
+}
+
+/// Where `byte` first occurs in `bytes[start..end]`, which must be within
+/// `bytes`.
+pub(crate) fn find(byte: u8, bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    debug_assert!(start <= end && end <= bytes.len());
+    let base = bytes.as_ptr();
+    let repeated = byte as u64 * LOW;
+    let mut at = start;
+    while end - at >= 8 {
+        // SAFETY: the eight bytes from `at` are below `end`.
+        let word = u64::from_le(unsafe { read_unaligned(base.add(at) as *const u64) });
+        let found = zero_bytes(word ^ repeated);
+        if found != 0 {
+            return Some(at + found.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    while at < end {
+        // SAFETY: `at` is below `end`.
+        if unsafe { *base.add(at) } == byte {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Where `byte` last occurs in `bytes[start..end]`, which must be within
+/// `bytes`.
+pub(crate) fn rfind(byte: u8, bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    debug_assert!(start <= end && end <= bytes.len());
+    let base = bytes.as_ptr();
+    let repeated = byte as u64 * LOW;
+    let mut at = end;
+    while at - start >= 8 {
+        // SAFETY: the eight bytes before `at` are at or above `start`.
+        let word = unsafe { read_unaligned(base.add(at - 8) as *const u64) };
+        if zero_bytes(word ^ repeated) != 0 {
+            break;
+        }
+        at -= 8;
+    }
+    while at > start {
+        at -= 1;
+        // SAFETY: `at` is at or above `start`.
+        if unsafe { *base.add(at) } == byte {
+            return Some(at);
+        }
+    }
+    None
+}

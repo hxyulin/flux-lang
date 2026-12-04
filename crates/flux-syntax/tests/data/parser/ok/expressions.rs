@@ -37,6 +37,10 @@ fn control() {
     match x { A => 1, B => { 2 } C => 3 }
     return;
 }
+fn return_in_a_condition() {
+    if return { 1 } {}
+    match return S {} {}
+}
 fn structs() {
     let p = Point { x: 1, y };
     let q = Point { x: 2, ..p };

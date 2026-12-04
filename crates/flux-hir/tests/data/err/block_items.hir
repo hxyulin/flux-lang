@@ -2,9 +2,9 @@ fn later() -> i32 {
     0
 }
 
-fn outer(x@0: i32) -> i32 {
+fn outer(x@0: i32) -> i32 /* items */ {
     let y@1 = 5;
-    {}
+    /* items */ {}
     <error>();
     later();
     <error>();
@@ -21,7 +21,7 @@ fn uses_param() -> i32 {
 
 fn scoped() -> () {}
 
-fn private_items() -> () {
+fn private_items() -> () /* items */ {
     secret();
 }
 

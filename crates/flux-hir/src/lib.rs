@@ -59,7 +59,7 @@ pub use item_tree::{
     NativeKind, NativeLibrary, OutlivesPredicate, Owner, Param, ParamKind, Path, PathAnchor, QSelf,
     SizedDispatch, Struct, StructId, StructKind, Trait, TraitId, TraitType, TypeAlias, TypeAliasId,
     TypeOutlives, TypeRef, UseCapture, Variant, VariantData, Visibility, WherePredicate,
-    array_target, is_primitive, raw_ptr_target, slice_target,
+    array_target, enables_target_feature, is_primitive, raw_ptr_target, slice_target,
 };
 pub use library::{Core, has_default_global, is_atomic_storage, owned_box};
 pub use lower::{LoweredBody, lower_body, lower_const};

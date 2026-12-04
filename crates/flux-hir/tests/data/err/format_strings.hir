@@ -1,4 +1,4 @@
-fn main() -> () {
+fn main() -> () /* items */ {
     let x@0 = 1;
     {
         _print(<missing>);
@@ -7,6 +7,21 @@ fn main() -> () {
         _print(Arguments::new_v1_formatted((&["b ", " ", "\n"]), (&match ((&1), (&x@0), (&<error>)) {
             args@1 => [Argument::new_debug(args@1.1), Argument::from_usize(args@1.2), Argument::new_display(args@1.0)],
         }), (&[Placeholder::new(0usize, 1610612768u32, Count::Implied, Count::Implied), Placeholder::new(2usize, 536870944u32, Count::Implied, Count::Param(1usize))])));
+    };
+    {
+        _print(<missing>);
+    };
+    {
+        _print(<missing>);
+    };
+    {
+        _print(<missing>);
+    };
+    {
+        _print(<missing>);
+    };
+    {
+        _print(<missing>);
     };
     {
         _print(<missing>);
@@ -52,3 +67,8 @@ error 415..416: named argument never used
 error 445..446: multiple unused formatting arguments
 error 482..483: invalid reference to positional argument 2 (there is 1 argument)
 error 521..522: invalid reference to positional argument 3 (there is 1 argument)
+error 546..547: invalid format string: expected `}`, found `0`
+error 570..571: invalid format string: the `+` sign flag must appear after `:` in a format string
+error 596..597: invalid format string: expected `}`, found `x`
+error 622..623: invalid format string: expected `}`, found `x`
+error 648..653: invalid format string: integer `65536` does not fit into the type `u16` whose range is `0..=65535`

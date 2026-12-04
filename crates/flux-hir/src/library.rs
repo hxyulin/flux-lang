@@ -29,18 +29,28 @@ struct DisplayTypes {
     global: Option<StructId>,
     default_global: rustc_hash::FxHashSet<StructId>,
     atomic: Option<StructId>,
+    c_void: Option<StructId>,
 }
 
 /// Whether an embedded type has Global as its trailing default argument.
 pub fn has_default_global(strukt: StructId, allocator: StructId) -> bool {
-    DISPLAY_TYPES
-        .get()
-        .is_some_and(|types| types.global == Some(allocator) && types.default_global.contains(&strukt))
+    DISPLAY_TYPES.get().is_some_and(|types| {
+        types.global == Some(allocator) && types.default_global.contains(&strukt)
+    })
 }
 
 /// Whether the type is the standard library's shared backing for atomic aliases.
 pub fn is_atomic_storage(strukt: StructId) -> bool {
-    DISPLAY_TYPES.get().is_some_and(|types| types.atomic == Some(strukt))
+    DISPLAY_TYPES
+        .get()
+        .is_some_and(|types| types.atomic == Some(strukt))
+}
+
+/// Whether a struct of the embedded libraries is C's opaque void type.
+pub(crate) fn is_c_void(strukt: StructId) -> bool {
+    DISPLAY_TYPES
+        .get()
+        .is_some_and(|types| types.c_void == Some(strukt))
 }
 
 /// `alloc`'s `Box<T>` (`#[lang = "owned_box"]`). Embedded library IDs are the
@@ -57,29 +67,35 @@ pub(crate) fn note_library(items: &ItemTree) {
     DISPLAY_TYPES.get_or_init(|| {
         use crate::def_map::{Def, Ns, Resolved};
 
-        let global = items.lang_enums
-            .get(&flux_intern::Symbol::intern("global_alloc_ty"))
-            .copied();
+        let lang = |name| {
+            items
+                .lang_enums
+                .get(&flux_intern::Symbol::intern(name))
+                .copied()
+        };
+        let global = lang("global_alloc_ty");
         let mut default_global = rustc_hash::FxHashSet::default();
-        let mut atomic = None;
         for (id, data) in items.structs.iter() {
             if !items.is_core(data.loc.module) {
                 continue;
             }
-            if data.name.as_str() == "Atomic"
-                && items.module_path(data.loc.module) == "core::sync::atomic::storage"
-            {
-                atomic = Some(id);
-            }
-            if let Some((crate::TypeRef::Path(path), _)) =
-                data.generics.params.last().and_then(|param| param.default.as_ref())
+            if let Some((crate::TypeRef::Path(path), _)) = data
+                .generics
+                .params
+                .last()
+                .and_then(|param| param.default.as_ref())
                 && matches!(items.resolve(data.loc.module, path, Ns::Types),
                     Ok(Resolved::Def(Def::Struct(id))) if global == Some(id))
             {
                 default_global.insert(id);
             }
         }
-        DisplayTypes { global, default_global, atomic }
+        DisplayTypes {
+            global,
+            default_global,
+            atomic: lang("atomic"),
+            c_void: lang("c_void"),
+        }
     });
 }
 

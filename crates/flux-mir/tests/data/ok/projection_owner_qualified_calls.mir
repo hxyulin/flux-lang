@@ -141,7 +141,7 @@ fn visit_map<'de, A>(_1: A) -> Result<&u8, <A as MapAccess>::Error> {
     bb1: {
         _11 = copy _7;
         _0 = Result::Ok(copy _11);
-        drop(_1) -> bb9;
+        drop(_1) -> bb11;
     }
 
     bb2: {
@@ -162,7 +162,7 @@ fn visit_map<'de, A>(_1: A) -> Result<&u8, <A as MapAccess>::Error> {
 
     bb5: {
         _0 = Result::Err(move (_4 as #1).0);
-        drop(_1) -> bb7;
+        drop(_1) -> bb11;
     }
 
     bb6: {

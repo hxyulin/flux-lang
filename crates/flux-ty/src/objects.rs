@@ -15,15 +15,20 @@ use flux_hir::{DynRef, ItemTree, ModuleId, TraitId};
 use flux_intern::kw;
 use flux_syntax::TextRange;
 
+use flux_solve::objects::DynIncompatibility;
+
 use crate::ty::{DynTy, symbol_list};
 use crate::{Ty, TyKind, TypeScope};
 
 /// The trait object behind a reference, raw pointer or owning Box target.
 /// Its default methods must be collected even when no direct call names them.
 pub fn unsize_trait(items: &ItemTree, target: Ty) -> Option<TraitId> {
+    let target = flux_solve::pin_pointer(items, target).unwrap_or(target);
     let pointee = match target.kind() {
         TyKind::Ref(_, pointee) | TyKind::RawPtr(_, pointee) => pointee,
-        _ => flux_solve::box_pointee(target).or_else(|| crate::shared_pointee(items, target))?,
+        _ => flux_solve::box_pointee(target)
+            .or_else(|| crate::shared_pointee(items, target))
+            .or_else(|| crate::nonnull_pointee(items, target))?,
     };
     match pointee.kind() {
         TyKind::Dynamic(object) => Some(object.trait_),
@@ -58,12 +63,10 @@ fn object_self() -> Ty {
 /// `core::ptr::drop_in_place`, if `core` has it: what a vtable's drop
 /// function calls.
 pub fn drop_in_place(items: &ItemTree) -> Option<flux_hir::FunctionId> {
-    items.functions.iter().find_map(|(id, f)| {
-        let in_ptr =
-            items.is_core(f.loc.module) && items.modules[f.loc.module].name.as_str() == "ptr";
-        (in_ptr && f.owner.is_none() && f.name.as_str() == "drop_in_place" && f.has_body)
-            .then_some(id)
-    })
+    let id = *items
+        .lang_fns
+        .get(&flux_intern::Symbol::intern("drop_in_place"))?;
+    items.functions[id].has_body.then_some(id)
 }
 
 /// The type `dyn Tr<..> + 'a` stands for, written in `module`: its
@@ -162,7 +165,7 @@ pub(crate) fn resolve_dyn(
     };
     let data = &items.traits[t];
     for (i, &arg) in trait_ref.args.iter().enumerate() {
-        if crate::mentions_param(arg, u32::MAX) {
+        if crate::uses_param(arg, u32::MAX) {
             let param = data.generics.params[i].name;
             return fail(
                 errors,
@@ -173,7 +176,7 @@ pub(crate) fn resolve_dyn(
     }
     if let Some(reason) = flux_solve::objects::dyn_incompatibility(items, t) {
         // rustc points at the trait for its supertraits' `Self`.
-        let at = if reason.contains("as a type parameter") {
+        let at = if reason == DynIncompatibility::SelfInSupertrait {
             name_range
         } else {
             d.range
@@ -282,10 +285,9 @@ pub(crate) fn resolve_dyn(
         match ty.kind() {
             TyKind::Dynamic(object) => {
                 object.args.iter().chain(object.assoc_tys).all(|&argument| {
-                        crate::regions::slots(items, argument) == 0
-                            && represented_argument(items, argument)
-                    })
-                    && object.callable_signature().is_none()
+                    crate::regions::slots(items, argument) == 0
+                        && represented_argument(items, argument)
+                }) && object.callable_signature().is_none()
                     && object.quantified_signature().is_none()
                     && items.traits[object.trait_].generics.lifetimes.is_empty()
             }

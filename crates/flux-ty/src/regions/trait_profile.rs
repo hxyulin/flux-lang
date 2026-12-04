@@ -1,7 +1,7 @@
 //! The declaration representation boundary used by trait-lifetime admission.
 use flux_hir::{FunctionId, Generics, ItemTree, Owner, TraitId, TypeRef};
 
-use super::{Elided, LifetimeName, Outlives, Region, Walker, implied_outlives_with_static};
+use super::{Elided, LifetimeName, Region, Walker};
 use crate::{Signatures, Ty, TyKind, TypeScope};
 
 /// Why a declaration does not have the bounded required-method profile.
@@ -185,13 +185,7 @@ pub(crate) fn required_method_profile(
             generics: &names,
             ..TypeScope::default()
         };
-        w.elided = Elided::Fresh;
-        let lens = crate::ArrayLens {
-            values: &sigs.array_lens,
-            missing: Default::default(),
-            arg_tys: &sigs.arg_tys,
-            new_arg_tys: Default::default(),
-        };
+        let lens = crate::ArrayLens::new(&sigs.array_lens, &sigs.arg_tys);
         let scope = TypeScope {
             signature_of: Some("functions"),
             defaults: Some(&sigs.trait_defaults),
@@ -210,67 +204,21 @@ pub(crate) fn required_method_profile(
         {
             return Err(fail(TraitProfileReason::SignatureMetadata));
         }
-        let mut distinct = Vec::new();
-        let mut outlives = Vec::new();
-        for ((p, &ty), table) in f.params.iter().zip(sig.params.iter()).zip(r.params.iter()) {
-            if type_slots(items, sigs, ty, 1).is_none() {
-                return Err(fail(TraitProfileReason::SignatureType));
-            }
-            if w.regions(&p.ty, ty).as_ref() != table.as_ref() {
-                return Err(fail(TraitProfileReason::SignatureMetadata));
-            }
-            let mut own = Vec::new();
-            for &region in table.iter() {
-                if !own.contains(&region) {
-                    own.push(region);
-                }
-            }
-            distinct.extend(own);
-            implied_outlives_with_static(
-                items,
-                sigs,
-                ty,
-                table,
-                Some(Region::Static),
-                &mut outlives,
-            );
-        }
-        w.elided =
-            if f.has_self && matches!(f.params.first().map(|p| &p.ty), Some(TypeRef::Ref { .. })) {
-                Elided::Is(
-                    r.params
-                        .first()
-                        .and_then(|p| p.first())
-                        .copied()
-                        .unwrap_or(Region::Erased),
-                )
-            } else if distinct.len() == 1 {
-                Elided::Is(distinct[0])
-            } else {
-                Elided::Missing(None)
-            };
-        if type_slots(items, sigs, sig.ret, 1).is_none() {
+        if sig
+            .params
+            .iter()
+            .chain([&sig.ret])
+            .any(|&ty| method_slots(items, sigs, ty, 1, false).is_none())
+        {
             return Err(fail(TraitProfileReason::SignatureType));
         }
-        let ret = w.regions(&f.ret, sig.ret);
-        implied_outlives_with_static(
-            items,
-            sigs,
-            sig.ret,
-            &ret,
-            Some(Region::Static),
-            &mut outlives,
-        );
-        outlives.retain(|p| match *p {
-            Outlives::Region(a, b) => a != Region::Erased && b != Region::Erased && a != b,
-            Outlives::Type(_, b) => b != Region::Erased,
-        });
-        let mut unique = Vec::new();
-        for p in outlives {
-            if !unique.contains(&p) {
-                unique.push(p);
-            }
+        let (params, _) = super::resolve::parameter_regions(&mut w, f, &sig.params, sig.ret);
+        if params != r.params {
+            return Err(fail(TraitProfileReason::SignatureMetadata));
         }
+        let ret = w.regions(&f.ret, sig.ret);
+        let mut outlives = Vec::new();
+        super::resolve::assume_signature_wf(items, sigs, sig, &params, &ret, &mut outlives);
         let expected_names: Vec<_> = owner
             .names
             .iter()
@@ -281,28 +229,20 @@ pub(crate) fn required_method_profile(
                     .map(|&range| LifetimeName { name: None, range }),
             )
             .collect();
-        let valid = |region| {
-            matches!(region, Region::Static)
-                || matches!(region, Region::Param(i) if (i as usize) < r.names.len())
-        };
         if !w.errors.is_empty()
             || ret != r.ret
             || expected_names.as_slice() != r.names.as_ref()
-            || unique.as_slice() != r.outlives.as_ref()
+            || outlives.as_slice() != r.outlives.as_ref()
             || r.params
                 .iter()
                 .flatten()
                 .chain(r.ret.iter())
-                .any(|&region| !valid(region))
+                .any(|region| !valid_region(region, &r.names))
         {
             return Err(fail(TraitProfileReason::SignatureMetadata));
         }
     }
-    if items
-        .functions
-        .iter()
-        .any(|(id, f)| f.owner == Some(Owner::Trait(trait_)) && !listed.contains(&id))
-    {
+    if !lists_every_method(items, trait_, &listed) {
         return Err(fail(TraitProfileReason::OwnerMetadata));
     }
     region_free_graph(items, sigs, trait_)?;
@@ -437,12 +377,7 @@ fn method_profile(
     {
         return Err(fail(None, TraitProfileReason::OwnerMetadata));
     }
-    if projected
-        && data
-            .types
-            .iter()
-            .any(|t| !t.generics.lifetimes.is_empty())
-    {
+    if projected && data.types.iter().any(|t| !t.generics.lifetimes.is_empty()) {
         return Err(fail(None, TraitProfileReason::AssociatedItems));
     }
     if projected {
@@ -571,7 +506,8 @@ fn method_profile(
                     .and_then(|index| function.generics.params.get(index))
                     .is_some_and(|parameter| parameter.synthetic)
         };
-        let bound_type = |ty: &TypeRef| written_signature_type(ty, !projected, projected, &synthetic);
+        let bound_type =
+            |ty: &TypeRef| written_signature_type(ty, !projected, projected, &synthetic);
         for predicate in &function.generics.predicates {
             let callback = projected
                 && items
@@ -591,9 +527,7 @@ fn method_profile(
                 || predicate.bound.path.args.iter().flatten().any(|arguments| {
                     (!projected && !arguments.lifetimes.is_empty())
                         || arguments.bindings.iter().any(|binding| {
-                            !projected
-                                || binding.args.is_some()
-                                || !bound_type(&binding.ty)
+                            !projected || binding.args.is_some() || !bound_type(&binding.ty)
                         })
                         || (arguments.parenthesized && !callback)
                         || !arguments.types.iter().all(bound_type)
@@ -642,16 +576,20 @@ fn method_profile(
         };
         if !(receiver || (projected && !function.has_self))
             || signature.params.len() != function.params.len()
-            || signature.params.iter().chain((!opaque_method).then_some(&signature.ret)).any(|&ty| {
-                method_slots(
-                    items,
-                    sigs,
-                    ty,
-                    1 + data.generics.params.len() + own_names.len(),
-                    projected,
-                )
-                .is_none()
-            })
+            || signature
+                .params
+                .iter()
+                .chain((!opaque_method).then_some(&signature.ret))
+                .any(|&ty| {
+                    method_slots(
+                        items,
+                        sigs,
+                        ty,
+                        1 + data.generics.params.len() + own_names.len(),
+                        projected,
+                    )
+                    .is_none()
+                })
         {
             return Err(bad(TraitProfileReason::SignatureType));
         }
@@ -695,11 +633,7 @@ fn method_profile(
             return Err(bad(TraitProfileReason::SignatureMetadata));
         }
     }
-    if items
-        .functions
-        .iter()
-        .any(|(id, f)| f.owner == Some(Owner::Trait(trait_)) && !listed.contains(&id))
-    {
+    if !lists_every_method(items, trait_, &listed) {
         return Err(fail(None, TraitProfileReason::OwnerMetadata));
     }
     Ok(())
@@ -747,10 +681,17 @@ fn closed_const_contracts(
             scope,
             data.ty_range,
             &mut errors,
-        ) != ty || !errors.is_empty() {
+        ) != ty
+            || !errors.is_empty()
+        {
             return false;
         }
-        let names = declaration.generics.lifetimes.iter().map(|l| Some(l.name)).collect();
+        let names = declaration
+            .generics
+            .lifetimes
+            .iter()
+            .map(|l| Some(l.name))
+            .collect();
         let mut walker = Walker::new(items, data.loc.module, names);
         walker.elided = Elided::Is(Region::Static);
         let row = walker.regions(&data.ty, ty);
@@ -761,6 +702,13 @@ fn closed_const_contracts(
     })
 }
 
+fn type_slots(items: &ItemTree, sigs: &Signatures, ty: Ty, params: usize) -> Option<usize> {
+    method_slots(items, sigs, ty, params, false)
+}
+
+// Safe slot counting: validate ADT metadata before using the ordinary region
+// walker, which assumes it was given an intact signature database. `projected`
+// also admits projections and closed function pointers.
 fn method_slots(
     items: &ItemTree,
     sigs: &Signatures,
@@ -775,13 +723,6 @@ fn method_slots(
         return Some(super::slots(items, ty));
     }
     match ty.kind() {
-        TyKind::Ref(_, t) => Some(1 + method_slots(items, sigs, t, params, projected)?),
-        TyKind::RawPtr(_, t) | TyKind::Slice(t) | TyKind::Array(t, _) => {
-            method_slots(items, sigs, t, params, projected)
-        }
-        TyKind::Tuple(ts) => ts.iter().try_fold(0, |n, &t| {
-            Some(n + method_slots(items, sigs, t, params, projected)?)
-        }),
         TyKind::Adt(a, ts) => {
             let data = items.structs.get(a.strukt)?;
             let r = sigs.regions.structs.get(a.strukt)?;
@@ -790,13 +731,17 @@ fn method_slots(
             {
                 return None;
             }
-            ts.iter().try_fold(r.lifetimes as usize, |n, &t| {
-                Some(n + method_slots(items, sigs, t, params, projected)?)
-            })
         }
-        TyKind::Dynamic(object) if projected => object_slots(items, object, |ty| {
-            method_slots(items, sigs, ty, params, true)
-        }),
+        TyKind::Ref(..)
+        | TyKind::RawPtr(..)
+        | TyKind::Slice(_)
+        | TyKind::Array(..)
+        | TyKind::Tuple(_) => {}
+        TyKind::Dynamic(object) => {
+            return object_slots(items, object, |ty| {
+                method_slots(items, sigs, ty, params, projected)
+            });
+        }
         TyKind::FnPtr(signature) if projected => {
             let closed = !signature.inputs_output.is_empty()
                 && signature.regions.is_none_or(|regions| {
@@ -810,10 +755,34 @@ fn method_slots(
                     .inputs_output
                     .iter()
                     .all(|&ty| method_slots(items, sigs, ty, params, true) == Some(0));
-            closed.then_some(0)
+            return closed.then_some(0);
         }
-        _ => type_slots(items, sigs, ty, params),
+        TyKind::Param(p) if (p.index as usize) < params => {}
+        TyKind::Int(_)
+        | TyKind::Float(_)
+        | TyKind::Bool
+        | TyKind::Char
+        | TyKind::Str
+        | TyKind::Never
+        | TyKind::CStr
+        | TyKind::Value(_) => {}
+        _ => return None,
     }
+    let mut count = Some(0);
+    super::slot_parts(items, ty, |part| {
+        count = count.and_then(|count| {
+            Some(
+                count
+                    + match part {
+                        super::SlotPart::Own(own) => own,
+                        super::SlotPart::Type(ty) => {
+                            method_slots(items, sigs, ty, params, projected)?
+                        }
+                    },
+            )
+        });
+    });
+    count
 }
 
 fn diagnosed(
@@ -824,6 +793,43 @@ fn diagnosed(
     diagnostics
         .iter()
         .any(|d| d.file == file && range.start() <= d.range.start() && d.range.end() <= range.end())
+}
+
+/// Whether no function says the trait owns it without the trait listing it.
+fn lists_every_method(
+    items: &ItemTree,
+    trait_: TraitId,
+    listed: &rustc_hash::FxHashSet<FunctionId>,
+) -> bool {
+    items
+        .functions
+        .iter()
+        .all(|(id, f)| f.owner != Some(Owner::Trait(trait_)) || listed.contains(&id))
+}
+
+/// A lifetime a signature's table may name, given its parameters.
+fn valid_region(region: &Region, names: &[LifetimeName]) -> bool {
+    match *region {
+        Region::Static => true,
+        Region::Param(i) => (i as usize) < names.len(),
+        Region::Erased | Region::Late(_) => false,
+    }
+}
+
+/// Whether an error in the trait's header, associated types or methods has
+/// been reported.
+pub(super) fn trait_diagnosed(
+    items: &ItemTree,
+    diagnostics: &[flux_hir::Diagnostic],
+    id: TraitId,
+) -> bool {
+    let data = &items.traits[id];
+    data.functions
+        .iter()
+        .map(|&method| items.functions[method].item_range)
+        .chain(data.types.iter().map(|ty| ty.name_range))
+        .chain([data.def_range])
+        .any(|range| diagnosed(diagnostics, data.loc.file, range))
 }
 
 fn has_predicates(g: &Generics) -> bool {
@@ -858,9 +864,10 @@ fn written_signature_type(
                     && !region_free
                     && p.segments.len() == 1
                     && child(&qualified.ty)
-                    && qualified.trait_.as_ref().is_some_and(|path| {
-                        path.qself.is_none() && arguments(path)
-                    })
+                    && qualified
+                        .trait_
+                        .as_ref()
+                        .is_some_and(|path| path.qself.is_none() && arguments(path))
             }) && arguments(p)
         }
         TypeRef::Tuple(ts) => ts.iter().all(child),
@@ -894,48 +901,6 @@ fn written_signature_type(
     }
 }
 
-// Safe slot counting: validate ADT metadata before using the ordinary region
-// walker, which assumes it was given an intact signature database.
-fn type_slots(items: &ItemTree, sigs: &Signatures, t: Ty, params: usize) -> Option<usize> {
-    match t.kind() {
-        TyKind::Ref(_, t) => Some(1 + type_slots(items, sigs, t, params)?),
-        TyKind::RawPtr(_, t) | TyKind::Slice(t) | TyKind::Array(t, _) => {
-            type_slots(items, sigs, t, params)
-        }
-        TyKind::Tuple(ts) => ts
-            .iter()
-            .try_fold(0, |n, &t| Some(n + type_slots(items, sigs, t, params)?)),
-        TyKind::Adt(a, ts) => {
-            let data = items.structs.get(a.strukt)?;
-            let r = sigs.regions.structs.get(a.strukt)?;
-            if ts.len() != data.generics.params.len()
-                || r.lifetimes as usize != data.generics.lifetimes.len()
-            {
-                return None;
-            }
-            ts.iter().try_fold(r.lifetimes as usize, |n, &t| {
-                Some(n + type_slots(items, sigs, t, params)?)
-            })
-        }
-        TyKind::Dynamic(object) => object_slots(items, object, |ty| {
-            if ty.has_aliases() {
-                return None;
-            }
-            type_slots(items, sigs, ty, params)
-        }),
-        TyKind::Param(p) if (p.index as usize) < params => Some(0),
-        TyKind::Int(_)
-        | TyKind::Float(_)
-        | TyKind::Bool
-        | TyKind::Char
-        | TyKind::Str
-        | TyKind::Never
-        | TyKind::CStr
-        | TyKind::Value(_) => Some(0),
-        _ => None,
-    }
-}
-
 fn object_slots(
     items: &ItemTree,
     object: flux_ty_ir::DynTy,
@@ -963,7 +928,11 @@ fn object_slots(
     {
         return None;
     }
-    if supertraits.iter().skip(1).any(|&trait_| !items.traits[trait_].generics.lifetimes.is_empty()) {
+    if supertraits
+        .iter()
+        .skip(1)
+        .any(|&trait_| !items.traits[trait_].generics.lifetimes.is_empty())
+    {
         // Reconstruct the inherited rows with independent symbolic inputs.
         // Distinct paths must agree before a single object recipe can use them.
         let mut next = 0;
@@ -973,12 +942,18 @@ fn object_slots(
             (start..next).map(Region::Param).collect::<Vec<_>>()
         };
         let owner = row(principal.generics.lifetimes.len());
-        let args = object.args.iter().map(|&ty| {
-            Some(row(argument_slots(ty)?).into_boxed_slice())
-        }).collect::<Option<Vec<_>>>()?;
+        let args = object
+            .args
+            .iter()
+            .map(|&ty| Some(row(argument_slots(ty)?).into_boxed_slice()))
+            .collect::<Option<Vec<_>>>()?;
         super::object::object_equalities(
             items,
-            crate::TraitRef { trait_: object.trait_, name: object.name, args: object.args },
+            crate::TraitRef {
+                trait_: object.trait_,
+                name: object.name,
+                args: object.args,
+            },
             &owner,
             &args,
         )?;
@@ -1212,9 +1187,11 @@ fn checked_trait_edges(
             return Err(fail(TraitProfileReason::SupertraitRegions));
         }
     }
-    let supertraits = sig.supertraits.iter().enumerate().map(|(index, edge)| {
-        (edge, regions.supertraits.get(index).filter(|_| associated))
-    });
+    let supertraits = sig
+        .supertraits
+        .iter()
+        .enumerate()
+        .map(|(index, edge)| (edge, regions.supertraits.get(index).filter(|_| associated)));
     let other_edges = predicates.iter().map(|p| (&p.trait_ref, None)).chain(
         sig.type_bounds
             .iter()
@@ -1393,10 +1370,7 @@ pub(crate) fn family_method_profile(
         {
             return false;
         }
-        let valid = |r: &Region| {
-            matches!(r, Region::Static)
-                || matches!(r,Region::Param(i)if(*i as usize)<regions.names.len())
-        };
+        let valid = |r: &Region| valid_region(r, &regions.names);
         if regions.ret.len() != super::slots(items, signature.ret)
             || !regions.ret.iter().all(valid)
             || signature
@@ -1429,44 +1403,15 @@ pub(crate) fn family_method_profile(
         walker.self_projection_owner = Some((id, Box::new([Region::Param(0)])));
         walker.add_trait_projection_bounds(id);
         walker.add_projection_bounds(&data.generics);
-        walker.elided = Elided::Fresh;
-        let mut distinct = Vec::new();
-        for ((written, &ty), expected) in function
-            .params
-            .iter()
-            .zip(signature.params.iter())
-            .zip(regions.params.iter())
-        {
-            let row = walker.regions(&written.ty, ty);
-            if row != *expected {
-                return false;
-            }
-            let mut own = Vec::new();
-            for &r in &row {
-                if !own.contains(&r) {
-                    own.push(r)
-                }
-            }
-            distinct.extend(own);
+        let (params, _) = super::resolve::parameter_regions(
+            &mut walker,
+            function,
+            &signature.params,
+            signature.ret,
+        );
+        if params != regions.params {
+            return false;
         }
-        walker.elided = if function.has_self
-            && matches!(
-                function.params.first().map(|p| &p.ty),
-                Some(TypeRef::Ref { .. })
-            ) {
-            Elided::Is(
-                regions
-                    .params
-                    .first()
-                    .and_then(|p| p.first())
-                    .copied()
-                    .unwrap_or(Region::Erased),
-            )
-        } else if distinct.len() == 1 {
-            Elided::Is(distinct[0])
-        } else {
-            Elided::Missing(None)
-        };
         if walker.regions(&function.ret, signature.ret) != regions.ret || !walker.errors.is_empty()
         {
             return false;

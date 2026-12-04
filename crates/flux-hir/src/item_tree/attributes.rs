@@ -285,6 +285,97 @@ pub(super) fn check_debugger_visualizer(
     }
 }
 
+/// The features `target_feature` may enable, each with those it implies
+/// directly, as in rustc.
+const AARCH64_FEATURES: &[(&str, &[&str])] = &[
+    ("neon", &[]),
+    ("fp16", &["neon"]),
+    ("crc", &[]),
+    ("jsconv", &["neon"]),
+    ("fhm", &["fp16"]),
+    ("dotprod", &["neon"]),
+    ("aes", &["neon"]),
+    ("sha2", &["neon"]),
+    ("sha3", &["sha2"]),
+    ("rdm", &["neon"]),
+    ("dit", &[]),
+    ("sb", &[]),
+];
+const X86_64_FEATURES: &[(&str, &[&str])] = &[
+    ("sse", &[]),
+    ("sse2", &["sse"]),
+    ("sse3", &["sse2"]),
+    ("ssse3", &["sse3"]),
+    ("sse4.1", &["ssse3"]),
+    ("sse4.2", &["sse4.1"]),
+    ("sse4a", &["sse3"]),
+    ("avx", &["sse4.2"]),
+    ("avx2", &["avx"]),
+    ("avx512f", &["avx2", "fma", "f16c"]),
+    ("avx512bf16", &["avx512bw"]),
+    ("avx512bw", &["avx512f"]),
+    ("avx512bitalg", &["avx512bw"]),
+    ("avx512cd", &["avx512f"]),
+    ("avx512dq", &["avx512f"]),
+    ("avx512fp16", &["avx512bw"]),
+    ("avx512ifma", &["avx512f"]),
+    ("avx512vbmi", &["avx512bw"]),
+    ("avx512vbmi2", &["avx512bw"]),
+    ("avx512vl", &["avx512f"]),
+    ("avx512vpopcntdq", &["avx512f"]),
+    ("avx512vnni", &["avx512f"]),
+    ("avxifma", &["avx2"]),
+    ("avxneconvert", &["avx2"]),
+    ("avxvnni", &["avx2"]),
+    ("avxvnniint8", &["avx2"]),
+    ("avxvnniint16", &["avx2"]),
+    ("adx", &[]),
+    ("aes", &["sse2"]),
+    ("bmi1", &[]),
+    ("bmi2", &[]),
+    ("cmpxchg16b", &[]),
+    ("f16c", &["avx"]),
+    ("fma", &["avx"]),
+    ("fxsr", &[]),
+    ("gfni", &["sse2"]),
+    ("kl", &["sse2"]),
+    ("lzcnt", &[]),
+    ("pclmulqdq", &["sse2"]),
+    ("popcnt", &[]),
+    ("rdrand", &[]),
+    ("rdseed", &[]),
+    ("sha512", &["avx2"]),
+    ("sm3", &["avx"]),
+    ("sm4", &["avx2"]),
+    ("tbm", &[]),
+    ("vaes", &["avx2", "aes"]),
+    ("vpclmulqdq", &["avx", "pclmulqdq"]),
+    ("widekl", &["kl"]),
+    ("sha", &["sse2"]),
+    ("xsave", &[]),
+    ("xsavec", &["xsave"]),
+    ("xsaveopt", &["xsave"]),
+    ("xsaves", &["xsave"]),
+];
+
+fn target_features() -> &'static [(&'static str, &'static [&'static str])] {
+    match std::env::consts::ARCH {
+        "aarch64" => AARCH64_FEATURES,
+        "x86_64" => X86_64_FEATURES,
+        _ => &[],
+    }
+}
+
+/// Whether enabling target feature `enabled` enables `feature` too.
+pub fn enables_target_feature(enabled: &str, feature: &str) -> bool {
+    enabled == feature
+        || target_features()
+            .iter()
+            .filter(|(name, _)| *name == enabled)
+            .flat_map(|(_, implied)| *implied)
+            .any(|implied| enables_target_feature(implied, feature))
+}
+
 /// Only baseline NEON and scalar CRC implementations on explicitly unsafe
 /// functions are supported. Neither requires extra codegen ISA flags, and
 /// ordinary unsafe function items retain all call/coercion rules.
@@ -350,83 +441,7 @@ pub(super) fn target_feature_attr(
         match crate::literal::unescape_str(value.text.as_str()) {
             Ok(features) => {
                 for feature in features.split(',') {
-                    if !match std::env::consts::ARCH {
-                        "aarch64" => {
-                            matches!(
-                                feature,
-                                "neon"
-                                    | "fp16"
-                                    | "crc"
-                                    | "jsconv"
-                                    | "fhm"
-                                    | "dotprod"
-                                    | "aes"
-                                    | "sha2"
-                                    | "sha3"
-                                    | "rdm"
-                                    | "dit"
-                                    | "sb"
-                            )
-                        }
-                        "x86_64" => matches!(
-                            feature,
-                            "sse"
-                                | "sse2"
-                                | "sse3"
-                                | "ssse3"
-                                | "sse4.1"
-                                | "sse4.2"
-                                | "sse4a"
-                                | "avx"
-                                | "avx2"
-                                | "avx512f"
-                                | "avx512bf16"
-                                | "avx512bw"
-                                | "avx512bitalg"
-                                | "avx512cd"
-                                | "avx512dq"
-                                | "avx512fp16"
-                                | "avx512ifma"
-                                | "avx512vbmi"
-                                | "avx512vbmi2"
-                                | "avx512vl"
-                                | "avx512vpopcntdq"
-                                | "avx512vnni"
-                                | "avxifma"
-                                | "avxneconvert"
-                                | "avxvnni"
-                                | "avxvnniint8"
-                                | "avxvnniint16"
-                                | "adx"
-                                | "aes"
-                                | "bmi1"
-                                | "bmi2"
-                                | "cmpxchg16b"
-                                | "f16c"
-                                | "fma"
-                                | "fxsr"
-                                | "gfni"
-                                | "kl"
-                                | "lzcnt"
-                                | "pclmulqdq"
-                                | "popcnt"
-                                | "rdrand"
-                                | "rdseed"
-                                | "sha512"
-                                | "sm3"
-                                | "sm4"
-                                | "tbm"
-                                | "vaes"
-                                | "vpclmulqdq"
-                                | "widekl"
-                                | "sha"
-                                | "xsave"
-                                | "xsavec"
-                                | "xsaveopt"
-                                | "xsaves"
-                        ),
-                        _ => false,
-                    } {
+                    if !target_features().iter().any(|(name, _)| *name == feature) {
                         diagnostics.push(Diagnostic::new(
                             value.range(),
                             format!("target feature `{feature}` is not supported yet"),
@@ -590,12 +605,22 @@ fn tool_attr_path(path: ast::Path<'_>) -> bool {
         root = qualifier;
     }
     root.segment().is_some_and(|s| {
-        s.colon2_token().is_none()
+        s.leading_colons().is_none()
             && s.generic_arg_list().is_none()
             && s.name_ref().is_some_and(|n| {
                 matches!(n.text(), "clippy" | "rustfmt" | "miri" | "rust_analyzer")
             })
     })
+}
+
+/// The string literal of `#[name = "value"]`.
+pub(super) fn string_value(meta: ast::Meta<'_>) -> Option<flux_syntax::SyntaxToken<'_>> {
+    match meta.expr() {
+        Some(ast::Expr::Literal(literal)) => literal
+            .value()
+            .filter(|token| token.kind() == SyntaxKind::STRING),
+        _ => None,
+    }
 }
 
 pub(crate) fn check_attr(attr: ast::Attr<'_>, diagnostics: &mut Vec<Diagnostic>) {
@@ -626,14 +651,13 @@ pub(crate) fn check_attr(attr: ast::Attr<'_>, diagnostics: &mut Vec<Diagnostic>)
                 Some("test") => meta.eq_token().is_none() && meta.token_tree().is_none(),
                 Some("ignore") => {
                     meta.token_tree().is_none()
-                        && (meta.eq_token().is_none()
-                            || matches!(meta.expr(), Some(ast::Expr::Literal(literal)) if literal.value().is_some_and(|token| token.kind() == SyntaxKind::STRING)))
+                        && (meta.eq_token().is_none() || string_value(meta).is_some())
                 }
+                _ if meta.eq_token().is_some() => string_value(meta).is_some(),
                 _ => {
-                    meta.eq_token().is_none()
-                        && (meta.token_tree().is_none()
-                            || matches!(tokens.as_slice(),
-                [open, key, eq, value, close] if open.kind == T!['('] && key.text.as_str() == "expected" && eq.kind == T![=] && value.kind == SyntaxKind::STRING && close.kind == T![')']))
+                    meta.token_tree().is_none()
+                        || matches!(tokens.as_slice(),
+                [open, key, eq, value, close] if open.kind == T!['('] && key.text.as_str() == "expected" && eq.kind == T![=] && value.kind == SyntaxKind::STRING && close.kind == T![')'])
                 }
             };
         if !valid {
@@ -941,7 +965,14 @@ pub(super) fn link_attr(
         .children_with_tokens()
         .filter(|t| !t.kind().is_trivia())
         .collect();
-    let mut tokens = &tokens[1..tokens.len().saturating_sub(1)];
+    // The parser reported an unclosed list.
+    let [_, inner @ .., SyntaxElement::Token(close)] = &tokens[..] else {
+        return None;
+    };
+    if close.kind() != T![')'] {
+        return None;
+    }
+    let mut tokens = inner;
     let mut name = None;
     let mut kind = None;
     let mut wasm_import_module = None;

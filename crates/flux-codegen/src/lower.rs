@@ -1045,7 +1045,7 @@ fn lower_inner(
         }
         let function = ctx.function(instance, &body, false);
         module.functions.push(function);
-        if compilation.is_some() && items.functions[instance.function].track_caller {
+        if ctx.has_pointer_wrapper(instance) {
             module.functions.push(ctx.function(instance, &body, true));
         }
     }
@@ -2517,9 +2517,10 @@ impl Ctx<'_> {
                 .iter()
                 .any(|feature| feature.as_str().starts_with("avx512"))
                 .then(|| "fma".to_owned());
-            function.attrs.target_features =
-                keel_ir::X86TargetFeatures::new(
-                    features.iter().filter_map(|feature| match feature.as_str() {
+            function.attrs.target_features = keel_ir::X86TargetFeatures::new(
+                features
+                    .iter()
+                    .filter_map(|feature| match feature.as_str() {
                         "sse" | "sse2" => None, // Part of Keel's x86-64 baseline.
                         "sse4.1" => Some("sse41".to_owned()),
                         "sse4.2" => Some("sse42".to_owned()),
@@ -2527,21 +2528,24 @@ impl Ctx<'_> {
                         "cmpxchg16b" => Some("cx16".to_owned()),
                         // The backend models these prerequisite sets. The library
                         // encodes additional instructions in feature-guarded assembly.
-                        "avx512bf16" | "avx512bitalg" | "avx512fp16" | "avx512vbmi" | "avx512vbmi2" => {
-                            Some("avx512bw".to_owned())
+                        "avx512bf16" | "avx512bitalg" | "avx512fp16" | "avx512vbmi"
+                        | "avx512vbmi2" => Some("avx512bw".to_owned()),
+                        "avx512ifma" | "avx512vnni" | "avx512vpopcntdq" => {
+                            Some("avx512f".to_owned())
                         }
-                        "avx512ifma" | "avx512vnni" | "avx512vpopcntdq" => Some("avx512f".to_owned()),
-                        "avxifma" | "avxneconvert" | "avxvnni" | "avxvnniint8" | "avxvnniint16" => Some("avx2".to_owned()),
+                        "avxifma" | "avxneconvert" | "avxvnni" | "avxvnniint8" | "avxvnniint16" => {
+                            Some("avx2".to_owned())
+                        }
                         "sha512" | "sm4" => Some("avx2".to_owned()),
                         "sm3" => Some("avx".to_owned()),
                         "xsavec" | "xsaveopt" | "xsaves" => Some("xsave".to_owned()),
                         "fxsr" | "gfni" | "kl" | "tbm" | "widekl" => None,
                         feature => Some(feature.to_owned()),
                     })
-                        .chain(instruction_feature.map(str::to_owned))
-                        .chain(fused_multiply),
-                )
-                .expect("validated x86 target features");
+                    .chain(instruction_feature.map(str::to_owned))
+                    .chain(fused_multiply),
+            )
+            .expect("validated x86 target features");
         }
         let fallback = runtime_fallback(
             &self.hir.items,
@@ -2562,6 +2566,11 @@ impl Ctx<'_> {
         let owner = body.owner.unwrap_or(instance.function);
         let file = self.hir.items.functions[owner].loc.file;
         let convention = self.convention(instance);
+        // A call through a pointer is located at the function's definition.
+        let definition = pointer_wrapper.then(|| {
+            let data = &self.hir.items.functions[instance.function];
+            self.location(data.loc.file, data.def_range.start())
+        });
         let builder_context = std::mem::take(&mut self.builder_context);
         let lower = Lower {
             ctx: self,
@@ -2570,6 +2579,7 @@ impl Ctx<'_> {
             file,
             convention,
             takes_location,
+            definition,
             caller_location: None,
             b: FunctionBuilder::with_context(&mut function, builder_context),
             blocks: Vec::new(),
@@ -2640,7 +2650,7 @@ impl Ctx<'_> {
                 attrs: attrs(),
             });
         }
-        if function.track_caller {
+        if self.has_pointer_wrapper(instance) {
             declarations.push(FuncDecl {
                 name: self.pointer_symbol(instance),
                 sig: self.instance_signature(instance, &sig, true),
@@ -2667,16 +2677,23 @@ impl Ctx<'_> {
 
     /// Whether `instance` takes where it is called from, as a pointer
     /// to a `Location` after its parameters: a `#[track_caller]`
-    /// function's, unless its address is taken, as a pointer's
-    /// signature has no room for it.
+    /// function does. Pointers to it name its pointer wrapper instead.
     fn takes_location(&self, instance: Instance) -> bool {
         self.hir.items.functions[instance.function].track_caller
-            && (self.compilation.is_some() || !self.reified.contains(&instance))
+    }
+
+    /// Whether a second copy of `instance` without a location parameter
+    /// serves calls through pointers, whose signature has no room for one.
+    /// Another object may take the address of a function that this one
+    /// compiles separately.
+    fn has_pointer_wrapper(&self, instance: Instance) -> bool {
+        self.takes_location(instance)
+            && (self.compilation.is_some() || self.reified.contains(&instance))
     }
 
     fn pointer_symbol(&self, instance: Instance) -> String {
         let mut symbol = instance_symbol(self.hir, self.symbols, instance);
-        if self.compilation.is_some() && self.hir.items.functions[instance.function].track_caller {
+        if self.has_pointer_wrapper(instance) {
             symbol.push_str(".__flux_reify");
         }
         symbol
@@ -3059,8 +3076,7 @@ impl Ctx<'_> {
             _ => Ty::ERROR,
         };
         let (symbol, length) = match (target.kind(), pointee.as_ref()) {
-            (TyKind::Slice(elem), flux_mir::eval::Value::Aggregate(elements)) => {
-                let len = elements.len() as u64;
+            (TyKind::Slice(elem), value) if let Some(len) = value.array_len() => {
                 let array = Ty::array(elem, len);
                 (self.promoted(pointee, array), Some(len))
             }
@@ -3195,6 +3211,8 @@ struct Lower<'a, 'c, 'f> {
     convention: Convention,
     /// Whether the function takes where it was called from.
     takes_location: bool,
+    /// The `Location` data object of a pointer wrapper's definition.
+    definition: Option<String>,
     /// That parameter, a pointer to a `Location`.
     caller_location: Option<Value>,
     b: FunctionBuilder<'f>,
@@ -3888,6 +3906,10 @@ impl Lower<'_, '_, '_> {
         }
         if self.takes_location {
             self.caller_location = Some(self.b.append_block_param(entry, Type::Ptr));
+        } else if let Some(name) = self.definition.take() {
+            let data = self.b.import_data(&name);
+            let location = self.b.ins().symbol_addr(keel_ir::Symbol::Data(data));
+            self.caller_location = Some(location);
         }
         self.b.ins().jump(self.blocks[0], &[]);
         for (block, data) in body.blocks.iter() {
@@ -6972,9 +6994,7 @@ impl Lower<'_, '_, '_> {
 
     fn pointer_callee(&mut self, function: FunctionId, args: GenericArgs) -> FuncRef {
         let instance = self.ctx.resolve_instance(Instance { function, args });
-        if self.ctx.compilation.is_some()
-            && self.ctx.hir.items.functions[instance.function].track_caller
-        {
+        if self.ctx.has_pointer_wrapper(instance) {
             let sig = self.ctx.normalized_signature(instance);
             let sig = ctx_signature(self.sigs, &self.ctx.layouts, &sig, true);
             self.b
@@ -7060,8 +7080,7 @@ impl Lower<'_, '_, '_> {
     ) {
         let items = &self.ctx.hir.items;
         let sigs = &self.ctx.typed.sigs;
-        let object = generic_args[0];
-        let index = flux_mir::vtable::method_index(items, sigs, object, func)
+        let index = flux_mir::vtable::method_index(items, sigs, func, generic_args)
             .expect("a trait object's method has a slot");
         let sig = flux_solve::traits::instance_sig(items, sigs, func, generic_args);
         let receiver = self.operand(&args[0]);

@@ -195,7 +195,32 @@ fn holder(n: i64) {
     show(tag(&h) as i64 * 100);
 }
 
+/// Items in the blocks of discriminants, written and from a macro.
+macro_rules! next_seven {
+    () => {{
+        const SEVEN: isize = 7;
+        SEVEN + 1
+    }};
+}
+
+enum BlockItems {
+    A = {
+        struct Five(isize);
+        impl Five {
+            const fn get(&self) -> isize {
+                self.0
+            }
+        }
+        Five(5).get()
+    },
+    B,
+    C = next_seven!(),
+}
+
 fn main() {
+    show(BlockItems::A as i64);
+    show(BlockItems::B as i64);
+    show(BlockItems::C as i64);
     show(E::A as i64);
     show(E::B as i64);
     show(E::C as i64);

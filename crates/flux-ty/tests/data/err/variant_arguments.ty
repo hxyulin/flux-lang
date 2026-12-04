@@ -1,0 +1,15 @@
+enum E<T> { Tuple { 0: T }, Record { x: T }, Unit }
+enum Last { Only { 0: i32 } }
+fn own(T) -> E<T>
+    x@0: T
+fn paths() -> ()
+fn surplus() -> ()
+type Alias = E<u8>
+error 217..218: type arguments are not allowed on this type
+error 339..341: type arguments are not allowed on tuple variant `Tuple`
+error 369..372: type arguments are not allowed on variant `Record`
+error 404..406: type arguments are not allowed on unit variant `Unit`
+error 428..430: type arguments are not allowed on this type
+error 485..487: type arguments are not allowed on tuple variant `Tuple`
+error 624..634: this enum variant takes 1 argument but 2 arguments were supplied
+error 646..656: this enum variant takes 1 argument but 3 arguments were supplied

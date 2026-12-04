@@ -101,6 +101,22 @@ fn supported_item_pointer_binder(source: &FnRegions, target: &FnPtrRegions) -> b
     }
 }
 
+/// The variables `next` leads to from `start`, through those `admit` allows.
+fn reachable(
+    start: Vec<Var>,
+    next: impl Fn(Var, &mut Vec<Var>),
+    admit: impl Fn(Var) -> bool,
+) -> FxHashSet<Var> {
+    let mut seen = FxHashSet::default();
+    let mut pending = start;
+    while let Some(v) = pending.pop() {
+        if admit(v) && seen.insert(v) {
+            next(v, &mut pending);
+        }
+    }
+    seen
+}
+
 impl Cx<'_> {
     /// Expand bound-dependent output recipes in this caller's proof context.
     pub(super) fn instantiate_pointer(
@@ -171,30 +187,6 @@ impl Cx<'_> {
         known: usize,
         range: TextRange,
     ) -> bool {
-        let mut edges = vec![Vec::new(); self.vars as usize];
-        for c in &self.constraints {
-            edges[c.sup as usize].push(c.sub);
-        }
-        for &(a, b) in implied {
-            edges[a as usize].push(b);
-        }
-        let mut reverse = vec![Vec::new(); edges.len()];
-        for (a, list) in edges.iter().enumerate() {
-            for &b in list {
-                reverse[b as usize].push(a as Var);
-            }
-        }
-        let reachable = |start: Var, edges: &[Vec<Var>]| {
-            let mut seen = vec![false; edges.len()];
-            let mut pending = vec![start];
-            while let Some(v) = pending.pop() {
-                if std::mem::replace(&mut seen[v as usize], true) {
-                    continue;
-                }
-                pending.extend(&edges[v as usize]);
-            }
-            seen
-        };
         let allowed = |start: Var, end: Var| {
             let mut seen = FxHashSet::default();
             let mut pending = vec![start];
@@ -214,16 +206,32 @@ impl Cx<'_> {
             universal,
             UniversalRelationMode::ClosureRequirements,
         );
+        // Each proof adds a few constraints to all those of the body, so it
+        // searches only what its placeholders reach.
+        let mut cache = self.caller_reachability.borrow_mut();
+        cache.edges.prepare(self.vars as usize, &self.constraints);
+        let (edges, constraints) = (&cache.edges, &self.constraints);
+        let below_edges = |v: Var, pending: &mut Vec<Var>| {
+            pending.extend(edges.below(constraints, v));
+            pending.extend(implied.iter().filter(|edge| edge.0 == v).map(|edge| edge.1));
+        };
+        let above_edges = |v: Var, pending: &mut Vec<Var>| {
+            pending.extend(edges.above(constraints, v));
+            pending.extend(implied.iter().filter(|edge| edge.1 == v).map(|edge| edge.0));
+        };
         let mut promote = Vec::new();
         for &placeholder in bound {
-            let below = reachable(placeholder, &edges);
-            let above = reachable(placeholder, &reverse);
+            let below = reachable(vec![placeholder], below_edges, |_| true);
+            let above = reachable(vec![placeholder], above_edges, |_| true);
             if bound.iter().any(|&other| {
-                other != placeholder && below[other as usize] && !allowed(placeholder, other)
+                other != placeholder && below.contains(&other) && !allowed(placeholder, other)
             }) {
                 invalid = true;
             }
-            if (0..before).any(|old| below[old as usize] && !allowed(placeholder, old)) {
+            if below
+                .iter()
+                .any(|&old| old < before && !allowed(placeholder, old))
+            {
                 invalid = true;
             }
             let mut upper: Vec<_> = implied
@@ -250,25 +258,14 @@ impl Cx<'_> {
                     && !self.retired_pointer_placeholders.contains(&region)
                     && (region < before || !self.universal_of.contains_key(&region))
             };
-            let mut covered = vec![false; edges.len()];
-            let mut pending: Vec<_> = upper
-                .iter()
-                .copied()
-                .filter(|&region| ordinary(region))
+            let covered = reachable(upper.clone(), above_edges, ordinary);
+            let mut above: Vec<_> = above
+                .into_iter()
+                .filter(|v| (1..before).contains(v))
                 .collect();
-            while let Some(region) = pending.pop() {
-                if std::mem::replace(&mut covered[region as usize], true) {
-                    continue;
-                }
-                pending.extend(
-                    reverse[region as usize]
-                        .iter()
-                        .copied()
-                        .filter(|&parent| ordinary(parent)),
-                );
-            }
-            for old in 1..before {
-                if above[old as usize] && !allowed(old, placeholder) && !covered[old as usize] {
+            above.sort_unstable();
+            for old in above {
+                if !allowed(old, placeholder) && !covered.contains(&old) {
                     if upper.is_empty() {
                         promote.push((old, STATIC));
                     } else {
@@ -279,6 +276,7 @@ impl Cx<'_> {
                 }
             }
         }
+        drop(cache);
         for (a, b) in promote {
             self.outlives(a, b, Category::CallArgument, range);
         }
@@ -333,6 +331,22 @@ impl Cx<'_> {
         target_own: &[Var],
         range: TextRange,
     ) {
+        let variance = Variance::Covariant;
+        self.signature_subtype(source, source_own, target, target_own, variance, range);
+    }
+
+    /// Whether `source` is `target` for some choice of its own binder, with
+    /// parameters and result related at `variance`: a pointer's may vary,
+    /// and a trait object's arguments and associated types may not.
+    fn signature_subtype(
+        &mut self,
+        source: flux_ty::FnSigTy,
+        source_own: &[Var],
+        target: flux_ty::FnSigTy,
+        target_own: &[Var],
+        variance: Variance,
+        range: TextRange,
+    ) {
         if source.abi != target.abi
             || source.is_variadic != target.is_variadic
             || (source.is_unsafe && !target.is_unsafe)
@@ -370,19 +384,20 @@ impl Cx<'_> {
             .collect();
         let prepared = self.pointer_proof_inputs(target, target_own, &bound);
         let valid = if let Some(rows) = prepared {
-            if let Some(output) = self.pointer_inputs(
+            if let Some(output) = self.pointer_input_rows(
                 source,
                 source_own,
                 target.params(),
                 &rows[..target.params().len()],
                 range,
+                variance,
             ) {
                 self.relate_types(
                     source.ret(),
                     &output,
                     target.ret(),
                     rows.last().unwrap(),
-                    Variance::Covariant,
+                    variance,
                     Category::CallArgument,
                     range,
                 );
@@ -410,32 +425,49 @@ impl Cx<'_> {
         category: Category,
         range: TextRange,
     ) {
-        let rows = sub.split_first().zip(sup.split_first());
+        if let (Some(&a), Some(&b)) = (sub.first(), sup.first()) {
+            match variance {
+                Variance::Covariant => self.outlives(a, b, category, range),
+                Variance::Contravariant => self.outlives(b, a, category, range),
+                Variance::Invariant => self.equate(a, b, category, range),
+                Variance::Bivariant => {}
+            }
+        }
+        if matches!(variance, Variance::Covariant | Variance::Invariant) {
+            self.convert_callable_object((source, sub), (target, sup), category, range);
+        }
+        if matches!(variance, Variance::Contravariant | Variance::Invariant) {
+            self.convert_callable_object((target, sup), (source, sub), category, range);
+        }
+    }
+
+    /// Relates the signatures of callable object `source` and what it
+    /// becomes, but not the objects' own lifetime bounds.
+    pub(super) fn convert_callable_object(
+        &mut self,
+        (source, sub): (DynTy, &[Var]),
+        (target, sup): (DynTy, &[Var]),
+        category: Category,
+        range: TextRange,
+    ) {
+        let rows = sub.get(1..).zip(sup.get(1..));
         let signatures = self
             .callable_object_signature(source)
             .zip(self.callable_object_signature(target));
-        let Some((((&a, sub), (&b, sup)), (source, target))) = rows.zip(signatures) else {
+        let Some(((sub, sup), (source, target))) = rows.zip(signatures) else {
             self.errors.push(Diagnostic::new(
                 range,
                 "callable object signature regions are not represented",
             ));
             return;
         };
-        if matches!(variance, Variance::Covariant | Variance::Invariant) {
-            self.outlives(a, b, category, range);
+        if source == target {
+            for (&a, &b) in sub.iter().zip(sup) {
+                self.equate(a, b, category, range);
+            }
+        } else {
+            self.signature_subtype(source, sub, target, sup, Variance::Invariant, range);
         }
-        if matches!(variance, Variance::Contravariant | Variance::Invariant) {
-            self.outlives(b, a, category, range);
-        }
-        self.relate_types(
-            Ty::new(TyKind::FnPtr(source)),
-            sub,
-            Ty::new(TyKind::FnPtr(target)),
-            sup,
-            variance,
-            category,
-            range,
-        );
     }
 
     pub(super) fn stored_callable_object_signature(&mut self, object: DynTy) -> Option<FnSigTy> {
@@ -448,7 +480,7 @@ impl Cx<'_> {
         self.callable_object_signature(object)
     }
 
-    fn callable_object_signature(&mut self, object: DynTy) -> Option<FnSigTy> {
+    pub(super) fn callable_object_signature(&mut self, object: DynTy) -> Option<FnSigTy> {
         if let Some(signature) = object.callable_signature() {
             return Some(signature);
         }

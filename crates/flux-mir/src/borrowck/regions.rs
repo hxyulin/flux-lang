@@ -141,10 +141,14 @@ struct CallerReachability {
     baseline: Option<CallerBaseline>,
 }
 
+/// The constraints leaving each variable, and those entering it, as linked
+/// lists. Constraints are only ever added.
 #[derive(Default)]
 struct CallerEdges {
     heads: Vec<u32>,
     next: Vec<u32>,
+    entering_heads: Vec<u32>,
+    entering_next: Vec<u32>,
 }
 
 impl CallerEdges {
@@ -152,13 +156,29 @@ impl CallerEdges {
 
     fn prepare(&mut self, vars: usize, constraints: &[Constraint]) {
         self.heads.resize(vars, Self::NO_EDGE);
+        self.entering_heads.resize(vars, Self::NO_EDGE);
         for (i, edge) in constraints.iter().enumerate().skip(self.next.len()) {
-            self.next.push(std::mem::replace(
-                &mut self.heads[edge.sup as usize],
-                i as u32,
-            ));
+            let push = |head: &mut u32| std::mem::replace(head, i as u32);
+            self.next.push(push(&mut self.heads[edge.sup as usize]));
+            self.entering_next
+                .push(push(&mut self.entering_heads[edge.sub as usize]));
         }
     }
+
+    /// What `v` directly outlives.
+    fn below(&self, constraints: &[Constraint], v: Var) -> impl Iterator<Item = Var> {
+        chain(&self.heads, &self.next, v).map(|edge| constraints[edge].sub)
+    }
+
+    /// What directly outlives `v`.
+    fn above(&self, constraints: &[Constraint], v: Var) -> impl Iterator<Item = Var> {
+        chain(&self.entering_heads, &self.entering_next, v).map(|edge| constraints[edge].sup)
+    }
+}
+
+fn chain(heads: &[u32], next: &[u32], v: Var) -> impl Iterator<Item = usize> {
+    let edge = |edge: u32| (edge != CallerEdges::NO_EDGE).then_some(edge as usize);
+    std::iter::successors(edge(heads[v as usize]), move |&i| edge(next[i]))
 }
 
 /// Each row records what a caller universal reaches through committed edges.
@@ -685,7 +705,8 @@ pub(crate) fn impl_method_matches(
                             // The proved FnOnce bound owns the callable's
                             // input rows, including its fresh late lifetimes.
                             let predicate = flux_solve::traits::alias_predicate(alias);
-                            let mut owners = direct.iter().filter(|goal| goal.predicate == predicate);
+                            let mut owners =
+                                direct.iter().filter(|goal| goal.predicate == predicate);
                             let Some(owner) = owners.next() else {
                                 return false;
                             };
@@ -4107,13 +4128,10 @@ impl<'a> Cx<'a> {
         let by_sub = Adjacency::new(n, self.constraints.iter().map(|c| (c.sub, c.sup)));
         let mut uncaptured = false;
         for h in &hidden {
-            if !h.outlives.is_empty() {
-                // A nested opaque's declared bound can cover its storage.
-                // Its other captured regions still identify the type.
-                for &b in &h.outlives {
-                    self.stored_type_outlives(h.ty, &h.vars, b, Category::OpaqueType, h.range);
-                }
-                continue;
+            // What outlives the declared bounds may still name lifetimes
+            // that callers do not see.
+            for &b in &h.outlives {
+                self.stored_type_outlives(h.ty, &h.vars, b, Category::OpaqueType, h.range);
             }
             for &v in &h.vars {
                 let mut above = Vec::new();
@@ -4493,7 +4511,9 @@ impl<'a> Cx<'a> {
         }
         for (p, table) in sig.projections.iter().zip(decl.projections.iter()) {
             let nested = p.ty.has_opaques();
-            if table.is_empty() && !nested {
+            // `T::A` has no slots as written, but the function's bounds may
+            // say it is a type that has.
+            if table.is_empty() && !nested && self.slots(self.normalize(p.ty)) == 0 {
                 continue;
             }
             let alias = p.subst(&args).alias;
@@ -4545,12 +4565,19 @@ impl<'a> Cx<'a> {
             }
             let mut map = map;
             let Some(declared) = self.instantiate_sig(p.ty, table, &mut map, &[], &[]) else {
+                // Those with lifetimes of the bound's own were proved above.
+                if !table.iter().any(|r| matches!(r, Region::Late(_))) {
+                    self.errors.push(Diagnostic::new(
+                        h.range,
+                        "opaque associated output regions are not represented",
+                    ));
+                }
                 continue;
             };
             match found {
                 Some(found) if found.len() == declared.len() => {
                     self.relate(
-                        p.ty,
+                        self.normalize(p.ty),
                         &found,
                         &declared,
                         Variance::Covariant,
@@ -4802,7 +4829,7 @@ impl<'a> Cx<'a> {
         if let Some(scheme) = self.caller_projection_equality(alias).ok()? {
             return self.projection_equality_output(&scheme, &[], arg_vars, &[]);
         }
-        if depth > 16 {
+        if depth > DECLARATION_RECURSION_LIMIT {
             return None;
         }
         if let Some((_, vars)) = self.env_regions.iter().find(|(e, _)| *e == alias) {
@@ -4821,6 +4848,18 @@ impl<'a> Cx<'a> {
                 }
             }
             return Some(vars);
+        }
+        if let TyKind::Dynamic(object) = alias.args[0].kind()
+            && self.is_fn_output(alias)
+            && let Some(sig) = self.stored_callable_object_signature(object)
+        {
+            // The object's lifetime bound comes before its signature's.
+            return self.signature_output(
+                sig,
+                arg_vars.first()?.get(1..)?,
+                alias,
+                arg_vars.get(1)?,
+            );
         }
         if let TyKind::Dynamic(object) = alias.args[0].kind()
             && let Some(projection) =
@@ -4914,19 +4953,7 @@ impl<'a> Cx<'a> {
             }
             if let TyKind::FnPtr(sig) = alias.args[0].kind() {
                 if sig.regions.is_some() {
-                    let mut at = 0;
-                    let mut rows = Vec::new();
-                    let input = self.normalize(*alias.args.get(1)?);
-                    let TyKind::Tuple(input_types) = input.kind() else {
-                        return None;
-                    };
-                    for &ty in input_types {
-                        let n = self.slots(ty) as usize;
-                        rows.push(inputs.get(at..at + n)?.to_vec());
-                        at += n;
-                    }
-                    let own = arg_vars.first()?;
-                    return self.pointer_inputs(sig, own, input_types, &rows, self.call_range);
+                    return self.signature_output(sig, arg_vars.first()?, alias, inputs);
                 }
                 if self.slots(sig.ret()) != 0 {
                     return None;
@@ -5025,6 +5052,29 @@ impl<'a> Cx<'a> {
             return self.instantiate_sig(value, &table, &mut map, &impl_args, &type_vars);
         }
         None
+    }
+
+    /// The slots of `alias`, the `Output` of a callable value of signature
+    /// `sig` whose free slots are `own`, called with inputs of slots `inputs`.
+    fn signature_output(
+        &mut self,
+        sig: flux_ty::FnSigTy,
+        own: &[Var],
+        alias: AliasTy,
+        inputs: &[Var],
+    ) -> Option<Vec<Var>> {
+        let input = self.normalize(*alias.args.get(1)?);
+        let TyKind::Tuple(types) = input.kind() else {
+            return None;
+        };
+        let mut at = 0;
+        let mut rows = Vec::new();
+        for &ty in types {
+            let n = self.slots(ty) as usize;
+            rows.push(inputs.get(at..at + n)?.to_vec());
+            at += n;
+        }
+        self.pointer_inputs(sig, own, types, &rows, self.call_range)
     }
 
     fn inherited_projection_output(&mut self, alias: AliasTy) -> Option<Vec<Var>> {
@@ -5210,7 +5260,8 @@ impl<'a> Cx<'a> {
         row: &[Var],
     ) -> Option<(Vec<Var>, Vec<Vec<Var>>)> {
         let regions = self.sigs.regions.fns.get(function)?;
-        let owner = flux_ty::regions::function_item_owner_lifetimes(self.items, self.sigs, function);
+        let owner =
+            flux_ty::regions::function_item_owner_lifetimes(self.items, self.sigs, function);
         let early = flux_ty::regions::method_early_lifetimes(self.items, self.sigs, function)
             .unwrap_or_default();
         let (captured, type_row) = row.split_at_checked(owner as usize + early.len())?;
@@ -5291,7 +5342,8 @@ impl<'a> Cx<'a> {
                     indices.into_iter().any(|index| {
                         inputs.iter().any(|input| {
                             self.holes.contains(input)
-                                && self.callable_output_equivalent(lifetimes[index as usize], *input)
+                                && self
+                                    .callable_output_equivalent(lifetimes[index as usize], *input)
                         })
                     })
                 })
@@ -5599,7 +5651,15 @@ impl<'a> Cx<'a> {
                     )
                 }
             };
+            // Without the associated type's slots, the block's lifetimes that
+            // only this equality binds would be free to be anything.
+            let binds_lifetimes = table.iter().any(|r| {
+                matches!(*r, Region::Param(i) if binding.lifetimes.get(i as usize) == Some(&None))
+            });
             let Some(actual) = actual else {
+                if binds_lifetimes {
+                    return None;
+                }
                 continue;
             };
             let actual_ty = self.normalize(instance);
@@ -5618,10 +5678,13 @@ impl<'a> Cx<'a> {
                 &mut v,
                 &mut candidate,
                 &mut relations,
-                false,
+                // Proving the bound relates the slots of projections in it.
+                true,
             ) {
                 binding = candidate;
                 eqs.extend(relations);
+            } else if binds_lifetimes {
+                return None;
             }
         }
         // Impl lifetime parameters are existential at a selection. A binder
@@ -6458,9 +6521,8 @@ impl<'a> Cx<'a> {
             Rvalue::Use(Operand::Const(
                 constant @ (crate::Constant::Item { id, args, .. }
                 | crate::Constant::ItemRef { id, args, .. }),
-            ))
-                if dest.projection.is_empty()
-                    && let Some(written) = self.body.operand_type_args.get(dest.local) =>
+            )) if dest.projection.is_empty()
+                && let Some(written) = self.body.operand_type_args.get(dest.local) =>
             {
                 if let Some((mut source, mut vars)) =
                     self.associated_const_value(*id, args, written, range)
@@ -6511,18 +6573,19 @@ impl<'a> Cx<'a> {
                         range,
                     );
                 }
-                if let (TyKind::Ref(_, a), TyKind::RawPtr(_, b)) = (op_ty.kind(), dest_ty.kind())
-                    && a == b
+                if let (TyKind::Ref(_, a), TyKind::RawPtr(m, b)) = (op_ty.kind(), dest_ty.kind())
                     && vars.len() == dest_vars.len() + 1
                 {
-                    self.relate(
-                        b,
-                        &vars[1..],
-                        &dest_vars,
-                        Variance::Covariant,
-                        category,
-                        range,
-                    );
+                    // An array's reference cast to its element's pointer
+                    // becomes a pointer to the array first, and then relates
+                    // the elements as values.
+                    let variance = match m {
+                        Mutability::Mut if a == b => Variance::Invariant,
+                        _ => Variance::Covariant,
+                    };
+                    if a == b || matches!(a.kind(), TyKind::Array(elem, _) if elem == b) {
+                        self.relate(b, &vars[1..], &dest_vars, variance, category, range);
+                    }
                 }
             }
             Rvalue::WithAddr(op, _) | Rvalue::Use(op) | Rvalue::Cast(op, _) => {
@@ -6796,7 +6859,11 @@ impl<'a> Cx<'a> {
                     } else {
                         self.hole_pairs.extend(implied.iter().copied());
                     }
-                    let callable = if function_item { caller_source } else { pointee };
+                    let callable = if function_item {
+                        caller_source
+                    } else {
+                        pointee
+                    };
                     match callable.kind() {
                         TyKind::Closure(id, list) => {
                             callable_principal_checked = true;
@@ -6878,8 +6945,19 @@ impl<'a> Cx<'a> {
                                 }
                             }
                         }
-                        TyKind::Dynamic(_) => {}
-                        _ if caller_callable => {
+                        TyKind::Dynamic(source) => {
+                            let offset = usize::from(matches!(
+                                to.kind(),
+                                TyKind::Ref(..) | TyKind::RawPtr(..)
+                            ));
+                            self.convert_callable_object(
+                                (source, inner),
+                                (d, dest_vars.get(offset..).unwrap_or(&[])),
+                                category,
+                                range,
+                            );
+                        }
+                        _ => {
                             callable_principal_checked = true;
                             let goal = flux_ty::Predicate {
                                 self_ty: pointee,
@@ -6923,7 +7001,6 @@ impl<'a> Cx<'a> {
                                 }
                             }
                         }
-                        _ => {}
                     }
                     if universal_inputs
                         && !self.finish_pointer_proof(
@@ -7106,14 +7183,22 @@ impl<'a> Cx<'a> {
                                 }
                                 goals
                             });
-                            let mut candidates = goals.iter().filter(|goal| {
-                                goal.predicate.trait_ref.trait_ == owner
-                            });
-                            candidates.next().filter(|goal| {
-                                goal.predicate.trait_ref == reference && candidates.next().is_none()
-                            }).and_then(|goal| {
-                                self.ordinary_projection_output(alias, &goal.lifetimes, &goal.vars)
-                            })
+                            let mut candidates = goals
+                                .iter()
+                                .filter(|goal| goal.predicate.trait_ref.trait_ == owner);
+                            candidates
+                                .next()
+                                .filter(|goal| {
+                                    goal.predicate.trait_ref == reference
+                                        && candidates.next().is_none()
+                                })
+                                .and_then(|goal| {
+                                    self.ordinary_projection_output(
+                                        alias,
+                                        &goal.lifetimes,
+                                        &goal.vars,
+                                    )
+                                })
                         };
                         let Some(actual) = actual else {
                             self.errors.push(Diagnostic::new(
@@ -7589,11 +7674,10 @@ impl<'a> Cx<'a> {
             .iter()
             .find(|(index, _)| *index == flux_ty::regions::FUNCTION_LIFETIMES_ARG)
         {
-            let slots = flux_ty::regions::named_call_lifetimes(items, sigs, func)
-                .filter(|slots| {
-                    slots.len() == table.len()
-                        && slots.iter().all(|&slot| (slot as usize) < lifetimes.len())
-                });
+            let slots = flux_ty::regions::named_call_lifetimes(items, sigs, func).filter(|slots| {
+                slots.len() == table.len()
+                    && slots.iter().all(|&slot| (slot as usize) < lifetimes.len())
+            });
             if let Some(slots) = slots {
                 for (slot, region) in slots.into_iter().zip(table.iter()) {
                     let declared = match *region {
@@ -7602,7 +7686,12 @@ impl<'a> Cx<'a> {
                         _ => None,
                     };
                     if let Some(declared) = declared {
-                        self.equate(lifetimes[slot as usize], declared, Category::CallArgument, range);
+                        self.equate(
+                            lifetimes[slot as usize],
+                            declared,
+                            Category::CallArgument,
+                            range,
+                        );
                     }
                 }
             } else {
@@ -7697,8 +7786,14 @@ impl<'a> Cx<'a> {
         let implementation = (ret.has_opaques()
             && matches!(items.functions[func].owner, Some(flux_hir::Owner::Trait(_))))
         .then(|| {
-            let declaration = flux_ty::Instance { function: func, args: Ty::list(generic_args) };
-            (declaration, flux_solve::traits::resolve_instance(items, sigs, declaration))
+            let declaration = flux_ty::Instance {
+                function: func,
+                args: Ty::list(generic_args),
+            };
+            (
+                declaration,
+                flux_solve::traits::resolve_instance(items, sigs, declaration),
+            )
         })
         .filter(|(_, implementation)| implementation.function != func);
         let (ret_ty, formal) = if let Some((declaration, implementation)) = implementation {
@@ -8387,9 +8482,8 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// A copy of a struct or enum, or of an array of them, needs its type
-    /// to be `Copy` for its lifetimes too (`impl Copy for X<'static>`),
-    /// as rustc proves at each copy.
+    /// A copy of a value needs its type to be `Copy` for its lifetimes too
+    /// (`impl Copy for X<'static>`), as rustc proves at each copy.
     fn copy_bound(&mut self, copy: Option<flux_ty::TraitRef>, op: &Operand, range: TextRange) {
         let (Some(copy), Operand::Copy(place)) = (copy, op) else {
             return;
@@ -8398,17 +8492,36 @@ impl<'a> Cx<'a> {
         if place.projection.is_empty() && self.body.locals[place.local].kind.is_temp() {
             return;
         }
-        let mut elem = self.body.place_ty(place, self.sigs);
-        while let TyKind::Array(t, _) = elem.kind() {
-            elem = t;
-        }
-        if !matches!(elem.kind(), TyKind::Adt(..)) || self.slots(elem) == 0 {
+        if self.slots(self.body.place_ty(place, self.sigs)) == 0 {
             return;
         }
         let (ty, vars) = self.place_regions(place);
-        self.proving = Category::Boring;
-        self.prove(copy.with_self(ty), &[vars.into_vec()], &[], range, 0);
-        self.proving = Category::CallArgument;
+        self.copied(copy, ty, &vars, range);
+    }
+
+    /// Proves `copy` for each struct or enum in a value of type `ty`: other
+    /// types are `Copy` where their parts are.
+    fn copied(&mut self, copy: flux_ty::TraitRef, ty: Ty, vars: &[Var], range: TextRange) {
+        match ty.kind() {
+            TyKind::Array(elem, _) => self.copied(copy, elem, vars, range),
+            TyKind::Closure(_, args) => {
+                self.copied(copy, flux_ty::ClosureArgs::split(args).upvars, vars, range)
+            }
+            TyKind::Tuple(list) => {
+                let mut at = 0;
+                for &elem in list {
+                    let end = at + self.slots(elem) as usize;
+                    self.copied(copy, elem, vars.get(at..end).unwrap_or(&[]), range);
+                    at = end;
+                }
+            }
+            TyKind::Adt(..) if !vars.is_empty() => {
+                self.proving = Category::Boring;
+                self.prove(copy.with_self(ty), &[vars.to_vec()], &[], range, 0);
+                self.proving = Category::CallArgument;
+            }
+            _ => {}
+        }
     }
 
     /// The slots of an instance of `ty`, a type in a bound's terms (whose
@@ -8522,9 +8635,12 @@ impl<'a> Cx<'a> {
                     *offset += cx.slots(normalized) as usize;
                     return;
                 }
-                TyKind::Ref(..) | TyKind::Dynamic(_) => 1,
+                TyKind::Ref(..) => 1,
+                TyKind::Dynamic(object) => flux_ty::regions::object_own_slots(cx.items, object),
                 TyKind::Adt(adt, _) => cx.items.structs[adt.strukt].generics.lifetimes.len(),
                 TyKind::Opaque(o) => o.lifetimes as usize,
+                TyKind::FnDef(def) => def.fixed_region_count(),
+                TyKind::FnPtr(sig) => sig.regions.map_or(0, |r| r.free as usize),
                 _ => 0,
             };
             for _ in 0..own {
@@ -8549,8 +8665,20 @@ impl<'a> Cx<'a> {
                     offset,
                     out,
                 ),
-                TyKind::Opaque(o) => {
-                    for &t in o.args {
+                TyKind::Dynamic(object) => {
+                    let items = cx.items;
+                    for t in flux_ty::regions::object_region_types(items, object) {
+                        positions(cx, t, args, arg_vars, offset, out);
+                    }
+                }
+                TyKind::Opaque(flux_ty::OpaqueTy { args: ts, .. })
+                | TyKind::FnDef(flux_ty::FnDefTy { args: ts, .. }) => {
+                    for &t in ts {
+                        positions(cx, t, args, arg_vars, offset, out);
+                    }
+                }
+                TyKind::FnPtr(sig) => {
+                    for &t in sig.regions.map_or(&[][..], |r| r.types) {
                         positions(cx, t, args, arg_vars, offset, out);
                     }
                 }
@@ -8676,9 +8804,10 @@ impl<'a> Cx<'a> {
                     let higher_ranked = late
                         .iter()
                         .any(|v| self.holes.contains(v) || self.late_inputs.contains(v));
-                    higher_ranked && (ranked_owner
-                        || trait_regions.bound != 0
-                        || self.callback_uses_early_input(def, &inputs).unwrap_or(true))
+                    higher_ranked
+                        && (ranked_owner
+                            || trait_regions.bound != 0
+                            || self.callback_uses_early_input(def, &inputs).unwrap_or(true))
                 });
                 if unrepresented {
                     let message = if ranked_owner {
@@ -9356,7 +9485,8 @@ impl<'a> Cx<'a> {
         // supertrait. Elaborate that declaration after checking direct bounds.
         if kind(goal.trait_ref.trait_).is_some() {
             let known = self.caller_region_goals();
-            if let Some(equalities) = self.caller_goal_equalities(&known, goal, vars, trait_lifetimes)
+            if let Some(equalities) =
+                self.caller_goal_equalities(&known, goal, vars, trait_lifetimes)
             {
                 for (a, b) in equalities {
                     self.equate(a, b, self.proving, range);
@@ -9860,11 +9990,7 @@ impl<'a> Cx<'a> {
             if let Some(neighbors) = trial.get(&v) {
                 pending.extend_from_slice(neighbors);
             }
-            let mut edge = edges.heads[v as usize];
-            while edge != CallerEdges::NO_EDGE {
-                pending.push(self.constraints[edge as usize].sub);
-                edge = edges.next[edge as usize];
-            }
+            pending.extend(edges.below(&self.constraints, v));
         }
         true
     }
@@ -10657,10 +10783,9 @@ impl<'a> Cx<'a> {
             }
         }
 
-        let hidden_ty = ty;
         let mut pending = vec![(ty, vars.to_vec(), Vec::<flux_hir::StructId>::new())];
         let mut seen = FxHashSet::default();
-        let mut projected = None;
+        let projected = flux_ty::regions::structs_with_projections(self.sigs);
         while let Some((ty, vars, mut active)) = pending.pop() {
             if !seen.insert((ty, vars.clone(), active.clone())) {
                 continue;
@@ -10778,9 +10903,6 @@ impl<'a> Cx<'a> {
             };
             // Generic arguments remain obligations on recursive paths. Expanding
             // the same declaration's fields again would grow recursive containers.
-            let projected = projected.get_or_insert_with(|| {
-                flux_ty::regions::outlives_structs_with_projections(self.sigs, hidden_ty)
-            });
             if active.contains(&adt.strukt) || !projected.contains(&adt.strukt) {
                 continue;
             }
@@ -11193,7 +11315,8 @@ impl<'a> Cx<'a> {
                 // are not independently passed to a consumer of this value.
                 *next += self.slots(ty) as usize;
             }
-            _ => {}
+            // Nothing in it is a closure of its own, but it has slots.
+            _ => *next += self.slots(ty) as usize,
         }
     }
 
@@ -11386,7 +11509,7 @@ impl<'a> Cx<'a> {
             .map(|i| self.local_base[i + 1] > self.local_base[i])
             .collect();
         let held = include_drops.then(|| super::held_locals(body, self.sigs, &tracked));
-        let live_out = super::liveness_where(body, &tracked, include_drops, held.as_deref());
+        let live_out = super::liveness_where(body, &tracked, include_drops, held.as_ref());
         let mut live = vec![IntervalSet::new(); body.locals.len()];
         // Walking each block backwards: where each live local's current
         // run ends.

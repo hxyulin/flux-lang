@@ -2,11 +2,11 @@ fn unknown() -> () {}
 
 fn nested() -> () {}
 
-fn before() -> i32 {
+fn before() -> i32 /* items */ {
     <missing>
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     <missing>;
 }
 

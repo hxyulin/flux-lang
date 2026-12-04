@@ -55,7 +55,9 @@ impl Evaluator<'_> {
         let pointer = Ty::raw_ptr(flux_ty::Mutability::Mut, element);
         let (destination, pointer, offset) = self.pointer_origin(destination, pointer, range)?;
         if let Value::RawAddr(address) = destination
-            && bytes == 0 && address != 0 && address % layout.align == 0
+            && bytes == 0
+            && address != 0
+            && address % layout.align == 0
         {
             return Ok(());
         }
@@ -64,26 +66,38 @@ impl Evaluator<'_> {
         if !storage.exact || storage.align < layout.align || offset % layout.align != 0 {
             return Err(error(range, "unaligned constant write_bytes".into()));
         }
-        if offset.checked_add(bytes).is_none_or(|end| end > storage.size) {
+        if offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > storage.size)
+        {
             return Err(error(range, "constant write_bytes is out of bounds".into()));
         }
         if bytes == 0 {
             return Ok(());
         }
         let origin = Self::frame_write_origin(&destination, offset, bytes).ok_or_else(|| {
-            error(range, "constant write_bytes requires mutable local storage".into())
+            error(
+                range,
+                "constant write_bytes requires mutable local storage".into(),
+            )
         })?;
         if offset != 0 || bytes != storage.size {
             self.charge_view(count, range)?;
         }
-        let mut allocation = self.frame_memory.remove(&origin.token).expect("validated allocation");
+        let mut allocation = self
+            .frame_memory
+            .remove(&origin.token)
+            .expect("validated allocation");
         let result = (|| {
             if offset == 0 && bytes == storage.size {
                 allocation.value = Value::ByteFill { ty, byte };
                 return Ok(());
             }
             let value = if element == Ty::int(IntTy::U8) {
-                Value::Int { ty: IntTy::U8, bits: u128::from(byte) }
+                Value::Int {
+                    ty: IntTy::U8,
+                    bits: u128::from(byte),
+                }
             } else {
                 Value::ByteFill { ty: element, byte }
             };
@@ -169,9 +183,13 @@ impl Evaluator<'_> {
         if bytes == 0 {
             return Ok(());
         }
-        let origin = Self::frame_write_origin(&destination, destination_offset, bytes).ok_or_else(|| {
-            error(range, "constant copies require mutable local storage".into())
-        })?;
+        let origin =
+            Self::frame_write_origin(&destination, destination_offset, bytes).ok_or_else(|| {
+                error(
+                    range,
+                    "constant copies require mutable local storage".into(),
+                )
+            })?;
         let allocation = self.frame_allocation(origin, range)?;
         // Shared snapshots of projected locals retain the root token but not
         // their root-relative offset. Do not infer nonoverlap from that view's

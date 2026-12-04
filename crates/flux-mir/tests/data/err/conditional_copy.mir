@@ -1,0 +1,48 @@
+fn <W<T> as Clone>::clone(_1: &W<T>) -> W<T> {
+    let mut _0: W<T>;
+    let _2: T;
+    let _3: &T;
+
+    bb0: {
+        _3 = &(*_1).0;
+        _2 = clone::<T>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = W(move _2);
+        return;
+    }
+}
+
+fn copy(_1: W<B>) -> (W<B>, W<B>) {
+    let mut _0: (W<B>, W<B>);
+    let _2: W<B>;
+    let _3: W<B>;
+
+    bb0: {
+        _2 = move _1;
+        _3 = move _1;
+        _0 = (move _2, move _3);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+fn <B as $crate0::clone::Clone>::clone(_1: &B) -> B {
+    let mut _0: B;
+
+    bb0: {
+        _0 = B;
+        return;
+    }
+}
+
+error 387..388: use of moved value: `w`

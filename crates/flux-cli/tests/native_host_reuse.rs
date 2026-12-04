@@ -603,6 +603,96 @@ pub fn empty(_:proc_macro::TokenStream)->proc_macro::TokenStream{
 }
 
 #[test]
+fn rustc_macro_hosts_track_native_libraries_and_edits_during_compilation() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmacros={path='macros'}\n",
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['macros']\n[[package]]\nname='macros'\nversion='0.1.0'\n");
+    f.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", macros::value!()); }\n",
+    );
+    f.write(
+        "macros/Cargo.toml",
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n",
+    );
+    f.write("macros/value.c", "int native_value(void) { return 1; }\n");
+    f.write(
+        "macros/build.rs",
+        r#"
+use std::process::Command;
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    let object = format!("{out}/value.o");
+    let archive = format!("{out}/libvalue.a");
+    assert!(Command::new("cc").args(["-c", "value.c", "-o", &object]).status().unwrap().success());
+    let _ = std::fs::remove_file(&archive);
+    assert!(Command::new("ar").args(["crs", &archive, &object]).status().unwrap().success());
+    println!("cargo::rerun-if-changed=value.c");
+    println!("cargo::rustc-link-search=native={out}");
+    println!("cargo::rustc-link-lib=static=value");
+}
+"#,
+    );
+    let source = r#"
+unsafe extern "C" { fn native_value() -> i32; }
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let value = 1 * unsafe { native_value() };
+    format!("{value}i32").parse().unwrap()
+}
+"#;
+    f.write("macros/src/lib.rs", source);
+    // Stands for an editor that saves the macro just after rustc read it.
+    f.write(
+        "rustc",
+        "#!/bin/sh\nrustc \"$@\"\nstatus=$?\ncase \"$*\" in *macros/src/lib.rs*)\n\
+         if [ -f \"$EDITED_SOURCE\" ]; then sleep 1; mv \"$EDITED_SOURCE\" \"$MACRO_SOURCE\"; touch \"$MACRO_SOURCE\"; fi;;\nesac\nexit $status\n",
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        f.path().join("rustc"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let build = |expected: &str| {
+        let output = support::process::run(
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .args([
+                    "build",
+                    "--offline",
+                    "--macro-host-compiler",
+                    "rustc",
+                    "--manifest-path",
+                ])
+                .arg(f.path().join("Cargo.toml"))
+                .env("RUSTC", f.path().join("rustc"))
+                .env("EDITED_SOURCE", f.path().join("edited.rs"))
+                .env("MACRO_SOURCE", f.path().join("macros/src/lib.rs")),
+            f.path(),
+            "rustc-macro-inputs",
+            Duration::from_secs(120),
+        )
+        .completed();
+        support::oracle::success(&output, "rustc macro build");
+        let output = Command::new(f.path().join("target/flux/debug/app"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    };
+    build("1\n");
+    f.write("macros/value.c", "int native_value(void) { return 2; }\n");
+    build("2\n");
+
+    f.write("macros/src/lib.rs", &source.replace("1 * ", "10 * "));
+    f.write("edited.rs", &source.replace("1 * ", "30 * "));
+    build("20\n");
+    build("60\n");
+}
+
+#[test]
 fn rustc_macro_consumer_reuses_only_expansions_without_tracked_inputs() {
     let f = Fixture::new();
     f.write(

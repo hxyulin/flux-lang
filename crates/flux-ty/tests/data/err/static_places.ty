@@ -1,0 +1,12 @@
+struct Point { x: u32, y: (u32, u32) }
+fn pointers() -> ()
+fn wildcards() -> ()
+    x@0: i64
+    f@1: {closure}
+    g@2: &dyn Fn(i64) -> i64
+const POINT: Point
+const QUESTION: Option<u32>
+error 289..294: use of mutable static is unsafe and requires unsafe function or block
+error 311..316: use of mutable static is unsafe and requires unsafe function or block
+error 406..407: return statement outside of function body
+error 505..506: mismatched types: expected `u8`, found `&dyn Fn(i64) -> i64`

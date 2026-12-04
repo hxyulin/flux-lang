@@ -19,6 +19,7 @@ use flux_hir::{
     UnaryOp,
 };
 use flux_syntax::TextRange;
+use rustc_hash::FxHashMap;
 
 use crate::Signatures;
 use crate::ty::{FloatTy, IntTy, Mutability, Ty, TyKind};
@@ -38,6 +39,7 @@ pub(crate) fn check_body(
     resolved_patterns: &ArenaMap<Pat, Pat>,
     pat_derefs: &ArenaMap<Pat, u32>,
     expr_types: &ArenaMap<Expr, Ty>,
+    field_derefs: &ArenaMap<Expr, u32>,
     consts: &ArenaMap<Expr, crate::PatternConst>,
     mode_errors: &[(TextRange, &'static str)],
 ) -> Vec<Diagnostic> {
@@ -49,7 +51,10 @@ pub(crate) fn check_body(
         pat_types,
         resolved_patterns,
         pat_derefs,
+        expr_types,
+        field_derefs,
         consts,
+        uninhabited: Default::default(),
         diagnostics: mode_errors
             .iter()
             .map(|&(range, message)| Diagnostic::new(range, message))
@@ -85,7 +90,7 @@ pub(crate) fn check_body(
                     );
                 }
             }
-        } else if !inclusive && ty.as_float().is_some() && hi == 0 {
+        } else if !inclusive && hi == IntDomain::of(ty).map_or(0, |domain| domain.finite().0) {
             cx.error(
                 pat_range(pat),
                 "exclusive upper bound for a range bound cannot be the minimum",
@@ -94,7 +99,7 @@ pub(crate) fn check_body(
     }
     // Function parameters, then `let`s and `match`es, in order.
     for &param in body.lists[body.params].iter() {
-        if let Some(witnesses) = cx.refutable(param) {
+        if let Some(witnesses) = cx.refutable(param, true) {
             let message = format!(
                 "refutable pattern in function argument: {}",
                 not_covered(&witnesses)
@@ -111,7 +116,7 @@ pub(crate) fn check_body(
         .collect();
     for (id, data) in body.exprs.iter() {
         if let Some(&(_, pat)) = for_matches.iter().find(|(m, _)| *m == id) {
-            if let Some(witnesses) = cx.refutable(pat) {
+            if let Some(witnesses) = cx.refutable(pat, true) {
                 let message = format!(
                     "refutable pattern in `for` loop binding: {}",
                     not_covered(&witnesses)
@@ -125,16 +130,29 @@ pub(crate) fn check_body(
                 for stmt in body.lists[*stmts].iter() {
                     if let Stmt::Let {
                         pat,
+                        init,
                         else_branch: None,
                         ..
                     } = *stmt
-                        && let Some(witnesses) = cx.refutable(pat)
+                        && let Some(witnesses) =
+                            cx.refutable(pat, init.is_none_or(|init| cx.known_valid(init)))
                     {
                         let message = format!(
                             "refutable pattern in local binding: {}",
                             not_covered(&witnesses)
                         );
                         cx.error(pat_range(pat), message);
+                    }
+                }
+            }
+            Expr::Closure { params, .. } => {
+                for &param in body.lists[*params].iter() {
+                    if let Some(witnesses) = cx.refutable(param, true) {
+                        let message = format!(
+                            "refutable pattern in closure argument: {}",
+                            not_covered(&witnesses)
+                        );
+                        cx.error(pat_range(param), message);
                     }
                 }
             }
@@ -155,14 +173,15 @@ pub(crate) fn check_body(
                     .collect();
                 // An empty `match` on a type other than an enum says so.
                 let is_enum = matches!(ty.kind(), TyKind::Adt(adt, _) if sigs.is_enum(adt.strukt));
-                if arms.is_empty() && !is_enum && !cx.uninhabited(ty, 0) {
+                if arms.is_empty() && !is_enum && !cx.uninhabited(ty) {
                     cx.error(
                         range,
                         format!("non-exhaustive patterns: type `{ty}` is non-empty"),
                     );
                     continue;
                 }
-                let witnesses = cx.witnesses(rows, &[ty], true);
+                let valid = cx.known_valid(*scrutinee);
+                let witnesses = cx.witnesses(rows, &[Place { ty, valid }], true);
                 if !witnesses.is_empty() {
                     let shown: Vec<String> = witnesses.iter().map(|w| cx.show(&w[0])).collect();
                     let message = format!(
@@ -223,7 +242,8 @@ enum Ctor {
     FloatRemainder,
     /// An inclusive interval in a scalar matching domain.
     Range(u128, u128),
-    /// A slice of a length, or of at least one (as rustc's).
+    /// A slice of a length, or of at least one (as rustc's); an array, whose
+    /// elements between the prefix and the suffix no pattern looks at.
     Slice(SliceKind),
 }
 
@@ -303,6 +323,15 @@ enum WPat {
     Ctor(Ty, Ctor, Vec<WPat>),
 }
 
+/// A part of the value matched, which a column of patterns is for.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    ty: Ty,
+    /// Whether it certainly holds a value of its type, so that a pattern
+    /// need not cover what no value is. What a reference refers to may not.
+    valid: bool,
+}
+
 struct Cx<'a> {
     items: &'a ItemTree,
     module: flux_hir::ModuleId,
@@ -311,7 +340,11 @@ struct Cx<'a> {
     pat_types: &'a ArenaMap<Pat, Ty>,
     resolved_patterns: &'a ArenaMap<Pat, Pat>,
     pat_derefs: &'a ArenaMap<Pat, u32>,
+    expr_types: &'a ArenaMap<Expr, Ty>,
+    field_derefs: &'a ArenaMap<Expr, u32>,
     consts: &'a ArenaMap<Expr, crate::PatternConst>,
+    /// The answers of [`Self::uninhabited`].
+    uninhabited: std::cell::RefCell<FxHashMap<Ty, bool>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -419,8 +452,35 @@ impl Cx<'_> {
         self.diagnostics.push(Diagnostic::new(range, message));
     }
 
-    /// The witnesses that `pat`, whose type is known, is refutable.
-    fn refutable(&mut self, pat: PatId) -> Option<Vec<String>> {
+    /// Whether matching `expr` finds a value of its type there, as rustc's
+    /// `is_known_valid_scrutinee`: it is a value, or a place not reached
+    /// through a pointer or a union.
+    fn known_valid(&self, expr: ExprId) -> bool {
+        let ty = |expr| self.expr_types.get(expr).copied().unwrap_or(Ty::ERROR);
+        let derefs = self.field_derefs.get(expr).copied().unwrap_or(0);
+        match self.body.exprs[expr] {
+            Expr::Unary {
+                op: UnaryOp::Deref, ..
+            } => false,
+            Expr::Field { expr: base, .. } => {
+                derefs == 0 && !self.is_union(ty(base)) && self.known_valid(base)
+            }
+            Expr::Index { base, .. } => {
+                derefs == 0
+                    && matches!(ty(base).kind(), TyKind::Array(..))
+                    && self.known_valid(base)
+            }
+            _ => true,
+        }
+    }
+
+    fn is_union(&self, ty: Ty) -> bool {
+        matches!(ty.kind(), TyKind::Adt(adt, _) if self.items.structs[adt.strukt].is_union)
+    }
+
+    /// The witnesses that `pat`, whose type is known, is refutable for a
+    /// value that is `valid` (see [`Place`]).
+    fn refutable(&self, pat: PatId, valid: bool) -> Option<Vec<String>> {
         // Wildcards and bindings without subpatterns cover every value,
         // including when match ergonomics implicitly dereferences the type.
         if matches!(
@@ -434,7 +494,7 @@ impl Cx<'_> {
             return None;
         }
         let row = vec![self.lower(pat)];
-        let witnesses = self.witnesses(vec![row], &[ty], true);
+        let witnesses = self.witnesses(vec![row], &[Place { ty, valid }], true);
         (!witnesses.is_empty()).then(|| witnesses.iter().map(|w| self.show(&w[0])).collect())
     }
 
@@ -499,7 +559,10 @@ impl Cx<'_> {
 
     fn lower(&self, pat: PatId) -> DPat {
         let ty = self.pat_types.get(pat).copied().unwrap_or(Ty::ERROR);
-        let pattern = self.resolved_patterns.get(pat).unwrap_or(&self.body.pats[pat]);
+        let pattern = self
+            .resolved_patterns
+            .get(pat)
+            .unwrap_or(&self.body.pats[pat]);
         let inner = match pattern {
             Pat::ProjectedVariant { .. } => unreachable!("pattern checked before exhaustiveness"),
             Pat::Missing | Pat::Wild | Pat::Bind { sub: None, .. } => DPat::Wild,
@@ -553,15 +616,12 @@ impl Cx<'_> {
                 (Expr::Literal(Literal::Str(_)), _) => {
                     DPat::Ctor(Ctor::Single, vec![DPat::Or(Vec::new())])
                 }
-                (Expr::Literal(Literal::ByteStr(bytes)), TyKind::Ref(_, pointee)) => {
+                (Expr::Literal(Literal::ByteStr(bytes)), TyKind::Ref(..)) => {
                     let fields = bytes
                         .iter()
                         .map(|&b| DPat::Ctor(Ctor::Range(u128::from(b), u128::from(b)), Vec::new()))
                         .collect();
-                    let ctor = match pointee.kind() {
-                        TyKind::Slice(_) => Ctor::Slice(SliceKind::Fixed(bytes.len() as u32)),
-                        _ => Ctor::Single,
-                    };
+                    let ctor = Ctor::Slice(SliceKind::Fixed(bytes.len() as u32));
                     DPat::Ctor(Ctor::Single, vec![DPat::Ctor(ctor, fields)])
                 }
                 (_, TyKind::Bool) => match self.literal(*expr) {
@@ -624,27 +684,21 @@ impl Cx<'_> {
                     .map(|&p| self.lower(p))
                     .collect();
                 let (p, s) = (prefix.len(), suffix.len());
-                match ty.kind() {
-                    // As many fields as the array has, `..` wildcards.
+                fields.extend(self.body.lists[*suffix].iter().map(|&q| self.lower(q)));
+                let len = match ty.kind() {
+                    // A length that does not fit was reported.
                     TyKind::Array(_, len) => match len.as_usize() {
-                        Some(n) if n as usize >= p + s => {
-                            fields.extend((0..n as usize - p - s).map(|_| DPat::Wild));
-                            fields.extend(self.body.lists[*suffix].iter().map(|&q| self.lower(q)));
-                            DPat::Ctor(Ctor::Single, fields)
-                        }
-                        // Reported.
-                        _ => DPat::Wild,
+                        Some(n) if n as usize >= p + s => Some(n as usize),
+                        _ => return DPat::Wild,
                     },
-                    TyKind::Slice(_) => {
-                        fields.extend(self.body.lists[*suffix].iter().map(|&q| self.lower(q)));
-                        let kind = match slice {
-                            None => SliceKind::Fixed((p + s) as u32),
-                            Some(_) => SliceKind::VarLen(p as u32, s as u32),
-                        };
-                        DPat::Ctor(Ctor::Slice(kind), fields)
-                    }
-                    _ => DPat::Wild,
-                }
+                    TyKind::Slice(_) => None,
+                    _ => return DPat::Wild,
+                };
+                let kind = match slice {
+                    Some(_) if len != Some(p + s) => SliceKind::VarLen(p as u32, s as u32),
+                    _ => SliceKind::Fixed((p + s) as u32),
+                };
+                DPat::Ctor(Ctor::Slice(kind), fields)
             }
         };
         let derefs = self.pat_derefs.get(pat).copied().unwrap_or(0);
@@ -704,10 +758,14 @@ impl Cx<'_> {
                 )
             }
             crate::PatternConst::Aggregate(values) => {
-                let fields = self.ctor_fields(ty, Ctor::Single);
+                let ctor = match ty.kind() {
+                    TyKind::Array(..) => Ctor::Slice(SliceKind::Fixed(values.len() as u32)),
+                    _ => Ctor::Single,
+                };
+                let fields = self.ctor_fields(ty, ctor);
                 assert_eq!(values.len(), fields.len());
                 DPat::Ctor(
-                    Ctor::Single,
+                    ctor,
                     values
                         .iter()
                         .zip(fields)
@@ -743,42 +801,77 @@ impl Cx<'_> {
     }
 
     /// Whether no value has type `ty`: `!`, an enum without variants, or
-    /// one whose every variant has an uninhabited field, a struct or
-    /// tuple with one.
-    fn uninhabited(&self, ty: Ty, depth: u32) -> bool {
+    /// one whose every variant has an uninhabited field, a struct, tuple or
+    /// array with one. What this module cannot see may have values.
+    fn uninhabited(&self, ty: Ty) -> bool {
+        if let Some(&known) = self.uninhabited.borrow().get(&ty) {
+            return known;
+        }
+        let uninhabited = self.uninhabited_in(ty, 0);
+        self.uninhabited.borrow_mut().insert(ty, uninhabited);
+        uninhabited
+    }
+
+    fn uninhabited_in(&self, ty: Ty, depth: u32) -> bool {
         if depth > 16 {
             return false;
         }
         match ty.kind() {
             TyKind::Never => true,
-            TyKind::Tuple(elements) => elements.iter().any(|&e| self.uninhabited(e, depth + 1)),
-            TyKind::Adt(adt, _)
-                if self.items.structs[adt.strukt].is_enum()
-                    && self
-                        .items
-                        .externally_non_exhaustive(adt.strukt, self.module) =>
-            {
-                false
+            TyKind::Tuple(elements) => elements.iter().any(|&e| self.uninhabited_in(e, depth + 1)),
+            TyKind::Array(elem, len) => {
+                len.as_usize().is_some_and(|len| len > 0) && self.uninhabited_in(elem, depth + 1)
             }
-            TyKind::Adt(..) => match flux_solve::variants(self.sigs, ty) {
-                Some(variants) => variants
-                    .iter()
-                    .all(|fields| fields.iter().any(|&f| self.uninhabited(f, depth + 1))),
-                None => flux_solve::fields(self.sigs, ty)
-                    .is_some_and(|fields| fields.iter().any(|&f| self.uninhabited(f, depth + 1))),
-            },
+            TyKind::Adt(adt, _) => {
+                let data = &self.items.structs[adt.strukt];
+                if data.is_union
+                    || self
+                        .items
+                        .externally_non_exhaustive(adt.strukt, self.module)
+                {
+                    return false;
+                }
+                // An enum without variants has none that could be a value.
+                let variants = data.variants.as_ref().map_or(1, |v| v.len()) as u32;
+                (0..variants).all(|v| self.variant_uninhabited(ty, adt.strukt, v, depth))
+            }
             _ => false,
         }
+    }
+
+    fn variant_uninhabited(
+        &self,
+        ty: Ty,
+        strukt: flux_hir::StructId,
+        variant: u32,
+        depth: u32,
+    ) -> bool {
+        if self
+            .items
+            .externally_non_exhaustive_variant(strukt, variant, self.module)
+        {
+            return false;
+        }
+        let fields = flux_solve::variant_fields(self.sigs, ty, variant).unwrap_or(&[]);
+        fields.iter().enumerate().any(|(i, &field)| {
+            self.visible_field(strukt, variant, i) && self.uninhabited_in(field, depth + 1)
+        })
+    }
+
+    fn visible_field(&self, strukt: flux_hir::StructId, variant: u32, index: usize) -> bool {
+        let data = &self.items.structs[strukt];
+        data.is_enum()
+            || (data.variant(variant).fields.get(index))
+                .is_none_or(|field| self.items.is_visible(field.vis, self.module))
     }
 
     /// The types of the fields of `ctor` for a value of `ty`.
     fn ctor_fields(&self, ty: Ty, ctor: Ctor) -> Vec<Ty> {
         match (ctor, ty.kind()) {
             (Ctor::Single, TyKind::Ref(_, pointee)) => vec![pointee],
-            (Ctor::Single, TyKind::Array(elem, len)) => {
-                vec![elem; len.as_usize().unwrap_or(0) as usize]
+            (Ctor::Slice(kind), TyKind::Slice(elem) | TyKind::Array(elem, _)) => {
+                vec![elem; kind.arity() as usize]
             }
-            (Ctor::Slice(kind), TyKind::Slice(elem)) => vec![elem; kind.arity() as usize],
             (Ctor::Slice(_), _) => Vec::new(),
             (Ctor::Single, _) => {
                 flux_solve::fields(self.sigs, ty).map_or(Vec::new(), |f| f.to_vec())
@@ -790,12 +883,35 @@ impl Cx<'_> {
         }
     }
 
+    /// The fields of `ctor` for a value in `place`.
+    fn places(&self, place: Place, ctor: Ctor) -> Vec<Place> {
+        let valid =
+            place.valid && !matches!(place.ty.kind(), TyKind::Ref(..)) && !self.is_union(place.ty);
+        let strukt = match place.ty.kind() {
+            TyKind::Adt(adt, _) => Some(adt.strukt),
+            _ => None,
+        };
+        self.ctor_fields(place.ty, ctor)
+            .into_iter()
+            .enumerate()
+            .map(|(i, ty)| Place {
+                ty,
+                valid: valid && strukt.is_none_or(|s| self.visible_field(s, 0, i)),
+            })
+            .collect()
+    }
+
     /// The constructors of `ty` the patterns of a column, `heads`, use,
     /// split so that each is wholly inside or outside each pattern's,
     /// and those missing. `None` for types whose values have no
     /// constructors to match (type parameters, pointers): only wildcards
     /// cover them.
-    fn split(&self, ty: Ty, heads: &[&DPat], at_scrutinee: bool) -> (Vec<Ctor>, Vec<Ctor>) {
+    fn split(
+        &self,
+        Place { ty, valid }: Place,
+        heads: &[&DPat],
+        at_scrutinee: bool,
+    ) -> (Vec<Ctor>, Vec<Ctor>) {
         let used = |ctor: Ctor| {
             heads
                 .iter()
@@ -826,12 +942,35 @@ impl Cx<'_> {
                 heads,
             ),
             TyKind::Slice(_) => self.split_slices(heads),
-            TyKind::Tuple(_) | TyKind::Ref(..) | TyKind::Array(..) => {
+            TyKind::Array(..) | TyKind::Tuple(_) | TyKind::Ref(..) | TyKind::Adt(..)
+                if heads.is_empty() && valid && self.uninhabited(ty) =>
+            {
+                (Vec::new(), Vec::new())
+            }
+            TyKind::Array(_, len) => {
+                let ctor = Ctor::Slice(array_kind(heads, len.as_usize()));
+                if heads.is_empty() {
+                    (Vec::new(), vec![ctor])
+                } else {
+                    (vec![ctor], Vec::new())
+                }
+            }
+            TyKind::Tuple(_) | TyKind::Ref(..) => {
                 if heads.is_empty() {
                     (Vec::new(), vec![Ctor::Single])
                 } else {
                     (vec![Ctor::Single], Vec::new())
                 }
+            }
+            // Only the scrutinee itself may lack a value wherever it is.
+            TyKind::Never if valid || at_scrutinee => (Vec::new(), Vec::new()),
+            TyKind::Adt(adt, _)
+                if self.sigs.is_enum(adt.strukt)
+                    && self.items.structs[adt.strukt].variant_count() == 0
+                    && !valid
+                    && !at_scrutinee =>
+            {
+                (Vec::new(), vec![Ctor::Range(1, 0)])
             }
             TyKind::Adt(adt, _) if self.sigs.is_enum(adt.strukt) => {
                 let count = self.items.structs[adt.strukt].variant_count() as u32;
@@ -843,10 +982,8 @@ impl Cx<'_> {
                         present.push(ctor);
                         continue;
                     }
-                    // A variant no value can have need not be matched
-                    // where the scrutinee is matched by value.
-                    let fields = self.ctor_fields(ty, ctor);
-                    if at_scrutinee && fields.iter().any(|&f| self.uninhabited(f, 0)) {
+                    // A variant no value can have need not be matched.
+                    if valid && self.variant_uninhabited(ty, adt.strukt, v, 0) {
                         continue;
                     }
                     missing.push(ctor);
@@ -867,7 +1004,6 @@ impl Cx<'_> {
                     (vec![Ctor::Single], Vec::new())
                 }
             }
-            TyKind::Never => (Vec::new(), Vec::new()),
             // Only a wildcard matches these: a missing constructor that no
             // pattern can name.
             _ => (Vec::new(), vec![Ctor::Range(1, 0)]),
@@ -951,10 +1087,15 @@ impl Cx<'_> {
         (present, missing)
     }
 
-    /// The witnesses that `rows`, each a list of patterns for values of
-    /// `tys`, do not cover every value: none if they do.
-    fn witnesses(&self, rows: Vec<Vec<DPat>>, tys: &[Ty], at_scrutinee: bool) -> Vec<Vec<WPat>> {
-        let Some((&ty, rest_tys)) = tys.split_first() else {
+    /// The witnesses that `rows`, each a list of patterns for values in
+    /// `places`, do not cover every value: none if they do.
+    fn witnesses(
+        &self,
+        rows: Vec<Vec<DPat>>,
+        places: &[Place],
+        at_scrutinee: bool,
+    ) -> Vec<Vec<WPat>> {
+        let Some((&place, rest)) = places.split_first() else {
             return if rows.is_empty() {
                 vec![Vec::new()]
             } else {
@@ -989,19 +1130,19 @@ impl Cx<'_> {
             .map(|r| &r[0])
             .filter(|p| !matches!(p, DPat::Wild))
             .collect();
-        let (present, missing) = self.split(ty, &heads, at_scrutinee);
+        let ty = place.ty;
+        let (present, missing) = self.split(place, &heads, at_scrutinee);
         let mut out = Vec::new();
         if missing.is_empty() {
             for ctor in present {
-                let fields = self.ctor_fields(ty, ctor);
-                let arity = fields.len();
+                let mut places = self.places(place, ctor);
+                let arity = places.len();
                 let specialized: Vec<Vec<DPat>> = rows
                     .iter()
                     .filter_map(|row| specialize(row, ctor, arity))
                     .collect();
-                let mut sub_tys = fields;
-                sub_tys.extend_from_slice(rest_tys);
-                for mut w in self.witnesses(specialized, &sub_tys, false) {
+                places.extend_from_slice(rest);
+                for mut w in self.witnesses(specialized, &places, false) {
                     let rest = w.split_off(arity);
                     let mut applied = vec![WPat::Ctor(ty, ctor, w)];
                     applied.extend(rest);
@@ -1019,7 +1160,7 @@ impl Cx<'_> {
             .collect();
         let is_int = matches!(ty.kind(), TyKind::Int(_));
         let individually = (at_scrutinee && !is_int) || !present.is_empty();
-        for w in self.witnesses(defaults, rest_tys, false) {
+        for w in self.witnesses(defaults, rest, false) {
             if individually {
                 for &ctor in &missing {
                     let fields = self.ctor_fields(ty, ctor).len();
@@ -1061,12 +1202,23 @@ impl Cx<'_> {
                 format!("&mut {}", self.show(&fields[0]))
             }
             (Ctor::Single, TyKind::Ref(..)) => format!("&{}", self.show(&fields[0])),
-            (Ctor::Single, TyKind::Array(..)) | (Ctor::Slice(SliceKind::Fixed(_)), _) => {
+            (Ctor::Slice(SliceKind::Fixed(_)), _) => {
                 format!("[{}]", show_all(fields).join(", "))
             }
             (Ctor::Slice(SliceKind::VarLen(p, _)), _) => {
-                let mut shown = show_all(fields);
-                shown.insert(p as usize, "..".to_owned());
+                let (mut prefix, mut suffix) = fields.split_at(p as usize);
+                // `..` stands for wildcards next to it too, if the length is known.
+                if let TyKind::Array(..) = ty.kind() {
+                    while let [rest @ .., WPat::Wild] = prefix {
+                        prefix = rest;
+                    }
+                    while let [WPat::Wild, rest @ ..] = suffix {
+                        suffix = rest;
+                    }
+                }
+                let mut shown = show_all(prefix);
+                shown.push("..".to_owned());
+                shown.extend(show_all(suffix));
                 format!("[{}]", shown.join(", "))
             }
             (Ctor::Single, TyKind::Tuple(_)) => {
@@ -1128,6 +1280,24 @@ impl Cx<'_> {
         } else {
             data.path()
         }
+    }
+}
+
+/// The elements of an array of `len` that the patterns `heads` look at.
+fn array_kind(heads: &[&DPat], len: Option<u64>) -> SliceKind {
+    let mut kind = SliceKind::VarLen(0, 0);
+    for head in heads {
+        match (head, kind) {
+            (DPat::Ctor(Ctor::Slice(SliceKind::Fixed(n)), _), _) => return SliceKind::Fixed(*n),
+            (DPat::Ctor(Ctor::Slice(SliceKind::VarLen(p, s)), _), SliceKind::VarLen(q, t)) => {
+                kind = SliceKind::VarLen(*p.max(&q), *s.max(&t));
+            }
+            _ => {}
+        }
+    }
+    match len {
+        Some(len) if u64::from(kind.arity()) >= len => SliceKind::Fixed(len as u32),
+        _ => kind,
     }
 }
 

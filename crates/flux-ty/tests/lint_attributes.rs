@@ -151,6 +151,43 @@ fn overflow_levels_match_rustc() {
             false,
             false,
         ),
+        ("float_cast", "pub fn f()->f32{1e39 as f32}", false, false),
+        (
+            "float_cast_allow",
+            "#[allow(overflowing_literals)] pub fn f()->f32{1e39 as f32}",
+            true,
+            false,
+        ),
+        (
+            "static_ref",
+            "static mut S:[u8;1]=[0]; pub fn f()->u8{unsafe{let r=&S;r[0]}}",
+            false,
+            false,
+        ),
+        (
+            "static_ref_allow",
+            "#![allow(static_mut_refs)] static mut S:[u8;1]=[0]; pub fn f()->u8{unsafe{let r=&S;r[0]}}",
+            true,
+            false,
+        ),
+        (
+            "static_ref_warn",
+            "static mut S:[u8;1]=[0]; #[warn(static_mut_refs)] pub fn f()->u8{unsafe{let r=&S;r[0]}}",
+            true,
+            true,
+        ),
+        (
+            "static_ref_expect",
+            "static mut S:[u8;1]=[0]; #[expect(static_mut_refs)] pub fn f()->usize{unsafe{S.iter().count()}}",
+            true,
+            false,
+        ),
+        (
+            "static_ref_unfulfilled",
+            "static mut S:[u8;1]=[0]; #[expect(static_mut_refs)] pub fn f()->u8{unsafe{S[0]}}",
+            true,
+            true,
+        ),
         ("malformed", "#[allow] pub const X:i8=0;", false, false),
     ] {
         let file = dir.join(format!("{name}.rs"));

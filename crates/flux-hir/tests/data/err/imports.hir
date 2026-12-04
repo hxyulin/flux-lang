@@ -35,6 +35,7 @@ fn main() -> () {
     call();
     g();
     Twice::same();
+    <error>();
 }
 
 error 294..298: unresolved import `nope`
@@ -60,6 +61,11 @@ error 674..683: the name `empty` is defined multiple times
 error 779..780: `g` is ambiguous
 error 819..836: unresolved import `crate::cycle_b::r`
 error 867..884: unresolved import `crate::cycle_a::r`
-error 902..911: the name `clash` is defined multiple times
-error 927..934: the name `Dup` is defined multiple times
-error 971..980: duplicate definitions with name `same`
+error 1132..1145: unresolved import `a::absent`
+error 1151..1159: unresolved import `a::f`
+error 1180..1190: unresolved import `a::absent`
+error 1199..1203: global paths cannot start with `self`
+error 1235..1244: the name `clash` is defined multiple times
+error 1260..1267: the name `Dup` is defined multiple times
+error 1304..1313: duplicate definitions with name `same`
+error 1437..1438: cannot find function `f` in module `reexported`

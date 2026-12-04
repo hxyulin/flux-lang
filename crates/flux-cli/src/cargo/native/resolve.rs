@@ -73,38 +73,9 @@ pub(super) fn run(options: &ResolveOptions) -> Result<ExitCode> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
         .ok_or("set CARGO_HOME to locate dependency metadata")?;
     let mut catalog = Catalog::new(home, options.index_url.clone(), options.offline);
-    let excluded = super::strings(table.get("workspace").and_then(|w| w.get("exclude")))?;
-    if excluded.iter().any(|p| p.contains(['*', '?', '['])) {
-        return Err("workspace exclude globs are not supported yet".into());
-    }
-    let excluded: Vec<_> = excluded.iter().map(|p| root.join(p)).collect();
-    let mut manifests = super::members(&root, &table, &manifest)?;
-    manifests.retain(|p| !excluded.iter().any(|e| p.starts_with(e)));
     let mut roots = BTreeSet::new();
-    let mut index = 0;
-    while index < manifests.len() {
-        let file = manifests[index].clone();
-        index += 1;
-        let id = catalog.local(&file, None)?;
-        if !roots.insert(id.clone()) {
-            continue;
-        }
-        // Path dependencies inside the workspace are implicit workspace members.
-        let paths: Vec<_> = catalog.packages[&id]
-            .dependencies
-            .iter()
-            .filter_map(|d| d.path.clone())
-            .collect();
-        for path in paths {
-            let path = super::canonical(&path)?;
-            if path.starts_with(&root)
-                && !excluded.iter().any(|e| path.starts_with(e))
-                && super::workspace(&path)?.0 == root
-                && !manifests.contains(&path)
-            {
-                manifests.push(path);
-            }
-        }
+    for manifest in super::members(&root, &table, &manifest)? {
+        roots.insert(catalog.local(&manifest, None)?);
     }
     if roots.is_empty() {
         return Err("workspace has no packages to resolve".into());
@@ -325,6 +296,8 @@ impl Solver {
                 let mut features = state.nodes[&id].clone();
                 super::expand_features(
                     &package.features,
+                    &package.optional,
+                    // The lockfile covers every platform.
                     &package.optional,
                     &package.required,
                     &mut features,

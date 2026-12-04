@@ -711,6 +711,9 @@ impl core::str::Pattern for &String {
     fn suffix_len(&mut self, haystack: &str) -> Option<usize> {
         core::str::Pattern::suffix_len(&mut self.as_str(), haystack)
     }
+    fn fmt_searcher(&self, state: &core::str::SearchState<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        core::str::Pattern::fmt_searcher(&self.as_str(), state, f)
+    }
 }
 
 /// Converting a string slice to an owned string cannot fail.

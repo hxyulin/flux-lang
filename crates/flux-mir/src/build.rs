@@ -373,9 +373,21 @@ fn build_and_check_file(
     let mut bodies = ArenaMap::new();
     // The callees whose targets are queued already.
     let mut expanded = rustc_hash::FxHashSet::default();
+    let mut lent = rustc_hash::FxHashSet::default();
     while let Some(id) = queue.pop() {
         // Their callees were collected by required_functions before source checking.
         if imported.is_some_and(|i| i.mir().has_function_body(id)) {
+            continue;
+        }
+        // A staged suite's function is borrowed, and its body may never be read.
+        if let Some(callees) = imported.and_then(|i| i.staged_callees(id)) {
+            if lent.insert(id) {
+                for callee in callees {
+                    if expanded.insert(callee) {
+                        queue.extend(flux_ty::call_targets(&hir.items, callee));
+                    }
+                }
+            }
             continue;
         }
         let provider = shared(ClosureOwner::Function(id));
@@ -600,7 +612,7 @@ fn build_and_check_file(
     ));
     flux_hir::Diagnostic::sort(&mut diagnostics);
     flux_hir::Diagnostic::sort(&mut warnings);
-    let mir = FileMir {
+    let mut mir = FileMir {
         panic_strategy: strategy,
         deferred_functions: Default::default(),
         bodies,
@@ -612,6 +624,9 @@ fn build_and_check_file(
         warnings,
         bugs,
     };
+    if let Some(imported) = imported {
+        imported.lend_builtins(&mut mir, lent);
+    }
     // Code generation trusts the types of places: check them. The
     // libraries' were checked when they were built.
     if cfg!(debug_assertions) {
@@ -778,6 +793,10 @@ fn check_clean_bodies_inner(
     errors: &[flux_hir::Diagnostic],
     imported: Option<&crate::imported::ImportedMir>,
 ) -> Vec<flux_hir::Diagnostic> {
+    // Building MIR asks for the layouts and drops of the types it meets.
+    if typed.sigs.infinite {
+        return Vec::new();
+    }
     let (mut diagnostics, failed) = check_clean_patterns(hir, typed, imported);
     for (id, _) in hir.bodies.iter() {
         if failed.contains(&id) {
@@ -1605,7 +1624,7 @@ fn capture_name(
                     }
                     _ => text = format!("{text}.{f}"),
                 }
-                ty = flux_solve::fields(sigs, ty)
+                ty = flux_solve::variant_fields(sigs, ty, 0)
                     .and_then(|fields| fields.get(f as usize).copied())
                     .unwrap_or(Ty::ERROR);
             }
@@ -1863,6 +1882,8 @@ fn build_body(
             Item::Const(_) => crate::PanicStrategy::Abort,
         },
         cleanup_suffixes: Default::default(),
+        value_depth: 0,
+        leaving: None,
         unwind_resume: None,
         unwind_can_escape: match item {
             Item::Function(f, _) if !hir.items.functions[f].is_async => {
@@ -1898,12 +1919,15 @@ fn build_body(
         annotation_locals: ArenaMap::new(),
         binding_ranges: ArenaMap::new(),
         guard_places: ArenaMap::new(),
-        guard: None,
+        guard_bindings: Vec::new(),
+        tested: None,
+        guard_writes: Vec::new(),
         errors: Vec::new(),
         loops: ArenaMap::new(),
         scopes: vec![Scope {
             kind: ScopeKind::Function,
             locals: Vec::new(),
+            operands: Vec::new(),
             bindings: Vec::new(),
         }],
         c_strings: Vec::new(),
@@ -1989,8 +2013,18 @@ fn build_body(
                 // The parameters, from the tuple of the arguments.
                 for (i, &pat) in body.lists[*pats].iter().enumerate() {
                     let range = b.pat_range(pat);
+                    let mut place = Place::from(params[1]).field(i as u32);
+                    // What a pattern leaves of a parameter drops with that
+                    // parameter's bindings, not with the whole tuple.
+                    let ty = b.place_ty(&place);
+                    if b.needs_drop(ty) && !matches!(body.pats[pat], Pat::Bind { sub: None, .. }) {
+                        let param = b.temp(ty);
+                        let value = b.read(place);
+                        b.assign(&param.into(), Rvalue::Use(value), range);
+                        b.scopes[0].locals.push((param, range));
+                        place = param.into();
+                    }
                     b.declare_bindings(pat);
-                    let place = Place::from(params[1]).field(i as u32);
                     b.annotate_let_bindings(pat);
                     b.annotate_let_source(pat, place.clone());
                     b.match_irrefutable(pat, place.into(), range);
@@ -2133,7 +2167,8 @@ fn build_body(
     let constant_owner = b.const_closure.filter(|_| {
         b.operand_type_args.iter().any(|(_, args)| {
             args.iter().any(|(_, row)| {
-                row.iter().any(|region| matches!(region, flux_ty::regions::Region::Param(_)))
+                row.iter()
+                    .any(|region| matches!(region, flux_ty::regions::Region::Param(_)))
             })
         })
     });
@@ -2170,6 +2205,13 @@ fn build_body(
     };
     built.init_errors = crate::init::check(&built, &hir.items, &typed.sigs);
     built.init_errors.extend(b.errors);
+    for (range, before, place, after) in &b.guard_writes {
+        let name = crate::place_name(&built, &hir.items, &typed.sigs, place);
+        built.init_errors.push(flux_hir::Diagnostic::new(
+            *range,
+            format!("cannot {before} `{name}` {after}"),
+        ));
+    }
     let owner = match item {
         Item::Function(f, _) => ClosureOwner::Function(f),
         Item::Const(c) => ClosureOwner::Const(c),
@@ -2196,19 +2238,33 @@ fn build_body(
         precise,
         &b.dropless_spreads,
     );
+    crate::switches::join(&mut built);
+    crate::drops::share_exits(&mut built);
     if b.panic_strategy == crate::PanicStrategy::Unwind {
         built.discard_unreachable();
     }
     built
 }
 
-/// What a guard may not change: as rustc's guards borrow the place matched
-/// and see `ref mut` bindings through shared references.
-struct Guard {
-    scrutinee: Option<Place>,
-    /// Bindings of this and enclosing guards, including Copy values.
-    bindings: Vec<BindingId>,
-    ref_muts: Vec<BindingId>,
+/// The code of a guard: the statements of `entry` from `from` on, and the
+/// blocks `blocks`, which lead to `pass` if the guard holds.
+struct GuardCode {
+    entry: BasicBlock,
+    from: usize,
+    blocks: std::ops::Range<usize>,
+    pass: BasicBlock,
+    /// The places bound by value, which the guard sees by reference, and
+    /// the binding's name if the guard uses the place for it.
+    values: Vec<(Place, Option<Symbol>)>,
+    /// The locals bound before the guard, immutable until it passes.
+    fixed: Vec<Local>,
+}
+
+/// How a guard changes a place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardWrite {
+    Assign,
+    Borrow,
 }
 
 /// A place a pattern is matched against. In a closure it may be one the
@@ -2281,6 +2337,10 @@ struct Scope {
     kind: ScopeKind,
     /// Each with where it was made: its binding, or its expression.
     locals: Vec<(Local, TextRange)>,
+    /// The values of operands, which drop before `locals`: each is moved
+    /// into the expression it is an operand of, unless a later operand
+    /// leaves first.
+    operands: Vec<(Local, TextRange)>,
     /// Bindings declared in this scope's copy of the source.
     bindings: Vec<BindingId>,
 }
@@ -2313,6 +2373,11 @@ struct Builder<'a> {
     unwind_can_escape: bool,
     /// Shared lexical cleanup suffixes, keyed by the local and continuation.
     cleanup_suffixes: rustc_hash::FxHashMap<(Local, BasicBlock), BasicBlock>,
+    /// How many values deep the one being made is in its temporary scope's
+    /// expression.
+    value_depth: u32,
+    /// The local a scope's end drops: those declared after it are gone.
+    leaving: Option<Local>,
     unwind_resume: Option<BasicBlock>,
     hir: &'a Hir,
     typed: &'a TypedFile,
@@ -2351,8 +2416,14 @@ struct Builder<'a> {
     /// that are not `Copy`: the places they will bind, which the guard
     /// reads instead, as rustc's guards see them by reference.
     guard_places: ArenaMap<Binding, Place>,
-    /// While lowering a guard, what it may not change.
-    guard: Option<Guard>,
+    /// While lowering a guard, the bindings of it and of the guards around
+    /// it, including those of `Copy` values.
+    guard_bindings: Vec<BindingId>,
+    /// While lowering a `match` with guards, the places its patterns test.
+    tested: Option<Vec<Place>>,
+    /// The writes in guards of the places matched, and how rustc reports
+    /// each: the words before and after the place.
+    guard_writes: Vec<(TextRange, &'static str, Place, &'static str)>,
     /// Errors found while building: what a guard may not do.
     errors: Vec<flux_hir::Diagnostic>,
     loops: ArenaMap<Expr, LoopScope>,
@@ -2540,20 +2611,30 @@ impl Builder<'_> {
         }
     }
 
-    /// A temporary holding `expr`'s value, evaluated now, and dropped
-    /// where the innermost scope ends if its type needs it: after the
-    /// temporaries made while evaluating it, as rustc schedules drops
-    /// once a value exists.
+    /// A temporary holding `expr`'s value, evaluated now, for an expression
+    /// to use as an operand. If its type needs it, it is dropped where the
+    /// innermost scope ends, before the places borrowed there.
     fn temp_for(&mut self, expr: ExprId) -> Local {
         let ty = self.value_ty(expr);
         let temp = self.temp(ty);
         self.lower_into(expr, &temp.into());
         if self.needs_drop(ty) {
-            let range = self.range(expr);
-            let scope = self.temporary_scope();
-            self.scopes[scope].locals.push((temp, range));
+            self.drop_operand(temp, self.range(expr));
         }
         temp
+    }
+
+    /// Drops `operand` when its expression's scope ends, if that comes
+    /// before it is moved. The scope of a temporary scope's own expression
+    /// is the one its temporaries are in too.
+    fn drop_operand(&mut self, operand: Local, range: TextRange) {
+        let scope = self.temporary_scope();
+        let scope = &mut self.scopes[scope];
+        if self.value_depth == 1 {
+            scope.locals.push((operand, range));
+        } else {
+            scope.operands.push((operand, range));
+        }
     }
 
     fn needs_drop(&self, ty: Ty) -> bool {
@@ -2575,9 +2656,15 @@ impl Builder<'_> {
         self.scopes.push(Scope {
             kind,
             locals: Vec::new(),
+            operands: Vec::new(),
             bindings: Vec::new(),
         });
+        let outer = self.value_depth;
+        if kind == ScopeKind::Temps {
+            self.value_depth = 0;
+        }
         let result = f(self);
+        self.value_depth = outer;
         let depth = self.scopes.len() - 1;
         self.leave_scopes(depth, true, range);
         self.pop_scopes(depth);
@@ -2600,6 +2687,43 @@ impl Builder<'_> {
         let target = self.new_block();
         self.terminate(TerminatorKind::Drop { place, target }, range);
         self.current = Some(target);
+    }
+
+    /// Drops the value in `place`, at `drop_range`, and stores `value` there,
+    /// also if the drop unwinds: `place`'s owner drops what it holds.
+    fn drop_and_replace(
+        &mut self,
+        place: &Place,
+        value: Operand,
+        drop_range: TextRange,
+        range: TextRange,
+    ) {
+        let block = self.block();
+        self.drop_place(place.clone(), drop_range);
+        if let Some(Terminator {
+            unwind: crate::UnwindAction::Cleanup(cleanup),
+            ..
+        }) = self.blocks[block.index()].1
+        {
+            let replace = self.new_block();
+            self.blocks[replace.index()] = (
+                vec![Statement {
+                    kind: StatementKind::Assign(place.clone(), Rvalue::Use(value.clone())),
+                    range,
+                }],
+                Some(Terminator {
+                    kind: TerminatorKind::Goto(cleanup),
+                    unwind: crate::UnwindAction::Unreachable,
+                    range,
+                }),
+            );
+            let drop = self.blocks[block.index()]
+                .1
+                .as_mut()
+                .expect("just terminated");
+            drop.unwind = crate::UnwindAction::Cleanup(replace);
+        }
+        self.assign(place, Rvalue::Use(value), range);
     }
 
     fn assign(&mut self, dest: &Place, rvalue: Rvalue, range: TextRange) {
@@ -2646,7 +2770,7 @@ impl Builder<'_> {
             .rev()
             .flat_map(|scope| {
                 let block = scope.kind == ScopeKind::Block;
-                scope.locals.iter().rev().map(move |&(l, r)| (l, r, block))
+                (scope.locals.iter().chain(&scope.operands).rev()).map(move |&(l, r)| (l, r, block))
             })
             .collect();
         for (local, at, block) in locals {
@@ -2666,7 +2790,9 @@ impl Builder<'_> {
         range: TextRange,
     ) {
         if self.needs_drop(self.locals[local].ty) {
+            let outer = self.leaving.replace(local);
             self.drop_place(local.into(), at);
+            self.leaving = outer;
         }
         if !kill {
             return;
@@ -2739,12 +2865,17 @@ impl Builder<'_> {
         };
         // The return slot is not a lexical local. Like rustc, unwinding an
         // epilogue cleans up the active scopes without dropping that slot.
-        let locals: Vec<(Local, TextRange)> = self
+        let mut locals: Vec<(Local, TextRange)> = self
             .scopes
             .iter()
-            .flat_map(|scope| scope.locals.iter().copied())
+            .flat_map(|scope| scope.locals.iter().chain(&scope.operands).copied())
             .filter(|(local, _)| self.needs_drop(self.locals[*local].ty))
             .collect();
+        if let Some(leaving) = self.leaving
+            && let Some(last) = locals.iter().position(|&(local, _)| local == leaving)
+        {
+            locals.truncate(last + 1);
+        }
         for (local, at) in locals {
             next = if let Some(&block) = self.cleanup_suffixes.get(&(local, next)) {
                 block
@@ -2890,12 +3021,11 @@ impl Builder<'_> {
                         temp
                     }
                     _ => {
-                        let temp = self.temp_for(expr);
-                        if !self.needs_drop(self.locals[temp].ty) {
-                            let range = self.range(expr);
-                            let scope = self.temporary_scope();
-                            self.scopes[scope].locals.push((temp, range));
-                        }
+                        let temp = self.temp(self.value_ty(expr));
+                        self.lower_into(expr, &temp.into());
+                        let range = self.range(expr);
+                        let scope = self.temporary_scope();
+                        self.scopes[scope].locals.push((temp, range));
                         temp
                     }
                 };
@@ -2969,6 +3099,8 @@ impl Builder<'_> {
             self.assign(&unsized_.into(), Rvalue::Unsize(operand, slice), range);
             receiver = unsized_;
         }
+        // Only the base of an extended borrow's operand is extended.
+        self.extending = false;
         let index = self.lower_operand(index);
         let output = Ty::new(TyKind::Ref(mutability, self.expr_ty(expr)));
         let result = self.temp(output);
@@ -2992,6 +3124,8 @@ impl Builder<'_> {
     fn index(&mut self, place: Place, index: ExprId, range: TextRange) -> Place {
         let usize = Ty::int(IntTy::Usize);
         let local = self.temp(usize);
+        // Only the base of an extended borrow's operand is extended.
+        self.extending = false;
         self.lower_into(index, &local.into());
         let len = match self.place_ty(&place).kind() {
             TyKind::Array(_, len) => Operand::Const(Constant::of_ty_const(len, usize)),
@@ -3127,6 +3261,10 @@ impl Builder<'_> {
         }
     }
 
+    fn is_enum(&self, ty: Ty) -> bool {
+        matches!(ty.kind(), TyKind::Adt(adt, _) if self.items.structs[adt.strukt].is_enum())
+    }
+
     fn pat_place_ty(&self, place: &PatPlace) -> Ty {
         match place {
             PatPlace::Place(place) => self.place_ty(place),
@@ -3140,6 +3278,11 @@ impl Builder<'_> {
                         }
                         flux_ty::CaptureProj::Deref => ProjectionElem::Deref,
                         flux_ty::CaptureProj::Field(i) => ProjectionElem::Field(i),
+                    };
+                    let ty = if matches!(p, flux_ty::CaptureProj::Field(_)) && self.is_enum(ty.ty) {
+                        ty.project(ProjectionElem::Downcast(0), &self.typed.sigs)
+                    } else {
+                        ty
                     };
                     let ty = ty.project(elem, &self.typed.sigs);
                     PlaceTy {
@@ -3216,6 +3359,10 @@ impl Builder<'_> {
                     let ty = self.place_ty(&place);
                     place.deref_of(ty)
                 }
+                // Of an enum, a field of its only variant.
+                flux_ty::CaptureProj::Field(i) if self.is_enum(self.place_ty(&place)) => {
+                    place.downcast(0).field(i)
+                }
                 flux_ty::CaptureProj::Field(i) => place.field(i),
             };
         }
@@ -3269,10 +3416,7 @@ impl Builder<'_> {
             // references) are immutable until it passes. Deferred bindings
             // may also belong to an enclosing guard.
             let guarded = self.guard_places.get(capture.binding).is_some()
-                || self
-                    .guard
-                    .as_ref()
-                    .is_some_and(|guard| guard.bindings.contains(&capture.binding));
+                || self.guard_bindings.contains(&capture.binding);
             let operand = match capture.mode {
                 flux_ty::CaptureMode::ByValue => {
                     let operand = self.read(place);
@@ -3295,13 +3439,6 @@ impl Builder<'_> {
                         flux_ty::CaptureMode::Unique => Mutability::Mut,
                         flux_ty::CaptureMode::ByValue => unreachable!(),
                     };
-                    if guarded && mutability == Mutability::Mut {
-                        let name = self.body.bindings[capture.binding].name;
-                        self.errors.push(flux_hir::Diagnostic::new(
-                            capture.range,
-                            format!("cannot borrow `{name}` as mutable in pattern guard"),
-                        ));
-                    }
                     let temp = self.temp(capture.upvar_ty());
                     let rvalue = Rvalue::Ref {
                         raw: false,
@@ -3364,8 +3501,7 @@ impl Builder<'_> {
         // A receiver taken by value is moved in now, so it is
         // dropped if an argument leaves first.
         if method.autoref.is_none() && self.needs_drop(ty) {
-            let scope = self.temporary_scope();
-            self.scopes[scope].locals.push((temp, receiver_range));
+            self.drop_operand(temp, receiver_range);
         }
         // rustc's two-phase borrows are for autoref alone, not unsizing:
         // `arr.swap(0, arr.len() - 1)` is E0502.
@@ -3463,9 +3599,9 @@ impl Builder<'_> {
     /// indexing still evaluates its ordinary bounds checks and trait call.
     fn promoted_const_place(&mut self, expr: ExprId) -> Option<Place> {
         let written = self.types.const_arg_regions.get(expr);
-        if written.is_some_and(|rows| {
-            !matches!(rows.as_slice(), [(flux_ty::regions::IMPL_SELF_ARG, _)])
-        }) {
+        if written
+            .is_some_and(|rows| !matches!(rows.as_slice(), [(flux_ty::regions::IMPL_SELF_ARG, _)]))
+        {
             return None;
         }
         match self.body.exprs[expr] {
@@ -3546,6 +3682,19 @@ impl Builder<'_> {
             self.range(expr),
         );
         Some(Place::from(pointer).deref())
+    }
+
+    /// Coercing a `*mut` pointer to a `*const` one keeps its pointee's
+    /// lifetimes, which a cast written with `as` may change.
+    fn relate_pointer_coercion(&mut self, source: Local, dest: &Place, range: TextRange) {
+        if let TyKind::RawPtr(_, pointee) = self.locals[source].ty.kind()
+            && let TyKind::RawPtr(_, target) = self.place_ty(dest).kind()
+            && pointee == target
+        {
+            let covariant = flux_ty::regions::Variance::Covariant;
+            self.region_relations
+                .push((source.into(), dest.clone(), covariant, range));
+        }
     }
 
     /// Evaluates `expr` and stores its value in `dest`, reborrowing it if
@@ -3681,6 +3830,7 @@ impl Builder<'_> {
                 if reference != raw_ty {
                     let raw = self.temp(raw_ty);
                     self.assign(&raw.into(), Rvalue::Cast(operand, raw_ty), self.range(expr));
+                    self.relate_pointer_coercion(temp, &raw.into(), self.range(expr));
                     operand = self.read(raw.into());
                 }
             }
@@ -3688,6 +3838,7 @@ impl Builder<'_> {
                 && !to_object
                 && !structural
             {
+                self.relate_pointer_coercion(temp, dest, self.range(expr));
                 Rvalue::Cast(operand, ty)
             } else {
                 Rvalue::Unsize(operand, ty)
@@ -3733,6 +3884,40 @@ impl Builder<'_> {
         self.read(local.into())
     }
 
+    /// Whether `ty` is a number, `bool` or `char`.
+    fn is_scalar(&self, ty: Ty) -> bool {
+        ty.scalar_int().is_some() || ty.as_float().is_some() || ty == Ty::BOOL
+    }
+
+    /// Whether a borrow of `lhs op rhs` may evaluate it at compile time: if
+    /// its operands are numbers, and it cannot panic or overflow.
+    fn promotable_operator(&self, op: BinaryOp, lhs: ExprId, rhs: ExprId) -> bool {
+        if !matches!(op, BinaryOp::Arith(_) | BinaryOp::Cmp(_)) || !self.is_scalar(self.own_ty(lhs))
+        {
+            return false;
+        }
+        let float = self.own_ty(lhs).as_float().is_some();
+        let divides = matches!(op, BinaryOp::Arith(ArithOp::Div | ArithOp::Rem));
+        // Operands known here would have been evaluated already.
+        float || !divides && (self.promotable(lhs).is_none() || self.promotable(rhs).is_none())
+    }
+
+    /// Whether a borrow of a call of `function` may evaluate it at compile
+    /// time: those of `core` that rustc marks `#[rustc_promotable]`.
+    fn promotable_function(&self, function: FunctionId) -> bool {
+        let data = &self.items.functions[function];
+        self.items.is_core(data.loc.module)
+            && data.is_const
+            && match data.name.as_str() {
+                "size_of" | "align_of" | "min_value" | "max_value" => data.params.is_empty(),
+                "new" => matches!(
+                    self.typed.sigs[function].ret.kind(),
+                    TyKind::Adt(adt, _) if adt.name.as_str() == "RangeInclusive"
+                ),
+                _ => false,
+            }
+    }
+
     /// Qualifies an immutable temporary for static storage. Const
     /// initializers can evaluate calls. Implicit promotion requires a value
     /// whose construction does not call user code.
@@ -3749,8 +3934,11 @@ impl Builder<'_> {
             // An independently promoted shared reference already has
             // static storage. Its active value can qualify even when another
             // variant of its pointee would drop or use interior mutability.
-            if matches!(self.body.exprs[expr], Expr::Ref { mutable: false, .. })
-                && self.promotable(expr).is_some()
+            // An operator whose value is known does not panic.
+            if matches!(
+                self.body.exprs[expr],
+                Expr::Ref { mutable: false, .. } | Expr::Binary { .. }
+            ) && self.promotable(expr).is_some()
             {
                 continue;
             }
@@ -3819,115 +4007,126 @@ impl Builder<'_> {
             if self.body.const_blocks.get(expr).is_some() {
                 continue;
             }
-            let args =
-                match &self.body.exprs[expr] {
-                    Expr::Literal(_) | Expr::Path(Res::Const(_) | Res::ConstParam(_)) => continue,
-                    Expr::Path(res @ Res::Assoc { .. })
-                        if const_initializer || self.const_of(expr, *res).is_some() =>
+            let args = match &self.body.exprs[expr] {
+                Expr::Literal(_) | Expr::Path(Res::Const(_) | Res::ConstParam(_)) => continue,
+                Expr::Path(res @ Res::Assoc { .. })
+                    if const_initializer || self.const_of(expr, *res).is_some() =>
+                {
+                    continue;
+                }
+                Expr::Path(Res::Static(id))
+                    if const_initializer
+                        && !self.items.consts[*id].is_static_mut()
+                        && self.items.consts[*id].extern_symbol.is_none() =>
+                {
+                    continue;
+                }
+                Expr::Path(Res::Struct(id))
+                    if self.items.structs[*id].variant(0).kind == StructKind::Unit =>
+                {
+                    continue;
+                }
+                Expr::Path(Res::Variant(id, variant))
+                    if self.items.structs[*id].variant(*variant).kind == StructKind::Unit =>
+                {
+                    continue;
+                }
+                Expr::Array(fields) | Expr::Tuple(fields) => *fields,
+                Expr::Field { expr: base, .. }
+                    if self.types.field_derefs.get(expr).copied().unwrap_or(0) == 0 =>
+                {
+                    expressions.push(*base);
+                    continue;
+                }
+                Expr::Record { fields, spread, .. } => {
+                    expressions.extend(self.body.lists[*fields].iter().map(|&(_, field)| field));
+                    expressions.extend(*spread);
+                    continue;
+                }
+                Expr::Call { callee, args } => {
+                    let constructor = matches!(
+                        self.body.exprs[*callee],
+                        Expr::Path(Res::Struct(_) | Res::Variant(..))
+                    );
+                    let const_call = self.types.calls.get(*callee).is_some_and(|instance| {
+                        if const_initializer {
+                            self.items.functions[instance.function].is_const
+                        } else {
+                            self.promotable_function(instance.function)
+                        }
+                    });
+                    if !constructor && !const_call {
+                        return false;
+                    }
+                    *args
+                }
+                Expr::MethodCall { receiver, args, .. } => {
+                    if !const_initializer
+                        || !self.types.calls.get(expr).is_some_and(|instance| {
+                            self.items.functions[instance.function].is_const
+                        })
                     {
-                        continue;
+                        return false;
                     }
-                    Expr::Path(Res::Static(id))
-                        if const_initializer
-                            && !self.items.consts[*id].is_static_mut()
-                            && self.items.consts[*id].extern_symbol.is_none() =>
-                    {
-                        continue;
-                    }
-                    Expr::Path(Res::Struct(id))
-                        if self.items.structs[*id].variant(0).kind == StructKind::Unit =>
-                    {
-                        continue;
-                    }
-                    Expr::Path(Res::Variant(id, variant))
-                        if self.items.structs[*id].variant(*variant).kind == StructKind::Unit =>
-                    {
-                        continue;
-                    }
-                    Expr::Array(fields) | Expr::Tuple(fields) => *fields,
-                    Expr::Field { expr: base, .. }
-                        if self.types.field_derefs.get(expr).copied().unwrap_or(0) == 0 =>
-                    {
-                        expressions.push(*base);
-                        continue;
-                    }
-                    Expr::Record { fields, spread, .. } => {
-                        expressions
-                            .extend(self.body.lists[*fields].iter().map(|&(_, field)| field));
-                        expressions.extend(*spread);
-                        continue;
-                    }
-                    Expr::Call { callee, args } => {
-                        let constructor = matches!(
-                            self.body.exprs[*callee],
-                            Expr::Path(Res::Struct(_) | Res::Variant(..))
-                        );
-                        let const_call = const_initializer
-                            && self.types.calls.get(*callee).is_some_and(|instance| {
-                                self.items.functions[instance.function].is_const
-                            });
-                        if !constructor && !const_call {
+                    expressions.push(*receiver);
+                    *args
+                }
+                Expr::Block {
+                    stmts,
+                    tail: Some(tail),
+                    ..
+                } if self.body.lists[*stmts].is_empty() => {
+                    expressions.push(*tail);
+                    continue;
+                }
+                Expr::Ref {
+                    mutable: false,
+                    expr,
+                }
+                | Expr::Cast { expr, .. } => {
+                    // A pointer has no address at compile time.
+                    if !const_initializer && ty.as_int().is_some() {
+                        let from = self.own_ty(*expr);
+                        let enum_ = matches!(from.kind(), TyKind::Adt(..));
+                        if !enum_ && !self.is_scalar(from) {
                             return false;
                         }
-                        *args
                     }
-                    Expr::MethodCall { receiver, args, .. } => {
-                        if !const_initializer
-                            || !self.types.calls.get(expr).is_some_and(|instance| {
-                                self.items.functions[instance.function].is_const
-                            })
-                        {
-                            return false;
-                        }
-                        expressions.push(*receiver);
-                        *args
-                    }
-                    Expr::Block {
-                        stmts,
-                        tail: Some(tail),
-                        ..
-                    } if self.body.lists[*stmts].is_empty() => {
-                        expressions.push(*tail);
-                        continue;
-                    }
-                    Expr::Ref {
-                        mutable: false,
-                        expr,
-                    }
-                    | Expr::Cast { expr, .. } => {
-                        expressions.push(*expr);
-                        continue;
-                    }
-                    Expr::Repeat { value, .. } => {
-                        expressions.push(*value);
-                        continue;
-                    }
-                    // Constructing a capture-free closure is harmless in a
-                    // const call. MIR still reifies its pointer when needed.
-                    Expr::Closure {
-                        is_async: false, ..
-                    } if self
-                        .types
-                        .closures
-                        .get(expr)
-                        .is_some_and(|info| info.captures.is_empty()) =>
-                    {
-                        continue;
-                    }
-                    Expr::Unary { operand, .. }
-                        if const_initializer && self.types.overloads.get(expr).is_none() =>
-                    {
-                        expressions.push(*operand);
-                        continue;
-                    }
-                    Expr::Binary { lhs, rhs, .. }
-                        if const_initializer && self.types.overloads.get(expr).is_none() =>
-                    {
-                        expressions.extend([*lhs, *rhs]);
-                        continue;
-                    }
-                    _ => return false,
-                };
+                    expressions.push(*expr);
+                    continue;
+                }
+                Expr::Repeat { value, .. } => {
+                    expressions.push(*value);
+                    continue;
+                }
+                // Constructing a capture-free closure is harmless in a
+                // const call. MIR still reifies its pointer when needed.
+                Expr::Closure {
+                    is_async: false, ..
+                } if self
+                    .types
+                    .closures
+                    .get(expr)
+                    .is_some_and(|info| info.captures.is_empty()) =>
+                {
+                    continue;
+                }
+                Expr::Unary { operand, op }
+                    if (const_initializer || *op != UnaryOp::Deref)
+                        && self.types.overloads.get(expr).is_none() =>
+                {
+                    expressions.push(*operand);
+                    continue;
+                }
+                Expr::Binary { op, lhs, rhs }
+                    if self.types.overloads.get(expr).is_none()
+                        && (const_initializer || self.promotable_operator(*op, *lhs, *rhs)) =>
+                {
+                    expressions.extend([*lhs, *rhs]);
+                    continue;
+                }
+                _ => return false,
+            };
             expressions.extend(self.body.lists[args].iter().copied());
         }
         true
@@ -4088,13 +4287,7 @@ impl Builder<'_> {
                 body.exprs[expr],
                 Expr::Path(Res::Function(_) | Res::Assoc { .. })
             ) && let TyKind::FnDef(def) = ty.kind()
-                && self
-                    .typed
-                    .sigs
-                    .regions
-                    .fns
-                    .get(def.function)
-                    .is_some()
+                && self.typed.sigs.regions.fns.get(def.function).is_some()
             {
                 // Reification stores the address, even when the item's impl
                 // declares lifetimes. Check the instantiated pointer separately.
@@ -4298,21 +4491,43 @@ impl Builder<'_> {
             Expr::Literal(literal @ (Literal::Str(_) | Literal::ByteStr(_))) => {
                 Some(Value::Ref(std::sync::Arc::new(text_value(literal)?)))
             }
-            Expr::Binary {
-                op: BinaryOp::Arith(op),
-                lhs,
-                rhs,
-            } if matches!(ty.kind(), TyKind::Float(_)) && types.overloads.get(expr).is_none() => {
-                // Builtin float arithmetic cannot panic, including division
-                // by zero. Its operands must qualify independently.
+            Expr::Binary { op, lhs, rhs } if types.overloads.get(expr).is_none() => {
+                // What would panic is left to run where it is written.
+                let op = match op {
+                    BinaryOp::Arith(op) => arithmetic_binop(*op),
+                    BinaryOp::Cmp(op) => comparison_binop(*op),
+                    BinaryOp::Logic(_) | BinaryOp::Assign(_) => return None,
+                };
                 let left = self.promotable_in(body, types, *lhs, active)?;
                 let right = self.promotable_in(body, types, *rhs, active)?;
-                let (Value::Float { ty: a, .. }, Value::Float { ty: b, .. }) = (&left, &right) else {
-                    return None;
+                let scalars = match (&left, &right) {
+                    (Value::Float { ty: a, .. }, Value::Float { ty: b, .. }) => a == b,
+                    (Value::Int { .. }, Value::Int { .. }) | (Value::Bool(_), Value::Bool(_)) => {
+                        true
+                    }
+                    _ => false,
                 };
-                (a == b)
-                    .then(|| crate::eval::binary(arithmetic_binop(*op), &left, &right).ok())
+                scalars
+                    .then(|| crate::eval::binary(op, &left, &right).ok())
                     .flatten()
+            }
+            Expr::Cast { expr: inner, .. } => {
+                let value = self.promotable_in(body, types, *inner, active)?;
+                let bits = match value {
+                    Value::Float { .. } | Value::Int { .. } | Value::Bool(_)
+                        if let Some(value) = crate::eval::float_cast(&value, ty) =>
+                    {
+                        return Some(value);
+                    }
+                    Value::Int { bits, ty } => crate::eval::sign_extend(bits, ty) as u128,
+                    Value::Bool(value) => u128::from(value),
+                    _ => return None,
+                };
+                let ty = ty.scalar_int()?;
+                Some(Value::Int {
+                    bits: crate::eval::truncate(bits, ty),
+                    ty,
+                })
             }
             Expr::Unary {
                 op: UnaryOp::Neg,
@@ -4334,21 +4549,39 @@ impl Builder<'_> {
                         ty: int,
                     })
                 }
-                _ => None,
+                _ if types.overloads.get(expr).is_some() => None,
+                _ => match self.promotable_in(body, types, *operand, active)? {
+                    Value::Float { bits, ty } => Some(Value::Float {
+                        bits: bits ^ (1u64 << (ty.bits() - 1)),
+                        ty,
+                    }),
+                    value @ Value::Int { ty, .. } => {
+                        let zero = Value::Int { bits: 0, ty };
+                        crate::eval::binary(BinOp::Sub, &zero, &value).ok()
+                    }
+                    _ => None,
+                },
             },
-            Expr::Repeat { value, .. } => {
-                let TyKind::Array(_, count) = ty.kind() else {
-                    return None;
-                };
-                let count = usize::try_from(count.as_usize()?).ok()?;
-                // Keep the evaluator's allocation bound. Even a zero repeat
-                // evaluates its operand, so it must pass the same pure-value
-                // qualification instead of discarding effects or destructors.
-                if count > 1 << 24 {
-                    return None;
+            Expr::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } if types.overloads.get(expr).is_none() => {
+                match self.promotable_in(body, types, *operand, active)? {
+                    Value::Bool(value) => Some(Value::Bool(!value)),
+                    Value::Int { bits, ty } => Some(Value::Int {
+                        bits: crate::eval::truncate(!bits, ty),
+                        ty,
+                    }),
+                    _ => None,
                 }
-                let value = self.promotable_in(body, types, *value, active)?;
-                Some(Value::Aggregate(vec![value; count].into()))
+            }
+            Expr::Repeat { value, .. } => {
+                ty.array_len()?;
+                // Even a zero repeat evaluates its operand, so it must pass
+                // the same pure-value qualification instead of discarding
+                // effects or destructors.
+                self.promotable_in(body, types, *value, active)?
+                    .repeated(ty)
             }
             Expr::Closure {
                 is_async: false, ..
@@ -4726,7 +4959,7 @@ impl Builder<'_> {
             params: Box::default(),
             ret: ty,
         };
-        let constant = build_body(
+        let mut constant = build_body(
             self.hir,
             self.typed,
             self.body,
@@ -4737,6 +4970,8 @@ impl Builder<'_> {
             self.imported,
             Some(expr),
         );
+        // A promoted borrow's operand is the function's own arithmetic.
+        constant.inherits_overflow_checks = !matches!(self.body.exprs[expr], Expr::Ref { .. });
         if !crate::inline_consts::closed(&constant, parameters)
             || !crate::inline_consts::borrowed_storage_supported(self.items, &self.typed.sigs, ty)
         {
@@ -4749,10 +4984,12 @@ impl Builder<'_> {
 
     /// Evaluates `expr` and stores its value in `dest`.
     fn lower_value(&mut self, expr: ExprId, dest: &Place) {
+        self.value_depth += 1;
         match self.types.expr_regions.get(expr) {
             Some(regions) => self.lower_annotated(expr, regions, dest),
             None => self.lower_value_as_is(expr, dest),
         }
+        self.value_depth -= 1;
     }
 
     /// A constructor whose path writes lifetimes, `S::<'a> { .. }`: built
@@ -5084,9 +5321,6 @@ impl Builder<'_> {
                 mutable,
                 expr: inner,
             } => {
-                if *mutable && is_place(body, self.types, *inner) {
-                    self.check_guard_write(*inner, true, range);
-                }
                 // Only a literal empty array may be mutably promoted here.
                 // It has no elements to mutate or drop, even for generic T
                 // or T: Drop. Other zero-sized values (including [(); 1])
@@ -5124,7 +5358,17 @@ impl Builder<'_> {
                 if !*mutable
                     && !self.const_initializer
                     && (body.const_blocks.get(*inner).is_some()
-                        || matches!(body.exprs[*inner], Expr::Array(_) | Expr::Tuple(_)))
+                        || matches!(
+                            body.exprs[*inner],
+                            Expr::Array(_)
+                                | Expr::Tuple(_)
+                                | Expr::Call { .. }
+                                | Expr::Binary { .. }
+                                | Expr::Unary { .. }
+                                | Expr::Cast { .. }
+                                | Expr::Block { .. }
+                                | Expr::Path(Res::ConstParam(_))
+                        ))
                     && self.const_temporary(*inner, false)
                     && let Some(constant) =
                         self.register_inline_constant(expr, self.inline_parameters())
@@ -5201,9 +5445,6 @@ impl Builder<'_> {
                 mutable,
                 expr: inner,
             } => {
-                if *mutable {
-                    self.check_guard_write(*inner, true, range);
-                }
                 let mutability = if *mutable {
                     Mutability::Mut
                 } else {
@@ -5276,49 +5517,17 @@ impl Builder<'_> {
                     self.assign(dest, Rvalue::Repeat(operand, count), range);
                 }
             }
-            Expr::MethodCall { receiver, .. }
-                if let Some(&(method, derefs)) = self.types.builtin_methods.get(expr) =>
-            {
-                let receiver_range = self.range(*receiver);
-                let overloads = self.overloads_of(expr);
-                let place = self.lower_place_deref(*receiver, derefs, &overloads);
-                let rvalue = Rvalue::Len {
-                    place,
-                    borrows: true,
-                };
-                match method {
-                    flux_ty::BuiltinMethod::Len => self.assign(dest, rvalue, receiver_range),
-                    flux_ty::BuiltinMethod::IsEmpty => {
-                        let len = self.temp(Ty::int(IntTy::Usize));
-                        self.assign(&len.into(), rvalue, receiver_range);
-                        let zero = Operand::Const(Constant::int(0, IntTy::Usize));
-                        let rvalue = Rvalue::BinaryOp(BinOp::Eq, Operand::Copy(len.into()), zero);
-                        self.assign(dest, rvalue, range);
-                    }
-                }
-            }
             Expr::Block { stmts, tail, .. } => {
                 if let Some(constant) = self.closed_inline_constant(expr) {
                     self.assign(dest, Rvalue::Use(constant), range);
                     return;
                 }
-                // An inline constant's value cannot borrow its evaluation frame.
-                let output = if self.body.const_blocks.get(expr).is_some() {
-                    let ty = self.expr_ty(expr);
-                    let local = self.temp(ty);
-                    let slots = flux_ty::regions::slots(self.items, ty);
-                    self.region_annotations.push((
-                        local,
-                        vec![flux_ty::regions::Region::Static; slots].into_boxed_slice(),
-                        range,
-                    ));
-                    Place::from(local)
-                } else {
-                    dest.clone()
-                };
                 self.scoped(ScopeKind::Block, range, |b| {
                     for stmt in self.body.lists[*stmts].iter() {
-                        b.scoped(ScopeKind::Temps, range, |b| b.lower_stmt(stmt));
+                        b.scoped(ScopeKind::Temps, range, |b| {
+                            b.value_depth = 1;
+                            b.lower_stmt(stmt);
+                        });
                     }
                     match tail {
                         Some(tail) => {
@@ -5336,18 +5545,24 @@ impl Builder<'_> {
                                     .unwrap_or(0);
                                 let saved =
                                     b.temporary_scope_override.replace((b.scopes.len(), target));
-                                b.lower_into(*tail, &output);
+                                b.lower_into(*tail, dest);
                                 b.temporary_scope_override = saved;
                             } else {
-                                b.scoped(ScopeKind::Temps, range, |b| b.lower_into(*tail, &output));
+                                b.scoped(ScopeKind::Temps, range, |b| b.lower_into(*tail, dest));
                             }
                         }
-                        None => b.assign_unit(&output, range),
+                        None => b.assign_unit(dest, range),
                     }
                 });
-                if output != *dest {
-                    let value = self.read(output);
-                    self.assign(dest, Rvalue::Use(value), range);
+                // An inline constant's value cannot borrow its evaluation
+                // frame, even if nothing uses the value.
+                if self.body.const_blocks.get(expr).is_some()
+                    && let Some(block) = self.current
+                {
+                    self.blocks[block.index()].0.push(Statement {
+                        kind: StatementKind::PlaceMention(dest.clone()),
+                        range,
+                    });
                 }
             }
             Expr::If {
@@ -5717,15 +5932,7 @@ impl Builder<'_> {
                         }
                         return;
                     }
-                    let op = match cmp {
-                        CmpOp::Eq => BinOp::Eq,
-                        CmpOp::Ne => BinOp::Ne,
-                        CmpOp::Lt => BinOp::Lt,
-                        CmpOp::Le => BinOp::Le,
-                        CmpOp::Gt => BinOp::Gt,
-                        CmpOp::Ge => BinOp::Ge,
-                    };
-                    self.assign(dest, Rvalue::BinaryOp(op, l, r), range);
+                    self.assign(dest, Rvalue::BinaryOp(comparison_binop(*cmp), l, r), range);
                 }
                 BinaryOp::Assign(arith) => {
                     self.lower_assign(*arith, *lhs, *rhs, range);
@@ -6244,8 +6451,10 @@ impl Builder<'_> {
             operands[self.struct_field(strukt, variant, name) as usize] = Some(operand);
         }
         if let Some(base_expr) = spread {
-            let base = self.lower_place(base_expr);
+            // A closure may capture only the fields read.
+            let base = self.pat_place(base_expr);
             if self.const_context
+                && let PatPlace::Place(base) = &base
                 && base.projection.is_empty()
                 && self.needs_drop(self.locals[base.local].ty)
                 && const_value_is_dropless(
@@ -6261,7 +6470,8 @@ impl Builder<'_> {
             }
             for (i, operand) in operands.iter_mut().enumerate() {
                 if operand.is_none() {
-                    *operand = Some(self.read(base.field(i as u32)));
+                    let field = self.resolve(base.field(i as u32), self.range(base_expr));
+                    *operand = Some(self.read(field));
                 }
             }
         }
@@ -6363,7 +6573,11 @@ impl Builder<'_> {
         for _ in 0..self.types.pat_derefs.get(pat).copied().unwrap_or(0) {
             place = place.deref();
         }
-        let pattern = self.types.resolved_patterns.get(pat).unwrap_or(&self.body.pats[pat]);
+        let pattern = self
+            .types
+            .resolved_patterns
+            .get(pat)
+            .unwrap_or(&self.body.pats[pat]);
         match pattern {
             Pat::Bind { binding, sub } => {
                 let mut dest = Place::from(self.binding_locals[*binding]);
@@ -6394,7 +6608,7 @@ impl Builder<'_> {
                 rest,
             } => {
                 let count = self.items.structs[*strukt].variant(*variant).fields.len();
-                let place = place.project(ProjectionElem::Downcast(*variant));
+                let place = self.variant_place(place, *strukt, *variant);
                 for (i, p) in positions(&self.body.lists[*pats], *rest, count) {
                     self.annotated_pattern(p, place.field(i));
                 }
@@ -6405,7 +6619,7 @@ impl Builder<'_> {
                 fields,
                 ..
             } => {
-                let place = place.project(ProjectionElem::Downcast(*variant));
+                let place = self.variant_place(place, *strukt, *variant);
                 for &(name, p) in self.body.lists[*fields].iter() {
                     self.annotated_pattern(
                         p,
@@ -6433,7 +6647,7 @@ impl Builder<'_> {
                         p,
                         place.project(ProjectionElem::ConstantIndex {
                             offset: 0,
-                            min_length: 0,
+                            min_length: 1,
                             from_end: false,
                         }),
                     );
@@ -6444,6 +6658,15 @@ impl Builder<'_> {
             }
             Pat::Missing | Pat::Wild | Pat::Unit(..) | Pat::Expr(_) | Pat::Range { .. } => {}
             Pat::ProjectedVariant { .. } => unreachable!("pattern checked before MIR lowering"),
+        }
+    }
+
+    /// `place` as variant `variant` of `strukt`, or itself for a struct.
+    fn variant_place(&self, place: Place, strukt: StructId, variant: u32) -> Place {
+        if self.items.structs[strukt].variants.is_some() {
+            place.project(ProjectionElem::Downcast(variant))
+        } else {
+            place
         }
     }
 
@@ -6485,35 +6708,55 @@ impl Builder<'_> {
                 }
             }
             Expr::Cast { expr: inner, .. } => self.extending_refs(*inner, out),
+            // Only a constructor named directly extends: not `Self(..)`, nor a
+            // variant of an alias or of `<E<u8>>`.
+            Expr::Call { callee, args }
+                if matches!(
+                    self.body.exprs[*callee],
+                    Expr::Path(Res::Struct(_) | Res::Variant(..))
+                ) && self.body.generic_args.get(*callee).is_none_or(|written| {
+                    !written.self_type
+                        && written.alias.is_none()
+                        && written.qualified_constructor.is_none()
+                }) =>
+            {
+                for &arg in self.body.lists[*args].iter() {
+                    self.extending_refs(arg, out);
+                }
+            }
             _ => {}
         }
     }
 
-    /// `let pat = init;`.
     /// The borrows in the operand of an extended borrow, which are
-    /// extended too, through dereferences and fields: `&*&make()`,
-    /// `&(&make()).0`, but not `&{ &make() }.0`.
+    /// extended too: those the operand evaluates to, and what it reaches
+    /// through dereferences, fields and elements: `&*&make()` and
+    /// `&(&make()).0`, but not `&(&make(),).0`.
     fn extended_operand(&self, expr: ExprId, out: &mut Vec<ExprId>) {
-        match &self.body.exprs[expr] {
-            Expr::Unary {
-                op: UnaryOp::Deref,
-                operand: inner,
-            }
-            | Expr::Field { expr: inner, .. }
-            | Expr::Index { base: inner, .. } => self.extended_operand(*inner, out),
-            Expr::Ref { expr: inner, .. } => {
-                out.push(expr);
-                self.extended_operand(*inner, out);
-            }
-            Expr::Array(_) | Expr::Tuple(_) | Expr::Record { .. } => {
-                self.extending_refs(expr, out);
-            }
-            _ => {}
+        let mut place = expr;
+        while let Expr::Unary {
+            op: UnaryOp::Deref,
+            operand: inner,
+        }
+        | Expr::Field { expr: inner, .. }
+        | Expr::Index { base: inner, .. } = self.body.exprs[place]
+        {
+            place = inner;
+        }
+        if let Expr::Ref { expr: inner, .. } = self.body.exprs[place] {
+            out.push(place);
+            self.extended_operand(inner, out);
+        } else if place == expr {
+            self.extending_refs(expr, out);
         }
     }
 
     fn extending_pattern(&self, pat: PatId) -> bool {
-        let pattern = self.types.resolved_patterns.get(pat).unwrap_or(&self.body.pats[pat]);
+        let pattern = self
+            .types
+            .resolved_patterns
+            .get(pat)
+            .unwrap_or(&self.body.pats[pat]);
         match pattern {
             Pat::Bind { binding, .. } => self.body.bindings[*binding].by_ref.is_some(),
             Pat::Tuple { .. }
@@ -6526,6 +6769,7 @@ impl Builder<'_> {
         }
     }
 
+    /// `let pat = init;`.
     fn lower_let(&mut self, pat: PatId, init: ExprId) {
         match self.body.pats[pat] {
             Pat::Bind { binding, sub: None } if self.types.pat_refs.get(pat).is_none() => {
@@ -6648,7 +6892,11 @@ impl Builder<'_> {
     /// Whether matching `pat` tests anything: which variant an enum
     /// holds, or what a value is.
     fn tests(&self, pat: PatId) -> bool {
-        let pattern = self.types.resolved_patterns.get(pat).unwrap_or(&self.body.pats[pat]);
+        let pattern = self
+            .types
+            .resolved_patterns
+            .get(pat)
+            .unwrap_or(&self.body.pats[pat]);
         match pattern {
             Pat::Expr(_) | Pat::Range { .. } | Pat::Or(_) => true,
             Pat::TupleStruct { strukt, .. } | Pat::Record { strukt, .. } | Pat::Unit(strukt, _)
@@ -6773,7 +7021,11 @@ impl Builder<'_> {
             }]
         };
         let body = self.body;
-        let pattern = self.types.resolved_patterns.get(pat).unwrap_or(&body.pats[pat]);
+        let pattern = self
+            .types
+            .resolved_patterns
+            .get(pat)
+            .unwrap_or(&body.pats[pat]);
         match pattern {
             Pat::ProjectedVariant { .. } => unreachable!("pattern checked before MIR lowering"),
             Pat::Missing | Pat::Wild => here(self),
@@ -6834,6 +7086,7 @@ impl Builder<'_> {
             }
             Pat::Expr(expr) => {
                 let place = self.resolve(place, range);
+                self.note_test(&place);
                 if let Expr::Literal(Literal::ByteStr(bytes)) = &body.exprs[*expr] {
                     self.byte_string_test(place, bytes, fail, range);
                 } else if let Expr::Literal(Literal::Bool(value)) = body.exprs[*expr] {
@@ -6877,6 +7130,7 @@ impl Builder<'_> {
                 inclusive,
             } => {
                 let place = self.resolve(place, range);
+                self.note_test(&place);
                 if let Some(start) = start {
                     let value = self.lower_operand(*start);
                     self.compare(BinOp::Ge, place.clone(), value, fail, range);
@@ -6916,6 +7170,7 @@ impl Builder<'_> {
                         place = place.deref();
                     }
                     let place = self.resolve(place, range);
+                    self.note_test(&place);
                     let ok = self.new_block();
                     self.terminate(
                         TerminatorKind::SwitchInt {
@@ -7028,6 +7283,7 @@ impl Builder<'_> {
         }
         let place = self.resolve(place, range);
         if array_len.is_none() && !any_len {
+            self.note_test(&place);
             let len = self.temp(Ty::int(usize));
             self.assign(
                 &len.into(),
@@ -7115,6 +7371,13 @@ impl Builder<'_> {
         exits
     }
 
+    /// Notes that a pattern of a `match` with guards tests `place`.
+    fn note_test(&mut self, place: &Place) {
+        if let Some(tested) = &mut self.tested {
+            tested.push(place.clone());
+        }
+    }
+
     /// Tests that the enum in `place` holds variant `variant`; gives the
     /// place of that variant, or `place` itself for a struct.
     fn test_variant(
@@ -7133,6 +7396,7 @@ impl Builder<'_> {
         // its fields are read either, a closure need not capture it.
         let place = if data.variant_count() > 1 {
             let place = self.resolve(place, range);
+            self.note_test(&place);
             let int = flux_ty::discriminant_ty(self.items, strukt);
             let discriminant = self.temp(Ty::int(int));
             self.assign(
@@ -7155,8 +7419,7 @@ impl Builder<'_> {
         } else {
             place
         };
-        // Fields of a variant are captured with the whole enum, so an
-        // unresolved single-variant upvar has no fields that are read.
+        // The fields of an only variant are captured without naming it.
         match place {
             PatPlace::Place(place) => PatPlace::Place(place.downcast(variant)),
             place @ PatPlace::Upvar(..) => place,
@@ -7492,14 +7755,26 @@ impl Builder<'_> {
         let at = self.range(scrutinee);
         let place = self.pat_place(scrutinee);
         let join = self.new_block();
-        let arms = self.lower_switch_match_prefix(arms, &place, dest, join, at, range);
+        let guarded = arms.iter().any(|arm| arm.guard.is_some());
+        let mut tested = Vec::new();
+        let mut guards = Vec::new();
+        let left = self.lower_switch_match_prefix(arms, &place, dest, join, at, range);
+        if left.len() < arms.len()
+            && let PatPlace::Place(place) = &place
+        {
+            let derefs = self.types.pat_derefs.get(arms[0].pat).copied();
+            tested.push((0..derefs.unwrap_or(0)).fold(place.clone(), |place, _| place.deref()));
+        }
+        let arms = left;
         for arm in arms {
             let next = self.new_block();
             self.scoped(ScopeKind::Block, range, |b| {
                 b.declare_bindings(arm.pat);
                 let first_guard_binding = b.scopes.last().expect("arm scope").bindings.len();
                 let mut guard_scopes = Vec::new();
+                b.tested = guarded.then(Vec::new);
                 let exits = b.test(arm.pat, place.clone(), next, at);
+                tested.extend(b.tested.take().unwrap_or_default());
                 let body = b.new_block();
                 for exit in exits {
                     b.current = Some(exit.block);
@@ -7532,24 +7807,12 @@ impl Builder<'_> {
                         let guard_range = b.range(guard);
                         let pass = b.new_block();
                         let failed = b.new_block();
-                        let scrutinee = match &place {
-                            PatPlace::Place(place) => Some(place.clone()),
-                            PatPlace::Upvar(..) => None,
-                        };
-                        let mut bindings = b
-                            .guard
-                            .as_ref()
-                            .map_or_else(Vec::new, |guard| guard.bindings.clone());
-                        bindings.extend(exit.binds.iter().map(|&(binding, _, _)| binding));
-                        let outer = b.guard.replace(Guard {
-                            scrutinee,
-                            bindings,
-                            ref_muts: now
-                                .iter()
-                                .filter(|(_, _, by_ref)| *by_ref == Some(Mutability::Mut))
-                                .map(|&(binding, _, _)| binding)
-                                .collect(),
-                        });
+                        let outer = b.guard_bindings.len();
+                        b.guard_bindings
+                            .extend(exit.binds.iter().map(|&(binding, _, _)| binding));
+                        let entry = b.block();
+                        let from = b.blocks[entry.index()].0.len();
+                        let first = b.blocks.len();
                         let guard_start = b.scopes.last().expect("arm scope").locals.len();
                         if b.has_let(guard) {
                             b.lower_condition(guard, pass, failed);
@@ -7566,7 +7829,27 @@ impl Builder<'_> {
                                 guard_range,
                             );
                         }
-                        b.guard = outer;
+                        guards.push(GuardCode {
+                            entry,
+                            from,
+                            blocks: first..b.blocks.len(),
+                            pass,
+                            values: exit
+                                .binds
+                                .iter()
+                                .filter(|(_, _, by_ref)| by_ref.is_none())
+                                .map(|(binding, place, _)| {
+                                    let deferred = later.iter().any(|(b, ..)| b == binding);
+                                    let name = deferred.then(|| b.body.bindings[*binding].name);
+                                    (place.clone(), name)
+                                })
+                                .collect(),
+                            fixed: now
+                                .iter()
+                                .map(|(binding, _, _)| b.binding_locals[*binding])
+                                .collect(),
+                        });
+                        b.guard_bindings.truncate(outer);
                         for (binding, _, _) in &later {
                             b.guard_places.remove(*binding);
                         }
@@ -7592,6 +7875,16 @@ impl Builder<'_> {
                         }
                         b.goto(exit.resume, guard_range);
                         b.current = Some(pass);
+                        // The place matched stays borrowed until the guard
+                        // passes, whether the arm uses it or not.
+                        if let PatPlace::Place(place) = &place
+                            && (!tested.is_empty() || exit.binds.iter().any(|b| b.2.is_none()))
+                        {
+                            b.blocks[pass.index()].0.push(Statement {
+                                kind: StatementKind::PlaceMention(place.clone()),
+                                range: guard_range,
+                            });
+                        }
                         for (binding, arm_local, guard_local) in guard_locals {
                             b.binding_locals.insert(binding, arm_local);
                             let block = b.block();
@@ -7617,18 +7910,22 @@ impl Builder<'_> {
                 b.current = Some(body);
                 // Arm temporaries drop before its pattern bindings. In older
                 // editions this also bounds the tail of a block arm.
-                b.scoped(ScopeKind::Temps, range, |b| b.lower_into(arm.body, dest));
+                b.scoped(ScopeKind::Temps, range, |b| {
+                    b.value_depth = 1;
+                    b.lower_into(arm.body, dest);
+                });
             });
             self.goto(join, range);
             self.current = Some(next);
         }
         // Exhaustive: no value gets here.
         self.terminate(TerminatorKind::Unreachable, range);
+        self.check_guards(&guards, &tested);
         self.current = Some(join);
     }
 
-    /// Group a leading run of distinct integer literals or enum tags.
-    /// Grouped arms have no bindings, payload tests or effectful guards.
+    /// Group a leading run of distinct integer literals, without
+    /// effectful guards. [`crate::switches`] groups the tests of enums.
     fn lower_switch_match_prefix<'a>(
         &mut self,
         arms: &'a [MatchArm],
@@ -7644,13 +7941,12 @@ impl Builder<'_> {
         }
         let derefs = self.types.pat_derefs.get(arms[0].pat).copied().unwrap_or(0);
         let scrutinee = (0..derefs).fold(place.clone(), |place, _| place.deref());
-        let (int, variants) = match self.pat_place_ty(&scrutinee).kind() {
-            TyKind::Int(int) if int.bits() <= 64 => (Some(int), None),
-            TyKind::Adt(adt, _) if self.items.structs[adt.strukt].variant_count() >= MIN_ARMS => {
-                (None, Some(adt.strukt))
-            }
-            _ => return arms,
+        let TyKind::Int(int) = self.pat_place_ty(&scrutinee).kind() else {
+            return arms;
         };
+        if int.bits() > 64 {
+            return arms;
+        }
         let mut cases = Vec::new();
         let mut seen = rustc_hash::FxHashSet::default();
         for arm in arms {
@@ -7660,37 +7956,14 @@ impl Builder<'_> {
             {
                 break;
             }
-            let pattern = self.types.resolved_patterns.get(arm.pat).unwrap_or(&self.body.pats[arm.pat]);
+            let pattern = self
+                .types
+                .resolved_patterns
+                .get(arm.pat)
+                .unwrap_or(&self.body.pats[arm.pat]);
             let value = match *pattern {
-                Pat::Unit(strukt, variant) if variants == Some(strukt) => u128::from(variant),
-                Pat::TupleStruct {
-                    strukt,
-                    variant,
-                    pats,
-                    ..
-                } if variants == Some(strukt)
-                    && self.body.lists[pats]
-                        .iter()
-                        .all(|&pat| matches!(self.body.pats[pat], Pat::Wild)) =>
-                {
-                    u128::from(variant)
-                }
-                Pat::Record {
-                    strukt,
-                    variant,
-                    fields,
-                    ..
-                } if variants == Some(strukt)
-                    && self.body.lists[fields]
-                        .iter()
-                        .all(|&(_, pat)| matches!(self.body.pats[pat], Pat::Wild)) =>
-                {
-                    u128::from(variant)
-                }
                 Pat::Expr(expr)
-                    if let Some(int) = int
-                        && let Expr::Literal(Literal::Int { value, .. }) =
-                            self.body.exprs[expr]
+                    if let Expr::Literal(Literal::Int { value, .. }) = self.body.exprs[expr]
                         && value <= int.max() =>
                 {
                     value
@@ -7706,13 +7979,6 @@ impl Builder<'_> {
             return arms;
         }
         let place = self.resolve(scrutinee, at);
-        let discr = if let Some(strukt) = variants {
-            let tag = self.temp(Ty::int(flux_ty::discriminant_ty(self.items, strukt)));
-            self.assign(&tag.into(), Rvalue::Discriminant(place), at);
-            Operand::Copy(tag.into())
-        } else {
-            Operand::Copy(place)
-        };
         let otherwise = self.new_block();
         let targets: Vec<_> = cases
             .into_iter()
@@ -7720,17 +7986,20 @@ impl Builder<'_> {
             .collect();
         self.terminate(
             TerminatorKind::SwitchInt {
-                discr,
+                discr: Operand::Copy(place),
                 targets: targets.clone(),
                 otherwise,
-                variants,
+                variants: None,
             },
             at,
         );
         for (arm, &(_, block)) in arms.iter().zip(&targets) {
             self.current = Some(block);
             self.scoped(ScopeKind::Block, range, |b| {
-                b.scoped(ScopeKind::Temps, range, |b| b.lower_into(arm.body, dest));
+                b.scoped(ScopeKind::Temps, range, |b| {
+                    b.value_depth = 1;
+                    b.lower_into(arm.body, dest);
+                });
             });
             self.goto(join, range);
         }
@@ -7769,6 +8038,7 @@ impl Builder<'_> {
             self.scopes.push(Scope {
                 kind,
                 locals: Vec::new(),
+                operands: Vec::new(),
                 bindings: Vec::new(),
             });
         }
@@ -7833,7 +8103,7 @@ impl Builder<'_> {
                 self.lower_condition(rhs, then, otherwise);
             }
             _ => {
-                let value = self.lower_operand(cond);
+                let value = self.scoped(ScopeKind::Temps, range, |b| b.lower_operand(cond));
                 self.terminate(
                     TerminatorKind::SwitchInt {
                         discr: value,
@@ -7902,7 +8172,6 @@ impl Builder<'_> {
             self.bug("an assignment to a value", range);
             return;
         }
-        self.check_guard_write(lhs, false, range);
         match op {
             None => {
                 let value = self.lower_operand(rhs);
@@ -7915,10 +8184,11 @@ impl Builder<'_> {
                             .filter(|_| place.projection.is_empty())
                             .map(|&(_, r)| r)
                     });
-                    let range = declared.unwrap_or_else(|| self.range(lhs));
-                    self.drop_place(place.clone(), range);
+                    let drop_range = declared.unwrap_or_else(|| self.range(lhs));
+                    self.drop_and_replace(&place, value, drop_range, range);
+                } else {
+                    self.assign(&place, Rvalue::Use(value), range);
                 }
-                self.assign(&place, Rvalue::Use(value), range);
             }
             Some(arith) => {
                 let r = self.lower_operand(rhs);
@@ -7943,82 +8213,218 @@ impl Builder<'_> {
                 self.lower_tuple_assign(field, source.clone().field(index as u32), range);
             }
         } else {
-            self.check_guard_write(lhs, false, range);
             let place = self.lower_place(lhs);
+            let value = self.read(source);
             if self.needs_drop(self.place_ty(&place)) {
-                self.drop_place(place.clone(), self.range(lhs));
-            }
-            self.assign(&place, Rvalue::Use(self.read(source)), range);
-        }
-    }
-
-    /// In a guard, what assigning or mutably borrowing (`borrow`) the
-    /// place `expr` would break: the place matched (E0510), or the value
-    /// behind a `ref mut` binding, which a guard sees as immutable.
-    fn check_guard_write(&mut self, expr: ExprId, borrow: bool, range: TextRange) {
-        let Some(guard) = &self.guard else {
-            return;
-        };
-        if let Expr::Unary {
-            op: UnaryOp::Deref,
-            operand,
-        } = self.body.exprs[expr]
-            && let Expr::Path(Res::Local(binding)) = self.body.exprs[operand]
-            && guard.ref_muts.contains(&binding)
-        {
-            let name = self.body.bindings[binding].name;
-            let message = if borrow {
-                format!(
-                    "cannot borrow `*{name}` as mutable, as it is immutable for the pattern guard"
-                )
+                self.drop_and_replace(&place, value, self.range(lhs), range);
             } else {
-                format!("cannot assign to `*{name}`, as it is immutable for the pattern guard")
-            };
-            self.errors.push(flux_hir::Diagnostic::new(range, message));
-            return;
-        }
-        let Some(written) = self.place_of(expr) else {
-            return;
-        };
-        let Some(scrutinee) = &guard.scrutinee else {
-            return;
-        };
-        let contains = written.local == scrutinee.local
-            && scrutinee.projection.starts_with(&written.projection);
-        if contains {
-            let name = self.place_text(expr);
-            let what = if borrow { "mutably borrow" } else { "assign" };
-            self.errors.push(flux_hir::Diagnostic::new(
-                range,
-                format!("cannot {what} `{name}` in match guard"),
-            ));
-        }
-    }
-
-    /// The place a place expression denotes, without evaluating anything:
-    /// a local and its fields, with no dereference.
-    fn place_of(&self, expr: ExprId) -> Option<Place> {
-        match self.body.exprs[expr] {
-            Expr::Path(Res::Local(binding)) => Some((*self.binding_locals.get(binding)?).into()),
-            Expr::Field { expr: base, .. } if self.types.field_derefs.get(expr).is_none() => {
-                Some(self.place_of(base)?.field(self.field_index(expr)))
+                self.assign(&place, Rvalue::Use(value), range);
             }
-            _ => None,
         }
     }
 
-    /// A place expression as rustc writes it: `x.a`.
-    fn place_text(&self, expr: ExprId) -> String {
-        match self.body.exprs[expr] {
-            Expr::Path(Res::Local(binding)) => self.body.bindings[binding].name.to_string(),
-            Expr::Field { expr: base, name } => format!("{}.{name}", self.place_text(base)),
-            Expr::Unary { operand, .. } => format!("*{}", self.place_text(operand)),
-            Expr::Index { base, .. } => format!("{}[_]", self.place_text(base)),
-            _ => "_".to_owned(),
+    /// Reports what the code of a `match`'s guards writes of the places its
+    /// patterns test or bind. As in rustc, a guard sees a place bound by value
+    /// through a shared reference, and may not replace a place tested, which
+    /// later tests and bindings rely on. What it does before leaving for
+    /// elsewhere (`return`) is not restricted.
+    fn check_guards(&mut self, guards: &[GuardCode], tested: &[Place]) {
+        // With a place behind a pointer, the pointer is not replaced either.
+        let prefixes = |place: &Place| -> Vec<Place> {
+            let derefs = place.projection.iter().enumerate();
+            derefs
+                .filter(|(_, e)| matches!(e, ProjectionElem::Deref | ProjectionElem::BoxDeref))
+                .map(|(i, _)| Place {
+                    local: place.local,
+                    projection: place.projection.prefix(i),
+                })
+                .collect()
+        };
+        let mut kept: Vec<Place> = tested.to_vec();
+        let values = guards.iter().flat_map(|g| g.values.iter().map(|(p, _)| p));
+        for place in tested.iter().chain(values) {
+            kept.extend(prefixes(place));
+        }
+        let mut found = Vec::new();
+        for guard in guards {
+            for (write, place, range) in self.guard_writes_of(guard) {
+                let start = match write {
+                    GuardWrite::Assign => "assign to",
+                    GuardWrite::Borrow => "borrow",
+                };
+                let immutable = match write {
+                    GuardWrite::Assign => ", as it is immutable for the pattern guard",
+                    GuardWrite::Borrow => " as mutable, as it is immutable for the pattern guard",
+                };
+                // Through the binding itself, whatever it is kept in.
+                let binding = guard
+                    .values
+                    .iter()
+                    .find_map(|(value, name)| {
+                        let within = value.local == place.local
+                            && place.projection.starts_with(&value.projection);
+                        within.then_some(((*name)?, value.projection.len()))
+                    })
+                    .or_else(|| match self.locals[place.local].kind {
+                        LocalKind::User { name, .. } if guard.fixed.contains(&place.local) => {
+                            Some((name, 0))
+                        }
+                        _ => None,
+                    });
+                if let Some((name, len)) = binding {
+                    if !self.through_pointer(&place, len) {
+                        let star = match place.projection.get(len) {
+                            Some(ProjectionElem::Deref | ProjectionElem::BoxDeref) => "*",
+                            _ => "",
+                        };
+                        let message = format!("cannot {start} `{star}{name}`{immutable}");
+                        if !self.errors.iter().any(|e| e.range == range) {
+                            self.errors.push(flux_hir::Diagnostic::new(range, message));
+                        }
+                    }
+                    continue;
+                }
+                let words = if (guard.values.iter())
+                    .any(|(value, _)| self.guard_conflict(write, &place, value, true))
+                {
+                    match write {
+                        GuardWrite::Assign => ("assign to", "because it is borrowed"),
+                        GuardWrite::Borrow => (
+                            "borrow",
+                            "as mutable because it is also borrowed as immutable",
+                        ),
+                    }
+                } else if (kept.iter()).any(|kept| self.guard_conflict(write, &place, kept, false))
+                {
+                    match write {
+                        GuardWrite::Assign => ("assign", "in match guard"),
+                        GuardWrite::Borrow => ("mutably borrow", "in match guard"),
+                    }
+                } else {
+                    continue;
+                };
+                found.push((range, words.0, place, words.1));
+            }
+        }
+        // An or-pattern's alternatives each have a copy of the guard.
+        for write in found {
+            if !self.guard_writes.contains(&write) {
+                self.guard_writes.push(write);
+            }
         }
     }
 
-    /// An arithmetic or bitwise operation, with the checks division needs.
+    /// The writes in a guard's code after which it may still hold.
+    fn guard_writes_of(&self, guard: &GuardCode) -> Vec<(GuardWrite, Place, TextRange)> {
+        let blocks: Vec<usize> = std::iter::once(guard.entry.index())
+            .chain(guard.blocks.clone().filter(|&b| b != guard.entry.index()))
+            .collect();
+        let mut reaches = rustc_hash::FxHashSet::default();
+        reaches.insert(guard.pass.index());
+        loop {
+            let before = reaches.len();
+            for &block in blocks.iter().rev() {
+                if let Some(terminator) = &self.blocks[block].1
+                    && (terminator.kind.successors()).any(|next| reaches.contains(&next.index()))
+                {
+                    reaches.insert(block);
+                }
+            }
+            if reaches.len() == before {
+                break;
+            }
+        }
+        let mut writes = Vec::new();
+        for block in blocks {
+            if !reaches.contains(&block) {
+                continue;
+            }
+            let (statements, terminator) = &self.blocks[block];
+            let from = if block == guard.entry.index() {
+                guard.from
+            } else {
+                0
+            };
+            for statement in &statements[from..] {
+                let StatementKind::Assign(dest, value) = &statement.kind else {
+                    continue;
+                };
+                if let Rvalue::Ref {
+                    mutability: Mutability::Mut,
+                    place,
+                    ..
+                } = value
+                {
+                    writes.push((GuardWrite::Borrow, place.clone(), statement.range));
+                }
+                writes.push((GuardWrite::Assign, dest.clone(), statement.range));
+            }
+            if let Some(Terminator {
+                kind: TerminatorKind::Call { dest, .. } | TerminatorKind::CallIndirect { dest, .. },
+                range,
+                ..
+            }) = terminator
+            {
+                writes.push((GuardWrite::Assign, dest.clone(), *range));
+            }
+        }
+        writes
+    }
+
+    /// Whether `place`, after its first `len` projections, goes through a
+    /// pointer that does not own or exclusively borrow what it points to.
+    fn through_pointer(&self, place: &Place, len: usize) -> bool {
+        (len..place.projection.len()).any(|i| {
+            let base = Place {
+                local: place.local,
+                projection: place.projection.prefix(i),
+            };
+            place.projection[i] == ProjectionElem::Deref
+                && !matches!(self.place_ty(&base).kind(), TyKind::Ref(Mutability::Mut, _))
+        })
+    }
+
+    /// Whether writing `written` changes `kept`: for a place bound by value
+    /// (`deep`) any part of it, else only the place as a whole.
+    fn guard_conflict(&self, write: GuardWrite, written: &Place, kept: &Place, deep: bool) -> bool {
+        use ProjectionElem::{ConstantIndex, Field};
+        if written.local != kept.local {
+            return false;
+        }
+        let disjoint = written
+            .projection
+            .iter()
+            .zip(&kept.projection)
+            .any(|parts| match parts {
+                (Field(a), Field(b)) => a != b,
+                (
+                    ConstantIndex {
+                        offset: a,
+                        from_end: false,
+                        ..
+                    },
+                    ConstantIndex {
+                        offset: b,
+                        from_end: false,
+                        ..
+                    },
+                ) => a != b,
+                _ => false,
+            });
+        if disjoint {
+            return false;
+        }
+        let (written_len, kept_len) = (written.projection.len(), kept.projection.len());
+        if written_len > kept_len {
+            return deep && !self.through_pointer(written, kept_len);
+        }
+        match write {
+            // Replacing a reference changes nothing it points to.
+            GuardWrite::Assign => !kept.projection[written_len..].contains(&ProjectionElem::Deref),
+            GuardWrite::Borrow => !self.through_pointer(kept, written_len),
+        }
+    }
+
     fn arith(&mut self, op: ArithOp, l: Operand, r: Operand, ty: Ty, range: TextRange) -> Rvalue {
         let op = arithmetic_binop(op);
         if let (BinOp::Div | BinOp::Rem, Some(int)) = (op, ty.as_int()) {
@@ -8118,6 +8524,17 @@ impl Builder<'_> {
 
 /// The bytes of a string or byte string literal, as the value of the
 /// `str` or array they are: an aggregate of `u8`s.
+fn comparison_binop(op: CmpOp) -> BinOp {
+    match op {
+        CmpOp::Eq => BinOp::Eq,
+        CmpOp::Ne => BinOp::Ne,
+        CmpOp::Lt => BinOp::Lt,
+        CmpOp::Le => BinOp::Le,
+        CmpOp::Gt => BinOp::Gt,
+        CmpOp::Ge => BinOp::Ge,
+    }
+}
+
 fn arithmetic_binop(op: ArithOp) -> BinOp {
     match op {
         ArithOp::Add => BinOp::Add,

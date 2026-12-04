@@ -18,7 +18,7 @@ fn value(x@0: i32) -> i32 {
     (x@0 + 100)
 }
 
-fn tail_import() -> () {
+fn tail_import() -> () /* items */ {
     {
         _print(Arguments::new_v1((&["tail=", "\n"]), (&match ((&value(11)),) {
             args@0 => [Argument::new_display(args@0.0)],
@@ -26,9 +26,9 @@ fn tail_import() -> () {
     };
 }
 
-fn shadow(x@0: i32) -> () {
+fn shadow(x@0: i32) -> () /* items */ {
     let chosen@1 = x@0;
-    {
+    /* items */ {
         {
             _print(Arguments::new_v1((&["item-shadow=", " capture=", "\n"]), (&match ((&value(x@0)), (&value(x@0))) {
                 args@2 => [Argument::new_display(args@2.0), Argument::new_display(args@2.1)],
@@ -48,17 +48,17 @@ fn shadow(x@0: i32) -> () {
     };
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     shadow(13);
     tail_import();
-    {
+    /* items */ {
         {
             _print(Arguments::new_v1((&["attributed=", "\n"]), (&match ((&value(12)),) {
                 args@0 => [Argument::new_display(args@0.0)],
             })));
         };
     }
-    {
+    /* items */ {
         {
             _print(Arguments::new_v1((&["before=", "\n"]), (&match ((&value(1)),) {
                 args@1 => [Argument::new_display(args@1.0)],
@@ -71,20 +71,20 @@ fn main() -> () {
         };
     }
     {
-        _print(Arguments::new_v1((&["nested=", " selected=", "\n"]), (&match ((&{
+        _print(Arguments::new_v1((&["nested=", " selected=", "\n"]), (&match ((&/* items */ {
             (value(3) + One(3).value())
         }), (&{
-            {
+            /* items */ {
                 value(4)
             }
         })) {
             args@3 => [Argument::new_display(args@3.0), Argument::new_display(args@3.1)],
         })));
     };
-    {
+    /* items */ {
         {
             _print(Arguments::new_v1((&["shadow=", " inner=", " restored=", "\n"]), (&match ((&value(5)), (&{
-                {
+                /* items */ {
                     value(6)
                 }
             }), (&value(7))) {
@@ -95,7 +95,7 @@ fn main() -> () {
     let x@5 = 8;
     let x@6 = 9;
     {
-        _print(Arguments::new_v1((&["hygiene=", " caller=", " sibling=", "\n"]), (&match ((&{
+        _print(Arguments::new_v1((&["hygiene=", " caller=", " sibling=", "\n"]), (&match ((&/* items */ {
             value(x@5)
         }), (&x@6), (&value(10))) {
             args@7 => [Argument::new_display(args@7.0), Argument::new_display(args@7.1), Argument::new_display(args@7.2)],

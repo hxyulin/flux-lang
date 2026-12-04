@@ -8,6 +8,7 @@ type PA = P;
 type UA = U;
 type EA = E;
 type NoBody;
+type Trailing<T> = Option<T> where T: Copy;
 type WithBounds: Copy = i32;
 
 fn main() {

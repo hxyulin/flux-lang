@@ -23,7 +23,7 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use flux_hir::{Diagnostic, ItemTree};
 use flux_ty::{Predicate, Projection, Signatures, Ty, TyKind};
@@ -32,8 +32,8 @@ use crate::init::{
     EntryStates, Event, MovePaths, State, analyze, statement_events, terminator_events,
 };
 use crate::{
-    BasicBlock, BasicBlockData, Body, Constant, Local, LocalDecl, LocalKind, Operand, Place, PlaceTy,
-    ProjectionElem, Rvalue, Statement, StatementKind, Terminator, TerminatorKind,
+    BasicBlock, BasicBlockData, Body, Constant, Local, LocalDecl, LocalKind, Operand, Place,
+    PlaceTy, ProjectionElem, Rvalue, Statement, StatementKind, Terminator, TerminatorKind,
 };
 
 /// A drop to run: of `place`, if the flag of a move path says so, and if
@@ -971,8 +971,9 @@ fn merge_dead(body: &mut Body, dead: &[BasicBlock]) {
             let data = &mut body.blocks[block];
             data.statements.extend(merged.statements);
             data.terminator = merged.terminator;
-            // Where a call's `#[track_caller]` location points, and its
-            // written type-argument regions, go with its terminator.
+            // Where a call's `#[track_caller]` location points, its written
+            // type-argument regions and the function item it calls go with
+            // its terminator.
             match body.fn_spans.remove(&next) {
                 Some(span) => body.fn_spans.insert(block, span),
                 None => body.fn_spans.remove(&block),
@@ -981,12 +982,74 @@ fn merge_dead(body: &mut Body, dead: &[BasicBlock]) {
                 Some(regions) => body.call_regions.insert(block, regions),
                 None => body.call_regions.remove(block),
             };
+            match body.item_callees.remove(next) {
+                Some(callee) => body.item_callees.insert(block, callee),
+                None => body.item_callees.remove(block),
+            };
             if !dead_set.contains(&next) {
                 break;
             }
         }
     }
-    // Renumber the blocks that are left.
+    remove(body, &removed);
+}
+
+/// Joins the ends of a function's exits that drop the same locals in the
+/// same order.
+pub(crate) fn share_exits(body: &mut Body) {
+    let mut preds: Vec<Vec<BasicBlock>> = vec![Vec::new(); body.blocks.len()];
+    let mut pending = Vec::new();
+    for (block, data) in body.blocks.iter() {
+        match data.terminator.kind {
+            TerminatorKind::Goto(next) | TerminatorKind::Drop { target: next, .. } => {
+                preds[next.index()].push(block);
+            }
+            TerminatorKind::Return => pending.push(block),
+            _ => {}
+        }
+    }
+    let mut map: Vec<BasicBlock> = body.blocks.iter().map(|(block, _)| block).collect();
+    let mut found: FxHashMap<(Option<Local>, Option<BasicBlock>), Vec<BasicBlock>> =
+        FxHashMap::default();
+    let mut shared = false;
+    while let Some(block) = pending.pop() {
+        let data = &mut body.blocks[block];
+        retarget(&mut data.terminator.kind, &map);
+        let data = &body.blocks[block];
+        let key = match &data.terminator.kind {
+            TerminatorKind::Drop { place, target } => (Some(place.local), Some(*target)),
+            TerminatorKind::Goto(target) => (None, Some(*target)),
+            _ => (None, None),
+        };
+        let same = found.entry(key).or_default();
+        let first = same.iter().find(|&&other| {
+            let other = &body.blocks[other];
+            other.terminator.kind == data.terminator.kind
+                && other.terminator.unwind == data.terminator.unwind
+                && other.statements == data.statements
+        });
+        if let Some(&first) = first {
+            map[block.index()] = first;
+            shared |= matches!(data.terminator.kind, TerminatorKind::Drop { .. });
+        } else {
+            same.push(block);
+        }
+        pending.append(&mut preds[block.index()]);
+    }
+    if !shared {
+        return;
+    }
+    for data in body.blocks.values_mut() {
+        retarget(&mut data.terminator.kind, &map);
+    }
+    let removed: Vec<bool> = (body.blocks.iter())
+        .map(|(block, _)| map[block.index()] != block)
+        .collect();
+    remove(body, &removed);
+}
+
+/// Removes the `removed` blocks, which nothing leads to.
+fn remove(body: &mut Body, removed: &[bool]) {
     let mut map = vec![BasicBlock::from_raw(0); removed.len()];
     let mut kept = flux_arena::Arena::new();
     let old = std::mem::take(&mut body.blocks);
@@ -1011,6 +1074,12 @@ fn merge_dead(body: &mut Body, dead: &[BasicBlock]) {
     for (b, regions) in old.iter() {
         if !removed[b.index()] {
             body.call_regions.insert(map[b.index()], regions.clone());
+        }
+    }
+    let old = std::mem::take(&mut body.item_callees);
+    for (b, callee) in old.iter() {
+        if !removed[b.index()] {
+            body.item_callees.insert(map[b.index()], callee.clone());
         }
     }
 }

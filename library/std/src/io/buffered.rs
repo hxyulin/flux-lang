@@ -308,14 +308,21 @@ impl<R: Read + ?Sized> BufRead for BufReader<R> {
 #[derive(Debug)]
 pub struct Take<R> {
     pub(super) inner: R,
+    /// How far the reader reaches from where it started.
+    pub(super) len: u64,
     pub(super) limit: u64,
 }
 impl<R> Take<R> {
     pub fn limit(&self) -> u64 {
         self.limit
     }
+    /// Limits the reader to `limit` more bytes, as if it started here.
     pub fn set_limit(&mut self, limit: u64) {
+        self.len = limit;
         self.limit = limit;
+    }
+    fn position(&self) -> u64 {
+        self.len - self.limit
     }
     pub fn get_ref(&self) -> &R {
         &self.inner
@@ -351,6 +358,38 @@ impl<R: BufRead> BufRead for Take<R> {
         let count = core::cmp::min(amount as u64, self.limit) as usize;
         self.inner.consume(count);
         self.limit -= count as u64;
+    }
+}
+/// Positions count from where the reader started and end at its limit.
+impl<S: Seek> Seek for Take<S> {
+    fn seek(&mut self, position: SeekFrom) -> Result<u64> {
+        let target = match position {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(offset) => self.position().checked_add_signed(offset),
+            SeekFrom::End(offset) => self.len.checked_add_signed(offset),
+        };
+        let target = match target {
+            Some(target) if target <= self.len => target,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        };
+        while target != self.position() {
+            let offset = target as i128 - self.position() as i128;
+            let offset = offset.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            self.inner.seek_relative(offset)?;
+            self.limit = self.limit.wrapping_sub(offset as u64);
+        }
+        Ok(target)
+    }
+    fn stream_position(&mut self) -> Result<u64> {
+        Ok(self.position())
+    }
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        if !self.position().checked_add_signed(offset).is_some_and(|position| position <= self.len) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.inner.seek_relative(offset)?;
+        self.limit = self.limit.wrapping_sub(offset as u64);
+        Ok(())
     }
 }
 

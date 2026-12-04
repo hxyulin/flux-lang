@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use keel_ir::Module;
-use keel_opt::{OptimizationReport, OptimizationTier, Pipeline};
+use keel_opt::{OptError, OptimizationReport, OptimizationTier, Pass, Pipeline};
 
 use crate::{Error, Stage, workers};
 
@@ -17,6 +17,27 @@ mod widened_products;
 mod private_returns;
 #[path = "terminal_regions.rs"]
 mod terminal_regions;
+#[path = "thread_jumps.rs"]
+mod thread_jumps;
+
+/// Flux's own function passes, scheduled by name among keel's.
+static PASSES: [&dyn Pass; 2] = [&thread_jumps::ThreadJumps, &thread_jumps::CounterFirst];
+
+/// keel's passes by name, and flux's own.
+fn pipeline<'a>(schedule: &[&str]) -> Result<Pipeline<'a>, Error> {
+    let passes = schedule
+        .iter()
+        .map(|&name| {
+            PASSES
+                .into_iter()
+                .find(|pass| pass.name() == name)
+                .or_else(|| keel_opt::find_pass(name))
+                .ok_or_else(|| OptError::UnknownPass(name.to_owned()))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Error::optimize)?;
+    Ok(Pipeline::new(&passes))
+}
 
 pub(crate) fn share_terminal_returns(module: &mut Module) -> Result<(), Error> {
     let seeds = terminal_regions::run(module);
@@ -105,8 +126,7 @@ fn optimize_pipeline(
     if let Some(directory) = directory {
         return record(module, schedule, directory);
     }
-    Pipeline::named(schedule)
-        .map_err(Error::optimize)?
+    pipeline(schedule)?
         .workers(workers::limit())
         .run(module)
         .map_err(Error::optimize)
@@ -119,6 +139,10 @@ fn passes(tier: OptimizationTier) -> Vec<&'static str> {
     }
     let mut passes = Vec::with_capacity(standard.len() + 3);
     for &pass in standard {
+        // Promotion skips functions that still have unreachable blocks.
+        if tier == OptimizationTier::Full && pass == "stack-promote-large" {
+            passes.push("simplify-cfg");
+        }
         passes.push(if pass == "unused-functions" {
             "compact-unused-functions"
         } else {
@@ -126,6 +150,23 @@ fn passes(tier: OptimizationTier) -> Vec<&'static str> {
         });
         if tier == OptimizationTier::Full && pass == "inline-cheap-reserve" {
             passes.push("compact-unused-functions");
+        }
+        // Inlining has exposed these jumps; the next simplify-cfg removes
+        // the blocks they skip.
+        if tier == OptimizationTier::Full && pass == "call-contracts" {
+            passes.push("thread-jumps");
+        }
+        // Iterators leave memory here, after keel's last vectorizer run.
+        if tier == OptimizationTier::Full && pass == "stack-promote-large" {
+            passes.extend([
+                "phi-simplify",
+                "gvn",
+                "branch-facts",
+                "simplify-cfg",
+                "dce",
+                "counter-first",
+                "loop-vectorize",
+            ]);
         }
     }
     passes
@@ -145,10 +186,7 @@ fn record(module: &mut Module, schedule: &[&str], directory: &Path) -> Result<()
     write!(input, "{module}").map_err(io)?;
     input.flush().map_err(io)?;
     let mut report = OptimizationReport::default();
-    let result = Pipeline::named(schedule)
-        .map_err(Error::optimize)?
-        .report(&mut report)
-        .run(module);
+    let result = pipeline(schedule)?.report(&mut report).run(module);
     std::fs::write(stem.with_extension("json"), report.to_json()).map_err(io)?;
     result.map_err(Error::optimize)
 }
@@ -165,7 +203,7 @@ mod tests {
         }
         let mut module = keel_ir::parse("func @helper(i64) -> i64 cc(fast) local {\nblock0(v0: i64):\n v1 = iconst.i64 1\n v2 = iadd v0, v1\n return v2\n}\nfunc @live(i64) -> i64 {\nblock0(v0: i64):\n v1 = call @helper(v0)\n return v1\n}").unwrap();
         let mut report = OptimizationReport::default();
-        Pipeline::named(&passes(OptimizationTier::Full))
+        pipeline(&passes(OptimizationTier::Full))
             .unwrap()
             .report(&mut report)
             .run(&mut module)
@@ -192,7 +230,10 @@ mod tests {
         .unwrap();
         let original = module.to_string();
         let mut expected = module.clone();
-        keel_opt::run_passes(&mut expected, &passes(OptimizationTier::Full)).unwrap();
+        pipeline(&passes(OptimizationTier::Full))
+            .unwrap()
+            .run(&mut expected)
+            .unwrap();
         let directory =
             std::env::temp_dir().join(format!("flux-keel-profile-{}", std::process::id()));
         record(&mut module, &passes(OptimizationTier::Full), &directory).unwrap();

@@ -37,6 +37,17 @@ macro_rules! bad_follow {
     ($a:expr + $b:expr) => {};
 }
 
+macro_rules! empty_repetition {
+    ($()*) => {};
+    ($($($a:ident)*)*) => {};
+}
+
+macro_rules! literal {
+    ($a:literal) => {
+        $a
+    };
+}
+
 macro_rules! hygienic {
     () => {
         x
@@ -54,6 +65,8 @@ fn main() {
     let _ = extra!();
     zip!(a, b; c);
     one!(1 +);
+    literal!(-x);
+    literal!(-);
     let x = 1;
     let _ = hygienic!() + x;
 }

@@ -22,7 +22,7 @@ mod native {
     }
 
     #[panic_handler]
-    fn handler(info: &PanicInfo<'_>) -> ! {
+    fn info(info: &PanicInfo<'_>) -> ! {
         let _ = writeln!(Output, "{}", info.message());
         let _ = writeln!(Output, "message needs formatting: {}", info.message().as_str().is_none());
         let _ = writeln!(Output, "has source location: {}", info.location().is_some());

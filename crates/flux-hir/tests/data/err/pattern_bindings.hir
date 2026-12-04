@@ -1,0 +1,35 @@
+fn alternatives(v@0: (i32, i32)) -> () {
+    match v@0 {
+        (mut x@1, 1) | (mut x@1, mut x@1) => {},
+    }
+    match (1, v@0) {
+        (x@2, ((x@3, 1) | (x@3, _))) => {},
+    }
+    match v@0 {
+        (x@4, _) | (_, x@4) => {},
+    }
+}
+
+fn parameters(x@0: i32, (Result::Ok(y@1) | Result::Err(y@1)): Result<i32, i32>, (x@2, y@3): (i32, i32)) -> () {}
+
+fn closures() -> () {
+    let _ = |x@0: i32, (x@1, _): (i32, i32)| {};
+}
+
+fn modes(v@0: (i32, i32)) -> () {
+    match v@0 {
+        (x@1, 1) | (ref x@1, _) => {},
+    }
+    match v@0 {
+        (ref mut x@2, 1) | (x@2, _) => {},
+    }
+}
+
+error 72..73: identifier `x` is bound more than once in the same pattern
+error 107..108: identifier `x` is bound more than once in the same pattern
+error 116..117: identifier `x` is bound more than once in the same pattern
+error 231..232: identifier `x` is bound more than once in this parameter list
+error 234..235: identifier `y` is bound more than once in this parameter list
+error 292..293: identifier `x` is bound more than once in this parameter list
+error 372..373: variable `x` is bound inconsistently across alternatives separated by `|`
+error 418..419: variable `x` is bound inconsistently across alternatives separated by `|`

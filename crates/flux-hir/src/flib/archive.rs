@@ -55,7 +55,8 @@ fn write_item_records(
     macro_rules! table {
         ($field:ident) => {
             for &index in &indices.$field {
-                items.$field[Idx::from_raw(index)].encode(e)?;
+                let id = Idx::from_raw(index);
+                e.item(id, &items.$field[id])?;
             }
         };
     }
@@ -300,16 +301,16 @@ impl PreparedItems {
         let result: Result<_, Error> = (|| {
             Ok(DecodedItems {
                 data: Decode::decode(d)?,
-                modules: read_records(self.indices.modules.len(), d)?,
-                functions: read_records(self.indices.functions.len(), d)?,
-                structs: read_records(self.indices.structs.len(), d)?,
-                traits: read_records(self.indices.traits.len(), d)?,
-                impls: read_records(self.indices.impls.len(), d)?,
-                consts: read_records(self.indices.consts.len(), d)?,
-                aliases: read_records(self.indices.type_aliases.len(), d)?,
-                macros: read_records(self.indices.macros.len(), d)?,
-                scopes: read_records(self.indices.macro_scopes.len(), d)?,
-                def_scopes: read_records(self.indices.modules.len(), d)?,
+                modules: d.records(self.indices.modules.len())?,
+                functions: d.records(self.indices.functions.len())?,
+                structs: d.records(self.indices.structs.len())?,
+                traits: d.records(self.indices.traits.len())?,
+                impls: d.records(self.indices.impls.len())?,
+                consts: d.records(self.indices.consts.len())?,
+                aliases: d.records(self.indices.type_aliases.len())?,
+                macros: d.records(self.indices.macros.len())?,
+                scopes: d.records(self.indices.macro_scopes.len())?,
+                def_scopes: d.records(self.indices.modules.len())?,
                 uses: Decode::decode(d)?,
                 sized: Decode::decode(d)?,
                 associated: Decode::decode(d)?,
@@ -540,7 +541,8 @@ impl DecodedItems {
         // Archives include transitive link requirements, so the same library
         // can arrive through several dependencies. Keep the first link order.
         if !native.is_empty() {
-            let mut seen: rustc_hash::FxHashSet<_> = items.native_libraries.iter().copied().collect();
+            let mut seen: rustc_hash::FxHashSet<_> =
+                items.native_libraries.iter().copied().collect();
             items
                 .native_libraries
                 .extend(native.into_iter().filter(|library| seen.insert(*library)));
@@ -614,8 +616,4 @@ pub struct DecodedItems {
     blocks: FxHashMap<(FileId, flux_syntax::NodeId), crate::ModuleId>,
     anonymous: FxHashMap<(FileId, flux_syntax::NodeId), crate::ConstId>,
     native: Vec<crate::NativeLibrary>,
-}
-
-fn read_records<T: Decode>(count: usize, d: &mut Decoder<'_>) -> Result<Vec<T>, Error> {
-    (0..count).map(|_| T::decode(d)).collect()
 }

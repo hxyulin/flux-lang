@@ -1,0 +1,85 @@
+fn a1<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn Iterator<Item = W<&u8>>>>; // _w
+    let _3: Option<Box<dyn Iterator<Item = W<&u8>>>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a4<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn G<W<&u8>>>>; // _w
+    let _3: Option<Box<dyn G<W<&u8>>>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a7<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn Fn(W<&u8>)>>; // _w
+    let _3: Option<Box<dyn Fn(W<&u8>)>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a8<'a>(_1: &u8) -> () {
+    let mut _0: ();
+    let _2: Option<Box<dyn Fn() -> W<&u8>>>; // _w
+    let _3: Option<Box<dyn Fn() -> W<&u8>>>;
+
+    bb0: {
+        _2 = Option::None;
+        _0 = const ();
+        drop(_2) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+error 0..0: lifetime may not live long enough
+error 0..0: lifetime may not live long enough
+error 263..265: borrowed data escapes outside of function
+error 353..355: borrowed data escapes outside of function
+error 429..431: borrowed data escapes outside of function
+error 506..508: borrowed data escapes outside of function
+error 555..564: nested ADT trait lifetime requirements are not satisfied by the declaration
+error 612..621: nested ADT trait lifetime requirements are not satisfied by the declaration

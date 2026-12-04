@@ -4,6 +4,7 @@ mod toolchain_cache;
 
 use super::{Domain, Options, Plan, PlannedPackage, Result, Target};
 use crate::build::{CompileRequest, SourceInput};
+use crate::flib::executable::Stamp;
 use crate::flib::semantic::FreshArtifacts;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -141,6 +142,7 @@ fn run_scoped<'scope>(
     });
     let cfg = crate::target::cfg_with_panic(debug_assertions, panic_strategy)?
         .into_iter()
+        .chain(plan.configuration.cfgs.iter().cloned())
         .collect::<Vec<_>>()
         .join("\n");
     // Stable paths: outputs depend only on their inputs, and fresh rustc
@@ -149,6 +151,7 @@ fn run_scoped<'scope>(
     std::fs::create_dir_all(root.join("deps")).map_err(|e| e.to_string())?;
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let _lock = lock_directory(&root)?;
+    remove_stale_stages(&plan.workspace_root.join("target/flux"));
     let selected: Vec<bool> = (plan.units.iter().enumerate())
         .map(|(index, unit)| {
             unit.domain == Domain::Host
@@ -376,10 +379,7 @@ fn run_scoped<'scope>(
                         continue;
                     }
                     let script = unit.build_script.and_then(|id| outputs[id].script.as_ref());
-                    let cfg = crate::cargo::cfg(
-                        script.map_or(&[], |script| script.cfgs.as_slice()),
-                        &unit.features,
-                    )?;
+                    let cfg = unit_cfg(&plan, index, script)?;
                     let source = target_source(
                         &plan,
                         index,
@@ -621,6 +621,23 @@ fn lock_directory(root: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+/// Deletes the staging directories of killed builds. The caller holds the
+/// workspace lock, so no running build uses one.
+fn remove_stale_stages(target: &Path) {
+    let directories = std::fs::read_dir(target).into_iter().flatten().flatten();
+    for entry in directories
+        .flat_map(|profile| std::fs::read_dir(profile.path().join("deps")))
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".flux-pipeline-") || name.starts_with(".flux-early-target-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Units whose outputs `index` reads: its dependencies and build script, and
 /// for a build script, the scripts whose `links` metadata it receives.
 fn prerequisites(plan: &Plan, index: usize) -> Vec<usize> {
@@ -790,15 +807,8 @@ fn flux_unit(
         output.artifact = Some(directory.join("host"));
         return Ok(output);
     }
-    let mut env = environment(package, &unit.target)?;
     let built = unit.build_script.and_then(|id| outputs[id].script.as_ref());
-    if let Some(built) = built {
-        env.extend(built.environment.clone());
-        env.insert(
-            "OUT_DIR".into(),
-            built.out_dir.to_string_lossy().into_owned(),
-        );
-    }
+    let env = unit_environment(plan, index, built)?;
     let compile_started = timings.then(std::time::Instant::now);
     let artifact = directory.join("build-script");
     let (sources, native) = host_sources(plan, outputs, index, version)?;
@@ -870,7 +880,16 @@ fn flux_unit(
                 rustc.to_owned()
             },
         )
-        .env("CARGO_ENCODED_RUSTFLAGS", "");
+        .env(
+            "RUSTDOC",
+            std::env::var_os("RUSTDOC")
+                .unwrap_or_else(|| Path::new(rustc).with_file_name("rustdoc").into()),
+        )
+        .env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            plan.configuration.rustflags.join("\x1f"),
+        )
+        .env("CARGO_CFG_FEATURE", unit.features.join(","));
     if native_macros {
         run.env("FLUX_COMPILER_PROBE", "1");
     }
@@ -1051,15 +1070,8 @@ fn rustc_unit(
         deps.join(format!("lib{stem}-{metadata}.rlib"))
     };
     let dep_info = directory.join("dep-info.d");
-    let mut env = environment(package, &unit.target)?;
     let built = unit.build_script.and_then(|id| outputs[id].script.as_ref());
-    if let Some(built) = built {
-        env.extend(built.environment.clone());
-        env.insert(
-            "OUT_DIR".into(),
-            built.out_dir.to_string_lossy().into_owned(),
-        );
-    }
+    let env = unit_environment(plan, index, built)?;
     let mut command = Command::new(rustc);
     clean_environment(&mut command);
     command
@@ -1096,6 +1108,9 @@ fn rustc_unit(
     for feature in &unit.features {
         command.arg("--cfg").arg(format!("feature={feature:?}"));
     }
+    for cfg in &plan.configuration.cfgs {
+        command.arg("--cfg").arg(cfg);
+    }
     if let Some(built) = built {
         for cfg in &built.cfgs {
             command.arg("--cfg").arg(cfg);
@@ -1124,6 +1139,12 @@ fn rustc_unit(
             key.push_str(&format!("{name:?}={value:?}\n"));
         }
     }
+    if let Some(built) = built {
+        key.push_str(&native_libraries(
+            built,
+            package.manifest.parent().ok_or("manifest has no parent")?,
+        ));
+    }
     for (alias, dependency) in &unit.dependencies {
         let path = outputs[*dependency]
             .artifact
@@ -1149,6 +1170,39 @@ fn rustc_unit(
     })
 }
 
+/// Describes every native library in a build script's search directories.
+/// Rustc's dep-info leaves them out, and `#[link]` can name any of them.
+fn native_libraries(script: &ScriptOutput, package: &Path) -> String {
+    let mut libraries = BTreeSet::new();
+    for (flag, value) in &script.linker {
+        let path = match value.split_once('=') {
+            Some(("native" | "all", path)) => path,
+            Some(("crate" | "dependency" | "framework", _)) => continue,
+            _ => value,
+        };
+        if flag != "-L" {
+            continue;
+        }
+        for entry in std::fs::read_dir(package.join(path))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let library = path.extension().is_some_and(|extension| {
+                ["a", "dylib", "so", "tbd", "lib"]
+                    .iter()
+                    .any(|library| extension == *library)
+            });
+            if library && let Ok(metadata) = path.metadata() {
+                let modified = metadata.modified().ok();
+                libraries.insert(format!("{path:?} {} {modified:?}\n", metadata.len()));
+            }
+        }
+    }
+    libraries.into_iter().collect()
+}
+
 /// Recorded beside the artifact, so that dependents can find it.
 fn fingerprint_path(artifact: &Path) -> PathBuf {
     artifact.with_extension("fingerprint")
@@ -1171,8 +1225,9 @@ impl RustcUnit {
             // A failed or interrupted build must not look fresh afterwards.
             let _ = std::fs::remove_file(&self.fingerprint);
             eprintln!("rustc host {}", self.label);
+            let started = std::time::SystemTime::now();
             crate::cargo::output(&mut self.command, "native host compilation")?;
-            let fingerprint = self.record()?;
+            let fingerprint = self.record(started)?;
             std::fs::write(
                 &self.fingerprint,
                 serde_json::to_vec(&fingerprint).map_err(|e| e.to_string())?,
@@ -1212,7 +1267,7 @@ impl RustcUnit {
         }
     }
 
-    fn record(&self) -> Result<Fingerprint> {
+    fn record(&self, started: std::time::SystemTime) -> Result<Fingerprint> {
         let text = std::fs::read_to_string(&self.dep_info).map_err(|e| e.to_string())?;
         let directory = self.command.get_current_dir().unwrap_or(Path::new("."));
         let mut fingerprint = Fingerprint {
@@ -1234,9 +1289,16 @@ impl RustcUnit {
                 // Empty make rules name each input file once.
                 let path = directory.join(path.replace("\\ ", " "));
                 let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                fingerprint
-                    .files
-                    .push((path, hex(&crate::flib::digest(&bytes))));
+                let metadata = path.metadata().map_err(|e| e.to_string())?;
+                let hash = if Stamp::of(&metadata).changed_before(started) {
+                    hex(&crate::flib::digest(&bytes))
+                } else {
+                    // Rustc may have read an earlier version. This matches no
+                    // later content, and differs from build to build so that
+                    // dependents are rebuilt too.
+                    format!("changed during the build at {started:?}")
+                };
+                fingerprint.files.push((path, hash));
             }
         }
         Ok(fingerprint)
@@ -1296,18 +1358,13 @@ fn host_sources(
         }
         let unit = &plan.units[id];
         let script = unit.build_script.and_then(|i| outputs[i].script.as_ref());
-        let mut cfg = crate::cargo::cfg(script.map_or(&[], |s| s.cfgs.as_slice()), &unit.features)?;
-        let mut environment = environment(&plan.packages[unit.package], &unit.target)?;
-        if let Some(script) = script {
-            // A dependency proc macro runs in its own host, outside this link.
-            if unit.target.kind != "proc-macro" || id == root {
-                link_directives(plan, id, script, native)?;
-            }
-            environment.extend(script.environment.clone());
-            environment.insert(
-                "OUT_DIR".into(),
-                script.out_dir.to_string_lossy().into_owned(),
-            );
+        let mut cfg = unit_cfg(plan, id, script)?;
+        let environment = unit_environment(plan, id, script)?;
+        // A dependency proc macro runs in its own host, outside this link.
+        if let Some(script) = script
+            && (unit.target.kind != "proc-macro" || id == root)
+        {
+            link_directives(plan, id, script, native)?;
         }
         let macros = if unit.target.kind == "proc-macro" && id != root {
             cfg.names.push(flux_intern::Symbol::intern("proc_macro"));
@@ -1351,6 +1408,7 @@ fn host_sources(
             dependencies,
             cfg,
             environment: Some(environment),
+            hide_warnings: plan.packages[unit.package].source.is_some(),
         });
         Ok(index)
     }
@@ -1467,6 +1525,32 @@ fn expand_host_crate(compilation: &Command) -> Result<String> {
     crate::cargo::output(&mut command, "rustc host macro declaration expansion")
 }
 
+/// The variables that `unit` and its build script see, with those its build
+/// script sets.
+fn unit_environment(
+    plan: &Plan,
+    unit: usize,
+    script: Option<&ScriptOutput>,
+) -> Result<BTreeMap<String, String>> {
+    let unit = &plan.units[unit];
+    let mut env = plan.configuration.environment.clone();
+    env.extend(environment(&plan.packages[unit.package], &unit.target)?);
+    if let Some(script) = script {
+        env.extend(script.environment.clone());
+        env.insert(
+            "OUT_DIR".into(),
+            script.out_dir.to_string_lossy().into_owned(),
+        );
+    }
+    Ok(env)
+}
+
+fn unit_cfg(plan: &Plan, unit: usize, script: Option<&ScriptOutput>) -> Result<flux_hir::CrateCfg> {
+    let mut cfgs = plan.configuration.cfgs.clone();
+    cfgs.extend(script.into_iter().flat_map(|script| script.cfgs.clone()));
+    crate::cargo::cfg(&cfgs, &plan.units[unit].features)
+}
+
 fn environment(package: &PlannedPackage, target: &Target) -> Result<BTreeMap<String, String>> {
     let mut env = BTreeMap::from([
         (
@@ -1522,29 +1606,14 @@ fn environment(package: &PlannedPackage, target: &Target) -> Result<BTreeMap<Str
     }
     Ok(env)
 }
+/// Gives a tool the caller's environment as Cargo would, without the package
+/// variables of an enclosing build.
 fn clean_environment(command: &mut Command) {
+    if let Some(driver) = crate::cargo::inherited_environment().get("CARGO") {
+        command.env("CARGO", driver);
+    }
     for (key, _) in std::env::vars_os() {
-        let text = key.to_string_lossy();
-        if text.starts_with("CARGO_PKG_")
-            || text.starts_with("CARGO_FEATURE_")
-            || text.starts_with("CARGO_CFG_")
-            || text.starts_with("DEP_")
-            || matches!(
-                text.as_ref(),
-                "OUT_DIR"
-                    | "CARGO_CRATE_NAME"
-                    | "CARGO_BIN_NAME"
-                    | "CARGO_MANIFEST_DIR"
-                    | "CARGO_MANIFEST_PATH"
-                    | "CARGO_MANIFEST_LINKS"
-                    | "HOST"
-                    | "TARGET"
-                    | "PROFILE"
-                    | "OPT_LEVEL"
-                    | "DEBUG"
-                    | "NUM_JOBS"
-            )
-        {
+        if crate::cargo::sets_variable(&key.to_string_lossy()) {
             command.env_remove(key);
         }
     }
@@ -1633,6 +1702,7 @@ fn parse_script(text: &str, out_dir: PathBuf) -> Result<(ScriptOutput, script_ca
     };
     let mut rerun = script_cache::Rerun::default();
     for line in text.lines() {
+        let line = line.trim();
         let (instruction, modern) = if let Some(s) = line.strip_prefix("cargo::") {
             (s, true)
         } else if let Some(s) = line.strip_prefix("cargo:") {
@@ -1724,17 +1794,19 @@ fn compile_plan(
             && prepared.plan.units[root].target.kind.starts_with("test")
             && !cli.test_no_run
         {
-            let output = prepared
-                .plan
-                .workspace_root
-                .join("target/flux")
-                .join(options.profile_name())
-                .join(format!(
-                    "{}-{}",
-                    prepared.plan.units[root].target.kind, prepared.plan.units[root].target.name
-                ));
-            let status = Command::new(output)
+            let plan = &prepared.plan;
+            let unit = &plan.units[root];
+            let directory = output_directory(plan, options);
+            let script = unit
+                .build_script
+                .and_then(|id| prepared.outputs[id].script.as_ref());
+            let output = directory.join(format!("{}-{}", unit.target.kind, unit.target.name));
+            let mut command = Command::new(output);
+            clean_environment(&mut command);
+            let status = command
                 .args(&cli.test_args)
+                .envs(unit_environment(plan, root, script)?)
+                .envs(binary_paths(plan, root, &directory))
                 .current_dir(package_directory(&prepared.plan, root)?)
                 .status()
                 .map_err(|e| e.to_string())?;
@@ -1748,6 +1820,29 @@ fn compile_plan(
     })
 }
 
+fn output_directory(plan: &Plan, options: crate::BuildOptions) -> PathBuf {
+    plan.workspace_root
+        .join("target/flux")
+        .join(options.profile_name())
+}
+
+/// Integration tests find the binaries of their package in `CARGO_BIN_EXE_*`.
+fn binary_paths(plan: &Plan, test: usize, directory: &Path) -> BTreeMap<String, String> {
+    let test = &plan.units[test];
+    plan.units
+        .iter()
+        .filter(|unit| test.target.kind == "test" && unit.package == test.package)
+        .filter(|unit| unit.target.kind == "bin")
+        .map(|unit| {
+            let path = directory.join(&unit.target.name);
+            (
+                format!("CARGO_BIN_EXE_{}", unit.target.name),
+                path.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
+}
+
 type MacroCatalog = (flux_hir::CrateCfg, Vec<flux_hir::ProcMacro>);
 
 fn target_macro_catalog(
@@ -1759,7 +1854,7 @@ fn target_macro_catalog(
     let script = unit
         .build_script
         .and_then(|id| prepared.outputs[id].script.as_ref());
-    let mut cfg = crate::cargo::cfg(script.map_or(&[], |s| s.cfgs.as_slice()), &unit.features)?;
+    let mut cfg = unit_cfg(&prepared.plan, id, script)?;
     cfg.names.push(flux_intern::Symbol::intern("proc_macro"));
     let output = &prepared.outputs[id];
     let server = if output.macros.is_none() {
@@ -1824,14 +1919,6 @@ fn target_source(
     dependencies: Vec<(String, usize)>,
 ) -> Result<SourceInput> {
     let unit = &plan.units[id];
-    let mut env = environment(&plan.packages[unit.package], &unit.target)?;
-    if let Some(script) = script {
-        env.extend(script.environment.clone());
-        env.insert(
-            "OUT_DIR".into(),
-            script.out_dir.to_string_lossy().into_owned(),
-        );
-    }
     Ok(SourceInput {
         compilation_dir: Some(plan.workspace_root.clone()),
         package_identity: None,
@@ -1841,7 +1928,8 @@ fn target_source(
         edition: crate::cargo::edition(&unit.target.edition)?,
         dependencies,
         cfg,
-        environment: Some(env),
+        environment: Some(unit_environment(plan, id, script)?),
+        hide_warnings: plan.packages[unit.package].source.is_some(),
     })
 }
 
@@ -1881,8 +1969,8 @@ fn compile_root(
         })
         .collect();
     let mut catalogs = prepare_macro_catalogs(prepared, &macros, jobs, macro_server);
-    let mut sources = Vec::new();
-    let mut indices = BTreeMap::new();
+    let mut sources = Vec::<SourceInput>::new();
+    let mut indices = BTreeMap::<usize, usize>::new();
     let mut native = flux_codegen::NativeLink::default();
     let mut doc_dependencies = None;
     for (id, unit) in plan.units.iter().enumerate() {
@@ -1907,15 +1995,14 @@ fn compile_root(
                 .unwrap_or_else(|| target_macro_catalog(prepared, id, macro_server))?;
             (cfg, Some(exports))
         } else {
-            let cfg = crate::cargo::cfg(script.map_or(&[], |s| s.cfgs.as_slice()), &unit.features)?;
-            (cfg, None)
+            (unit_cfg(plan, id, script)?, None)
         };
         if macros.is_none()
             && let Some(script) = script
         {
             link_directives(plan, id, script, &mut native)?;
         }
-        let dependencies = if macros.is_some() {
+        let mut dependencies = if macros.is_some() {
             Vec::new()
         } else {
             unit.dependencies
@@ -1929,9 +2016,15 @@ fn compile_root(
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        // Tests of a procedural macro crate read its source as an ordinary crate.
+        let macro_source =
+            unit.target.proc_macro && matches!(unit.target.kind.as_str(), "test-lib" | "doctest");
         if unit.target.kind == "doctest" {
-            doc_dependencies = Some(dependencies);
-            continue;
+            doc_dependencies = Some(dependencies.clone());
+            if !macro_source {
+                continue;
+            }
+            dependencies.retain(|(_, index)| sources[*index].name != unit.target.name);
         }
         let file = if macros.is_some() {
             prepared.outputs[id]
@@ -1941,6 +2034,12 @@ fn compile_root(
         } else {
             unit.target.root.clone()
         };
+        if macro_source {
+            dependencies.push(("proc_macro".into(), sources.len()));
+            sources.push(crate::proc_macro_native::runtime(
+                &plan.workspace_root.join("target/flux/native-host"),
+            )?);
+        }
         indices.insert(id, sources.len());
         sources.push(target_source(
             plan,
@@ -1951,18 +2050,20 @@ fn compile_root(
             file,
             dependencies,
         )?);
+        if macro_source {
+            let source = sources.last_mut().expect("pushed source");
+            let proc_macro = flux_intern::Symbol::intern("proc_macro");
+            source.cfg.names.push(proc_macro);
+        }
     }
     if let Some(dependencies) = doc_dependencies {
         let binary = &plan.units[root_unit];
-        let root = dependencies
+        let root = sources
             .iter()
-            .find_map(|(_, index)| (sources[*index].file == binary.target.root).then_some(*index))
+            .position(|source| source.file == binary.target.root)
             .ok_or("missing doctest library")?;
-        let output = plan
-            .workspace_root
-            .join("target/flux")
-            .join(options.profile_name())
-            .join(format!("lib{}.flib", sources[root].name));
+        let output =
+            output_directory(plan, options).join(format!("lib{}.flib", sources[root].name));
         std::fs::create_dir_all(output.parent().ok_or("doctest output has no parent")?)
             .map_err(|e| e.to_string())?;
         let status = super::build::run(&sources, root, &output, options, jobs, true, &native)?;
@@ -1997,10 +2098,14 @@ fn compile_root(
     let binary = &plan.units[root_unit];
     let test = binary.target.kind.starts_with("test");
     if test {
-        sources[root].cfg.names.extend([
-            flux_intern::Symbol::intern("test"),
-            flux_intern::Symbol::intern("__flux_test_harness"),
-        ]);
+        let source = &mut sources[root];
+        source.cfg.names.push(flux_intern::Symbol::intern("test"));
+        if binary.target.harness {
+            let harness = flux_intern::Symbol::intern("__flux_test_harness");
+            source.cfg.names.push(harness);
+        }
+        let paths = binary_paths(plan, root_unit, &output_directory(plan, options));
+        source.environment.get_or_insert_default().extend(paths);
     }
     let library = !matches!(
         binary.target.kind.as_str(),
@@ -2013,17 +2118,13 @@ fn compile_root(
             .collect();
         crate::cargo::link_arguments(&mut native, &arguments, package_directory(plan, root_unit)?)?;
     }
-    let output = plan
-        .workspace_root
-        .join("target/flux")
-        .join(options.profile_name())
-        .join(if library {
-            format!("lib{}.flib", binary.target.name.replace('-', "_"))
-        } else if test {
-            format!("{}-{}", binary.target.kind, binary.target.name)
-        } else {
-            binary.target.name.clone()
-        });
+    let output = output_directory(plan, options).join(if library {
+        format!("lib{}.flib", binary.target.name.replace('-', "_"))
+    } else if test {
+        format!("{}-{}", binary.target.kind, binary.target.name)
+    } else {
+        binary.target.name.clone()
+    });
     std::fs::create_dir_all(output.parent().ok_or("build output has no parent")?)
         .map_err(|e| e.to_string())?;
     super::build::run_with_early_libraries(

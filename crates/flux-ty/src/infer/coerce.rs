@@ -64,7 +64,8 @@ impl Ctx<'_> {
                 if let Some(candidate) = self.unique_trait_argument(goal, expected)
                     && (to == Mutability::Not || from == Mutability::Mut)
                     && self.probe(|cx| {
-                        cx.deref_coercion(from, referent, to, candidate, TextRange::default()).is_some()
+                        cx.deref_coercion(from, referent, to, candidate, TextRange::default())
+                            .is_some()
                     })
                 {
                     self.unify(expected, candidate);
@@ -376,29 +377,6 @@ impl Ctx<'_> {
                     self.mismatch(expected, actual, range);
                 }
                 return;
-            }
-            match (p.kind(), q.kind()) {
-                (TyKind::Array(elem, _), TyKind::Slice(wanted)) => {
-                    if self.unify(source_allocator, target_allocator) && self.unify(elem, wanted) {
-                        self.unsizes.insert(expr, expected);
-                    } else {
-                        let range = self.range(blamed);
-                        self.mismatch(expected, actual, range);
-                    }
-                    return;
-                }
-                (_, TyKind::Dynamic(d)) if !self.can_unify(p, q) => {
-                    if self.unify(source_allocator, target_allocator)
-                        && self.unsize_to_dyn(p, q, d, blamed)
-                    {
-                        self.unsizes.insert(expr, expected);
-                    } else {
-                        let range = self.range(blamed);
-                        self.mismatch(expected, actual, range);
-                    }
-                    return;
-                }
-                _ => {}
             }
         }
         // Arc and Rc object coercions transfer one owner without touching counts.
@@ -875,28 +853,14 @@ impl Ctx<'_> {
             if let Some((source, object, _)) = self.object_unsize(source, target)
                 && let TyKind::Dynamic(dynamic) = object.kind()
             {
-                return match source.kind() {
-                    TyKind::Dynamic(from) => {
-                        flux_solve::objects::supertraits_of(self.items, from.trait_)
-                            .contains(&dynamic.trait_)
-                            && crate::objects::retains_auto_traits(self.sigs, source, object)
-                    }
-                    _ => !self.is_unsized(source) && self.may_implement(source, dynamic.trait_),
-                };
+                return self.can_unsize_object_tail(source, object, dynamic);
             }
         }
         if let Some((source, target)) = crate::shared_pointees(self.items, actual, expected)
             && let Some((source, target, _)) = self.object_unsize(source, target)
             && let TyKind::Dynamic(object) = target.kind()
         {
-            return match source.kind() {
-                TyKind::Dynamic(from) => {
-                    flux_solve::objects::supertraits_of(self.items, from.trait_)
-                        .contains(&object.trait_)
-                        && crate::objects::retains_auto_traits(self.sigs, source, target)
-                }
-                _ => !self.is_unsized(source) && self.may_implement(source, object.trait_),
-            };
+            return self.can_unsize_object_tail(source, target, object);
         }
         if let Some((array, slice)) = crate::shared_pointees(self.items, actual, expected)
             && let (TyKind::Array(elem, _), TyKind::Slice(wanted)) =
@@ -933,22 +897,6 @@ impl Ctx<'_> {
             {
                 return self.can_unsize_object_tail(source, object, dynamic);
             }
-            match (p.kind(), q.kind()) {
-                (TyKind::Array(elem, _), TyKind::Slice(wanted)) => {
-                    return self.can_unify(elem, wanted);
-                }
-                (_, TyKind::Dynamic(target)) if !self.can_unify(p, q) => {
-                    return match p.kind() {
-                        TyKind::Dynamic(source) => {
-                            flux_solve::objects::supertraits_of(self.items, source.trait_)
-                                .contains(&target.trait_)
-                                && crate::objects::retains_auto_traits(self.sigs, p, q)
-                        }
-                        _ => !self.sigs.is_unsized(p),
-                    };
-                }
-                _ => {}
-            }
         }
         if let Some((from, a, to, b)) = match (actual.kind(), expected.kind()) {
             (TyKind::Ref(from, a), TyKind::Ref(to, b))
@@ -961,13 +909,6 @@ impl Ctx<'_> {
             return equalities.into_iter().all(|(a, b)| self.can_unify(a, b));
         }
         match (actual.kind(), expected.kind()) {
-            (TyKind::Ref(from, array), TyKind::Ref(to, slice))
-                if (from == to || from == Mutability::Mut)
-                    && let (TyKind::Array(elem, _), TyKind::Slice(expected_elem)) =
-                        (self.shallow(array).kind(), self.shallow(slice).kind()) =>
-            {
-                return self.can_unify(elem, expected_elem);
-            }
             // To a trait object, as `coerce` unsizes, if the value's type
             // may implement its trait (or is an object of a subtrait).
             (
@@ -980,19 +921,7 @@ impl Ctx<'_> {
                 && let TyKind::Dynamic(d) = object.kind()
                 && !self.can_unify(pointee, object) =>
             {
-                let pointee = self.shallow(pointee);
-                return match pointee.kind() {
-                    TyKind::Dynamic(s) => {
-                        flux_solve::objects::supertraits_of(self.items, s.trait_)
-                            .contains(&d.trait_)
-                            && crate::objects::retains_auto_traits(
-                                self.sigs,
-                                pointee,
-                                self.shallow(object),
-                            )
-                    }
-                    _ => !self.is_unsized(pointee) && self.may_implement(pointee, d.trait_),
-                };
+                return self.can_unsize_object_tail(pointee, object, d);
             }
             (TyKind::Ref(from, pointee), TyKind::Ref(to, expected_pointee))
                 if (from == to || from == Mutability::Mut)
@@ -1059,14 +988,18 @@ impl Ctx<'_> {
             && !self.coerced_tuples.contains(&blamed)
             && let TyKind::Tuple(elements) = expected.kind()
         {
+            let fields = &self.body.lists[*fields];
+            // What one element tells of a type holds for the others.
             return fields.len() == elements.len()
-                && self.body.lists[*fields]
-                    .iter()
-                    .zip(elements)
-                    .all(|(&field, &element)| {
-                        let ty = self.expr_types.get(field).copied().unwrap_or(Ty::ERROR);
-                        self.can_coerce(ty, element, field)
-                    });
+                && self.probe(|cx| {
+                    fields.iter().zip(elements).all(|(&field, &element)| {
+                        let ty = cx.expr_types.get(field).copied().unwrap_or(Ty::ERROR);
+                        if cx.can_unify(ty, element) {
+                            return cx.unify(ty, element);
+                        }
+                        cx.can_coerce(ty, element, field)
+                    })
+                });
         }
         self.can_unify(actual, expected)
     }

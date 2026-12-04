@@ -2,7 +2,7 @@ enum Class { Bytes(u32) = 0, Unicode(u32) = 1 }
 
 enum Kind { Class(Class) = 0, Empty = 1 }
 
-fn inspect(kind@0: Kind) -> u32 {
+fn inspect(kind@0: Kind) -> u32 /* items */ {
     match kind@0 {
         Kind::Class(Class::Bytes(value@1)) => value@1,
         Kind::Class(Class::Unicode(value@2)) => (value@2 + 1),
@@ -10,7 +10,7 @@ fn inspect(kind@0: Kind) -> u32 {
     }
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     {
         match ((&inspect(Kind::Class(Class::Bytes(41)))), (&41)) {
             (left_val@0, right_val@1) => {

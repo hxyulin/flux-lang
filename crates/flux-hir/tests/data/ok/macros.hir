@@ -2,7 +2,7 @@ fn answer() -> i32 {
     42
 }
 
-fn hygiene(t@0: i32) -> i32 {
+fn hygiene(t@0: i32) -> i32 /* items */ {
     let mut a@1 = t@0;
     let mut b@2 = 2;
     let t@3 = a@1;
@@ -13,7 +13,7 @@ fn hygiene(t@0: i32) -> i32 {
     (((a@1 + base@4) + b@2) + base@5)
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     let p@0: (u8, u8) = (1, 2);
     let o@1 = Option::Some(p@0.0);
     let n@3 = match o@1 {

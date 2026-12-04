@@ -2761,7 +2761,8 @@ impl<'t> AstNode<'t> for PathPat<'t> {
 
 /// ```text
 /// PathSegment =
-///   '::'? NameRef ('::'? GenericArgList | ParenthesizedArgList RetType?)?
+///   leading_colons:'::'? NameRef
+///   (turbofish_colons:'::'? GenericArgList | ParenthesizedArgList RetType?)?
 /// | '<' self_ty:Type ('as' trait_ty:PathType)? '>'
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2770,9 +2771,6 @@ pub struct PathSegment<'t> {
 }
 
 impl<'t> PathSegment<'t> {
-    pub fn colon2_token(self) -> Option<SyntaxToken<'t>> {
-        support::token(self.syntax, COLON2)
-    }
     pub fn name_ref(self) -> Option<NameRef<'t>> {
         support::child(self.syntax)
     }
@@ -5860,6 +5858,8 @@ mod hand_written {
     fn path_segment_(it: PathSegment<'_>) {
         let _ = it.self_ty();
         let _ = it.trait_ty();
+        let _ = it.leading_colons();
+        let _ = it.turbofish_colons();
     }
     fn prefix_expr_(it: PrefixExpr<'_>) {
         let _ = it.op();

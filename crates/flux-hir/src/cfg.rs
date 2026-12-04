@@ -86,7 +86,9 @@ pub(crate) fn cfg_predicate(
         T![false] => return Ok(false),
         _ => {}
     }
+    // `r#unix` is the name `unix`.
     let name = name.text.as_str();
+    let name = name.strip_prefix("r#").unwrap_or(name);
     if matches!(name, "all" | "any" | "not") && toks.get(*pos).is_some_and(|t| t.kind == T!['(']) {
         *pos += 1;
         let mut values = Vec::new();
@@ -286,6 +288,9 @@ impl<'a> Attrs<'a> {
                 return Err((range, "expected an attribute".into()));
             }
             for part in parts {
+                if !enabled && is_simple(part) {
+                    continue;
+                }
                 let mut text = String::from("#[");
                 let mut origins = Vec::with_capacity(part.len());
                 let mut editions = Vec::with_capacity(part.len());
@@ -326,6 +331,33 @@ impl<'a> Attrs<'a> {
     }
 }
 
+/// Whether an attribute's tokens are certainly well formed without parsing
+/// them: a name, perhaps with a literal value or a list in delimiters.
+fn is_simple(attr: &[Tok]) -> bool {
+    let [name, rest @ ..] = attr else {
+        return false;
+    };
+    name.kind == SyntaxKind::IDENT
+        && match rest {
+            [] => true,
+            [eq, value] => eq.kind == T![=] && value.kind == SyntaxKind::STRING,
+            // The list's own delimiters match, as the whole token tree's do,
+            // and its closing one ends the attribute.
+            [open, inner @ .., close] if open.kind == T!['('] && close.kind == T![')'] => {
+                let mut nesting = 0;
+                inner.iter().all(|t| {
+                    match t.kind {
+                        T!['('] | T!['['] | T!['{'] => nesting += 1,
+                        T![')'] | T![']'] | T!['}'] => nesting -= 1,
+                        _ => {}
+                    }
+                    nesting >= 0
+                })
+            }
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +387,8 @@ mod tests {
             ("true", true),
             ("false", false),
             ("r#true", false),
+            ("r#all(r#not(r#unknown))", true),
+            ("r#target_pointer_width = \"64\"", true),
             ("all(true, not(false), any(false, true))", true),
             ("any(false, not(true))", false),
         ] {

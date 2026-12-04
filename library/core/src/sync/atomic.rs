@@ -17,6 +17,7 @@ mod storage {
     atomic_values!(bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
     impl<T> AtomicValue for *mut T {}
 
+    #[lang = "atomic"]
     #[repr(transparent)]
     pub struct Atomic<T: AtomicValue> {
         pub(super) value: UnsafeCell<T>,

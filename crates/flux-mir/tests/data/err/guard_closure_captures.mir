@@ -37,6 +37,7 @@ fn move_binding(_1: S) -> () {
     }
 
     bb4: {
+        PlaceMention(_1);
         _2 = move _1;
         goto -> bb3;
     }
@@ -136,6 +137,7 @@ fn move_noncopy_field(_1: Pair) -> () {
     }
 
     bb4: {
+        PlaceMention(_1);
         _2 = move _1;
         goto -> bb3;
     }
@@ -205,6 +207,7 @@ fn mutate_copy_field(_1: S) -> () {
     }
 
     bb4: {
+        PlaceMention(_1);
         _2 = move _1;
         goto -> bb3;
     }
@@ -292,6 +295,7 @@ fn borrow_binding(_1: S) -> () {
     }
 
     bb4: {
+        PlaceMention(_1);
         _2 = move _1;
         goto -> bb3;
     }
@@ -380,6 +384,7 @@ fn mutate_copy_binding(_1: u8) -> () {
     }
 
     bb4: {
+        PlaceMention(_1);
         goto -> bb3;
     }
 
@@ -640,6 +645,7 @@ fn nested_guard_binding() -> () {
     }
 
     bb4: {
+        PlaceMention(_1);
         goto -> bb3;
     }
 
@@ -664,6 +670,7 @@ fn nested_guard_binding() -> () {
     }
 
     bb9: {
+        PlaceMention(_4);
         goto -> bb8;
     }
 
@@ -741,9 +748,9 @@ fn main() -> () {
 
 error 217..218: cannot move out of `b` in pattern guard
 error 339..342: cannot move out of `b` in pattern guard
-error 450..453: cannot borrow `b` as mutable in pattern guard
-error 583..584: cannot borrow `b` as mutable in pattern guard
-error 702..703: cannot borrow `b` as mutable in pattern guard
+error 444..467: cannot borrow `b` as mutable, as it is immutable for the pattern guard
+error 564..597: cannot borrow `b` as mutable, as it is immutable for the pattern guard
+error 696..717: cannot borrow `b` as mutable, as it is immutable for the pattern guard
 error 831..832: cannot move out of `b` in pattern guard
-error 956..959: cannot borrow `b` as mutable in pattern guard
-error 1105..1106: cannot borrow `b` as mutable in pattern guard
+error 950..973: cannot borrow `*b` as mutable, as it is immutable for the pattern guard
+error 1099..1120: cannot borrow `b` as mutable, as it is immutable for the pattern guard

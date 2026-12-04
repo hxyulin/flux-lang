@@ -144,7 +144,7 @@ means no tests run.
 `--filter` selects Rust test functions. `--case` selects comma-separated case-name
 substrings inside snapshot fixtures, ordinary native fixtures and named oracle
 loops. It requires `--target`; unrelated standalone test functions in that binary
-still run unless excluded with `--filter`. The runner fails if no case matches.
+still run unless excluded with `--filter`. The runner fails if no function or case matches.
 Direct Cargo commands can use `FLUX_TEST_CASE=c_str cargo test -p flux-ty --test ty
 -- --nocapture`; the runner additionally checks for unmatched filters. Corpus and
 source-graph inventories deliberately remain complete.
@@ -286,9 +286,9 @@ file modules is also covered by the separate SlicePool source test. See the
 ## Differential testing
 
 `crates/flux-difftest` generates random programs inside flux's subset,
-compiles each with rustc and flux (with and without `-O`), runs them and
-compares their output and exit status, as `tests/run` does for written
-programs. The generator is type-directed, so its programs are valid
+compiles each with rustc and flux (without `-O`, with it, and with it and a
+library dependency), runs them and compares their output and exit status, as
+`tests/run` does for written programs. The generator is type-directed, so its programs are valid
 Rust (no undefined behavior, deterministic, terminating); each prints a
 tag and a hash for every value it observes, so the first differing line
 locates a miscompilation. It is too slow for `just check`; `cargo test

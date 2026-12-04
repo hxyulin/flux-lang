@@ -200,6 +200,9 @@ pub struct Signatures {
     /// A trait is its own supertrait (reported): rustc stops before
     /// type checking bodies.
     pub cyclic: bool,
+    /// A type contains itself (reported): walks over the parts of a type
+    /// may not end.
+    pub infinite: bool,
     /// The values of the constants that array lengths name, evaluated
     /// before bodies are inferred.
     pub array_lens: LenValues,
@@ -210,6 +213,20 @@ pub struct Signatures {
     pub regions: regions::RegionSigs,
     /// What field types need of the items to normalize without them.
     pub builtins: Builtins,
+    /// Reset it after a change to `structs`.
+    pub projecting_structs: ProjectingStructs,
+}
+
+/// The structs whose fields can expose a projection, once asked for:
+/// `flux_ty::regions::structs_with_projections`.
+#[derive(Clone, Default)]
+pub struct ProjectingStructs(pub std::sync::OnceLock<rustc_hash::FxHashSet<StructId>>);
+
+/// When it was asked for does not distinguish signatures.
+impl std::fmt::Debug for ProjectingStructs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProjectingStructs")
+    }
 }
 
 /// What an opaque type is known to be: its bounds and what they say its
@@ -227,6 +244,7 @@ pub struct OpaqueSig {
 #[derive(Debug, Clone, Default)]
 pub struct Builtins {
     pub sized: Option<flux_hir::TraitId>,
+    pub fn_once: Option<flux_hir::TraitId>,
     /// Storage with no validity requirement on the payload.
     pub maybe_uninit: Option<StructId>,
     /// Native variadic argument state.
@@ -239,6 +257,7 @@ impl Builtins {
     pub fn of(items: &ItemTree) -> Builtins {
         Builtins {
             sized: items.lang_traits.get(&flux_intern::sym::sized).copied(),
+            fn_once: items.lang_traits.get(&Symbol::intern("fn_once")).copied(),
             maybe_uninit: items
                 .lang_enums
                 .get(&Symbol::intern("maybe_uninit"))
@@ -294,10 +313,12 @@ impl Signatures {
             impl_index: Default::default(),
             traits_in_scope: Default::default(),
             cyclic: self.cyclic,
+            infinite: self.infinite,
             array_lens: self.array_lens.clone(),
             arg_tys: self.arg_tys.clone(),
             regions: self.regions.clone(),
             builtins: self.builtins.clone(),
+            projecting_structs: Default::default(),
         }
     }
 
@@ -347,23 +368,12 @@ impl Signatures {
 
 /// One more than the largest index of a generic parameter in `ty`, or 0.
 pub fn max_param(ty: Ty) -> u32 {
+    if !ty.has_params() {
+        return 0;
+    }
     match ty.kind() {
         TyKind::Param(p) => p.index + 1,
-        TyKind::Tuple(list) | TyKind::Adt(_, list) | TyKind::Closure(_, list) => {
-            list.iter().map(|&t| max_param(t)).max().unwrap_or(0)
-        }
-        TyKind::Alias(alias) => alias
-            .args
-            .iter()
-            .chain(alias.family_args)
-            .map(|&t| max_param(t))
-            .max()
-            .unwrap_or(0),
-        TyKind::Opaque(opaque) => opaque.args.iter().map(|&t| max_param(t)).max().unwrap_or(0),
-        TyKind::Ref(_, t) | TyKind::RawPtr(_, t) | TyKind::Slice(t) => max_param(t),
-        TyKind::Array(t, len) => max_param(t).max(max_param(len)),
-        TyKind::FnDef(_) | TyKind::FnPtr(_) => ty.children().map(max_param).max().unwrap_or(0),
-        _ => 0,
+        _ => ty.children().map(max_param).max().unwrap_or(0),
     }
 }
 
@@ -371,8 +381,35 @@ pub fn max_param(ty: Ty) -> u32 {
 /// parameters, may be the same type.
 pub fn overlap(a: Ty, b: Ty) -> bool {
     match (a.kind(), b.kind()) {
-        (TyKind::Param(_) | TyKind::Error, _) | (_, TyKind::Param(_) | TyKind::Error) => true,
+        // An associated or opaque type may be any type once normalized.
+        (
+            TyKind::Param(_)
+            | TyKind::Alias(_)
+            | TyKind::Opaque(_)
+            | TyKind::Infer(_)
+            | TyKind::Error,
+            _,
+        )
+        | (
+            _,
+            TyKind::Param(_)
+            | TyKind::Alias(_)
+            | TyKind::Opaque(_)
+            | TyKind::Infer(_)
+            | TyKind::Error,
+        ) => true,
+        (TyKind::Dynamic(x), TyKind::Dynamic(y)) => {
+            x.trait_ == y.trait_
+                && x.auto_traits == y.auto_traits
+                && x.assoc_names == y.assoc_names
+                && x.args.len() == y.args.len()
+                && (x.args.iter().zip(y.args)).all(|(&a, &b)| overlap(a, b))
+                && (x.assoc_tys.iter().zip(y.assoc_tys)).all(|(&a, &b)| overlap(a, b))
+        }
         (TyKind::Adt(x, xs), TyKind::Adt(y, ys)) => {
+            x == y && xs.iter().zip(ys).all(|(&a, &b)| overlap(a, b))
+        }
+        (TyKind::Closure(x, xs), TyKind::Closure(y, ys)) => {
             x == y && xs.iter().zip(ys).all(|(&a, &b)| overlap(a, b))
         }
         (TyKind::Tuple(xs), TyKind::Tuple(ys)) => {
@@ -397,29 +434,34 @@ pub fn overlap(a: Ty, b: Ty) -> bool {
     }
 }
 
-/// Whether `ty` mentions generic parameter `index`.
-pub fn mentions_param(ty: Ty, index: u32) -> bool {
-    if !ty.has_params() {
-        return false;
-    }
-    match ty.kind() {
-        TyKind::Param(param) => param.index == index,
-        TyKind::RawPtr(_, t) | TyKind::Ref(_, t) | TyKind::Slice(t) => mentions_param(t, index),
-        TyKind::Array(t, len) => mentions_param(t, index) || mentions_param(len, index),
-        TyKind::Tuple(list) | TyKind::Adt(_, list) | TyKind::Closure(_, list) => {
-            list.iter().any(|&t| mentions_param(t, index))
+/// Whether `ty` uses generic parameter `index` anywhere, through
+/// associated types (`T::Out`) too.
+pub fn uses_param(ty: Ty, index: u32) -> bool {
+    ty.has_params()
+        && match ty.kind() {
+            TyKind::Param(param) => param.index == index,
+            _ => ty.children().any(|t| uses_param(t, index)),
         }
-        TyKind::FnDef(_) | TyKind::FnPtr(_) => ty.children().any(|t| mentions_param(t, index)),
-        TyKind::Opaque(opaque) => opaque.args.iter().any(|&t| mentions_param(t, index)),
-        TyKind::Dynamic(object) => object
-            .args
-            .iter()
-            .chain(object.assoc_tys.iter())
-            .any(|&t| mentions_param(t, index)),
-        _ => false,
-    }
 }
 
+/// Whether knowing `ty` decides generic parameter `index`: whether `ty`
+/// uses it other than in an associated type, which several types may
+/// share.
+pub fn constrains_param(ty: Ty, index: u32) -> bool {
+    ty.has_params()
+        && match ty.kind() {
+            TyKind::Param(param) => param.index == index,
+            TyKind::Alias(_) => false,
+            // The region recipe has the arguments of associated types too.
+            TyKind::FnPtr(sig) => sig
+                .inputs_output
+                .iter()
+                .any(|&t| constrains_param(t, index)),
+            _ => ty.children().any(|t| constrains_param(t, index)),
+        }
+}
+
+/// The parameters of `generics` as types, numbered from `first`.
 pub fn params_of(generics: &Generics, first: usize) -> Vec<Ty> {
     generics
         .params

@@ -1,4 +1,4 @@
-SOURCE_FILE@0..90
+SOURCE_FILE@0..140
   STRUCT@0..9
     STRUCT_KW@0..6 "struct"
     WHITESPACE@6..7 " "
@@ -99,3 +99,53 @@ SOURCE_FILE@0..90
       L_CURLY@87..88 "{"
       R_CURLY@88..89 "}"
   WHITESPACE@89..90 "\n"
+  IMPL@90..139
+    ATTR@90..103
+      POUND@90..91 "#"
+      L_BRACK@91..92 "["
+      META@92..102
+        PATH@92..95
+          PATH_SEGMENT@92..95
+            NAME_REF@92..95
+              IDENT@92..95 "cfg"
+        TOKEN_TREE@95..102
+          L_PAREN@95..96 "("
+          IDENT@96..99 "any"
+          TOKEN_TREE@99..101
+            L_PAREN@99..100 "("
+            R_PAREN@100..101 ")"
+          R_PAREN@101..102 ")"
+      R_BRACK@102..103 "]"
+    WHITESPACE@103..104 "\n"
+    IMPL_KW@104..108 "impl"
+    WHITESPACE@108..109 " "
+    BANG@109..110 "!"
+    PATH_TYPE@110..130
+      PATH@110..130
+        PATH@110..124
+          PATH@110..116
+            PATH_SEGMENT@110..116
+              COLON2@110..112 "::"
+              NAME_REF@112..116
+                IDENT@112..116 "core"
+          COLON2@116..118 "::"
+          PATH_SEGMENT@118..124
+            NAME_REF@118..124
+              IDENT@118..124 "marker"
+        COLON2@124..126 "::"
+        PATH_SEGMENT@126..130
+          NAME_REF@126..130
+            IDENT@126..130 "Send"
+    WHITESPACE@130..131 " "
+    FOR_KW@131..134 "for"
+    WHITESPACE@134..135 " "
+    PATH_TYPE@135..136
+      PATH@135..136
+        PATH_SEGMENT@135..136
+          NAME_REF@135..136
+            IDENT@135..136 "S"
+    WHITESPACE@136..137 " "
+    ASSOC_ITEM_LIST@137..139
+      L_CURLY@137..138 "{"
+      R_CURLY@138..139 "}"
+  WHITESPACE@139..140 "\n"

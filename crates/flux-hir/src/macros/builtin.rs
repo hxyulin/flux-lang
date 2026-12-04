@@ -8,13 +8,16 @@
 //! placeholders name, and the placeholders' options where some are not
 //! `{}`'s.
 
+use std::cell::RefCell;
+
 use flux_intern::Symbol;
 use flux_syntax::parser::{self, Fragment};
 use flux_syntax::{LexedStr, SyntaxKind, T, TextRange, TokenOrigin};
+use rustc_hash::FxHashMap;
 
-use crate::Derive;
+use crate::{Derive, Literal};
 
-use super::tt::{Tok, pretty};
+use super::tt::{Tok, parser_input, pretty};
 
 /// A macro the compiler implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,7 +58,10 @@ pub enum Builtin {
 impl Builtin {
     /// These builtins need their expression expansion even in statement position.
     pub(crate) fn lowers_as_expr(self) -> bool {
-        matches!(self, Self::Asm | Self::NakedAsm | Self::OffsetOf | Self::Pin)
+        matches!(
+            self,
+            Self::Asm | Self::NakedAsm | Self::OffsetOf | Self::Pin
+        )
     }
 
     pub(crate) fn from_name(name: &str) -> Builtin {
@@ -98,12 +104,14 @@ impl Builtin {
 
 type RecordEnvironment<'a> = dyn Fn(&str, Option<&str>) -> Result<(), String> + 'a;
 
+type ReadEnvironment<'a> = dyn Fn(&str) -> Result<String, std::env::VarError> + 'a;
+
 /// What a built-in macro needs to know about its call.
 pub(crate) struct BuiltinCx<'a> {
     pub name: Symbol,
     /// Implicit captures require a literal written directly in the format input.
     pub capture_format_variables: bool,
-    pub environment: Option<&'a std::collections::BTreeMap<String, String>>,
+    pub environment: &'a ReadEnvironment<'a>,
     pub track_environment: &'a RecordEnvironment<'a>,
     pub edition: flux_syntax::Edition,
     pub cfg: Option<&'a flux_syntax::CfgOptions>,
@@ -126,8 +134,16 @@ pub(crate) struct BuiltinCx<'a> {
 
 type Error = (TextRange, String);
 
+/// A token's kind and text, and whether the next one touches it.
+type Template = Box<[(SyntaxKind, Symbol, bool)]>;
+
+thread_local! {
+    /// The tokens of the code that built-in macros write, by its text.
+    static TEMPLATES: RefCell<FxHashMap<Box<str>, Template>> = RefCell::default();
+}
+
 impl BuiltinCx<'_> {
-    fn origin(&self) -> TokenOrigin {
+    pub(super) fn origin(&self) -> TokenOrigin {
         TokenOrigin {
             range: self.call,
             group: TokenOrigin::SYNTHETIC,
@@ -141,29 +157,36 @@ impl BuiltinCx<'_> {
     }
 
     fn quote_at(&self, source: &str, origin: TokenOrigin, out: &mut Vec<Tok>) {
-        let source = source.replace("{core}", "crate");
-        let lexed = LexedStr::new(&source);
-        for i in 0..lexed.len() {
-            let kind = lexed.kind(i);
-            if kind.is_trivia() {
-                continue;
+        TEMPLATES.with_borrow_mut(|templates| {
+            if !templates.contains_key(source) {
+                let code = source.replace("{core}", "crate");
+                let lexed = LexedStr::new(&code);
+                let template = (0..lexed.len())
+                    .filter(|&i| !lexed.kind(i).is_trivia())
+                    .map(|i| {
+                        let joint = i + 1 < lexed.len() && !lexed.kind(i + 1).is_trivia();
+                        (lexed.kind(i), Symbol::intern(lexed.token_text(i)), joint)
+                    })
+                    .collect();
+                templates.insert(source.into(), template);
             }
-            let joint = i + 1 < lexed.len() && !lexed.kind(i + 1).is_trivia();
-            let mut origin = origin;
-            if kind == T![crate] {
-                origin.ctxt = super::DEF_CRATE_CTXT | self.core.0;
-            }
-            out.push(Tok {
-                edition: self.edition,
-                kind,
-                text: Symbol::intern(lexed.token_text(i)),
-                joint,
-                origin,
-            });
-        }
+            out.extend(templates[source].iter().map(|&(kind, text, joint)| {
+                let mut origin = origin;
+                if kind == T![crate] {
+                    origin.ctxt = super::DEF_CRATE_CTXT | self.core.0;
+                }
+                Tok {
+                    edition: self.edition,
+                    kind,
+                    text,
+                    joint,
+                    origin,
+                }
+            }));
+        });
     }
 
-    fn string(&self, value: &str, origin: TokenOrigin) -> Tok {
+    pub(super) fn string(&self, value: &str, origin: TokenOrigin) -> Tok {
         Tok {
             edition: self.edition,
             kind: SyntaxKind::STRING,
@@ -221,21 +244,15 @@ type Arg<'a> = (Option<(Symbol, &'a [Tok])>, &'a [Tok]);
 /// Splits `toks` into comma-separated expressions, as the parser reads
 /// them.
 fn split_exprs<'a>(cx: &BuiltinCx<'_>, toks: &'a [Tok], named: bool) -> Result<Args<'a>, Error> {
-    let mut input = parser::Input::default();
-    for t in toks {
-        input.push(t.kind, t.is_union_keyword());
-        if t.joint {
-            input.set_last_joint();
-        }
-    }
+    let input = parser_input(toks);
     let mut args = Vec::new();
     let mut pos = 0;
     while pos < toks.len() {
         let mut name = None;
         if named
             && toks[pos].kind == SyntaxKind::IDENT
-            && toks.get(pos + 1).is_some_and(|t| t.kind == T![=])
-            && !toks[pos + 1].joint
+            && pos + 1 < toks.len()
+            && super::tt::glue_at(toks, pos + 1).kind == T![=]
         {
             name = Some((toks[pos].text, &toks[pos..pos + 1]));
             pos += 2;
@@ -260,7 +277,7 @@ fn cfg_select(cx: &BuiltinCx<'_>, fragment: Fragment) -> Result<Vec<Tok>, Error>
     let toks = cx.toks;
     let glued = super::tt::glue(toks);
     let closes = super::tt::match_delimiters(&glued);
-    let input = cfg_select_input(toks, cx.edition);
+    let input = parser_input(toks);
     let at = |pos| toks.get(pos).map_or(cx.call, Tok::range);
     let mut pos = 0;
     let mut selected = None;
@@ -297,7 +314,7 @@ fn cfg_select(cx: &BuiltinCx<'_>, fragment: Fragment) -> Result<Vec<Tok>, Error>
         if matches && selected.is_none() {
             selected = Some(branch);
         } else {
-            let output = parser::parse_expansion(&cfg_select_input(branch, cx.edition), fragment);
+            let output = parser::parse_expansion(&parser_input(branch), fragment);
             if let Some(error) = output.errors.into_iter().next() {
                 return Err((cx.range_of(branch), error));
             }
@@ -316,29 +333,28 @@ fn cfg_select(cx: &BuiltinCx<'_>, fragment: Fragment) -> Result<Vec<Tok>, Error>
     })
 }
 
-fn cfg_select_input(toks: &[Tok], edition: flux_syntax::Edition) -> parser::Input {
-    let mut input = parser::Input::with_edition(edition);
-    for t in toks {
-        let ident = (t.kind == SyntaxKind::IDENT).then(|| t.text.as_str());
-        input.push_contextual(t.kind, ident == Some("union"), ident == Some("dyn"));
-        if ident == Some("safe") {
-            input.set_last_safe_keyword();
-        }
-        if ident == Some("default") {
-            input.set_last_default_keyword();
-        }
-        if t.kind == T!['('] {
-            if t.origin.is_type_fragment() {
-                input.set_last_type_paren();
-            } else if t.origin.is_expr_fragment() {
-                input.set_last_invisible_paren();
-            }
-        }
-        if t.joint {
-            input.set_last_joint();
-        }
+/// The file that an `include_str!` or `include_bytes!` call names.
+pub(super) fn included(builtin: Builtin, cx: &BuiltinCx<'_>) -> Result<Literal, Error> {
+    let path = filename(cx)?;
+    if builtin == Builtin::IncludeStr {
+        (cx.include_str)(&path).map(|text| Literal::Str(text.into()))
+    } else {
+        // A byte string has type &'static [u8; N], including N == 0.
+        (cx.read_bytes)(&path).map(|bytes| Literal::ByteStr(bytes.into()))
     }
-    input
+    .map_err(|e| (cx.call, e))
+}
+
+/// The token for an included file where a macro reads it as source.
+pub(super) fn literal_text(literal: &Literal) -> (SyntaxKind, Symbol) {
+    match literal {
+        Literal::Str(text) => (SyntaxKind::STRING, Symbol::intern(&format!("{text:?}"))),
+        Literal::ByteStr(bytes) => (
+            SyntaxKind::BYTE_STRING,
+            Symbol::intern(&format!("b\"{}\"", bytes.escape_ascii())),
+        ),
+        _ => unreachable!("only strings are included"),
+    }
 }
 
 /// Expands built-in macro `builtin`.
@@ -369,13 +385,7 @@ pub(super) fn expand(
             cx.quote("}", &mut out);
         }
         Builtin::OffsetOf => {
-            let mut input = parser::Input::default();
-            for token in cx.toks {
-                input.push(token.kind, token.is_union_keyword());
-                if token.joint {
-                    input.set_last_joint();
-                }
-            }
+            let input = parser_input(cx.toks);
             let n = parser::fragment_len(&input, 0, Fragment::Type)
                 .filter(|&n| n > 0)
                 .ok_or((cx.call, "expected a type".into()))?;
@@ -425,21 +435,12 @@ pub(super) fn expand(
         }
         Builtin::Include => unreachable!("source inclusion is handled before token expansion"),
         Builtin::IncludeStr | Builtin::IncludeBytes => {
-            let path = filename(cx)?;
-            if builtin == Builtin::IncludeStr {
-                let value = (cx.include_str)(&path).map_err(|e| (cx.call, e))?;
-                out.push(cx.string(&value, cx.origin()));
-            } else {
-                let bytes = (cx.read_bytes)(&path).map_err(|e| (cx.call, e))?;
-                // A byte string has type &'static [u8; N], including N == 0.
-                let mut literal = String::from("b\"");
-                for byte in bytes {
-                    use std::fmt::Write;
-                    write!(literal, "\\x{byte:02x}").unwrap();
-                }
-                literal.push('"');
-                cx.quote(&literal, &mut out);
-            }
+            let (kind, text) = literal_text(&included(builtin, cx)?);
+            out.push(Tok {
+                kind,
+                text,
+                ..cx.string("", cx.origin())
+            });
         }
         Builtin::Env | Builtin::OptionEnv => {
             let args = split_exprs(cx, cx.toks, false)?;
@@ -455,15 +456,7 @@ pub(super) fn expand(
             };
             let name = string(args.args[0].1)?;
             let message = args.args.get(1).map(|arg| string(arg.1)).transpose()?;
-            let value = cx.environment.map_or_else(
-                || std::env::var(&name),
-                |environment| {
-                    environment
-                        .get(&name)
-                        .cloned()
-                        .ok_or(std::env::VarError::NotPresent)
-                },
-            );
+            let value = (cx.environment)(&name);
             let tracked_value = match &value {
                 Ok(value) => Some(value.as_str()),
                 Err(_) => None,
@@ -530,7 +523,10 @@ pub(super) fn expand(
             return Err((cx.call, "expected an attribute, found `test!`".into()));
         }
         Builtin::GlobalAllocator => {
-            return Err((cx.call, "expected an attribute, found `global_allocator!`".into()));
+            return Err((
+                cx.call,
+                "expected an attribute, found `global_allocator!`".into(),
+            ));
         }
         Builtin::DeriveTrait(_) => {
             return Err((
@@ -564,13 +560,7 @@ pub(crate) fn filename(cx: &BuiltinCx<'_>) -> Result<String, Error> {
 /// `assert!(cond)` is `if !(cond) { panic("assertion failed: cond") }`;
 /// with more arguments, they are `panic!`'s.
 fn assert(cx: &BuiltinCx<'_>, out: &mut Vec<Tok>) -> Result<(), Error> {
-    let mut input = parser::Input::default();
-    for t in cx.toks {
-        input.push(t.kind, t.is_union_keyword());
-        if t.joint {
-            input.set_last_joint();
-        }
-    }
+    let input = parser_input(cx.toks);
     let n = if cx.toks.is_empty() {
         0
     } else {
@@ -916,6 +906,58 @@ fn parse_format(literal: &Tok, cx: &BuiltinCx<'_>) -> Result<FormatString, Error
 /// text it is if rustc points there.
 type SpecError = (String, Option<(usize, usize)>);
 
+/// An error at the first character of `rest` that is not a space: only
+/// spaces may come before a placeholder's `}`. `at` is where `rest` is.
+fn end_of_placeholder(rest: &str, at: usize) -> Result<(), SpecError> {
+    match rest.char_indices().find(|(_, c)| !c.is_whitespace()) {
+        None => Ok(()),
+        Some((i, c)) => Err((
+            format!("invalid format string: expected `}}`, found `{c}`"),
+            Some((at + i, at + i + c.len_utf8())),
+        )),
+    }
+}
+
+/// A number in a format string, whose digits are at `at`.
+fn format_integer(digits: &str, at: usize) -> Result<u16, SpecError> {
+    digits.parse().map_err(|_| {
+        (
+            format!(
+                "invalid format string: integer `{digits}` does not fit into the type `u16` whose range is `0..=65535`"
+            ),
+            Some((at, at + digits.len())),
+        )
+    })
+}
+
+/// The argument that `text`, at `at` in a placeholder, names.
+fn argument(text: &str, at: usize) -> Result<ArgRef, SpecError> {
+    let digits = text.starts_with(|c: char| c.is_ascii_digit());
+    let name = text.starts_with(|c: char| c.is_alphabetic() || c == '_');
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || name && (c.is_alphanumeric() || c == '_')))
+        .unwrap_or(text.len());
+    if text[end..].starts_with('+') {
+        return Err((
+            "invalid format string: the `+` sign flag must appear after `:` in a format string"
+                .into(),
+            Some((at + end, at + end + 1)),
+        ));
+    }
+    if name && text[end..].starts_with('.') {
+        return Err((
+            "invalid format string: field access isn't supported".into(),
+            Some((at, at + text.trim_end().len())),
+        ));
+    }
+    end_of_placeholder(&text[end..], at + end)?;
+    Ok(match &text[..end] {
+        "" => ArgRef::Next,
+        number if digits => ArgRef::Index(format_integer(number, at)?.into()),
+        name => ArgRef::Name(Symbol::intern(name)),
+    })
+}
+
 /// `arg:spec`, a placeholder's text between its braces, as rustc's
 /// `rustc_parse_format` reads it: `[[fill]align][sign]['#']['0'][width]
 /// ['.' precision][type]`.
@@ -927,28 +969,10 @@ fn placeholder(inner: &str) -> Result<Placeholder, SpecError> {
         Some(i) => (&inner[..i], Some(&inner[i + 1..])),
         None => (inner, None),
     };
-    let arg_ref = |s: &str| -> Result<ArgRef, String> {
-        let s = s.trim();
-        if s.is_empty() {
-            Ok(ArgRef::Next)
-        } else if let Ok(n) = s.parse::<usize>() {
-            Ok(ArgRef::Index(n))
-        } else if s
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || c == '_')
-            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
-        {
-            Ok(ArgRef::Name(Symbol::intern(s)))
-        } else {
-            Err(format!("invalid argument name `{s}`"))
-        }
-    };
-    let lead = arg.len() - arg.trim_start().len();
-    let named = arg_ref(arg).map_err(|m| (m, None))?;
+    let named = argument(arg, 0)?;
     let mut refs = Vec::new();
     if named != ArgRef::Next {
-        refs.push((named.clone(), lead, lead + arg.trim().len()));
+        refs.push((named.clone(), 0, arg.trim_end().len()));
     }
     let mut p = Placeholder {
         refs: Vec::new(),
@@ -1017,21 +1041,13 @@ fn placeholder(inner: &str) -> Result<Placeholder, SpecError> {
         let s: String = chars[start..end].iter().collect();
         if chars.get(end) == Some(&'$') {
             *i = end + 1;
-            let r = arg_ref(&s).map_err(|m| (m, None))?;
+            let r = argument(&s, byte(start))?;
             refs.push((r.clone(), byte(start), byte(end)));
             return Ok(Some(Count::Arg(r)));
         }
         if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
             *i = end;
-            let n: u16 = s.parse().map_err(|_| {
-                (
-                    format!(
-                        "invalid format string: integer `{s}` does not fit into the type `u16` whose range is `0..=65535`"
-                    ),
-                    Some((byte(start), byte(end))),
-                )
-            })?;
-            return Ok(Some(Count::Is(n)));
+            return Ok(Some(Count::Is(format_integer(&s, byte(start))?)));
         }
         Ok(None)
     };
@@ -1042,15 +1058,27 @@ fn placeholder(inner: &str) -> Result<Placeholder, SpecError> {
             p.precision = Some(Count::Arg(ArgRef::Next));
             i += 1;
         } else {
-            match count(&mut i)? {
-                Some(c) => p.precision = Some(c),
-                None => return Err(("expected `}`, found a precision".into(), None)),
-            }
+            p.precision = count(&mut i)?;
         }
     }
     p.refs = refs;
-    let ty: String = chars[i..].iter().collect();
-    p.trait_ = match ty.trim() {
+    let start = i;
+    if matches!(chars.get(i), Some('x' | 'X')) && chars.get(i + 1) == Some(&'?') {
+        i += 2;
+    } else if chars.get(i) == Some(&'?') {
+        i += 1;
+    } else {
+        while chars
+            .get(i)
+            .is_some_and(|&c| c.is_alphanumeric() || c == '_')
+        {
+            i += 1;
+        }
+    }
+    let ty: String = chars[start..i].iter().collect();
+    let rest: String = chars[i..].iter().collect();
+    end_of_placeholder(&rest, byte(i))?;
+    p.trait_ = match ty.as_str() {
         "" => "display",
         "?" => "debug",
         "x?" => {
@@ -1069,8 +1097,7 @@ fn placeholder(inner: &str) -> Result<Placeholder, SpecError> {
         "E" => "upper_exp",
         "p" => "pointer",
         other => {
-            let lead = ty.len() - ty.trim_start().len();
-            let lo = byte(i) + lead;
+            let lo = byte(start);
             return Err((
                 format!("unknown format trait `{other}`"),
                 Some((lo, lo + other.len())),

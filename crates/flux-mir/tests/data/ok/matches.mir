@@ -21,7 +21,7 @@ fn arms(_1: &E) -> i32 {
 
     bb0: {
         _3 = discriminant((*_1));
-        switchInt(copy _3) -> [0: bb3, otherwise: bb2];
+        switchInt(copy _3) -> [0: bb3, 2: bb10, 1: bb13, otherwise: bb16];
     }
 
     bb1: {
@@ -29,8 +29,7 @@ fn arms(_1: &E) -> i32 {
     }
 
     bb2: {
-        _6 = discriminant((*_1));
-        switchInt(copy _6) -> [0: bb9, otherwise: bb8];
+        unreachable;
     }
 
     bb3: {
@@ -47,22 +46,21 @@ fn arms(_1: &E) -> i32 {
     }
 
     bb5: {
+        PlaceMention(_1);
         goto -> bb4;
     }
 
     bb6: {
         StorageDead(_2);
-        goto -> bb2;
+        goto -> bb10;
     }
 
     bb7: {
-        _9 = discriminant((*_1));
-        switchInt(copy _9) -> [1: bb13, otherwise: bb12];
+        unreachable;
     }
 
     bb8: {
-        _7 = discriminant((*_1));
-        switchInt(copy _7) -> [2: bb10, otherwise: bb7];
+        unreachable;
     }
 
     bb9: {
@@ -79,12 +77,11 @@ fn arms(_1: &E) -> i32 {
     }
 
     bb12: {
-        _10 = discriminant((*_1));
-        switchInt(copy _10) -> [1: bb17, otherwise: bb16];
+        unreachable;
     }
 
     bb13: {
-        switchInt(copy ((*_1) as #1).1) -> [0: bb12, otherwise: bb14];
+        switchInt(copy ((*_1) as #1).1) -> [0: bb17, otherwise: bb14];
     }
 
     bb14: {

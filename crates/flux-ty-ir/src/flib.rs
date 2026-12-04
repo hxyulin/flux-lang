@@ -6,17 +6,32 @@ use crate::*;
 use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error};
 use flux_hir::{ConstId, FunctionId, StructId};
 
+/// How many lifetimes one item or binder may have in metadata. The borrow
+/// checker sizes tables from these counts.
+const MAX_LIFETIMES: u32 = u16::MAX as u32;
+
+/// Checks a lifetime count on its way to or from the wire.
+fn lifetime_count(count: u32) -> Result<u32, Error> {
+    if count > MAX_LIFETIMES {
+        return Err(Error::new("metadata lifetime limit exceeded"));
+    }
+    Ok(count)
+}
+
+// `field as lifetime_count` checks the field both ways.
 macro_rules! record {
-    ($ty:ty { $($field:ident),* $(,)? }) => {
+    ($ty:ty { $($field:ident $(as $check:ident)?),* $(,)? }) => {
         impl Encode for $ty {
             fn encode(&self, encoder: &mut Encoder) -> Result<(), Error> {
-                $(self.$field.encode(encoder)?;)*
+                $($($check(self.$field)?;)? self.$field.encode(encoder)?;)*
                 Ok(())
             }
         }
         impl Decode for $ty {
             fn decode(decoder: &mut Decoder<'_>) -> Result<Self, Error> {
-                Ok(Self { $($field: Decode::decode(decoder)?,)* })
+                let record = Self { $($field: Decode::decode(decoder)?,)* };
+                $($($check(record.$field)?;)?)*
+                Ok(record)
             }
         }
     };
@@ -67,7 +82,7 @@ record!(Predicate { self_ty, trait_ref });
 record!(Projection { alias, ty });
 record!(AssociatedTypeSig {
     owner_params,
-    lifetimes,
+    lifetimes as lifetime_count,
     params,
     predicates,
     projections
@@ -88,6 +103,7 @@ record!(OpaqueSig {
 });
 record!(Builtins {
     sized,
+    fn_once,
     auto_traits,
     maybe_uninit,
     va_list
@@ -95,7 +111,7 @@ record!(Builtins {
 record!(LifetimeName { name, range });
 record!(FnRegions {
     names,
-    owner,
+    owner as lifetime_count,
     params,
     ret,
     selected_inputs,
@@ -126,14 +142,14 @@ record!(StructRegions {
     bound_selfs,
     bound_traits,
     projections,
-    lifetimes,
+    lifetimes as lifetime_count,
     fields,
     variances,
     outlives
 });
 record!(TraitRefRegions {
     associated_inputs,
-    bound,
+    bound as lifetime_count,
     lifetimes,
     args
 });
@@ -146,11 +162,11 @@ record!(TraitRegions {
 record!(FamilyProjection {
     projection,
     regions,
-    bound
+    bound as lifetime_count
 });
 record!(FamilyRegions {
     names,
-    owner,
+    owner as lifetime_count,
     value,
     outlives,
     output_outlives,
@@ -210,9 +226,9 @@ impl Decode for Region {
     fn decode(d: &mut Decoder<'_>) -> Result<Self, Error> {
         match u8::decode(d)? {
             0 => Ok(Self::Static),
-            1 => Ok(Self::Param(u32::decode(d)?)),
+            1 => Ok(Self::Param(lifetime_count(u32::decode(d)?)?)),
             2 => Ok(Self::Erased),
-            3 => Ok(Self::Late(u32::decode(d)?)),
+            3 => Ok(Self::Late(lifetime_count(u32::decode(d)?)?)),
             _ => Err(Error::new("invalid region tag")),
         }
     }
@@ -323,8 +339,8 @@ impl Encode for AliasTy {
         self.trait_name.encode(e)?;
         self.name.encode(e)?;
         self.args.encode(e)?;
-        self.owner_lifetimes.encode(e)?;
-        self.family_lifetimes.encode(e)?;
+        lifetime_count(self.owner_lifetimes)?.encode(e)?;
+        lifetime_count(self.family_lifetimes)?.encode(e)?;
         self.family_args.encode(e)?;
         Ok(())
     }
@@ -336,8 +352,8 @@ impl Decode for AliasTy {
             trait_name: Decode::decode(d)?,
             name: Decode::decode(d)?,
             args: Ty::list(&Vec::<Ty>::decode(d)?),
-            owner_lifetimes: Decode::decode(d)?,
-            family_lifetimes: Decode::decode(d)?,
+            owner_lifetimes: lifetime_count(u32::decode(d)?)?,
+            family_lifetimes: lifetime_count(u32::decode(d)?)?,
             family_args: Ty::list(&Vec::<Ty>::decode(d)?),
         })
     }
@@ -348,7 +364,7 @@ impl Encode for OpaqueTy {
         self.index.encode(e)?;
         self.name.encode(e)?;
         self.args.encode(e)?;
-        self.lifetimes.encode(e)?;
+        lifetime_count(self.lifetimes)?.encode(e)?;
         Ok(())
     }
 }
@@ -359,7 +375,7 @@ impl Decode for OpaqueTy {
             index: Decode::decode(d)?,
             name: Decode::decode(d)?,
             args: Ty::list(&Vec::<Ty>::decode(d)?),
-            lifetimes: Decode::decode(d)?,
+            lifetimes: lifetime_count(u32::decode(d)?)?,
         })
     }
 }
@@ -368,8 +384,8 @@ impl Encode for FnDefTy {
         self.function.encode(e)?;
         self.name.encode(e)?;
         self.args.encode(e)?;
-        self.owner_lifetimes.encode(e)?;
-        self.early_lifetimes.encode(e)?;
+        lifetime_count(self.owner_lifetimes)?.encode(e)?;
+        lifetime_count(self.early_lifetimes)?.encode(e)?;
         self.sig.encode(e)?;
         Ok(())
     }
@@ -380,8 +396,8 @@ impl Decode for FnDefTy {
             function: Decode::decode(d)?,
             name: Decode::decode(d)?,
             args: Ty::list(&Vec::<Ty>::decode(d)?),
-            owner_lifetimes: Decode::decode(d)?,
-            early_lifetimes: Decode::decode(d)?,
+            owner_lifetimes: lifetime_count(u32::decode(d)?)?,
+            early_lifetimes: lifetime_count(u32::decode(d)?)?,
             sig: Decode::decode(d)?,
         })
     }
@@ -473,8 +489,8 @@ impl Encode for FnSigTy {
         self.abi.encode(e)?;
         self.regions.is_some().encode(e)?;
         if let Some(r) = self.regions {
-            r.bound.encode(e)?;
-            r.free.encode(e)?;
+            lifetime_count(r.bound)?.encode(e)?;
+            lifetime_count(r.free)?.encode(e)?;
             r.inputs_output.encode(e)?;
             r.types.encode(e)?;
             (r.projections.len() as u32).encode(e)?;
@@ -496,8 +512,8 @@ impl Decode for FnSigTy {
         let is_variadic = bool::decode(d)?;
         let abi = flux_hir::Abi::decode(d)?;
         let regions = if bool::decode(d)? {
-            let bound = u32::decode(d)?;
-            let free = u32::decode(d)?;
+            let bound = lifetime_count(u32::decode(d)?)?;
+            let free = lifetime_count(u32::decode(d)?)?;
             let rows = Vec::<Vec<FnRegion>>::decode(d)?;
             let captures = Vec::<Ty>::decode(d)?;
             let count = u32::decode(d)? as usize;
@@ -754,7 +770,7 @@ fn encode_map<T: flux_hir::flib::FlibItem, V: Encode>(
     entries.len().encode(e)?;
     for (id, value) in entries {
         id.encode(e)?;
-        value.encode(e)?;
+        e.item(id, value)?;
     }
     Ok(())
 }
@@ -763,16 +779,14 @@ fn decode_map<T: flux_hir::flib::FlibItem + Clone, V: Decode + Clone>(
     d: &mut Decoder<'_>,
 ) -> Result<(), Error> {
     let n = d.length()?;
-    let mut seen = std::collections::BTreeSet::new();
     for _ in 0..n {
         let id = flux_arena::Idx::<T>::decode(d)?;
         if d.ids.is_strict() && !d.ids.contains_owned(T::KIND, id.into_raw()) {
             return Err(Error::new("signature entry belongs to another crate"));
         }
-        if !seen.insert(id.into_raw()) {
+        if map.insert(id, V::decode(d)?).is_some() {
             return Err(Error::new("duplicate signature entry"));
         }
-        map.insert(id, V::decode(d)?);
     }
     Ok(())
 }
@@ -999,7 +1013,6 @@ impl Signatures {
         decode_map(&mut self.impl_families, d)?;
         decode_map(&mut self.opaques, d)?;
         decode_map(&mut self.trait_defaults, d)?;
-        let mut seen = std::collections::BTreeSet::new();
         for _ in 0..d.length()? {
             let id = StructId::decode(d)?;
             if d.ids.is_strict()
@@ -1009,18 +1022,17 @@ impl Signatures {
             {
                 return Err(Error::new("struct signature belongs to another crate"));
             }
-            if !seen.insert(id.into_raw()) {
+            let fields = Vec::<Ty>::decode(d)?;
+            if self.structs.insert(id, Ty::list(&fields)).is_some() {
                 return Err(Error::new("duplicate struct signature"));
             }
-            let fields = Vec::<Ty>::decode(d)?;
-            self.structs.insert(id, Ty::list(&fields));
         }
+        self.projecting_structs = Default::default();
         decode_map(&mut self.regions.traits, d)?;
         decode_map(&mut self.regions.fns, d)?;
         decode_map(&mut self.regions.structs, d)?;
         decode_map(&mut self.regions.impls, d)?;
         decode_map(&mut self.regions.consts, d)?;
-        let mut seen = std::collections::BTreeSet::new();
         for _ in 0..d.length()? {
             let id = <FunctionId>::decode(d)?;
             if d.ids.is_strict()
@@ -1030,13 +1042,11 @@ impl Signatures {
             {
                 return Err(Error::new("signature value belongs to another crate"));
             }
-            if !seen.insert(id) {
+            let value = <flux_hir::SizedDispatch>::decode(d)?;
+            if self.sized_dispatch.insert(id, value).is_some() {
                 return Err(Error::new("duplicate signature value"));
             }
-            let value = <flux_hir::SizedDispatch>::decode(d)?;
-            self.sized_dispatch.insert(id, value);
         }
-        let mut seen = std::collections::BTreeSet::new();
         for _ in 0..d.length()? {
             let id = <(FunctionId, u32)>::decode(d)?;
             if d.ids.is_strict()
@@ -1046,13 +1056,11 @@ impl Signatures {
             {
                 return Err(Error::new("signature value belongs to another crate"));
             }
-            if !seen.insert(id) {
+            let value = <Ty>::decode(d)?;
+            if self.hidden.insert(id, value).is_some() {
                 return Err(Error::new("duplicate signature value"));
             }
-            let value = <Ty>::decode(d)?;
-            self.hidden.insert(id, value);
         }
-        let mut seen = std::collections::BTreeSet::new();
         for _ in 0..d.length()? {
             let id = <ConstId>::decode(d)?;
             if d.ids.is_strict()
@@ -1061,14 +1069,12 @@ impl Signatures {
                     .contains_owned(flux_hir::flib::IdKind::Const, id.into_raw())
             {
                 return Err(Error::new("signature value belongs to another crate"));
-            }
-            if !seen.insert(id) {
-                return Err(Error::new("duplicate signature value"));
             }
             let value = <Option<u128>>::decode(d)?;
-            self.array_lens.insert(id, value);
+            if self.array_lens.insert(id, value).is_some() {
+                return Err(Error::new("duplicate signature value"));
+            }
         }
-        let mut seen = std::collections::BTreeSet::new();
         for _ in 0..d.length()? {
             let id = <ConstId>::decode(d)?;
             if d.ids.is_strict()
@@ -1078,11 +1084,10 @@ impl Signatures {
             {
                 return Err(Error::new("signature value belongs to another crate"));
             }
-            if !seen.insert(id) {
+            let value = <Ty>::decode(d)?;
+            if self.arg_tys.insert(id, value).is_some() {
                 return Err(Error::new("duplicate signature value"));
             }
-            let value = <Ty>::decode(d)?;
-            self.arg_tys.insert(id, value);
         }
         for id in Vec::<StructId>::decode(d)? {
             if d.ids.is_strict()
@@ -1112,6 +1117,26 @@ mod tests {
         let result = T::decode(&mut d).unwrap();
         d.finish().unwrap();
         result
+    }
+
+    #[test]
+    fn lifetime_counts_are_limited_both_ways() {
+        let counts = |bound| FnPtrRegions::intern(bound, 0, &[vec![]], &[]);
+        let signature = |bound| FnSigTy {
+            regions: Some(counts(bound)),
+            ..FnSigTy::new(&[], Ty::UNIT, false)
+        };
+        let most = Ty::new(TyKind::FnPtr(signature(MAX_LIFETIMES)));
+        assert_eq!(round_trip(&most), most);
+        let more = Ty::new(TyKind::FnPtr(signature(MAX_LIFETIMES + 1)));
+        assert!(more.encode(&mut Encoder::new()).is_err());
+        let mut e = Encoder::new();
+        most.encode(&mut e).unwrap();
+        let mut bytes = e.into_bytes();
+        let count = MAX_LIFETIMES.to_le_bytes();
+        let at = bytes.windows(4).position(|w| w == count).unwrap();
+        bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Ty::decode(&mut Decoder::new(&bytes)).is_err());
     }
 
     #[test]

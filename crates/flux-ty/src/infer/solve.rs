@@ -9,7 +9,7 @@
 //! end, integer variables take their default and what is left is
 //! reported.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use flux_hir::{AssocItem, ExprId, FunctionId, ImplId, Owner, TraitId};
 use flux_intern::Symbol;
@@ -19,7 +19,7 @@ use flux_syntax::TextRange;
 use super::Ctx;
 use crate::Mutability;
 use crate::traits::{Predicate, TraitRef};
-use crate::ty::{AliasTy, IntTy, Ty, TyKind};
+use crate::ty::{AliasTy, InferVar, IntTy, Ty, TyKind};
 
 type ProbeGoal = (Ty, TraitId, Option<&'static [Ty]>, u32);
 
@@ -37,6 +37,92 @@ pub(super) struct Obligation {
     pub auto_parent: Option<u32>,
     /// Unnormalized selected output for trait membership in a constant initializer.
     pub const_output: Option<Ty>,
+    /// When it, or the obligation it came from, was registered: the order
+    /// obligations are selected in.
+    order: u32,
+}
+
+/// Ambiguous obligations that only a change of one of their inference
+/// variables can settle, so that passes over the others skip them.
+#[derive(Default)]
+pub(super) struct Stalled {
+    /// `None` once woken.
+    obligations: Vec<Option<Obligation>>,
+    waiting: FxHashMap<InferVar, Waiting>,
+    woken: Vec<u32>,
+    /// How many obligations the body has registered.
+    registered: u32,
+}
+
+/// The obligations waiting for one variable.
+#[derive(Default)]
+struct Waiting {
+    /// For it alone.
+    alone: Vec<u32>,
+    /// For it or another.
+    others: Vec<u32>,
+}
+
+impl Stalled {
+    /// Unknown variable `var` changed.
+    pub(super) fn wake(&mut self, var: InferVar) {
+        if !self.waiting.is_empty()
+            && let Some(waiting) = self.waiting.remove(&var)
+        {
+            self.woken.extend(waiting.alone);
+            self.woken.extend(waiting.others);
+        }
+    }
+
+    /// Unknown variable `var` became another name of `root`, which is
+    /// unknown in the same way: that settles only an obligation with
+    /// several variables, two of which may now be equal.
+    pub(super) fn rename(&mut self, var: InferVar, root: InferVar) {
+        if !self.waiting.is_empty()
+            && let Some(mut waiting) = self.waiting.remove(&var)
+        {
+            self.woken.append(&mut waiting.others);
+            let into = &mut self.waiting.entry(root).or_default().alone;
+            if into.len() < waiting.alone.len() {
+                std::mem::swap(into, &mut waiting.alone);
+            }
+            into.append(&mut waiting.alone);
+        }
+    }
+
+    fn park(&mut self, ob: Obligation, vars: Vec<InferVar>) {
+        let index = self.obligations.len() as u32;
+        self.obligations.push(Some(ob));
+        if let [var] = vars[..] {
+            self.waiting.entry(var).or_default().alone.push(index);
+            return;
+        }
+        for var in vars {
+            self.waiting.entry(var).or_default().others.push(index);
+        }
+    }
+
+    /// Moves what was woken to its place among `obligations`.
+    fn take_woken(&mut self, obligations: &mut Vec<Obligation>) {
+        if self.woken.is_empty() {
+            return;
+        }
+        // One may wait on several variables that changed.
+        self.woken.sort_unstable();
+        for index in self.woken.drain(..) {
+            obligations.extend(self.obligations[index as usize].take());
+        }
+        obligations.sort_by_key(|ob| ob.order);
+    }
+
+    fn take_all(&mut self, obligations: &mut Vec<Obligation>) {
+        self.waiting.clear();
+        self.woken.clear();
+        if !self.obligations.is_empty() {
+            obligations.extend(self.obligations.drain(..).flatten());
+            obligations.sort_by_key(|ob| ob.order);
+        }
+    }
 }
 
 /// How an unmet obligation is reported.
@@ -122,6 +208,15 @@ impl<'a> Ctx<'a> {
 
     /// The signature of `function` called with generic arguments `args`,
     /// its associated types normalized.
+    /// Whether the signature [`Self::instance_sig`] gives has associated
+    /// types, which inference may tell more about.
+    pub(super) fn signature_projects(&self, function: FunctionId, args: &[Ty]) -> bool {
+        let sig = &self.sigs[function];
+        sig.ret.has_aliases()
+            || sig.params.iter().chain(args).any(|ty| ty.has_aliases())
+            || (Some(function) == self.owner_fn && !self.own_opaques.is_empty())
+    }
+
     pub(super) fn instance_sig(
         &mut self,
         function: FunctionId,
@@ -280,7 +375,7 @@ impl Ctx<'_> {
 
     /// `pred` with its associated types normalized: `<S as Tr>::Out:
     /// Marker` is about what `Out` is.
-    fn normalize_predicate(&mut self, pred: Predicate, range: TextRange) -> Predicate {
+    pub(super) fn normalize_predicate(&mut self, pred: Predicate, range: TextRange) -> Predicate {
         if !pred.self_ty.has_aliases() && !pred.trait_ref.args.iter().any(|a| a.has_aliases()) {
             return pred;
         }
@@ -296,7 +391,10 @@ impl Ctx<'_> {
 
     pub(super) fn register(&mut self, pred: Predicate, range: TextRange, kind: ObligationKind) {
         let pred = self.normalize_predicate(pred, range);
+        let order = self.stalled.registered;
+        self.stalled.registered += 1;
         self.obligations.push(Obligation {
+            order,
             pred,
             root: pred,
             range,
@@ -315,6 +413,9 @@ impl Ctx<'_> {
         let floor = self.undo_floor.replace(vars);
         let projections = self.projections.len();
         let deferred_auto_traits = self.deferred_auto_traits.len();
+        let diagnostics = self.diagnostics.len();
+        let obligations = self.obligations.len();
+        let kind_requirements = self.kind_requirements.len();
         let result = f(self);
         for (var, value) in self.undo.drain(undo..).rev() {
             self.vars[var as usize].0 = value;
@@ -323,12 +424,16 @@ impl Ctx<'_> {
         self.undo_floor = floor;
         self.projections.truncate(projections);
         self.deferred_auto_traits.truncate(deferred_auto_traits);
+        self.diagnostics.truncate(diagnostics);
+        self.obligations.truncate(obligations);
+        self.kind_requirements.truncate(kind_requirements);
         result
     }
 
     /// Selects what can be, until nothing changes, reporting obligations
     /// that cannot be met.
     pub(super) fn select_obligations(&mut self) {
+        debug_assert!(self.undo_floor.is_none(), "selection inside a probe");
         // Share expansions only within this pass and diagnostic provenance.
         // The first expansion keeps its nested obligations and registered
         // impl projections in this context; sharing never crosses rollback.
@@ -339,6 +444,7 @@ impl Ctx<'_> {
         let mut pending = std::mem::take(&mut self.obligation_scratch);
         loop {
             let mut progress = self.select_projections();
+            self.stalled.take_woken(&mut self.obligations);
             std::mem::swap(&mut pending, &mut self.obligations);
             for mut ob in pending.drain(..) {
                 // Flags reject nested inference variables without traversing
@@ -383,9 +489,9 @@ impl Ctx<'_> {
                     }
                 }
                 let key = (pred, ob.root, ob.range, ob.kind, ob.depth, ob.const_output);
-                let stable = stable_goal_type(pred.self_ty)
-                    && pred.trait_ref.args.iter().all(|&a| stable_goal_type(a))
-                    && ob.const_output.is_none_or(stable_goal_type)
+                let stable = rigid_goal_type(pred.self_ty)
+                    && pred.trait_ref.args.iter().all(|&a| rigid_goal_type(a))
+                    && ob.const_output.is_none_or(rigid_goal_type)
                     && self.stable_solver_env();
                 // For a closed auto-trait goal, any child cut off by the
                 // recursion check already has an expansion on the first
@@ -433,7 +539,11 @@ impl Ctx<'_> {
                                 && closed_auto_proof
                                     .get_or_insert_with(|| {
                                         flux_solve::traits::RigidSolver::new(
-                                            self.items, self.sigs, &[], &[], &[],
+                                            self.items,
+                                            self.sigs,
+                                            &[],
+                                            &[],
+                                            &[],
                                         )
                                     })
                                     .evaluate(pred)
@@ -471,7 +581,10 @@ impl Ctx<'_> {
                             });
                         }
                     }
-                    Selection::Ambiguous => self.obligations.push(ob),
+                    Selection::Ambiguous => match self.stalled_on(&ob) {
+                        Some(vars) => self.stalled.park(ob, vars),
+                        None => self.obligations.push(ob),
+                    },
                     Selection::Unmet => {
                         progress = true;
                         self.report_unmet(ob);
@@ -485,6 +598,53 @@ impl Ctx<'_> {
         if pending.capacity() > self.obligation_scratch.capacity() {
             self.obligation_scratch = pending;
         }
+    }
+
+    /// The variables of which one must change before ambiguous `ob` can be
+    /// selected; `None` if something else may settle it too, such as what
+    /// a closure in it captures.
+    fn stalled_on(&mut self, ob: &Obligation) -> Option<Vec<InferVar>> {
+        if ob.const_output.is_some() || !self.stable_solver_env() {
+            return None;
+        }
+        // Nothing is selected for an unknown type, whatever the arguments.
+        if let TyKind::Infer(var) = self.shallow(ob.pred.self_ty).kind()
+            && !self.unknown(var).0
+            && !self.float_var(var)
+        {
+            return Some(vec![var]);
+        }
+        let mut vars = Vec::new();
+        let mut pending = vec![ob.pred.self_ty];
+        pending.extend(ob.pred.trait_ref.args);
+        // Types share parts: give up on large ones rather than revisit those.
+        let mut budget = 64;
+        while let Some(ty) = pending.pop() {
+            if budget == 0 {
+                return None;
+            }
+            budget -= 1;
+            let ty = self.shallow(ty);
+            match ty.kind() {
+                TyKind::Infer(var) => vars.push(var),
+                TyKind::Closure(..)
+                | TyKind::Alias(_)
+                | TyKind::Opaque(_)
+                | TyKind::FnDef(_)
+                | TyKind::FnPtr(_) => return None,
+                _ => pending.extend(ty.children()),
+            }
+        }
+        vars.sort_unstable_by_key(|var| var.0);
+        vars.dedup();
+        (!vars.is_empty()).then_some(vars)
+    }
+
+    /// Whether a bound or an associated type still waits for inference.
+    pub(super) fn has_pending_obligations(&self) -> bool {
+        !self.obligations.is_empty()
+            || !self.projections.is_empty()
+            || self.stalled.obligations.iter().any(Option::is_some)
     }
 
     /// Replaces the variables of pending associated types whose `Self` is
@@ -693,26 +853,20 @@ impl Ctx<'_> {
         let receiver = self.known(alias.args[0]);
         let mut caller_match = None;
         let mut shared_output = false;
-        let mut candidates = self.env_projections.clone();
-        match self.shallow(alias.args[0]).kind() {
-            TyKind::Alias(outer) => {
-                candidates.extend(flux_solve::traits::alias_projections(self.sigs, outer));
-            }
-            TyKind::Opaque(opaque) => {
-                candidates.extend(flux_solve::traits::opaque_projections(self.sigs, opaque));
-            }
+        let implied = match self.shallow(alias.args[0]).kind() {
+            TyKind::Alias(outer) => flux_solve::traits::alias_projections(self.sigs, outer),
+            TyKind::Opaque(opaque) => flux_solve::traits::opaque_projections(self.sigs, opaque),
             TyKind::Dynamic(d) => {
                 let ty = self.shallow(alias.args[0]);
-                candidates.extend(flux_solve::traits::dyn_projections(
-                    self.items, self.sigs, ty, d,
-                ));
+                flux_solve::traits::dyn_projections(self.items, self.sigs, ty, d)
             }
-            _ => {}
-        }
+            _ => Vec::new(),
+        };
+        let candidates: Vec<_> = (self.env_projections.iter().copied())
+            .chain(implied)
+            .filter(|p| p.alias.trait_ == alias.trait_ && p.alias.name == alias.name)
+            .collect();
         for p in candidates {
-            if p.alias.trait_ != alias.trait_ || p.alias.name != alias.name {
-                continue;
-            }
             // Canonicalizing a tautology's inputs must not turn it into a
             // rewrite back to the same projection under its original key.
             if p.ty == target || p.ty == Ty::alias(p.alias) {
@@ -911,7 +1065,10 @@ impl Ctx<'_> {
         // output and through its bounds (for example a chain's Item).
         // Keep one copy of its equalities after the arguments are known.
         // Probes roll back their pending equalities and inference variables.
-        if self.undo_floor.is_none() && self.stable_solver_env() {
+        if self.undo_floor.is_none()
+            && self.stable_solver_env()
+            && !args.iter().any(|&ty| self.has_unresolved(ty))
+        {
             let known = crate::ty::map_list(args, |ty| self.known(ty));
             if known.iter().all(|ty| !ty.has_infer() && !ty.has_error()) {
                 if !self.registered_impl_projections.insert((imp, known)) {
@@ -1022,7 +1179,9 @@ impl Ctx<'_> {
     /// waiting obligations take their default, and what still waits is
     /// reported.
     pub(super) fn finish_obligations(&mut self, reported: &mut FxHashSet<crate::ty::InferVar>) {
+        self.stalled.take_all(&mut self.obligations);
         self.select_obligations();
+        self.stalled.take_all(&mut self.obligations);
         let pending = self.obligations.clone();
         for ob in &pending {
             let mut vars = Vec::new();
@@ -1040,6 +1199,7 @@ impl Ctx<'_> {
             }
         }
         self.select_obligations();
+        self.stalled.take_all(&mut self.obligations);
         // As in rustc, a body with errors, or with values of types that
         // are (from its signature or a struct's), reports no ambiguity:
         // what is unknown is likely so because of them.
@@ -1438,6 +1598,18 @@ impl Ctx<'_> {
         output
     }
 
+    /// Whether one bound or impl is for `pred`, unifying with it and with
+    /// those its own bounds select; call it in a probe.
+    pub(super) fn selects(&mut self, pred: Predicate) -> bool {
+        let Selection::Met(nested) = self.select_predicate(pred, None) else {
+            return false;
+        };
+        for bound in nested {
+            self.select_predicate(bound, None);
+        }
+        true
+    }
+
     fn select_predicate(&mut self, pred: Predicate, const_output: Option<Ty>) -> Selection {
         #[cfg(test)]
         tests::step();
@@ -1805,6 +1977,16 @@ impl Ctx<'_> {
     fn unify_impl(&mut self, imp: ImplId, pred: Predicate) -> Option<Vec<Ty>> {
         #[cfg(test)]
         tests::impl_match_step();
+        self.unify_impl_header(imp, pred.self_ty, Some(pred.trait_ref.args))
+    }
+
+    /// [`Self::unify_impl`], for any trait arguments if `args` is `None`.
+    fn unify_impl_header(
+        &mut self,
+        imp: ImplId,
+        actual: Ty,
+        args: Option<&[Ty]>,
+    ) -> Option<Vec<Ty>> {
         let (Some(&self_ty), Some(&trait_ref)) =
             (self.sigs.impls.get(imp), self.sigs.impl_traits.get(imp))
         else {
@@ -1820,25 +2002,50 @@ impl Ctx<'_> {
             .map(|_| self.new_var(false, TextRange::default()))
             .collect();
         let header = trait_ref.subst(&vars).with_self(self_ty.subst(&vars));
-        if !self.unify_impl_type(header.self_ty, pred.self_ty, 0) {
+        if !self.unify_impl_type(header.self_ty, actual, 0) {
             return None;
         }
-        if !self.unify_impl_arguments(header.trait_ref.args, pred.trait_ref.args) {
+        if let Some(args) = args
+            && !self.unify_impl_arguments(header.trait_ref.args, args)
+        {
             return None;
         }
-        let resolved = self.known(header.self_ty);
-        let actual = self.known(pred.self_ty);
-        if !flux_solve::fn_regions::same_binders(self.items, resolved, actual) {
+        if !self.same_binders(actual, header.self_ty) {
             return None;
         }
-        for (&a, &b) in header.trait_ref.args.iter().zip(pred.trait_ref.args) {
-            let a = self.known(a);
-            let b = self.known(b);
-            if !flux_solve::fn_regions::same_binders(self.items, a, b) {
+        for (&a, &b) in header.trait_ref.args.iter().zip(args.unwrap_or_default()) {
+            if !self.same_binders(b, a) {
                 return None;
             }
         }
         self.impl_args_sized(imp, &vars).then_some(vars)
+    }
+
+    /// [`flux_solve::fn_regions::same_binders`] of `a` and `b`, which accepts
+    /// any with unknown parts: those are looked for before resolving all of
+    /// a type.
+    fn same_binders(&mut self, a: Ty, b: Ty) -> bool {
+        if a == b || self.has_unresolved(a) || self.has_unresolved(b) {
+            return true;
+        }
+        let (a, b) = (self.known(a), self.known(b));
+        flux_solve::fn_regions::same_binders(self.items, a, b)
+    }
+
+    fn has_unresolved(&mut self, ty: Ty) -> bool {
+        let ty = self.shallow(ty);
+        if !ty.has_infer() {
+            return false;
+        }
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            let ty = self.shallow(ty);
+            if let TyKind::Infer(_) = ty.kind() {
+                return true;
+            }
+            pending.extend(ty.children().filter(|ty| ty.has_infer()));
+        }
+        false
     }
 
     /// Whether the arguments `args` of `impl` block `imp` meet its
@@ -1959,7 +2166,8 @@ impl Ctx<'_> {
         // Unknown or cut-off projections remain possible during a probe,
         // but only a complete check or a concrete mismatch can be reused.
         if cacheable && (complete || !possible) {
-            self.definite_impl_projection_checks.insert((imp, args), possible);
+            self.definite_impl_projection_checks
+                .insert((imp, args), possible);
         }
         possible
     }
@@ -2056,8 +2264,8 @@ impl Ctx<'_> {
         // shared unresolved DAGs even though their flags already rule them out.
         let known = self.shallow(ty);
         let args = args.map(|args| crate::ty::map_list(args, |a| self.shallow(a)));
-        let stable = stable_goal_type(known)
-            && args.is_none_or(|args| args.iter().all(|&a| stable_goal_type(a)))
+        let stable = rigid_goal_type(known)
+            && args.is_none_or(|args| args.iter().all(|&a| rigid_goal_type(a)))
             && self.stable_solver_env();
         let key = (known, t, args, depth);
         if stable && proven.contains(&key) {
@@ -2096,7 +2304,6 @@ impl Ctx<'_> {
         {
             return true;
         }
-        // Deep enough, or (from `has_impl_header`) bounds aside.
         if flux_solve::traits::requires_coroutine_witness(
             self.items,
             self.sigs,
@@ -2112,6 +2319,7 @@ impl Ctx<'_> {
             // A candidate can wait for MIR; committing its bound records a goal.
             return true;
         }
+        // Not if deep enough or, from `has_impl_header`, bounds aside.
         let check_bounds = depth < 64;
         if self.items.traits[t].lang == Some(flux_intern::sym::sized) {
             return !self.is_unsized(ty);
@@ -2201,25 +2409,9 @@ impl Ctx<'_> {
         }
         self.candidate_impls(t, ty).any(|imp| {
             self.probe(|cx| {
-                let (Some(&self_ty), Some(&trait_ref)) =
-                    (cx.sigs.impls.get(imp), cx.sigs.impl_traits.get(imp))
-                else {
+                let Some(vars) = cx.unify_impl_header(imp, ty, args) else {
                     return false;
                 };
-                let count = cx.items.impls[imp].generics.len();
-                let vars: Vec<Ty> = (0..count)
-                    .map(|_| cx.new_var(false, TextRange::default()))
-                    .collect();
-                if !cx.unify_impl_type(self_ty.subst(&vars), ty, 0)
-                    || !cx.impl_args_sized(imp, &vars)
-                {
-                    return false;
-                }
-                if let Some(args) = args
-                    && !cx.unify_impl_arguments(trait_ref.subst(&vars).args, args)
-                {
-                    return false;
-                }
                 if !check_bounds {
                     return true;
                 }
@@ -2829,14 +3021,15 @@ impl Ctx<'_> {
     /// Registers the bounds of a call of `function` with generic
     /// arguments `args`, at `site`; `target`, the type the item was found
     /// on if it was known then, makes its block's bounds rustc's "exists
-    /// but its trait bounds were not satisfied".
+    /// but its trait bounds were not satisfied". Whether there were any;
+    /// obligations were then selected.
     pub(super) fn register_call_bounds(
         &mut self,
         function: FunctionId,
         args: &[Ty],
         site: CallSite<'_>,
         target: Option<Ty>,
-    ) {
+    ) -> bool {
         let (items, sigs) = (self.items, self.sigs);
         let data = &items.functions[function];
         let own = sigs.fn_predicates.get(function).map_or(0, |p| p.len());
@@ -2855,7 +3048,7 @@ impl Ctx<'_> {
                 None => false,
             };
         if own == 0 && !owner_bounds && !projections {
-            return;
+            return false;
         }
         let preds = predicates_of(items, sigs, function);
         let owner_count = match data.owner {
@@ -2938,6 +3131,7 @@ impl Ctx<'_> {
             self.register_projection(p.subst(args), range);
         }
         self.select_obligations();
+        true
     }
 
     /// Whether `ty` has variables nothing gave a type yet.
@@ -2948,10 +3142,6 @@ impl Ctx<'_> {
         !unknown.is_empty()
     }
 
-    /// Where rustc reports bound `p` of a call of `function` unmet: at
-    /// the generic argument written for the parameter it bounds, else at
-    /// the one argument whose type mentions it, else at the callee if
-    /// several do, else at the whole call.
     /// The one argument of method call `site` whose parameter's type
     /// mentions the trait's generic parameters, if the trait's
     /// arguments in `pred`, its `Self` bound, are still unknown.
@@ -2978,6 +3168,10 @@ impl Ctx<'_> {
         site.args.get(i - 1).copied()
     }
 
+    /// Where rustc reports bound `p` of a call of `function` unmet: at
+    /// the generic argument written for the parameter it bounds, else at
+    /// the one argument whose type mentions it, else at the callee if
+    /// several do, else at the whole call.
     fn bound_range(&self, function: FunctionId, p: Predicate, site: CallSite<'_>) -> TextRange {
         let (items, sigs) = (self.items, self.sigs);
         let data = &items.functions[function];
@@ -3045,14 +3239,20 @@ pub(super) fn first_param(ty: Ty) -> Option<u32> {
 }
 
 fn mentions(ty: Ty, index: u32) -> bool {
-    crate::mentions_param(ty, index)
+    crate::constrains_param(ty, index)
 }
 
-/// Closed inputs cannot be changed by unification in a later branch. Rigid
-/// parameters and projections can depend on the inference state of the
-/// environment, so they deliberately do not participate in sharing.
+/// Closed inputs cannot be changed by unification in a later branch, nor
+/// depend on the environment.
 fn stable_goal_type(ty: Ty) -> bool {
-    !ty.has_infer() && !ty.has_params() && !ty.has_aliases() && !ty.has_opaques() && !ty.has_error()
+    !ty.has_params() && rigid_goal_type(ty)
+}
+
+/// With generic parameters too, whose bounds stay the same in a body if the
+/// environment has no variables ([`Ctx::stable_solver_env`]). Projections
+/// deliberately do not participate in sharing.
+fn rigid_goal_type(ty: Ty) -> bool {
+    !ty.has_infer() && !ty.has_aliases() && !ty.has_opaques() && !ty.has_error()
 }
 
 #[cfg(test)]
@@ -3230,6 +3430,30 @@ pub(super) mod tests {
         let count = WORK.with(|work| work.replace(None).unwrap());
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         println!("diamond: {count} goal evaluations");
+    }
+
+    #[test]
+    fn ambiguous_obligations_wait_for_their_variables() {
+        for arguments in [("", "1"), ("let x = 1;", "x")] {
+            let (before, argument) = arguments;
+            let calls = format!("f({argument});").repeat(500);
+            let source = format!("fn f<T: Into<i64>>(_: T) {{}} fn main() {{ {before} {calls} }}");
+            let (_, _, hir) = flux_hir::lower_text("literals.rs", &source);
+            assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+            let (sigs, errors) = crate::signatures(&hir.items);
+            assert!(errors.is_empty(), "{errors:?}");
+            let (function, (body, source_map)) = hir
+                .bodies
+                .iter()
+                .find(|(id, _)| hir.items.functions[*id].name.as_str() == "main")
+                .unwrap();
+            WORK.with(|work| work.set(Some(0)));
+            let result = crate::infer_body(&hir.items, &sigs, function, body, source_map);
+            let count = WORK.with(|work| work.replace(None).unwrap());
+            assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+            // Registered, defaulted, and the selected impl's own bounds.
+            assert!(count <= 6 * 500, "500 calls took {count} goal evaluations");
+        }
     }
 
     #[test]

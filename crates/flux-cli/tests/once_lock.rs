@@ -162,11 +162,13 @@ fn host_sources(root: &Path, directory: &Path) -> String {
         r#"
 extern crate alloc as alloc_crate;
 use std::time;
+#[path = {:?}] mod futex;
 #[path = {:?}] mod native;
 #[path = {:?}] mod once;
 #[path = {:?}] mod once_lock;
 use once_lock::OnceLock;
 "#,
+        sources.join("futex.rs"),
         sources.join("native.rs"),
         sources.join("once.rs"),
         once_lock,

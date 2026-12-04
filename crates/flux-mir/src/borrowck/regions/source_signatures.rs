@@ -77,7 +77,9 @@ impl Cx<'_> {
             .collect();
         impl_vars.extend_from_slice(method_vars);
         let sig = &sigs.fns[implementation.function];
-        let selected = self.selected_source_signature(implementation.function, range).ok()?;
+        let selected = self
+            .selected_source_signature(implementation.function, range)
+            .ok()?;
         let mut map = |region| match region {
             Region::Static => Some(STATIC),
             Region::Param(i) => impl_lifetimes.get(i as usize).copied(),
@@ -101,9 +103,11 @@ impl Cx<'_> {
                 range,
             );
         }
-        let (ret, table) = selected.as_ref().map_or((sig.ret, &*impl_regions.ret), |sig| {
-            (sig.ret.ty, &*sig.ret.regions)
-        });
+        let (ret, table) = selected
+            .as_ref()
+            .map_or((sig.ret, &*impl_regions.ret), |sig| {
+                (sig.ret.ty, &*sig.ret.regions)
+            });
         let row = self.instantiate_sig(ret, table, &mut map, args, &impl_vars)?;
         Some((ret.subst(args), row))
     }

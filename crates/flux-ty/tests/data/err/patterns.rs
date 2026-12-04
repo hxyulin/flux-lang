@@ -137,3 +137,39 @@ fn empty_float_ranges(x: f32) {
         _ => {}
     }
 }
+
+fn empty_exclusive_ranges(a: i8, b: char, c: usize) {
+    match a {
+        ..-128i8 => {}
+        _ => {}
+    }
+    match b {
+        ..'\0' => {}
+        _ => {}
+    }
+    match c {
+        ..0 => {}
+        _ => {}
+    }
+}
+
+fn closure_parameter() {
+    let f = |Some(x): Option<u8>| x;
+}
+
+// Values behind a reference may be invalid, so their type being empty
+// does not rule them out.
+fn behind_references(x: &Result<u8, Void>, y: Option<&Void>) {
+    let Ok(_) = *x;
+    let None = y;
+}
+
+mod private {
+    pub struct Hidden {
+        v: super::Void,
+    }
+}
+
+fn private_field(x: Option<private::Hidden>) {
+    let None = x;
+}

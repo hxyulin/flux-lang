@@ -827,6 +827,10 @@ impl<I: DoubleEndedIterator + ?Sized> DoubleEndedIterator for &mut I {
     fn next_back(&mut self) -> Option<I::Item> {
         (**self).next_back()
     }
+
+    fn nth_back(&mut self, n: usize) -> Option<I::Item> {
+        (**self).nth_back(n)
+    }
 }
 
 impl<I: ExactSizeIterator + ?Sized> ExactSizeIterator for &mut I {
@@ -934,6 +938,24 @@ pub trait Step: Copy + PartialOrd<Self> {
         }
         x
     }
+
+    /// The value `n` steps before, which the caller knows is in range.
+    #[doc(hidden)]
+    fn __backward_unchecked(self, n: usize) -> Self {
+        let mut x = self;
+        let mut n = n;
+        while n > 0 {
+            x = x.backward_one();
+            n -= 1;
+        }
+        x
+    }
+}
+
+/// How many steps from `start` to `end`, or `usize::MAX` when there are
+/// more.
+fn steps<A: Step>(start: &A, end: &A) -> usize {
+    Step::steps_between(start, end).0
 }
 
 impl<A: Step> Iterator for Range<A> {
@@ -963,9 +985,42 @@ impl<A: Step> Iterator for Range<A> {
             (0, Some(0))
         }
     }
+
+    fn nth(&mut self, n: usize) -> Option<A> {
+        if self.start < self.end && n < steps(&self.start, &self.end) {
+            let x = self.start.__forward_unchecked(n);
+            self.start = x.forward_one();
+            Some(x)
+        } else {
+            self.start = self.end;
+            None
+        }
+    }
+
+    fn count(self) -> usize {
+        if self.start < self.end {
+            Step::steps_between(&self.start, &self.end).1.expect("count overflowed usize")
+        } else {
+            0
+        }
+    }
+
+    fn last(mut self) -> Option<A> {
+        self.next_back()
+    }
 }
 
 impl<A: Step> DoubleEndedIterator for Range<A> {
+    fn nth_back(&mut self, n: usize) -> Option<A> {
+        if self.start < self.end && n < steps(&self.start, &self.end) {
+            self.end = self.end.__backward_unchecked(n).backward_one();
+            Some(self.end)
+        } else {
+            self.end = self.start;
+            None
+        }
+    }
+
     fn next_back(&mut self) -> Option<A> {
         if self.start < self.end {
             self.end = self.end.backward_one();
@@ -988,6 +1043,12 @@ impl<A: Step> Iterator for RangeFrom<A> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         (usize::MAX, None)
+    }
+
+    fn nth(&mut self, n: usize) -> Option<A> {
+        let x = self.start.__forward_unchecked(n);
+        self.start = x.forward_one();
+        Some(x)
     }
 }
 
@@ -1019,9 +1080,50 @@ impl<A: Step> Iterator for RangeInclusive<A> {
         };
         (lower.saturating_add(1), upper)
     }
+
+    fn nth(&mut self, n: usize) -> Option<A> {
+        if self.exhausted || !(self.start <= self.end) {
+            return None;
+        }
+        let (steps, exact) = Step::steps_between(&self.start, &self.end);
+        if n < steps || exact.is_none() {
+            let x = self.start.__forward_unchecked(n);
+            self.start = x.forward_one();
+            return Some(x);
+        }
+        self.start = self.end;
+        self.exhausted = true;
+        if n == steps { Some(self.end) } else { None }
+    }
+
+    fn count(self) -> usize {
+        if self.exhausted || !(self.start <= self.end) {
+            return 0;
+        }
+        self.size_hint().1.expect("count overflowed usize")
+    }
+
+    fn last(mut self) -> Option<A> {
+        self.next_back()
+    }
 }
 
 impl<A: Step> DoubleEndedIterator for RangeInclusive<A> {
+    fn nth_back(&mut self, n: usize) -> Option<A> {
+        if self.exhausted || !(self.start <= self.end) {
+            return None;
+        }
+        let (steps, exact) = Step::steps_between(&self.start, &self.end);
+        if n < steps || exact.is_none() {
+            let x = self.end.__backward_unchecked(n);
+            self.end = x.backward_one();
+            return Some(x);
+        }
+        self.end = self.start;
+        self.exhausted = true;
+        if n == steps { Some(self.start) } else { None }
+    }
+
     fn next_back(&mut self) -> Option<A> {
         if self.exhausted || !(self.start <= self.end) {
             return None;
@@ -1227,6 +1329,17 @@ impl<I: Iterator> Iterator for Enumerate<I> {
         let value = self.iter.__iterator_get_unchecked(idx);
         (self.count + idx, value)
     }
+
+    fn nth(&mut self, n: usize) -> Option<(usize, I::Item)> {
+        let a = self.iter.nth(n)?;
+        let i = self.count + n;
+        self.count = i + 1;
+        Some((i, a))
+    }
+
+    fn count(self) -> usize {
+        self.iter.count()
+    }
 }
 
 impl<I: ExactSizeIterator + DoubleEndedIterator> DoubleEndedIterator for Enumerate<I> {
@@ -1242,6 +1355,12 @@ impl<I: ExactSizeIterator + DoubleEndedIterator> DoubleEndedIterator for Enumera
             count -= 1;
             g(acc, (count, x))
         })
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<(usize, I::Item)> {
+        let a = self.iter.nth_back(n)?;
+        let len = self.iter.len();
+        Some((self.count + len, a))
     }
 }
 
@@ -1853,6 +1972,30 @@ impl<I: Iterator> Iterator for StepBy<I> {
             (f(low), high.map(f))
         }
     }
+
+    fn nth(&mut self, mut n: usize) -> Option<I::Item> {
+        if self.first_take {
+            self.first_take = false;
+            let first = self.iter.next();
+            if n == 0 || first.is_none() {
+                return first;
+            }
+            n -= 1;
+        }
+        // `n` steps and then one more, unless they are more than can be
+        // skipped at once.
+        while n > 0 {
+            match n.checked_add(1).and_then(|n| n.checked_mul(self.step + 1)) {
+                Some(items) => return self.iter.nth(items - 1),
+                None => {
+                    let steps = crate::cmp::min(n, usize::MAX / (self.step + 1));
+                    self.iter.nth(steps * (self.step + 1) - 1)?;
+                    n -= steps;
+                }
+            }
+        }
+        self.iter.nth(self.step)
+    }
 }
 
 impl<I: ExactSizeIterator> ExactSizeIterator for StepBy<I> {}
@@ -1933,6 +2076,18 @@ impl<'a, T: Copy, I: Iterator<Item = &'a T>> Iterator for Copied<I> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.it.size_hint()
     }
+
+    fn nth(&mut self, n: usize) -> Option<T> {
+        self.it.nth(n).copied()
+    }
+
+    fn count(self) -> usize {
+        self.it.count()
+    }
+
+    fn last(self) -> Option<T> {
+        self.it.last().copied()
+    }
 }
 
 impl<'a, T: Copy, I: DoubleEndedIterator<Item = &'a T>> DoubleEndedIterator for Copied<I> {
@@ -1945,6 +2100,10 @@ impl<'a, T: Copy, I: DoubleEndedIterator<Item = &'a T>> DoubleEndedIterator for 
             Some(&x) => Some(x),
             None => None,
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<T> {
+        self.it.nth_back(n).copied()
     }
 }
 
@@ -2601,73 +2760,73 @@ where
 // since flux has no macros. As in rustc, the ranges of the integers
 // up to 32 bits (and of `usize` and `isize`) know their length, and the
 // inclusive ones up to 16 bits.
-impl Step for i8 { fn forward_one(self) -> i8 { self.wrapping_add(1) } fn backward_one(self) -> i8 { self.wrapping_sub(1) } fn steps_between(start: &i8, end: &i8) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> i8 { self.wrapping_add(n as i8) } }
+impl Step for i8 { fn forward_one(self) -> i8 { self.wrapping_add(1) } fn backward_one(self) -> i8 { self.wrapping_sub(1) } fn steps_between(start: &i8, end: &i8) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> i8 { self.wrapping_add(n as i8) } fn __backward_unchecked(self, n: usize) -> i8 { self.wrapping_sub(n as i8) } }
 impl Sum for i8 { fn sum<I: Iterator<Item = i8>>(iter: I) -> i8 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a i8> for i8 { fn sum<I: Iterator<Item = &'a i8>>(iter: I) -> i8 { iter.fold(0, |total, x| total + *x) } }
 impl Product for i8 { fn product<I: Iterator<Item = i8>>(iter: I) -> i8 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a i8> for i8 { fn product<I: Iterator<Item = &'a i8>>(iter: I) -> i8 { iter.fold(1, |total, x| total * *x) } }
 impl ExactSizeIterator for Range<i8> {}
 impl ExactSizeIterator for RangeInclusive<i8> {}
-impl Step for i16 { fn forward_one(self) -> i16 { self.wrapping_add(1) } fn backward_one(self) -> i16 { self.wrapping_sub(1) } fn steps_between(start: &i16, end: &i16) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> i16 { self.wrapping_add(n as i16) } }
+impl Step for i16 { fn forward_one(self) -> i16 { self.wrapping_add(1) } fn backward_one(self) -> i16 { self.wrapping_sub(1) } fn steps_between(start: &i16, end: &i16) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> i16 { self.wrapping_add(n as i16) } fn __backward_unchecked(self, n: usize) -> i16 { self.wrapping_sub(n as i16) } }
 impl Sum for i16 { fn sum<I: Iterator<Item = i16>>(iter: I) -> i16 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a i16> for i16 { fn sum<I: Iterator<Item = &'a i16>>(iter: I) -> i16 { iter.fold(0, |total, x| total + *x) } }
 impl Product for i16 { fn product<I: Iterator<Item = i16>>(iter: I) -> i16 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a i16> for i16 { fn product<I: Iterator<Item = &'a i16>>(iter: I) -> i16 { iter.fold(1, |total, x| total * *x) } }
 impl ExactSizeIterator for Range<i16> {}
 impl ExactSizeIterator for RangeInclusive<i16> {}
-impl Step for i32 { fn forward_one(self) -> i32 { self.wrapping_add(1) } fn backward_one(self) -> i32 { self.wrapping_sub(1) } fn steps_between(start: &i32, end: &i32) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> i32 { self.wrapping_add(n as i32) } }
+impl Step for i32 { fn forward_one(self) -> i32 { self.wrapping_add(1) } fn backward_one(self) -> i32 { self.wrapping_sub(1) } fn steps_between(start: &i32, end: &i32) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> i32 { self.wrapping_add(n as i32) } fn __backward_unchecked(self, n: usize) -> i32 { self.wrapping_sub(n as i32) } }
 impl Sum for i32 { fn sum<I: Iterator<Item = i32>>(iter: I) -> i32 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a i32> for i32 { fn sum<I: Iterator<Item = &'a i32>>(iter: I) -> i32 { iter.fold(0, |total, x| total + *x) } }
 impl Product for i32 { fn product<I: Iterator<Item = i32>>(iter: I) -> i32 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a i32> for i32 { fn product<I: Iterator<Item = &'a i32>>(iter: I) -> i32 { iter.fold(1, |total, x| total * *x) } }
 impl ExactSizeIterator for Range<i32> {}
-impl Step for i64 { fn forward_one(self) -> i64 { self.wrapping_add(1) } fn backward_one(self) -> i64 { self.wrapping_sub(1) } fn steps_between(start: &i64, end: &i64) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> i64 { self.wrapping_add(n as i64) } }
+impl Step for i64 { fn forward_one(self) -> i64 { self.wrapping_add(1) } fn backward_one(self) -> i64 { self.wrapping_sub(1) } fn steps_between(start: &i64, end: &i64) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> i64 { self.wrapping_add(n as i64) } fn __backward_unchecked(self, n: usize) -> i64 { self.wrapping_sub(n as i64) } }
 impl Sum for i64 { fn sum<I: Iterator<Item = i64>>(iter: I) -> i64 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a i64> for i64 { fn sum<I: Iterator<Item = &'a i64>>(iter: I) -> i64 { iter.fold(0, |total, x| total + *x) } }
 impl Product for i64 { fn product<I: Iterator<Item = i64>>(iter: I) -> i64 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a i64> for i64 { fn product<I: Iterator<Item = &'a i64>>(iter: I) -> i64 { iter.fold(1, |total, x| total * *x) } }
-impl Step for i128 { fn forward_one(self) -> i128 { self.wrapping_add(1) } fn backward_one(self) -> i128 { self.wrapping_sub(1) } fn steps_between(start: &i128, end: &i128) -> (usize, Option<usize>) { if *start <= *end { let n = end.wrapping_sub(*start) as u128; if n <= usize::MAX as u128 { (n as usize, Some(n as usize)) } else { (usize::MAX, None) } } else { (0, None) } } }
+impl Step for i128 { fn forward_one(self) -> i128 { self.wrapping_add(1) } fn backward_one(self) -> i128 { self.wrapping_sub(1) } fn steps_between(start: &i128, end: &i128) -> (usize, Option<usize>) { if *start <= *end { let n = end.wrapping_sub(*start) as u128; if n <= usize::MAX as u128 { (n as usize, Some(n as usize)) } else { (usize::MAX, None) } } else { (0, None) } } fn __forward_unchecked(self, n: usize) -> i128 { self.wrapping_add(n as i128) } fn __backward_unchecked(self, n: usize) -> i128 { self.wrapping_sub(n as i128) } }
 impl Sum for i128 { fn sum<I: Iterator<Item = i128>>(iter: I) -> i128 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a i128> for i128 { fn sum<I: Iterator<Item = &'a i128>>(iter: I) -> i128 { iter.fold(0, |total, x| total + *x) } }
 impl Product for i128 { fn product<I: Iterator<Item = i128>>(iter: I) -> i128 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a i128> for i128 { fn product<I: Iterator<Item = &'a i128>>(iter: I) -> i128 { iter.fold(1, |total, x| total * *x) } }
-impl Step for isize { fn forward_one(self) -> isize { self.wrapping_add(1) } fn backward_one(self) -> isize { self.wrapping_sub(1) } fn steps_between(start: &isize, end: &isize) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> isize { self.wrapping_add(n as isize) } }
+impl Step for isize { fn forward_one(self) -> isize { self.wrapping_add(1) } fn backward_one(self) -> isize { self.wrapping_sub(1) } fn steps_between(start: &isize, end: &isize) -> (usize, Option<usize>) { if *start <= *end { let n = (*end as isize).wrapping_sub(*start as isize) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> isize { self.wrapping_add(n as isize) } fn __backward_unchecked(self, n: usize) -> isize { self.wrapping_sub(n as isize) } }
 impl Sum for isize { fn sum<I: Iterator<Item = isize>>(iter: I) -> isize { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a isize> for isize { fn sum<I: Iterator<Item = &'a isize>>(iter: I) -> isize { iter.fold(0, |total, x| total + *x) } }
 impl Product for isize { fn product<I: Iterator<Item = isize>>(iter: I) -> isize { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a isize> for isize { fn product<I: Iterator<Item = &'a isize>>(iter: I) -> isize { iter.fold(1, |total, x| total * *x) } }
 impl ExactSizeIterator for Range<isize> {}
-impl Step for u8 { fn forward_one(self) -> u8 { self.wrapping_add(1) } fn backward_one(self) -> u8 { self.wrapping_sub(1) } fn steps_between(start: &u8, end: &u8) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> u8 { self.wrapping_add(n as u8) } }
+impl Step for u8 { fn forward_one(self) -> u8 { self.wrapping_add(1) } fn backward_one(self) -> u8 { self.wrapping_sub(1) } fn steps_between(start: &u8, end: &u8) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> u8 { self.wrapping_add(n as u8) } fn __backward_unchecked(self, n: usize) -> u8 { self.wrapping_sub(n as u8) } }
 impl Sum for u8 { fn sum<I: Iterator<Item = u8>>(iter: I) -> u8 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a u8> for u8 { fn sum<I: Iterator<Item = &'a u8>>(iter: I) -> u8 { iter.fold(0, |total, x| total + *x) } }
 impl Product for u8 { fn product<I: Iterator<Item = u8>>(iter: I) -> u8 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a u8> for u8 { fn product<I: Iterator<Item = &'a u8>>(iter: I) -> u8 { iter.fold(1, |total, x| total * *x) } }
 impl ExactSizeIterator for Range<u8> {}
 impl ExactSizeIterator for RangeInclusive<u8> {}
-impl Step for u16 { fn forward_one(self) -> u16 { self.wrapping_add(1) } fn backward_one(self) -> u16 { self.wrapping_sub(1) } fn steps_between(start: &u16, end: &u16) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> u16 { self.wrapping_add(n as u16) } }
+impl Step for u16 { fn forward_one(self) -> u16 { self.wrapping_add(1) } fn backward_one(self) -> u16 { self.wrapping_sub(1) } fn steps_between(start: &u16, end: &u16) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> u16 { self.wrapping_add(n as u16) } fn __backward_unchecked(self, n: usize) -> u16 { self.wrapping_sub(n as u16) } }
 impl Sum for u16 { fn sum<I: Iterator<Item = u16>>(iter: I) -> u16 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a u16> for u16 { fn sum<I: Iterator<Item = &'a u16>>(iter: I) -> u16 { iter.fold(0, |total, x| total + *x) } }
 impl Product for u16 { fn product<I: Iterator<Item = u16>>(iter: I) -> u16 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a u16> for u16 { fn product<I: Iterator<Item = &'a u16>>(iter: I) -> u16 { iter.fold(1, |total, x| total * *x) } }
 impl ExactSizeIterator for Range<u16> {}
 impl ExactSizeIterator for RangeInclusive<u16> {}
-impl Step for u32 { fn forward_one(self) -> u32 { self.wrapping_add(1) } fn backward_one(self) -> u32 { self.wrapping_sub(1) } fn steps_between(start: &u32, end: &u32) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> u32 { self.wrapping_add(n as u32) } }
+impl Step for u32 { fn forward_one(self) -> u32 { self.wrapping_add(1) } fn backward_one(self) -> u32 { self.wrapping_sub(1) } fn steps_between(start: &u32, end: &u32) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> u32 { self.wrapping_add(n as u32) } fn __backward_unchecked(self, n: usize) -> u32 { self.wrapping_sub(n as u32) } }
 impl Sum for u32 { fn sum<I: Iterator<Item = u32>>(iter: I) -> u32 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a u32> for u32 { fn sum<I: Iterator<Item = &'a u32>>(iter: I) -> u32 { iter.fold(0, |total, x| total + *x) } }
 impl Product for u32 { fn product<I: Iterator<Item = u32>>(iter: I) -> u32 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a u32> for u32 { fn product<I: Iterator<Item = &'a u32>>(iter: I) -> u32 { iter.fold(1, |total, x| total * *x) } }
 impl ExactSizeIterator for Range<u32> {}
-impl Step for u64 { fn forward_one(self) -> u64 { self.wrapping_add(1) } fn backward_one(self) -> u64 { self.wrapping_sub(1) } fn steps_between(start: &u64, end: &u64) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> u64 { self.wrapping_add(n as u64) } }
+impl Step for u64 { fn forward_one(self) -> u64 { self.wrapping_add(1) } fn backward_one(self) -> u64 { self.wrapping_sub(1) } fn steps_between(start: &u64, end: &u64) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> u64 { self.wrapping_add(n as u64) } fn __backward_unchecked(self, n: usize) -> u64 { self.wrapping_sub(n as u64) } }
 impl Sum for u64 { fn sum<I: Iterator<Item = u64>>(iter: I) -> u64 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a u64> for u64 { fn sum<I: Iterator<Item = &'a u64>>(iter: I) -> u64 { iter.fold(0, |total, x| total + *x) } }
 impl Product for u64 { fn product<I: Iterator<Item = u64>>(iter: I) -> u64 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a u64> for u64 { fn product<I: Iterator<Item = &'a u64>>(iter: I) -> u64 { iter.fold(1, |total, x| total * *x) } }
-impl Step for u128 { fn forward_one(self) -> u128 { self.wrapping_add(1) } fn backward_one(self) -> u128 { self.wrapping_sub(1) } fn steps_between(start: &u128, end: &u128) -> (usize, Option<usize>) { if *start <= *end { let n = *end - *start; if n <= usize::MAX as u128 { (n as usize, Some(n as usize)) } else { (usize::MAX, None) } } else { (0, None) } } }
+impl Step for u128 { fn forward_one(self) -> u128 { self.wrapping_add(1) } fn backward_one(self) -> u128 { self.wrapping_sub(1) } fn steps_between(start: &u128, end: &u128) -> (usize, Option<usize>) { if *start <= *end { let n = *end - *start; if n <= usize::MAX as u128 { (n as usize, Some(n as usize)) } else { (usize::MAX, None) } } else { (0, None) } } fn __forward_unchecked(self, n: usize) -> u128 { self.wrapping_add(n as u128) } fn __backward_unchecked(self, n: usize) -> u128 { self.wrapping_sub(n as u128) } }
 impl Sum for u128 { fn sum<I: Iterator<Item = u128>>(iter: I) -> u128 { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a u128> for u128 { fn sum<I: Iterator<Item = &'a u128>>(iter: I) -> u128 { iter.fold(0, |total, x| total + *x) } }
 impl Product for u128 { fn product<I: Iterator<Item = u128>>(iter: I) -> u128 { iter.fold(1, |total, x| total * x) } }
 impl<'a> Product<&'a u128> for u128 { fn product<I: Iterator<Item = &'a u128>>(iter: I) -> u128 { iter.fold(1, |total, x| total * *x) } }
-impl Step for usize { fn forward_one(self) -> usize { self.wrapping_add(1) } fn backward_one(self) -> usize { self.wrapping_sub(1) } fn steps_between(start: &usize, end: &usize) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> usize { self.wrapping_add(n as usize) } }
+impl Step for usize { fn forward_one(self) -> usize { self.wrapping_add(1) } fn backward_one(self) -> usize { self.wrapping_sub(1) } fn steps_between(start: &usize, end: &usize) -> (usize, Option<usize>) { if *start <= *end { let n = (*end - *start) as usize; (n, Some(n)) } else { (0, None) } } const __RANDOM_ACCESS: bool = true; fn __forward_unchecked(self, n: usize) -> usize { self.wrapping_add(n as usize) } fn __backward_unchecked(self, n: usize) -> usize { self.wrapping_sub(n as usize) } }
 impl Sum for usize { fn sum<I: Iterator<Item = usize>>(iter: I) -> usize { iter.fold(0, |total, x| total + x) } }
 impl<'a> Sum<&'a usize> for usize { fn sum<I: Iterator<Item = &'a usize>>(iter: I) -> usize { iter.fold(0, |total, x| total + *x) } }
 impl Product for usize { fn product<I: Iterator<Item = usize>>(iter: I) -> usize { iter.fold(1, |total, x| total * x) } }
@@ -2691,6 +2850,18 @@ macro_rules! nonzero_steps {
 
             fn backward_one(self) -> Self {
                 Self::new(self.get() - 1).expect("overflow in range")
+            }
+
+            fn __forward_unchecked(self, n: usize) -> Self {
+                // An open range may step past the largest value.
+                if n > steps(&self, &Self::MAX) {
+                    panic!("overflow in range");
+                }
+                Self::new(self.get().wrapping_add(n as $integer)).expect("overflow in range")
+            }
+
+            fn __backward_unchecked(self, n: usize) -> Self {
+                Self::new(self.get().wrapping_sub(n as $integer)).expect("overflow in range")
             }
         }
     )+ };

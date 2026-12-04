@@ -240,8 +240,13 @@ impl Collector<'_> {
         let mut derives_default = false;
         let mut replacement = Vec::new();
         let mut root_helpers = Vec::new();
+        // The attributes as written, and whether each is a derive.
+        let mut written = Vec::new();
         if attribute.is_none() {
             for attr in &active {
+                let mut tokens = Vec::new();
+                macros::tt::tokens_of(attr.syntax(), &mut tokens);
+                written.push((attr_name(*attr) == Some("derive"), tokens));
                 if attr_name(*attr) != Some("derive") {
                     let start = replacement.len();
                     macros::tt::tokens_of(attr.syntax(), &mut replacement);
@@ -292,7 +297,7 @@ impl Collector<'_> {
                                 ));
                                 return true;
                             }
-                            derives.push((host.clone(), attr.syntax().text_range()));
+                            derives.push((host.clone(), attr.syntax().text_range(), written.len()));
                         } else {
                             derives_default |= matches!(
                                 kind.and_then(macros::MacroKind::builtin),
@@ -335,7 +340,7 @@ impl Collector<'_> {
                 return true;
             }
         }
-        if self.expansion_depth as usize >= self.items.macro_recursion_limit(ctx.module) {
+        if (self.items).expansion_too_deep(ctx.module, self.expansion_depth) {
             self.items.diagnostics.push(Diagnostic::new(
                 syntax.text_range(),
                 "recursion limit reached during procedural macro expansion",
@@ -407,8 +412,8 @@ impl Collector<'_> {
             derive_attrs.sort_unstable_by_key(|(range, _)| range.start());
             retained_attrs.sort_unstable_by_key(|(range, _)| range.start());
         }
-        let mut derive_input = replacement.clone();
-        macros::tt::configured_proc_tokens(syntax, &skip, &derive_attrs, &mut derive_input);
+        let mut derive_body = Vec::new();
+        macros::tt::configured_proc_tokens(syntax, &skip, &derive_attrs, &mut derive_body);
         let mut body = Vec::new();
         if let Some((index, _)) = attribute {
             active.remove(index);
@@ -455,7 +460,15 @@ impl Collector<'_> {
                 output.extend(tokens);
             }
         } else {
-            for (host, range) in derives {
+            for (host, range, after) in derives {
+                // Its own derive attribute and those before it are expanded.
+                let mut derive_input: Vec<_> = written
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &(derive, _))| !derive || i >= after)
+                    .flat_map(|(_, (_, tokens))| tokens.iter().copied())
+                    .collect();
+                derive_input.extend_from_slice(&derive_body);
                 if let Some(tokens) = macros::expand_proc(
                     &host,
                     &derive_input,

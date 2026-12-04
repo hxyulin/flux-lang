@@ -1,0 +1,10 @@
+struct List<T> { next: Option<Box<List<T>>> }
+struct Callback<T> { f: fn() -> Callback<T> }
+struct A<T> { b: Option<Box<B<T>>> }
+struct B<T> { a: Option<Box<A<T>>> }
+struct Used<T> { value: T, next: Option<Box<Used<T>>> }
+fn main() -> ()
+error 85..86: type parameter `T` is only used recursively
+error 141..142: type parameter `T` is only used recursively
+error 186..187: type parameter `T` is only used recursively
+error 229..230: type parameter `T` is only used recursively

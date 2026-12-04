@@ -24,11 +24,12 @@ workflows. Compatibility is the goal; the implementation is still experimental
 and has [documented gaps](docs/LANGUAGE.md).
 
 `fluxc` compiles Rust source files; `flux` manages packages and dependencies.
-Use `flux build` where you would use `cargo build`, and `flux run` where you
-would use `cargo run`. Install both binaries together. Flux generates native
-code through [Keel](https://github.com/hxyulin/keel), without LLVM in its
-code-generation path. rustc is the correctness oracle: accepted programs must
-have the same behavior under both compilers.
+Use `flux build` where you would use `cargo build`. `flux run` does not exist
+yet; `fluxc run` compiles and runs a single file. Install both binaries
+together. Flux generates native code through
+[Keel](https://github.com/hxyulin/keel), without LLVM in its code-generation
+path. rustc is the correctness oracle: accepted programs must have the same
+behavior under both compilers.
 
 | Area | flux supports |
 | --- | --- |
@@ -133,7 +134,7 @@ CPU detection have native Linux comparison coverage. Argument capture, recursive
 bounded integer inline assembly also run on Linux. x86-64 macOS and
 Rosetta are not supported targets. The audited stage 2 proofs used Cargo and
 rustc for host build scripts and procedural macros. Native offline builds now
-prepare those host tools directly with rustc through `flux build`;
+compile those host tools with Flux through `flux build`;
 see [native source builds](crates/flux-cli/README.md#native-source-builds). See [docs/SELF_HOSTING.md](docs/SELF_HOSTING.md) for the audited graph,
 verification scope and remaining blockers.
 

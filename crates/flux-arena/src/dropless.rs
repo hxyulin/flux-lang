@@ -41,6 +41,8 @@ pub struct DroplessArena {
     end: Cell<*mut u8>,
     /// Every chunk, as returned by `Box::into_raw`. Freed on drop.
     chunks: RefCell<Vec<NonNull<[MaybeUninit<Block>]>>>,
+    /// The size of the last chunk that is not one allocation's own.
+    last_size: Cell<usize>,
 }
 
 // SAFETY: The arena exclusively owns its chunks, and references it hands
@@ -54,6 +56,7 @@ impl Default for DroplessArena {
             ptr: Cell::new(ptr::null_mut()),
             end: Cell::new(ptr::null_mut()),
             chunks: RefCell::new(Vec::new()),
+            last_size: Cell::new(0),
         }
     }
 }
@@ -150,11 +153,12 @@ impl DroplessArena {
     #[inline(never)]
     fn alloc_in_new_chunk(&self, size: usize) -> NonNull<u8> {
         let mut chunks = self.chunks.borrow_mut();
-        let previous = chunks.last().map_or(0, |c| c.len() * BLOCK);
         let chunk_size = if size >= DEDICATED {
             size
         } else {
-            (previous * 2).clamp(FIRST_CHUNK, MAX_CHUNK).max(size)
+            let grown = (self.last_size.get() * 2).clamp(FIRST_CHUNK, MAX_CHUNK);
+            self.last_size.set(grown.max(size));
+            grown.max(size)
         };
         let blocks = chunk_size.div_ceil(BLOCK);
         let chunk = NonNull::from(Box::leak(Box::<[Block]>::new_uninit_slice(blocks)));
@@ -238,6 +242,10 @@ mod tests {
         let after = arena.alloc(2u8) as *mut u8;
         assert_eq!(after.addr(), (small as *mut u8).addr() + 1);
         assert_eq!(copy, &big[..]);
+        // And the next chunk grows from it.
+        let before = arena.capacity_bytes();
+        arena.alloc_slice(&[0u8; FIRST_CHUNK]);
+        assert_eq!(arena.capacity_bytes() - before, FIRST_CHUNK * 2);
     }
 
     #[test]

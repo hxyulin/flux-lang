@@ -114,10 +114,14 @@ impl Sub<Duration> for Instant {
     }
 }
 impl AddAssign<Duration> for Instant {
-    fn add_assign(&mut self, rhs: Duration) { *self = *self + rhs; }
+    fn add_assign(&mut self, rhs: Duration) {
+        *self = *self + rhs;
+    }
 }
 impl SubAssign<Duration> for Instant {
-    fn sub_assign(&mut self, rhs: Duration) { *self = *self - rhs; }
+    fn sub_assign(&mut self, rhs: Duration) {
+        *self = *self - rhs;
+    }
 }
 impl Sub for Instant {
     type Output = Duration;

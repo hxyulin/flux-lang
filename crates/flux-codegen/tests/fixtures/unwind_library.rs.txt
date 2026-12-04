@@ -1,0 +1,181 @@
+// Panics inside library algorithms: what they leave behind matches rustc.
+mod library_checks {
+    use std::cell::Cell;
+    use std::cmp::Ordering;
+    use std::collections::{BinaryHeap, HashMap, VecDeque};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    thread_local! {
+        static FUSE: Cell<usize> = const { Cell::new(usize::MAX) };
+        static DROPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Panics once, the `FUSE`th time it is called.
+    fn burn() {
+        let left = FUSE.get();
+        FUSE.set(left.wrapping_sub(1));
+        if left == 0 {
+            panic!("burnt");
+        }
+    }
+
+    /// Counts its drops, which burn.
+    struct Droppy;
+
+    impl Drop for Droppy {
+        fn drop(&mut self) {
+            DROPS.set(DROPS.get() + 1);
+            burn();
+        }
+    }
+
+    /// Counts its drops and burns when compared.
+    struct Key(u32);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            DROPS.set(DROPS.get() + 1);
+        }
+    }
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Key {}
+
+    impl PartialOrd for Key {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Key {
+        fn cmp(&self, other: &Self) -> Ordering {
+            burn();
+            self.0.cmp(&other.0)
+        }
+    }
+
+    /// Whether `f` panics with the fuse `at`.
+    fn panics(at: usize, f: impl FnOnce()) -> bool {
+        DROPS.set(0);
+        FUSE.set(at);
+        let result = catch_unwind(AssertUnwindSafe(f)).is_err();
+        FUSE.set(usize::MAX);
+        result
+    }
+
+    fn repeat() {
+        let vec = catch_unwind(|| [1u64, 2, 3, 4].repeat((usize::MAX >> 2) + 2).len());
+        let string = catch_unwind(|| "ab".repeat(usize::MAX / 2 + 2).len());
+        println!("repeat {} {}", vec.is_err(), string.is_err());
+    }
+
+    fn drains() {
+        for at in [0, 2, 9] {
+            let mut deque: VecDeque<Droppy> = (0..9).map(|_| Droppy).collect();
+            let failed = panics(at, || drop(deque.drain(2..6)));
+            println!("deque {failed} {} {}", deque.len(), DROPS.get());
+
+            let mut map: HashMap<u32, Droppy> = (0..9).map(|i| (i, Droppy)).collect();
+            let failed = panics(at, || drop(map.drain()));
+            println!("drain {failed} {} {}", map.len(), DROPS.get());
+            map.insert(1, Droppy);
+            println!("{}", map.len());
+
+            let mut map: HashMap<u32, Droppy> = (0..9).map(|i| (i, Droppy)).collect();
+            let failed = panics(at, || map.clear());
+            println!("clear {failed} {} {}", map.len(), DROPS.get());
+        }
+    }
+
+    fn heaps() {
+        for at in 0..40 {
+            let mut heap: BinaryHeap<Key> = (0..30).map(|i| Key(i * 7 % 30)).collect();
+            let mut other: BinaryHeap<Key> = (0..5).map(|i| Key(i * 11)).collect();
+            panics(at, || heap.append(&mut other));
+            let mut left: Vec<u32> = heap.iter().map(|key| key.0).collect();
+            left.sort();
+            assert_eq!(left.len() + other.len(), 35);
+            assert_eq!(DROPS.get(), 0);
+            drop((heap, other));
+            assert_eq!(DROPS.get(), 35);
+        }
+        println!("heaps");
+    }
+
+    /// Sorts whose order is inconsistent or panics lose and repeat nothing.
+    fn sorts() {
+        type Sort = fn(&mut [Key], &mut dyn FnMut(&Key, &Key) -> Ordering);
+        let sorts: [Sort; 2] = [|v, f| v.sort_by(f), |v, f| v.sort_unstable_by(f)];
+        for sort in sorts {
+            for len in [2, 7, 20, 21, 50, 333, 1000] {
+                for order in 0..6 {
+                    for at in [0, 1, 5, 19, 60, 200, 777, 3000, usize::MAX] {
+                        let mut keys: Vec<Key> = (0..len).map(|i| Key(i * 7919 % len)).collect();
+                        let mut random = 1u32;
+                        let failed = panics(at, || {
+                            sort(&mut keys, &mut |a, b| {
+                                random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                                burn();
+                                match order {
+                                    0 => a.0.cmp(&b.0),
+                                    1 => Ordering::Less,
+                                    2 => Ordering::Greater,
+                                    3 if random >> 16 & 1 == 0 => Ordering::Less,
+                                    3 => Ordering::Greater,
+                                    // Neither transitive nor antisymmetric.
+                                    4 => (a.0 % 7).cmp(&(b.0 % 5)),
+                                    _ => (a.0 ^ b.0).cmp(&(b.0 | 3)),
+                                }
+                            });
+                        });
+                        assert!(!failed || at != usize::MAX || order != 0);
+                        assert_eq!((DROPS.get(), keys.len()), (0, len as usize));
+                        let mut seen: Vec<u32> = keys.iter().map(|key| key.0).collect();
+                        seen.sort();
+                        assert!(seen.iter().enumerate().all(|(i, &key)| i == key as usize));
+                        drop(keys);
+                        assert_eq!(DROPS.get(), len as usize);
+                    }
+                }
+            }
+        }
+        println!("sorts");
+    }
+
+    /// Callers that wait for an initializer take over when it panics.
+    fn initializers() {
+        let cell = std::sync::OnceLock::new();
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let failures: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            *cell.get_or_init(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                                let tries = tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if tries < 3 { panic!("again") } else { tries }
+                            })
+                        }));
+                        result.is_err() as usize
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|handle| handle.join().unwrap()).sum()
+        });
+        println!("initializers {failures} {:?}", cell.get());
+    }
+
+    pub fn run() {
+        repeat();
+        drains();
+        heaps();
+        sorts();
+        initializers();
+    }
+}

@@ -94,7 +94,9 @@ impl<T: Ord> BinaryHeap<T> {
     }
     pub fn push(&mut self, value: T) {
         self.data.push(value);
-        let mut child = self.len() - 1;
+        self.sift_up(self.len() - 1);
+    }
+    fn sift_up(&mut self, mut child: usize) {
         while child != 0 {
             let parent = (child - 1) / 2;
             if self.data[parent] >= self.data[child] {
@@ -113,8 +115,35 @@ impl<T: Ord> BinaryHeap<T> {
         Some(result)
     }
     pub fn append(&mut self, other: &mut Self) {
+        if self.len() < other.len() {
+            core::mem::swap(self, other);
+        }
+        let start = self.len();
         self.data.append(&mut other.data);
-        self.rebuild();
+        self.rebuild_tail(start);
+    }
+    /// Restores heap order when only the elements from `start` on may break
+    /// it, by whichever way rustc expects to take fewer comparisons.
+    fn rebuild_tail(&mut self, start: usize) {
+        let len = self.len();
+        let tail = len - start;
+        if tail == 0 {
+            return;
+        }
+        let rebuild = if start < tail {
+            true
+        } else if len <= 2048 {
+            2 * len < tail * start.ilog2() as usize
+        } else {
+            2 * len < tail * 11
+        };
+        if rebuild {
+            self.rebuild();
+        } else {
+            for index in start..len {
+                self.sift_up(index);
+            }
+        }
     }
     /// Keeps only elements accepted by the predicate and restores heap order.
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {

@@ -369,7 +369,7 @@ impl<T: fmt::Debug> fmt::Debug for LayeredArena<T> {
 
 /// Extra data for some values of an [`Arena<T>`], keyed by their indices.
 /// Dense within the covered index range; leading unused indices take no space.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ArenaMap<T, V> {
     // The vector starts at the first inserted index, avoiding library-ID
     // prefix holes in maps that contain only one program's local items.
@@ -377,6 +377,14 @@ pub struct ArenaMap<T, V> {
     data: Vec<Option<V>>,
     _ty: PhantomData<fn() -> T>,
 }
+
+// Maps with the same entries can differ in `offset` and unused slots.
+impl<T, V: PartialEq> PartialEq for ArenaMap<T, V> {
+    fn eq(&self, other: &ArenaMap<T, V>) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+impl<T, V: Eq> Eq for ArenaMap<T, V> {}
 
 impl<T, V> Default for ArenaMap<T, V> {
     fn default() -> ArenaMap<T, V> {
@@ -843,6 +851,24 @@ mod layered_map_tests {
             "last",
             "source"
         ]));
+    }
+
+    #[test]
+    fn map_equality_compares_entries() {
+        struct Node;
+        let idx = |raw| Idx::<Node>::from_raw(raw);
+        let mut plain = ArenaMap::new();
+        plain.insert(idx(5), 7);
+        let mut holes = ArenaMap::new();
+        for raw in [3, 5, 9] {
+            holes.insert(idx(raw), 7);
+        }
+        assert!(plain != holes);
+        holes.remove(idx(3));
+        holes.remove(idx(9));
+        assert!(plain == holes);
+        holes.insert(idx(5), 8);
+        assert!(plain != holes);
     }
 }
 

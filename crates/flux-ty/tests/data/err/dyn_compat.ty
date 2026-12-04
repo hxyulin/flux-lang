@@ -18,6 +18,12 @@ fn g({error}) -> ()
 fn h(&dyn H) -> ()
 fn i({error}) -> ()
 fn j(&dyn J<X = u8>) -> ()
+fn m(&Self) -> ()
+    self@0: &Self
+fn m(&Self, &<Box<Self> as Deref>::Target) -> ()
+fn k({error}) -> ()
+fn l({error}) -> ()
+fn m({error}) -> ()
 fn main() -> ()
 const N: i32
 error 581..586: the trait `A` is not dyn compatible
@@ -28,3 +34,6 @@ error 657..662: the trait `E` is not dyn compatible
 error 676..681: the trait `F` is not dyn compatible
 error 699..700: the trait `G` is not dyn compatible
 error 733..738: the trait `I` is not dyn compatible
+error 1070..1075: the trait `K` is not dyn compatible
+error 1089..1102: the trait `L` is not dyn compatible
+error 1116..1121: the trait `M` is not dyn compatible

@@ -236,14 +236,14 @@ struct MoveAlias {
 /// tracked apart, as rustc's move paths stop at them (moving out of one
 /// is E0508).
 fn fields_before_deref(place: &Place) -> (&[ProjectionElem], bool) {
-    match place
-        .projection
-        .iter()
-        .position(|&e| matches!(e, ProjectionElem::Deref | ProjectionElem::Index(_)))
-    {
+    match place.projection.iter().position(|&e| ends_path(e)) {
         Some(deref) => (&place.projection[..deref], true),
         None => (&place.projection, false),
     }
+}
+
+fn ends_path(elem: ProjectionElem) -> bool {
+    matches!(elem, ProjectionElem::Deref | ProjectionElem::Index(_))
 }
 
 impl MovePaths {
@@ -507,13 +507,16 @@ impl Report<'_> {
 
     /// A read, move or borrow of `place`, which must be initialized.
     fn check_use(&mut self, place: &Place, borrow: bool, state: &State, range: TextRange) {
-        let Some((path, behind_deref)) = self.paths.find(place) else {
+        let Some((path, _)) = self.paths.find(place) else {
             return;
         };
         if self.reported[place.local.index()] {
             return;
         }
-        // Through a pointer only the pointer itself is used.
+        // Through a pointer only the pointer itself is used, but an index
+        // may select any element.
+        let end = place.projection.iter().find(|&&e| ends_path(e));
+        let behind_deref = end == Some(&ProjectionElem::Deref);
         let below = self
             .paths
             .subtree(path)
@@ -565,6 +568,10 @@ impl Report<'_> {
                         format!("{used} of partially moved value{}", named(array))
                     }
                 },
+                // rustc reports an index's use of the array it selects from.
+                (None, None) if end.is_some() => {
+                    format!("use of partially moved value{}", named(path))
+                }
                 (None, None) => format!("{used} of partially moved value{}", named(path)),
             };
             let specific = place.projection.len();

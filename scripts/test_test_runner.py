@@ -117,6 +117,29 @@ class Planning(unittest.TestCase):
             self.assertEqual(selected("tests/run/support/include_str/data.txt"),
                              {t.name for t in available if t.package == "flux-cli"})
 
+    def test_embedded_sources_select_the_tests_that_include_them(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            tests = root / "crates" / "flux-cli" / "tests"
+            tests.mkdir(parents=True)
+            (tests / "run.rs").write_text('include_str!("../../flux-syntax/src/rng.rs")')
+            (tests / "shared.rs").write_text('#[path = "../../flux-syntax/tests/cases.rs"]\nmod cases;')
+            (tests / "other.rs").write_text('include_str!("../../flux-syntax/src/tree.rs")')
+            available = [runner.Target("fixture", name, "test", str(tests / f"{name}.rs"))
+                         for name in ("run", "shared", "other")]
+
+            member = {"name": "flux-syntax", "id": "flux-syntax", "dependencies": [],
+                      "manifest_path": str(root / "crates" / "flux-syntax" / "Cargo.toml")}
+
+            def selected(path):
+                with patch.object(runner, "ROOT", root):
+                    return {t.name for t in runner.affected(
+                        {"workspace_members": ["flux-syntax"], "packages": [member]}, [path], available)}
+
+            self.assertEqual(selected("crates/flux-syntax/src/rng.rs"), {"run"})
+            self.assertEqual(selected("crates/flux-syntax/tests/cases.rs"), {"shared"})
+            self.assertEqual(selected("crates/flux-syntax/src/lexer.rs"), set())
+
     def test_no_changes_selects_nothing(self):
         self.assertEqual(self.affected(), set())
 
@@ -332,6 +355,19 @@ class Planning(unittest.TestCase):
             self.assertEqual(runner.run_target(target, executable, args, directory, False)["exit_code"], 1)
             args.case = "existing"
             self.assertEqual(runner.run_target(target, executable, args, directory, False)["exit_code"], 0)
+
+    def test_filter_keeps_matching_targets_and_fails_without_any(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            executables = {}
+            for name, listed in (("empty", []), ("full", ["fixtures"])):
+                (directory / name).mkdir()
+                target = runner.Target("fixture", name, "test", str(directory / "tests" / f"{name}.rs"))
+                executables[target] = self.fake_libtest(directory / name, listed)
+            empty, full = executables
+            self.assertEqual(runner.matching([empty, full], executables, "fixtures", 2), [full])
+            with self.assertRaisesRegex(RuntimeError, "'renamed' selected no test functions"):
+                runner.matching([empty], executables, "renamed", 2)
 
     def test_smoke_filter_may_select_any_nonzero_number_of_tests(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -30,6 +30,9 @@ fn main() {
     println!("{d} {}", d.capacity());
     let e = format!("literal");
     println!("{e} {}", e.capacity());
+    let named = format!("{x} {y:?} {0 }{:.}", 1.5, x=n, y=-1);
+    println!("{named}");
+    assert!(n == 7, "{x}", x=n);
     let mut out = String::new();
     write!(out, "{}-{}", 1, n).unwrap();
     writeln!(out, "!").unwrap();

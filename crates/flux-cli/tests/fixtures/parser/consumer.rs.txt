@@ -124,7 +124,7 @@ fn source(hash: &mut u64, text: &str, edition: Edition, parents: &mut usize, tra
             parsed.errors
         );
     }
-    lexed.errors().len() + output(hash, &input, parsed, parents)
+    lexed.errors().len() + parsed.misplaced_docs.len() + output(hash, &input, parsed, parents)
 }
 
 fn main() {

@@ -36,6 +36,7 @@ const WRONG_TUPLE: (i32, bool)
 const WRONG_STRUCT: S
 const NARROW: u8
 const MISMATCH: bool
+const METHOD_PATH: i32
 error 451..460: cannot call non-const function `double` in constants
 error 533..542: cannot call non-const function `double` in constants
 error 566..575: cannot call non-const function `double` in constants
@@ -63,3 +64,4 @@ error 1284..1285: mismatched types: expected `bool`, found `{integer}`
 error 1312..1313: mismatched types: expected `S`, found `{integer}`
 error 1334..1335: mismatched types: expected `u8`, found `i32`
 error 1374..1375: mismatched types: expected `bool`, found `{integer}`
+error 1678..1697: cannot call non-const method `S::get` in constants

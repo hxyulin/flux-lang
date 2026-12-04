@@ -38,3 +38,16 @@ fn function_item() {
 }
 
 fn main() {}
+
+fn pair<T: Default>() -> (T, T) {
+    (T::default(), T::default())
+}
+
+fn second(p: &(u8, u64)) -> u64 {
+    p.1
+}
+
+// Two types of one shape do not match when their parts cannot.
+fn unresolved_pointee() {
+    second(&&pair());
+}

@@ -10,7 +10,7 @@ fn generated() -> i32 {
     11
 }
 
-fn value() -> i32 {
+fn value() -> i32 /* items */ {
     7
 }
 
@@ -32,11 +32,11 @@ fn endian() -> i32 {
     1
 }
 
-fn target() -> bool {
+fn target() -> bool /* items */ {
     true
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     {
         _print(Arguments::new_v1((&["", " ", " ", " ", " ", " ", " ", " ", " ", "\n"]), (&match ((&value()), (&generated()), (&S::value()), (&VALUE), (&<S as Configured>::method()), (&<S as Configured>::VALUE), (&local()), (&width()), (&endian())) {
             args@0 => [Argument::new_display(args@0.0), Argument::new_display(args@0.1), Argument::new_display(args@0.2), Argument::new_display(args@0.3), Argument::new_display(args@0.4), Argument::new_display(args@0.5), Argument::new_display(args@0.6), Argument::new_display(args@0.7), Argument::new_display(args@0.8)],

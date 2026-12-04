@@ -47,4 +47,27 @@ fn h(_: &dyn H) {}
 fn i(_: &dyn I) {}
 fn j(_: &dyn J<X = u8>) {}
 
+// `Self` in a trait's own bounds, in an associated type's, and as the
+// parameter of a projection.
+trait Of<T: ?Sized> {}
+
+trait K
+where
+    u8: Of<Self>,
+{
+    fn m(&self) {}
+}
+
+trait L {
+    type X: Of<Self>;
+}
+
+trait M {
+    fn m(&self, x: &<Box<Self> as std::ops::Deref>::Target);
+}
+
+fn k(_: &dyn K) {}
+fn l(_: &dyn L<X = u8>) {}
+fn m(_: &dyn M) {}
+
 fn main() {}

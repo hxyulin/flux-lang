@@ -25,13 +25,16 @@ impl Decode for Uses {
     }
 }
 
+// A record contains itself only through a `Box` or a list, which the nesting
+// limit counts. Counting the record too would leave fewer generic levels than
+// the checker accepts.
 macro_rules! record {
     ($ty:ty { $($field:ident),* $(,)? }) => {
         impl Encode for $ty {
-            fn encode(&self,e:&mut Encoder)->Result<(),Error>{e.nested(|e|{$(self.$field.encode(e)?;)*Ok(())})}
+            fn encode(&self,e:&mut Encoder)->Result<(),Error>{$(self.$field.encode(e)?;)*Ok(())}
         }
         impl Decode for $ty {
-            fn decode(d:&mut Decoder<'_>)->Result<Self,Error>{d.nested(|d|Ok(Self{$($field:Decode::decode(d)?,)*}))}
+            fn decode(d:&mut Decoder<'_>)->Result<Self,Error>{Ok(Self{$($field:Decode::decode(d)?,)*})}
         }
     };
 }

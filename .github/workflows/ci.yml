@@ -9,24 +9,33 @@ permissions:
   contents: read
 
 jobs:
-  rust:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@just
       # rust-toolchain.toml selects stable with rustfmt and clippy.
-      - run: just check
+      - run: just lint
 
-  # Compiles and runs tests/run with rustc and flux and compares them.
-  # Executables link only on arm64 macOS so far.
-  programs:
-    runs-on: macos-latest
+  # Most programs compiled with flux run on arm64 macOS only, so Linux
+  # covers a smaller part of the suite.
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: python3 scripts/test.py fast
-      - run: python3 scripts/test.py --package flux-cli --target run
+      # A fresh runner has no earlier durations to derive deadlines from.
+      - run: python3 scripts/test.py all --timeout 3600
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: test-logs-${{ matrix.os }}
+          path: out/test-runs/**/*.log
 
   miri:
     runs-on: ubuntu-latest

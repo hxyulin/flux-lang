@@ -1,0 +1,56 @@
+enum Either<T> { Left(T) = 0, Right { value: T } = 1, Neither = 2 }
+
+fn pattern_generics(e@0: Either<i32>) -> i32 {
+    match e@0 {
+        Either::Left[Self<i32>](x@1) => x@1,
+        Either::Right::<i32> { value: value@2 } => value@2,
+        Either::Neither::<i32> => 0,
+    }
+}
+
+fn nested_alternatives(v@0: (i32, Option<i32>)) -> i32 {
+    match v@0 {
+        ((1 | 2), Option::Some((3 | 4))) | (5, _) => 1,
+        _ => 0,
+    }
+}
+
+fn blocks() -> i32 {
+    let a@0 = const {
+        (1 + 2)
+    };
+    let b@1 = /* items */ {
+        C
+    };
+    (a@0 + b@1)
+}
+
+fn captures(/* captured */ __async_argument_0@2: i32, /* captured */ __async_argument_1@4: (i32, i32)) -> <opaque 0> __coroutine_new(async move || {
+    let __async_argument_0@3 = __async_argument_0@2;
+    let a@0 = __async_argument_0@3;
+    let __async_argument_1@5 = __async_argument_1@4;
+    let (b@1, _) = __async_argument_1@5;
+    {
+        (a@0 + b@1)
+    }
+})
+
+fn closures() -> () {
+    let _ = |/* captured */ __async_argument_0@1: i32| __coroutine_new(async /* closure */ || {
+        let __async_argument_0@2 = __async_argument_0@1;
+        let x@0 = __async_argument_0@2;
+        x@0
+    });
+    let _ = move |/* captured */ __async_argument_0@4: i32| __coroutine_new(async /* move closure */ move || {
+        let __async_argument_0@5 = __async_argument_0@4;
+        let x@3 = __async_argument_0@5;
+        x@3
+    });
+}
+
+fn assembly(x@0: u64) -> () {
+    /* items */ unsafe {
+        asm!("nop // {0}", InputReg x@0, nomem, nostack);
+    }
+}
+

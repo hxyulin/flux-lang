@@ -4,7 +4,7 @@
 //! constructor, and at those that may be for any type.
 
 use flux_hir::{FunctionId, ImplId, ItemTree, StructId, TraitId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{FloatTy, IntTy, Mutability, Signatures, Ty, TyKind};
 
@@ -65,6 +65,8 @@ pub struct ImplIndex {
     /// Each trait's [`ItemTree::trait_impls`] entry, for callers without
     /// the items.
     impls: FxHashMap<TraitId, Vec<ImplId>>,
+    /// The parameters of those blocks bounded `?Sized`.
+    maybe_unsized: FxHashSet<(ImplId, u32)>,
 }
 
 impl ImplIndex {
@@ -91,6 +93,10 @@ impl ImplIndex {
                     None => self.blanket.entry(t).or_default(),
                 };
                 list.push((start + offset) as u32);
+                let params = items.impls[imp].generics.params.iter().zip(0..);
+                let unsized_params = params.filter(|(param, _)| param.maybe_unsized);
+                self.maybe_unsized
+                    .extend(unsized_params.map(|(_, index)| (imp, index)));
             }
             indexed.extend_from_slice(&impls[start..]);
         }
@@ -135,6 +141,11 @@ impl ImplIndex {
     /// outermost constructors tell, in source order.
     pub fn impls_for<'s>(&'s self, items: &'s ItemTree, t: TraitId, ty: Ty) -> ImplsFor<'s> {
         self.impls_with_head(items, t, head(ty))
+    }
+
+    /// Whether parameter `index` of `imp`, a trait's block, is `?Sized`.
+    pub fn maybe_unsized(&self, imp: ImplId, index: u32) -> bool {
+        self.maybe_unsized.contains(&(imp, index))
     }
 
     /// Whether an impl names this ADT as its outermost self type.

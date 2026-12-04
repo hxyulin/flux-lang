@@ -199,13 +199,13 @@ fn variant_contracts_match_rustc() {
     let root = std::env::temp_dir().join(format!("flux-open-variants-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let dep = r#"
-pub enum E { #[non_exhaustive] Unit, #[non_exhaustive] Tuple(u8), #[non_exhaustive] Record{v:u8}, Other }
+pub enum E { #[non_exhaustive] Unit, #[non_exhaustive] Tuple(u8), #[non_exhaustive] Record{v:u8}, Open(u8), Other }
 pub enum Closed { #[non_exhaustive] R{x:bool}, Other }
 pub use E::{Unit as RenamedUnit, Tuple as RenamedTuple, Record as RenamedRecord};
 pub type Alias = E;
 pub fn make()->E { E::Record{v:7} }
 pub fn closed()->Closed { Closed::Other }
-pub fn local()->u8 { match E::Tuple(7) { E::Tuple(x)=>x,E::Unit=>0,E::Record{v}=>v,E::Other=>0 } }
+pub fn local()->u8 { match E::Tuple(7) { E::Tuple(x)=>x,E::Unit=>0,E::Record{v}=>v,E::Open(x)=>x,E::Other=>0 } }
 "#;
     fs::write(root.join("dep.rs"), dep).unwrap();
     let output = Command::new("rustc")
@@ -287,6 +287,34 @@ pub fn local()->u8 { match E::Tuple(7) { E::Tuple(x)=>x,E::Unit=>0,E::Record{v}=
         (
             "glob_record",
             "use dep::E::*;fn main(){match dep::make(){Record{v,..}=>{let _=v;},_=>{}}}",
+        ),
+        (
+            "projected_tuple_call",
+            "trait T{type X;}impl T for u8{type X=dep::E;}type P=<u8 as T>::X;fn main(){let _=P::Tuple(1);}",
+        ),
+        (
+            "projected_tuple_value",
+            "trait T{type X;}impl T for u8{type X=dep::E;}type P=<u8 as T>::X;fn main(){let _=[1].map(P::Tuple);}",
+        ),
+        (
+            "projected_unit_value",
+            "trait T{type X;}impl T for u8{type X=dep::E;}type P=<u8 as T>::X;fn main(){let _=P::Unit;}",
+        ),
+        (
+            "projected_unit_pattern",
+            "trait T{type X;}impl T for u8{type X=dep::E;}type P=<u8 as T>::X;fn main(){match dep::make(){P::Unit=>{},_=>{}}}",
+        ),
+        (
+            "projected_tuple_pattern",
+            "trait T{type X;}impl T for u8{type X=dep::E;}type P=<u8 as T>::X;fn main(){match dep::make(){P::Tuple(_)=>{},_=>{}}}",
+        ),
+        (
+            "projected_open_value",
+            "trait T{type X;}impl T for u8{type X=dep::E;}type P=<u8 as T>::X;fn main(){let _=[1].map(P::Open);let _=P::Open(1);}",
+        ),
+        (
+            "projected_unit_arguments",
+            "trait T{type X;}impl T for u8{type X=dep::E;}type P=<u8 as T>::X;fn main(){let _=P::Other::<u8>;}",
         ),
     ] {
         fs::write(root.join("main.rs"), source).unwrap();

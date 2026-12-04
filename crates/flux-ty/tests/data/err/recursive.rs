@@ -11,4 +11,11 @@ struct Ok {
 
 struct Wrapper(i32);
 
-fn main() {}
+enum Chain {
+    Link(i32, Chain),
+    End,
+}
+
+fn main() {
+    let chain = Chain::Link(1, Chain::Link(2, Chain::End));
+}

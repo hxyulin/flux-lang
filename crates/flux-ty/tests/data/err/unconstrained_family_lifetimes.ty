@@ -1,0 +1,2 @@
+error 155..157: the lifetime parameter `'a` is not constrained by the impl trait, self type, or predicates
+error 212..214: the lifetime parameter `'a` is not constrained by the impl trait, self type, or predicates

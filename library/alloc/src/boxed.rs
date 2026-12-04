@@ -520,10 +520,8 @@ impl<T> Box<[T]> {
 
     /// Allocates space for `len` elements and fills it with zero bytes.
     pub fn new_zeroed_slice(len: usize) -> Box<[MaybeUninit<T>]> {
-        let mut boxed = Self::new_uninit_slice(len);
-        // SAFETY: the slice owns storage for len elements of MaybeUninit<T>.
-        unsafe { boxed.as_mut_ptr().write_bytes(0, len) };
-        boxed
+        // SAFETY: any bytes are a valid MaybeUninit<T>.
+        unsafe { crate::vec::Vec::zeroed(len) }.into_boxed_slice()
     }
 }
 

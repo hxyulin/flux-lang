@@ -230,6 +230,14 @@ struct Univariant {
     uninhabited: bool,
 }
 
+/// The size from which a type is too big for the target, which rustc
+/// refuses (its `obj_size_bound`). Larger sizes are not told apart.
+pub const TOO_BIG: u64 = 1 << 61;
+
+pub(crate) fn too_big(ty: Ty) -> String {
+    format!("values of the type `{ty}` are too big for the target architecture")
+}
+
 fn align_to(value: u64, align: u64) -> u64 {
     value.next_multiple_of(align.max(1))
 }
@@ -436,10 +444,12 @@ impl<'a> Layouts<'a> {
             TyKind::Array(elem, len) => {
                 let elem = self.of(elem);
                 let count = len.as_usize().unwrap_or(0);
+                let size = elem.size.saturating_mul(count).min(TOO_BIG);
+                let sized = count != 0 && size < TOO_BIG;
                 Layout {
-                    size: elem.size * count,
+                    size,
                     align: elem.align,
-                    niche: if count == 0 { None } else { elem.niche },
+                    niche: elem.niche.filter(|_| sized),
                     uninhabited: count != 0 && elem.uninhabited,
                     exact: elem.exact,
                     shape: Shape::Array {
@@ -994,6 +1004,15 @@ fn univariant_biased(
     bias: Bias,
     min_align: u64,
 ) -> Univariant {
+    if fields.iter().map(|f| u128::from(f.size)).sum::<u128>() >= u128::from(TOO_BIG) {
+        return Univariant {
+            offsets: vec![0; fields.len()],
+            size: TOO_BIG,
+            align: fields.iter().map(|f| f.align).fold(min_align, u64::max),
+            niche: None,
+            uninhabited: fields.iter().any(|f| f.uninhabited),
+        };
+    }
     let mut order: Vec<usize> = (0..fields.len()).collect();
     // A tuple's last element stays last.
     let end = if kind == Kind::MaybeUnsized {

@@ -771,10 +771,36 @@ impl<'a, T> Iterator for Iter<'a, T> {
         let len = self.first.len() + self.second.len();
         (len, Some(len))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let first = self.first.len();
+        if n < first {
+            return self.first.nth(n);
+        }
+        self.first = Default::default();
+        self.second.nth(n - first)
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
     fn next_back(&mut self) -> Option<&'a T> {
         self.second.next_back().or_else(|| self.first.next_back())
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let second = self.second.len();
+        if n < second {
+            return self.second.nth_back(n);
+        }
+        self.second = Default::default();
+        self.first.nth_back(n - second)
     }
 }
 impl<T> ExactSizeIterator for Iter<'_, T> {
@@ -804,10 +830,36 @@ impl<'a, T> Iterator for IterMut<'a, T> {
         let len = self.first.len() + self.second.len();
         (len, Some(len))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let first = self.first.len();
+        if n < first {
+            return self.first.nth(n);
+        }
+        self.first = Default::default();
+        self.second.nth(n - first)
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
     fn next_back(&mut self) -> Option<&'a mut T> {
         self.second.next_back().or_else(|| self.first.next_back())
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let second = self.second.len();
+        if n < second {
+            return self.second.nth_back(n);
+        }
+        self.second = Default::default();
+        self.first.nth_back(n - second)
     }
 }
 impl<T> ExactSizeIterator for IterMut<'_, T> {
@@ -847,9 +899,27 @@ impl<T> Iterator for IntoIter<T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.deque.len, Some(self.deque.len))
     }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
+
+    fn nth(&mut self, n: usize) -> Option<T> {
+        self.deque.drain(..core::cmp::min(n, self.deque.len));
+        self.deque.pop_front()
+    }
 }
 impl<T> DoubleEndedIterator for IntoIter<T> {
     fn next_back(&mut self) -> Option<T> {
+        self.deque.pop_back()
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<T> {
+        self.deque.truncate(self.deque.len.saturating_sub(n));
         self.deque.pop_back()
     }
 }
@@ -928,24 +998,37 @@ impl<T> ExactSizeIterator for Drain<'_, T> {}
 impl<T> FusedIterator for Drain<'_, T> {}
 
 impl<T> Drain<'_, T> {
-    fn restore_tail(&mut self) {
-        let start = self.deque.len;
-        for offset in 0..self.tail_len {
-            let from = self.deque.index(self.tail_start + offset);
-            let to = self.deque.index(start + offset);
-            // SAFETY: forward movement copies the initialized tail into the
-            // removed gap. Logical ring indices are distinct below capacity,
-            // and each source is read before a later move can overwrite it.
-            unsafe {
-                let value = ptr::read(self.deque.buf.ptr().add(from));
-                ptr::write(self.deque.buf.ptr().add(to), value);
+    /// Closes the gap the drained range leaves by moving the shorter of the
+    /// parts before and after it.
+    fn close_gap(&mut self) {
+        let head_len = self.deque.len;
+        let drained = self.tail_start - head_len;
+        if head_len < self.tail_len {
+            for offset in (0..head_len).rev() {
+                self.move_element(offset, offset + drained);
+            }
+            self.deque.head = self.deque.index(drained);
+        } else {
+            for offset in 0..self.tail_len {
+                self.move_element(self.tail_start + offset, head_len + offset);
+            }
+            if head_len == 0 {
+                self.deque.head = 0;
             }
         }
-        self.deque.len = start + self.tail_len;
+        self.deque.len = head_len + self.tail_len;
+    }
+
+    fn move_element(&mut self, from: usize, to: usize) {
+        let (from, to) = (self.deque.index(from), self.deque.index(to));
+        // SAFETY: both logical indices are below the original length. The
+        // callers move towards the gap, each element into a slot that was
+        // drained or already moved from.
+        unsafe { ptr::copy(self.deque.buf.ptr().add(from), self.deque.buf.ptr().add(to), 1) };
     }
 }
 
-// Finish dropping the detached range and restore the tail even if an element's
+// Finish dropping the detached range and close the gap even if an element's
 // destructor unwinds. A second destructor panic during unwinding aborts as usual.
 struct DrainGuard<'a, 'b, T>(&'a mut Drain<'b, T>);
 impl<T> Drop for DrainGuard<'_, '_, T> {
@@ -953,7 +1036,7 @@ impl<T> Drop for DrainGuard<'_, '_, T> {
         while let Some(value) = self.0.next() {
             drop(value);
         }
-        self.0.restore_tail();
+        self.0.close_gap();
     }
 }
 impl<T> Drop for Drain<'_, T> {

@@ -36,7 +36,10 @@ impl<'a> Surface<'a> {
                     }
                 };
                 if vis == Visibility::Public {
-                    inherent.entry(target).or_default().push((name, declaration));
+                    inherent
+                        .entry(target)
+                        .or_default()
+                        .push((name, declaration));
                 }
             }
         }
@@ -113,7 +116,10 @@ impl<'a> Surface<'a> {
             }
             Def::Macro(id) => match &self.items.macros[id].kind {
                 MacroKind::Builtin(
-                    Builtin::Derive | Builtin::DeriveTrait(_) | Builtin::Test | Builtin::GlobalAllocator,
+                    Builtin::Derive
+                    | Builtin::DeriveTrait(_)
+                    | Builtin::Test
+                    | Builtin::GlobalAllocator,
                 )
                 | MacroKind::ProcMacro(_) => "proc_macro",
                 _ => "macro",

@@ -42,6 +42,7 @@ mod bitset;
 pub mod borrowck;
 mod build;
 mod coroutine;
+pub mod drop_parameters;
 pub mod drops;
 pub mod eval;
 pub mod flib;
@@ -56,6 +57,7 @@ pub mod lint;
 pub mod mono;
 mod pretty;
 mod projection;
+mod switches;
 mod transmute;
 pub use projection::Projection;
 pub mod validate;
@@ -144,7 +146,8 @@ pub struct Body {
     /// Its arithmetic is checked for overflow during constant evaluation
     /// when its caller's is (`#[rustc_inherit_overflow_checks]`). Other
     /// functions' wrap, as flux compiles them with overflow checks off;
-    /// constants' are always checked.
+    /// constants' are always checked, and so are inline constants' with
+    /// this, which those of promoted borrows do not have.
     pub inherits_overflow_checks: bool,
     /// The drops reached by normal control flow that may find a value, with where it was made
     /// and the type of the place dropped, before [`drops`] split or
@@ -1088,15 +1091,24 @@ pub struct FileMir {
 impl FileMir {
     /// Templates borrowed from a separately compiled built-in suite.
     pub fn shared_builtin_mir(&self) -> Option<&FileMir> {
-        self.deferred_functions.builtin_prefix.as_deref()
+        Some(&self.deferred_functions.builtin_prefix.as_ref()?.suite)
+    }
+
+    /// The borrowed suite's functions, if it decodes them on first use.
+    pub(crate) fn shared_staged_functions(&self) -> Option<&flib::StagedFunctions> {
+        self.shared_builtin_mir()?.staged_functions()
+    }
+
+    /// The functions of a built-in suite that decodes them on first use.
+    pub fn staged_functions(&self) -> Option<&flib::StagedFunctions> {
+        self.deferred_functions.staged.as_ref()
     }
 
     pub fn has_function_body(&self, id: FunctionId) -> bool {
         self.bodies.contains(id)
             || self.deferred_functions.contains(id)
-            || self
-                .shared_builtin_mir()
-                .is_some_and(|suite| suite.bodies.contains(id))
+            || (self.deferred_functions.builtin_prefix.as_ref())
+                .is_some_and(|prefix| prefix.provides(id))
     }
 
     pub fn function_body(
@@ -1105,20 +1117,49 @@ impl FileMir {
         sigs: &flux_ty::Signatures,
         id: FunctionId,
     ) -> Result<Option<&Body>, flux_hir::flib::Error> {
-        if let Some(body) = self
-            .bodies
-            .get(id)
-            .or_else(|| self.shared_builtin_mir()?.bodies.get(id))
-        {
+        if let Some(body) = self.bodies.get(id) {
+            return Ok(Some(body));
+        }
+        if let Some(body) = self.shared_function_body(id)? {
             return Ok(Some(body));
         }
         self.deferred_functions.get(self, items, sigs, id)
+    }
+
+    fn shared_function_body(&self, id: FunctionId) -> Result<Option<&Body>, flux_hir::flib::Error> {
+        match &self.deferred_functions.builtin_prefix {
+            Some(prefix) => prefix.body(id),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether this file itself has `id`'s body, rather than a dependency.
+    pub(crate) fn has_own_body(&self, id: FunctionId) -> bool {
+        self.bodies.contains(id)
+            || self
+                .staged_functions()
+                .is_some_and(|staged| staged.contains(id))
+    }
+
+    pub(crate) fn own_body(&self, id: FunctionId) -> Result<Option<&Body>, flux_hir::flib::Error> {
+        match (self.bodies.get(id), self.staged_functions()) {
+            (None, Some(staged)) => staged.body(id),
+            (body, _) => Ok(body),
+        }
+    }
+
+    pub fn closure_body(&self, id: ClosureId, kind: ClosureKind) -> Option<&Body> {
+        let key = (id, kind);
+        self.closures
+            .get(&key)
+            .or_else(|| self.shared_builtin_mir()?.closures.get(&key))
     }
 
     pub fn deferred_error(&self) -> Option<&flux_hir::flib::Error> {
         self.deferred_functions
             .error()
             .or_else(|| self.const_values.deferred.error())
+            .or_else(|| self.shared_staged_functions()?.error())
     }
 
     /// Every body in a textual form like rustc's `-Zdump-mir`. Used by
@@ -1138,7 +1179,7 @@ impl FileMir {
         if let Some(body) = self
             .bodies
             .get(instance.function)
-            .or_else(|| self.shared_builtin_mir()?.bodies.get(instance.function))
+            .or_else(|| self.shared_function_body(instance.function).ok()?)
             .or_else(|| self.deferred_functions.cached(instance.function))
         {
             return Some((body, instance.args));
@@ -1148,11 +1189,7 @@ impl FileMir {
             _ => return None,
         };
         let mode = fn_method_kind(items, instance.function)?;
-        let key = (id, mode);
-        let body = self
-            .closures
-            .get(&key)
-            .or_else(|| self.shared_builtin_mir()?.closures.get(&key))?;
+        let body = self.closure_body(id, mode)?;
         Some((body, flux_ty::ClosureArgs::split(args).parent))
     }
 
@@ -1161,8 +1198,7 @@ impl FileMir {
         items: &flux_hir::ItemTree,
         instance: flux_ty::Instance,
     ) -> bool {
-        self.deferred_functions.contains(instance.function)
-            || self.instance_body(items, instance).is_some()
+        self.has_function_body(instance.function) || self.instance_body(items, instance).is_some()
     }
 }
 

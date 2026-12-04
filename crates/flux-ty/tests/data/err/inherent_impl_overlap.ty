@@ -1,0 +1,13 @@
+struct S<T> { 0: T }
+fn projected(&S<(T, <T as Iterator>::Item)>) -> u8
+    self@0: &S<(T, <T as Iterator>::Item)>
+fn projected(&S<(IntoIter<u8>, u8)>) -> u8
+    self@0: &S<(IntoIter<u8>, u8)>
+fn get(&Self) -> A
+fn object(&S<Box<dyn Tr<T>>>) -> u8
+    self@0: &S<Box<dyn Tr<T>>>
+fn object(&S<Box<dyn Tr<u32>>>) -> u8
+    self@0: &S<Box<dyn Tr<u32>>>
+fn main() -> ()
+error 180..205: duplicate definitions with name `projected`
+error 390..412: duplicate definitions with name `object`

@@ -123,6 +123,39 @@ fn many_regions() {
     assert_scales("regions in a body", 300, make, build);
 }
 
+/// Every entry converts a function to a pointer, which proves that its
+/// lifetimes are general enough. Each proof once copied the constraints of
+/// the whole body.
+#[test]
+fn function_pointer_table() {
+    let make = |n| {
+        let entries = "h0, h1, ".repeat(n / 2);
+        typed(format!(
+            "fn h0(x: &u8) -> &u8 {{ x }}\nfn h1(x: &u8) -> &u8 {{ x }}\n\
+             static TABLE: [fn(&u8) -> &u8; {n}] = [{entries}];\n\
+             fn main() {{ let _t = &TABLE; }}\n"
+        ))
+    };
+    assert_scales("function pointers in a table", 2000, make, build);
+}
+
+/// Calls that borrow temporaries, in a body with few destructors. The borrow
+/// check once kept the locals a destructor may use, one bit for every local
+/// of the body, for each block.
+#[test]
+fn borrowed_temporaries() {
+    let make = |n| {
+        let body = repeat(n, |i| format!("    show(&a, &[&{i}, &a]);"));
+        typed(format!(
+            "struct D(i32);\n\
+             impl Drop for D {{ fn drop(&mut self) {{}} }}\n\
+             fn show(_: &i32, _: &[&i32]) {{}}\n\
+             fn main() {{\n    let _d = D(0);\n    let a = 1;\n{body}}}\n"
+        ))
+    };
+    assert_scales("calls that borrow temporaries", 2000, make, build);
+}
+
 /// A `mut` reference carried through a body, reassigned from each new
 /// borrow: each loan's region is the rest of the body, as the reference's
 /// is, so finding where loans are in scope is quadratic, as in rustc's
@@ -212,12 +245,13 @@ fn shared_field_types_child() {
 
 /// Each `Map` adapter's `Iterator` impl needs its inner iterator's, and
 /// the borrow check's proofs of those bounds selected the inner impls
-/// again for every candidate: 61 s for 14 adapters in a release build.
+/// again for every candidate: 61 s for 14 adapters in a release build. A
+/// chain deeper than the selection limit reuses the answers it cut.
 #[test]
 fn nested_iterator_adapters() {
     bounded(
         "nested_iterator_adapters_child",
-        14,
+        40,
         std::time::Duration::from_secs(20),
     );
 }

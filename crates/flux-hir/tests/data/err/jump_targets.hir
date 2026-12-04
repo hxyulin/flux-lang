@@ -1,0 +1,80 @@
+enum E { A = {
+    break 3
+}, B = A + 1 }
+
+fn const_blocks() -> () {
+    let _: i32 = const {
+        break 5
+    };
+    loop#3 {
+        const {
+            break
+        };
+        const {
+            break
+        };
+        const {
+            continue
+        };
+        const {
+            loop#10 {
+                break#10
+            }
+        };
+    }
+}
+
+fn while_conditions(mut n@0: i32) -> () {
+    loop#0 {
+        loop#1 /* while */ if {
+            if (n@0 > 3) {
+                break
+            }
+            true
+        } {
+            (n@0 += 1);
+        } else {
+            break#1
+        }
+        loop#17 /* while */ if {
+            if (n@0 > 3) {
+                continue
+            }
+            true
+        } {
+            (n@0 += 1);
+        } else {
+            break#17
+        }
+        loop#33 /* while */ if {
+            if (n@0 > 3) {
+                break#33
+            }
+            true
+        } {
+            break#33
+        } else {
+            break#33
+        }
+        loop#47 /* while */ if {
+            loop#48 {
+                break#48
+            }
+            true
+        } {
+            continue#47
+        } else {
+            break#47
+        }
+    }
+}
+
+error 21..29: return statement outside of function body
+error 57..65: return statement outside of function body
+error 84..92: return statement outside of function body
+error 146..154: return statement outside of function body
+error 189..194: `break` outside of a loop
+error 220..222: use of undeclared label `'a`
+error 242..250: `continue` outside of a loop
+error 369..374: `break` or `continue` with no label in the condition of a `while` loop
+error 423..431: `break` or `continue` with no label in the condition of a `while` loop

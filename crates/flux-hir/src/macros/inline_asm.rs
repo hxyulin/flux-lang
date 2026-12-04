@@ -3,7 +3,7 @@ use flux_intern::Symbol;
 use flux_syntax::{SyntaxKind, T, TextRange, parser};
 
 use super::builtin::BuiltinCx;
-use super::tt::Tok;
+use super::tt::{Tok, parser_input};
 use crate::{AsmOptions, AsmRegister, AsmTemplatePiece};
 
 type Error = (TextRange, String);
@@ -19,20 +19,18 @@ pub(crate) struct AsmLayout {
 pub(crate) fn expand(cx: &BuiltinCx<'_>, naked: bool) -> Result<(Vec<Tok>, AsmLayout), Error> {
     let tokens = cx.toks;
     let range = cx.call;
-    let mut input = parser::Input::default();
-    for t in tokens {
-        input.push(t.kind, t.is_union_keyword());
-        if t.joint {
-            input.set_last_joint();
-        }
-    }
+    let input = parser_input(tokens);
     let mut at = 0;
     let mut text = String::new();
     let mut names = Vec::new();
     let mut expressions = Vec::new();
     let mut outputs = Vec::new();
     let mut registers = Vec::new();
-    let mut options = AsmOptions { naked, noreturn: naked, ..AsmOptions::default() };
+    let mut options = AsmOptions {
+        naked,
+        noreturn: naked,
+        ..AsmOptions::default()
+    };
     let mut seen_options = Vec::new();
     let mut raw = false;
     let mut att_syntax = false;
@@ -94,7 +92,10 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>, naked: bool) -> Result<(Vec<Tok>, AsmLa
                 }
                 seen_options.push(token.text);
                 if naked && !matches!(token.text.as_str(), "raw" | "att_syntax") {
-                    return Err((token.range(), "unsupported option for naked assembly".into()));
+                    return Err((
+                        token.range(),
+                        "unsupported option for naked assembly".into(),
+                    ));
                 }
                 match token.text.as_str() {
                     "raw" if naked => raw = true,
@@ -131,12 +132,16 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>, naked: bool) -> Result<(Vec<Tok>, AsmLa
                 ));
             }
             if naked && !matches!(kind, "const" | "sym") {
-                return Err((token.range(), "naked assembly only accepts const and sym operands".into()));
+                return Err((
+                    token.range(),
+                    "naked assembly only accepts const and sym operands".into(),
+                ));
             }
             if !matches!(
                 kind,
                 "inout" | "inlateout" | "in" | "out" | "lateout" | "const"
-            ) && !(naked && kind == "sym") {
+            ) && !(naked && kind == "sym")
+            {
                 return Err((
                     tokens[at].range(),
                     format!("assembly operand `{kind}` is not supported yet"),
@@ -147,64 +152,64 @@ pub(crate) fn expand(cx: &BuiltinCx<'_>, naked: bool) -> Result<(Vec<Tok>, AsmLa
                 "const" => AsmRegister::Const,
                 "sym" => AsmRegister::Sym,
                 _ => {
-                if tokens.get(at).is_none_or(|t| t.kind != T!['(']) {
-                    return Err((range, "expected `(`".into()));
-                }
-                at += 1;
-                let register = if tokens
-                    .get(at)
-                    .is_some_and(|token| token.kind == SyntaxKind::STRING)
-                {
-                    let name = crate::literal::unescape_str(tokens[at].text.as_str())
-                        .map_err(|message| (range, message))?;
-                    let name = fixed_register(&name).ok_or((
-                        range,
-                        "explicit assembly register is not supported on this target yet".into(),
-                    ))?;
-                    if registers.iter().any(|register: &AsmRegister| {
-                        register.fixed() == Some(name)
-                            && !matches!(
-                                (register, kind),
-                                (AsmRegister::InputFixed(_), "lateout")
-                                    | (AsmRegister::LateOutputFixed(_), "in")
-                            )
-                    }) {
-                        return Err((range, "overlapping explicit registers".into()));
+                    if tokens.get(at).is_none_or(|t| t.kind != T!['(']) {
+                        return Err((range, "expected `(`".into()));
                     }
-                    AsmRegister::Fixed(name)
-                } else {
-                    match tokens.get(at).map(|t| t.text.as_str()) {
-                        Some("reg") => AsmRegister::Reg,
-                        Some("vreg") => AsmRegister::Vreg,
-                        Some("reg_byte") => AsmRegister::RegByte,
-                        Some("xmm_reg") => AsmRegister::XmmReg,
-                        _ => {
-                            return Err((
-                                range,
-                                "assembly register class is not supported yet".into(),
-                            ));
+                    at += 1;
+                    let register = if tokens
+                        .get(at)
+                        .is_some_and(|token| token.kind == SyntaxKind::STRING)
+                    {
+                        let name = crate::literal::unescape_str(tokens[at].text.as_str())
+                            .map_err(|message| (range, message))?;
+                        let name = fixed_register(&name).ok_or((
+                            range,
+                            "explicit assembly register is not supported on this target yet".into(),
+                        ))?;
+                        if registers.iter().any(|register: &AsmRegister| {
+                            register.fixed() == Some(name)
+                                && !matches!(
+                                    (register, kind),
+                                    (AsmRegister::InputFixed(_), "lateout")
+                                        | (AsmRegister::LateOutputFixed(_), "in")
+                                )
+                        }) {
+                            return Err((range, "overlapping explicit registers".into()));
                         }
+                        AsmRegister::Fixed(name)
+                    } else {
+                        match tokens.get(at).map(|t| t.text.as_str()) {
+                            Some("reg") => AsmRegister::Reg,
+                            Some("vreg") => AsmRegister::Vreg,
+                            Some("reg_byte") => AsmRegister::RegByte,
+                            Some("xmm_reg") => AsmRegister::XmmReg,
+                            _ => {
+                                return Err((
+                                    range,
+                                    "assembly register class is not supported yet".into(),
+                                ));
+                            }
+                        }
+                    };
+                    at += 1;
+                    if tokens.get(at).is_none_or(|t| t.kind != T![')']) {
+                        return Err((range, "expected `)`".into()));
                     }
-                };
-                at += 1;
-                if tokens.get(at).is_none_or(|t| t.kind != T![')']) {
-                    return Err((range, "expected `)`".into()));
-                }
-                at += 1;
-                match (kind, register) {
-                    ("in", AsmRegister::Fixed(name)) => AsmRegister::InputFixed(name),
-                    ("out", AsmRegister::Fixed(name)) => AsmRegister::OutputFixed(name),
-                    ("lateout", AsmRegister::Fixed(name)) => AsmRegister::LateOutputFixed(name),
-                    ("in", AsmRegister::RegByte) => AsmRegister::InputRegByte,
-                    ("out" | "lateout", AsmRegister::RegByte) => AsmRegister::OutputRegByte,
-                    ("in", AsmRegister::XmmReg) => AsmRegister::InputXmmReg,
-                    ("out" | "lateout", AsmRegister::XmmReg) => AsmRegister::OutputXmmReg,
-                    ("in", AsmRegister::Reg) => AsmRegister::InputReg,
-                    ("in", AsmRegister::Vreg) => AsmRegister::InputVreg,
-                    ("out" | "lateout", AsmRegister::Reg) => AsmRegister::OutputReg,
-                    ("out" | "lateout", AsmRegister::Vreg) => AsmRegister::OutputVreg,
-                    _ => register,
-                }
+                    at += 1;
+                    match (kind, register) {
+                        ("in", AsmRegister::Fixed(name)) => AsmRegister::InputFixed(name),
+                        ("out", AsmRegister::Fixed(name)) => AsmRegister::OutputFixed(name),
+                        ("lateout", AsmRegister::Fixed(name)) => AsmRegister::LateOutputFixed(name),
+                        ("in", AsmRegister::RegByte) => AsmRegister::InputRegByte,
+                        ("out" | "lateout", AsmRegister::RegByte) => AsmRegister::OutputRegByte,
+                        ("in", AsmRegister::XmmReg) => AsmRegister::InputXmmReg,
+                        ("out" | "lateout", AsmRegister::XmmReg) => AsmRegister::OutputXmmReg,
+                        ("in", AsmRegister::Reg) => AsmRegister::InputReg,
+                        ("in", AsmRegister::Vreg) => AsmRegister::InputVreg,
+                        ("out" | "lateout", AsmRegister::Reg) => AsmRegister::OutputReg,
+                        ("out" | "lateout", AsmRegister::Vreg) => AsmRegister::OutputVreg,
+                        _ => register,
+                    }
                 }
             };
             let n = parser::fragment_len(&input, at, parser::Fragment::Expr)
@@ -427,7 +432,10 @@ fn template(
             return Err((range, "invalid assembly operand reference".into()));
         }
         if modifier.is_some() && matches!(registers[index], AsmRegister::Const | AsmRegister::Sym) {
-            return Err((range, "modifiers are not allowed on const or sym assembly operands".into()));
+            return Err((
+                range,
+                "modifiers are not allowed on const or sym assembly operands".into(),
+            ));
         }
         used[index] = true;
         pieces.push(AsmTemplatePiece::Operand {

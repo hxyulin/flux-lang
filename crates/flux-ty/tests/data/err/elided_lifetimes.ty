@@ -1,0 +1,30 @@
+struct Foo<'a> { 0: &u8 }
+struct S { 0: u8 }
+fn get(&Foo) -> u8
+    self@0: &Foo
+fn pointer<'a>(fn(&u8, &u8) -> &u8, &u8) -> u8
+    g@0: fn(&u8, &u8) -> &u8
+    x@1: &u8
+fn twice(&&S) -> &u8
+    self@0: &&S
+fn two<'a>(&u8, &u8) -> &u8
+    x@0: &u8
+    y@1: &u8
+fn one(Foo, &&u8) -> &u8
+    x@0: Foo
+    y@1: &&u8
+fn get(&Self) -> &u8
+fn either(&u8, &u8) -> &u8
+error 151..154: implicit elided lifetime not allowed here
+error 226..229: implicit elided lifetime not allowed here
+error 241..244: implicit elided lifetime not allowed here
+error 427..428: missing lifetime specifier
+error 427..428: missing lifetime specifier
+error 606..607: missing lifetime specifier
+help: this function's return type contains a borrowed value, but the signature does not say which one of `self`'s 2 lifetimes it is borrowed from
+error 674..675: missing lifetime specifier
+help: this function's return type contains a borrowed value, but the signature does not say whether it is borrowed from `x` or `y`
+error 723..724: missing lifetime specifier
+help: this function's return type contains a borrowed value, but the signature does not say whether it is borrowed from `x` or one of `y`'s 2 lifetimes
+error 900..901: missing lifetime specifier
+help: this function's return type contains a borrowed value, but the signature does not say whether it is borrowed from `x` or `y`

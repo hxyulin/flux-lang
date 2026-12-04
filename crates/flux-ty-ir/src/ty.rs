@@ -723,6 +723,10 @@ struct CachePadded<T>(T);
 /// and 4096 × 24 bytes, 160 KiB per thread.
 const CACHE_SLOTS: usize = 4096;
 
+/// How many nodes with parameters a type may have to be substituted
+/// without a table of the nodes done.
+const SUBSTITUTION_NODES: u32 = 64;
+
 // Borrow checking repeatedly substitutes the same small generic argument lists.
 // Keep arguments inline and bound the storage independently of the input size.
 const SUBSTITUTION_ARGS: usize = 4;
@@ -1119,22 +1123,27 @@ impl Ty {
     }
 
     fn subst_compound(self, args: &[Ty]) -> Ty {
-        // Common signatures such as `&T` and `Pair<T, U>` need no graph
-        // traversal or heap scratch when only their direct children vary.
-        if self
-            .children()
-            .all(|t| !t.has_params() || matches!(t.kind(), TyKind::Param(_)))
-        {
-            return self.subst_node(args, |t| match t.kind() {
-                TyKind::Param(p) => args.get(p.index as usize).copied().unwrap_or(Ty::ERROR),
-                _ => t,
-            });
+        // Most types have few nodes: walk them without heap scratch.
+        let nodes = Cell::new(SUBSTITUTION_NODES);
+        let result = self.subst_small(args, &nodes);
+        if nodes.get() != 0 {
+            return result;
         }
         // A type is an interned DAG, not a tree. Process every distinct
         // parameter-containing node once, including shared function signatures
         // and generic arguments. The explicit postorder stack also avoids using
         // the call stack for deeply nested types.
         self.subst_cached(args, &mut FxHashMap::default())
+    }
+
+    /// Substitutes by recursion, taking one of `nodes` for each node with
+    /// parameters. The result has no meaning once there are none left.
+    fn subst_small(self, args: &[Ty], nodes: &Cell<u32>) -> Ty {
+        if !self.has_params() || nodes.get() == 0 {
+            return self;
+        }
+        nodes.set(nodes.get() - 1);
+        self.subst_node(args, |ty| ty.subst_small(args, nodes))
     }
 
     fn subst_cached(self, args: &[Ty], memo: &mut FxHashMap<Ty, Ty>) -> Ty {
@@ -1351,16 +1360,23 @@ impl TyKind {
             }
             _ => (&[], &[]),
         };
-        let captures = match self {
+        let (captures, projections) = match self {
             TyKind::FnPtr(sig) => sig.regions,
             TyKind::FnDef(def) => def.sig.regions,
             _ => None,
         }
-        .map_or(&[][..], |r| r.types);
-        inline
-            .into_iter()
-            .flatten()
-            .chain(first.iter().chain(second).chain(captures).copied())
+        .map_or((&[][..], &[][..]), |r| (r.types, r.projections));
+        let projected = projections
+            .iter()
+            .flat_map(|p| p.alias.args.iter().chain(p.alias.family_args));
+        inline.into_iter().flatten().chain(
+            first
+                .iter()
+                .chain(second)
+                .chain(captures)
+                .chain(projected)
+                .copied(),
+        )
     }
 }
 
@@ -1477,7 +1493,10 @@ pub fn adt_display_args(strukt: StructId, args: GenericArgs) -> GenericArgs {
     match args {
         [prefix @ .., allocator]
             if matches!(allocator.kind(), TyKind::Adt(global, [])
-                if flux_hir::has_default_global(strukt, global.strukt)) => prefix,
+                if flux_hir::has_default_global(strukt, global.strukt)) =>
+        {
+            prefix
+        }
         _ => args,
     }
 }
@@ -1511,7 +1530,11 @@ impl fmt::Display for Ty {
                         TyKind::Bool => return f.write_str("AtomicBool"),
                         TyKind::Int(integer) => {
                             let (prefix, rest) = integer.name().as_str().split_at(1);
-                            return write!(f, "Atomic{}{rest}", if prefix == "i" { "I" } else { "U" });
+                            return write!(
+                                f,
+                                "Atomic{}{rest}",
+                                if prefix == "i" { "I" } else { "U" }
+                            );
                         }
                         _ => {}
                     }
@@ -1568,7 +1591,7 @@ impl fmt::Display for Ty {
                 f.write_str("}")
             }
             TyKind::Closure(..) => f.write_str("{closure}"),
-            TyKind::Dynamic(d) => write_dyn(f, d),
+            TyKind::Dynamic(d) => f.write_str(&describe_dyn(d, &mut |ty| ty.to_string())),
             TyKind::Infer(_) => f.write_str("_"),
             TyKind::Value(value) => write!(f, "{value}"),
             TyKind::Error => f.write_str("{error}"),
@@ -1577,29 +1600,40 @@ impl fmt::Display for Ty {
 }
 
 /// `dyn Tr<A, Out = B>` as rustc writes it, and `dyn Fn(A) -> B` for
-/// the `Fn`-family traits.
-fn write_dyn(f: &mut fmt::Formatter<'_>, d: DynTy) -> fmt::Result {
+/// the `Fn`-family traits, with `describe` naming the types in it.
+pub fn describe_dyn(d: DynTy, describe: &mut dyn FnMut(Ty) -> String) -> String {
     let name = d.name.as_str();
-    if matches!(name, "Fn" | "FnMut" | "FnOnce")
+    // The traits with call syntax are the ones that give `Output`.
+    let output = d.assoc(Symbol::intern("Output"));
+    let mut text = if matches!(name, "Fn" | "FnMut" | "FnOnce")
+        && let Some(output) = output
         && let [params] = d.args
         && let TyKind::Tuple(params) = params.kind()
     {
-        let params: Vec<String> = params.iter().map(Ty::to_string).collect();
-        write!(f, "dyn {name}({})", params.join(", "))?;
-        if let Some(ret) = d.assoc(Symbol::intern("Output")).filter(|&r| r != Ty::UNIT) {
-            write!(f, " -> {ret}")?;
+        let params: Vec<String> = params.iter().map(|&ty| describe(ty)).collect();
+        let output = match describe(output) {
+            unit if unit == "()" => String::new(),
+            output => format!(" -> {output}"),
+        };
+        format!("dyn {name}({}){output}", params.join(", "))
+    } else {
+        let mut parts: Vec<String> = d.args.iter().map(|&ty| describe(ty)).collect();
+        for (name, &ty) in d.assoc_names.iter().zip(d.assoc_tys) {
+            parts.push(format!("{name} = {}", describe(ty)));
         }
-        return Ok(());
+        match parts.as_slice() {
+            [] => format!("dyn {name}"),
+            _ => format!("dyn {name}<{}>", parts.join(", ")),
+        }
+    };
+    // Like rustc, which gives them in alphabetical order.
+    let mut auto_traits: Vec<_> = d.auto_traits.iter().map(|t| t.name.as_str()).collect();
+    auto_traits.sort_unstable();
+    for name in auto_traits {
+        text.push_str(" + ");
+        text.push_str(name);
     }
-    write!(f, "dyn {name}")?;
-    let mut parts: Vec<String> = d.args.iter().map(Ty::to_string).collect();
-    for (name, ty) in d.assoc_names.iter().zip(d.assoc_tys) {
-        parts.push(format!("{name} = {ty}"));
-    }
-    if !parts.is_empty() {
-        write!(f, "<{}>", parts.join(", "))?;
-    }
-    Ok(())
+    text
 }
 
 /// `fn(A, B) -> R`, with `unsafe` before it if it is, and without the
@@ -1714,6 +1748,67 @@ mod tests {
         assert_eq!(sig.params(), &[Ty::BOOL; 16]);
         assert_eq!(sig.ret(), Ty::BOOL);
         assert!(sig.is_unsafe);
+    }
+
+    #[test]
+    fn children_are_the_types_mapped() {
+        use std::collections::HashSet;
+        // Each type names every parameter in a place of its own.
+        let name = Symbol::intern("Place");
+        let p = |i: u32| Ty::param(i, name);
+        let alias = AliasTy {
+            trait_: TraitId::from_raw(0),
+            trait_name: name,
+            name,
+            args: Ty::list(&[p(0)]),
+            owner_lifetimes: 0,
+            family_lifetimes: 0,
+            family_args: Ty::list(&[p(1)]),
+        };
+        let pointer = FnSigTy {
+            regions: Some(FnPtrRegions::intern_with_projections(
+                0,
+                0,
+                &[vec![], vec![]],
+                &[p(2)],
+                &[(alias, vec![])],
+            )),
+            ..FnSigTy::new(&[p(3)], p(4), false)
+        };
+        let types = [
+            Ty::tuple(&[p(0), p(1)]),
+            Ty::adt(StructId::from_raw(0), name, &[p(0), p(1)]),
+            Ty::array_of(p(0), p(1)),
+            Ty::slice(p(0)),
+            Ty::raw_ptr(Mutability::Not, p(0)),
+            Ty::alias(alias),
+            Ty::new(TyKind::FnPtr(pointer)),
+            Ty::opaque(OpaqueTy {
+                function: FunctionId::from_raw(0),
+                index: 0,
+                name,
+                args: Ty::list(&[p(0)]),
+                lifetimes: 0,
+            }),
+            Ty::new(TyKind::Dynamic(DynTy {
+                callable: Some(Ty::slice(p(0))),
+                quantified: Some(Ty::slice(p(1))),
+                auto_traits: object_auto_traits(&[]),
+                trait_: TraitId::from_raw(0),
+                name,
+                args: Ty::list(&[p(2)]),
+                assoc_names: symbol_list(&[name]),
+                assoc_tys: Ty::list(&[p(3)]),
+            })),
+        ];
+        for ty in types {
+            let mut mapped = HashSet::new();
+            ty.map_children(|child| {
+                mapped.insert(child);
+                child
+            });
+            assert_eq!(ty.children().collect::<HashSet<_>>(), mapped, "{ty}");
+        }
     }
 
     #[test]

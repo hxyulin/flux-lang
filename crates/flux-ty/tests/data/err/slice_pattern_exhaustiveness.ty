@@ -14,9 +14,18 @@ fn f(&[u8]) -> ()
     s@0: &[u8]
     x@1: &u8
 fn main() -> ()
+fn array_prefix([bool; 4]) -> ()
+    x@0: [bool; 4]
+fn array_in_tuple((u8, [bool; 3])) -> ()
+    x@0: (u8, [bool; 3])
+fn array_binding([Option<u8>; 2]) -> ()
+    x@0: [Option<u8>; 2]
 error 241..242: non-exhaustive patterns: `&[]`, `&[_]` and `&[_, _, _, ..]` not covered
 error 302..303: non-exhaustive patterns: `&[_, ..]` not covered
 error 361..362: non-exhaustive patterns: `&[false, .., true]` not covered
 error 473..474: non-exhaustive patterns: `[false, false]` not covered
 error 561..562: non-exhaustive patterns: `&[]` not covered
 error 621..628: refutable pattern in local binding: pattern `&[]` not covered
+error 693..694: non-exhaustive patterns: `[false, ..]` not covered
+error 781..782: non-exhaustive patterns: `(1_u8..=u8::MAX, _)` not covered
+error 871..884: refutable pattern in local binding: pattern `[None, ..]` not covered

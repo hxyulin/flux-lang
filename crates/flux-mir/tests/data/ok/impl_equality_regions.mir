@@ -1,0 +1,473 @@
+fn <Wrap<F> as Get>::get(_1: &Wrap<F>) -> &String {
+    let mut _0: &String;
+    let _2: &F;
+    let _3: ();
+
+    bb0: {
+        _2 = &(*_1).0;
+        _3 = ();
+        _0 = call::<F, ()>(copy _2, move _3) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a1<'x>(_1: &dyn Fn() -> &String) -> &String {
+    let mut _0: &String;
+    let _2: Wrap<&dyn Fn() -> &String>;
+    let _3: &dyn Fn() -> &String;
+    let _4: &Wrap<&dyn Fn() -> &String>;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = Wrap(copy _3);
+        _4 = &_2;
+        _0 = get::<Wrap<&dyn Fn() -> &String>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a2<'x>(_1: Box<dyn Fn() -> &String>) -> &String {
+    let mut _0: &String;
+    let _2: Wrap<Box<dyn Fn() -> &String>>;
+    let _3: Box<dyn Fn() -> &String>;
+    let _4: &Wrap<Box<dyn Fn() -> &String>>;
+
+    bb0: {
+        _3 = move _1;
+        _2 = Wrap(move _3);
+        _4 = &_2;
+        _0 = get::<Wrap<Box<dyn Fn() -> &String>>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        drop(_2) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a3<'x>(_1: fn() -> &String) -> &String {
+    let mut _0: &String;
+    let _2: Wrap<fn() -> &String>;
+    let _3: fn() -> &String;
+    let _4: &Wrap<fn() -> &String>;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = Wrap(copy _3);
+        _4 = &_2;
+        _0 = get::<Wrap<fn() -> &String>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a4<'x>(_1: &String) -> &String {
+    let mut _0: &String;
+    let _2: Wrap<{closure}>;
+    let _3: {closure};
+    let _4: &Wrap<{closure}>;
+
+    bb0: {
+        _3 = {closure}(copy _1);
+        _2 = Wrap(copy _3);
+        _4 = &_2;
+        _0 = get::<Wrap<{closure}>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a4<'x>::{closure#2} as Fn(_1: &{closure}, _2: ()) -> &String {
+    let mut _0: &String;
+
+    bb0: {
+        _0 = copy (*_1).0;
+        return;
+    }
+}
+
+fn a4<'x>::{closure#2} as FnMut(_1: &mut {closure}, _2: ()) -> &String {
+    let mut _0: &String;
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &(*_1);
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn a4<'x>::{closure#2} as FnOnce(_1: {closure}, _2: ()) -> &String {
+    let mut _0: &String;
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &_1;
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn a5<'x>(_1: &&dyn Fn() -> &String) -> &String {
+    let mut _0: &String;
+    let _2: Wrap<&&dyn Fn() -> &String>;
+    let _3: &&dyn Fn() -> &String;
+    let _4: &Wrap<&&dyn Fn() -> &String>;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = Wrap(copy _3);
+        _4 = &_2;
+        _0 = get::<Wrap<&&dyn Fn() -> &String>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a6<'x, F>(_1: F) -> &String {
+    let mut _0: &String;
+    let _2: Wrap<F>;
+    let _3: F;
+    let _4: &Wrap<F>;
+
+    bb0: {
+        _3 = move _1;
+        _2 = Wrap(move _3);
+        _4 = &_2;
+        _0 = get::<Wrap<F>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        drop(_2) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a7<'x, F>(_1: &F) -> &String {
+    let mut _0: &String;
+    let _2: Wrap<&F>;
+    let _3: &F;
+    let _4: &Wrap<&F>;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = Wrap(copy _3);
+        _4 = &_2;
+        _0 = get::<Wrap<&F>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn a8<'x>(_1: Rc<dyn Fn() -> &String>) -> &String {
+    let mut _0: &String;
+    let _2: Wrap<&dyn Fn() -> &String>;
+    let _3: &dyn Fn() -> &String;
+    let _4: &Rc<dyn Fn() -> &String>;
+    let _5: &dyn Fn() -> &String;
+    let _6: &Wrap<&dyn Fn() -> &String>;
+
+    bb0: {
+        _4 = &_1;
+        _5 = deref::<Rc<dyn Fn() -> &String>>(move _4) -> bb1;
+    }
+
+    bb1: {
+        _3 = &(*_5);
+        _2 = Wrap(copy _3);
+        _6 = &_2;
+        _0 = get::<Wrap<&dyn Fn() -> &String>>(copy _6) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_2);
+        drop(_1) -> bb3;
+    }
+
+    bb3: {
+        return;
+    }
+}
+
+fn <Pair<F, B> as Get>::get(_1: &Pair<F, B>) -> &String {
+    let mut _0: &String;
+    let _2: (&String, B);
+    let _3: &F;
+    let _4: ();
+
+    bb0: {
+        _3 = &(*_1).0;
+        _4 = ();
+        _2 = call::<F, ()>(copy _3, move _4) -> bb1;
+    }
+
+    bb1: {
+        _0 = copy _2.0;
+        drop(_2) -> bb2;
+    }
+
+    bb2: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn p4<'x>(_1: &String) -> &String {
+    let mut _0: &String;
+    let _2: Pair<{closure}, &String>;
+    let _3: {closure};
+    let _4: &String;
+    let _5: &Pair<{closure}, &String>;
+
+    bb0: {
+        _3 = {closure}(copy _1);
+        _4 = copy _1;
+        _2 = Pair(copy _3, copy _4);
+        _5 = &_2;
+        _0 = get::<Pair<{closure}, &String>>(copy _5) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn p4<'x>::{closure#4} as Fn(_1: &{closure}, _2: ()) -> (&String, &String) {
+    let mut _0: (&String, &String);
+    let _3: &String;
+    let _4: &String;
+
+    bb0: {
+        _3 = copy (*_1).0;
+        _4 = copy (*_1).0;
+        _0 = (copy _3, copy _4);
+        return;
+    }
+}
+
+fn p4<'x>::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> (&String, &String) {
+    let mut _0: (&String, &String);
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &(*_1);
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn p4<'x>::{closure#4} as FnOnce(_1: {closure}, _2: ()) -> (&String, &String) {
+    let mut _0: (&String, &String);
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &_1;
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn p5<'x>(_1: &String) -> &String {
+    let mut _0: &String;
+    let _2: Pair<{closure}, i32>;
+    let _3: {closure};
+    let _4: &Pair<{closure}, i32>;
+
+    bb0: {
+        _3 = {closure}(copy _1);
+        _2 = Pair(copy _3, const 1_i32);
+        _4 = &_2;
+        _0 = get::<Pair<{closure}, i32>>(copy _4) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn p5<'x>::{closure#4} as Fn(_1: &{closure}, _2: ()) -> (&String, i32) {
+    let mut _0: (&String, i32);
+    let _3: &String;
+
+    bb0: {
+        _3 = copy (*_1).0;
+        _0 = (copy _3, const 1_i32);
+        return;
+    }
+}
+
+fn p5<'x>::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> (&String, i32) {
+    let mut _0: (&String, i32);
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &(*_1);
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn p5<'x>::{closure#4} as FnOnce(_1: {closure}, _2: ()) -> (&String, i32) {
+    let mut _0: (&String, i32);
+    let _3: &{closure};
+
+    bb0: {
+        _3 = &_1;
+        _0 = call::<{closure}, ()>(move _3, move _2) -> bb1;
+    }
+
+    bb1: {
+        drop(_1) -> bb2;
+    }
+
+    bb2: {
+        return;
+    }
+}
+
+fn <Base<'a> as Get>::get(_1: &Base) -> &String {
+    let mut _0: &String;
+
+    bb0: {
+        _0 = copy (*_1).0;
+        return;
+    }
+}
+
+fn <Nest<F> as Get>::get(_1: &Nest<F>) -> &String {
+    let mut _0: &String;
+    let _2: &F;
+
+    bb0: {
+        _2 = &(*_1).0;
+        _0 = get::<F>(copy _2) -> bb1;
+    }
+
+    bb1: {
+        return;
+    }
+}
+
+fn deep<'x>(_1: &String) -> &String {
+    let mut _0: &String;
+    let _2: Base; // f
+    let _3: &String;
+    let _4: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>>>>>>>;
+    let _5: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>>>>>>;
+    let _6: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>>>>>;
+    let _7: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>>>>;
+    let _8: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>>>;
+    let _9: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>>;
+    let _10: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>;
+    let _11: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>;
+    let _12: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>;
+    let _13: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>;
+    let _14: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>;
+    let _15: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>;
+    let _16: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>;
+    let _17: Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>;
+    let _18: Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>;
+    let _19: Nest<Nest<Nest<Nest<Nest<Base>>>>>;
+    let _20: Nest<Nest<Nest<Nest<Base>>>>;
+    let _21: Nest<Nest<Nest<Base>>>;
+    let _22: Nest<Nest<Base>>;
+    let _23: Nest<Base>;
+    let _24: Base;
+    let _25: &Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>>>>>>>;
+
+    bb0: {
+        _3 = copy _1;
+        _2 = Base(copy _3);
+        _24 = move _2;
+        _23 = Nest(move _24);
+        _22 = Nest(move _23);
+        _21 = Nest(move _22);
+        _20 = Nest(move _21);
+        _19 = Nest(move _20);
+        _18 = Nest(move _19);
+        _17 = Nest(move _18);
+        _16 = Nest(move _17);
+        _15 = Nest(move _16);
+        _14 = Nest(move _15);
+        _13 = Nest(move _14);
+        _12 = Nest(move _13);
+        _11 = Nest(move _12);
+        _10 = Nest(move _11);
+        _9 = Nest(move _10);
+        _8 = Nest(move _9);
+        _7 = Nest(move _8);
+        _6 = Nest(move _7);
+        _5 = Nest(move _6);
+        _4 = Nest(move _5);
+        _25 = &_4;
+        _0 = get::<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Nest<Base>>>>>>>>>>>>>>>>>>>>>(copy _25) -> bb1;
+    }
+
+    bb1: {
+        StorageDead(_4);
+        StorageDead(_2);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+

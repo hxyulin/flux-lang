@@ -125,8 +125,22 @@ fn main() {
     )
     .unwrap();
     for args in [
-        ["build", "graph.rs", "--crate-type", "lib", "-o", "graph.flib"],
-        ["build", "main.rs", "--extern", "graph=graph.flib", "-o", "program"],
+        [
+            "build",
+            "graph.rs",
+            "--crate-type",
+            "lib",
+            "-o",
+            "graph.flib",
+        ],
+        [
+            "build",
+            "main.rs",
+            "--extern",
+            "graph=graph.flib",
+            "-o",
+            "program",
+        ],
     ] {
         let result = flib_support::run(
             Command::new(env!("CARGO_BIN_EXE_fluxc"))
@@ -184,14 +198,16 @@ impl<T: Default + Unpin> Select for T {
         )
         .unwrap();
         let provider = flib_support::run(
-            Command::new(env!("CARGO_BIN_EXE_fluxc")).current_dir(dir).args([
-                "build",
-                "provider.rs",
-                "--crate-type",
-                "lib",
-                "-o",
-                "provider.flib",
-            ]),
+            Command::new(env!("CARGO_BIN_EXE_fluxc"))
+                .current_dir(dir)
+                .args([
+                    "build",
+                    "provider.rs",
+                    "--crate-type",
+                    "lib",
+                    "-o",
+                    "provider.flib",
+                ]),
             "build coherence provider",
         );
         assert!(
@@ -200,14 +216,16 @@ impl<T: Default + Unpin> Select for T {
             String::from_utf8_lossy(&provider.stderr)
         );
         let consumer = flib_support::run(
-            Command::new(env!("CARGO_BIN_EXE_fluxc")).current_dir(dir).args([
-                "build",
-                "main.rs",
-                "--extern",
-                "provider=provider.flib",
-                "-o",
-                "program",
-            ]),
+            Command::new(env!("CARGO_BIN_EXE_fluxc"))
+                .current_dir(dir)
+                .args([
+                    "build",
+                    "main.rs",
+                    "--extern",
+                    "provider=provider.flib",
+                    "-o",
+                    "program",
+                ]),
             "build coherence consumer",
         );
         let stderr = String::from_utf8_lossy(&consumer.stderr);
@@ -254,8 +272,22 @@ fn main() {
     )
     .unwrap();
     for args in [
-        ["build", "provider.rs", "--crate-type", "lib", "-o", "provider.flib"],
-        ["build", "main.rs", "--extern", "provider=provider.flib", "-o", "program"],
+        [
+            "build",
+            "provider.rs",
+            "--crate-type",
+            "lib",
+            "-o",
+            "provider.flib",
+        ],
+        [
+            "build",
+            "main.rs",
+            "--extern",
+            "provider=provider.flib",
+            "-o",
+            "program",
+        ],
     ] {
         let result = flib_support::run(
             Command::new(env!("CARGO_BIN_EXE_fluxc"))
@@ -338,4 +370,29 @@ fn metadata_only_dependencies_support_checking_and_reject_native_linking() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no native object"));
     assert!(!s.path().join("program").exists());
+}
+
+#[test]
+fn outputs_never_replace_the_source_file() {
+    let scratch = scratch();
+    let source = scratch.path().join("prog");
+    let text = "fn main() {}\n";
+    std::fs::write(&source, text).unwrap();
+    for args in [
+        &["build", "prog"][..],
+        &["build", "./prog", "-o", "prog"],
+        &["build", "--crate-type", "lib", "prog", "-o", "prog"],
+        &["test", "--no-run", "prog", "-o", "prog"],
+    ] {
+        let result = flib_support::run(
+            Command::new(env!("CARGO_BIN_EXE_fluxc"))
+                .args(args)
+                .current_dir(scratch.path()),
+            "overwrite",
+        );
+        assert!(!result.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("would be overwritten"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+    }
 }

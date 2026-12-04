@@ -13,7 +13,7 @@ use flux_ty::{Instance, IntTy, Mutability, Ty, TyKind};
 use keel_frontend::FunctionBuilder;
 use keel_ir::{Block, BlockCall, ConvertOp, Function, IntCC, MemoryFlags, Signature, Type, Value};
 
-use super::{Ctx, Location, Lower};
+use super::{Ctx, Location, Lower, abi};
 
 const MAX_PROOF_BLOCKS: usize = 8;
 const MAX_PROOF_DEPTH: usize = 5;
@@ -79,7 +79,8 @@ pub(super) fn lower(
     }
 
     let words = string_table(lower.ctx.constant_item_value(id, args)?)?;
-    let signature = Signature::new(&[Type::Ptr, Type::I64], &[Type::I8]);
+    let mut signature = Signature::new(&[Type::Ptr, Type::I64], &[]);
+    signature.returns.extend(abi::abi_param(Ty::BOOL));
     let name = format!(
         "__flux_string_membership_{}",
         lower.ctx.generated_functions.len()

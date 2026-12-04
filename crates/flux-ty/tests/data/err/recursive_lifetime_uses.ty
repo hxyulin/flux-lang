@@ -1,0 +1,9 @@
+struct S<'a> { next: Option<Box<S>> }
+struct A<'a> { b: Option<Box<B>> }
+struct B<'a> { a: Option<Box<A>> }
+enum E<'a> { A { 0: Box<E> }, B }
+struct Used<'a> { next: Option<Box<Used>>, value: &u8 }
+error 75..77: lifetime parameter `'a` is never used
+error 130..132: lifetime parameter `'a` is never used
+error 182..184: lifetime parameter `'a` is never used
+error 232..234: lifetime parameter `'a` is never used

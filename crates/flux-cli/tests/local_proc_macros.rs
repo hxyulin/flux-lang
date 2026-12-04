@@ -116,6 +116,44 @@ fn main() { println!("{} {}", generated(), S::derived()); }
 }
 
 #[test]
+fn derive_input_keeps_only_later_derive_attributes() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "macros/src/lib.rs",
+        r#"
+extern crate proc_macro; use proc_macro::TokenStream;
+fn method(name: &str, item: TokenStream) -> TokenStream {
+    let item = item.to_string();
+    format!("impl S {{ pub fn {name}() -> &'static str {{ {item:?} }} }}").parse().unwrap()
+}
+#[proc_macro_derive(First)]
+pub fn first(item: TokenStream) -> TokenStream { method("first", item) }
+#[proc_macro_derive(Second)]
+pub fn second(item: TokenStream) -> TokenStream { method("second", item) }
+"#,
+    );
+    fixture.write(
+        "src/main.rs",
+        r#"
+#[derive(renamed::First)]
+#[allow(dead_code)]
+#[derive(Clone, renamed::Second)]
+struct S;
+fn main() { println!("{}\n{}", S::first(), S::second()); }
+"#,
+    );
+    let output = fixture.run();
+    success(&output);
+    // Only the tokens matter here, not how they are spaced.
+    let text = String::from_utf8_lossy(&output.stdout).replace(' ', "");
+    assert_eq!(
+        text,
+        "#[allow(dead_code)]#[derive(Clone,renamed::Second)]structS;\n\
+         #[allow(dead_code)]structS;\n"
+    );
+}
+
+#[test]
 fn proc_macro_dependency_of_target_library() {
     let fixture = Fixture::new();
     fixture.write("Cargo.toml", "[package]\nname='consumer'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nordinary={path='ordinary'}\n");

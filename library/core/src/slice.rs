@@ -14,7 +14,12 @@ use crate::option::Option::{self, None, Some};
 use crate::panicking::panic;
 use crate::result::Result::{self, Err, Ok};
 
+pub(crate) mod bytes;
+#[doc(hidden)]
+pub use bytes::is_zero as __is_zero;
 mod sort;
+#[doc(hidden)]
+pub use sort::stable as __stable_sort;
 
 /// An invalid index array passed to a disjoint mutable slice borrow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -940,6 +945,11 @@ impl<T> [T] {
         T: Clone,
     {
         let len = self.len();
+        if bytes::is_scalar::<T>() {
+            // SAFETY: the slice has `len` elements to write.
+            unsafe { bytes::fill(self.as_mut_ptr(), &value, len) };
+            return;
+        }
         if len == 0 {
             return;
         }
@@ -956,6 +966,14 @@ impl<T> [T] {
     where
         T: PartialEq,
     {
+        if bytes::is_scalar::<T>() && crate::mem::size_of::<T>() == 1 {
+            // SAFETY: the elements, and `x`, are one initialized byte each.
+            unsafe {
+                let values = crate::slice::from_raw_parts(self.as_ptr() as *const u8, self.len());
+                let byte = *(x as *const T as *const u8);
+                return bytes::find(byte, values, 0, values.len()).is_some();
+            }
+        }
         for y in self.iter() {
             if *y == *x {
                 return true;
@@ -1249,43 +1267,23 @@ impl<T> [T] {
         self.select_nth_unstable_by(index, |a: &T, b: &T| f(a).cmp(&f(b)))
     }
 
-    /// Sorts the slice, keeping equal elements in order.
-    pub fn sort(&mut self)
-    where
-        T: Ord,
-    {
-        sort::stable(self, &mut |a: &T, b: &T| a.lt(b));
-    }
-
-    /// Sorts the slice by `compare`, keeping equal elements in order.
-    pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut compare: F) {
-        sort::stable(self, &mut |a: &T, b: &T| compare(a, b) == Less);
-    }
-
-    /// Sorts the slice by the keys `f` gives, keeping equal elements in
-    /// order.
-    pub fn sort_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
-        sort::stable(self, &mut |a: &T, b: &T| f(a).lt(&f(b)));
-    }
-
-    /// Sorts the slice; equal elements may be reordered (flux's keeps
-    /// them in order, as rustc's does for 20 elements or fewer).
+    /// Sorts the slice in place; equal elements may be reordered.
     pub fn sort_unstable(&mut self)
     where
         T: Ord,
     {
-        sort::stable(self, &mut |a: &T, b: &T| a.lt(b));
+        sort::unstable(self, &mut |a: &T, b: &T| a.lt(b));
     }
 
     /// Sorts the slice by `compare`; equal elements may be reordered.
     pub fn sort_unstable_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut compare: F) {
-        sort::stable(self, &mut |a: &T, b: &T| compare(a, b) == Less);
+        sort::unstable(self, &mut |a: &T, b: &T| compare(a, b) == Less);
     }
 
     /// Sorts the slice by the keys `f` gives; equal elements may be
     /// reordered.
     pub fn sort_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, mut f: F) {
-        sort::stable(self, &mut |a: &T, b: &T| f(a).lt(&f(b)));
+        sort::unstable(self, &mut |a: &T, b: &T| f(a).lt(&f(b)));
     }
 }
 
@@ -1349,6 +1347,19 @@ impl<'a, T> Iterator for Iter<'a, T> {
         let n = self.end - self.start;
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.start += crate::cmp::min(n, self.end - self.start);
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> ExactSizeIterator for Iter<'a, T> {}
@@ -1362,6 +1373,11 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
         } else {
             None
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        self.end -= crate::cmp::min(n, self.end - self.start);
+        self.next_back()
     }
 }
 
@@ -1485,6 +1501,19 @@ impl<'a, T> Iterator for IterMut<'a, T> {
         let n = self.end - self.start;
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.start += crate::cmp::min(n, self.end - self.start);
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> ExactSizeIterator for IterMut<'a, T> {}
@@ -1501,6 +1530,11 @@ impl<'a, T> DoubleEndedIterator for IterMut<'a, T> {
         } else {
             None
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        self.end -= crate::cmp::min(n, self.end - self.start);
+        self.next_back()
     }
 }
 
@@ -1899,6 +1933,21 @@ impl<'a, T> Iterator for ChunksExactMut<'a, T> {
         let n = self.v.len() / self.chunk_size;
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let remaining = crate::mem::take(&mut self.v);
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), remaining.len());
+        self.v = &mut remaining[skipped..];
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for ChunksExactMut<'a, T> {
@@ -1912,6 +1961,14 @@ impl<'a, T> DoubleEndedIterator for ChunksExactMut<'a, T> {
             self.v = rest;
             Some(chunk)
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let remaining = crate::mem::take(&mut self.v);
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), remaining.len());
+        let left = remaining.len() - skipped;
+        self.v = &mut remaining[..left];
+        self.next_back()
     }
 }
 
@@ -1945,6 +2002,22 @@ impl<'a, T> Iterator for RChunks<'a, T> {
         let n = len / self.chunk_size + if len % self.chunk_size != 0 { 1 } else { 0 };
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), len);
+        // SAFETY: at most `len` elements are skipped.
+        self.v = unsafe { subslice(self.v, 0, len - skipped) };
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for RChunks<'a, T> {
@@ -1959,6 +2032,16 @@ impl<'a, T> DoubleEndedIterator for RChunks<'a, T> {
             self.v = unsafe { subslice(self.v, size, len) };
             Some(chunk)
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        // The first chunk skipped may be a shorter one.
+        let left = self.len().saturating_sub(n).saturating_mul(self.chunk_size);
+        let left = crate::cmp::min(left, len);
+        // SAFETY: `left` is at most `len`.
+        self.v = unsafe { subslice(self.v, len - left, len) };
+        self.next_back()
     }
 }
 
@@ -2004,6 +2087,22 @@ impl<'a, T> Iterator for RChunksExact<'a, T> {
         let n = self.v.len() / self.chunk_size;
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), len);
+        // SAFETY: at most `len` elements are skipped.
+        self.v = unsafe { subslice(self.v, 0, len - skipped) };
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for RChunksExact<'a, T> {
@@ -2016,6 +2115,14 @@ impl<'a, T> DoubleEndedIterator for RChunksExact<'a, T> {
             self.v = unsafe { subslice(self.v, self.chunk_size, len) };
             Some(chunk)
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), len);
+        // SAFETY: at most `len` elements are skipped.
+        self.v = unsafe { subslice(self.v, skipped, len) };
+        self.next_back()
     }
 }
 
@@ -2070,6 +2177,21 @@ impl<'a, T> Iterator for Windows<'a, T> {
         let n = if self.size > self.v.len() { 0 } else { self.v.len() - self.size + 1 };
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        // SAFETY: at most `len` elements are skipped.
+        self.v = unsafe { subslice(self.v, crate::cmp::min(n, len), len) };
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for Windows<'a, T> {
@@ -2082,6 +2204,13 @@ impl<'a, T> DoubleEndedIterator for Windows<'a, T> {
             self.v = unsafe { subslice(self.v, 0, len - 1) };
             Some(window)
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        // SAFETY: at most `len` elements are skipped.
+        self.v = unsafe { subslice(self.v, 0, len - crate::cmp::min(n, len)) };
+        self.next_back()
     }
 }
 
@@ -2164,6 +2293,22 @@ impl<'a, T> Iterator for Chunks<'a, T> {
         let n = len / self.chunk_size + if len % self.chunk_size != 0 { 1 } else { 0 };
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), len);
+        // SAFETY: at most `len` elements are skipped.
+        self.v = unsafe { subslice(self.v, skipped, len) };
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for Chunks<'a, T> {
@@ -2178,6 +2323,16 @@ impl<'a, T> DoubleEndedIterator for Chunks<'a, T> {
             self.v = unsafe { subslice(self.v, 0, len - size) };
             Some(chunk)
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        // The first chunk skipped may be a shorter one.
+        let left = self.len().saturating_sub(n).saturating_mul(self.chunk_size);
+        let left = crate::cmp::min(left, len);
+        // SAFETY: `left` is at most `len`.
+        self.v = unsafe { subslice(self.v, 0, left) };
+        self.next_back()
     }
 }
 
@@ -2231,6 +2386,22 @@ impl<'a, T> Iterator for ChunksExact<'a, T> {
         let n = self.v.len() / self.chunk_size;
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), len);
+        // SAFETY: at most `len` elements are skipped.
+        self.v = unsafe { subslice(self.v, skipped, len) };
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for ChunksExact<'a, T> {
@@ -2243,6 +2414,14 @@ impl<'a, T> DoubleEndedIterator for ChunksExact<'a, T> {
             self.v = unsafe { subslice(self.v, 0, len - self.chunk_size) };
             Some(chunk)
         }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let len = self.v.len();
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), len);
+        // SAFETY: at most `len` elements are skipped.
+        self.v = unsafe { subslice(self.v, 0, len - skipped) };
+        self.next_back()
     }
 }
 
@@ -2299,6 +2478,20 @@ impl<'a, T> Iterator for ChunksMut<'a, T> {
         let n = len / self.chunk_size + if len % self.chunk_size != 0 { 1 } else { 0 };
         (n, Some(n))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let skipped = n.saturating_mul(self.chunk_size);
+        self.start += crate::cmp::min(skipped, self.end - self.start);
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 
 impl<'a, T> DoubleEndedIterator for ChunksMut<'a, T> {
@@ -2314,6 +2507,13 @@ impl<'a, T> DoubleEndedIterator for ChunksMut<'a, T> {
             Some(unsafe { subslice_mut(self.v, end - size, end) })
         }
     }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        // The first chunk skipped may be a shorter one.
+        let left = self.len().saturating_sub(n).saturating_mul(self.chunk_size);
+        self.end = self.start + crate::cmp::min(left, self.end - self.start);
+        self.next_back()
+    }
 }
 
 impl<'a, T> ExactSizeIterator for ChunksMut<'a, T> {}
@@ -2325,6 +2525,10 @@ impl<A: PartialEq<B>, B> PartialEq<[B]> for [A] {
     fn eq(&self, other: &[B]) -> bool {
         if self.len() != other.len() {
             return false;
+        }
+        if bytes::is_scalar::<A>() && bytes::is_same::<A, B>() {
+            // SAFETY: the slices are as long, and their elements are scalars.
+            return unsafe { bytes::equal(self.as_ptr(), other.as_ptr(), self.len()) };
         }
         let mut i = 0;
         while i < self.len() {
@@ -2339,10 +2543,24 @@ impl<A: PartialEq<B>, B> PartialEq<[B]> for [A] {
 
 impl<T: Eq> Eq for [T] {}
 
+/// Compares slices of a type that `is_unsigned_byte` accepts.
+fn compare_bytes<T>(a: &[T], b: &[T]) -> Ordering {
+    // SAFETY: the elements are one initialized byte each.
+    unsafe {
+        bytes::compare(
+            from_raw_parts(a.as_ptr() as *const u8, a.len()),
+            from_raw_parts(b.as_ptr() as *const u8, b.len()),
+        )
+    }
+}
+
 /// Slices are ordered by their first elements that differ, and a slice
 /// before those it begins.
 impl<T: PartialOrd> PartialOrd for [T] {
     fn partial_cmp(&self, other: &[T]) -> Option<Ordering> {
+        if bytes::is_unsigned_byte::<T>() {
+            return Some(compare_bytes(self, other));
+        }
         let l = if self.len() < other.len() { self.len() } else { other.len() };
         let mut i = 0;
         while i < l {
@@ -2358,6 +2576,9 @@ impl<T: PartialOrd> PartialOrd for [T] {
 
 impl<T: Ord> Ord for [T] {
     fn cmp(&self, other: &[T]) -> Ordering {
+        if bytes::is_unsigned_byte::<T>() {
+            return compare_bytes(self, other);
+        }
         let l = if self.len() < other.len() { self.len() } else { other.len() };
         let mut i = 0;
         while i < l {
@@ -2537,6 +2758,59 @@ impl<'a, T, P: FnMut(&T) -> bool> DoubleEndedIterator for Split<'a, T, P> {
 impl<T, P: FnMut(&T) -> bool> crate::iter::FusedIterator for Split<'_, T, P> {}
 impl<T, P: Clone + FnMut(&T) -> bool> Clone for Split<'_, T, P> {
     fn clone(&self) -> Self { Split { slice: self.slice, pred: self.pred.clone(), finished: self.finished } }
+}
+
+/// The `Debug` output of rustc's splitting iterators, which leaves out the
+/// predicate. Those limited to a number of pieces wrap another one.
+fn debug_split<T: crate::fmt::Debug>(
+    name: &str, v: &[T], finished: bool, f: &mut crate::fmt::Formatter<'_>,
+) -> crate::fmt::Result {
+    f.debug_struct(name).field("v", &v).field("finished", &finished).finish()
+}
+struct DebugSplit<'a, T>(&'static str, &'a [T], bool);
+impl<T: crate::fmt::Debug> crate::fmt::Debug for DebugSplit<'_, T> {
+    fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+        debug_split(self.0, self.1, self.2, f)
+    }
+}
+#[derive(Debug)]
+struct GenericSplitN<'a, T> { iter: DebugSplit<'a, T>, count: usize }
+macro_rules! debug_splits {
+    ($($name:ident |$split:ident| $inner:expr;)+) => {$(
+        impl<T: crate::fmt::Debug, P: FnMut(&T) -> bool> crate::fmt::Debug for $name<'_, T, P> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+                let $split = self;
+                let inner = $inner;
+                debug_split(stringify!($name), &inner.slice, inner.finished, f)
+            }
+        }
+    )+};
+    ($($name:ident |$split:ident| $inner:expr, $count:expr, $iter:literal;)+) => {$(
+        impl<T: crate::fmt::Debug, P: FnMut(&T) -> bool> crate::fmt::Debug for $name<'_, T, P> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+                let $split = self;
+                let inner = $inner;
+                let iter = DebugSplit($iter, &inner.slice, inner.finished);
+                f.debug_struct(stringify!($name))
+                    .field("inner", &GenericSplitN { iter, count: $count })
+                    .finish()
+            }
+        }
+    )+};
+}
+debug_splits! {
+    Split |split| split;
+    SplitInclusive |split| split;
+    RSplit |split| &split.inner;
+    SplitMut |split| split;
+    SplitInclusiveMut |split| split;
+    RSplitMut |split| &split.inner;
+}
+debug_splits! {
+    SplitN |split| &split.inner, split.count, "Split";
+    RSplitN |split| &split.inner, split.count, "RSplit";
+    SplitNMut |split| &split.inner, split.remaining, "SplitMut";
+    RSplitNMut |split| &split.inner.inner, split.inner.remaining, "RSplitMut";
 }
 
 /// Pieces of a slice, each ending with an element the predicate accepts.
@@ -2834,6 +3108,22 @@ impl<'a, T> Iterator for RChunksMut<'a, T> {
         let count = len / self.chunk_size + if len % self.chunk_size != 0 { 1 } else { 0 };
         (count, Some(count))
     }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let remaining = crate::mem::take(&mut self.slice);
+        let skipped = crate::cmp::min(n.saturating_mul(self.chunk_size), remaining.len());
+        let left = remaining.len() - skipped;
+        self.slice = &mut remaining[..left];
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
+    fn last(mut self) -> Option<Self::Item> {
+        self.next_back()
+    }
 }
 impl<'a, T> DoubleEndedIterator for RChunksMut<'a, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
@@ -2843,6 +3133,15 @@ impl<'a, T> DoubleEndedIterator for RChunksMut<'a, T> {
         let (head, tail) = crate::mem::take(&mut self.slice).split_at_mut(count);
         self.slice = tail;
         Some(head)
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        // The first chunk skipped may be a shorter one.
+        let left = self.len().saturating_sub(n).saturating_mul(self.chunk_size);
+        let remaining = crate::mem::take(&mut self.slice);
+        let skipped = remaining.len().saturating_sub(left);
+        self.slice = &mut remaining[skipped..];
+        self.next_back()
     }
 }
 impl<T> ExactSizeIterator for RChunksMut<'_, T> {}
@@ -2868,9 +3167,13 @@ impl<'a, T> Iterator for RChunksExactMut<'a, T> {
     type Item = &'a mut [T];
     fn next(&mut self) -> Option<Self::Item> { self.inner.next_back() }
     fn size_hint(&self) -> (usize, Option<usize>) { self.inner.size_hint() }
+    fn nth(&mut self, n: usize) -> Option<Self::Item> { self.inner.nth_back(n) }
+    fn count(self) -> usize { self.inner.count() }
+    fn last(mut self) -> Option<Self::Item> { self.inner.next() }
 }
 impl<'a, T> DoubleEndedIterator for RChunksExactMut<'a, T> {
     fn next_back(&mut self) -> Option<Self::Item> { self.inner.next() }
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> { self.inner.nth(n) }
 }
 impl<T> ExactSizeIterator for RChunksExactMut<'_, T> {}
 impl<T> crate::iter::FusedIterator for RChunksExactMut<'_, T> {}

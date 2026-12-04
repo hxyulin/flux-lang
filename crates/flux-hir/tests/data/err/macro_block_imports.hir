@@ -4,30 +4,36 @@ fn public() -> () {}
 
 fn outer() -> () {}
 
-fn main() -> () {
-    {
+fn main() -> () /* items */ {
+    /* items */ {
         <error>();
     };
-    {
+    /* items */ {
         public();
     };
     <error>();
     {
         <error>();
     }
-    {}
-    {};
+    /* items */ {}
+    /* items */ {};
 }
 
 fn unsupported() -> () {}
 
-fn invalid_tail() -> () {}
+fn invalid_tail() -> () /* items */ {
+    <missing>
+}
 
-fn invalid_nested_tail() -> () {}
+fn invalid_nested_tail() -> () /* items */ {
+    <missing>
+}
 
 error 129..135: function `secret` is private
 error 281..310: the name `same` is defined multiple times
 error 441..447: cannot find function `scoped` in this scope
 error 457..463: cannot find function `scoped` in this scope
-error 657..683: expected an expression
-error 657..683: expected an expression
+error 657..660: expected an expression
+error 657..660: macro expansion ignores keyword `use` and any tokens following
+error 657..660: expected an expression
+error 657..660: macro expansion ignores keyword `use` and any tokens following

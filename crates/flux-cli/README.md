@@ -228,7 +228,7 @@ HIR input trace.
 Compiled Flux host executables are reused when their compiler, source graph,
 includes, configuration, observed environment and native runtime inputs match.
 Generated macro-host wrappers also check the original physical root and exact
-wrapper contents. Build scripts still execute each invocation. Procedural macros
+wrapper contents. A build script runs again only when its inputs change. Procedural macros
 still expand each invocation because they can read arbitrary external state.
 When the current expanded crate identity matches a previous checked result,
 `Reused <crate> after expansion` skips type checking, MIR and backend work.
@@ -294,8 +294,8 @@ require ASCII. Unknown modern directives and unsupported linker arguments
 fail explicitly. Native library and search-path directives reach target linking.
 Build scripts receive the `-j` limit in `NUM_JOBS`.
 
-Each invocation runs build scripts with Flux, reusing their compiled executables
-when inputs match. A rustc host unit is reused when its command, its dependencies' fingerprints, and every source
+Flux compiles and runs build scripts, reusing their compiled executables and
+their output when inputs match. A rustc host unit is reused when its command, its dependencies' fingerprints, and every source
 file and environment variable in its rustc dep-info are unchanged; otherwise it
 is rebuilt. Independent rustc units run in parallel within the `-j` limit,
 while Flux compiles and runs build scripts on the driver thread. Host tools use

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import math
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import time
 import threading
+import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS = ("all", "syntax", "names", "inference", "borrowing", "codegen", "library", "graphs", "units")
@@ -259,6 +261,17 @@ def program_references(path: str, available: list[Target]) -> set[Target]:
     return selected
 
 
+def embedded_sources(target: Target) -> set[str]:
+    """Repository paths that a test file includes or declares as modules."""
+    source = Path(target.source)
+    try:
+        text = source.read_text()
+    except OSError:
+        return set()
+    references = re.findall(r'(?:include(?:_str|_bytes)?!\(\s*|#\[path\s*=\s*)"([^"]+)"', text)
+    return {os.path.relpath(os.path.normpath(source.parent / r), ROOT).replace(os.sep, "/") for r in references}
+
+
 def affected(metadata: dict, paths: list[str], available: list[Target],
              untracked: set[str] = frozenset()) -> set[Target]:
     """Production edits select the reverse dependency closure; unknown paths select all.
@@ -269,6 +282,10 @@ def affected(metadata: dict, paths: list[str], available: list[Target],
              for name, p in packages.items()}
     selected: set[Target] = set()
     changed_packages: set[str] = set()
+    # Cargo dependencies do not cover tests that embed another crate's sources.
+    sources = {path for path in paths if path.startswith("crates/") and path.endswith(".rs")}
+    if sources:
+        selected.update(t for t in available if t.kind == "test" and embedded_sources(t) & sources)
     for path in paths:
         if path.endswith(".md") or path.startswith("docs/"):
             continue
@@ -441,6 +458,27 @@ def listed_tests(executable: Path, test_filter: str | None, cwd: Path, env: dict
     result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, text=True, timeout=timeout)
     return sum(line.endswith(": test") for line in result.stdout.splitlines())
+
+
+def listed_runner_tests(test_filter: str) -> int:
+    loader = unittest.TestLoader()
+    loader.testNamePatterns = [f"*{test_filter}*"]
+    return loader.discover(str(ROOT / "scripts"), "test_*.py").countTestCases()
+
+
+def matching(selected: list[Target], executables: dict[Target, Path], test_filter: str, jobs: int) -> list[Target]:
+    """The selected targets in which a function filter selects any test."""
+    def matches(target: Target) -> bool:
+        if target.kind == "python":
+            return listed_runner_tests(test_filter) > 0
+        return listed_tests(executables[target], test_filter, Path(target.source).parent.parent,
+                            os.environ.copy(), TIMEOUT_UNKNOWN) > 0
+
+    with ThreadPoolExecutor(jobs) as pool:
+        found = [target for target, match in zip(selected, pool.map(matches, selected)) if match]
+    if not found:
+        raise RuntimeError(f"filter {test_filter!r} selected no test functions")
+    return found
 
 
 def run_target(target: Target, executable: Path, args: argparse.Namespace,
@@ -634,6 +672,10 @@ def main() -> int:
     }, indent=2) + "\n")
     executables = build(args.cargo, selected, directory, complete=selected == available, require_compiler=True,
                         profile=args.profile)
+    if args.filter and not args.fast:
+        found = set(matching(selected, executables, args.filter, args.jobs))
+        pool = [t for t in pool if t in found]
+        exclusive = [t for t in exclusive if t in found]
     deduplicate = owns_native_sweep(selected, args)
     records = []
 

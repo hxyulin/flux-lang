@@ -2,7 +2,7 @@ fn call<T, F>(f@0: F) -> Option<T> where F: FnOnce<(), Output = T> {
     Option::Some(f@0())
 }
 
-fn show<T>(t@0: &T) -> String where T: std::fmt::Debug {
+fn show<T>(t@0: &T) -> String where T: std::fmt::Debug /* items */ {
     format(Arguments::new_v1((&[""]), (&match ((&t@0),) {
         args@1 => [Argument::new_debug(args@1.0)],
     })))
@@ -16,7 +16,7 @@ fn opaque() -> <opaque 0> {
     |x@0| (x@0 + 1)
 }
 
-fn main() -> () {
+fn main() -> () /* items */ {
     {
         _print(Arguments::new_v1((&["", "\n"]), (&match ((&call(|| 3)),) {
             args@0 => [Argument::new_debug(args@0.0)],

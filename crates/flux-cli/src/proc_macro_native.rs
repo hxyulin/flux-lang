@@ -42,9 +42,7 @@ pub(crate) fn build_host_graph(
         .map_err(|e| format!("cannot create macro host directory: {e}"))?;
     let output = output.canonicalize().map_err(|e| e.to_string())?;
     let source = source.canonicalize().map_err(|e| e.to_string())?;
-    let runtime = output.join("runtime");
-    std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
-    flux_proc_macro::write_sources(&runtime).map_err(|e| e.to_string())?;
+    let runtime = runtime(&output)?;
     for source in &mut sources {
         for (_, dependency) in &mut source.dependencies {
             *dependency += 1;
@@ -63,20 +61,7 @@ pub(crate) fn build_host_graph(
     let root = sources.last_mut().ok_or("missing macro root source")?;
     root.file = source.clone();
     root.cfg.names.push(Symbol::intern("proc_macro"));
-    sources.insert(
-        0,
-        SourceInput {
-            edition: Edition::E2024,
-            file: runtime.join("lib.rs"),
-            name: "proc_macro".into(),
-            dependencies: Vec::new(),
-            package_identity: None,
-            host_macros: None,
-            compilation_dir: None,
-            environment: None,
-            cfg: CrateCfg::default(),
-        },
-    );
+    sources.insert(0, runtime);
     let executable = output.join("host");
     let exports = crate::build::compile_macro_host(
         CompileRequest {
@@ -102,6 +87,25 @@ pub(crate) fn build_host_graph(
     )?
     .ok_or("cannot compile procedural macro host with flux")?;
     Ok(local::descriptors(&executable, exports))
+}
+
+/// Writes the `proc_macro` crate that macro hosts use below `directory`.
+pub(crate) fn runtime(directory: &Path) -> Result<SourceInput, String> {
+    let runtime = directory.join("runtime");
+    std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
+    flux_proc_macro::write_sources(&runtime).map_err(|e| e.to_string())?;
+    Ok(SourceInput {
+        edition: Edition::E2024,
+        file: runtime.join("lib.rs"),
+        name: "proc_macro".into(),
+        dependencies: Vec::new(),
+        package_identity: None,
+        host_macros: None,
+        compilation_dir: None,
+        environment: None,
+        cfg: CrateCfg::default(),
+        hide_warnings: false,
+    })
 }
 
 fn generate_runner(exports: &[Export]) -> String {

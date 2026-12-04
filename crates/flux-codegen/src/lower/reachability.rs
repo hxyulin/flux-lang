@@ -4,6 +4,7 @@ use flux_hir::{
     ConstId, CrateId, FunctionId, Hir, ItemTree, ModuleId, Owner, StructId, TraitId, TypeRef,
     Visibility,
 };
+use flux_mir::drop_parameters::FileDropParameters;
 use flux_mir::{
     Body, Constant, FileMir, Operand, Place, PlaceTy, Rvalue, StatementKind, TerminatorKind,
 };
@@ -243,7 +244,7 @@ struct Reach<'a> {
     const_functions: FxHashSet<(FunctionId, flux_ty::GenericArgs)>,
     runtime_functions: FxHashSet<(FunctionId, flux_ty::GenericArgs)>,
     work: Vec<Template>,
-    drop_parameters: OnceCell<FxHashMap<FunctionId, DropParameters>>,
+    drop_parameters: OnceCell<FileDropParameters<'a>>,
     current: Vec<Context>,
     constants: FxHashSet<(ConstId, flux_ty::GenericArgs)>,
     statics: FxHashSet<ConstId>,
@@ -931,8 +932,8 @@ impl<'a> Reach<'a> {
         if runtime && args.iter().any(|ty| ty.has_params()) {
             let effects = self
                 .drop_parameters
-                .get_or_init(|| drop_parameters(self.items, self.sigs, self.mir))
-                .get(&f)
+                .get_or_init(|| FileDropParameters::collect(self.items, self.sigs, self.mir))
+                .get(f)
                 .cloned()
                 .unwrap_or_default();
             for index in effects.owned {
@@ -1478,139 +1479,6 @@ fn template_key(args: flux_ty::GenericArgs) -> flux_ty::GenericArgs {
             .map(|&ty| visit(ty, &mut memo, &mut next))
             .collect::<Vec<_>>(),
     )
-}
-
-#[derive(Clone, Default)]
-struct DropParameters {
-    owned: FxHashSet<u32>,
-    // A projection may return an owned value of a nested argument even when
-    // the receiver itself is a reference or a non-owning wrapper.
-    projected: FxHashSet<u32>,
-}
-impl DropParameters {
-    fn extend(&mut self, other: Self) -> bool {
-        let mut changed = false;
-        for index in other.owned {
-            changed |= self.owned.insert(index);
-        }
-        for index in other.projected {
-            changed |= self.projected.insert(index);
-        }
-        changed
-    }
-}
-
-// Native drop glue follows ownership effects, not every type mentioned by a
-// generic call. The finite parameter sets propagate through call edges without
-// constructing the corresponding nested adapter types.
-fn drop_parameters(
-    items: &ItemTree,
-    sigs: &Signatures,
-    mir: &FileMir,
-) -> FxHashMap<FunctionId, DropParameters> {
-    fn parameters(items: &ItemTree, ty: Ty, projected: bool) -> DropParameters {
-        let mut result = DropParameters::default();
-        let mut pending = vec![(ty, projected)];
-        let mut seen = FxHashSet::default();
-        while let Some((ty, mut projected)) = pending.pop() {
-            if !ty.has_params() || !seen.insert((ty, projected)) {
-                continue;
-            }
-            projected |= matches!(ty.kind(), TyKind::Alias(_) | TyKind::Opaque(_));
-            match ty.kind() {
-                TyKind::Param(p) => {
-                    if projected {
-                        result.projected.insert(p.index);
-                    } else {
-                        result.owned.insert(p.index);
-                    }
-                }
-                _ if projected => pending.extend(ty.children().map(|ty| (ty, true))),
-                TyKind::Ref(..) | TyKind::RawPtr(..) | TyKind::FnDef(_) | TyKind::FnPtr(_) => {}
-                TyKind::Adt(adt, _)
-                    if flux_solve::is_lang_struct(items, adt.strukt, "manually_drop")
-                        || flux_solve::is_lang_struct(items, adt.strukt, "phantom_data") => {}
-                TyKind::Closure(_, args) => pending.extend(
-                    flux_ty::ClosureArgs::split(args)
-                        .upvar_types()
-                        .iter()
-                        .map(|&ty| (ty, false)),
-                ),
-                _ => pending.extend(ty.children().map(|ty| (ty, false))),
-            }
-        }
-        result
-    }
-    let mut drops: FxHashMap<FunctionId, DropParameters> = FxHashMap::default();
-    let mut edges = Vec::new();
-    for (f, function) in items.functions.iter() {
-        if matches!(function.owner, Some(Owner::Trait(_))) && !mir.has_function_body(f) {
-            let count = flux_ty::generic_names(items, function.owner, &function.generics).len();
-            drops
-                .entry(f)
-                .or_default()
-                .projected
-                .extend((0..count).map(|i| i as u32));
-        }
-    }
-    let bodies =
-        std::iter::once(mir)
-            .chain(mir.shared_builtin_mir())
-            .flat_map(|mir| {
-                mir.bodies
-                    .iter()
-                    .chain(mir.closures.iter().filter_map(
-                        |((closure, _), body)| match closure.owner {
-                            ClosureOwner::Function(f) => Some((f, body)),
-                            ClosureOwner::Const(_) => None,
-                        },
-                    ))
-            });
-    for (f, body) in bodies {
-        for block in body.blocks.values() {
-            match &block.terminator.kind {
-                TerminatorKind::Drop { place, .. } => {
-                    drops.entry(f).or_default().extend(parameters(
-                        items,
-                        body.place_ty(place, sigs),
-                        false,
-                    ));
-                }
-                TerminatorKind::Call {
-                    func, generic_args, ..
-                } => edges.push((f, *func, *generic_args)),
-                TerminatorKind::CallIndirect { args, .. } => {
-                    for arg in args {
-                        drops.entry(f).or_default().extend(parameters(
-                            items,
-                            body.operand_ty(arg, sigs),
-                            false,
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    loop {
-        let mut changed = false;
-        for &(owner, callee, args) in &edges {
-            let mut inherited = DropParameters::default();
-            if let Some(dropped) = drops.get(&callee) {
-                for (indices, projected) in [(&dropped.owned, false), (&dropped.projected, true)] {
-                    for &index in indices {
-                        if let Some(&ty) = args.get(index as usize) {
-                            inherited.extend(parameters(items, ty, projected));
-                        }
-                    }
-                }
-            }
-            changed |= drops.entry(owner).or_default().extend(inherited);
-        }
-        if !changed {
-            return drops;
-        }
-    }
 }
 
 #[cfg(test)]

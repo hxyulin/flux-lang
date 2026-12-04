@@ -242,9 +242,11 @@ impl Cx<'_> {
     ) -> Option<Vec<Vec<Var>>> {
         let caller_constraints = self.constraints.len();
         let mut output = None;
-        let async_call = super::async_fn_trait_kind(self.items, predicate.trait_ref.trait_).is_some();
+        let async_call =
+            super::async_fn_trait_kind(self.items, predicate.trait_ref.trait_).is_some();
         for (projection, table) in &self.call_projections {
-            if async_call || !self.is_fn_output(projection.alias)
+            if async_call
+                || !self.is_fn_output(projection.alias)
                 || projection.alias.args.first() != Some(&predicate.self_ty)
                 || projection.alias.args.get(1) != predicate.trait_ref.args.first()
             {
@@ -451,9 +453,10 @@ impl Cx<'_> {
                     TyKind::FnPtr(_) | TyKind::Dynamic(_) => {
                         let (signature, own) = match source.kind() {
                             TyKind::FnPtr(signature) => (signature, own),
-                            TyKind::Dynamic(object) => {
-                                (self.stored_callable_object_signature(object)?, own.get(1..)?)
-                            }
+                            TyKind::Dynamic(object) => (
+                                self.stored_callable_object_signature(object)?,
+                                own.get(1..)?,
+                            ),
                             _ => unreachable!(),
                         };
                         let mut at = 0;

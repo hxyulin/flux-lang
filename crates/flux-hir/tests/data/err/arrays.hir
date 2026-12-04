@@ -1,8 +1,12 @@
 struct W<T>(T);
 
+struct Borrowed<'a>(&'a u8);
+
 trait Tr;
 
 impl<T> W<T>;
+
+impl Borrowed<'_>;
 
 fn W::of_self() -> [u8; {const}] {
     loop#0 {}
@@ -28,6 +32,10 @@ fn generic<T, const M: usize>() -> [T; {const}] {
     loop#6 {}
 }
 
+fn Borrowed::elided_lifetime() -> [u8; {const}] {
+    [0; 2]
+}
+
 fn main() -> () {}
 
 error 201..205: generic `Self` types are currently not permitted in anonymous constants
@@ -42,3 +50,4 @@ error 597..598: generic parameters may not be used in const operations
 error 624..625: generic parameters may not be used in const operations
 error 658..659: generic parameters may not be used in const operations
 error 693..707: constant expression depends on a generic parameter
+error 832..836: generic `Self` types are currently not permitted in anonymous constants

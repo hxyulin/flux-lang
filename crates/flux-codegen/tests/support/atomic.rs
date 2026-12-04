@@ -9,13 +9,15 @@ pub fn operations_on(module: &Module, width: keel_ir::Type) -> Vec<&Function> {
         .iter()
         .filter(|function| function.name.contains("6atomic7storage6Atomic"))
         .filter(|function| {
-            function.layout_insts().any(|(_, inst)| match function.inst_data(inst) {
-                InstData::AtomicLoad { ty, .. } => *ty == width,
-                InstData::AtomicStore { value, .. } => function.value_type(*value) == width,
-                InstData::AtomicCas { args, .. } => function.value_type(args[1]) == width,
-                InstData::AtomicRmw { args, .. } => function.value_type(args[1]) == width,
-                _ => false,
-            })
+            function
+                .layout_insts()
+                .any(|(_, inst)| match function.inst_data(inst) {
+                    InstData::AtomicLoad { ty, .. } => *ty == width,
+                    InstData::AtomicStore { value, .. } => function.value_type(*value) == width,
+                    InstData::AtomicCas { args, .. } => function.value_type(args[1]) == width,
+                    InstData::AtomicRmw { args, .. } => function.value_type(args[1]) == width,
+                    _ => false,
+                })
         })
         .collect();
     assert!(!functions.is_empty(), "no atomic operations on {width:?}");

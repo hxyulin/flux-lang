@@ -22,13 +22,25 @@ struct Dereference<'a> {
 }
 
 impl Evaluator<'_> {
-    pub(super) fn frame_write_origin(pointer: &Value, offset: u64, size: u64) -> Option<LocalOrigin> {
-        let Value::FramePointer { origin, writable: true, write_bounds, .. } = pointer else {
+    pub(super) fn frame_write_origin(
+        pointer: &Value,
+        offset: u64,
+        size: u64,
+    ) -> Option<LocalOrigin> {
+        let Value::FramePointer {
+            origin,
+            writable: true,
+            write_bounds,
+            ..
+        } = pointer
+        else {
             return None;
         };
-        (origin.mutable && write_bounds.is_none_or(|(start, end)| {
-            start <= offset && offset.checked_add(size).is_some_and(|at| at <= end)
-        })).then_some(*origin)
+        (origin.mutable
+            && write_bounds.is_none_or(|(start, end)| {
+                start <= offset && offset.checked_add(size).is_some_and(|at| at <= end)
+            }))
+        .then_some(*origin)
     }
 
     pub(super) fn interior_cell(&self, ty: Ty) -> bool {
@@ -84,8 +96,11 @@ impl Evaluator<'_> {
         {
             *version += 1;
         }
-        if let Some(Dereference { pointer, source, remaining }) =
-            self.deref_base(body, locals, generics, dest, range)?
+        if let Some(Dereference {
+            pointer,
+            source,
+            remaining,
+        }) = self.deref_base(body, locals, generics, dest, range)?
         {
             let ty = body.place_ty(dest, self.sigs).subst(generics);
             let pointer = self.projected_address(
@@ -138,7 +153,8 @@ impl Evaluator<'_> {
         range: TextRange,
     ) -> Result<Value, EvalError> {
         let target_ty = body.place_ty(place, self.sigs).subst(generics);
-        let shared_cell = !raw && mutable == flux_ty::Mutability::Not && self.interior_cell(target_ty);
+        let shared_cell =
+            !raw && mutable == flux_ty::Mutability::Not && self.interior_cell(target_ty);
         if mutable == flux_ty::Mutability::Mut {
             let empty = match target_ty.kind() {
                 TyKind::Array(_, len) => len.as_usize() == Some(0),
@@ -173,48 +189,55 @@ impl Evaluator<'_> {
         } else {
             Ty::new(TyKind::Ref(mutable, target_ty))
         };
-        let (pointer, source, projection) =
-            if let Some(Dereference { pointer, source, remaining }) =
-                self.deref_base(body, locals, generics, place, range)?
+        let (pointer, source, projection) = if let Some(Dereference {
+            pointer,
+            source,
+            remaining,
+        }) =
+            self.deref_base(body, locals, generics, place, range)?
+        {
+            (pointer, source, remaining)
+        } else {
+            let value = locals[place.local.index()]
+                .as_ref()
+                .ok_or_else(|| error(range, "use of an uninitialized value".into()))?
+                .clone();
+            let ty = body.locals[place.local].ty.subst(generics);
+            if !shared_cell
+                && mutable != flux_ty::Mutability::Mut
+                && self.inline_interior(&value, ty)
             {
-                (pointer, source, remaining)
-            } else {
-                let value = locals[place.local.index()]
-                    .as_ref()
-                    .ok_or_else(|| error(range, "use of an uninitialized value".into()))?
-                    .clone();
-                let ty = body.locals[place.local].ty.subst(generics);
-                if !shared_cell && mutable != flux_ty::Mutability::Mut && self.inline_interior(&value, ty) {
-                    return Err(error(
-                        range,
-                        "borrowing UnsafeCell in constants is not supported yet".into(),
-                    ));
-                }
-                let writable = matches!(
-                    body.locals[place.local].kind,
-                    crate::LocalKind::Param | crate::LocalKind::User { mutable: true, .. }
-                ) || mutable == flux_ty::Mutability::Mut || shared_cell;
-                let origin = self.local_origin(place.local, writable);
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.frame_memory.entry(origin.token)
-                {
-                    entry.insert(FrameAllocation { ty, value });
-                    self.frame_slots
-                        .last_mut()
-                        .unwrap()
-                        .push((place.local.index(), origin.token));
-                }
-                (
-                    Value::FramePointer {
-                        origin,
-                        ty,
-                        writable: mutable == flux_ty::Mutability::Mut || shared_cell,
-                        write_bounds: None,
-                    },
-                    Ty::raw_ptr(mutable, ty),
-                    &place.projection[..],
-                )
-            };
+                return Err(error(
+                    range,
+                    "borrowing UnsafeCell in constants is not supported yet".into(),
+                ));
+            }
+            let writable = matches!(
+                body.locals[place.local].kind,
+                crate::LocalKind::Param | crate::LocalKind::User { mutable: true, .. }
+            ) || mutable == flux_ty::Mutability::Mut
+                || shared_cell;
+            let origin = self.local_origin(place.local, writable);
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.frame_memory.entry(origin.token)
+            {
+                entry.insert(FrameAllocation { ty, value });
+                self.frame_slots
+                    .last_mut()
+                    .unwrap()
+                    .push((place.local.index(), origin.token));
+            }
+            (
+                Value::FramePointer {
+                    origin,
+                    ty,
+                    writable: mutable == flux_ty::Mutability::Mut || shared_cell,
+                    write_bounds: None,
+                },
+                Ty::raw_ptr(mutable, ty),
+                &place.projection[..],
+            )
+        };
         let mut pointer =
             self.projected_address(pointer, source, projection, locals, target, range)?;
         if mutable == flux_ty::Mutability::Not {
@@ -241,8 +264,15 @@ impl Evaluator<'_> {
         place: &Place,
         range: TextRange,
     ) -> bool {
-        place.projection.iter().skip(1).any(|p| *p == ProjectionElem::Deref)
-            && self.deref_base(body, locals, generics, place, range).ok().flatten()
+        place
+            .projection
+            .iter()
+            .skip(1)
+            .any(|p| *p == ProjectionElem::Deref)
+            && self
+                .deref_base(body, locals, generics, place, range)
+                .ok()
+                .flatten()
                 .is_some_and(|base| Self::is_frame_pointer(&base.pointer))
     }
 
@@ -256,7 +286,11 @@ impl Evaluator<'_> {
         place: &'p Place,
         range: TextRange,
     ) -> Result<Option<Dereference<'p>>, EvalError> {
-        let Some(index) = place.projection.iter().rposition(|p| *p == ProjectionElem::Deref) else {
+        let Some(index) = place
+            .projection
+            .iter()
+            .rposition(|p| *p == ProjectionElem::Deref)
+        else {
             return Ok(None);
         };
         let base = Place {
@@ -265,7 +299,11 @@ impl Evaluator<'_> {
         };
         let source = body.place_ty(&base, self.sigs).subst(generics);
         let pointer = self.operand(body, locals, generics, &Operand::Copy(base), range)?;
-        Ok(Some(Dereference { pointer, source, remaining: &place.projection[index + 1..] }))
+        Ok(Some(Dereference {
+            pointer,
+            source,
+            remaining: &place.projection[index + 1..],
+        }))
     }
     pub(super) fn frame_slice_view(
         &mut self,
@@ -300,11 +338,15 @@ impl Evaluator<'_> {
     }
     fn restrict_frame_writes(value: &mut Value, bounds: Option<(u64, u64)>) {
         match value {
-            Value::FramePointer { writable, write_bounds, .. } => {
+            Value::FramePointer {
+                writable,
+                write_bounds,
+                ..
+            } => {
                 if let Some((start, end)) = bounds {
-                    *write_bounds = Some(write_bounds.map_or((start, end), |(lo, hi)| {
-                        (lo.max(start), hi.min(end))
-                    }));
+                    *write_bounds = Some(
+                        write_bounds.map_or((start, end), |(lo, hi)| (lo.max(start), hi.min(end))),
+                    );
                 } else {
                     *writable = false;
                 }
@@ -326,8 +368,13 @@ impl Evaluator<'_> {
         self.initialized(&value, target, range)?;
         let (base, _, offset) = self.pointer_origin(pointer.clone(), pointer_ty, range)?;
         let target_layout = self.view_layout(target, range)?;
-        let origin = Self::frame_write_origin(&base, offset, target_layout.size)
-            .ok_or_else(|| error(range, "constant writes require mutable local storage".into()))?;
+        let origin =
+            Self::frame_write_origin(&base, offset, target_layout.size).ok_or_else(|| {
+                error(
+                    range,
+                    "constant writes require mutable local storage".into(),
+                )
+            })?;
         let allocation = self.frame_allocation(origin, range)?;
         let ty = allocation.ty;
         let layout = self.view_layout(ty, range)?;
@@ -397,7 +444,7 @@ impl Evaluator<'_> {
             return Ok(false);
         }
         if let Value::ByteFill { byte, .. } = *value
-            && !self.keeps_byte_fill(ty)
+            && !self.keeps_byte_fill(ty, byte)
         {
             *value = self.decode_byte_fill(ty, byte, range, depth)?;
             return Ok(true);
@@ -604,9 +651,13 @@ impl Evaluator<'_> {
         }
         if let Value::UnionBytes(bytes) = stored
             && target == Ty::int(IntTy::U8)
-            && let Value::Int { bits, ty: IntTy::U8 } = value
+            && let Value::Int {
+                bits,
+                ty: IntTy::U8,
+            } = value
         {
-            let byte = Arc::make_mut(bytes).get_mut(offset as usize)
+            let byte = Arc::make_mut(bytes)
+                .get_mut(offset as usize)
                 .ok_or_else(|| unsupported_view(range))?;
             *byte = bits as u8;
             return Ok(());
@@ -619,13 +670,21 @@ impl Evaluator<'_> {
                 .ok_or_else(|| unsupported_view(range))?;
             let mut field = match stored {
                 Value::Union { field: 0, value } => (**value).clone(),
-                Value::ByteFill { byte, .. } => Value::ByteFill { ty: field_ty, byte: *byte },
+                Value::ByteFill { byte, .. } => Value::ByteFill {
+                    ty: field_ty,
+                    byte: *byte,
+                },
                 Value::Uninit(_) | Value::Union { .. } => Value::Uninit(field_ty),
-                Value::UnionBytes(_) if offset == 0
-                    && self.view_layout(target, range)?.size == self.view_layout(field_ty, range)?.size => {
+                Value::UnionBytes(_)
+                    if offset == 0
+                        && self.view_layout(target, range)?.size
+                            == self.view_layout(field_ty, range)?.size =>
+                {
                     Value::Uninit(field_ty)
                 }
-                Value::UnionBytes(_) => self.memory_value(stored, ty, 0, field_ty, range, depth + 1)?,
+                Value::UnionBytes(_) => {
+                    self.memory_value(stored, ty, 0, field_ty, range, depth + 1)?
+                }
                 _ => return Err(unsupported_view(range)),
             };
             self.write_memory(

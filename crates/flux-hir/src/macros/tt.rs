@@ -3,7 +3,11 @@
 //! of them glued into Rust's tokens (`::`, `=>`) and delimited groups.
 
 use flux_intern::Symbol;
-use flux_syntax::{SyntaxKind, SyntaxNode, T, TextRange, TokenOrigin};
+use flux_syntax::parser::{Fragment, Input, TokenFlags};
+use flux_syntax::{Edition, Parse, SyntaxKind, SyntaxNode, T, TextRange, TokenOrigin};
+
+use super::CallSite;
+use super::mbe::FragKind;
 
 /// One raw token of a macro's input or output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,13 +25,30 @@ pub(crate) struct Tok {
 pub(crate) const SOURCE_GROUP: u32 = 1;
 
 impl Tok {
-    pub(crate) fn is_union_keyword(&self) -> bool {
-        self.kind == SyntaxKind::IDENT && self.text.as_str() == "union"
+    /// What the parser knows about the token besides its kind.
+    fn flags(&self) -> TokenFlags {
+        let flags = TokenFlags::of_text(self.kind, self.text.as_str())
+            .with(self.origin.token_flags(self.kind));
+        if self.joint {
+            flags.with(TokenFlags::JOINT)
+        } else {
+            flags
+        }
     }
 
     pub(crate) fn range(&self) -> TextRange {
         self.origin.range
     }
+}
+
+/// `toks` as the parser reads them, which does not see the markers around
+/// forwarded fragments.
+pub(crate) fn parser_input(toks: &[Tok]) -> Input {
+    let mut input = Input::with_edition(toks.first().map_or(Edition::default(), |t| t.edition));
+    for tok in toks.iter().filter(|t| t.kind != SyntaxKind::COMMENT) {
+        input.push(tok.kind, tok.flags());
+    }
+    input
 }
 
 /// The significant tokens of `node`, inner nodes included, each with its
@@ -52,7 +73,7 @@ pub(crate) fn configured_proc_tokens(
 }
 
 /// [`tokens_of`] for the input of a `macro_rules!` call, keeping the
-/// [`EMPTY_VIS`] markers that an expansion left for empty visibilities.
+/// markers that an expansion left around forwarded fragments.
 pub(crate) fn rules_call_tokens(node: SyntaxNode<'_>, out: &mut Vec<Tok>) {
     tokens_filtered(node, &[], &[], true, out);
 }
@@ -63,19 +84,59 @@ pub(crate) fn rules_call_tokens(node: SyntaxNode<'_>, out: &mut Vec<Tok>) {
 /// is a comment, so everything but a `macro_rules!` matcher skips it.
 pub(crate) const EMPTY_VIS: &str = "/*vis*/";
 
+/// What an expansion writes after a fragment that it forwards to another
+/// macro; see [`FragKind::marker`] for what it writes before.
+pub(crate) const FRAGMENT_END: &str = "/*>*/";
+
 impl Tok {
     pub(crate) fn is_empty_vis(&self) -> bool {
         self.kind == SyntaxKind::COMMENT && self.text.as_str() == EMPTY_VIS
     }
-}
-fn doc_comment(text: &str) -> Option<(bool, String)> {
-    let inner = text.starts_with("//!") || text.starts_with("/*!");
-    let doc = inner
-        || (text.starts_with("///") && !text.starts_with("////"))
-        || (text.starts_with("/**") && !text.starts_with("/***") && text != "/**/");
-    if !doc {
-        return None;
+
+    pub(crate) fn is_fragment_end(&self) -> bool {
+        self.kind == SyntaxKind::COMMENT && self.text.as_str() == FRAGMENT_END
     }
+
+    /// The fragment whose invisible group starts here.
+    pub(crate) fn fragment_start(&self) -> Option<FragKind> {
+        match self.kind {
+            SyntaxKind::COMMENT => FragKind::from_marker(self.text.as_str()),
+            T!['('] if self.origin.is_type_fragment() => Some(FragKind::Ty),
+            T!['('] if self.origin.is_expr_fragment() => Some(FragKind::Expr),
+            T!['('] if self.origin.is_stmt_fragment() => Some(FragKind::Stmt),
+            _ => None,
+        }
+    }
+}
+
+/// Parses `toks`, which a macro made at `call`, as `fragment`.
+pub(crate) fn parse(
+    toks: &[Tok],
+    site: &CallSite<'_>,
+    call: TextRange,
+    fragment: Fragment,
+) -> Parse {
+    let mut starts = Vec::with_capacity(toks.len());
+    let text = write_text(toks, &mut starts);
+    let at = || starts.iter().copied().zip(toks);
+    let origins: Vec<_> = at().map(|(start, t)| (start, t.origin)).collect();
+    let kinds: Vec<_> = at().map(|(start, t)| (start, t.kind)).collect();
+    let editions: Vec<_> = at().map(|(start, t)| (start, t.edition)).collect();
+    flux_syntax::parse_expansion_with_token_kinds(
+        text.into(),
+        &origins,
+        &kinds,
+        call,
+        fragment,
+        site.items.edition(site.module),
+    )
+    .with_token_editions(&editions)
+    .with_cfg_options(site.items.crates[site.krate.0 as usize].cfg.clone())
+    .with_outermost_call(site.outermost_call)
+}
+
+fn doc_comment(text: &str) -> Option<(bool, String)> {
+    let inner = flux_syntax::lexer::doc_comment(text)?;
     let text = if text.starts_with("//") {
         &text[3..]
     } else {
@@ -95,14 +156,18 @@ fn tokens_filtered(
 ) {
     let tree = node.tree();
     // Only an expansion's tree has origins, and only an expansion writes
-    // the marker.
+    // markers.
     let markers = markers && tree.is_expansion();
+    let is_marker = |text: &str| {
+        markers
+            && (text == EMPTY_VIS || text == FRAGMENT_END || FragKind::from_marker(text).is_some())
+    };
     let mut tokens = node
         .tokens()
         .filter(|t| {
             (!t.kind().is_trivia()
                 || (t.kind() == SyntaxKind::COMMENT
-                    && (doc_comment(t.text()).is_some() || (markers && t.text() == EMPTY_VIS))))
+                    && (doc_comment(t.text()).is_some() || is_marker(t.text()))))
                 && !skip.iter().any(|range| {
                     range.start() <= t.raw_range().start() && t.raw_range().end() <= range.end()
                 })
@@ -137,11 +202,11 @@ fn tokens_filtered(
             ctxt: 0,
         });
         if token.kind() == SyntaxKind::COMMENT {
-            if token.text() == EMPTY_VIS {
+            if is_marker(token.text()) {
                 out.push(Tok {
                     edition: token.edition(),
                     kind: SyntaxKind::COMMENT,
-                    text: Symbol::intern(EMPTY_VIS),
+                    text: Symbol::intern(token.text()),
                     joint: false,
                     origin,
                 });
@@ -403,13 +468,14 @@ pub(crate) fn write_text(toks: &[Tok], starts: &mut Vec<u32>) -> String {
     text
 }
 
-/// `toks` as source text with the spacing they were written with:
-/// rustc's `stringify!`, approximately.
+/// `toks` as rustc's `stringify!` prints them, except that rustc breaks
+/// lines longer than 78 columns.
 ///
 /// Tokens that came from the source are spaced as they were written
 /// there, even after passing through other macros (`dbg!(a+b)`'s
-/// `stringify!($val)`), and the parentheses that keep an expression
-/// fragment one expression, which are nowhere in the source, are left
+/// `stringify!($val)`), except where [`space_between`] drops the space.
+/// Those a macro's definition wrote are as if spaces surrounded them. The
+/// parentheses that keep an expression fragment one expression are left
 /// out, as rustc prints the fragment's expression.
 pub(crate) fn pretty(toks: &[Tok]) -> String {
     let invisible = |t: &Tok| {
@@ -417,24 +483,69 @@ pub(crate) fn pretty(toks: &[Tok]) -> String {
             && t.origin.range.is_empty()
             && t.origin.source_group() != TokenOrigin::SYNTHETIC
     };
+    let toks: Vec<Tok> = toks.iter().filter(|t| !invisible(t)).copied().collect();
+    // Whether the source or the macro's definition has a space after `p`.
+    let gap = |p: &Tok, t: &Tok| {
+        let group = p.origin.source_group();
+        let delimiter = is_open(p.kind) || is_close(p.kind);
+        if !matches!(group, SOURCE_GROUP | TokenOrigin::SYNTHETIC) && !delimiter {
+            true
+        } else if group == t.origin.source_group()
+            && group != TokenOrigin::SYNTHETIC
+            && p.origin.range.end() <= t.origin.range.start()
+        {
+            p.origin.range.end() < t.origin.range.start()
+        } else {
+            !p.joint
+        }
+    };
     let mut text = String::new();
-    let mut prev: Option<&Tok> = None;
-    for t in toks.iter().filter(|t| !invisible(t)) {
+    let mut prev: Option<Glued> = None;
+    // For each open delimiter, whether a space follows it.
+    let mut open = Vec::new();
+    for g in glue(&toks) {
         if let Some(p) = prev {
-            let from_source = p.origin.source_group() == t.origin.source_group()
-                && p.origin.source_group() != TokenOrigin::SYNTHETIC
-                && p.origin.range.end() <= t.origin.range.start();
-            let space = if from_source {
-                p.origin.range.end() < t.origin.range.start()
+            let last = &toks[(p.raw + p.len - 1) as usize];
+            let first = &toks[g.raw as usize];
+            let space = if is_close(g.kind) {
+                open.pop().unwrap_or(false) && !is_open(p.kind)
+            } else if is_open(p.kind) {
+                let space = p.kind == T!['{'] && gap(last, first);
+                if let Some(open) = open.last_mut() {
+                    *open = space;
+                }
+                space
             } else {
-                !p.joint
+                gap(last, first) && space_between(p.kind, g.kind)
             };
             if space {
                 text.push(' ');
             }
         }
-        text.push_str(t.text.as_str());
-        prev = Some(t);
+        if is_open(g.kind) {
+            open.push(false);
+        }
+        for t in &toks[g.raw as usize..(g.raw + g.len) as usize] {
+            text.push_str(t.text.as_str());
+        }
+        prev = Some(g);
     }
     text
+}
+
+/// Whether rustc prints the space between tokens `a` and `b`: its
+/// function of the same name.
+fn space_between(a: SyntaxKind, b: SyntaxKind) -> bool {
+    let reserved = a == T![_] || a.is_keyword();
+    let name = a == SyntaxKind::IDENT || reserved;
+    let punct = a.is_punct() && !is_close(a) && a != T![_];
+    match b {
+        T![,] | T![;] | T![.] if !punct => false,
+        T![!] if name => reserved,
+        T!['('] if name => reserved && !matches!(a, T![fn] | T![Self] | T![pub]),
+        T!['['] if a == T![#] => false,
+        _ if a == T![.] => b.is_punct() && !is_open(b) && b != T![_],
+        _ if a == T![$] => b != SyntaxKind::IDENT && !b.is_keyword(),
+        _ => true,
+    }
 }

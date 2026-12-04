@@ -57,7 +57,9 @@ fn source(hir: &Hir, sigs: &Signatures, mir: &FileMir, capture: Ty) -> Source {
     let TyKind::Closure(id, args) = capture.kind() else {
         panic!("coroutine capture is a closure");
     };
-    let template = &mir.closures[&(id, ClosureKind::FnOnce)];
+    let template = mir
+        .closure_body(id, ClosureKind::FnOnce)
+        .expect("coroutine capture has a body");
     let body = crate::mono::subst_body(hir, sigs, template, ClosureArgs::split(args).parent);
     let mut fields = vec![Ty::int(IntTy::Usize)];
     fields.extend(body.locals.values().map(|local| local.ty));
@@ -378,6 +380,7 @@ fn resume(
     );
     body.c_strings = source.body.c_strings.clone();
     body.promoted = source.body.promoted.clone();
+    body.inline_constants = source.body.inline_constants.clone();
     for (_, data) in source.body.blocks.iter() {
         let mut statements = Vec::new();
         for statement in &data.statements {

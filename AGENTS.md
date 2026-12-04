@@ -41,8 +41,11 @@ flux is an experimental compiler for a subset of Rust (edition 2024). Use
   `tests/difftest/bugs/` holds minimized reproducers of what it found.
 - `crates/flux-intern/`: global `Symbol` interner and predefined symbols.
 - `crates/flux-arena/`: `DroplessArena` and typed `Arena<T>`/`Idx<T>`.
-- `crates/flux-cli/`: the `flux` binary (`lex`, `parse`, `hir`, `mir`,
-  `check`, `build`, `run`).
+- `crates/flux-cli/`: the `fluxc` compiler binary (`lex`, `parse`, `hir`,
+  `mir`, `check`, `build`, `run`) and the `flux` package manager (`build`,
+  `test`, `package`, `fetch`).
+- `crates/flux-proc-macro/`: token trees and the host process protocol for
+  procedural macros.
 - `crates/flux-syntax/tests/data/parser/`: parser fixtures. `ok/` must parse
   cleanly, `err/` must report errors; each `.rs` has a `.rast` snapshot.
 - `examples/`: small programs for trying the CLI.

@@ -337,7 +337,10 @@ impl Cx<'_> {
         if args.len() != self.items.impls[imp].generics.len()
             || header.header_selections.iter().any(|rows| !rows.is_empty())
             || !header.projection_bounds.is_empty()
-            || sigs.impl_projections.get(imp).is_some_and(|rows| !rows.is_empty())
+            || sigs
+                .impl_projections
+                .get(imp)
+                .is_some_and(|rows| !rows.is_empty())
             || predicates.len() != header.bound_selfs.len()
             || predicates.len() != header.bound_traits.len()
         {
@@ -379,12 +382,22 @@ impl Cx<'_> {
                 }
             }
         }
-        for ((&predicate, subject), rows) in predicates.iter().zip(&header.bound_selfs).zip(&header.bound_traits) {
+        for ((&predicate, subject), rows) in predicates
+            .iter()
+            .zip(&header.bound_selfs)
+            .zip(&header.bound_traits)
+        {
             self.prove_bound(predicate, subject, rows, &lifetimes, args, &types, range, 0);
         }
         let template = *sigs.consts.get(id)?;
         let value = self.normalize(template.subst(args));
-        let row = self.instantiate_sig(template, sigs.regions.consts.get(id)?, &mut { map }, args, &types)?;
+        let row = self.instantiate_sig(
+            template,
+            sigs.regions.consts.get(id)?,
+            &mut { map },
+            args,
+            &types,
+        )?;
         (row.len() == self.slots(value) as usize).then_some((value, row))
     }
 

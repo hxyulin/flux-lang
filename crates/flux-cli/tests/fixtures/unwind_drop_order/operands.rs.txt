@@ -1,0 +1,234 @@
+// Operands and temporaries left over when an operand returns early or panics.
+struct D(&'static str);
+impl Drop for D {
+    fn drop(&mut self) {
+        println!("drop {}", self.0)
+    }
+}
+impl D {
+    fn none(&self) -> Option<D> {
+        FAIL.with(|f| {
+            if f.get() {
+                panic!()
+            }
+        });
+        None
+    }
+    fn r(&self) -> &D {
+        self
+    }
+    fn take(self, _: D) -> bool {
+        true
+    }
+}
+thread_local! { static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+fn g(_: D, _: D) -> bool {
+    true
+}
+fn o(_: D, _: D) -> Option<bool> {
+    None
+}
+fn k(_: &D, _: D) -> D {
+    D("k")
+}
+fn i(_: bool, _: D) -> Option<bool> {
+    None
+}
+fn tail() -> Option<bool> {
+    o(D("a"), D("b").none()?)
+}
+fn tail2() -> Option<bool> {
+    i(g(D("a"), D("b").none()?), D("c"))
+}
+fn tail3() -> Option<bool> {
+    i(g(D("a"), k(&D("x"), D("y"))), D("b").none()?)
+}
+fn stmt() -> Option<bool> {
+    g(D("a"), D("b").none()?);
+    None
+}
+fn init() -> Option<bool> {
+    let x = g(D("a"), D("b").none()?);
+    Some(x)
+}
+fn cond() -> Option<bool> {
+    if g(D("a"), D("b").none()?) {
+        return None;
+    }
+    None
+}
+fn and() -> Option<bool> {
+    let x = true && g(D("a"), D("b").none()?);
+    Some(x)
+}
+fn andl() -> Option<bool> {
+    let x = g(D("a"), D("b").none()?) && true;
+    Some(x)
+}
+fn arm() -> Option<bool> {
+    match 1 {
+        1 => o(D("a"), D("b").none()?),
+        _ => None,
+    }
+}
+fn guard() -> Option<bool> {
+    match 1 {
+        1 if g(D("a"), D("b").none()?) => None,
+        _ => None,
+    }
+}
+fn then() -> Option<bool> {
+    if true {
+        o(D("a"), D("b").none()?)
+    } else {
+        None
+    }
+}
+fn whl() -> Option<bool> {
+    while g(D("a"), D("b").none()?) {}
+    None
+}
+fn scrut() -> Option<bool> {
+    match g(D("a"), D("b").none()?) {
+        _ => None,
+    }
+}
+fn iflet() -> Option<bool> {
+    if let Some(_) = o(D("a"), D("b").none()?) {
+        None
+    } else {
+        None
+    }
+}
+fn retn() -> Option<bool> {
+    return o(D("a"), D("b").none()?);
+}
+fn strukt() -> Option<(D, D)> {
+    let x = (D("a"), D("b").none()?);
+    Some(x)
+}
+fn tup() -> (D, Option<D>) {
+    (D("a"), D("b").none())
+}
+fn recv() -> Option<bool> {
+    let x = D("a").take(D("b").none()?);
+    Some(x)
+}
+fn recvt() -> Option<bool> {
+    let f = || -> Option<bool> { i(true, D("b").none()?) };
+    f();
+    match 0 {
+        _ => i(D("a").take(D("b").none()?), D("z")),
+    }
+}
+fn clo() -> Option<bool> {
+    let f = || o(D("a"), D("b").none()?);
+    f()
+}
+fn blk() -> Option<bool> {
+    let x = { o(D("a"), D("b").none()?) };
+    x
+}
+fn lop() -> Option<bool> {
+    loop {
+        break o(D("a"), D("b").none()?);
+    }
+}
+fn bin() -> Option<bool> {
+    let x = g(D("a"), k(&D("q"), D("r"))) == g(D("c"), D("b").none()?);
+    Some(x)
+}
+fn refr() -> Option<bool> {
+    let x = &g(D("a"), D("b").none()?);
+    Some(*x)
+}
+fn boxd() -> Option<Box<D>> {
+    Some(Box::new(D("b").none()?))
+}
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let fs: &[(&str, fn())] = &[
+        ("tail", || {
+            tail();
+        }),
+        ("tail2", || {
+            tail2();
+        }),
+        ("tail3", || {
+            tail3();
+        }),
+        ("stmt", || {
+            stmt();
+        }),
+        ("init", || {
+            init();
+        }),
+        ("cond", || {
+            cond();
+        }),
+        ("and", || {
+            and();
+        }),
+        ("andl", || {
+            andl();
+        }),
+        ("arm", || {
+            arm();
+        }),
+        ("guard", || {
+            guard();
+        }),
+        ("then", || {
+            then();
+        }),
+        ("while", || {
+            whl();
+        }),
+        ("scrut", || {
+            scrut();
+        }),
+        ("iflet", || {
+            iflet();
+        }),
+        ("retn", || {
+            retn();
+        }),
+        ("struct", || {
+            strukt();
+        }),
+        ("tup", || {
+            tup();
+        }),
+        ("recv", || {
+            recv();
+        }),
+        ("recvt", || {
+            recvt();
+        }),
+        ("clo", || {
+            clo();
+        }),
+        ("blk", || {
+            blk();
+        }),
+        ("loop", || {
+            lop();
+        }),
+        ("bin", || {
+            bin();
+        }),
+        ("ref", || {
+            refr();
+        }),
+        ("box", || {
+            boxd();
+        }),
+    ];
+    for fail in [false, true] {
+        FAIL.with(|f| f.set(fail));
+        for (n, f) in fs {
+            println!("-- {n} {fail}");
+            let _ = std::panic::catch_unwind(f);
+        }
+    }
+}

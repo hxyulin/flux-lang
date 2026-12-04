@@ -26,6 +26,13 @@ pub(super) fn type_no_bounds(p: &mut Parser<'_>) {
 }
 
 fn type_inner(p: &mut Parser<'_>, allow_bounds: bool) {
+    if p.enter() {
+        type_unguarded(p, allow_bounds);
+        p.leave();
+    }
+}
+
+fn type_unguarded(p: &mut Parser<'_>, allow_bounds: bool) {
     if p.at_contextual_dyn()
         && (NAME_REF_FIRST.contains(p.nth(1))
             || matches!(p.nth(1), LIFETIME_IDENT | T![for] | T!['('] | T![?]))

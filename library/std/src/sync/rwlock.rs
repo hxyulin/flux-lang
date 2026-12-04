@@ -1,19 +1,24 @@
-//! A spin-waiting reader/writer lock with no fairness guarantee.
+//! A reader/writer lock whose waiters spin briefly and then sleep, with no
+//! fairness guarantee.
 
 use core::cell::UnsafeCell;
 use core::default::Default;
 use core::marker::{PhantomData, Send, Sync};
 use core::ops::{Deref, DerefMut, Drop};
 use core::result::Result::{Err, Ok};
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU32, AtomicUsize};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-use super::{LockResult, PoisonError};
+use super::{LockResult, PoisonError, futex};
 
-const WRITE: usize = usize::MAX;
+/// The number of readers, or `WRITE` for a writer.
+const HOLDERS: u32 = u32::MAX >> 1;
+const WRITE: u32 = HOLDERS;
+/// Whether threads may be asleep, waiting for the holders to be fewer.
+const WAITING: u32 = 1 << 31;
 
 pub struct RwLock<T: ?Sized> {
-    state: AtomicUsize,
+    state: AtomicU32,
     poisoned: AtomicUsize,
     value: UnsafeCell<T>,
 }
@@ -26,7 +31,7 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
 impl<T> RwLock<T> {
     pub const fn new(value: T) -> RwLock<T> {
         RwLock {
-            state: AtomicUsize::new(0),
+            state: AtomicU32::new(0),
             poisoned: AtomicUsize::new(0),
             value: UnsafeCell::new(value),
         }
@@ -42,18 +47,64 @@ impl<T> RwLock<T> {
 }
 
 impl<T: ?Sized> RwLock<T> {
-    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
-        loop {
-            let state = self.state.load(Relaxed);
-            if state < WRITE - 1 && self.state.compare_exchange(state, state + 1, Acquire, Relaxed).is_ok() {
-                let guard = RwLockReadGuard { lock: self, marker: PhantomData };
-                return if self.is_poisoned() { Err(PoisonError::new(guard)) } else { Ok(guard) };
+    /// Adds a reader, or `WRITE` for a writer, if the holders allow it.
+    fn acquire(&self, holder: u32) -> bool {
+        let mut state = self.state.load(Relaxed);
+        while (state & HOLDERS) < if holder == WRITE { 1 } else { WRITE - 1 } {
+            match self.state.compare_exchange_weak(state, state + holder, Acquire, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => state = now,
             }
+        }
+        false
+    }
+
+    /// Waits until the holders may be `free`.
+    #[cold]
+    fn wait(&self, free: impl Fn(u32) -> bool) {
+        // Others asleep are worth no spinning: there is a queue.
+        let state = futex::spin(&self.state, |state| !free(state & HOLDERS) && state & WAITING == 0);
+        if free(state & HOLDERS) {
+            return;
+        }
+        let waiting = state | WAITING;
+        if state == waiting || self.state.compare_exchange(state, waiting, Relaxed, Relaxed).is_ok() {
+            futex::wait(&self.state, waiting);
         }
     }
 
+    /// Leaves `left` readers in place of the writer.
+    fn release_write(&self, left: u32) {
+        // Another thread may free the lock once it is released.
+        let futex: *const AtomicU32 = &self.state;
+        if self.state.swap(left, Release) & WAITING != 0 {
+            futex::wake_all(futex);
+        }
+    }
+
+    fn release_read(&self) {
+        let futex: *const AtomicU32 = &self.state;
+        // Only a writer waits for readers, and only for the last one. If
+        // another reader came in between, it is the last one.
+        if self.state.fetch_sub(1, Release) == WAITING | 1
+            && self.state.compare_exchange(WAITING, 0, Relaxed, Relaxed).is_ok()
+        {
+            futex::wake_all(futex);
+        }
+    }
+
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
+        while !self.acquire(1) {
+            self.wait(|holders| holders < WRITE - 1);
+        }
+        let guard = RwLockReadGuard { lock: self, marker: PhantomData };
+        if self.is_poisoned() { Err(PoisonError::new(guard)) } else { Ok(guard) }
+    }
+
     pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
-        while self.state.compare_exchange(0, WRITE, Acquire, Relaxed).is_err() {}
+        while !self.acquire(WRITE) {
+            self.wait(|holders| holders == 0);
+        }
         let guard = RwLockWriteGuard {
             lock: self,
             panicking: crate::thread::panicking(),
@@ -125,13 +176,13 @@ impl<'a, T: ?Sized> RwLockWriteGuard<'a, T> {
         core::mem::forget(guard);
         // The writer owns the whole state. Publish its writes and leave
         // one reader installed without making the lock available to writers.
-        lock.state.store(1, Release);
+        lock.release_write(1);
         RwLockReadGuard { lock, marker: PhantomData }
     }
 }
 
 impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
-    fn drop(&mut self) { self.lock.state.fetch_sub(1, Release); }
+    fn drop(&mut self) { self.lock.release_read(); }
 }
 
 impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
@@ -139,7 +190,7 @@ impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
         if !self.panicking && crate::thread::panicking() {
             self.lock.poisoned.store(1, Relaxed);
         }
-        self.lock.state.store(0, Release);
+        self.lock.release_write(0);
     }
 }
 
@@ -149,8 +200,7 @@ impl<T: ?Sized> core::panic::RefUnwindSafe for RwLock<T> {}
 impl<T: ?Sized> RwLock<T> {
     /// Acquires shared access only if no writer holds the lock.
     pub fn try_read(&self) -> super::TryLockResult<RwLockReadGuard<'_, T>> {
-        let state = self.state.load(Relaxed);
-        if state >= WRITE - 1 || self.state.compare_exchange(state, state + 1, Acquire, Relaxed).is_err() {
+        if !self.acquire(1) {
             return Err(super::TryLockError::WouldBlock);
         }
         let guard = RwLockReadGuard { lock: self, marker: PhantomData };
@@ -158,7 +208,7 @@ impl<T: ?Sized> RwLock<T> {
     }
     /// Acquires exclusive access only if no reader or writer holds the lock.
     pub fn try_write(&self) -> super::TryLockResult<RwLockWriteGuard<'_, T>> {
-        if self.state.compare_exchange(0, WRITE, Acquire, Relaxed).is_err() {
+        if !self.acquire(WRITE) {
             return Err(super::TryLockError::WouldBlock);
         }
         let guard = RwLockWriteGuard { lock: self, panicking: crate::thread::panicking(), marker: PhantomData };

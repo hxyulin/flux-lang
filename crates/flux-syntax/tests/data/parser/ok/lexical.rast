@@ -1,4 +1,4 @@
-SOURCE_FILE@0..354
+SOURCE_FILE@0..451
   FN@0..353
     COMMENT@0..32 "/* block /* nested */ ..."
     WHITESPACE@32..33 "\n"
@@ -203,4 +203,26 @@ SOURCE_FILE@0..354
         SEMICOLON@350..351 ";"
       WHITESPACE@351..352 "\n"
       R_CURLY@352..353 "}"
-  WHITESPACE@353..354 "\n"
+  WHITESPACE@353..355 "\n\n"
+  MACRO_CALL@355..450
+    COMMENT@355..424 "// A name that touche ..."
+    WHITESPACE@424..425 "\n"
+    PATH@425..426
+      PATH_SEGMENT@425..426
+        NAME_REF@425..426
+          IDENT@425..426 "m"
+    BANG@426..427 "!"
+    TOKEN_TREE@427..449
+      L_PAREN@427..428 "("
+      STRING@428..431 "\"a\""
+      IDENT@431..432 "x"
+      STRING@432..435 "\"b\""
+      WHITESPACE@435..436 " "
+      STRING@436..439 "\"c\""
+      IDENT@439..440 "x"
+      POUND@440..441 "#"
+      WHITESPACE@441..442 " "
+      STRING@442..448 "r#\"d\"#"
+      R_PAREN@448..449 ")"
+    SEMICOLON@449..450 ";"
+  WHITESPACE@450..451 "\n"

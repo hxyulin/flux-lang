@@ -88,7 +88,7 @@ fn main() -> () {
 
     bb7: {
         _13 = discriminant(_10);
-        switchInt(copy _13) -> [0: bb10, otherwise: bb9];
+        switchInt(copy _13) -> [0: bb10, 1: bb13, otherwise: bb12];
     }
 
     bb8: {
@@ -98,8 +98,7 @@ fn main() -> () {
     }
 
     bb9: {
-        _16 = discriminant(_10);
-        switchInt(copy _16) -> [1: bb13, otherwise: bb12];
+        unreachable;
     }
 
     bb10: {
@@ -174,7 +173,7 @@ fn main() -> () {
 
     bb23: {
         _30 = discriminant(_27);
-        switchInt(copy _30) -> [0: bb26, otherwise: bb25];
+        switchInt(copy _30) -> [0: bb26, 1: bb29, otherwise: bb28];
     }
 
     bb24: {
@@ -184,8 +183,7 @@ fn main() -> () {
     }
 
     bb25: {
-        _33 = discriminant(_27);
-        switchInt(copy _33) -> [1: bb29, otherwise: bb28];
+        unreachable;
     }
 
     bb26: {

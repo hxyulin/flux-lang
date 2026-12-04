@@ -4,6 +4,7 @@ pub use crate::hash::{DefaultHasher, RandomState};
 use core::borrow::Borrow;
 use core::hash::{BuildHasher, Hash};
 use core::iter::FusedIterator;
+use core::mem::ManuallyDrop;
 use core::ops::Index;
 use core::slice;
 
@@ -30,6 +31,36 @@ impl<K, V> HashMap<K, V, crate::hash::RandomState> {
         let mut map = Self::new();
         map.reserve(capacity);
         map
+    }
+}
+
+/// Empties buckets, of which `left` are not empty. If an entry's destructor
+/// unwinds, the entries after it are leaked, as rustc's `clear` does.
+struct Clearing<'a, K, V> {
+    buckets: slice::IterMut<'a, Bucket<K, V>>,
+    left: usize,
+}
+
+impl<K, V> Clearing<'_, K, V> {
+    fn take(&mut self) -> Option<Bucket<K, V>> {
+        while self.left != 0 {
+            match core::mem::replace(self.buckets.next()?, Bucket::Empty) {
+                Bucket::Empty => {}
+                bucket => {
+                    self.left -= 1;
+                    return Some(bucket);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl<K, V> Drop for Clearing<'_, K, V> {
+    fn drop(&mut self) {
+        while let Some(bucket) = self.take() {
+            core::mem::forget(bucket);
+        }
     }
 }
 
@@ -60,14 +91,13 @@ impl<K, V, S> HashMap<K, V, S> {
         &self.hash_builder
     }
     pub fn clear(&mut self) {
-        for bucket in &mut self.buckets {
-            let old = core::mem::replace(bucket, Bucket::Empty);
-            match &old {
-                Bucket::Full(..) => self.len -= 1,
-                Bucket::Deleted => self.deleted -= 1,
-                Bucket::Empty => {}
-            }
-            drop(old);
+        let left = core::mem::replace(&mut self.len, 0) + core::mem::replace(&mut self.deleted, 0);
+        let mut clearing = Clearing {
+            buckets: self.buckets.iter_mut(),
+            left,
+        };
+        while let Some(bucket) = clearing.take() {
+            drop(bucket);
         }
     }
     pub fn iter(&self) -> Iter<'_, K, V> {
@@ -105,16 +135,12 @@ impl<K, V, S> HashMap<K, V, S> {
     }
     /// Removes every entry, keeping the capacity, and yields them.
     pub fn drain(&mut self) -> Drain<'_, K, V> {
-        let empty = (0..self.buckets.len()).map(|_| Bucket::Empty).collect();
-        let buckets = core::mem::replace(&mut self.buckets, empty);
-        let remaining = core::mem::replace(&mut self.len, 0);
-        self.deleted = 0;
         Drain {
-            inner: IntoIter {
-                inner: buckets.into_iter(),
-                remaining,
-            },
-            map: core::marker::PhantomData,
+            buckets: ManuallyDrop::new(core::mem::take(&mut self.buckets)),
+            cursor: 0,
+            remaining: core::mem::replace(&mut self.len, 0),
+            deleted: core::mem::replace(&mut self.deleted, 0),
+            home: &mut self.buckets,
         }
     }
     pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut keep: F) {
@@ -607,7 +633,12 @@ pub struct Iter<'a, K, V> {
     remaining: usize,
 }
 impl<K, V> Default for Iter<'_, K, V> {
-    fn default() -> Self { Self { inner: Default::default(), remaining: 0 } }
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+            remaining: 0,
+        }
+    }
 }
 impl<'a, K, V> Clone for Iter<'a, K, V> {
     fn clone(&self) -> Self {
@@ -639,7 +670,12 @@ pub struct IterMut<'a, K, V> {
     remaining: usize,
 }
 impl<K, V> Default for IterMut<'_, K, V> {
-    fn default() -> Self { Self { inner: Default::default(), remaining: 0 } }
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+            remaining: 0,
+        }
+    }
 }
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
@@ -664,14 +700,22 @@ pub struct IntoIter<K, V> {
 }
 impl<K, V> IntoIter<K, V> {
     pub(super) fn remaining_entries(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.inner.as_slice().iter().filter_map(|bucket| match bucket {
-            Bucket::Full(_, key, value) => Some((key, value)),
-            _ => None,
-        })
+        self.inner
+            .as_slice()
+            .iter()
+            .filter_map(|bucket| match bucket {
+                Bucket::Full(_, key, value) => Some((key, value)),
+                _ => None,
+            })
     }
 }
 impl<K, V> Default for IntoIter<K, V> {
-    fn default() -> Self { Self { inner: Default::default(), remaining: 0 } }
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+            remaining: 0,
+        }
+    }
 }
 impl<K, V> Iterator for IntoIter<K, V> {
     type Item = (K, V);
@@ -719,7 +763,11 @@ pub struct Keys<'a, K, V> {
     inner: Iter<'a, K, V>,
 }
 impl<K, V> Default for Keys<'_, K, V> {
-    fn default() -> Self { Self { inner: Default::default() } }
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+        }
+    }
 }
 impl<K, V> Clone for Keys<'_, K, V> {
     fn clone(&self) -> Self {
@@ -748,7 +796,11 @@ pub struct Values<'a, K, V> {
     inner: Iter<'a, K, V>,
 }
 impl<K, V> Default for Values<'_, K, V> {
-    fn default() -> Self { Self { inner: Default::default() } }
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+        }
+    }
 }
 impl<K, V> Clone for Values<'_, K, V> {
     fn clone(&self) -> Self {
@@ -777,7 +829,11 @@ pub struct ValuesMut<'a, K, V> {
     inner: IterMut<'a, K, V>,
 }
 impl<K, V> Default for ValuesMut<'_, K, V> {
-    fn default() -> Self { Self { inner: Default::default() } }
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+        }
+    }
 }
 impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
     type Item = &'a mut V;
@@ -792,28 +848,72 @@ impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
 impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
 impl<K, V: core::fmt::Debug> core::fmt::Debug for ValuesMut<'_, K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.inner.inner.as_slice().iter().filter_map(|bucket| match bucket {
-            Bucket::Full(_, _, value) => Some(value),
-            _ => None,
-        })).finish()
+        f.debug_list()
+            .entries(
+                self.inner
+                    .inner
+                    .as_slice()
+                    .iter()
+                    .filter_map(|bucket| match bucket {
+                        Bucket::Full(_, _, value) => Some(value),
+                        _ => None,
+                    }),
+            )
+            .finish()
     }
 }
 pub struct Drain<'a, K, V> {
-    inner: IntoIter<K, V>,
-    map: core::marker::PhantomData<&'a mut HashMap<K, V>>,
+    /// The map's table, whose buckets are emptied up to `cursor`. The map has
+    /// none meanwhile, so that it stays valid if this is leaked.
+    buckets: ManuallyDrop<Vec<Bucket<K, V>>>,
+    cursor: usize,
+    remaining: usize,
+    deleted: usize,
+    /// Where the empty table goes back to.
+    home: &'a mut Vec<Bucket<K, V>>,
 }
 impl<K, V> Drain<'_, K, V> {
     pub(super) fn remaining_entries(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.inner.remaining_entries()
+        self.buckets[self.cursor..]
+            .iter()
+            .filter_map(|bucket| match bucket {
+                Bucket::Full(_, key, value) => Some((key, value)),
+                _ => None,
+            })
     }
 }
 impl<K, V> Iterator for Drain<'_, K, V> {
     type Item = (K, V);
     fn next(&mut self) -> Option<(K, V)> {
-        self.inner.next()
+        while self.remaining + self.deleted != 0 {
+            let bucket = &mut self.buckets[self.cursor];
+            self.cursor += 1;
+            match bucket {
+                Bucket::Empty => {}
+                Bucket::Deleted => {
+                    *bucket = Bucket::Empty;
+                    self.deleted -= 1;
+                }
+                Bucket::Full(..) => {
+                    self.remaining -= 1;
+                    if let Bucket::Full(_, key, value) = core::mem::replace(bucket, Bucket::Empty) {
+                        return Some((key, value));
+                    }
+                }
+            }
+        }
+        None
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        (self.remaining, Some(self.remaining))
+    }
+}
+impl<K, V> Drop for Drain<'_, K, V> {
+    fn drop(&mut self) {
+        // If an entry's destructor unwinds, the table and the entries after
+        // it are leaked, as rustc's are.
+        self.for_each(drop);
+        *self.home = core::mem::take(&mut *self.buckets);
     }
 }
 impl<K, V> ExactSizeIterator for Drain<'_, K, V> {}
@@ -876,11 +976,17 @@ pub struct IntoKeys<K, V> {
     inner: IntoIter<K, V>,
 }
 impl<K, V> Default for IntoKeys<K, V> {
-    fn default() -> Self { Self { inner: Default::default() } }
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+        }
+    }
 }
 impl<K: core::fmt::Debug, V> core::fmt::Debug for IntoKeys<K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.inner.remaining_entries().map(|(key, _)| key)).finish()
+        f.debug_list()
+            .entries(self.inner.remaining_entries().map(|(key, _)| key))
+            .finish()
     }
 }
 impl<K, V> Iterator for IntoKeys<K, V> {
@@ -898,11 +1004,17 @@ pub struct IntoValues<K, V> {
     inner: IntoIter<K, V>,
 }
 impl<K, V> Default for IntoValues<K, V> {
-    fn default() -> Self { Self { inner: Default::default() } }
+    fn default() -> Self {
+        Self {
+            inner: Default::default(),
+        }
+    }
 }
 impl<K, V: core::fmt::Debug> core::fmt::Debug for IntoValues<K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.inner.remaining_entries().map(|(_, value)| value)).finish()
+        f.debug_list()
+            .entries(self.inner.remaining_entries().map(|(_, value)| value))
+            .finish()
     }
 }
 impl<K, V> Iterator for IntoValues<K, V> {
@@ -970,6 +1082,6 @@ impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for IntoIter<K, 
 }
 impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for Drain<'_, K, V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&self.inner, f)
+        f.debug_list().entries(self.remaining_entries()).finish()
     }
 }

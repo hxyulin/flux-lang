@@ -401,7 +401,11 @@ pub fn object_associated_range(
     }
     let mut at = object_own_slots(items, object);
     if crate::fn_trait_kind(items, object.trait_).is_none() {
-        at += object.args.iter().map(|&ty| slots(items, ty)).sum::<usize>();
+        at += object
+            .args
+            .iter()
+            .map(|&ty| slots(items, ty))
+            .sum::<usize>();
     }
     for (&associated, &ty) in object.assoc_names.iter().zip(object.assoc_tys) {
         let end = at + slots(items, ty);
@@ -428,45 +432,90 @@ pub fn function_item_owner_lifetimes(
     }
 }
 
+/// A part of a type's row of region slots.
+pub enum SlotPart {
+    /// This many lifetimes of the type itself.
+    Own(usize),
+    /// The slots of a type in it.
+    Type(Ty),
+}
+
+/// The parts of `ty`'s row of region slots, in order. Every traversal of a
+/// row goes by this order.
+pub fn slot_parts(items: &ItemTree, ty: Ty, mut f: impl FnMut(SlotPart)) {
+    let mut part = |own: usize, types: &[Ty]| {
+        if own != 0 {
+            f(SlotPart::Own(own));
+        }
+        types.iter().for_each(|&ty| f(SlotPart::Type(ty)));
+    };
+    match ty.kind() {
+        TyKind::Ref(_, t) => part(1, &[t]),
+        TyKind::RawPtr(_, t) | TyKind::Array(t, _) | TyKind::Slice(t) => part(0, &[t]),
+        TyKind::Tuple(list) => part(0, list),
+        TyKind::Adt(adt, args) => part(items.structs[adt.strukt].generics.lifetimes.len(), args),
+        // An argument without slots can be a parameter, whose instances
+        // have some.
+        TyKind::Alias(alias)
+            if has_declared_projection_inputs(alias)
+                || crate::fn_trait_kind(items, alias.trait_).is_none() =>
+        {
+            part(alias.owner_lifetimes as usize, alias.args);
+            part(alias.family_lifetimes as usize, alias.family_args);
+        }
+        TyKind::Closure(_, args) => part(0, &[ClosureArgs::split(args).upvars]),
+        TyKind::Opaque(opaque) => part(opaque.lifetimes as usize, opaque.args),
+        TyKind::Dynamic(object) => {
+            part(object_own_slots(items, object), &[]);
+            object_region_types(items, object).for_each(|ty| part(0, &[ty]));
+        }
+        TyKind::FnDef(def) => part(def.fixed_region_count(), def.args),
+        TyKind::FnPtr(sig) => {
+            if let Some(regions) = sig.regions {
+                part(regions.free as usize, regions.types);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// How many region slots `ty` has.
 pub fn slots(items: &ItemTree, ty: Ty) -> usize {
-    match ty.kind() {
-        TyKind::Ref(_, t) => 1 + slots(items, t),
-        TyKind::RawPtr(_, t) | TyKind::Array(t, _) | TyKind::Slice(t) => slots(items, t),
-        TyKind::Tuple(list) => list.iter().map(|&t| slots(items, t)).sum(),
-        TyKind::Adt(adt, args) => {
-            items.structs[adt.strukt].generics.lifetimes.len()
-                + args.iter().map(|&t| slots(items, t)).sum::<usize>()
+    let mut count = 0;
+    slot_parts(items, ty, |part| {
+        count += match part {
+            SlotPart::Own(own) => own,
+            SlotPart::Type(ty) => slots(items, ty),
+        };
+    });
+    count
+}
+
+/// A type's own lifetimes, and the types in it with their rows.
+pub type SplitRow<'r, R> = (Vec<R>, Vec<(Ty, &'r [R])>);
+
+/// Splits `ty`'s row of region slots into its parts; `None` if it is not
+/// as long as `ty` has slots.
+pub fn split_row<'r, R: Copy>(items: &ItemTree, ty: Ty, row: &'r [R]) -> Option<SplitRow<'r, R>> {
+    let mut own = Vec::new();
+    let mut types = Vec::new();
+    let mut rest = Some(row);
+    slot_parts(items, ty, |part| {
+        let count = match part {
+            SlotPart::Own(count) => count,
+            SlotPart::Type(ty) => slots(items, ty),
+        };
+        let Some((row, after)) = rest.and_then(|rest| rest.split_at_checked(count)) else {
+            rest = None;
+            return;
+        };
+        rest = Some(after);
+        match part {
+            SlotPart::Own(_) => own.extend_from_slice(row),
+            SlotPart::Type(ty) => types.push((ty, row)),
         }
-        TyKind::Alias(alias) if has_projection_inputs(items, alias) => {
-            alias.owner_lifetimes as usize
-                + alias.family_lifetimes as usize
-                + alias
-                    .args
-                    .iter()
-                    .chain(alias.family_args)
-                    .map(|&ty| slots(items, ty))
-                    .sum::<usize>()
-        }
-        TyKind::Closure(_, args) => slots(items, ClosureArgs::split(args).upvars),
-        TyKind::Opaque(opaque) => {
-            opaque.lifetimes as usize + opaque.args.iter().map(|&t| slots(items, t)).sum::<usize>()
-        }
-        TyKind::Dynamic(object) => {
-            object_own_slots(items, object)
-                + object_region_types(items, object)
-                    .map(|ty| slots(items, ty))
-                    .sum::<usize>()
-        }
-        TyKind::FnDef(def) => {
-            def.fixed_region_count()
-                + def.args.iter().map(|&ty| slots(items, ty)).sum::<usize>()
-        }
-        TyKind::FnPtr(sig) => sig.regions.map_or(0, |r| {
-            r.free as usize + r.types.iter().map(|&ty| slots(items, ty)).sum::<usize>()
-        }),
-        _ => 0,
-    }
+    });
+    rest?.is_empty().then_some((own, types))
 }
 
 /// The slots of an instance of `ty`, a type in some item's terms whose
@@ -493,90 +542,17 @@ fn instantiate_at<R: Copy>(
     args: &dyn Fn(u32) -> Vec<R>,
     out: &mut Vec<R>,
 ) {
-    let mut own_slot = |next: &mut usize, out: &mut Vec<R>| {
-        let r = own.get(*next).copied().unwrap_or(Region::Erased);
-        *next += 1;
-        out.push(region(r));
-    };
-    match ty.kind() {
-        TyKind::Param(p) => out.extend(args(p.index)),
-        TyKind::Ref(_, t) => {
-            own_slot(next, out);
-            instantiate_at(items, t, own, next, region, args, out);
-        }
-        TyKind::RawPtr(_, t) | TyKind::Array(t, _) | TyKind::Slice(t) => {
-            instantiate_at(items, t, own, next, region, args, out)
-        }
-        TyKind::Tuple(list) => {
-            for &t in list {
-                instantiate_at(items, t, own, next, region, args, out);
-            }
-        }
-        TyKind::Adt(adt, list) => {
-            for _ in 0..items.structs[adt.strukt].generics.lifetimes.len() {
-                own_slot(next, out);
-            }
-            for &t in list {
-                instantiate_at(items, t, own, next, region, args, out);
-            }
-        }
-        TyKind::Closure(_, list) => {
-            let upvars = ClosureArgs::split(list).upvars;
-            instantiate_at(items, upvars, own, next, region, args, out);
-        }
-        TyKind::Opaque(opaque) => {
-            for _ in 0..opaque.lifetimes {
-                own_slot(next, out);
-            }
-            for &t in opaque.args {
-                instantiate_at(items, t, own, next, region, args, out);
-            }
-        }
-        TyKind::Alias(alias)
-            if has_projection_inputs(items, alias)
-                || crate::fn_trait_kind(items, alias.trait_).is_none() =>
-        {
-            for _ in 0..alias.owner_lifetimes {
-                own_slot(next, out);
-            }
-            for &ty in alias.args {
-                instantiate_at(items, ty, own, next, region, args, out);
-            }
-            for _ in 0..alias.family_lifetimes {
-                let r = own.get(*next).copied().unwrap_or(Region::Erased);
-                *next += 1;
-                out.push(region(r));
-            }
-            for &ty in alias.family_args {
-                instantiate_at(items, ty, own, next, region, args, out);
-            }
-        }
-        TyKind::Dynamic(object) => {
-            for _ in 0..object_own_slots(items, object) {
-                own_slot(next, out);
-            }
-            for ty in object_region_types(items, object) {
-                instantiate_at(items, ty, own, next, region, args, out);
-            }
-        }
-        TyKind::FnDef(def) => {
-            for _ in 0..def.fixed_region_count() {
-                own_slot(next, out);
-            }
-            for &ty in def.args {
-                instantiate_at(items, ty, own, next, region, args, out);
-            }
-        }
-        TyKind::FnPtr(sig) => {
-            if let Some(regions) = sig.regions {
-                for _ in 0..regions.free {
-                    own_slot(next, out);
-                }
-                for &ty in regions.types {
-                    instantiate_at(items, ty, own, next, region, args, out);
-                }
-            }
-        }
-        _ => {}
+    if let TyKind::Param(p) = ty.kind() {
+        out.extend(args(p.index));
+        return;
     }
+    slot_parts(items, ty, |part| match part {
+        SlotPart::Own(count) => {
+            for _ in 0..count {
+                out.push(region(own.get(*next).copied().unwrap_or(Region::Erased)));
+                *next += 1;
+            }
+        }
+        SlotPart::Type(ty) => instantiate_at(items, ty, own, next, region, args, out),
+    });
 }

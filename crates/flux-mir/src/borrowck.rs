@@ -103,6 +103,7 @@ pub(crate) fn check_with_enclosing(
         in_aggregate: false,
         unique_access: false,
     };
+    checker.destructors();
     for (block, data) in body.blocks.iter() {
         for (i, statement) in data.statements.iter().enumerate() {
             let point = regions.points.point(block, i);
@@ -394,7 +395,7 @@ pub(crate) fn liveness_where(
     body: &Body,
     tracked: &[bool],
     include_drops: bool,
-    held: Option<&[(BitSet, BitSet)]>,
+    held: Option<&HeldLocals>,
 ) -> Vec<Vec<u32>> {
     let mut live_in = vec![Vec::new(); body.blocks.len()];
     let mut live_out = vec![Vec::new(); body.blocks.len()];
@@ -417,7 +418,7 @@ pub(crate) fn liveness_where(
             members.sort_unstable();
             if let Some(held) = held {
                 members.retain(|&local| {
-                    if held[block.index()].1.contains(local as usize) {
+                    if held.at_end(block, local) {
                         true
                     } else {
                         live.remove(local as usize);
@@ -439,7 +440,7 @@ pub(crate) fn liveness_where(
             // to reset the scratch set and keep each live local only once.
             members.retain(|&local| {
                 live.set(local as usize, false)
-                    && held.is_none_or(|held| held[block.index()].0.contains(local as usize))
+                    && held.is_none_or(|held| held.at_start(block, local))
             });
             members.sort_unstable();
             if members != live_in[block.index()] {
@@ -451,15 +452,37 @@ pub(crate) fn liveness_where(
     live_out
 }
 
+/// Whether locals hold a value at the ends of each block.
+pub(crate) struct HeldLocals {
+    /// Each local's bit in the sets, if it is in them.
+    bits: Vec<Option<u32>>,
+    /// At each block's start, and where it ends.
+    blocks: Vec<(BitSet, BitSet)>,
+}
+
+impl HeldLocals {
+    /// A local not in the sets holds a value wherever it is live.
+    fn at_start(&self, block: BasicBlock, local: u32) -> bool {
+        self.bits[local as usize].is_none_or(|bit| self.blocks[block.index()].0[bit as usize])
+    }
+
+    pub(crate) fn at_end(&self, block: BasicBlock, local: u32) -> bool {
+        self.bits[local as usize].is_none_or(|bit| self.blocks[block.index()].1[bit as usize])
+    }
+}
+
 /// Shared drop ladders can test a drop flag for a value moved on one incoming
 /// path. That conditional drop must not extend the value's borrow along that
 /// path after the move. Keep liveness within the local's initialized storage.
-pub(crate) fn held_locals(
-    body: &Body,
-    sigs: &Signatures,
-    tracked: &[bool],
-) -> Vec<(BitSet, BitSet)> {
-    held_locals_at(body, sigs, tracked, true)
+/// Any other use finds a value, so only the locals dropped need this.
+pub(crate) fn held_locals(body: &Body, sigs: &Signatures, tracked: &[bool]) -> HeldLocals {
+    let mut dropped = vec![false; body.locals.len()];
+    for data in body.blocks.values() {
+        if let TerminatorKind::Drop { place, .. } = &data.terminator.kind {
+            dropped[place.local.index()] = tracked[place.local.index()];
+        }
+    }
+    held_locals_at(body, sigs, &dropped, true)
 }
 
 /// Initialized storage just before each terminator. In particular a suspended
@@ -468,11 +491,8 @@ pub(crate) fn held_before_terminators(
     body: &Body,
     sigs: &Signatures,
     tracked: &[bool],
-) -> Vec<BitSet> {
+) -> HeldLocals {
     held_locals_at(body, sigs, tracked, false)
-        .into_iter()
-        .map(|(_, held)| held)
-        .collect()
 }
 
 fn held_locals_at(
@@ -480,31 +500,46 @@ fn held_locals_at(
     sigs: &Signatures,
     tracked: &[bool],
     terminator_effects: bool,
-) -> Vec<(BitSet, BitSet)> {
+) -> HeldLocals {
     use crate::init::{MovePaths, State, analyze, statement_events, terminator_events};
+    let mut count = 0;
+    let bits: Vec<Option<u32>> = tracked
+        .iter()
+        .map(|&tracked| {
+            count += u32::from(tracked);
+            tracked.then(|| count - 1)
+        })
+        .collect();
+    let count = count as usize;
+    if count == 0 {
+        return HeldLocals {
+            bits,
+            blocks: Vec::new(),
+        };
+    }
     let paths = MovePaths::new(body, sigs, |local| tracked[local.index()]);
     let entries = analyze(body, &paths, true);
     let mut state = State::new(paths.paths.len());
     let held = |state: &State| {
-        let mut locals = BitSet::new_empty(body.locals.len());
+        let mut locals = BitSet::new_empty(count);
         for (word_index, &word) in state.maybe_held.words.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                let index = word_index * 64 + bits.trailing_zeros() as usize;
-                locals.insert(paths.paths[index].local.index());
-                bits &= bits - 1;
+            let mut set = word;
+            while set != 0 {
+                let index = word_index * 64 + set.trailing_zeros() as usize;
+                if let Some(bit) = bits[paths.paths[index].local.index()] {
+                    locals.insert(bit as usize);
+                }
+                set &= set - 1;
             }
         }
         locals
     };
-    body.blocks
+    let blocks = body
+        .blocks
         .iter()
         .map(|(block, data)| {
             if !entries.load(block.index(), &mut state) {
-                return (
-                    BitSet::new_empty(body.locals.len()),
-                    BitSet::new_empty(body.locals.len()),
-                );
+                return (BitSet::new_empty(count), BitSet::new_empty(count));
             }
             let before = held(&state);
             for statement in &data.statements {
@@ -519,7 +554,8 @@ fn held_locals_at(
             }
             (before, held(&state))
         })
-        .collect()
+        .collect();
+    HeldLocals { bits, blocks }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -591,16 +627,20 @@ fn overlaps(body: &Body, sigs: &Signatures, a: &Place, b: &Place) -> bool {
         return false;
     }
     for (i, (&x, &y)) in a.projection.iter().zip(b.projection.iter()).enumerate() {
-        let prefix = Place {
-            local: a.local,
-            projection: a.projection[..i].into(),
-        };
-        if matches!(body.place_ty(&prefix, sigs).kind(), TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt))
-            && x != y
-        {
-            // Once different union fields are selected, all subsequent
-            // projections may alias, even if their field numbers differ.
-            return true;
+        if x == y {
+            continue;
+        }
+        if matches!(x, ProjectionElem::Field(_)) {
+            let prefix = Place {
+                local: a.local,
+                projection: a.projection.prefix(i),
+            };
+            if matches!(body.place_ty(&prefix, sigs).kind(), TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt))
+            {
+                // Once different union fields are selected, all subsequent
+                // projections may alias, even if their field numbers differ.
+                return true;
+            }
         }
         if !elements_may_overlap(x, y) {
             return false;
@@ -855,29 +895,121 @@ impl Checker<'_> {
         self.write(dest, live, range);
     }
 
+    /// Whether dropping the value in `dropped` frees or runs code on what
+    /// `borrowed` is: part of the value, or something a user destructor
+    /// may reach.
     fn drop_overlaps(&self, dropped: &Place, borrowed: &Place) -> bool {
-        if !overlaps(self.body, self.sigs, dropped, borrowed) {
+        overlaps(self.body, self.sigs, dropped, borrowed)
+            && (!borrowed.projection[dropped.projection.len().min(borrowed.projection.len())..]
+                .contains(&ProjectionElem::Deref)
+                || self.destructor_reaches(dropped.projection.len(), borrowed))
+    }
+
+    /// Whether a user destructor run by dropping the value at the first
+    /// `len` elements of `borrowed`'s path may reach `borrowed`. Drop glue
+    /// follows owned fields, including `Box` contents, and only a destructor
+    /// goes through the references in them.
+    fn destructor_reaches(&self, len: usize, borrowed: &Place) -> bool {
+        (len..borrowed.projection.len())
+            .take_while(|&i| borrowed.projection[i] != ProjectionElem::Deref)
+            .any(|i| self.in_destructor(i, borrowed))
+    }
+
+    /// Whether element `i` of `place` selects part of a value with a `Drop`
+    /// impl. A `Box` gives up its contents before its own is run.
+    fn in_destructor(&self, i: usize, place: &Place) -> bool {
+        if matches!(
+            place.projection[i],
+            ProjectionElem::BoxDeref | ProjectionElem::Deref
+        ) {
             return false;
         }
-        let start = dropped.projection.len();
-        let Some(deref) = (start..borrowed.projection.len())
-            .find(|&i| borrowed.projection[i] == ProjectionElem::Deref)
-        else {
-            return true;
+        let prefix = Place {
+            local: place.local,
+            projection: place.projection.prefix(i),
         };
-        // Drop glue follows owned fields, including Box contents. It can
-        // reach through a borrowed field only via a user destructor.
-        (start..deref).any(|i| {
-            if borrowed.projection[i] == ProjectionElem::BoxDeref {
-                return false;
-            }
+        matches!(self.body.place_ty(&prefix, self.sigs).kind(), TyKind::Adt(adt, _)
+            if flux_solve::traits::drop_impl(self.items, self.sigs, adt.strukt).is_some())
+    }
+
+    /// Whether `place` is behind a shared reference, whose borrows last
+    /// whatever happens to the reference.
+    fn behind_shared(&self, place: &Place) -> bool {
+        (0..place.projection.len()).any(|i| {
             let prefix = Place {
-                local: borrowed.local,
-                projection: borrowed.projection.prefix(i),
+                local: place.local,
+                projection: place.projection.prefix(i),
             };
-            matches!(self.body.place_ty(&prefix, self.sigs).kind(), TyKind::Adt(adt, _)
-                if flux_solve::traits::drop_impl(self.items, self.sigs, adt.strukt).is_some())
+            place.projection[i] == ProjectionElem::Deref
+                && matches!(
+                    self.body.place_ty(&prefix, self.sigs).kind(),
+                    TyKind::Ref(Mutability::Not, _)
+                )
         })
+    }
+
+    /// Reports borrows in scope where a user destructor may use what they
+    /// borrow: of a value overwritten (E0506), or one whose scope ends
+    /// (E0713). Assignments come first, since each follows its own drop.
+    fn destructors(&mut self) {
+        let reached: Vec<Vec<usize>> = self
+            .body
+            .locals
+            .iter()
+            .map(|(local, _)| {
+                let loans = self.borrowed[local.index()].iter().map(|&id| id as usize);
+                loans
+                    .filter(|&id| {
+                        let place = &self.loans[id].0.place;
+                        (0..place.projection.len()).any(|i| self.in_destructor(i, place))
+                            && !self.behind_shared(place)
+                    })
+                    .collect()
+            })
+            .collect();
+        if reached.iter().all(Vec::is_empty) {
+            return;
+        }
+        let conflict = |this: &Self, place: &Place, point| {
+            let live = Live {
+                point,
+                except: None,
+            };
+            reached[place.local.index()].iter().copied().find(|&id| {
+                let borrowed = &this.loans[id].0.place;
+                !this.reported_dead[id]
+                    && this.is_live(id, &live)
+                    && overlaps(this.body, this.sigs, place, borrowed)
+                    && this.destructor_reaches(place.projection.len(), borrowed)
+            })
+        };
+        for (block, data) in self.body.blocks.iter() {
+            for (i, statement) in data.statements.iter().enumerate() {
+                if let StatementKind::Assign(dest, _) = &statement.kind {
+                    let point = self.regions.points.point(block, i);
+                    while let Some(id) = conflict(self, dest, point) {
+                        self.reported_dead[id] = true;
+                        let message = format!(
+                            "cannot assign to `{}` because it is borrowed",
+                            self.name(dest)
+                        );
+                        self.error(statement.range, message);
+                    }
+                }
+            }
+        }
+        for (block, data) in self.body.blocks.iter() {
+            if let TerminatorKind::Drop { place, .. } = &data.terminator.kind {
+                let point = self.regions.points.point(block, data.statements.len());
+                while let Some(id) = conflict(self, place, point) {
+                    self.reported_dead[id] = true;
+                    self.error(
+                        self.loans[id].0.range,
+                        "borrow may still be in use when destructor runs".into(),
+                    );
+                }
+            }
+        }
     }
 
     /// Loan `id` is in scope where what it borrows dies, at `range`:
@@ -1324,6 +1456,12 @@ impl Checker<'_> {
         for &id in borrowed {
             let id = id as usize;
             let loan = &self.loans[id].0;
+            // Most pairs are of shared borrows, which never conflict.
+            let shares = !matches!(access, Access::Move | Access::Write)
+                && access != Access::Borrow(Mutability::Mut);
+            if shares && loan.mutability == Mutability::Not && !loan.unique && !self.unique_access {
+                continue;
+            }
             if !self.is_live(id, live) || !overlaps(self.body, self.sigs, place, &loan.place) {
                 continue;
             }
@@ -1369,8 +1507,11 @@ impl Checker<'_> {
                     .get(self.holders[id].index())
                     .is_some_and(|l| l.contains(live.point));
             let loan_mut = loan.mutability == Mutability::Mut && !reserved;
-            let name = self.name(place);
             let borrow = matches!(access, Access::Borrow(_) | Access::Reserve);
+            if shares && !loan_mut && !(borrow && (loan.unique || self.unique_access)) {
+                continue;
+            }
+            let name = self.name(place);
             let message = match access {
                 _ if borrow && self.unique_access && loan.unique => {
                     format!("two closures require unique access to `{name}` at the same time")
@@ -1384,20 +1525,17 @@ impl Checker<'_> {
                 Access::Borrow(Mutability::Mut) | Access::Reserve if loan.unique => format!(
                     "cannot borrow `{name}` as mutable because previous closure requires unique access"
                 ),
-                Access::Read if loan_mut => {
+                Access::Read => {
                     format!("cannot use `{name}` because it was mutably borrowed")
                 }
-                Access::Read => continue,
                 Access::Move => format!("cannot move out of `{name}` because it is borrowed"),
                 Access::Write => format!("cannot assign to `{name}` because it is borrowed"),
-                Access::Borrow(Mutability::Not) if loan_mut => format!(
+                Access::Borrow(Mutability::Not) => format!(
                     "cannot borrow `{name}` as immutable because it is also borrowed as mutable"
                 ),
-                Access::Borrow(Mutability::Not) => continue,
-                Access::Reserve if loan_mut => {
+                Access::Reserve => {
                     format!("cannot borrow `{name}` as mutable more than once at a time")
                 }
-                Access::Reserve => continue,
                 Access::Borrow(Mutability::Mut) if loan.mutability == Mutability::Mut => {
                     format!("cannot borrow `{name}` as mutable more than once at a time")
                 }

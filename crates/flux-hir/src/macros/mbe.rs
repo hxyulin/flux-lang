@@ -17,8 +17,23 @@ use flux_syntax::{SyntaxKind, T, TextRange};
 use rustc_hash::FxHashMap;
 
 use super::tt::{
-    Glued, Tok, describe, glue, glue_at, is_close, is_open, match_delimiters, same_token,
+    EMPTY_VIS, FRAGMENT_END, Glued, Tok, describe, glue, glue_at, is_close, is_open,
+    match_delimiters, parser_input, same_token,
 };
+
+/// The comments that start a forwarded fragment's invisible group.
+const MARKERS: [(FragKind, &str); 10] = [
+    (FragKind::Expr, "/*<expr*/"),
+    (FragKind::Expr2021, "/*<expr_2021*/"),
+    (FragKind::Pat, "/*<pat*/"),
+    (FragKind::PatParam, "/*<pat_param*/"),
+    (FragKind::Literal, "/*<literal*/"),
+    (FragKind::Block, "/*<block*/"),
+    (FragKind::Path, "/*<path*/"),
+    (FragKind::Vis, "/*<vis*/"),
+    (FragKind::Item, "/*<item*/"),
+    (FragKind::Meta, "/*<meta*/"),
+];
 
 /// What a metavariable matches: `$e:expr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +85,23 @@ impl FragKind {
         })
     }
 
-    fn name(self) -> &'static str {
+    /// The comment that starts the fragment's invisible group where an
+    /// expansion forwards it to another macro. A `ty`, a `stmt` and an
+    /// `expr` of several tokens are in invisible parentheses everywhere;
+    /// an `ident`, `tt` or `lifetime` is its tokens alone, as in rustc.
+    fn marker(self) -> Option<&'static str> {
+        MARKERS.iter().find(|(kind, _)| *kind == self).map(|m| m.1)
+    }
+
+    /// The fragment whose group `comment` starts.
+    pub(crate) fn from_marker(comment: &str) -> Option<FragKind> {
+        if comment == EMPTY_VIS {
+            return Some(FragKind::Vis);
+        }
+        MARKERS.iter().find(|m| m.1 == comment).map(|m| m.0)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             FragKind::Expr => "expr",
             FragKind::Expr2021 => "expr_2021",
@@ -405,11 +436,19 @@ impl DefReader<'_> {
                             out.push(M::Var { name, kind, range });
                             i += 4;
                         }
-                        Some(Tree::Group { open, inner, .. }) if self.kind(*open) == T!['('] => {
+                        Some(Tree::Group { open, close, inner }) if self.kind(*open) == T!['('] => {
                             let at = self.range(*open);
+                            let end = self.range(close.unwrap_or(*open)).end();
                             let inner = self.matcher(inner, names);
                             i += 2;
                             if let Some((sep, op)) = self.kleene(trees, &mut i, at) {
+                                // The matcher would repeat it for ever.
+                                if sep.is_none() && matches_nothing(&inner) {
+                                    self.error(
+                                        TextRange::new(at.start(), end.max(at.start())),
+                                        "repetition matches empty token tree",
+                                    );
+                                }
                                 out.push(M::Sequence { inner, sep, op });
                             }
                         }
@@ -657,6 +696,15 @@ impl DefReader<'_> {
     }
 }
 
+/// Whether a repetition of `body` without a separator can match nothing.
+fn matches_nothing(body: &[M]) -> bool {
+    body.iter().all(|m| match m {
+        M::Var { kind, .. } => *kind == FragKind::Vis,
+        M::Sequence { op, .. } => *op != Op::OneOrMore,
+        M::Token(_) | M::DefinitionCrate(_) | M::Group { .. } => false,
+    })
+}
+
 #[derive(Clone, Copy)]
 enum Follow {
     Token(u32),
@@ -821,8 +869,8 @@ pub(crate) struct CallInput<'a> {
     /// The glued token view at each raw cursor, including compound suffixes.
     pub glued: Vec<Glued>,
     closes: Vec<u32>,
-    /// The tokens a fragment parser reads: all but [`super::tt::EMPTY_VIS`]
-    /// markers.
+    /// The tokens a fragment parser reads: all but the markers of
+    /// forwarded fragments.
     parser_input: parser::Input,
     /// For each raw token, and the end, the parser token at or after it.
     to_parser: Vec<u32>,
@@ -837,41 +885,22 @@ impl<'a> CallInput<'a> {
         // Keep a view at every raw boundary. A parsed type may consume one
         // part of a compound token before the next matcher reads its suffix.
         let glued: Vec<_> = (0..toks.len()).map(|i| glue_at(toks, i)).collect();
-        let closes = match_delimiters(&glued);
-        let mut parser_input = parser::Input::with_edition(
-            toks.first()
-                .map_or(flux_syntax::Edition::E2024, |token| token.edition),
-        );
+        let mut closes = vec![u32::MAX; toks.len()];
+        let mut open = Vec::new();
         let mut to_parser = Vec::with_capacity(toks.len() + 1);
         let mut from_parser = Vec::with_capacity(toks.len());
         for (raw, t) in toks.iter().enumerate() {
             to_parser.push(from_parser.len() as u32);
-            if t.is_empty_vis() {
-                continue;
+            let marker = t.kind == SyntaxKind::COMMENT;
+            if !marker {
+                from_parser.push(raw as u32);
             }
-            from_parser.push(raw as u32);
-            parser_input.push_contextual(
-                t.kind,
-                t.is_union_keyword(),
-                t.kind == SyntaxKind::IDENT && t.text.as_str() == "dyn",
-            );
-            if t.kind == SyntaxKind::IDENT && t.text.as_str() == "safe" {
-                parser_input.set_last_safe_keyword();
-            }
-            if t.kind == SyntaxKind::IDENT && t.text.as_str() == "default" {
-                parser_input.set_last_default_keyword();
-            }
-            if t.kind == T!['('] {
-                if t.origin.is_type_fragment() {
-                    parser_input.set_last_type_paren();
-                } else if t.origin.is_stmt_fragment() {
-                    parser_input.set_last_stmt_paren();
-                } else if t.origin.is_expr_fragment() {
-                    parser_input.set_last_invisible_paren();
-                }
-            }
-            if t.joint {
-                parser_input.set_last_joint();
+            if is_open(t.kind) || marker && !t.is_empty_vis() && !t.is_fragment_end() {
+                open.push(raw);
+            } else if (is_close(t.kind) || t.is_fragment_end())
+                && let Some(open) = open.pop()
+            {
+                closes[open] = raw as u32;
             }
         }
         to_parser.push(from_parser.len() as u32);
@@ -879,7 +908,7 @@ impl<'a> CallInput<'a> {
             toks,
             glued,
             closes,
-            parser_input,
+            parser_input: parser_input(toks),
             to_parser,
             from_parser,
             eof,
@@ -888,7 +917,16 @@ impl<'a> CallInput<'a> {
 
     /// The range of glued token `g`.
     pub(crate) fn range(&self, g: usize) -> TextRange {
-        let g = self.glued[g];
+        // A marker is where its fragment is.
+        let marker = self.toks[g].kind == SyntaxKind::COMMENT && self.closes[g] != u32::MAX;
+        let g = match self.closes[g] {
+            close if marker => Glued {
+                kind: SyntaxKind::COMMENT,
+                raw: g as u32 + 1,
+                len: close - g as u32 - 1,
+            },
+            _ => self.glued[g],
+        };
         let first = self.toks[g.raw as usize].origin;
         let last = self.toks[(g.raw + g.len - 1) as usize].origin;
         if first.source_group() == last.source_group() && first.range.start() <= last.range.end() {
@@ -903,10 +941,74 @@ impl<'a> CallInput<'a> {
         &self.toks[start as usize..end as usize]
     }
 
+    /// Where a fragment read from `start` to `end` ends: after the groups
+    /// of forwarded fragments that it starts in or enters.
+    fn after_groups(&self, start: usize, mut end: usize) -> usize {
+        let mut i = start;
+        while i < end {
+            let close = self.closes[i];
+            if self.toks[i].kind == SyntaxKind::COMMENT && close != u32::MAX {
+                end = end.max(close as usize + 1);
+            }
+            i += 1;
+        }
+        end
+    }
+
+    /// Whether the forwarded fragment at `pos` is one literal.
+    fn is_literal_group(&self, pos: usize) -> bool {
+        let (mut start, mut end) = (pos, self.closes[pos]);
+        while self.toks[start].fragment_start().is_some()
+            && self.closes[start] == end
+            && end != u32::MAX
+        {
+            start += 1;
+            end -= 1;
+        }
+        let literal = |t: &Tok| t.kind.is_literal() || matches!(t.kind, T![true] | T![false]);
+        match self.toks.get(start..=end as usize) {
+            Some([t]) => literal(t),
+            Some([minus, t]) => minus.kind == T![-] && literal(t),
+            _ => false,
+        }
+    }
+
+    /// Whether a fragment of kind `kind` can start at `pos`.
+    fn may_begin(&self, kind: FragKind, pos: usize) -> bool {
+        let token = &self.toks[pos];
+        match token.fragment_start() {
+            Some(group) => {
+                group.may_begin(kind)
+                    || kind == FragKind::Literal
+                        && matches!(group, FragKind::Expr | FragKind::Expr2021)
+                        && self.is_literal_group(pos)
+            }
+            None => {
+                may_begin(kind, self.glued[pos].kind)
+                    && !(kind == FragKind::Ident
+                        && token.kind == T![crate]
+                        && super::definition_crate(token.origin.ctxt).is_some())
+            }
+        }
+    }
+
     /// How many raw tokens from `pos` a fragment of kind `kind` takes;
     /// an error with what was expected if they do not make one.
     fn fragment(&self, pos: usize, kind: FragKind) -> Result<usize, (TextRange, String)> {
         let at = |k: SyntaxKind| self.glued.get(pos).is_some_and(|g| g.kind == k);
+        let group = self.toks[pos].fragment_start();
+        if let Some(group) = group
+            && !group.parses_as(kind)
+        {
+            return Err((
+                self.range(pos),
+                format!(
+                    "expected {}, found `{}` metavariable",
+                    kind.expected(),
+                    group.name()
+                ),
+            ));
+        }
         if kind == FragKind::Path && at(T!['(']) && self.toks[pos].origin.range.is_empty() {
             let mut start = pos;
             let mut ends = Vec::new();
@@ -937,26 +1039,48 @@ impl<'a> CallInput<'a> {
         }
         match kind {
             FragKind::Tt => {
-                if is_open(self.glued[pos].kind) {
-                    let close = self.closes[pos];
-                    if close == u32::MAX {
-                        return Err((self.range(pos), "unclosed delimiter".into()));
-                    }
+                let close = self.closes[pos];
+                if close != u32::MAX {
                     return Ok(close as usize + 1 - pos);
+                }
+                if is_open(self.glued[pos].kind) {
+                    return Err((self.range(pos), "unclosed delimiter".into()));
                 }
                 Ok(self.glued[pos].len as usize)
             }
             FragKind::Ident | FragKind::Lifetime => Ok(1),
-            FragKind::Literal => Ok(if at(T![-]) { 2 } else { 1 }),
+            FragKind::Literal if group.is_some() => Ok(self.closes[pos] as usize + 1 - pos),
+            FragKind::Literal if at(T![-]) => match self.toks.get(pos + 1) {
+                Some(t) if t.kind.is_literal() || matches!(t.kind, T![true] | T![false]) => Ok(2),
+                Some(t) => Err((
+                    self.range(pos + 1),
+                    format!("unexpected token: `{}`", t.text),
+                )),
+                None => Err((self.range(pos), "unexpected token: `<eof>`".into())),
+            },
+            FragKind::Literal => Ok(1),
             // A forwarded empty visibility is the whole fragment.
             FragKind::Vis if self.toks[pos].is_empty_vis() => Ok(1),
+            // No visibility starts in another fragment.
+            FragKind::Vis if group.is_some_and(|group| group != FragKind::Vis) => Ok(0),
             _ => {
                 let fragment = kind.fragment().expect("parsed fragments");
                 let raw = self.glued[pos].raw as usize;
                 let start = self.to_parser[raw] as usize;
                 let n = match parser::fragment_or_error(&self.parser_input, start, fragment) {
                     Ok(0) => 0,
-                    Ok(n) => self.from_parser[start + n - 1] as usize + 1 - raw,
+                    Ok(n) => {
+                        let end = self.from_parser[start + n - 1] as usize + 1;
+                        self.after_groups(raw, end) - raw
+                    }
+                    // rustc takes any forwarded expression as a pattern
+                    // here, and checks it where the pattern is used.
+                    Err(_)
+                        if matches!(group, Some(FragKind::Expr | FragKind::Expr2021))
+                            && matches!(kind, FragKind::Pat | FragKind::PatParam) =>
+                    {
+                        self.closes[pos] as usize + 1 - raw
+                    }
                     Err(at) => {
                         let at = self
                             .from_parser
@@ -1077,17 +1201,9 @@ fn can_begin_type(k: SyntaxKind) -> bool {
 /// a fragment at a token that cannot start one.
 fn may_begin(kind: FragKind, k: SyntaxKind) -> bool {
     let is_name = k == SyntaxKind::IDENT || k.is_keyword();
-    // A forwarded empty visibility (see `tt::EMPTY_VIS`): a visibility,
-    // one token tree, or the start of an item or statement.
-    if k == SyntaxKind::COMMENT {
-        return matches!(
-            kind,
-            FragKind::Vis | FragKind::Tt | FragKind::Item | FragKind::Stmt
-        );
-    }
     match kind {
-        FragKind::Expr => can_begin_expr(k) && k != T![let],
-        FragKind::Expr2021 => can_begin_expr(k) && !matches!(k, T![let] | T![_] | T![const]),
+        FragKind::Expr => (can_begin_expr(k) || k == T![_]) && k != T![let],
+        FragKind::Expr2021 => can_begin_expr(k) && !matches!(k, T![let] | T![const]),
         FragKind::Ty => can_begin_type(k),
         FragKind::Ident => is_name,
         FragKind::Literal => k.is_literal() || matches!(k, T![-] | T![true] | T![false]),
@@ -1115,6 +1231,39 @@ fn may_begin(kind: FragKind, k: SyntaxKind) -> bool {
         }
         FragKind::Lifetime => k == SyntaxKind::LIFETIME_IDENT,
         FragKind::Tt | FragKind::Item | FragKind::Stmt => !is_close(k),
+    }
+}
+
+impl FragKind {
+    /// Whether a matcher tries to read a fragment of kind `kind` at the
+    /// invisible group of a forwarded one, as rustc decides it. Literals
+    /// also start at an `expr` that is one.
+    fn may_begin(self, kind: FragKind) -> bool {
+        use FragKind::*;
+        match kind {
+            Expr | Expr2021 => matches!(self, Block | Expr | Expr2021 | Literal | Path),
+            Ty => matches!(self, Ty | Path),
+            Ident | Lifetime => false,
+            Literal => self == Literal,
+            Block => matches!(self, Block | Stmt | Expr | Expr2021 | Literal),
+            Path | Meta => !matches!(self, Item | Block | Vis),
+            Pat | PatParam => !matches!(self, Item | Block | Vis | Stmt),
+            Vis | Tt | Item | Stmt => true,
+        }
+    }
+
+    /// Whether reading a fragment of kind `kind` at the group can succeed.
+    /// For the others the call is wrong.
+    fn parses_as(self, kind: FragKind) -> bool {
+        use FragKind::*;
+        match kind {
+            Block => self == Block,
+            Path => matches!(self, Path | Ty),
+            Meta => matches!(self, Path | Ty | Meta),
+            Pat | PatParam => !matches!(self, Meta | Ty),
+            Stmt => !matches!(self, Pat | PatParam | Meta | Ty),
+            _ => true,
+        }
     }
 }
 
@@ -1267,18 +1416,7 @@ impl Rules {
                         cur.push(mp);
                     }
                     &Loc::MetaVarDecl { kind, .. } => {
-                        if let Some(token) = token
-                            && (may_begin(kind, token.kind)
-                                || kind == FragKind::Path
-                                    && token.kind == T!['(']
-                                    && input.toks[token.raw as usize].origin.range.is_empty())
-                            && !(kind == FragKind::Ident
-                                && token.kind == T![crate]
-                                && super::definition_crate(
-                                    input.toks[token.raw as usize].origin.ctxt,
-                                )
-                                .is_some())
-                        {
+                        if token.is_some() && input.may_begin(kind, pos) {
                             bb.push(mp);
                         }
                     }
@@ -1295,7 +1433,7 @@ impl Rules {
                     (1, Some(mp)) => Ok(Rc::unwrap_or_clone(mp.matches)),
                     (0, _) => Err(MatchError::Failure { at: pos }),
                     _ => Err(MatchError::Error {
-                        range: input.range(input.glued.len().saturating_sub(1)),
+                        range: input.eof,
                         message: "ambiguity: multiple successful parses".into(),
                     }),
                 };
@@ -1386,6 +1524,7 @@ impl Rules {
             bindings,
             def,
             dollar_crate,
+            in_call: false,
         };
         t.transcribe(&self.rules[rule].transcriber, &mut repeats, &mut out)?;
         Ok(out)
@@ -1398,6 +1537,8 @@ struct Transcriber<'a, 'b> {
     bindings: &'a FxHashMap<Symbol, NamedMatch>,
     def: &'a mut dyn FnMut(&Tok, &mut Vec<Tok>),
     dollar_crate: &'a mut dyn FnMut(&Tok, &mut Vec<Tok>),
+    /// Whether the tokens are another macro call's arguments.
+    in_call: bool,
 }
 
 /// How many times a repetition repeats, from the metavariables in it.
@@ -1466,6 +1607,12 @@ impl Transcriber<'_, '_> {
     ) -> Result<(), (TextRange, String)> {
         let toks = &self.rules.toks;
         for (position, tt) in tts.iter().enumerate() {
+            // The token before a `$` touches it, not what it stands for.
+            if !matches!(tt, Tt::Token(_) | Tt::Delimited { .. })
+                && let Some(last) = out.last_mut()
+            {
+                last.joint = false;
+            }
             match tt {
                 &Tt::Token(i) => {
                     let token = &toks[i as usize];
@@ -1497,9 +1644,12 @@ impl Transcriber<'_, '_> {
                     close,
                     ref inner,
                 } => {
+                    let outer = self.in_call;
+                    self.in_call |= out.last().is_some_and(|last| last.kind == T![!]);
                     (self.def)(&toks[open as usize], out);
                     self.transcribe(inner, repeats, out)?;
                     (self.def)(&toks[close as usize], out);
+                    self.in_call = outer;
                 }
                 &Tt::Crate { dollar } => (self.dollar_crate)(&toks[dollar as usize], out),
                 &Tt::Var {
@@ -1523,7 +1673,7 @@ impl Transcriber<'_, '_> {
                         if kind == FragKind::Vis && raw.is_empty() {
                             let marker = Tok {
                                 kind: SyntaxKind::COMMENT,
-                                text: Symbol::intern(super::tt::EMPTY_VIS),
+                                text: Symbol::intern(EMPTY_VIS),
                                 joint: false,
                                 ..toks[dollar as usize]
                             };
@@ -1531,20 +1681,30 @@ impl Transcriber<'_, '_> {
                             continue;
                         }
                         // Preserve the grammar and boundary of each captured fragment.
+                        // Markers inside it are comments, which come from nowhere.
+                        let mut tokens = raw.iter().filter(|t| t.kind != SyntaxKind::COMMENT);
+                        let first = tokens.next().unwrap_or(&raw[0]);
+                        let last = tokens.next_back();
+                        let several = last.is_some();
+                        let last = last.unwrap_or(first);
                         let fragment = match kind {
                             FragKind::Ty => Some(flux_syntax::TokenOrigin::TYPE_FRAGMENT),
-                            FragKind::Expr | FragKind::Expr2021 if end - start > 1 => {
+                            FragKind::Expr | FragKind::Expr2021 if several => {
                                 Some(flux_syntax::TokenOrigin::EXPR_FRAGMENT)
                             }
-                            FragKind::Stmt if !raw[0].origin.is_stmt_fragment() => {
+                            FragKind::Stmt if !first.origin.is_stmt_fragment() => {
                                 Some(flux_syntax::TokenOrigin::STMT_FRAGMENT)
                             }
                             _ => None,
                         };
                         if let Some(fragment) = fragment {
-                            let first = raw[0].origin;
+                            let Tok {
+                                origin: first,
+                                edition,
+                                ..
+                            } = *first;
                             out.push(Tok {
-                                edition: raw[0].edition,
+                                edition,
                                 kind: T!['('],
                                 text: Symbol::intern("("),
                                 joint: false,
@@ -1555,13 +1715,27 @@ impl Transcriber<'_, '_> {
                                 },
                             });
                         }
+                        // A later matcher sees the fragment as one token tree.
+                        let marker = kind.marker().filter(|_| {
+                            self.in_call
+                                && fragment.is_none()
+                                && raw[0].fragment_start() != Some(kind)
+                        });
+                        let mark = |text, at: &Tok| Tok {
+                            kind: SyntaxKind::COMMENT,
+                            text: Symbol::intern(text),
+                            joint: false,
+                            ..*at
+                        };
+                        out.extend(marker.map(|text| mark(text, first)));
                         let start = out.len();
                         out.extend_from_slice(raw);
                         if kind == FragKind::Path {
                             // Mark the path, underneath any invisible type
                             // delimiters retained from an earlier substitution.
                             if let Some(first) = out[start..].iter_mut().find(|token| {
-                                token.kind != T!['('] || !token.origin.range.is_empty()
+                                token.kind != SyntaxKind::COMMENT
+                                    && (token.kind != T!['('] || !token.origin.range.is_empty())
                             }) {
                                 first.origin = first
                                     .origin
@@ -1571,10 +1745,15 @@ impl Transcriber<'_, '_> {
                         if let Some(last) = out.last_mut() {
                             last.joint = false;
                         }
+                        out.extend(marker.map(|_| mark(FRAGMENT_END, last)));
                         if let Some(fragment) = fragment {
-                            let last = raw[raw.len() - 1].origin;
+                            let Tok {
+                                origin: last,
+                                edition,
+                                ..
+                            } = *last;
                             out.push(Tok {
-                                edition: raw[raw.len() - 1].edition,
+                                edition,
                                 kind: T![')'],
                                 text: Symbol::intern(")"),
                                 joint: false,
@@ -1617,6 +1796,10 @@ impl Transcriber<'_, '_> {
                             let g = self.rules.glued[*sep as usize];
                             for raw in g.raw..g.raw + g.len {
                                 (self.def)(&toks[raw as usize], out);
+                            }
+                            // It touched the repetition's operator.
+                            if let Some(last) = out.last_mut() {
+                                last.joint = false;
                             }
                         }
                         repeats.push((i, len));

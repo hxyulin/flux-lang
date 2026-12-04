@@ -12,12 +12,15 @@ build:
 selfhost-subset:
     cargo test --release -p flux-cli --test run compiler_modules_match_rustc -- --nocapture
 
-# Format, lint, test, then check that the workspace and examples parse without errors.
-check:
-    cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets -- -D warnings
+# Lint, then run the complete suite.
+check: lint
     python3 -m unittest discover -s scripts -p 'test_*.py'
     python3 scripts/test.py all
+
+# Check formatting and clippy, and that the workspace and examples parse without errors.
+lint:
+    cargo fmt --all -- --check
+    cargo clippy --workspace --all-targets -- -D warnings
     cargo run -q -p flux-cli --bin fluxc -- check examples/*.rs $(find crates -name '*.rs' -not -path '*/tests/data/*')
 
 # Run a named test group; use --target, --case or --filter for a narrower selection.

@@ -12,6 +12,8 @@ type EA = E;
 
 type NoBody = <error>;
 
+type Trailing<T> = Option<T>;
+
 type WithBounds = i32;
 
 fn main() -> () {
@@ -22,7 +24,8 @@ fn main() -> () {
 }
 
 error 88..100: free type alias without body
-error 118..122: bounds on `type`s in this context have no effect
-error 155..157: cannot find function, tuple struct or tuple variant `PA` in this scope
-error 177..179: cannot find value `UA` in this scope
-error 189..191: cannot find tuple struct or tuple variant `PA` in this scope
+error 130..143: where clauses are not allowed after the type for type aliases
+error 162..166: bounds on `type`s in this context have no effect
+error 199..201: cannot find function, tuple struct or tuple variant `PA` in this scope
+error 221..223: cannot find value `UA` in this scope
+error 233..235: cannot find tuple struct or tuple variant `PA` in this scope

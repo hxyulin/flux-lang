@@ -10,10 +10,12 @@
 //! arguments' slots; a tuple's, array's or raw pointer's parts'; a
 //! closure's captures'; and a trait object's lifetime bound (`dyn Tr +
 //! 'a`, or rustc's default: the reference it is behind, `'static`
-//! elsewhere). A generic parameter, an associated type, and a
-//! function item or pointer have none: an instance of a signature has
-//! the slots of its types with the arguments substituted, each
-//! parameter's at its place ([`instantiate`]).
+//! elsewhere). An associated type has those of its inputs; a function
+//! item its lifetime arguments, then its type arguments' slots; and a
+//! function pointer those its binder does not quantify. [`slot_parts`]
+//! defines the order. A generic parameter has none: an instance of a
+//! signature has the slots of its types with the arguments substituted,
+//! each parameter's at its place ([`instantiate`]).
 //!
 //! A signature's lifetimes are its parameters (its owner's, then its
 //! own, then one for each lifetime elided in a function's inputs or an
@@ -30,7 +32,8 @@ use flux_hir::{
 use flux_intern::{Symbol, kw};
 use flux_syntax::TextRange;
 
-use crate::{ClosureArgs, Signatures, Ty, TyKind, TypeScope};
+use crate::{ClosureArgs, Signatures, Ty, TyKind, TypeScope, alias_cache};
+use std::rc::Rc;
 
 pub use flux_ty_ir::fn_regions::{
     instantiate as instantiate_fn_pointer, instantiate_with as instantiate_fn_pointer_with,
@@ -38,10 +41,11 @@ pub use flux_ty_ir::fn_regions::{
 pub use flux_ty_ir::regions::{
     AliasRegions, CallbackBinder, FUNCTION_LIFETIMES_ARG, FamilyProjection, FamilyRegions,
     FnRegions, IMPL_SELF_ARG, ImplRegions, LifetimeName, OpaqueBoundRegions, OpaqueRegions,
-    Outlives, ProjectionOutlives, ProjectionSelection, Region, RegionSigs, StructRegions,
-    TRAIT_LIFETIMES_ARG, TraitRefRegions, TraitRegions, TypeArgRegions, Variance,
+    Outlives, ProjectionOutlives, ProjectionSelection, Region, RegionSigs, SlotPart, SplitRow,
+    StructRegions, TRAIT_LIFETIMES_ARG, TraitRefRegions, TraitRegions, TypeArgRegions, Variance,
     function_item_owner_lifetimes, has_declared_projection_inputs, has_projection_inputs,
-    instantiate, object_associated_range, object_own_slots, object_region_types, slots,
+    instantiate, object_associated_range, object_own_slots, object_region_types, slot_parts, slots,
+    split_row,
 };
 
 pub use crate::fn_regions::variances as fn_pointer_variances;
@@ -79,11 +83,22 @@ pub fn function_item_type_args(
 ) -> impl Iterator<Item = Ty> + '_ {
     let function = &items.functions[def.function];
     let self_arg = usize::from(matches!(function.owner, Some(flux_hir::Owner::Trait(_))));
-    let owner = items.owner_generics(function.owner).into_iter().flat_map(|g| &g.params);
+    let owner = items
+        .owner_generics(function.owner)
+        .into_iter()
+        .flat_map(|g| &g.params);
     let consts = std::iter::repeat_n(false, self_arg)
-        .chain(owner.chain(&function.generics.params).map(flux_hir::GenericParam::is_const))
+        .chain(
+            owner
+                .chain(&function.generics.params)
+                .map(flux_hir::GenericParam::is_const),
+        )
         .chain(std::iter::repeat(false));
-    def.args.iter().copied().zip(consts).filter_map(|(arg, konst)| (!konst).then_some(arg))
+    def.args
+        .iter()
+        .copied()
+        .zip(consts)
+        .filter_map(|(arg, konst)| (!konst).then_some(arg))
 }
 
 pub(crate) const BODY_PROJECTION_LIFETIMES: &str =
@@ -111,7 +126,7 @@ pub use resolve::{
     BoundProjectionSelections, TraitBoundRegions, function_bound_projection_selections,
     trait_bound_regions, trait_bound_schemes,
 };
-pub(crate) use resolve::{outlives_known, resolve_regions};
+pub(crate) use resolve::{PartVariances, outlives_known, resolve_regions};
 
 fn has_projection_outlives_inputs(items: &ItemTree, ty: Ty) -> bool {
     matches!(ty.kind(), TyKind::Alias(alias) if has_projection_inputs(items, alias))
@@ -136,26 +151,48 @@ pub(crate) enum Elided {
     NotAllowed,
 }
 
-/// Static Self bounds also determine an omitted object lifetime. This query
-/// uses declarations because signature walkers run while Signatures is built.
-/// Bounds on other type parameters never determine the object's lifetime.
-pub(crate) fn object_has_static_self(items: &ItemTree, principal: flux_hir::TraitId) -> bool {
-    let mut pending = vec![principal];
+/// The lifetime an object type takes from its principal trait when its bound
+/// is omitted, as `Self: 'r` bounds on the trait and its supertraits decide:
+/// `'static`, or one of the principal's lifetime parameters. `Err` if several
+/// differ. This query uses declarations because signature walkers run while
+/// Signatures is built. Bounds on other type parameters never determine it.
+pub(crate) fn object_default_lifetime(
+    items: &ItemTree,
+    principal: flux_hir::TraitId,
+) -> Result<Option<Region>, ()> {
+    let is_self =
+        |ty: &TypeRef| matches!(ty, TypeRef::Path(path) if path.as_name() == Some(kw::SelfUpper));
+    let count = items.traits[principal].generics.lifetimes.len() as u32;
+    let mut pending = vec![(principal, (0..count).map(Region::Param).collect::<Vec<_>>())];
     let mut seen = rustc_hash::FxHashSet::default();
-    while let Some(owner) = pending.pop() {
-        if !seen.insert(owner) {
+    let mut found = None;
+    let mut ambiguous = false;
+    while let Some((owner, lifetimes)) = pending.pop() {
+        if !seen.insert((owner, lifetimes.clone())) {
             continue;
         }
         let data = &items.traits[owner];
-        let is_self =
-            |ty: &TypeRef| matches!(ty,TypeRef::Path(path) if path.as_name()==Some(kw::SelfUpper));
-        if data
-            .generics
-            .type_outlives
-            .iter()
-            .any(|bound| is_self(&bound.ty) && bound.lifetime.is_static())
-        {
-            return true;
+        // A lifetime in the principal's terms, or one its supertrait binds.
+        let named = |lifetime: &LifetimeRef| {
+            if lifetime.is_static() {
+                return Region::Static;
+            }
+            data.generics
+                .lifetimes
+                .iter()
+                .position(|l| l.name == lifetime.name)
+                .and_then(|i| lifetimes.get(i).copied())
+                .unwrap_or(Region::Erased)
+        };
+        for bound in &data.generics.type_outlives {
+            if !is_self(&bound.ty) {
+                continue;
+            }
+            match named(&bound.lifetime) {
+                Region::Static => return Ok(Some(Region::Static)),
+                Region::Erased => {}
+                r => ambiguous |= found.replace(r).is_some_and(|old| old != r),
+            }
         }
         for bound in data.supertraits.iter().chain(
             data.generics
@@ -165,11 +202,13 @@ pub(crate) fn object_has_static_self(items: &ItemTree, principal: flux_hir::Trai
                 .map(|predicate| &predicate.bound),
         ) {
             if let (Some(parent), _) = items.resolve_trait(data.loc.module, bound) {
-                pending.push(parent);
+                let args = bound.path.args(bound.path.segments.len().saturating_sub(1));
+                let lifetimes = args.map_or(&[][..], |args| &args.lifetimes);
+                pending.push((parent, lifetimes.iter().map(named).collect()));
             }
         }
     }
-    false
+    if ambiguous { Err(()) } else { Ok(found) }
 }
 
 /// Finds the regions of types as written, beside their resolved types.
@@ -239,8 +278,6 @@ pub(crate) struct Walker<'a> {
     /// that is what is: a trait object's lifetime bound there.
     ref_region: Option<Region>,
     inherited_projection_stack: Vec<crate::AliasTy>,
-    /// A private candidate-counting view; never published as a signature row.
-    elision_only: bool,
     /// In a body's written annotation, the owner lifetimes of a projection
     /// whose bound is not known here (`A::Error` for `A: MapAccess<'de>`)
     /// are left to inference, as an unwritten lifetime is.
@@ -358,7 +395,6 @@ impl<'a> Walker<'a> {
             self_projection_args: None,
             ref_region: None,
             inherited_projection_stack: Vec::new(),
-            elision_only: false,
             infer_unknown_owners: false,
         }
     }
@@ -370,21 +406,115 @@ impl<'a> Walker<'a> {
         // A type that did not resolve as written (an error, reported)
         // has its slots inferred.
         let want = slots(self.items, ty);
+        debug_assert!(
+            out.len() == want || !self.errors.is_empty() || ty.has_error() || ty.has_infer(),
+            "`{ty}` has {want} region slots, not {}",
+            out.len()
+        );
         out.resize(want, Region::Erased);
         out.into()
     }
 
-    /// Omitted object defaults do not contribute to reference-return elision.
-    /// Reuse the full walker so aliases and repeated substitutions retain the
-    /// same provenance, while actual well-formedness rows remain untouched.
-    pub(crate) fn elision_regions(&self, written: &TypeRef, ty: Ty) -> Box<[Region]> {
-        let mut view = self.clone();
-        view.elision_only = true;
-        view.regions(written, ty)
-            .iter()
-            .copied()
-            .filter(|r| *r != Region::Erased)
-            .collect()
+    /// What an elided lifetime in `function`'s return type is, as rustc
+    /// decides it from the lifetimes written in the parameters: that of the
+    /// references to `Self` in the receiver's type, or the only lifetime
+    /// the parameters name or elide. `fresh` has how many elided lifetimes
+    /// each parameter's walk ended with.
+    pub(crate) fn return_elision(&self, function: &flux_hir::Function, fresh: &[usize]) -> Elided {
+        let mut params = Vec::new();
+        let mut candidates = Vec::new();
+        let mut start = 0;
+        for (param, &end) in function.params.iter().zip(fresh) {
+            let own = self.elision_candidates(&param.ty, start..end);
+            start = end;
+            params.push((param.name, own.len()));
+            candidates.extend(own);
+        }
+        if function.has_self {
+            let mut borrows = Vec::new();
+            self.self_borrows(function, &function.params[0].ty, &mut borrows);
+            match borrows.as_slice() {
+                // Only a reference to `Self` in the receiver lends its lifetime.
+                [] => {
+                    candidates.drain(..params[0].1);
+                }
+                [first, rest @ ..] if rest.iter().all(|r| r == first) => {
+                    return Elided::Is(*first);
+                }
+                _ => candidates.clear(),
+            }
+        }
+        match candidates.as_slice() {
+            [only] => Elided::Is(*only),
+            _ => Elided::Missing(Some(elision_help(&params, start != 0))),
+        }
+    }
+
+    /// The lifetimes `written`, a parameter's type, names or elides, each
+    /// once. `fresh` are those its walk made.
+    fn elision_candidates(&self, written: &TypeRef, fresh: std::ops::Range<usize>) -> Vec<Region> {
+        let mut out: Vec<_> = fresh
+            .map(|i| Region::Param((self.names.len() + i) as u32))
+            .collect();
+        let mut named = Vec::new();
+        written_lifetimes(written, false, &mut named);
+        for region in named.into_iter().filter_map(|l| self.in_scope(l)) {
+            if !out.contains(&region) {
+                out.push(region);
+            }
+        }
+        out
+    }
+
+    /// The lifetimes of the references in a receiver's type whose pointee
+    /// mentions `Self`, or the impl's own type by its name.
+    fn self_borrows(&self, function: &flux_hir::Function, ty: &TypeRef, out: &mut Vec<Region>) {
+        let nominal = |module, path: &Path| match self.items.resolve(module, path, Ns::Types) {
+            Ok(resolved @ (Resolved::Def(Def::Struct(_)) | Resolved::Primitive(_))) => {
+                Some(resolved)
+            }
+            _ => None,
+        };
+        let impl_self =
+            function
+                .owner
+                .and_then(flux_hir::Owner::as_impl)
+                .and_then(|id| match &self.items.impls[id].self_ty {
+                    TypeRef::Path(path) => nominal(self.items.impls[id].module, path),
+                    _ => None,
+                });
+        let is_self = |path: &Path| {
+            path.as_name() == Some(kw::SelfUpper)
+                || impl_self.is_some() && nominal(self.module, path) == impl_self
+        };
+        fn mentions(ty: &TypeRef, is_self: &dyn Fn(&Path) -> bool) -> bool {
+            matches!(ty, TypeRef::Path(path) if path.qself.is_none() && is_self(path))
+                || type_parts(ty)
+                    .into_iter()
+                    .any(|part| mentions(part, is_self))
+        }
+        if let TypeRef::Ref {
+            lifetime,
+            amp,
+            pointee,
+            ..
+        } = ty
+            && mentions(pointee, &is_self)
+        {
+            let named = lifetime.filter(|l| !l.is_anonymous());
+            let region = match named {
+                Some(l) => self.in_scope(l),
+                None => {
+                    let at = lifetime.map_or(*amp, |l| l.range);
+                    let index = self.fresh.iter().position(|&range| range == at);
+                    index.map(|i| Region::Param((self.names.len() + i) as u32))
+                }
+            };
+            out.push(region.unwrap_or(Region::Erased));
+        }
+        for part in type_parts(ty) {
+            self.self_borrows(function, part, out);
+        }
     }
 
     /// The region a lifetime written as `lifetime` is.
@@ -395,23 +525,15 @@ impl<'a> Walker<'a> {
         if lifetime.is_anonymous() {
             return self.elide(lifetime.range);
         }
-        if let Some(&(_, index)) = self
-            .late_names
-            .iter()
-            .rev()
-            .find(|&&(name, _)| name == lifetime.name)
-        {
-            if index == u32::MAX {
+        if let Some(region) = self.in_scope(lifetime) {
+            if region == Region::Late(u32::MAX) {
                 self.errors.push((
                     lifetime.range,
                     "bound output lifetime does not appear in the input types".to_owned(),
                 ));
                 return Region::Erased;
             }
-            return Region::Late(index);
-        }
-        if let Some(i) = self.names.iter().rposition(|&n| n == Some(lifetime.name)) {
-            return Region::Param(i as u32);
+            return region;
         }
         let message = if outer_lifetime(self.items, self.module, lifetime.name) {
             "can't use generic parameters from outer item".to_owned()
@@ -420,6 +542,19 @@ impl<'a> Walker<'a> {
         };
         self.errors.push((lifetime.range, message));
         Region::Erased
+    }
+
+    /// The region a named lifetime is, if it is in scope.
+    fn in_scope(&self, lifetime: LifetimeRef) -> Option<Region> {
+        if lifetime.is_static() {
+            return Some(Region::Static);
+        }
+        let mut late = self.late_names.iter().rev();
+        if let Some(&(_, index)) = late.find(|(name, _)| *name == lifetime.name) {
+            return Some(Region::Late(index));
+        }
+        let index = self.names.iter().rposition(|&n| n == Some(lifetime.name))?;
+        Some(Region::Param(index as u32))
     }
 
     /// The region an elided lifetime at `range` is.
@@ -478,19 +613,17 @@ impl<'a> Walker<'a> {
                 let r = match d.lifetime {
                     Some(l) if l.is_anonymous() => self.elide(l.range),
                     Some(l) => self.named(l),
-                    None if self.elision_only => Region::Erased,
-                    None if object_has_static_self(self.items, object.trait_) => Region::Static,
-                    None => enclosing.unwrap_or(if self.infer_objects {
-                        Region::Erased
-                    } else {
-                        Region::Static
-                    }),
+                    None => self.omitted_object_bound(enclosing),
                 };
+                let start = out.len();
                 out.push(r);
                 if let Some(written) = d.bounds.iter().find(|bound| {
                     self.items.resolve_trait(self.module, bound).0 == Some(object.trait_)
                 }) {
                     self.object_arguments(&written.path, &written.bound_lifetimes, object, out);
+                    if d.lifetime.is_none() {
+                        self.default_object_bound(object, d.range, &mut out[start..]);
+                    }
                 }
             }
             (TypeRef::Ptr { pointee, .. }, TyKind::RawPtr(_, inner))
@@ -522,24 +655,45 @@ impl<'a> Walker<'a> {
                     Ok(crate::Resolved::Def(crate::Def::Trait(_)))
                 ) =>
             {
-                out.push(if self.elision_only {
-                    Region::Erased
-                } else if object_has_static_self(self.items, object.trait_) {
-                    Region::Static
-                } else {
-                    enclosing.unwrap_or(if self.infer_objects {
-                        Region::Erased
-                    } else {
-                        Region::Static
-                    })
-                });
+                let start = out.len();
+                out.push(self.omitted_object_bound(enclosing));
                 self.object_arguments(path, &[], object, out);
+                let last = path.segments.len().saturating_sub(1);
+                let range = path.range(last, TextRange::default());
+                self.default_object_bound(object, range, &mut out[start..]);
             }
             (TypeRef::Path(path), _) => self.path(path, ty, out),
             (TypeRef::Infer, _) => {
                 out.extend(std::iter::repeat_n(Region::Erased, slots(self.items, ty)))
             }
             _ => {}
+        }
+    }
+
+    /// An omitted object bound is that of the reference it is behind, or
+    /// `'static` elsewhere, unless its trait decides it.
+    fn omitted_object_bound(&self, enclosing: Option<Region>) -> Region {
+        enclosing.unwrap_or(if self.infer_objects {
+            Region::Erased
+        } else {
+            Region::Static
+        })
+    }
+
+    /// Replace the omitted bound that starts `row` by the one the principal
+    /// trait's `Self` bounds decide, once its lifetime arguments are known.
+    fn default_object_bound(&mut self, object: crate::DynTy, range: TextRange, row: &mut [Region]) {
+        match object_default_lifetime(self.items, object.trait_) {
+            Ok(Some(Region::Param(i))) if object.quantified.is_none() => {
+                if let Some(&r) = row.get(1 + i as usize) {
+                    row[0] = r;
+                }
+            }
+            Ok(Some(Region::Static)) => row[0] = Region::Static,
+            Ok(_) => {}
+            Err(()) => self
+                .errors
+                .push((range, "ambiguous object lifetime bound".into())),
         }
     }
 
@@ -562,7 +716,7 @@ impl<'a> Walker<'a> {
                 );
             } else {
                 self.errors.push((
-                    TextRange::default(),
+                    path.range(path.segments.len().saturating_sub(1), TextRange::default()),
                     "quantified object argument regions are not represented".into(),
                 ));
             }
@@ -586,7 +740,10 @@ impl<'a> Walker<'a> {
                 }
             } else {
                 for &output in object.assoc_tys {
-                    out.extend(std::iter::repeat_n(Region::Erased, slots(self.items, output)));
+                    out.extend(std::iter::repeat_n(
+                        Region::Erased,
+                        slots(self.items, output),
+                    ));
                 }
             }
             return;
@@ -660,15 +817,21 @@ impl<'a> Walker<'a> {
         sig: crate::FnSigTy,
         out: &mut Vec<Region>,
     ) {
-        for (i, &name) in names.iter().enumerate() {
-            if self.names.contains(&Some(name))
-                || self.late_names.iter().any(|&(n, _)| n == name)
-                || names[..i].contains(&name)
-            {
-                self.errors.push((
-                    TextRange::default(),
-                    "lifetime name shadows a lifetime already in scope".into(),
-                ));
+        // Binders in signatures are checked where they are lowered.
+        if self.body {
+            let mut written = Vec::new();
+            params
+                .iter()
+                .chain([ret])
+                .for_each(|ty| lifetimes_in(ty, &mut written));
+            for &name in names {
+                if self.names.contains(&Some(name)) || self.late_names.iter().any(|n| n.0 == name) {
+                    let range = written.iter().find(|l| l.name == name).map(|l| l.range);
+                    self.errors.push((
+                        range.unwrap_or_default(),
+                        format!("lifetime name `{name}` shadows a lifetime name that is already in scope"),
+                    ));
+                }
             }
         }
         let description = crate::fn_regions::describe(
@@ -859,9 +1022,7 @@ impl<'a> Walker<'a> {
             && row.len() == slots(self.items, ty)
         {
             self.check_args(path);
-            if !self.elision_only {
-                out.extend_from_slice(row);
-            }
+            out.extend_from_slice(row);
             if let Some(selections) = &mut self.selections
                 && let Some((_, associated)) = self
                     .self_type_selections
@@ -984,9 +1145,7 @@ impl<'a> Walker<'a> {
             && let Some((_, regions)) = self.self_types.iter().find(|(n, _)| *n == name)
         {
             self.check_args(path);
-            if !self.elision_only || path.qself.is_some() {
-                out.extend_from_slice(regions);
-            }
+            out.extend_from_slice(regions);
             if self.scope.self_types.contains(&(name, ty))
                 && let Some(selections) = &mut self.selections
                 && let Some((_, associated)) =
@@ -1003,9 +1162,7 @@ impl<'a> Walker<'a> {
             && let Some((_, regions)) = self.inherited_self_types.iter().find(|(n, _)| *n == name)
         {
             self.check_args(path);
-            if !self.elision_only || path.qself.is_some() {
-                out.extend_from_slice(regions);
-            }
+            out.extend_from_slice(regions);
             return;
         }
         let resolved = match self.items.resolve(self.module, path, Ns::Types) {
@@ -1019,6 +1176,9 @@ impl<'a> Walker<'a> {
                         self.errors
                             .push((l.range, BODY_PROJECTION_LIFETIMES.to_owned()));
                     }
+                    // A name this walk cannot find, such as one a block
+                    // imports. Type checking found it, so its slots are inferred.
+                    out.resize(out.len() + slots(self.items, ty), Region::Erased);
                 }
                 return;
             }
@@ -1027,9 +1187,6 @@ impl<'a> Walker<'a> {
         let args = path.args(last);
         match resolved {
             Resolved::SelfType => {
-                if self.elision_only {
-                    return;
-                }
                 if let Some(regions) = self.self_regions {
                     out.extend_from_slice(regions);
                 }
@@ -1285,15 +1442,11 @@ impl<'a> Walker<'a> {
             })
             .map(|path| (self.module, path.clone()));
         let explicit_owner = owner_path.is_some();
-        // Lifetimes recovered from a declaration or an impl's Self
-        // identity are not written dependencies of an input type.
-        let infer_owner = !self.elision_only;
         let candidates: Vec<_> = self
             .projection_owners
             .iter()
             .filter(|owner| {
-                infer_owner
-                    && owner.subject == alias.args[0]
+                owner.subject == alias.args[0]
                     && owner.trait_ == alias.trait_
                     // An inferred occurrence can instantiate a higher-ranked
                     // bound, but its binder is not a named body lifetime.
@@ -1314,8 +1467,7 @@ impl<'a> Walker<'a> {
             Some(q) => matches!(&q.ty, TypeRef::Path(p) if p.as_name() == Some(kw::SelfUpper)),
             None => path.segments.first() == Some(&kw::SelfUpper),
         };
-        let reuse_self_owner = infer_owner
-            && !explicit_owner
+        let reuse_self_owner = !explicit_owner
             && written_self
             && self.scope.self_ty == Some(alias.args[0])
             && self
@@ -1324,7 +1476,7 @@ impl<'a> Walker<'a> {
                 .is_some_and(|(trait_, lifetimes)| {
                     *trait_ == alias.trait_ && lifetimes.len() == alias.owner_lifetimes as usize
                 });
-        let inherited = if infer_owner && owner_path.is_none() && !reuse_self_owner {
+        let inherited = if owner_path.is_none() && !reuse_self_owner {
             self.inherited_projection_inputs(alias)
         } else {
             None
@@ -1348,14 +1500,13 @@ impl<'a> Walker<'a> {
                         walker.trait_lifetimes(owner, alias.trait_, false, out);
                     }
                 });
-            } else if infer_owner
-                && let Some((trait_, lifetimes)) = &self.self_projection_owner
+            } else if let Some((trait_, lifetimes)) = &self.self_projection_owner
                 && *trait_ == alias.trait_
                 && self.scope.self_ty == Some(alias.args[0])
                 && lifetimes.len() == alias.owner_lifetimes as usize
             {
                 out.extend(lifetimes.iter().copied());
-            } else if self.infer_unknown_owners || !infer_owner {
+            } else if self.infer_unknown_owners {
                 out.extend(std::iter::repeat_n(
                     Region::Erased,
                     alias.owner_lifetimes as usize,
@@ -1375,7 +1526,7 @@ impl<'a> Walker<'a> {
         let self_start = out.len();
         if let Some(qself) = &path.qself {
             self.walk(&qself.ty, self_ty, out);
-        } else if !self.elision_only && path.segments.first() == Some(&kw::SelfUpper) {
+        } else if path.segments.first() == Some(&kw::SelfUpper) {
             if let Some(regions) = self.self_regions {
                 out.extend(regions.iter().copied());
             } else {
@@ -1550,6 +1701,16 @@ impl<'a> Walker<'a> {
                 Some(args) => TextRange::new(args.range.start(), args.range.start() + 1),
                 None => path.range(last, whole),
             };
+            // An impl header may elide `&T` and `'_`, but not a path's
+            // lifetime arguments (E0726).
+            if self.in_impl_header && want != 0 {
+                self.errors.push((
+                    whole,
+                    "implicit elided lifetime not allowed here".to_owned(),
+                ));
+                out.extend(std::iter::repeat_n(Region::Erased, want));
+                return;
+            }
             for _ in 0..want {
                 let r = self.elide(at);
                 out.push(r);
@@ -1756,7 +1917,13 @@ impl<'a> Walker<'a> {
             def.generics.lifetimes.len(),
             &mut lifetimes,
         );
-        let table = alias_regions_in(self.items, id, self.scope.defaults, &mut self.errors, self.body);
+        let table = alias_regions_in(
+            self.items,
+            id,
+            self.scope.defaults,
+            &mut self.errors,
+            self.body,
+        );
         let Some(alias_ty) = table.ty else { return };
         // Match against the resolved instance rather than resolving `_` again:
         // an inferred argument's slots must precede the alias's later slots.
@@ -1894,7 +2061,7 @@ pub(crate) fn alias_regions(
     id: TypeAliasId,
     defaults: Option<&crate::traits::TraitDefaults>,
     errors: &mut Vec<(TextRange, String)>,
-) -> AliasRegions {
+) -> Rc<AliasRegions> {
     alias_regions_in(items, id, defaults, errors, false)
 }
 
@@ -1904,12 +2071,15 @@ fn alias_regions_in(
     defaults: Option<&crate::traits::TraitDefaults>,
     errors: &mut Vec<(TextRange, String)>,
     body: bool,
-) -> AliasRegions {
+) -> Rc<AliasRegions> {
+    if let Some(regions) = alias_cache::regions(items, id, defaults, body) {
+        return regions;
+    }
     thread_local! {
         static ACTIVE: std::cell::RefCell<Vec<TypeAliasId>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     if ACTIVE.with(|a| a.borrow().contains(&id)) {
-        return AliasRegions::default();
+        return Rc::default();
     }
     ACTIVE.with(|a| a.borrow_mut().push(id));
     let def: &TypeAlias = &items.type_aliases[id];
@@ -1951,12 +2121,17 @@ fn alias_regions_in(
     walker.body = body;
     walker.elided = Elided::Missing(None);
     let regions = walker.regions(&def.ty, ty);
-    errors.append(&mut walker.errors);
     ACTIVE.with(|a| a.borrow_mut().pop());
-    AliasRegions {
+    let complete = walker.errors.is_empty() && !ty.has_error();
+    errors.append(&mut walker.errors);
+    let regions = Rc::new(AliasRegions {
         ty: Some(ty),
         regions,
+    });
+    if complete {
+        alias_cache::insert_regions(items, id, defaults, body, &regions);
     }
+    regions
 }
 
 /// Whether `name` is a lifetime parameter of a function whose body has
@@ -1983,43 +2158,77 @@ fn outer_lifetime(items: &ItemTree, module: ModuleId, name: Symbol) -> bool {
     false
 }
 
-fn generic_lifetimes_in(args: &flux_hir::GenericArgs, out: &mut Vec<LifetimeRef>) {
+/// The types written directly inside `ty`, as receivers nest them.
+fn type_parts(ty: &TypeRef) -> Vec<&TypeRef> {
+    match ty {
+        TypeRef::Ref { pointee, .. }
+        | TypeRef::Ptr { pointee, .. }
+        | TypeRef::Array { elem: pointee, .. }
+        | TypeRef::Slice(pointee) => vec![pointee],
+        TypeRef::Tuple(types) => types.iter().collect(),
+        TypeRef::Path(path) => path
+            .args
+            .iter()
+            .flatten()
+            .flat_map(|args| &args.types)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn generic_lifetimes_in(
+    args: &flux_hir::GenericArgs,
+    signatures: bool,
+    out: &mut Vec<LifetimeRef>,
+) {
+    if args.parenthesized && !signatures {
+        return;
+    }
     out.extend(args.lifetimes.iter().copied());
     for ty in &args.types {
-        lifetimes_in(ty, out);
+        written_lifetimes(ty, signatures, out);
     }
     for binding in &args.bindings {
         if let Some(own) = &binding.args {
-            generic_lifetimes_in(own, out);
+            generic_lifetimes_in(own, signatures, out);
         }
-        lifetimes_in(&binding.ty, out);
+        written_lifetimes(&binding.ty, signatures, out);
     }
 }
 
 /// The lifetimes written in `ty`, into `out`.
 pub(crate) fn lifetimes_in(ty: &TypeRef, out: &mut Vec<LifetimeRef>) {
+    written_lifetimes(ty, true, out);
+}
+
+/// As [`lifetimes_in`], with or without those in the signatures of function
+/// pointers and `Fn(..)` traits, which return-type elision ignores.
+pub(crate) fn written_lifetimes(ty: &TypeRef, signatures: bool, out: &mut Vec<LifetimeRef>) {
     match ty {
         TypeRef::Ref {
             lifetime, pointee, ..
         } => {
             out.extend(lifetime.iter().copied());
-            lifetimes_in(pointee, out);
+            written_lifetimes(pointee, signatures, out);
         }
         TypeRef::Path(path) => {
             for args in path.args.iter().flatten() {
-                generic_lifetimes_in(args, out);
+                generic_lifetimes_in(args, signatures, out);
             }
             if let Some(qself) = &path.qself {
-                lifetimes_in(&qself.ty, out);
+                written_lifetimes(&qself.ty, signatures, out);
                 if let Some(owner) = &qself.trait_ {
-                    lifetimes_in(&TypeRef::Path(owner.clone()), out);
+                    written_lifetimes(&TypeRef::Path(owner.clone()), signatures, out);
                 }
             }
         }
-        TypeRef::Tuple(list) => list.iter().for_each(|t| lifetimes_in(t, out)),
+        TypeRef::Tuple(list) => list
+            .iter()
+            .for_each(|t| written_lifetimes(t, signatures, out)),
         TypeRef::Ptr { pointee, .. }
         | TypeRef::Array { elem: pointee, .. }
-        | TypeRef::Slice(pointee) => lifetimes_in(pointee, out),
+        | TypeRef::Slice(pointee) => written_lifetimes(pointee, signatures, out),
+        TypeRef::FnPtr { .. } if !signatures => {}
         TypeRef::FnPtr {
             bound_lifetimes,
             params,
@@ -2027,8 +2236,10 @@ pub(crate) fn lifetimes_in(ty: &TypeRef, out: &mut Vec<LifetimeRef>) {
             ..
         } => {
             let mut own = Vec::new();
-            params.iter().for_each(|t| lifetimes_in(t, &mut own));
-            lifetimes_in(ret, &mut own);
+            params
+                .iter()
+                .for_each(|t| written_lifetimes(t, signatures, &mut own));
+            written_lifetimes(ret, signatures, &mut own);
             out.extend(
                 own.into_iter()
                     .filter(|l| !bound_lifetimes.contains(&l.name)),
@@ -2036,9 +2247,14 @@ pub(crate) fn lifetimes_in(ty: &TypeRef, out: &mut Vec<LifetimeRef>) {
         }
         TypeRef::Dyn(d) => {
             for b in d.bounds.iter() {
+                let mut own = Vec::new();
                 for args in b.path.args.iter().flatten() {
-                    generic_lifetimes_in(args, out);
+                    generic_lifetimes_in(args, signatures, &mut own);
                 }
+                out.extend(
+                    own.into_iter()
+                        .filter(|l| !b.bound_lifetimes.contains(&l.name)),
+                );
             }
             out.extend(d.lifetime);
         }
@@ -2115,46 +2331,43 @@ pub(crate) fn elided_in(ty: &TypeRef, out: &mut Vec<TextRange>) {
     }
 }
 
-/// The help rustc gives for a return type's elided lifetime that
-/// elision cannot find (E0106): `params` are the parameters' names (or
-/// `None` for a pattern) and how many elided lifetimes each has, and
-/// `named` whether the inputs have lifetimes that are not elided.
-pub(crate) fn elision_help(params: &[(Option<Symbol>, usize)], named: bool) -> String {
+/// The help rustc gives for a return type's elided lifetime that elision
+/// cannot find (E0106): `params` are the parameters' names (or `None` for a
+/// pattern) and how many lifetimes each has, and `elided` whether any of
+/// those are elided.
+fn elision_help(params: &[(Option<Symbol>, usize)], elided: bool) -> String {
     let start = "this function's return type contains a borrowed value";
-    let name = |i: usize, n: Option<Symbol>| match n {
-        Some(n) => format!("`{n}`"),
-        None => format!("argument {}", i + 1),
-    };
-    let with: Vec<(usize, Option<Symbol>, usize)> = params
+    let names: Vec<String> = params
         .iter()
         .enumerate()
         .filter(|(_, (_, count))| *count > 0)
-        .map(|(i, &(n, count))| (i, n, count))
+        .map(|(i, &(name, count))| {
+            let name = match name {
+                Some(name) => format!("`{name}`"),
+                None => format!("argument {}", i + 1),
+            };
+            match count {
+                1 => name,
+                _ => format!("one of {name}'s {count} lifetimes"),
+            }
+        })
         .collect();
-    match with.as_slice() {
-        [] if named => format!(
-            "{start} with an elided lifetime, but the lifetime cannot be derived from the arguments"
-        ),
-        [] => format!("{start}, but there is no value for it to be borrowed from"),
-        [(i, n, count)] => {
-            let who = match n {
-                Some(n) => format!("`{n}`'s"),
-                None => format!("argument {}'s", i + 1),
-            };
-            format!(
-                "{start}, but the signature does not say which one of {who} {count} lifetimes it is borrowed from"
-            )
+    let list = match names.as_slice() {
+        [] => return format!("{start}, but there is no value for it to be borrowed from"),
+        _ if !elided => {
+            return format!(
+                "{start} with an elided lifetime, but the lifetime cannot be derived from the arguments"
+            );
         }
-        _ => {
-            let names: Vec<String> = with.iter().map(|&(i, n, _)| name(i, n)).collect();
-            let list = match names.as_slice() {
-                [a, b] => format!("{a} or {b}"),
-                [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
-                [] => String::new(),
-            };
-            format!("{start}, but the signature does not say whether it is borrowed from {list}")
+        [only] => {
+            return format!(
+                "{start}, but the signature does not say which {only} it is borrowed from"
+            );
         }
-    }
+        [a, b] => format!("{a} or {b}"),
+        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+    };
+    format!("{start}, but the signature does not say whether it is borrowed from {list}")
 }
 
 /// The lifetime parameters of `generics`, named.
@@ -2291,14 +2504,34 @@ pub fn implied_outlives_with_static<R: Copy + PartialEq>(
     let context = ImpliedRegions {
         static_region,
         quantified: None,
+        objects: true,
     };
     implied_at(items, sigs, ty, regions, &mut next, context, out);
+}
+
+/// What rustc infers for a declaration from a field's type. A principal
+/// trait's bounds on an object's lifetime are obligations there instead.
+fn inferred_outlives(
+    items: &ItemTree,
+    sigs: &Signatures,
+    ty: Ty,
+    regions: &[Region],
+    out: &mut Vec<Outlives<Region>>,
+) {
+    let context = ImpliedRegions {
+        static_region: Some(Region::Static),
+        quantified: None,
+        objects: false,
+    };
+    implied_at(items, sigs, ty, regions, &mut 0, context, out);
 }
 
 #[derive(Clone, Copy)]
 struct ImpliedRegions<R> {
     static_region: Option<R>,
     quantified: Option<R>,
+    /// Whether objects contribute their principal trait's `Self: 'r` bounds.
+    objects: bool,
 }
 
 impl<R: Copy + PartialEq> ImpliedRegions<R> {
@@ -2309,7 +2542,7 @@ impl<R: Copy + PartialEq> ImpliedRegions<R> {
     fn type_contains_quantified(self, ty: Ty, ranges: &[(usize, usize)], regions: &[R]) -> bool {
         self.quantified.is_some_and(|region| {
             ranges.iter().enumerate().any(|(index, &(start, end))| {
-                crate::mentions_param(ty, index as u32)
+                crate::constrains_param(ty, index as u32)
                     && regions[start.min(regions.len())..end.min(regions.len())].contains(&region)
             })
         })
@@ -2320,49 +2553,22 @@ impl<R: Copy + PartialEq> ImpliedRegions<R> {
 /// selected output. Its type-outlives requirement is kept separately.
 fn stored_regions<R: Copy>(items: &ItemTree, ty: Ty, regions: &[R]) -> Vec<R> {
     fn visit<R: Copy>(items: &ItemTree, ty: Ty, row: &[R], next: &mut usize, out: &mut Vec<R>) {
-        let own = match ty.kind() {
-            TyKind::Alias(_) => {
-                *next += slots(items, ty);
-                return;
-            }
-            TyKind::Ref(..) => 1,
-            TyKind::Dynamic(object) => object_own_slots(items, object),
-            TyKind::Adt(adt, _) => items.structs[adt.strukt].generics.lifetimes.len(),
-            TyKind::Opaque(opaque) => opaque.lifetimes as usize,
-            TyKind::FnPtr(sig) => sig.regions.map_or(0, |r| r.free as usize),
-            _ => 0,
-        };
-        out.extend_from_slice(&row[(*next).min(row.len())..(*next + own).min(row.len())]);
-        *next += own;
-        match ty.kind() {
-            TyKind::Closure(_, args) => {
-                visit(items, ClosureArgs::split(args).upvars, row, next, out);
-            }
-            TyKind::FnPtr(sig) => {
-                if let Some(regions) = sig.regions {
-                    for &ty in regions.types {
-                        visit(items, ty, row, next, out);
-                    }
-                }
-            }
-            TyKind::Dynamic(object) => {
-                for ty in object_region_types(items, object) {
-                    visit(items, ty, row, next, out);
-                }
-            }
-            TyKind::FnDef(def) => {
-                *next += def.fixed_region_count();
-                for &arg in def.args {
-                    visit(items, arg, row, next, out);
-                }
-            }
-            TyKind::Array(elem, _) => visit(items, elem, row, next, out),
-            _ => {
-                for child in ty.children() {
-                    visit(items, child, row, next, out);
-                }
-            }
+        if matches!(ty.kind(), TyKind::Alias(_)) {
+            *next += slots(items, ty);
+            return;
         }
+        slot_parts(items, ty, |part| match part {
+            SlotPart::Own(own) => {
+                // A function item's lifetime arguments are not stored.
+                if !matches!(ty.kind(), TyKind::FnDef(_)) {
+                    out.extend_from_slice(
+                        &row[(*next).min(row.len())..(*next + own).min(row.len())],
+                    );
+                }
+                *next += own;
+            }
+            SlotPart::Type(ty) => visit(items, ty, row, next, out),
+        });
     }
     let mut out = Vec::new();
     visit(items, ty, regions, &mut 0, &mut out);
@@ -2397,14 +2603,6 @@ fn implied_at<R: Copy + PartialEq>(
                 }
             }
             outlives_params(items, sigs, inner, r, out);
-        }
-        TyKind::RawPtr(_, t) | TyKind::Array(t, _) | TyKind::Slice(t) => {
-            implied_at(items, sigs, t, regions, next, context, out)
-        }
-        TyKind::Tuple(list) => {
-            for &t in list {
-                implied_at(items, sigs, t, regions, next, context, out);
-            }
         }
         TyKind::Alias(alias) if has_projection_inputs(items, alias) => {
             let owner = *next;
@@ -2554,42 +2752,31 @@ fn implied_at<R: Copy + PartialEq>(
                 }
             }
         }
-        TyKind::Closure(_, args) => implied_at(
-            items,
-            sigs,
-            ClosureArgs::split(args).upvars,
-            regions,
-            next,
-            context,
-            out,
-        ),
-        TyKind::Opaque(opaque) => {
-            *next += opaque.lifetimes as usize;
-            for &t in opaque.args {
-                implied_at(items, sigs, t, regions, next, context, out);
-            }
-        }
         TyKind::Dynamic(object) => {
-            let bound = regions.get(*next).copied();
+            let own = regions
+                .get(*next..*next + object_own_slots(items, object))
+                .unwrap_or(&[]);
             *next += object_own_slots(items, object);
-            // Well-formed occurrences of an object inherit a principal's
-            // static Self contract. This is an occurrence obligation/assumption,
-            // not a property of its erased Ty or of a free lifetime by itself.
-            if let (Some(bound), Some(static_region)) = (bound, context.static_region)
-                && sigs
-                    .regions
-                    .traits
-                    .get(object.trait_)
-                    .is_some_and(|declaration| {
-                        declaration.outlives.iter().any(|requirement| {
-                            matches!(requirement,
-                        Outlives::Type(ty, Region::Static)
-                            if matches!(ty.kind(), TyKind::Param(p) if p.index == 0))
-                        })
-                    })
-                && bound != static_region
+            // Well-formed occurrences of an object inherit the principal's
+            // `Self: 'r` contracts. This is an occurrence obligation or
+            // assumption, not a property of its erased Ty.
+            if context.objects
+                && let [bound, lifetimes @ ..] = own
             {
-                out.push(Outlives::Region(bound, static_region));
+                let mut implicit = Vec::new();
+                object_self_bounds(
+                    sigs,
+                    object.trait_,
+                    lifetimes,
+                    context.static_region,
+                    &mut Vec::new(),
+                    &mut implicit,
+                );
+                for r in implicit {
+                    if r != *bound {
+                        out.push(Outlives::Region(*bound, r));
+                    }
+                }
             }
             for ty in object_region_types(items, object) {
                 implied_at(items, sigs, ty, regions, next, context, out);
@@ -2607,8 +2794,59 @@ fn implied_at<R: Copy + PartialEq>(
                 }
             }
         }
-        _ => {}
+        _ => slot_parts(items, ty, |part| match part {
+            SlotPart::Own(own) => *next += own,
+            SlotPart::Type(ty) => implied_at(items, sigs, ty, regions, next, context, out),
+        }),
     }
+}
+
+/// The lifetimes that `Self: 'r` bounds on `trait_` and its supertraits name,
+/// given the trait's lifetime arguments.
+fn object_self_bounds<R: Copy + PartialEq>(
+    sigs: &Signatures,
+    trait_: flux_hir::TraitId,
+    lifetimes: &[R],
+    static_region: Option<R>,
+    active: &mut Vec<flux_hir::TraitId>,
+    out: &mut Vec<R>,
+) {
+    let Some(declaration) = sigs.regions.traits.get(trait_) else {
+        return;
+    };
+    if active.contains(&trait_) {
+        return;
+    }
+    let map = |r: Region| match r {
+        Region::Static => static_region,
+        Region::Param(i) => lifetimes.get(i as usize).copied(),
+        _ => None,
+    };
+    for requirement in &declaration.outlives {
+        if let Outlives::Type(ty, r) = *requirement
+            && matches!(ty.kind(), TyKind::Param(p) if p.index == 0)
+            && let Some(r) = map(r)
+            && !out.contains(&r)
+        {
+            out.push(r);
+        }
+    }
+    let Some(signature) = sigs.traits.get(trait_) else {
+        return;
+    };
+    active.push(trait_);
+    for (parent, rows) in signature.supertraits.iter().zip(&declaration.supertraits) {
+        // A lifetime the edge itself binds cannot name the object's bound.
+        if let Some(lifetimes) = rows
+            .lifetimes
+            .iter()
+            .map(|&r| map(r))
+            .collect::<Option<Vec<_>>>()
+        {
+            object_self_bounds(sigs, parent.trait_, &lifetimes, static_region, active, out);
+        }
+    }
+    active.pop();
 }
 
 fn implied_fn_pointer<R: Copy + PartialEq>(
@@ -2642,6 +2880,7 @@ fn implied_fn_pointer<R: Copy + PartialEq>(
     let pointer_context = ImpliedRegions {
         static_region: Some(STATIC),
         quantified: Some(QUANTIFIED),
+        objects: context.objects,
     };
     let mut implied = Vec::new();
     for (&ty, row) in sig.inputs_output.iter().zip(&rows) {
@@ -2676,10 +2915,7 @@ fn outlives_params<R: Copy>(
 
 /// Declarations whose stored fields can expose an associated-type projection.
 /// Generic arguments supply their own requirements independently of this set.
-pub fn outlives_structs_with_projections(
-    sigs: &Signatures,
-    ty: Ty,
-) -> rustc_hash::FxHashSet<flux_hir::StructId> {
+pub fn structs_with_projections(sigs: &Signatures) -> &rustc_hash::FxHashSet<flux_hir::StructId> {
     // Generic arguments already account for every stored type parameter.
     // Field expansion adds information only when it can expose a projection.
     // Find that nominal closure without instantiating recursive declarations.
@@ -2714,43 +2950,35 @@ pub fn outlives_structs_with_projections(
             }
         }
     }
-    let mut projected = rustc_hash::FxHashSet::default();
-    let mut parents: rustc_hash::FxHashMap<flux_hir::StructId, Vec<flux_hir::StructId>> =
-        Default::default();
-    let mut pending = Vec::new();
-    let mut reachable = Vec::new();
-    dependencies(ty, &mut reachable, &mut false);
-    let mut visited = rustc_hash::FxHashSet::default();
-    while let Some(id) = reachable.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        let Some(fields) = sigs.structs.get(id) else {
-            continue;
-        };
+    sigs.projecting_structs.0.get_or_init(|| {
+        let mut projected = rustc_hash::FxHashSet::default();
+        let mut parents: rustc_hash::FxHashMap<flux_hir::StructId, Vec<flux_hir::StructId>> =
+            Default::default();
+        let mut pending = Vec::new();
         let mut children = Vec::new();
-        let mut projection = false;
-        for &field in *fields {
-            dependencies(field, &mut children, &mut projection);
+        for (id, fields) in sigs.structs.iter() {
+            let mut projection = false;
+            for &field in *fields {
+                dependencies(field, &mut children, &mut projection);
+            }
+            if projection && projected.insert(id) {
+                pending.push(id);
+            }
+            for child in children.drain(..) {
+                parents.entry(child).or_default().push(id);
+            }
         }
-        if projection && projected.insert(id) {
-            pending.push(id);
-        }
-        for child in children {
-            reachable.push(child);
-            parents.entry(child).or_default().push(id);
-        }
-    }
-    while let Some(id) = pending.pop() {
-        if let Some(parents) = parents.get(&id) {
-            for &parent in parents {
-                if projected.insert(parent) {
-                    pending.push(parent);
+        while let Some(id) = pending.pop() {
+            if let Some(parents) = parents.get(&id) {
+                for &parent in parents {
+                    if projected.insert(parent) {
+                        pending.push(parent);
+                    }
                 }
             }
         }
-    }
-    projected
+        projected
+    })
 }
 
 /// Abstract types whose stored values must outlive a reference to `ty`.
@@ -2795,7 +3023,7 @@ fn type_outlives_components(
     struct Components<'a> {
         items: &'a ItemTree,
         sigs: &'a Signatures,
-        projected: rustc_hash::FxHashSet<flux_hir::StructId>,
+        projected: Option<&'a rustc_hash::FxHashSet<flux_hir::StructId>>,
         active: Vec<flux_hir::StructId>,
         expanding: rustc_hash::FxHashSet<(Ty, usize)>,
         visited: rustc_hash::FxHashMap<Ty, Vec<Cutoffs>>,
@@ -2881,7 +3109,7 @@ fn type_outlives_components(
                             Self::extend(&mut blocked, self.visit(arg));
                         }
                     }
-                    if self.projected.contains(&adt.strukt)
+                    if self.projected.is_some_and(|p| p.contains(&adt.strukt))
                         && let Some(fields) = sigs.structs.get(adt.strukt)
                     {
                         if self.active.contains(&adt.strukt) {
@@ -2914,11 +3142,7 @@ fn type_outlives_components(
     let mut components = Components {
         items,
         sigs,
-        projected: if include_projected_fields {
-            outlives_structs_with_projections(sigs, ty)
-        } else {
-            Default::default()
-        },
+        projected: include_projected_fields.then(|| structs_with_projections(sigs)),
         active: Vec::new(),
         expanding: Default::default(),
         visited: Default::default(),
@@ -2942,18 +3166,21 @@ pub(crate) fn check_trait_admission(
             || trait_profile::required_method_profile(items, diagnostics, sigs, id).is_ok()
             || trait_profile::lifetime_marker_profile(items, diagnostics, sigs, id)
             || trait_profile::family_method_profile(items, diagnostics, sigs, id)
-            || trait_profile::safe_method_profile(items, diagnostics, sigs, id).is_ok()
-            || trait_profile::generic_method_profile(items, diagnostics, sigs, id).is_ok()
         {
             continue;
         }
+        let safe = trait_profile::safe_method_profile(items, diagnostics, sigs, id);
+        let generic = trait_profile::generic_method_profile(items, diagnostics, sigs, id);
+        if safe.is_ok() || generic.is_ok() {
+            continue;
+        }
+        // Prints why each profile rejects a trait, for compiler development.
         if std::env::var_os("FLUX_TRACE_TRAIT_PROFILE").is_some() {
-            eprintln!(
-                "trait {}: {:?} {:?}",
-                t.name,
-                trait_profile::safe_method_profile(items, diagnostics, sigs, id),
-                trait_profile::generic_method_profile(items, diagnostics, sigs, id)
-            );
+            eprintln!("trait {}: {safe:?} {generic:?}", t.name);
+        }
+        // The profiles also fail when the declaration has an error.
+        if trait_profile::trait_diagnosed(items, diagnostics, id) {
+            continue;
         }
         for l in &t.generics.lifetimes {
             diagnostics.push(flux_hir::Diagnostic {

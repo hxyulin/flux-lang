@@ -460,6 +460,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             dependencies: Vec::new(),
             cfg: Default::default(),
             environment: Some(BTreeMap::new()),
+            hide_warnings: false,
         });
     }
     let offset = sources.len();
@@ -487,6 +488,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             dependencies,
             cfg: cfg(&source.cfgs, &source.features)?,
             environment: Some(source.environment.clone()),
+            hide_warnings: false,
         });
     }
     // Cargo hands every library's link directives to the final link.
@@ -910,6 +912,47 @@ fn optional_dependency_enabled(package: &Package, features: &[String], name: &st
         })
     })
 }
+/// Whether Cargo sets `name` itself for a package's compilation or build script.
+fn sets_variable(name: &str) -> bool {
+    ["CARGO_PKG_", "CARGO_FEATURE_", "CARGO_CFG_", "DEP_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || matches!(
+            name,
+            "OUT_DIR"
+                | "CARGO_CRATE_NAME"
+                | "CARGO_BIN_NAME"
+                | "CARGO_MANIFEST_DIR"
+                | "CARGO_MANIFEST_PATH"
+                | "CARGO_MANIFEST_LINKS"
+                | "HOST"
+                | "TARGET"
+                | "PROFILE"
+                | "OPT_LEVEL"
+                | "DEBUG"
+                | "NUM_JOBS"
+        )
+}
+
+/// The caller's variables, which package sources can read with `env!`. `CARGO`
+/// is the `flux` installed beside the `fluxc` that runs this driver.
+pub(crate) fn inherited_environment() -> &'static std::sync::Arc<BTreeMap<String, String>> {
+    static ENVIRONMENT: std::sync::OnceLock<std::sync::Arc<BTreeMap<String, String>>> =
+        std::sync::OnceLock::new();
+    ENVIRONMENT.get_or_init(|| {
+        let variables = std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        });
+        let mut environment: BTreeMap<_, _> =
+            variables.filter(|(name, _)| !sets_variable(name)).collect();
+        if let Ok(driver) = std::env::current_exe() {
+            let driver = driver.with_file_name(format!("flux{}", std::env::consts::EXE_SUFFIX));
+            environment.insert("CARGO".into(), driver.to_string_lossy().into_owned());
+        }
+        std::sync::Arc::new(environment)
+    })
+}
+
 pub(crate) fn edition(value: &str) -> Result<flux_syntax::Edition, String> {
     match value {
         "2015" => Ok(flux_syntax::Edition::E2015),
@@ -1102,7 +1145,7 @@ fn saved_script_output(out_dir: &std::path::Path) -> Result<String, String> {
 
 fn script_link_args(output: &str, name: &str) -> Result<Vec<String>, String> {
     let mut arguments = Vec::new();
-    for line in output.lines() {
+    for line in output.lines().map(str::trim) {
         let Some(directive) =
             (line.strip_prefix("cargo::")).or_else(|| line.strip_prefix("cargo:"))
         else {

@@ -400,7 +400,7 @@ impl SyntaxKind {
     /// The single-character tokens a composite punctuation token is glued
     /// from, or `None` for a token that is not composite.
     #[inline]
-    pub fn composite_parts(self) -> Option<&'static [SyntaxKind]> {
+    pub const fn composite_parts(self) -> Option<&'static [SyntaxKind]> {
         let parts: &'static [SyntaxKind] = match self {
             DOT2 => &[DOT, DOT],
             DOT3 => &[DOT, DOT, DOT],

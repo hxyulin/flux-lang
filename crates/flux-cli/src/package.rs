@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[path = "package_manifest.rs"]
-mod manifest;
+pub(crate) mod manifest;
 
 use manifest::{Package, Target};
 
@@ -276,6 +276,7 @@ impl SourceGraph<'_> {
             compilation_dir: None,
             cfg: Default::default(),
             environment: None,
+            hide_warnings: false,
         });
         self.target_names.push(target.name.clone());
         self.manifests.push(manifest.to_owned());
@@ -350,6 +351,7 @@ impl SourceGraph<'_> {
             compilation_dir: None,
             cfg: Default::default(),
             environment: None,
+            hide_warnings: false,
         });
         self.target_names.push(target.name.clone());
         self.manifests.push(manifest.to_owned());

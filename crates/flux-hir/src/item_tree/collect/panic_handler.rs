@@ -38,10 +38,10 @@ impl Collector<'_> {
             "extern crate core as {core};\n\
              #[unsafe(export_name = \"__flux_dispatch_panic\")]\n\
              pub unsafe extern \"C-unwind\" fn __flux_panic_handler_{id}(\
-                info: *const {core}::panic::PanicInfo<'_>\
+                __flux_info: *const {core}::panic::PanicInfo<'_>\
              ) -> ! {{\n\
-                 let handle: fn(&{core}::panic::PanicInfo<'_>) -> ! = r#{name};\n\
-                 handle(unsafe {{ &*info }})\n\
+                 let __flux_handle: fn(&{core}::panic::PanicInfo<'_>) -> ! = r#{name};\n\
+                 __flux_handle(unsafe {{ &*__flux_info }})\n\
              }}\n"
         );
         self.collect_generated_items(ctx, range, source);

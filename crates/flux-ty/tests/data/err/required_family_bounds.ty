@@ -1,0 +1,8 @@
+fn get<'a>(&Self, &T) -> <Self as OfParameter<T>>::Out<'_>
+fn get<'a>(&&u8) -> <Self as OfLifetime>::Out<'_>
+fn next<'a>(&mut Self) -> <Self as OfSelf>::Item<'_>
+fn get<'a>(&Self) -> <Self as Free>::Out<'_>
+fn other<'a>(&Self, &u8) -> <Self as Free>::Out<'_>
+error 105..108: missing required bound on `Out`
+error 202..205: missing required bound on `Out`
+error 289..293: missing required bound on `Item`

@@ -223,10 +223,7 @@ impl CrateIndices {
             return Err(Error("too many artifact dependencies"));
         }
         let rows = self.rows();
-        if rows
-            .iter()
-            .any(|indices| indices.len() > 1usize << shift)
-        {
+        if rows.iter().any(|indices| indices.len() > 1usize << shift) {
             return Err(Error("too many artifact items"));
         }
         // Collected and decoded ownership rows are in increasing process

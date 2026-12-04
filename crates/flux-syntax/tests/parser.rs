@@ -115,6 +115,69 @@ fn prefixes_parse_losslessly() {
     }
 }
 
+/// Each construct that can contain itself is reported, once, rather than
+/// overflowing the stack, and a chain of `else if`s is no nesting at all.
+#[test]
+fn deep_nesting_is_an_error() {
+    let nested = |open: &str, close: &str| {
+        let (open, close) = (open.repeat(10_000), close.repeat(10_000));
+        [
+            format!("fn f() {{ {open} x {close} }}"),
+            format!("fn f() {{ let x: {open} x {close}; }}"),
+            format!("fn f() {{ let {open} x {close} = x; }}"),
+            format!("m!({open} x {close});"),
+            format!("use {open} x {close};"),
+            format!("{open} x {close}"),
+        ]
+    };
+    let mut texts = Vec::new();
+    for (open, close) in [
+        ("{", "}"),
+        ("(", ")"),
+        ("[", "]"),
+        ("&", ""),
+        ("!", ""),
+        ("A<", ">"),
+        ("A<B: A<", ">>"),
+        ("A::{", "}"),
+        ("A { a: ", "}"),
+        ("A(", ")"),
+        ("if x {", "}"),
+        ("match x { _ => ", "}"),
+        ("|x| ", ""),
+        ("mod m {", "}"),
+        ("fn f() {", "}"),
+        ("impl S { fn f() {", "}}"),
+        ("fn(", ")"),
+        ("for<'a> ", ""),
+    ] {
+        texts.extend(nested(open, close));
+    }
+    let deep = |text: &str| {
+        let parse = flux_syntax::parse_source_file(text);
+        assert_eq!(parse.tree().text(), text);
+        parse
+            .errors()
+            .iter()
+            .filter(|error| error.message == "nesting too deep")
+            .count()
+    };
+    let chain = format!("fn f() {{ if a {{}} {} }}", "else if a {} ".repeat(10_000));
+    // The stack of the program, not of a test.
+    let run = move || {
+        assert!(flux_syntax::parse_source_file(&chain).errors().is_empty());
+        texts.iter().map(|text| deep(text)).collect::<Vec<_>>()
+    };
+    let found = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(found.iter().all(|&errors| errors <= 1));
+    assert!(found.iter().sum::<usize>() > 50, "{found:?}");
+}
+
 /// The parser's own workspace is real Rust inside the supported subset.
 #[test]
 fn workspace_sources_parse_without_errors() {

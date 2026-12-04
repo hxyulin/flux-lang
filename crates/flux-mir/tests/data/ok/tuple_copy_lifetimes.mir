@@ -1,0 +1,75 @@
+fn a4(_1: (X,)) -> ((X,), (X,)) {
+    let mut _0: ((X,), (X,));
+    let _2: (X,);
+    let _3: (X,);
+
+    bb0: {
+        _2 = copy _1;
+        _3 = copy _1;
+        _0 = (copy _2, copy _3);
+        return;
+    }
+}
+
+fn a7<'a>(_1: &X) -> (&X, &X) {
+    let mut _0: (&X, &X);
+    let _2: &X;
+    let _3: &X;
+
+    bb0: {
+        _2 = copy _1;
+        _3 = copy _1;
+        _0 = (copy _2, copy _3);
+        return;
+    }
+}
+
+fn a8<'a>(_1: (&u8, Option<&u8>)) -> [(&u8, Option<&u8>); 2] {
+    let mut _0: [(&u8, Option<&u8>); 2];
+    let _2: (&u8, Option<&u8>);
+    let _3: (&u8, Option<&u8>);
+
+    bb0: {
+        _2 = copy _1;
+        _3 = copy _1;
+        _0 = [copy _2, copy _3];
+        return;
+    }
+}
+
+fn b3<'a, T>(_1: (T, &u8)) -> [(T, &u8); 3] {
+    let mut _0: [(T, &u8); 3];
+    let _2: (T, &u8);
+
+    bb0: {
+        _2 = copy _1;
+        _0 = [copy _2; 3];
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+
+    bb0: {
+        _0 = const ();
+        return;
+    }
+}
+
+fn <X<'a> as $crate0::clone::Clone>::clone(_1: &X) -> X {
+    let mut _0: X;
+    let _2: &u8;
+    let _3: &&u8;
+
+    bb0: {
+        _3 = &(*_1).0;
+        _2 = clone::<&u8>(copy _3) -> bb1;
+    }
+
+    bb1: {
+        _0 = X(copy _2);
+        return;
+    }
+}
+

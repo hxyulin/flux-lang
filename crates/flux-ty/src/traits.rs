@@ -9,6 +9,7 @@ use flux_hir::{
 };
 use flux_intern::{Symbol, kw};
 use flux_syntax::TextRange;
+use rustc_hash::FxHashSet;
 
 use crate::regions::{ImplRegions, Outlives, Region, StructRegions};
 use crate::ty::{AliasTy, Ty, TyKind};
@@ -391,7 +392,10 @@ fn family_lifetime_arguments_hold(
         if lifetime.is_static() {
             return Some(Region::Static);
         }
-        let index = family.lifetimes.iter().position(|slot| slot.name == lifetime.name)?;
+        let index = family
+            .lifetimes
+            .iter()
+            .position(|slot| slot.name == lifetime.name)?;
         Some(region(*args.lifetimes.get(index)?))
     };
     let known: Vec<_> = scope
@@ -435,7 +439,9 @@ pub(super) fn supertrait_with_type(
                     .collect::<Option<Vec<_>>>()?;
                 Some(Ty::tuple(&types))
             }
-            TypeRef::Path(path) if path.qself.is_none() && path.args.iter().all(Option::is_none) => {
+            TypeRef::Path(path)
+                if path.qself.is_none() && path.args.iter().all(Option::is_none) =>
+            {
                 if let Some(name) = path.as_name() {
                     if name == kw::SelfUpper {
                         return Some(self_ty);
@@ -444,8 +450,13 @@ pub(super) fn supertrait_with_type(
                         return args.get(index).copied();
                     }
                 }
-                match items.resolve(data.loc.module, path, flux_hir::def_map::Ns::Types).ok()? {
-                    flux_hir::def_map::Resolved::Primitive(name) => crate::resolve::primitive(name).ok(),
+                match items
+                    .resolve(data.loc.module, path, flux_hir::def_map::Ns::Types)
+                    .ok()?
+                {
+                    flux_hir::def_map::Resolved::Primitive(name) => {
+                        crate::resolve::primitive(name).ok()
+                    }
                     _ => None,
                 }
             }
@@ -498,9 +509,11 @@ pub(super) fn supertrait_with_type(
             let lifetimes_forwarded = owner_lifetimes.is_empty()
                 || (owner_lifetimes.len() == data.generics.lifetimes.len()
                     && written.is_some_and(|written| {
-                        written.lifetimes.iter().map(|l| l.name).eq(
-                            data.generics.lifetimes.iter().map(|param| param.name),
-                        )
+                        written.lifetimes.iter().map(|l| l.name).eq(data
+                            .generics
+                            .lifetimes
+                            .iter()
+                            .map(|param| param.name))
                     }));
             let mut valid = supplied.len() <= items.traits[sup].generics.len()
                 && lifetimes_forwarded
@@ -563,7 +576,10 @@ pub fn resolve_predicates(
     scope: TypeScope<'_>,
     errors: &mut Vec<(TextRange, String)>,
 ) -> Bounds {
-    let scope = TypeScope { lifetime_bounds: &generics.outlives, ..scope };
+    let scope = TypeScope {
+        lifetime_bounds: &generics.outlives,
+        ..scope
+    };
     let mut out = Bounds::default();
     for p in generics.predicates.iter() {
         let self_ty = resolve_type(items, module, &p.ty, scope, p.ty_range, errors);
@@ -694,7 +710,7 @@ fn orphan_predicate_inputs_are_closed(items: &ItemTree, predicate: Predicate) ->
 /// Rust's ordered orphan check: a local trait, or a local input type with
 /// no uncovered type parameters before it. References, Box and Pin are fundamental
 /// wrappers; other foreign constructors cover parameters but do not confer locality.
-fn orphan_error(items: &ItemTree, sigs: &Signatures, id: ImplId) -> Option<String> {
+fn orphan_error(items: &ItemTree, sigs: &Signatures, id: ImplId) -> Option<(TextRange, String)> {
     let imp = &items.impls[id];
     let trait_id = imp.trait_?;
     let own = items.modules[imp.module].krate;
@@ -711,32 +727,40 @@ fn orphan_error(items: &ItemTree, sigs: &Signatures, id: ImplId) -> Option<Strin
     if inputs.contains(&Ty::ERROR) {
         return None;
     }
-    let Some(first) = inputs
+    let first = inputs
         .iter()
-        .position(|&ty| orphan_local_input(items, own, ty))
-    else {
+        .position(|&ty| orphan_local_input(items, own, ty));
+    let uncovered = inputs[..first.unwrap_or(inputs.len())]
+        .iter()
+        .find_map(|&ty| {
+            let TyKind::Param(param) = orphan_input_head(items, ty).kind() else {
+                return None;
+            };
+            let mut params = imp.generics.params.iter();
+            params.find(|p| p.name == param.name && !p.is_const())
+        });
+    if let Some(param) = uncovered {
+        let name = param.name;
+        let message = if first.is_some() {
+            format!(
+                "type parameter `{name}` must be covered by another type when it appears before the first local type"
+            )
+        } else {
+            format!(
+                "type parameter `{name}` must be used as an argument to some local type (e.g., `MyStruct<{name}>`)"
+            )
+        };
+        return Some((param.range, message));
+    }
+    if first.is_none() {
         let kind = match self_ty.kind() {
             TyKind::Adt(..) => "types defined outside of the crate",
             TyKind::Int(_) | TyKind::Bool | TyKind::Char | TyKind::Str => "primitive types",
             _ => "arbitrary types",
         };
-        return Some(format!(
-            "only traits defined in the current crate can be implemented for {kind}"
-        ));
-    };
-    if let Some(param) = inputs[..first].iter().find_map(|&ty| {
-        let TyKind::Param(param) = orphan_input_head(items, ty).kind() else {
-            return None;
-        };
-        (!imp
-            .generics
-            .params
-            .iter()
-            .any(|p| p.name == param.name && p.is_const()))
-        .then_some(param.name)
-    }) {
-        return Some(format!(
-            "type parameter `{param}` must be covered by another type when it appears before the first local type"
+        return Some((
+            imp.def_range,
+            format!("only traits defined in the current crate can be implemented for {kind}"),
         ));
     }
     None
@@ -755,9 +779,23 @@ pub fn check_impls(
     checked: u32,
 ) -> Vec<(FunctionId, DeferredAutoTrait)> {
     let mut deferred = Vec::new();
+    // An `impl` that breaks the orphan rule is left out of the overlap
+    // check, which would only name a conflict with the crate that may
+    // have the `impl`.
+    let mut orphans = FxHashSet::default();
+    for (id, imp) in items.impls.iter().skip(checked as usize) {
+        if let Some((range, message)) = orphan_error(items, sigs, id) {
+            orphans.insert(id);
+            diagnostics.push(Diagnostic {
+                file: imp.file,
+                range,
+                message,
+            });
+        }
+    }
     // As in rustc, a trait with conflicting impls, or `Copy` with one
     // for a type that cannot be, has its impls checked no further.
-    let mut skipped = check_overlap(items, sigs, diagnostics, checked);
+    let mut skipped = check_overlap(items, sigs, diagnostics, checked, &orphans);
     if !items
         .lang_traits
         .get(&flux_intern::sym::drop)
@@ -774,7 +812,7 @@ pub fn check_impls(
         let Some(t) = imp.trait_ else {
             continue;
         };
-        if id.index() < checked as usize || skipped.contains(&t) {
+        if id.index() < checked as usize || skipped.contains(&t) || orphans.contains(&id) {
             continue;
         }
         let mut error = |range: TextRange, message: String| {
@@ -797,10 +835,6 @@ pub fn check_impls(
                     data.name
                 ),
             );
-            continue;
-        }
-        if let Some(message) = orphan_error(items, sigs, id) {
-            error(imp.def_range, message);
             continue;
         }
         // Only `core` implements the `Fn`-family traits on stable Rust.
@@ -1451,6 +1485,20 @@ fn check_method(
             ),
         );
     }
+    let kind = |function: &flux_hir::Function, param: &flux_hir::GenericParam| {
+        crate::param_const_ty(items, function.loc.module, param)
+    };
+    let kinds = function.generics.params.iter().zip(&decl.generics.params);
+    for (param, required) in kinds {
+        if kind(function, param) != kind(decl, required) {
+            return error(
+                param.range,
+                format!(
+                    "method `{name}` has an incompatible generic parameter for trait `{trait_name}`"
+                ),
+            );
+        }
+    }
     let (Some(&self_ty), Some(trait_ref)) = (sigs.impls.get(imp), sigs.impl_traits.get(imp)) else {
         return;
     };
@@ -1697,12 +1745,14 @@ fn check_method(
             // after inference, once MIR can determine what survives awaits.
             if function.has_body
                 && matches!(output.kind(), TyKind::Opaque(actual) if actual.function == f)
-                && flux_solve::traits::elaborate(sigs, &[bound]).iter().any(|required| {
-                    required.self_ty == output
-                        && items.traits[required.trait_ref.trait_]
-                            .lang
-                            .is_some_and(|lang| matches!(lang.as_str(), "send" | "sync"))
-                })
+                && flux_solve::traits::elaborate(sigs, &[bound])
+                    .iter()
+                    .any(|required| {
+                        required.self_ty == output
+                            && items.traits[required.trait_ref.trait_]
+                                .lang
+                                .is_some_and(|lang| matches!(lang.as_str(), "send" | "sync"))
+                    })
             {
                 deferred.push((
                     f,
@@ -1945,7 +1995,10 @@ fn intersection_excluded_by_self_projections(
     for (side, imp) in [(false, impls[0]), (true, impls[1])] {
         for projection in sigs.impl_projections.get(imp).into_iter().flatten() {
             if let Some(subject) = receiver(side, projection.alias) {
-                equations.push(((side, subject), (side, rewrite(projection.ty, side, &receiver))));
+                equations.push((
+                    (side, subject),
+                    (side, rewrite(projection.ty, side, &receiver)),
+                ));
             }
         }
     }
@@ -1954,7 +2007,10 @@ fn intersection_excluded_by_self_projections(
         return false;
     }
     let headers = a.iter().zip(b).map(|(&a, &b)| {
-        ((false, rewrite(a, false, &receiver)), (true, rewrite(b, true, &receiver)))
+        (
+            (false, rewrite(a, false, &receiver)),
+            (true, rewrite(b, true, &receiver)),
+        )
     });
     unify_header_equations(headers.chain(equations)).is_none()
 }
@@ -2130,9 +2186,9 @@ fn coherence_goal_impossible(
     let goal = normalize_predicate(items, sigs, goal);
     if goal.self_ty.is_unsized()
         && let Some(sized) = sigs.builtins.sized
-        && elaborate(sigs, &[goal]).iter().any(|bound| {
-            bound.self_ty == goal.self_ty && bound.trait_ref.trait_ == sized
-        })
+        && elaborate(sigs, &[goal])
+            .iter()
+            .any(|bound| bound.self_ty == goal.self_ty && bound.trait_ref.trait_ == sized)
     {
         // Even the owner of an upstream trait cannot implement its `Sized`
         // contract for a primitive dynamically sized type.
@@ -2396,18 +2452,25 @@ fn supertrait_edges(signature: &TraitSig) -> impl Iterator<Item = (TraitId, bool
 }
 
 /// Reports bounds on types without generic parameters that do not hold,
-/// such as `where S: Tr` for an `S` that does not implement `Tr`, on the
-/// functions and `impl` blocks from `from` on.
+/// such as `where S: Tr` for an `S` that does not implement `Tr`, or
+/// `where S: Tr<Out = u8>` for one whose `Out` is another type, on the
+/// items from `from` on.
 pub fn check_trivial_bounds(
     items: &ItemTree,
     sigs: &Signatures,
     diagnostics: &mut Vec<Diagnostic>,
     from: ItemCounts,
 ) {
-    let mut check = |generics: &Generics, predicates: &[Predicate], file| {
+    let mut check = |written: &[&flux_hir::WherePredicate],
+                     predicates: &[Predicate],
+                     projections: Option<&[Projection]>,
+                     file| {
         // Predicates follow the written bounds, less those that did not
-        // resolve; match them by their written types' text.
-        for (written, &p) in generics.predicates.iter().zip(predicates) {
+        // resolve, without which they cannot be matched.
+        if written.len() != predicates.len() {
+            return;
+        }
+        for (written, &p) in written.iter().zip(predicates) {
             // A higher-ranked predicate is checked when the bound is needed,
             // even when its written binder has no uses in the predicate.
             if !written.bound.bound_lifetimes.is_empty()
@@ -2437,36 +2500,70 @@ pub fn check_trivial_bounds(
             } else {
                 result
             };
-            if result != Evaluation::Proven {
+            let range = TextRange::new(written.ty_range.start(), written.bound.range.end());
+            let mut report = |message| {
                 diagnostics.push(Diagnostic {
                     file,
-                    range: TextRange::new(written.ty_range.start(), written.bound.range.end()),
-                    message: if result == Evaluation::Overflow {
-                        overflow_message(p)
-                    } else {
-                        unmet(items, p)
-                    },
+                    range,
+                    message,
                 });
+            };
+            match result {
+                Evaluation::Proven => {}
+                Evaluation::Unproven => {
+                    report(unmet(items, p));
+                    continue;
+                }
+                Evaluation::Overflow => {
+                    report(overflow_message(p));
+                    continue;
+                }
+            }
+            let bindings = written.bound.path.args.last().into_iter().flatten();
+            for binding in bindings.flat_map(|args| args.bindings.iter()) {
+                let Some(q) = projections.into_iter().flatten().find(|q| {
+                    q.alias.name == binding.name
+                        && alias_predicate(q.alias) == p
+                        && !q.ty.has_params()
+                }) else {
+                    continue;
+                };
+                let found = normalize(items, sigs, &[], Ty::alias(q.alias));
+                let expected = normalize(items, sigs, &[], q.ty);
+                if !crate::overlap(found, expected) {
+                    let alias = Ty::alias(q.alias);
+                    report(format!("type mismatch resolving `{alias} == {expected}`"));
+                }
             }
         }
     };
+    fn written(generics: &Generics) -> Vec<&flux_hir::WherePredicate> {
+        generics.predicates.iter().collect()
+    }
     for (id, f) in items.functions.iter().skip(from.functions as usize) {
         let predicates = sigs.fn_predicates.get(id).map_or(&[][..], |p| p);
-        if predicates.len() == f.generics.predicates.len() {
-            check(&f.generics, predicates, f.loc.file);
-        }
+        let projections = sigs.fn_projections.get(id).map(|p| &p[..]);
+        check(&written(&f.generics), predicates, projections, f.loc.file);
     }
     for (id, imp) in items.impls.iter().skip(from.impls as usize) {
         let predicates = sigs.impl_predicates.get(id).map_or(&[][..], |p| p);
-        if predicates.len() == imp.generics.predicates.len() {
-            check(&imp.generics, predicates, imp.file);
-        }
+        let projections = sigs.impl_projections.get(id).map(|p| &p[..]);
+        check(&written(&imp.generics), predicates, projections, imp.file);
     }
     for (id, s) in items.structs.iter().skip(from.structs as usize) {
         let predicates = sigs.struct_predicates.get(id).map_or(&[][..], |p| p);
-        if predicates.len() == s.generics.predicates.len() {
-            check(&s.generics, predicates, s.loc.file);
-        }
+        let projections = sigs.struct_projections.get(id).map(|p| &p[..]);
+        check(&written(&s.generics), predicates, projections, s.loc.file);
+    }
+    for (id, t) in items.traits.iter().skip(from.traits as usize) {
+        let predicates = sigs.trait_predicates.get(id).map_or(&[][..], |p| p);
+        let projections = sigs.traits.get(id).map(|sig| &sig.header_projections[..]);
+        // Those on `Self` are its supertraits.
+        let mut written = written(&t.generics);
+        written.retain(
+            |p| !matches!(&p.ty, TypeRef::Path(path) if path.as_name() == Some(kw::SelfUpper)),
+        );
+        check(&written, predicates, projections, t.loc.file);
     }
 }
 
@@ -2654,8 +2751,8 @@ pub fn check_well_formed(
         // rustc checks no more of a block with a parameter its header does
         // not constrain (E0207).
         let constrained = (0..imp.generics.params.len() as u32).all(|i| {
-            crate::mentions_param(sigs.impls[id], i)
-                || trait_args.iter().any(|&a| crate::mentions_param(a, i))
+            crate::constrains_param(sigs.impls[id], i)
+                || trait_args.iter().any(|&a| crate::constrains_param(a, i))
         });
         if !constrained {
             continue;
@@ -3247,19 +3344,17 @@ impl<'a, 'd> WfCheck<'a, 'd> {
         let proof = self.solver().original_memberships_only();
         for alias in aliases {
             let goal = proof.normalize_goal(alias_predicate(alias));
-            if let Some((leaf, message)) = scoped_failure(
-                self.items,
-                self.sigs,
-                &proof,
-                goal,
-                || flux_solve::traits::evaluate_declaration_input(
-                    self.items,
-                    self.sigs,
-                    self.scope.env,
-                    &self.scope.unsized_params,
-                    goal,
-                ),
-            ) && !self.reported.contains(&leaf)
+            if let Some((leaf, message)) =
+                scoped_failure(self.items, self.sigs, &proof, goal, || {
+                    flux_solve::traits::evaluate_declaration_input(
+                        self.items,
+                        self.sigs,
+                        self.scope.env,
+                        &self.scope.unsized_params,
+                        goal,
+                    )
+                })
+                && !self.reported.contains(&leaf)
             {
                 self.reported.push(leaf);
                 self.report(self.span, message);
@@ -3286,19 +3381,17 @@ impl<'a, 'd> WfCheck<'a, 'd> {
                 }
                 seen.push(alias);
                 let goal = proof.normalize_goal(alias_predicate(alias));
-                if let Some((_, message)) = scoped_failure(
-                    self.items,
-                    self.sigs,
-                    &proof,
-                    goal,
-                    || flux_solve::traits::evaluate_in(
-                        self.items,
-                        self.sigs,
-                        self.scope.env,
-                        &self.scope.unsized_params,
-                        goal,
-                    ),
-                ) {
+                if let Some((_, message)) =
+                    scoped_failure(self.items, self.sigs, &proof, goal, || {
+                        flux_solve::traits::evaluate_in(
+                            self.items,
+                            self.sigs,
+                            self.scope.env,
+                            &self.scope.unsized_params,
+                            goal,
+                        )
+                    })
+                {
                     self.report(range, message);
                 }
             }
@@ -3507,19 +3600,15 @@ fn unmet_struct_bounds(
                     scope.projections,
                     &scope.unsized_params,
                 );
-                if let Some((leaf, message)) = scoped_failure(
-                    items,
-                    sigs,
-                    &proof,
-                    p,
-                    || flux_solve::traits::evaluate_in(
+                if let Some((leaf, message)) = scoped_failure(items, sigs, &proof, p, || {
+                    flux_solve::traits::evaluate_in(
                         items,
                         sigs,
                         scope.env,
                         &scope.unsized_params,
                         p,
-                    ),
-                ) && !reported.contains(&leaf)
+                    )
+                }) && !reported.contains(&leaf)
                 {
                     reported.push(leaf);
                     out.push((range.whole.unwrap_or(range.bound), message));
@@ -3609,19 +3698,15 @@ fn unmet_struct_bounds(
             let requirements = family_requirements(items, sigs, alias);
             for requirement in requirements.predicates {
                 let requirement = normalize_predicate(items, sigs, requirement);
-                if let Some((_, message)) = scoped_failure(
-                    items,
-                    sigs,
-                    &proof,
-                    requirement,
-                    || flux_solve::traits::evaluate_in(
+                if let Some((_, message)) = scoped_failure(items, sigs, &proof, requirement, || {
+                    flux_solve::traits::evaluate_in(
                         items,
                         sigs,
                         scope.env,
                         &scope.unsized_params,
                         requirement,
-                    ),
-                ) {
+                    )
+                }) {
                     out.push((range.bound, message));
                 }
             }
@@ -3633,19 +3718,9 @@ fn unmet_struct_bounds(
                     ));
                 }
             }
-            if let Some((leaf, message)) = scoped_failure(
-                items,
-                sigs,
-                &proof,
-                goal,
-                || flux_solve::traits::evaluate_in(
-                    items,
-                    sigs,
-                    scope.env,
-                    &scope.unsized_params,
-                    goal,
-                ),
-            ) && !reported.contains(&leaf)
+            if let Some((leaf, message)) = scoped_failure(items, sigs, &proof, goal, || {
+                flux_solve::traits::evaluate_in(items, sigs, scope.env, &scope.unsized_params, goal)
+            }) && !reported.contains(&leaf)
             {
                 reported.push(leaf);
                 out.push((range.bound, message));
@@ -3676,24 +3751,20 @@ fn scoped_failure(
     goal: Predicate,
     alternate: impl FnOnce() -> Evaluation,
 ) -> Option<(Predicate, String)> {
-    let primary = proof.evaluate(goal);
-    if primary == Evaluation::Proven {
-        return None;
-    }
-    let alternate = alternate();
-    if alternate == Evaluation::Proven {
-        return None;
-    }
-    match primary {
+    // Overflow is final, as in rustc: a search that gave up says nothing
+    // about the goal.
+    let overflow = || Some((goal, overflow_message(goal)));
+    match proof.evaluate(goal) {
         Evaluation::Proven => None,
-        Evaluation::Overflow => Some((goal, overflow_message(goal))),
-        Evaluation::Unproven if alternate == Evaluation::Overflow => {
-            Some((goal, overflow_message(goal)))
-        }
-        Evaluation::Unproven => {
-            let leaf = unmet_scoped_leaf(items, sigs, proof, goal, 0);
-            Some((leaf, unmet(items, leaf)))
-        }
+        Evaluation::Overflow => overflow(),
+        Evaluation::Unproven => match alternate() {
+            Evaluation::Proven => None,
+            Evaluation::Overflow => overflow(),
+            Evaluation::Unproven => {
+                let leaf = unmet_scoped_leaf(items, sigs, proof, goal, 0);
+                Some((leaf, unmet(items, leaf)))
+            }
+        },
     }
 }
 
@@ -4009,7 +4080,6 @@ pub(super) fn inherent_impls_overlap(
         .is_some_and(|bindings| !intersection_excluded_by_bounds(items, sigs, a, b, &bindings))
 }
 
-/// Reports `impl` blocks of one trait for types that may be the same.
 /// Reports `impl` blocks of a trait that overlap an earlier one (E0119);
 /// gives the traits that have any.
 fn check_overlap(
@@ -4017,13 +4087,14 @@ fn check_overlap(
     sigs: &Signatures,
     diagnostics: &mut Vec<Diagnostic>,
     checked: u32,
+    orphans: &FxHashSet<ImplId>,
 ) -> Vec<TraitId> {
     let mut conflicted = Vec::new();
     let mut traits: Vec<(&TraitId, &Vec<ImplId>)> = items.trait_impls.iter().collect();
     traits.sort_by_key(|(t, _)| t.index());
     for (&t, impls) in traits {
         for (i, &later) in impls.iter().enumerate() {
-            if later.index() < checked as usize {
+            if later.index() < checked as usize || orphans.contains(&later) {
                 continue;
             }
             let (Some(&b), Some(b_ref)) = (sigs.impls.get(later), sigs.impl_traits.get(later))
@@ -4062,7 +4133,7 @@ fn check_overlap(
                 else {
                     continue;
                 };
-                if a_ty == Ty::ERROR || broken_header(items, sigs, a) {
+                if a_ty == Ty::ERROR || orphans.contains(&a) || broken_header(items, sigs, a) {
                     continue;
                 }
                 let a_header: Vec<Ty> = std::iter::once(a_ty)

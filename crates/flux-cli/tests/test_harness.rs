@@ -27,6 +27,7 @@ fn main(){panic!("original main must not run");}
  use std::prelude::rust_2024::test as case;
  #[case] fn ordinary(){println!("captured-parent");std::thread::spawn(||println!("captured-child")).join().unwrap();assert_eq!(2+2,4);}
  #[std::prelude::v1::test] #[should_panic(expected="needle")] fn expected(){panic!("a needle");}
+ #[test] #[should_panic="needle"] fn expected_value(){panic!("a needle");}
  #[test] #[ignore="negative control"] fn ignored(){panic!("failure");}
  #[test] fn result()->Result<(), &'static str>{Ok(())}
  macro_rules! generate{()=>{#[test] fn expanded(){}}} generate!();
@@ -58,10 +59,10 @@ mod parallel {
     assert!(text.contains("private::expanded: test"), "{text}");
     assert!(text.contains("private::nested::child: test"), "{text}");
     assert!(text.contains("external::loaded: test"), "{text}");
-    assert!(text.contains("9 tests"), "{text}");
+    assert!(text.contains("10 tests"), "{text}");
     let all = run(root, "all", &mut Command::new(&binary));
     success(&all);
-    assert!(String::from_utf8_lossy(&all.stdout).contains("6 passed; 0 failed; 3 ignored"));
+    assert!(String::from_utf8_lossy(&all.stdout).contains("7 passed; 0 failed; 3 ignored"));
     assert!(!String::from_utf8_lossy(&all.stdout).contains("captured-parent"));
     assert!(
         all.stderr.is_empty(),
@@ -220,6 +221,27 @@ pub fn explicit_entry(){}
 /// this deliberately invalid code must not be compiled
 /// ```
 pub fn disabled_code(){}
+/// Indented examples run, unlike continued list text:
+///
+///     assert_eq!(harness_probe::sum(1, 1), 2);
+///
+/// - item
+///
+///     not an example
+///
+/// > ```standalone_crate
+/// > assert!(true);
+/// > ```
+pub fn block_forms(){}
+/// ```
+/// let result=Ok::<u32,()>(1);
+/// assert_eq!(result,Ok(1));
+pub fn unclosed_result_value(){}
+/// ```test_harness
+/// #[test]
+/// fn inner(){}
+/// ```
+pub fn harness_example(){}
 #[cfg(debug_assertions)]
 /// ```
 /// this example belongs only to debug-assertion builds
@@ -235,7 +257,19 @@ pub fn debug_only_documentation(){}
         .unwrap();
     std::fs::write(
         root.join("tests/integration.rs"),
-        "#[test] fn external(){assert_eq!(harness_probe::sum(1,2),3);}\n",
+        r#"#[test] fn external(){assert_eq!(harness_probe::sum(1,2),3);}
+#[test] fn cargo_environment(){
+    let output=std::process::Command::new(env!("CARGO_BIN_EXE_harness-probe")).output().unwrap();
+    assert_eq!(output.stdout,b"binary\n");
+    assert_eq!(std::env::var("CARGO_PKG_NAME").unwrap(),"harness-probe");
+    assert!(std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("Cargo.toml").is_file());
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main(){println!(\"binary\");}\n",
     )
     .unwrap();
     let output = run(
@@ -249,8 +283,9 @@ pub fn debug_only_documentation(){}
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("test unit::works ... ok"), "{stdout}");
     assert!(stdout.contains("test external ... ok"), "{stdout}");
+    assert!(stdout.contains("test cargo_environment ... ok"), "{stdout}");
     assert!(
-        stdout.contains("doctest result: 10 passed; 0 failed; 1 ignored"),
+        stdout.contains("doctest result: 14 passed; 0 failed; 1 ignored"),
         "{stdout}"
     );
     let docs = run(
@@ -321,4 +356,60 @@ pub fn debug_only_documentation(){}
         "dependency failure was counted as a compile_fail result"
     );
     assert!(String::from_utf8_lossy(&bad_dependency.stderr).contains("missing_name"));
+}
+
+#[test]
+fn package_tests_follow_target_settings() {
+    let scratch = support::scratch::Scratch::new(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/package-test-targets"),
+    );
+    let root = scratch.path();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['macros']\n[package]\nname='settings'\nversion='0.1.0'\nedition='2024'\n\
+         [lib]\ntest=false\ndoctest=false\n[[test]]\nname='directory'\n",
+    );
+    write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='macros'\nversion='0.1.0'\n[[package]]\nname='settings'\nversion='0.1.0'\n",
+    );
+    write(
+        "src/lib.rs",
+        "/// ```\n/// panic!();\n/// ```\npub fn f(){}\n#[test] fn disabled(){panic!()}\n",
+    );
+    write("tests/directory/main.rs", "#[test] fn in_directory(){}\n");
+    write(
+        "macros/Cargo.toml",
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        "macros/src/lib.rs",
+        "use proc_macro::TokenStream;\n#[proc_macro] pub fn two(_:TokenStream)->TokenStream{\"2\".parse().unwrap()}\n",
+    );
+    write(
+        "macros/tests/expands.rs",
+        "#[test] fn expands(){assert_eq!(macros::two!(),2);}\n",
+    );
+    let output = run(
+        root,
+        "target-settings",
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .args([
+                "test",
+                "--offline",
+                "--fast-build",
+                "--workspace",
+                "--manifest-path",
+            ])
+            .arg(root.join("Cargo.toml")),
+    );
+    success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("test in_directory ... ok"), "{stdout}");
+    assert!(stdout.contains("test expands ... ok"), "{stdout}");
 }

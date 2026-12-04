@@ -106,7 +106,8 @@ impl IdMap {
     /// Slot zero belongs to the artifact. The first eight slot bits preserve the encoding
     /// of smaller artifacts. Larger lists use the additional bits they need.
     pub fn for_dependencies(dependencies: usize) -> Result<Self, Error> {
-        let last = u32::try_from(dependencies).map_err(|_| Error("too many artifact dependencies"))?;
+        let last =
+            u32::try_from(dependencies).map_err(|_| Error("too many artifact dependencies"))?;
         let bits = u32::BITS - last.leading_zeros();
         Ok(Self {
             extra_slot_bits: bits.saturating_sub(u32::BITS - DEFAULT_SLOT_SHIFT),
@@ -119,7 +120,10 @@ impl IdMap {
     }
 
     pub(super) fn empty_strict(&self) -> Self {
-        Self { extra_slot_bits: self.extra_slot_bits, ..Self::strict() }
+        Self {
+            extra_slot_bits: self.extra_slot_bits,
+            ..Self::strict()
+        }
     }
 
     pub(super) fn builtin_identity(counts: &[usize; 11]) -> Self {
@@ -196,9 +200,10 @@ impl IdMap {
         slots.iter().enumerate().flat_map(move |(index, slot)| {
             let index = index as u32;
             slot.iter().flat_map(move |slot| {
-                std::iter::once(((IdKind::Crate, index), slot.krate)).chain(slot.items().map(
-                    move |(kind, local, value)| ((kind, (index << shift) | local), value),
-                ))
+                std::iter::once(((IdKind::Crate, index), slot.krate)).chain(
+                    slot.items()
+                        .map(move |(kind, local, value)| ((kind, (index << shift) | local), value)),
+                )
             })
         })
     }

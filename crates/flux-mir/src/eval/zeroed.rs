@@ -3,8 +3,9 @@ use super::*;
 use crate::layout::{Shape, TagEncoding};
 
 impl Evaluator<'_> {
-    pub(super) fn keeps_byte_fill(&self, ty: Ty) -> bool {
+    pub(super) fn keeps_byte_fill(&self, ty: Ty, byte: u8) -> bool {
         self.maybe_uninit(ty)
+            || keeps_array_fill(ty, byte)
             || matches!(ty.kind(), TyKind::Adt(adt, _) if self.sigs.unions.contains(&adt.strukt))
     }
 
@@ -26,7 +27,11 @@ impl Evaluator<'_> {
         }
         if let TyKind::Array(element, len) = ty.kind() {
             let len = len.as_usize().ok_or_else(|| unsupported_view(range))?;
-            self.charge_view(len, range)?;
+            if !keeps_array_fill(ty, byte) {
+                self.charge_view(len, range)?;
+            } else if len > MAX_ELEMENTS {
+                return Err(unsupported_view(range));
+            }
             return Ok(Value::Aggregate(
                 vec![Value::ByteFill { ty: element, byte }; len as usize].into(),
             ));
@@ -70,13 +75,19 @@ impl Evaluator<'_> {
             return Ok(Value::Variant {
                 strukt: adt.strukt,
                 index,
-                fields: fields.iter().map(|&ty| Value::ByteFill { ty, byte }).collect(),
+                fields: fields
+                    .iter()
+                    .map(|&ty| Value::ByteFill { ty, byte })
+                    .collect(),
             });
         }
         let fields = flux_solve::fields(self.sigs, ty).ok_or_else(|| unsupported_view(range))?;
         self.charge_view(fields.len() as u64, range)?;
         Ok(Value::Aggregate(
-            fields.iter().map(|&ty| Value::ByteFill { ty, byte }).collect(),
+            fields
+                .iter()
+                .map(|&ty| Value::ByteFill { ty, byte })
+                .collect(),
         ))
     }
 
@@ -91,7 +102,7 @@ impl Evaluator<'_> {
             return Err(unsupported_view(range));
         }
         let ty = flux_solve::traits::normalize(self.items, self.sigs, &[], ty);
-        if self.keeps_byte_fill(ty) {
+        if self.keeps_byte_fill(ty, byte) {
             return Ok(Value::ByteFill { ty, byte });
         }
         let bits = u128::from_ne_bytes([byte; 16]);
@@ -99,10 +110,14 @@ impl Evaluator<'_> {
         let value = match ty.kind() {
             TyKind::Bool if byte <= 1 => Value::Bool(byte != 0),
             TyKind::Bool => return Err(error(range, "invalid bool in constant value".into())),
-            TyKind::Int(ty) => Value::Int { bits: truncate(bits, ty), ty },
-            TyKind::Char if char::from_u32(bits as u32).is_some() => {
-                Value::Int { bits: truncate(bits, IntTy::U32), ty: IntTy::U32 }
-            }
+            TyKind::Int(ty) => Value::Int {
+                bits: truncate(bits, ty),
+                ty,
+            },
+            TyKind::Char if char::from_u32(bits as u32).is_some() => Value::Int {
+                bits: truncate(bits, IntTy::U32),
+                ty: IntTy::U32,
+            },
             TyKind::Char => return Err(error(range, "invalid char in constant value".into())),
             TyKind::Float(ty) => Value::Float {
                 bits: address >> (64 - ty.bits()),
@@ -122,9 +137,12 @@ impl Evaluator<'_> {
             TyKind::Ref(..) | TyKind::FnPtr(_) => {
                 return Err(error(
                     range,
-                    if byte == 0 { "invalid null pointer in constant value" } else {
+                    if byte == 0 {
+                        "invalid null pointer in constant value"
+                    } else {
                         "pointer in constant value lacks provenance"
-                    }.into(),
+                    }
+                    .into(),
                 ));
             }
             TyKind::FnDef(_) => Value::unit(),
