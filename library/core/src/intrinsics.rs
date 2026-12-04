@@ -574,3 +574,9 @@ pub(crate) const unsafe fn ptr_byte_add<T: ?Sized>(pointer: *const T, count: usi
 pub(crate) const unsafe fn ptr_byte_sub<T: ?Sized>(pointer: *const T, count: usize) -> *const T { loop {} }
 #[rustc_intrinsic]
 pub(crate) const fn ptr_wrapping_byte_offset<T: ?Sized>(pointer: *const T, count: isize) -> *const T { loop {} }
+
+/// The absolute value of the float `x`, NaNs included.
+#[rustc_intrinsic]
+pub(crate) const fn float_abs<T>(x: T) -> T {
+    loop {}
+}

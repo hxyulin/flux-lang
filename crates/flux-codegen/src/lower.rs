@@ -6219,6 +6219,28 @@ impl Lower<'_, '_, '_> {
                 }
                 if let Some(intrinsic) = items.functions[*func]
                     .intrinsic
+                    .filter(|intrinsic| intrinsic.is_float_unary())
+                {
+                    let x = self.scalar(&args[0]).expect("a float argument");
+                    let ins = self.b.ins();
+                    let result = match intrinsic {
+                        flux_hir::Intrinsic::FloatSqrt => ins.fsqrt(x),
+                        flux_hir::Intrinsic::FloatAbs => ins.fabs(x),
+                        flux_hir::Intrinsic::FloatFloor => ins.ffloor(x),
+                        flux_hir::Intrinsic::FloatCeil => ins.fceil(x),
+                        flux_hir::Intrinsic::FloatTrunc => ins.ftrunc(x),
+                        _ => ins.fnearest(x),
+                    };
+                    self.write(dest, &[result]);
+                    if let Some(target) = target {
+                        self.b.ins().jump(self.blocks[target.index()], &[]);
+                    } else {
+                        self.b.ins().trap();
+                    }
+                    return;
+                }
+                if let Some(intrinsic) = items.functions[*func]
+                    .intrinsic
                     .filter(|intrinsic| intrinsic.is_integer_bit_operation())
                 {
                     let ty = keel_type(generic_args[0]).expect("an integer argument");

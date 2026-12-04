@@ -104,7 +104,7 @@ macro_rules! float_impl {
                 Self::from_bits((self.to_bits() & !$sign) | (sign.to_bits() & $sign))
             }
             pub const fn recip(self) -> Self { 1.0 / self }
-            pub const fn abs(self) -> Self { Self::from_bits(self.to_bits() & !$sign) }
+            pub const fn abs(self) -> Self { crate::intrinsics::float_abs(self) }
             /// Ignore one NaN; for equal values (including signed zeros),
             /// return an input as Rust's minimumNumber contract allows.
             pub const fn min(self, other: Self) -> Self {

@@ -3188,6 +3188,31 @@ impl<'a> Evaluator<'a> {
                             None => return Err(error(range, "entering unreachable code".into())),
                         }
                     }
+                    if let Some(intrinsic) = self.items.functions[*func]
+                        .intrinsic
+                        .filter(|intrinsic| intrinsic.is_float_unary())
+                    {
+                        let Value::Float { bits, ty } =
+                            self.operand(body, locals, generics, &args[0], range)?
+                        else {
+                            unreachable!("typed float argument");
+                        };
+                        self.frame_assign(
+                            body,
+                            locals,
+                            generics,
+                            dest,
+                            float_unary(intrinsic, bits, ty),
+                            range,
+                        )?;
+                        match target {
+                            Some(next) => {
+                                block = *next;
+                                continue;
+                            }
+                            None => return Err(error(range, "entering unreachable code".into())),
+                        }
+                    }
                     if self.is_type_intrinsic(*func) {
                         let call = (*func, *generic_args, generics);
                         block = self.type_intrinsic(call, body, locals, dest, *target, range)?;
@@ -5705,6 +5730,28 @@ fn integer_bits(intrinsic: flux_hir::Intrinsic, bits: u128, ty: IntTy) -> Value 
         bits: u128::from(count),
         ty: IntTy::U32,
     }
+}
+
+/// Evaluate a one-argument float intrinsic.
+fn float_unary(intrinsic: flux_hir::Intrinsic, bits: u64, ty: flux_ty::FloatTy) -> Value {
+    macro_rules! apply {
+        ($x:expr) => {
+            match intrinsic {
+                flux_hir::Intrinsic::FloatSqrt => $x.sqrt(),
+                flux_hir::Intrinsic::FloatAbs => $x.abs(),
+                flux_hir::Intrinsic::FloatFloor => $x.floor(),
+                flux_hir::Intrinsic::FloatCeil => $x.ceil(),
+                flux_hir::Intrinsic::FloatTrunc => $x.trunc(),
+                _ => $x.round_ties_even(),
+            }
+            .to_bits()
+        };
+    }
+    let bits = match ty {
+        flux_ty::FloatTy::F32 => u64::from(apply!(f32::from_bits(bits as u32))),
+        flux_ty::FloatTy::F64 => apply!(f64::from_bits(bits)),
+    };
+    Value::Float { bits, ty }
 }
 
 fn mask(ty: IntTy) -> u128 {

@@ -1,8 +1,4 @@
 //! Std's inherent float math. Core keeps representation and comparisons.
-unsafe extern "C" {
-    fn sqrtf(x:f32)->f32;
-    fn sqrt(x:f64)->f64;
-}
 // The system math library, which rustc's std also calls for these.
 mod libm {
     unsafe extern "C" {
@@ -36,38 +32,17 @@ const fn fmaf32(x:f32,y:f32,z:f32)->f32 {loop {}}
 #[rustc_intrinsic]
 const fn fmaf64(x:f64,y:f64,z:f64)->f64 {loop {}}
 
-/// Integral rounding from IEEE bits; no ambient rounding mode is consulted.
-/// Modes: truncate, ceiling, floor, nearest with ties to even, nearest with
-/// ties away from zero.
-const fn integral(bits:u64,single:bool,mode:u8)->u64 {
-    let fraction_bits=if single {23u32} else {52};
-    let sign=if single {1u64<<31} else {1u64<<63};
-    let bias=if single {127i32} else {1023};
-    let magnitude=bits&!sign;
-    if magnitude==0 {return bits;}
-    let exponent=(magnitude>>fraction_bits) as i32-bias;
-    if exponent>=fraction_bits as i32 {return bits;}
-    let negative=bits&sign!=0;
-    if exponent<0 {
-        let half=((bias-1) as u64)<<fraction_bits;
-        let one=(bias as u64)<<fraction_bits;
-        let up=match mode {1=>!negative,2=>negative,3=>magnitude>half,4=>magnitude>=half,_=>false};
-        return (bits&sign)|if up {one} else {0};
-    }
-    let shift=fraction_bits-exponent as u32;
-    let unit=1u64<<shift;
-    let remainder=bits&(unit-1);
-    let truncated=bits&!(unit-1);
-    if remainder==0 {return bits;}
-    let half=unit>>1;
-    let up=match mode {
-        1=>!negative,2=>negative,
-        3=>remainder>half || remainder==half && truncated&unit!=0,
-        4=>remainder>=half,
-        _=>false,
-    };
-    if up {truncated+unit} else {truncated}
-}
+#[rustc_intrinsic]
+const fn float_sqrt<T>(x:T)->T {loop {}}
+#[rustc_intrinsic]
+const fn float_floor<T>(x:T)->T {loop {}}
+#[rustc_intrinsic]
+const fn float_ceil<T>(x:T)->T {loop {}}
+#[rustc_intrinsic]
+const fn float_trunc<T>(x:T)->T {loop {}}
+#[rustc_intrinsic]
+const fn float_round_ties_even<T>(x:T)->T {loop {}}
+
 macro_rules! unary {
     ($($name:ident $c:ident),*) => {$(
         pub fn $name(self)->Self {
@@ -87,14 +62,14 @@ macro_rules! binary {
     )*};
 }
 macro_rules! math {
-    ($t:ty,$u:ty,$single:expr,$sqrt:ident,$fma:ident,[$($un:ident $uc:ident),*],[$($bin:ident $bc:ident),*]) => {
+    ($t:ty,$fma:ident,[$($un:ident $uc:ident),*],[$($bin:ident $bc:ident),*]) => {
         impl $t {
             unary!($($un $uc),*);
             binary!($($bin $bc),*);
             /// Rounds half-way cases away from zero.
             pub const fn round(self)->Self {
-                if self.is_nan() {return self+self;}
-                Self::from_bits(integral(self.to_bits() as u64,$single,4) as $u)
+                let whole=self.trunc();
+                if (self-whole).abs()>=0.5 {whole+(1.0 as $t).copysign(self)} else {whole}
             }
             pub const fn fract(self)->Self {self-self.trunc()}
             pub fn div_euclid(self,rhs:Self)->Self {
@@ -109,28 +84,13 @@ macro_rules! math {
             pub fn log(self,base:Self)->Self {self.ln()/base.ln()}
             pub fn sin_cos(self)->(Self,Self) {(self.sin(),self.cos())}
             pub fn atanh(self)->Self {0.5*((2.0*self)/(1.0-self)).ln_1p()}
-            pub const fn trunc(self)->Self {
-                if self.is_nan() {return self+self;}
-                Self::from_bits(integral(self.to_bits() as u64,$single,0) as $u)
-            }
-            pub const fn ceil(self)->Self {
-                if self.is_nan() {return self+self;}
-                Self::from_bits(integral(self.to_bits() as u64,$single,1) as $u)
-            }
-            pub const fn floor(self)->Self {
-                if self.is_nan() {return self+self;}
-                Self::from_bits(integral(self.to_bits() as u64,$single,2) as $u)
-            }
-            pub const fn round_ties_even(self)->Self {
-                if self.is_nan() {return self+self;}
-                Self::from_bits(integral(self.to_bits() as u64,$single,3) as $u)
-            }
+            pub const fn trunc(self)->Self {float_trunc(self)}
+            pub const fn ceil(self)->Self {float_ceil(self)}
+            pub const fn floor(self)->Self {float_floor(self)}
+            pub const fn round_ties_even(self)->Self {float_round_ties_even(self)}
             /// One fused operation, rounded once at the target precision.
             pub const fn mul_add(self,a:Self,b:Self)->Self {$fma(self,a,b)}
-            pub fn sqrt(self)->Self {
-                // SAFETY: sqrt accepts every IEEE input; the C ABI matches $t.
-                unsafe {$sqrt(self)}
-            }
+            pub fn sqrt(self)->Self {float_sqrt(self)}
             /// Exponentiation by squaring with an unsigned exponent magnitude,
             /// including i32::MIN. Precision follows Rust's powi contract.
             pub fn powi(self,n:i32)->Self {
@@ -147,11 +107,11 @@ macro_rules! math {
         }
     };
 }
-math!(f32,u32,true,sqrtf,fmaf32,
+math!(f32,fmaf32,
     [exp expf,exp2 exp2f,ln logf,log2 log2f,log10 log10f,cbrt cbrtf,sin sinf,cos cosf,tan tanf,asin asinf,acos acosf,atan atanf,
      exp_m1 expm1f,ln_1p log1pf,sinh sinhf,cosh coshf,tanh tanhf,asinh asinhf,acosh acoshf],
     [powf powf,abs_sub fdimf,hypot hypotf,atan2 atan2f]);
-math!(f64,u64,false,sqrt,fmaf64,
+math!(f64,fmaf64,
     [exp exp,exp2 exp2,ln log,log2 log2,log10 log10,cbrt cbrt,sin sin,cos cos,tan tan,asin asin,acos acos,atan atan,
      exp_m1 expm1,ln_1p log1p,sinh sinh,cosh cosh,tanh tanh,asinh asinh,acosh acosh],
     [powf pow,abs_sub fdim,hypot hypot,atan2 atan2]);

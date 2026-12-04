@@ -2011,6 +2011,7 @@ pub fn expand_intrinsics(
         ) || intrinsic.is_neon()
             || intrinsic.is_x86()
             || intrinsic.is_integer_bit_operation()
+            || intrinsic.is_float_unary()
             || atomic_intrinsic(intrinsic.name()).is_some()
         {
             // Code generation's: where the call is.

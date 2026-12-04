@@ -14,6 +14,20 @@ macro_rules! intrinsics {
                 matches!(self, Self::Ctlz | Self::Cttz | Self::Ctpop | Self::Bswap | Self::IsNonzero)
             }
 
+            /// Intrinsics that are one floating-point instruction with one
+            /// argument.
+            pub const fn is_float_unary(self) -> bool {
+                matches!(
+                    self,
+                    Self::FloatSqrt
+                        | Self::FloatAbs
+                        | Self::FloatFloor
+                        | Self::FloatCeil
+                        | Self::FloatTrunc
+                        | Self::FloatRoundTiesEven
+                )
+            }
+
             pub(crate) fn from_name(name: &str) -> Option<Self> {
                 Some(match name { $($name => Self::$variant,)* _ => return None })
             }
@@ -236,6 +250,12 @@ intrinsics! {
     Transmute => "transmute",
     Fmaf32 => "fmaf32",
     Fmaf64 => "fmaf64",
+    FloatSqrt => "float_sqrt",
+    FloatAbs => "float_abs",
+    FloatFloor => "float_floor",
+    FloatCeil => "float_ceil",
+    FloatTrunc => "float_trunc",
+    FloatRoundTiesEven => "float_round_ties_even",
     Ctlz => "ctlz",
     Cttz => "cttz",
     Ctpop => "ctpop",
