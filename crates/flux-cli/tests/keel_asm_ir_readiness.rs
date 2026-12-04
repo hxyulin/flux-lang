@@ -186,7 +186,7 @@ fn keel_asm_ir_worker() {
         if index == 1 {
             assert_eq!(
                 package["source"],
-                "git+https://github.com/hxyulin/keel?rev=a1bedbab772d23429127795fc2a0fa8289fc415c#a1bedbab772d23429127795fc2a0fa8289fc415c"
+                "git+https://github.com/hxyulin/keel?rev=d1cf3e4199905b9bcd6bd021469ac0d899b33fd8#d1cf3e4199905b9bcd6bd021469ac0d899b33fd8"
             );
             let workspace = manifest.ancestors().nth(3).unwrap().join("Cargo.toml");
             originals.push((workspace.clone(), std::fs::read(workspace).unwrap()));

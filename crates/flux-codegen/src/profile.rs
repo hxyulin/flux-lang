@@ -88,7 +88,7 @@ const INLINE_ROUND: [&str; 20] = [
 ];
 
 /// Vectorizes the loops that the rounds before it have laid bare.
-const VECTORIZE: [&str; 10] = [
+const VECTORIZE: [&str; 11] = [
     "gvn",
     "branch-facts",
     "simplify-cfg",
@@ -96,6 +96,7 @@ const VECTORIZE: [&str; 10] = [
     "gcm",
     "adjacent-abs",
     "counter-first",
+    "loop-unroll-exact",
     "fast-loop-dot",
     "loop-vectorize",
     "loop-reduce",
@@ -253,7 +254,12 @@ fn passes(tier: OptimizationTier) -> Vec<&'static str> {
         passes.extend(INLINE_ROUND);
         passes.extend(VECTORIZE);
     }
-    passes.extend(["load-reuse", "simplify-cfg"]);
+    passes.extend([
+        "stack-forward",
+        "stack-notrap",
+        "load-reuse",
+        "simplify-cfg",
+    ]);
     passes.extend(standard.skip(epilogue.expect("keel's full pipeline promotes stack slots")));
     passes
 }
