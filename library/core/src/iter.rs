@@ -1216,6 +1216,11 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for Filter<I, P> {
         (0, upper)
     }
 
+    fn count(self) -> usize {
+        let mut predicate = self.predicate;
+        self.iter.fold(0, move |count, x| count + predicate(&x) as usize)
+    }
+
     fn fold<Acc, G: FnMut(Acc, I::Item) -> Acc>(self, init: Acc, mut g: G) -> Acc {
         let mut predicate = self.predicate;
         self.iter.fold(init, move |acc, x| if predicate(&x) { g(acc, x) } else { acc })

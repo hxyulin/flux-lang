@@ -264,7 +264,7 @@ fn constant_edges(
     edges
 }
 
-fn replace(f: &mut Function, inst: Inst, old: Value, new: Value) {
+pub(super) fn replace(f: &mut Function, inst: Inst, old: Value, new: Value) {
     let mut data = f.inst_data(inst).clone();
     data.for_each_operand_mut(|value| {
         if f.resolve(*value) == old {

@@ -16,6 +16,8 @@ mod local_indirect;
 #[path = "widened_products.rs"]
 mod widened_products;
 
+#[path = "loop_counters.rs"]
+mod loop_counters;
 #[path = "private_returns.rs"]
 mod private_returns;
 #[path = "terminal_regions.rs"]
@@ -24,7 +26,11 @@ mod terminal_regions;
 mod thread_jumps;
 
 /// Flux's own function passes, scheduled by name among keel's.
-static PASSES: [&dyn Pass; 2] = [&thread_jumps::ThreadJumps, &thread_jumps::CounterFirst];
+static PASSES: [&dyn Pass; 3] = [
+    &thread_jumps::ThreadJumps,
+    &thread_jumps::CounterFirst,
+    &loop_counters::LoopCounters,
+];
 
 /// keel's passes by name, and flux's own.
 fn pipeline<'a>(schedule: &[&str]) -> Result<Pipeline<'a>, Error> {
@@ -88,14 +94,16 @@ const INLINE_ROUND: [&str; 20] = [
 ];
 
 /// Vectorizes the loops that the rounds before it have laid bare.
-const VECTORIZE: [&str; 11] = [
+const VECTORIZE: [&str; 13] = [
     "gvn",
     "branch-facts",
     "simplify-cfg",
     "dce",
+    "counter-first",
+    "loop-counters",
+    "dce",
     "gcm",
     "adjacent-abs",
-    "counter-first",
     "loop-unroll-exact",
     "fast-loop-dot",
     "loop-vectorize",

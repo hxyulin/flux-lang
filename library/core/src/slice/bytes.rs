@@ -39,6 +39,25 @@ pub const fn is_scalar<T>() -> bool {
     }
 }
 
+/// The bytes of a number, `bool` or `char` of 8 bytes at most, extended
+/// with zeros.
+///
+/// # Safety
+/// `T` must be one of these types.
+#[inline]
+unsafe fn scalar_bits<T>(value: &T) -> u64 {
+    let value = value as *const T;
+    // SAFETY: the caller's type has these many initialized, aligned bytes.
+    unsafe {
+        match size_of::<T>() {
+            1 => *(value as *const u8) as u64,
+            2 => *(value as *const u16) as u64,
+            4 => *(value as *const u32) as u64,
+            _ => *(value as *const u64),
+        }
+    }
+}
+
 /// Whether `value` is a number, `bool` or `char` whose bytes are all zero,
 /// so that zeroed memory holds copies of it.
 #[inline]
@@ -46,13 +65,12 @@ pub fn is_zero<T>(value: &T) -> bool {
     if !is_scalar::<T>() && !is_same::<T, f32>() && !is_same::<T, f64>() {
         return false;
     }
-    let bytes = value as *const T as *const u8;
-    let mut i = 0;
-    // SAFETY: these types have `size_of::<T>()` initialized bytes.
-    while i < size_of::<T>() && unsafe { *bytes.add(i) } == 0 {
-        i += 1;
+    if size_of::<T>() == 16 {
+        // SAFETY: only `u128` and `i128` have 16 bytes.
+        return unsafe { *(value as *const T as *const u128) } == 0;
     }
-    i == size_of::<T>()
+    // SAFETY: the types left have 8 bytes at most.
+    unsafe { scalar_bits(value) == 0 }
 }
 
 /// Whether ordering `T` is ordering its one byte, unsigned.
@@ -92,17 +110,15 @@ pub(crate) fn is_less(a: &[u8], b: &[u8]) -> bool {
 /// # Safety
 /// `is_scalar` must accept `T`, and `dst` must be valid for `count` writes.
 pub(crate) unsafe fn fill<T>(dst: *mut T, value: &T, count: usize) {
-    let bytes = value as *const T as *const u8;
-    let mut same = 1;
-    // SAFETY: a scalar has `size_of::<T>()` initialized bytes.
-    let first = unsafe { *bytes };
-    while same < size_of::<T>() && unsafe { *bytes.add(same) } == first {
-        same += 1;
-    }
-    if same == size_of::<T>() {
-        // SAFETY: repeating `first` gives `value`'s bytes.
-        unsafe { write_bytes(dst, first, count) };
-        return;
+    if size_of::<T>() <= 8 {
+        // SAFETY: a scalar of 8 bytes at most.
+        let bits = unsafe { scalar_bits(value) };
+        let first = bits as u8;
+        if bits == (first as u64).wrapping_mul(LOW) >> (64 - 8 * size_of::<T>()) {
+            // SAFETY: repeating `first` gives `value`'s bytes.
+            unsafe { write_bytes(dst, first, count) };
+            return;
+        }
     }
     let mut i = 0;
     while i < count {

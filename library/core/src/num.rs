@@ -1769,16 +1769,8 @@ impl i8 {
     }
 
     pub const fn overflowing_mul(self, rhs: i8) -> (i8, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        let o = if self == -1 {
-            rhs == i8::MIN
-        } else if rhs == -1 {
-            self == i8::MIN
-        } else {
-            self != 0 && r / self != rhs
-        };
-        (r, o)
+        let wide = (self as i32).wrapping_mul(rhs as i32);
+        (wide as i8, wide as i8 as i32 != wide)
     }
 
     pub const fn overflowing_div(self, rhs: i8) -> (i8, bool) {
@@ -2228,16 +2220,8 @@ impl i16 {
     }
 
     pub const fn overflowing_mul(self, rhs: i16) -> (i16, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        let o = if self == -1 {
-            rhs == i16::MIN
-        } else if rhs == -1 {
-            self == i16::MIN
-        } else {
-            self != 0 && r / self != rhs
-        };
-        (r, o)
+        let wide = (self as i32).wrapping_mul(rhs as i32);
+        (wide as i16, wide as i16 as i32 != wide)
     }
 
     pub const fn overflowing_div(self, rhs: i16) -> (i16, bool) {
@@ -2687,16 +2671,8 @@ impl i32 {
     }
 
     pub const fn overflowing_mul(self, rhs: i32) -> (i32, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        let o = if self == -1 {
-            rhs == i32::MIN
-        } else if rhs == -1 {
-            self == i32::MIN
-        } else {
-            self != 0 && r / self != rhs
-        };
-        (r, o)
+        let wide = (self as i64).wrapping_mul(rhs as i64);
+        (wide as i32, wide as i32 as i64 != wide)
     }
 
     pub const fn overflowing_div(self, rhs: i32) -> (i32, bool) {
@@ -3146,16 +3122,9 @@ impl i64 {
     }
 
     pub const fn overflowing_mul(self, rhs: i64) -> (i64, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        let o = if self == -1 {
-            rhs == i64::MIN
-        } else if rhs == -1 {
-            self == i64::MIN
-        } else {
-            self != 0 && r / self != rhs
-        };
-        (r, o)
+        let wide = (self as i128).wrapping_mul(rhs as i128);
+        let r = wide as i64;
+        (r, (wide >> 64) as i64 != r >> 63)
     }
 
     pub const fn overflowing_div(self, rhs: i64) -> (i64, bool) {
@@ -3606,7 +3575,9 @@ impl i128 {
 
     pub const fn overflowing_mul(self, rhs: i128) -> (i128, bool) {
         let r = self.wrapping_mul(rhs);
-
+        if self as i64 as i128 == self && rhs as i64 as i128 == rhs {
+            return (r, false);
+        }
         let o = if self == -1 {
             rhs == i128::MIN
         } else if rhs == -1 {
@@ -4064,16 +4035,9 @@ impl isize {
     }
 
     pub const fn overflowing_mul(self, rhs: isize) -> (isize, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        let o = if self == -1 {
-            rhs == isize::MIN
-        } else if rhs == -1 {
-            self == isize::MIN
-        } else {
-            self != 0 && r / self != rhs
-        };
-        (r, o)
+        let wide = (self as i128).wrapping_mul(rhs as i128);
+        let r = wide as isize;
+        (r, (wide >> 64) as isize != r >> 63)
     }
 
     pub const fn overflowing_div(self, rhs: isize) -> (isize, bool) {
@@ -4523,9 +4487,8 @@ impl u8 {
     }
 
     pub const fn overflowing_mul(self, rhs: u8) -> (u8, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        (r, self != 0 && r / self != rhs)
+        let wide = (self as u32).wrapping_mul(rhs as u32);
+        (wide as u8, wide >> 8 != 0)
     }
 
     pub const fn overflowing_div(self, rhs: u8) -> (u8, bool) {
@@ -4982,9 +4945,8 @@ impl u16 {
     }
 
     pub const fn overflowing_mul(self, rhs: u16) -> (u16, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        (r, self != 0 && r / self != rhs)
+        let wide = (self as u32).wrapping_mul(rhs as u32);
+        (wide as u16, wide >> 16 != 0)
     }
 
     pub const fn overflowing_div(self, rhs: u16) -> (u16, bool) {
@@ -5441,9 +5403,8 @@ impl u32 {
     }
 
     pub const fn overflowing_mul(self, rhs: u32) -> (u32, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        (r, self != 0 && r / self != rhs)
+        let wide = (self as u64).wrapping_mul(rhs as u64);
+        (wide as u32, wide >> 32 != 0)
     }
 
     pub const fn overflowing_div(self, rhs: u32) -> (u32, bool) {
@@ -5900,9 +5861,8 @@ impl u64 {
     }
 
     pub const fn overflowing_mul(self, rhs: u64) -> (u64, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        (r, self != 0 && r / self != rhs)
+        let wide = (self as u128).wrapping_mul(rhs as u128);
+        (wide as u64, (wide >> 64) as u64 != 0)
     }
 
     pub const fn overflowing_div(self, rhs: u64) -> (u64, bool) {
@@ -6360,7 +6320,9 @@ impl u128 {
 
     pub const fn overflowing_mul(self, rhs: u128) -> (u128, bool) {
         let r = self.wrapping_mul(rhs);
-
+        if (self | rhs) >> 64 == 0 {
+            return (r, false);
+        }
         (r, self != 0 && r / self != rhs)
     }
 
@@ -6818,9 +6780,8 @@ impl usize {
     }
 
     pub const fn overflowing_mul(self, rhs: usize) -> (usize, bool) {
-        let r = self.wrapping_mul(rhs);
-
-        (r, self != 0 && r / self != rhs)
+        let wide = (self as u128).wrapping_mul(rhs as u128);
+        (wide as usize, (wide >> 64) as usize != 0)
     }
 
     pub const fn overflowing_div(self, rhs: usize) -> (usize, bool) {

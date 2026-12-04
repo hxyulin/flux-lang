@@ -647,10 +647,22 @@ impl<T, A: Allocator> Vec<T, A> {
             Some(additional) => self.reserve(additional),
             None => crate::raw_vec::capacity_overflow(),
         }
+        // SAFETY: `reserve` made room for every item.
+        unsafe { self.extend_reserved(iterator) };
+    }
+
+    /// Adds the items of an iterator.
+    ///
+    /// # Safety
+    ///
+    /// There must be room for all of them.
+    unsafe fn extend_reserved<I: Iterator<Item = T>>(&mut self, iterator: I) {
+        let start = self.as_mut_ptr();
+        let mut len = SetLenOnDrop { local: self.len, len: &mut self.len };
         for element in iterator {
-            let len = self.len;
-            unsafe { ptr::write(self.as_mut_ptr().add(len), element) };
-            self.len = len + 1;
+            // SAFETY: the caller made room for every item.
+            unsafe { ptr::write(start.add(len.local), element) };
+            len.local += 1;
         }
     }
 
@@ -681,7 +693,8 @@ impl<T> FromIterator<T> for Vec<T> {
                 (_, Some(upper)) => Vec::with_capacity(upper),
                 (_, None) => crate::raw_vec::capacity_overflow(),
             };
-            v.extend_trusted(iterator);
+            // SAFETY: `upper` is how many items there are.
+            unsafe { v.extend_reserved(iterator) };
             return v;
         }
         let first = match iterator.next() {
@@ -713,6 +726,18 @@ impl<T, A: Allocator> Extend<T> for Vec<T, A> {
 impl<'a, T: Copy + 'a, A: Allocator> Extend<&'a T> for Vec<T, A> {
     fn extend<I: IntoIterator<Item = &'a T>>(&mut self, iter: I) {
         self.extend(iter.into_iter().copied());
+    }
+}
+
+/// A vector's length kept apart from it while a loop adds elements, so that
+/// writing an element cannot change it.
+struct SetLenOnDrop<'a> {
+    len: &'a mut usize,
+    local: usize,
+}
+impl Drop for SetLenOnDrop<'_> {
+    fn drop(&mut self) {
+        *self.len = self.local;
     }
 }
 
