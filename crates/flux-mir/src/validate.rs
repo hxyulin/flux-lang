@@ -249,7 +249,13 @@ impl Validator<'_> {
             Rvalue::Use(op) => self.check(ty, self.operand_ty(op), what),
             Rvalue::BinaryOp(op, l, r) => {
                 let (l, r) = (self.operand_ty(l), self.operand_ty(r));
-                if !matches!(op, BinOp::Shl | BinOp::Shr) {
+                let moves_pointer =
+                    matches!(op, BinOp::Add | BinOp::Sub) && matches!(l.kind(), TyKind::RawPtr(..));
+                if moves_pointer {
+                    self.check(Ty::int(flux_ty::IntTy::Usize), r, || {
+                        format!("{} (offset)", what())
+                    });
+                } else if !matches!(op, BinOp::Shl | BinOp::Shr) {
                     self.check(l, r, || format!("{} (operands)", what()));
                 }
                 let result = match op {

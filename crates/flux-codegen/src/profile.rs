@@ -3,7 +3,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use keel_ir::Module;
+use keel_ir::{InstData, Module};
 use keel_opt::{OptError, OptimizationReport, OptimizationTier, Pass, Pipeline};
 
 use crate::{Error, Stage, workers};
@@ -52,6 +52,9 @@ pub(crate) fn optimize(
     tier: OptimizationTier,
     clean_imports: bool,
 ) -> Result<(), Error> {
+    if tier == OptimizationTier::Full {
+        mark_faults_undefined(module);
+    }
     let mut schedule = passes(tier);
     if clean_imports {
         // Inlined dependency methods expose initialization and mutation of
@@ -118,6 +121,32 @@ pub(crate) fn optimize(
     Ok(())
 }
 
+/// Says that no program relies on an ordinary access faulting. In Rust, such
+/// a fault is undefined behavior; keel needs to know it to vectorize a loop.
+fn mark_faults_undefined(module: &mut Module) {
+    for function in &mut module.functions {
+        let accesses: Vec<_> = function.layout_insts().map(|(_, inst)| inst).collect();
+        for inst in accesses {
+            if let InstData::Load { flags, .. } | InstData::Store { flags, .. } =
+                function.inst_data_mut(inst)
+            {
+                flags.trap_ub = !flags.volatile;
+            }
+        }
+    }
+}
+
+/// How many instructions inlining may copy. keel's default, half of the
+/// module, runs out in Rust code: most of a module is small generic functions
+/// that disappear once inlined and cleaned up.
+fn inline_allowance(module: &Module) -> usize {
+    4 * module
+        .functions
+        .iter()
+        .map(|function| function.layout_insts().count())
+        .sum::<usize>()
+}
+
 fn optimize_pipeline(
     module: &mut Module,
     schedule: &[&str],
@@ -127,6 +156,7 @@ fn optimize_pipeline(
         return record(module, schedule, directory);
     }
     pipeline(schedule)?
+        .inline_allowance(inline_allowance(module))
         .workers(workers::limit())
         .run(module)
         .map_err(Error::optimize)
@@ -186,7 +216,10 @@ fn record(module: &mut Module, schedule: &[&str], directory: &Path) -> Result<()
     write!(input, "{module}").map_err(io)?;
     input.flush().map_err(io)?;
     let mut report = OptimizationReport::default();
-    let result = pipeline(schedule)?.report(&mut report).run(module);
+    let result = pipeline(schedule)?
+        .inline_allowance(inline_allowance(module))
+        .report(&mut report)
+        .run(module);
     std::fs::write(stem.with_extension("json"), report.to_json()).map_err(io)?;
     result.map_err(Error::optimize)
 }

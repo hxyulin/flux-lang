@@ -6,7 +6,7 @@
 
 use keel_ir::dominators::{ControlFlowGraph, DominatorTree};
 use keel_ir::fxhash::{FxHashMap, FxHashSet};
-use keel_ir::{Block, BlockCall, Function, Inst, InstData, Value, ValueDef};
+use keel_ir::{Block, BlockCall, Function, InsertPoint, Inst, InstData, Value, ValueDef};
 use keel_opt::{OptimizationContext, Pass};
 
 pub(crate) struct ThreadJumps;
@@ -41,12 +41,13 @@ struct Edge {
 }
 
 fn run(f: &mut Function) -> bool {
+    let hoisted = hoist_constants(f);
     let candidates: Vec<(Block, Inst, usize)> = f
         .blocks()
         .filter_map(|block| branch_on_param(f, block))
         .collect();
     if candidates.is_empty() {
-        return false;
+        return hoisted;
     }
     let cfg = ControlFlowGraph::compute(f);
     let edges: Vec<Vec<Edge>> = candidates
@@ -54,7 +55,7 @@ fn run(f: &mut Function) -> bool {
         .map(|&(block, branch, param)| constant_edges(f, &cfg, block, branch, param))
         .collect();
     if edges.iter().all(Vec::is_empty) {
-        return false;
+        return hoisted;
     }
     let dominators = DominatorTree::compute(f, &cfg);
     let mut uses: FxHashMap<Value, Vec<(Block, Inst)>> = FxHashMap::default();
@@ -73,7 +74,7 @@ fn run(f: &mut Function) -> bool {
     // Threading adds edges to a candidate's successors. The only dominance it
     // removes is the candidate's own, so the facts above hold for the others.
     let mut touched = FxHashSet::default();
-    let mut changed = false;
+    let mut changed = hoisted;
     for (&(block, branch, _), edges) in candidates.iter().zip(edges) {
         let dests = f.inst_data(branch).branch_dests().to_vec();
         let successors: Vec<_> = dests.iter().map(|dest| dest.block).collect();
@@ -171,19 +172,56 @@ fn run(f: &mut Function) -> bool {
     changed
 }
 
+/// Moves constants out of blocks that otherwise only branch on a parameter,
+/// where they are for the edges' arguments.
+fn hoist_constants(f: &mut Function) -> bool {
+    let Some(entry) = f.entry_block() else {
+        return false;
+    };
+    let constants: Vec<Inst> = f
+        .blocks()
+        .filter(|&block| block != entry)
+        .filter_map(|block| {
+            let (&branch, constants) = f.block_insts(block).split_last()?;
+            tested_param(f, block, branch)?;
+            let is_constant = |&inst: &Inst| {
+                matches!(
+                    f.inst_data(inst),
+                    InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::StackAddr { .. }
+                )
+            };
+            constants.iter().all(is_constant).then_some(constants)
+        })
+        .flatten()
+        .copied()
+        .collect();
+    let Some(&first) = f.block_insts(entry).first() else {
+        return false;
+    };
+    for &inst in &constants {
+        f.move_inst(inst, InsertPoint::Before(first));
+    }
+    !constants.is_empty()
+}
+
 /// `block` if it only branches on one of its parameters, and which one.
 fn branch_on_param(f: &Function, block: Block) -> Option<(Block, Inst, usize)> {
     let &[branch] = f.block_insts(block) else {
         return None;
     };
+    let param = tested_param(f, block, branch)?;
+    (f.entry_block() != Some(block)).then_some((block, branch, param))
+}
+
+/// Which of `block`'s parameters `branch` tests.
+fn tested_param(f: &Function, block: Block, branch: Inst) -> Option<usize> {
     let (InstData::Brif { cond: tested, .. } | InstData::Switch { arg: tested, .. }) =
         f.inst_data(branch)
     else {
         return None;
     };
     let tested = f.resolve(*tested);
-    let param = f.block_params(block).iter().position(|&p| p == tested)?;
-    (f.entry_block() != Some(block)).then_some((block, branch, param))
+    f.block_params(block).iter().position(|&p| p == tested)
 }
 
 fn constant_edges(

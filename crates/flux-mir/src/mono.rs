@@ -2253,6 +2253,8 @@ pub fn expand_intrinsics(
                 | "ptr_offset_from"),
                 [ptr, arg],
             ) => {
+                let ty = body.place_ty(&dest, sigs);
+                let data_ty = body.operand_ty(ptr, sigs);
                 let mut temp = |ty, value| {
                     let local = body.locals.alloc(LocalDecl {
                         ty,
@@ -2288,15 +2290,6 @@ pub fn expand_intrinsics(
                     "ptr_byte_add" | "ptr_byte_sub" | "ptr_wrapping_byte_offset"
                 );
                 let usize_ty = Ty::int(flux_ty::IntTy::Usize);
-                // Address arithmetic reads only the thin data pointer. Casting
-                // a wide pointer straight to usize would retain metadata leaves.
-                let data = if bytewise {
-                    let thin = Ty::raw_ptr(flux_ty::Mutability::Not, Ty::int(flux_ty::IntTy::U8));
-                    temp(thin, Rvalue::Cast(ptr.clone(), thin))
-                } else {
-                    ptr.clone()
-                };
-                let address = temp(usize_ty, Rvalue::Cast(data, usize_ty));
                 let count = temp(usize_ty, Rvalue::Cast(arg.clone(), usize_ty));
                 let size = Operand::Const(Constant::Int {
                     bits: if bytewise {
@@ -2312,12 +2305,17 @@ pub fn expand_intrinsics(
                 } else {
                     crate::BinOp::Add
                 };
-                let address = temp(usize_ty, Rvalue::BinaryOp(op, address, bytes));
-                let ty = body.place_ty(&dest, sigs);
                 let value = if bytewise {
+                    // Address arithmetic reads only the thin data pointer. Casting
+                    // a wide pointer straight to usize would retain metadata leaves.
+                    let thin = Ty::raw_ptr(flux_ty::Mutability::Not, Ty::int(flux_ty::IntTy::U8));
+                    let data = temp(thin, Rvalue::Cast(ptr.clone(), thin));
+                    let address = temp(usize_ty, Rvalue::Cast(data, usize_ty));
+                    let address = temp(usize_ty, Rvalue::BinaryOp(op, address, bytes));
                     Rvalue::WithAddr(ptr.clone(), address)
                 } else {
-                    Rvalue::Cast(address, ty)
+                    let moved = temp(data_ty, Rvalue::BinaryOp(op, ptr.clone(), bytes));
+                    Rvalue::Cast(moved, ty)
                 };
                 (dest, value)
             }

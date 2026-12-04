@@ -869,9 +869,10 @@ impl Constant {
 /// bitwise operators. Both operands have the same type except for shifts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
-    /// Wrapping.
+    /// Wrapping. The left operand may be a thin raw pointer, moved by a
+    /// `usize` of bytes.
     Add,
-    /// Wrapping.
+    /// Wrapping, and moves pointers as `Add` does.
     Sub,
     /// Wrapping.
     Mul,

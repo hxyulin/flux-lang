@@ -15,7 +15,8 @@ use crate::CallHints;
 /// How far a unit copies the functions it calls, so that they can be inlined.
 #[derive(Clone, Copy, Debug)]
 pub struct InlineCopies {
-    /// The largest function copied, in instructions.
+    /// The largest function copied, in instructions. One marked `#[inline]`
+    /// may be four times as large.
     pub instructions: usize,
     /// How many calls deep the copies go.
     pub depth: usize,
@@ -372,6 +373,7 @@ fn has_no_identity(object: &DataObject) -> bool {
 
 fn is_small(function: &Function, limit: usize) -> bool {
     let attrs = &function.attrs;
+    let limit = if attrs.inlinehint { limit * 4 } else { limit };
     function.local
         && !attrs.noinline
         && !attrs.cold

@@ -538,7 +538,7 @@ fn lower_inner(
         let function = &items.functions[instance.function];
         let expand = || {
             inline_small_builtins
-                && inline_body_requested(items, instance.function)
+                && inline_body_requested(items, instance)
                 && match mir.function_body(items, &typed.sigs, instance.function) {
                     // A deferred body may be loaded by another instance in
                     // the same archive chunk before the inline copies are built.
@@ -1039,7 +1039,7 @@ fn lower_inner(
             || compilation.is_some_and(|c| !owns_instance(items, instance, c))
         {
             if inline_small_builtins
-                && inline_body_requested(items, instance.function)
+                && inline_body_requested(items, instance)
                 && let Some(body) = mir.instance_body(items, instance).map(|(body, _)| body)
                 && (defer_inline_copies
                     || instance.args.is_empty()
@@ -1545,8 +1545,10 @@ fn generic_instance(items: &flux_hir::ItemTree, instance: Instance) -> bool {
             .is_some_and(|g| !g.is_empty())
 }
 
-fn inline_body_requested(items: &flux_hir::ItemTree, function: FunctionId) -> bool {
+fn inline_body_requested(items: &flux_hir::ItemTree, instance: Instance) -> bool {
+    let function = instance.function;
     function.index() < items.core.functions as usize
+        || !instance.args.is_empty()
         || matches!(
             items.functions[function].inline,
             Some(flux_hir::InlineHint::Hint | flux_hir::InlineHint::Always)
@@ -1589,11 +1591,10 @@ fn small_import_body(info: &flux_hir::Function, body: &Body) -> bool {
     let (blocks, locals, statements) = if requested {
         (64, 96, 192)
     } else {
-        (8, 16, 32)
+        (16, 32, 64)
     };
     !info.is_extern
         && !info.abi.is_c()
-        && !info.track_caller
         && info.intrinsic.is_none()
         && info.link_name.is_none()
         && info.link_section.is_none()
@@ -1604,6 +1605,7 @@ fn small_import_body(info: &flux_hir::Function, body: &Body) -> bool {
                 && features.iter().all(|feature| feature.as_str() == "neon")
         })
         && info.inline != Some(flux_hir::InlineHint::Never)
+        && (requested || body.locals[Body::RETURN].ty != Ty::NEVER)
         && (!info.cold || empty_cold_marker(info, body))
         && body.blocks.len() <= blocks
         && body.locals.len() <= locals
@@ -1667,6 +1669,7 @@ fn build_inline_copy(ctx: &mut Ctx<'_>, instance: Instance) -> (String, Function
     function.weak_odr = false;
     function.hidden = false;
     function.attrs.alwaysinline = true;
+    function.attrs.noinline = false;
     (original, function)
 }
 
@@ -2537,7 +2540,9 @@ impl Ctx<'_> {
                 Some(flux_hir::InlineHint::Hint) => function.attrs.inlinehint = true,
                 Some(flux_hir::InlineHint::Always) => function.attrs.alwaysinline = true,
                 Some(flux_hir::InlineHint::Never) => function.attrs.noinline = true,
-                None => {}
+                // A panic path: expanding it only grows its callers, and out
+                // of line it doesn't make them look recursive.
+                None => function.attrs.noinline = function.attrs.noreturn,
             }
             function.attrs.cold = data.cold;
         }
@@ -3286,6 +3291,13 @@ struct Lower<'a, 'c, 'f> {
     cleanup_propagates: Option<Vec<bool>>,
 }
 
+/// The size from which array constants that are only read element by element
+/// are read from read-only data.
+const MIN_SHARED_CONSTANT_BYTES: u64 = 32;
+/// The size from which array constants are copied from read-only data rather
+/// than stored element by element.
+const MIN_COPIED_CONSTANT_BYTES: u64 = 128;
+
 /// Where locals of memory types are stored, from [`memory_storage`].
 struct MemoryStorage {
     acyclic: bool,
@@ -3317,6 +3329,8 @@ enum FieldOf {
 fn memory_storage(body: &Body, sigs: &Signatures) -> MemoryStorage {
     let count = body.locals.len();
     let mut borrowed = vec![false; count];
+    // Whether every borrow is a shared one of an array element.
+    let mut shared_only = vec![true; count];
     let mut definitions = vec![0; count];
     let mut uses = vec![0; count];
     let mut copies = Vec::new();
@@ -3352,14 +3366,22 @@ fn memory_storage(body: &Body, sigs: &Signatures) -> MemoryStorage {
                     Rvalue::Use(Operand::Const(constant @ Constant::Item { ty, .. }))
                         if dest.projection.is_empty()
                             && dest.local != Body::RETURN
-                            && matches!(ty.kind(), TyKind::Array(_, n) if array_len(n) >= 128) =>
+                            && matches!(ty.kind(), TyKind::Array(..)) =>
                     {
                         table_constants.insert(dest.local, *constant);
                     }
-                    Rvalue::Ref { place, .. } => {
+                    Rvalue::Ref {
+                        place,
+                        raw,
+                        mutability,
+                        ..
+                    } => {
                         uses[place.local.index()] += 1;
                         if !place.has_deref() {
                             borrowed[place.local.index()] = true;
+                            let element =
+                                !raw && *mutability == Mutability::Not && is_element(place);
+                            shared_only[place.local.index()] &= element;
                         }
                     }
                     Rvalue::Discriminant(place)
@@ -3428,11 +3450,12 @@ fn memory_storage(body: &Body, sigs: &Signatures) -> MemoryStorage {
             _ => {}
         }
     }
-    table_constants.retain(|local, _| definitions[local.index()] == 1 && !borrowed[local.index()]);
+    table_constants
+        .retain(|local, _| definitions[local.index()] == 1 && shared_only[local.index()]);
     if !table_constants.is_empty() {
-        // Array constants are values, so any write, borrow, or whole-value
-        // use needs its own storage. Indexed scalar reads can use read-only
-        // data directly.
+        // Array constants are values, so any write or whole-value use needs
+        // its own storage. Reads of their elements can use read-only data
+        // directly.
         for block in body.blocks.values() {
             for statement in &block.statements {
                 if let StatementKind::Assign(dest, value) = &statement.kind {
@@ -3576,14 +3599,17 @@ fn memory_storage(body: &Body, sigs: &Signatures) -> MemoryStorage {
     }
 }
 
+/// Whether `place` is an array's element, or part of one.
+fn is_element(place: &Place) -> bool {
+    matches!(
+        place.projection.first(),
+        Some(ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. })
+    )
+}
+
 fn reject_table_address(operand: &Operand, candidates: &mut FxHashMap<Local, Constant>) {
     match operand {
-        Operand::Copy(place)
-            if place.projection.len() == 1
-                && matches!(
-                    place.projection.first(),
-                    Some(ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. })
-                ) => {}
+        Operand::Copy(place) if is_element(place) => {}
         Operand::Copy(place) | Operand::Move(place) => {
             candidates.remove(&place.local);
         }
@@ -3850,26 +3876,21 @@ impl Lower<'_, '_, '_> {
             let Constant::Item { id, args, ty } = constant else {
                 unreachable!("only named array constants are candidates");
             };
+            // The optimizer keeps small arrays in registers.
+            if self.ctx.layouts.of(ty).size < MIN_SHARED_CONSTANT_BYTES
+                || borrowed[local.index()]
+                    && flux_solve::traits::has_interior_mutability(&self.ctx.hir.items, sigs, ty)
+            {
+                continue;
+            }
             let Some(value) = self.ctx.constant_item_value(id, args) else {
                 continue;
             };
-            let TyKind::Array(elem, _) = ty.kind() else {
-                unreachable!("only array constants are candidates");
-            };
-            use flux_mir::eval::Value as V;
-            if self.ctx.layouts.of(elem).size == 1
-                && let V::Aggregate(elements) = &value
-                && elements.iter().all(|value| {
-                    matches!(value, V::Int { .. })
-                        || matches!(value, V::Variant { fields, .. } if fields.is_empty())
-                })
-            {
-                let name = self.ctx.promoted(&value, ty);
-                let data = self.b.import_data(&name);
-                storage.addresses[local.index()] =
-                    Some(self.b.ins().symbol_addr(keel_ir::Symbol::Data(data)));
-                shared_tables.insert(local);
-            }
+            let name = self.ctx.promoted(&value, ty);
+            let data = self.b.import_data(&name);
+            storage.addresses[local.index()] =
+                Some(self.b.ins().symbol_addr(keel_ir::Symbol::Data(data)));
+            shared_tables.insert(local);
         }
         let forwarded_write = if self.convention.is_c() {
             None
@@ -4668,6 +4689,17 @@ impl Lower<'_, '_, '_> {
                 start,
             } => {
                 let start = self.int_const(start, int);
+                if first == last && first != untagged {
+                    let bits = [first, untagged].map(|v| self.ctx.discriminant(strukt, v));
+                    // Option's discriminant is whether the tag differs.
+                    if bits == [0, 1] && leaf.bits() > 8 {
+                        let is_some = self.b.ins().icmp(IntCC::Ne, raw, start);
+                        return self.b.ins().uext(int_type(leaf), is_some);
+                    }
+                    let is = self.b.ins().icmp(IntCC::Eq, raw, start);
+                    let [niche, untagged] = bits.map(|bits| self.int_const(bits, leaf));
+                    return self.b.ins().select(is, niche, untagged);
+                }
                 let relative = self.b.ins().isub(raw, start);
                 let span = self.int_const(u128::from(last - first), int);
                 let in_niche = self.b.ins().icmp(IntCC::Ule, relative, span);
@@ -4798,11 +4830,17 @@ impl Lower<'_, '_, '_> {
             }
             return;
         }
+        let total = self.b.ins().iconst(Type::I64, (size * count) as i64);
+        if let Some(byte) = self.repeated_byte(elem, values) {
+            self.b
+                .ins()
+                .intrinsic(Intrinsic::Memset, &[address, byte, total]);
+            return;
+        }
         // for (p = address; p != end; p += size) *p = value
         let head = self.b.create_block();
         let body = self.b.create_block();
         let exit = self.b.create_block();
-        let total = self.b.ins().iconst(Type::I64, (size * count) as i64);
         let end = self.b.ins().ptradd(address, total);
         self.b.ins().jump(head, &[address]);
         self.b.switch_to_block(head);
@@ -4814,6 +4852,46 @@ impl Lower<'_, '_, '_> {
         let next = self.offset(at, size);
         self.b.ins().jump(head, &[next]);
         self.b.switch_to_block(exit);
+    }
+
+    /// The byte that fills memory with copies of `values`, the leaves of a
+    /// `ty`: the only one of a one-byte scalar, or zero where all are zero.
+    fn repeated_byte(&mut self, ty: Ty, values: &[Value]) -> Option<Value> {
+        // An enum's leaves aren't its bytes.
+        fn is_plain(sigs: &Signatures, ty: Ty) -> bool {
+            if is_memory(sigs, ty) || is_fat(sigs, ty) || flux_solve::variants(sigs, ty).is_some() {
+                return false;
+            }
+            match flux_solve::fields(sigs, ty) {
+                Some(fields) => fields.iter().all(|&field| is_plain(sigs, field)),
+                None => keel_type(ty).is_some(),
+            }
+        }
+        if !is_plain(self.sigs, ty) {
+            return None;
+        }
+        let function = self.b.function();
+        if let [value] = *values
+            && function.value_type(value) == Type::I8
+            && self.ctx.layouts.of(ty).size == 1
+        {
+            return Some(value);
+        }
+        let is_zero = |&value: &Value| {
+            let keel_ir::ValueDef::Result(inst, _) = function.value_def(function.resolve(value))
+            else {
+                return false;
+            };
+            match *function.inst_data(inst) {
+                keel_ir::InstData::Iconst { imm, .. } => imm == 0,
+                keel_ir::InstData::Fconst { bits, .. } => bits == 0,
+                _ => false,
+            }
+        };
+        if !values.iter().all(is_zero) {
+            return None;
+        }
+        Some(self.b.ins().iconst(Type::I8, 0))
     }
 
     /// An operand's leaves.
@@ -4910,15 +4988,7 @@ impl Lower<'_, '_, '_> {
             }
             (V::Aggregate(elements), TyKind::Array(elem, _)) => {
                 let size = self.ctx.layouts.of(elem).size;
-                if elements.len() >= 128
-                    && size == 1
-                    && elements.iter().all(|value| {
-                        matches!(value, V::Int { .. })
-                            || matches!(value, V::Variant { fields, .. } if fields.is_empty())
-                    })
-                {
-                    // Large lookup tables can share their read-only bytes.
-                    // Copy them into the value's own storage for by-value uses.
+                if layout.size >= MIN_COPIED_CONSTANT_BYTES {
                     self.copy_constant_storage(address, value, ty);
                     return;
                 }
@@ -5957,6 +6027,14 @@ impl Lower<'_, '_, '_> {
         }
         let a = self.scalar(l)?;
         let b = self.scalar(r)?;
+        if matches!(ty.kind(), TyKind::RawPtr(..)) && matches!(op, BinOp::Add | BinOp::Sub) {
+            let bytes = if op == BinOp::Sub {
+                self.b.ins().ineg(b)
+            } else {
+                b
+            };
+            return Some(self.b.ins().ptradd(a, bytes));
+        }
         if ty.as_float().is_some() {
             use keel_ir::FloatCC;
             return Some(match op {
@@ -6020,7 +6098,7 @@ impl Lower<'_, '_, '_> {
                 otherwise,
                 variants,
             } => {
-                let targets: Vec<(u128, flux_mir::BasicBlock)> = match *variants {
+                let mut targets: Vec<(u128, flux_mir::BasicBlock)> = match *variants {
                     Some(strukt) => targets
                         .iter()
                         .map(|&(v, block)| (self.ctx.discriminant(strukt, v as u32), block))
@@ -6031,11 +6109,35 @@ impl Lower<'_, '_, '_> {
                     self.b.ins().jump(self.blocks[otherwise.index()], &[]);
                     return;
                 };
+                // The last case of an exhaustive match needs no test.
+                let mut otherwise = *otherwise;
+                let fallback = &self.body.blocks[otherwise];
+                if matches!(fallback.terminator.kind, TerminatorKind::Unreachable)
+                    && fallback.statements.is_empty()
+                    && let Some((_, last)) = targets.pop()
+                {
+                    otherwise = last;
+                }
+                // Option's and Result's discriminants are conditions already.
+                let is_condition = variants.is_some_and(|strukt| {
+                    let variants = &self.ctx.hir.items.structs[strukt].variants;
+                    variants
+                        .as_ref()
+                        .is_some_and(|variants| variants.len() == 2)
+                        && [0, 1].map(|v| self.ctx.discriminant(strukt, v)) == [0, 1]
+                });
                 let otherwise = self.blocks[otherwise.index()];
                 match targets.as_slice() {
+                    [] => {
+                        self.b.ins().jump(otherwise, &[]);
+                    }
                     [(0, zero)] => {
                         let zero = self.blocks[zero.index()];
                         self.b.ins().brif(value, otherwise, &[], zero, &[]);
+                    }
+                    [(1, one)] if is_condition => {
+                        let one = self.blocks[one.index()];
+                        self.b.ins().brif(value, one, &[], otherwise, &[]);
                     }
                     _ => {
                         let cases: Vec<(u128, Block)> = targets
@@ -7088,7 +7190,7 @@ impl Lower<'_, '_, '_> {
         {
             sig = canonical.clone();
         }
-        if inline_body_requested(&self.ctx.hir.items, instance.function)
+        if inline_body_requested(&self.ctx.hir.items, instance)
             && let Some(refs) = &mut self.ctx.inline_refs
         {
             refs.entry(symbol.clone()).or_insert(instance);
