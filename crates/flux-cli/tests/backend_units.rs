@@ -302,3 +302,107 @@ fn main(){
         assert_eq!(actual.stdout, format!("{}\n", value + 7).as_bytes());
     }
 }
+
+/// Native link requests select whole-program lowering, which then splits.
+#[test]
+fn optimized_whole_programs_split_and_match_rustc() {
+    let scratch =
+        support::scratch::Scratch::new(std::env::temp_dir().join("flux-unit-whole-program"));
+    let root = scratch.path();
+    std::fs::create_dir_all(root.join("src/bin")).unwrap();
+    // flux unwinds only on macOS.
+    let panic = if cfg!(target_os = "macos") {
+        "unwind"
+    } else {
+        "abort"
+    };
+    std::fs::write(
+        root.join("Cargo.toml"),
+        format!("[package]\nname='unit-program'\nversion='0.1.0'\nedition='2024'\n[profile.release]\npanic='{panic}'\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='unit-program'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("build.rs"),
+        "fn main(){println!(\"cargo:rustc-link-search=native={}\",std::env::var(\"CARGO_MANIFEST_DIR\").unwrap());}",
+    )
+    .unwrap();
+    let programs = [
+        (
+            "abi",
+            include_str!("../../../tests/run/backend_partition_abi.rs"),
+        ),
+        (
+            "constants",
+            include_str!("../../../tests/run/private_constants.rs"),
+        ),
+        (
+            "threads",
+            include_str!("../../../tests/run/thread_local.rs"),
+        ),
+        (
+            "unwind",
+            include_str!("../../../tests/run/panic_payload_text.rs"),
+        ),
+    ];
+    for (name, text) in programs {
+        std::fs::write(root.join(format!("src/bin/{name}.rs")), text).unwrap();
+    }
+    let build = || {
+        let output = support::process::run(
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .args(["build", "--offline", "-O", "-j2", "--manifest-path"])
+                .arg(root.join("Cargo.toml"))
+                .env("FLUX_BACKEND_UNITS", "8"),
+            root,
+            "build",
+            Duration::from_secs(300),
+        )
+        .completed();
+        support::oracle::success(&output, "whole programs in units");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    build();
+    for (name, _) in programs {
+        let reference = root.join(format!("{name}-reference"));
+        let output = Command::new("rustc")
+            .arg(root.join(format!("src/bin/{name}.rs")))
+            .args(["--edition=2024", "-O", &format!("-Cpanic={panic}"), "-o"])
+            .arg(&reference)
+            .output()
+            .unwrap();
+        support::oracle::success(&output, "rustc");
+        let expected = Command::new(&reference).output().unwrap();
+        let executable = root.join("target/flux/release").join(name);
+        let actual = Command::new(&executable).output().unwrap();
+        assert_eq!(actual.status.code(), expected.status.code(), "{name}");
+        assert_eq!(actual.stdout, expected.stdout, "{name}");
+        // Each of the eight units has one object and one record.
+        let units = std::fs::read_dir(executable.with_extension("backend-units")).unwrap();
+        assert_eq!(units.count(), 16, "{name}");
+    }
+    let (name, text) = programs[0];
+    let edited = format!("fn added() -> i32 {{ 7 }}\n{text}").replacen(
+        "fn main() {",
+        "fn main() {\n    assert_eq!(std::hint::black_box(added()), 7);",
+        1,
+    );
+    assert!(edited.contains("black_box(added())"));
+    std::fs::write(root.join(format!("src/bin/{name}.rs")), edited).unwrap();
+    let stderr = build();
+    let reused: usize = stderr
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("backend units reused: ")?
+                .split('/')
+                .next()
+        })
+        .unwrap_or_else(|| panic!("{stderr}"))
+        .parse()
+        .unwrap();
+    assert!((4..8).contains(&reused), "{stderr}");
+}

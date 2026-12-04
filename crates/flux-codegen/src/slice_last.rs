@@ -6,8 +6,9 @@ use keel_ir::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+/// What lowering knows about callees that their IR does not show.
 #[derive(Default)]
-pub(crate) struct CallHints {
+pub struct CallHints {
     /// The exact element stride from the instantiated Rust signature.
     pub(crate) last: FxHashMap<String, u64>,
     pub(crate) unwrap: FxHashSet<String>,

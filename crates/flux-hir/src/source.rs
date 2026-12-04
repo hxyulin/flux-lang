@@ -91,6 +91,7 @@ pub struct SourceDb {
     crate_output_overrides: rustc_hash::FxHashSet<FileId>,
     native_macro_host: Option<FileId>,
     compilation_dirs: rustc_hash::FxHashMap<FileId, PathBuf>,
+    packages: rustc_hash::FxHashMap<FileId, String>,
     proc_macros: rustc_hash::FxHashMap<FileId, Vec<crate::ProcMacro>>,
     metadata_proc_macros: bool,
     environments: rustc_hash::FxHashMap<FileId, Arc<std::collections::BTreeMap<String, String>>>,
@@ -852,6 +853,7 @@ impl SourceDb {
             crate_output_overrides: self.crate_output_overrides.clone(),
             native_macro_host: self.native_macro_host,
             compilation_dirs: self.compilation_dirs.clone(),
+            packages: self.packages.clone(),
             proc_macros: self.proc_macros.clone(),
             metadata_proc_macros: self.metadata_proc_macros,
             environments: self.environments.clone(),
@@ -885,6 +887,7 @@ impl SourceDb {
             crate_output_overrides: Default::default(),
             native_macro_host: None,
             compilation_dirs: Default::default(),
+            packages: Default::default(),
             proc_macros: Default::default(),
             metadata_proc_macros: false,
             environments: Default::default(),
@@ -922,6 +925,15 @@ impl SourceDb {
         self.compilation_dirs.insert(root, directory);
         Ok(())
     }
+    /// Names the package of the crate at `root`, independently of its sources.
+    pub fn set_crate_package(&mut self, root: FileId, package: String) {
+        self.packages.insert(root, package);
+    }
+
+    pub(crate) fn crate_package(&self, root: FileId) -> Option<String> {
+        self.packages.get(&root).cloned()
+    }
+
     pub(crate) fn crate_directory(&self, root: FileId) -> Option<PathBuf> {
         self.compilation_dirs.get(&root).cloned()
     }

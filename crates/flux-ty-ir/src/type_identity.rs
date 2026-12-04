@@ -95,23 +95,15 @@ fn definition_key_inner(
     let ordinal = match ordinal {
         Some(ordinal) => ordinal,
         None => {
-            let crate_of = |loc: flux_hir::ItemLoc| items.modules[loc.module].krate;
-            let before = |n: usize| match kind {
-                IdKind::Struct => (items.structs.iter().take(n))
-                    .filter(|(_, i)| crate_of(i.loc) == krate)
-                    .count(),
-                IdKind::Trait => (items.traits.iter().take(n))
-                    .filter(|(_, i)| crate_of(i.loc) == krate)
-                    .count(),
-                IdKind::Function => (items.functions.iter().take(n))
-                    .filter(|(_, i)| crate_of(i.loc) == krate)
-                    .count(),
-                IdKind::Const => (items.consts.iter().take(n))
-                    .filter(|(_, i)| crate_of(i.loc) == krate)
-                    .count(),
-                _ => unreachable!("definition_crate accepts these kinds only"),
-            };
-            before(raw as usize)
+            let path = definition_path(items, kind, raw)?;
+            let name = definition_name(items, kind, raw);
+            (0..raw)
+                .filter(|&other| {
+                    definition_name(items, kind, other) == name
+                        && definition_crate(items, kind, other) == Ok(krate)
+                        && definition_path(items, kind, other).as_ref() == Ok(&path)
+                })
+                .count()
         }
     };
     let prefix = crate_identity(items, hashes, krate)?;
@@ -179,8 +171,76 @@ fn crate_identity(
     Ok(e.into_bytes())
 }
 
+fn definition_name(items: &ItemTree, kind: IdKind, raw: u32) -> Option<flux_intern::Symbol> {
+    match kind {
+        IdKind::Struct => Some(items.structs[flux_hir::StructId::from_raw(raw)].name),
+        IdKind::Trait => Some(items.traits[flux_hir::TraitId::from_raw(raw)].name),
+        IdKind::Function => Some(items.functions[flux_hir::FunctionId::from_raw(raw)].name),
+        _ => items.consts[flux_hir::ConstId::from_raw(raw)].name,
+    }
+}
+
+/// The modules, `impl` header and name of a definition. Edits elsewhere in
+/// the crate keep it, so it leaves out positions and item order.
+fn definition_path(items: &ItemTree, kind: IdKind, raw: u32) -> Result<String, &'static str> {
+    let (module, owner, name) = match kind {
+        IdKind::Struct => {
+            let item = &items.structs[flux_hir::StructId::from_raw(raw)];
+            (item.loc.module, None, item.name.to_string())
+        }
+        IdKind::Trait => {
+            let item = &items.traits[flux_hir::TraitId::from_raw(raw)];
+            (item.loc.module, None, item.name.to_string())
+        }
+        IdKind::Function => {
+            let item = &items.functions[flux_hir::FunctionId::from_raw(raw)];
+            (item.loc.module, item.owner, item.name.to_string())
+        }
+        IdKind::Const => {
+            let id = flux_hir::ConstId::from_raw(raw);
+            let item = &items.consts[id];
+            (item.loc.module, item.owner, items.const_name(id))
+        }
+        _ => return Err("unsupported type definition kind"),
+    };
+    let mut path = vec![name];
+    match owner {
+        Some(flux_hir::Owner::Impl(id)) => {
+            let item = &items.impls[id];
+            let mut header = match &item.trait_ref {
+                Some(bound) => format!("impl {} for {}", bound.path, item.self_ty),
+                None => format!("impl {}", item.self_ty),
+            };
+            // `$crate` carries a crate index of this process.
+            while let Some(at) = header.find("$crate") {
+                let rest = header[at + 6..].trim_start_matches(|c: char| c.is_ascii_digit());
+                header = format!("{}crate{rest}", &header[..at]);
+            }
+            path.push(header);
+        }
+        Some(flux_hir::Owner::Trait(id)) => path.push(format!("trait {}", items.traits[id].name)),
+        None => {}
+    }
+    let mut current = Some(module);
+    while let Some(id) = current {
+        let module = &items.modules[id];
+        path.push(match module.block {
+            Some(block) => format!(
+                "{{{}}}",
+                block
+                    .function
+                    .map_or_else(String::new, |f| items.functions[f].name.to_string())
+            ),
+            None => module.name.to_string(),
+        });
+        current = module.parent;
+    }
+    path.reverse();
+    Ok(path.join("::"))
+}
+
 /// The key of definition `raw` of `kind`, whose crate's identity is
-/// `prefix` and whose crate-local ordinal is `ordinal`.
+/// `prefix`. `ordinal` tells apart the crate's definitions with one path.
 fn definition_key_after(
     items: &ItemTree,
     prefix: &[u8],
@@ -190,52 +250,9 @@ fn definition_key_after(
 ) -> Result<Vec<u8>, &'static str> {
     let mut e = Encoder::new();
     e.write(prefix);
-    let (module, name, file, range) = match kind {
-        IdKind::Struct => {
-            let i = &items.structs[flux_hir::StructId::from_raw(raw)];
-            (i.loc.module, i.name.to_string(), i.loc.file, i.def_range)
-        }
-        IdKind::Trait => {
-            let i = &items.traits[flux_hir::TraitId::from_raw(raw)];
-            (i.loc.module, i.name.to_string(), i.loc.file, i.def_range)
-        }
-        IdKind::Function => {
-            let i = &items.functions[flux_hir::FunctionId::from_raw(raw)];
-            // The crate-local ordinal disambiguates impls. Diagnostic paths
-            // can contain `$crate` anchors with process-local crate indices.
-            (i.loc.module, i.name.to_string(), i.loc.file, i.def_range)
-        }
-        IdKind::Const => {
-            let i = &items.consts[flux_hir::ConstId::from_raw(raw)];
-            (
-                i.loc.module,
-                items.const_name(flux_hir::ConstId::from_raw(raw)),
-                i.loc.file,
-                i.def_range,
-            )
-        }
-        _ => return Err("unsupported type definition kind"),
-    };
-    let mut modules = Vec::new();
-    let mut current = Some(module);
-    while let Some(id) = current {
-        let module = &items.modules[id];
-        let span = if module.block.is_some() {
-            Some(span_key(items, module.file, module.def_range)?)
-        } else {
-            None
-        };
-        modules.push((module.name, span));
-        current = module.parent;
-    }
-    modules.reverse();
-    modules
+    definition_path(items, kind, raw)?
         .encode(&mut e)
         .map_err(|_| "invalid definition path")?;
-    name.encode(&mut e).map_err(|_| "invalid definition name")?;
-    span_key(items, file, range)?
-        .encode(&mut e)
-        .map_err(|_| "invalid definition range")?;
     let tag = match kind {
         IdKind::Struct => 0u8,
         IdKind::Trait => 1,
@@ -300,31 +317,30 @@ impl<'a> DefinitionKeys<'a> {
         })
     }
 
-    /// The crate-local ordinal of every definition of `kind`, by raw index.
+    /// How many earlier definitions of its crate share each definition's path,
+    /// by raw index.
     pub fn ordinals(&mut self, kind: IdKind) -> Result<&[u32], &'static str> {
         let items = self.items;
         let slot = &mut self.ordinals[usize::from(Self::slot(kind)?)];
         Ok(slot.get_or_insert_with(|| {
-            let modules: Vec<(u32, flux_hir::ModuleId)> = match kind {
-                IdKind::Struct => (items.structs.iter())
-                    .map(|(id, i)| (id.into_raw(), i.loc.module))
+            let definitions: Vec<u32> = match kind {
+                IdKind::Struct => items.structs.iter().map(|(id, _)| id.into_raw()).collect(),
+                IdKind::Trait => items.traits.iter().map(|(id, _)| id.into_raw()).collect(),
+                IdKind::Function => items
+                    .functions
+                    .iter()
+                    .map(|(id, _)| id.into_raw())
                     .collect(),
-                IdKind::Trait => (items.traits.iter())
-                    .map(|(id, i)| (id.into_raw(), i.loc.module))
-                    .collect(),
-                IdKind::Function => (items.functions.iter())
-                    .map(|(id, i)| (id.into_raw(), i.loc.module))
-                    .collect(),
-                IdKind::Const => (items.consts.iter())
-                    .map(|(id, i)| (id.into_raw(), i.loc.module))
-                    .collect(),
+                IdKind::Const => items.consts.iter().map(|(id, _)| id.into_raw()).collect(),
                 _ => unreachable!("slot accepts these kinds only"),
             };
-            let mut counts = vec![0u32; items.crates.len()];
-            let len = modules.iter().map(|&(raw, _)| raw as usize + 1).max();
-            let mut ordinals = vec![0; len.unwrap_or(0)];
-            for (raw, module) in modules {
-                let count = &mut counts[items.modules[module].krate.0 as usize];
+            let len = definitions.last().map_or(0, |&raw| raw as usize + 1);
+            let mut ordinals = vec![0; len];
+            let mut seen: FxHashMap<(CrateId, String), u32> = FxHashMap::default();
+            for raw in definitions {
+                let krate = definition_crate(items, kind, raw).expect("an existing definition");
+                let path = definition_path(items, kind, raw).expect("slot accepts this kind");
+                let count = seen.entry((krate, path)).or_default();
                 ordinals[raw as usize] = *count;
                 *count += 1;
             }
@@ -341,19 +357,6 @@ impl<'a> DefinitionKeys<'a> {
             _ => Err("unsupported type definition kind"),
         }
     }
-}
-
-fn span_key(
-    items: &ItemTree,
-    file: flux_hir::FileId,
-    range: flux_syntax::TextRange,
-) -> Result<(std::path::PathBuf, flux_syntax::TextRange), &'static str> {
-    let (file, range) = items.source_span(file, range);
-    let source = items
-        .files
-        .get(&file)
-        .ok_or("missing definition source identity")?;
-    Ok((source.path.clone(), range))
 }
 
 /// Encodes a fully normalized type with process-independent references.

@@ -23,6 +23,7 @@ impl Encode for CrateData {
         self.no_main.encode(e)?;
         self.macro_use.encode(e)?;
         self.compilation_dir.encode(e)?;
+        self.package.encode(e)?;
         self.environment.encode(e)?;
         self.cfg.encode(e)?;
         self.loaded_externs
@@ -51,6 +52,7 @@ impl Decode for CrateData {
         let no_main = Decode::decode(d)?;
         let macro_use = Decode::decode(d)?;
         let compilation_dir = Decode::decode(d)?;
+        let package = Decode::decode(d)?;
         let environment = Decode::decode(d)?;
         let cfg = Decode::decode(d)?;
         let loaded = Decode::decode(d)?;
@@ -68,6 +70,7 @@ impl Decode for CrateData {
             macro_use,
             is_core,
             compilation_dir,
+            package,
             environment,
             cfg,
             loaded_externs: LoadedCrates(Mutex::new(loaded)),

@@ -176,7 +176,7 @@ pub struct Compilation<'a> {
 pub struct LoweredCrate {
     pub module: Module,
     pub required_instances: Vec<Instance>,
-    pub(crate) call_hints: crate::slice_last::CallHints,
+    pub call_hints: crate::slice_last::CallHints,
 }
 
 /// Lowers one object using stable crate identities and a fixed Rust convention.
@@ -263,6 +263,34 @@ pub fn lower_with_optimization(
     )
 }
 
+/// Lowers a whole program whose symbols keep their names across source edits.
+///
+/// `identities` names every crate. It must not depend on crate contents.
+///
+/// # Errors
+/// Returns the same diagnostics as [`lower_crate`].
+pub fn lower_program(
+    hir: &Hir,
+    typed: &TypedFile,
+    mir: &FileMir,
+    identities: &[(flux_hir::CrateId, [u8; 32])],
+    optimization: crate::ObjectOptimization,
+    timings: Option<&mut LoweringTimings>,
+) -> Result<LoweredCrate, Vec<Diagnostic>> {
+    lower_inner(
+        hir,
+        typed,
+        mir,
+        None,
+        timings,
+        LoweringPolicy {
+            program: Some(identities),
+            optimization: Some(optimization),
+            ..LoweringPolicy::default()
+        },
+    )
+}
+
 /// Lowers a fast-build program with edit-stable source symbols and the reified Rust ABI.
 ///
 /// Source-owned definitions use query identities; imported and built-in symbols
@@ -322,6 +350,8 @@ enum SymbolIdentity {
 #[derive(Default)]
 struct LoweringPolicy<'a> {
     identity: SymbolIdentity,
+    /// Edit-stable crate identities that name a whole program's symbols.
+    program: Option<&'a [(flux_hir::CrateId, [u8; 32])]>,
     provided_symbols: Option<NativeDefinitions<'a>>,
     inline_small_builtins: bool,
     optimization: Option<crate::ObjectOptimization>,
@@ -422,6 +452,7 @@ fn lower_inner(
 ) -> Result<LoweredCrate, Vec<Diagnostic>> {
     let LoweringPolicy {
         identity,
+        program,
         provided_symbols,
         inline_small_builtins,
         optimization,
@@ -471,7 +502,8 @@ fn lower_inner(
         .then_some(instance)
     };
     let items = &hir.items;
-    let identities = compilation.map_or(&[][..], |c| c.crate_hashes);
+    let stable_names = compilation.is_some() || program.is_some();
+    let identities = program.unwrap_or_else(|| compilation.map_or(&[][..], |c| c.crate_hashes));
     let definitions = std::cell::RefCell::new(DefinitionKeys::new(items, identities));
     let queries = (identity == SymbolIdentity::Query).then(|| {
         QuerySymbols::new(
@@ -484,7 +516,8 @@ fn lower_inner(
         functions: (0..items.functions.len())
             .map(|_| std::cell::OnceCell::new())
             .collect(),
-        separate: compilation.is_some(),
+        separate: stable_names,
+        program: program.is_some(),
         definitions,
         queries,
         query_all_instances: identity == SymbolIdentity::Query
@@ -855,8 +888,8 @@ fn lower_inner(
             path.reverse();
             path.push(c.name.map_or("_", |n| n.as_str()));
             let identity;
-            if compilation.is_some() || id.index() >= items.core.consts as usize {
-                identity = if compilation.is_some() {
+            if stable_names || id.index() >= items.core.consts as usize {
+                identity = if stable_names {
                     if let Some(key) = symbols.queries.as_ref().and_then(|queries| {
                         queries.definition(items, flux_hir::flib::IdKind::Const, id.into_raw())
                     }) {
@@ -1402,6 +1435,8 @@ struct Symbols<'a> {
     items: &'a flux_hir::ItemTree,
     functions: Vec<std::cell::OnceCell<FunctionSymbol>>,
     separate: bool,
+    /// No other object names these symbols, so short keys suffice.
+    program: bool,
     /// The keys of definitions, under the compilation's crate identities.
     definitions: std::cell::RefCell<DefinitionKeys<'a>>,
     queries: Option<QuerySymbols>,
@@ -1822,17 +1857,24 @@ fn instance_symbol_uncached(hir: &Hir, symbols: &Symbols<'_>, instance: Instance
     }
     use std::fmt::Write;
     let mut hash = String::new();
-    for byte in flux_hir::flib::digest(&key) {
+    let digest = flux_hir::flib::digest(&key);
+    let digest = &digest[..if symbols.program { 16 } else { 32 }];
+    for byte in digest {
         write!(&mut hash, "{byte:02x}").expect("writing to a string succeeds");
     }
-    format!("{}65h{hash}E", &base[..base.len() - 1])
+    format!("{}{}h{hash}E", &base[..base.len() - 1], hash.len() + 1)
 }
 
 fn encode_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])) {
     let mut keys = symbols.type_keys.borrow_mut();
     let key = keys.entry(ty).or_insert_with(|| {
-        (symbols.definitions.borrow_mut().stable_key(ty))
-            .expect("code generation uses fully resolved types")
+        let key = (symbols.definitions.borrow_mut().stable_key(ty))
+            .expect("code generation uses fully resolved types");
+        if symbols.program {
+            flux_hir::flib::digest(&key).to_vec()
+        } else {
+            key
+        }
     });
     feed(key);
 }

@@ -103,7 +103,9 @@ impl Cache {
         let hir = Hir::from_checked_items(items);
         let mut sigs = loaded.signatures().clone();
         sigs.type_ids = sigs.type_ids.fork();
-        sigs.type_ids.set_crate_hashes(compilation.crate_hashes);
+        let identities =
+            crate::flib_build::crate_identities(&hir.items, compilation.crate_hashes).ok()?;
+        sigs.type_ids.set_crate_hashes(&identities);
         let typed = flux_ty::TypedFile {
             sigs,
             bodies: Default::default(),

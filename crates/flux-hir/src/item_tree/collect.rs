@@ -384,6 +384,7 @@ impl Collector<'_> {
         self.items.crates.push(CrateData {
             input_trace: crate::inputs::InputTrace::inheriting(self.db.inherited_env()),
             compilation_dir: self.db.crate_directory(root),
+            package: self.db.crate_package(root),
             environment: self.db.crate_env(root),
             macro_use: Vec::new(),
             recursion_limit: RECURSION_LIMIT as usize,

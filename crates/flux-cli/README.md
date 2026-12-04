@@ -243,12 +243,12 @@ Fast binary builds have an opt-in partition experiment:
 FLUX_BACKEND_UNITS=8 FLUX_BACKEND_CACHE=1 flux build --fast-build -j8
 ```
 
-`FLUX_BACKEND_UNITS` accepts 1 through 256 and defaults to 1. It has no effect
-outside fast-build mode. Native graph builds share `-j` with backend workers;
+`FLUX_BACKEND_UNITS` accepts 1 through 256 and defaults to 1 for these builds.
+Native graph builds share `-j` with backend workers;
 the binary starts after its dependency jobs finish. Standalone `fluxc` builds
 use one backend worker. Library artifacts retain their existing object format.
 Partitioning uses the cross-object Rust ABI and can change generated-code
-performance. Full optimization retains its existing whole-program path.
+performance.
 Private read-only data used by one unit stays with that unit, including private
 initializer chains. Editing a literal then replaces its consumer's unit rather
 than moving the literal between symbol-hash buckets. Shared data, mutable data
@@ -265,8 +265,12 @@ This cache still runs HIR, type checking, MIR and monomorphization after an
 actual source change. It does not provide per-body frontend incrementality.
 
 Native linker requests stay in the artifact graph. Binaries with build-script
-linker requests use checked-MIR dependency artifacts and one whole-program
-backend pass, preserving cross-crate optimization. Other builds retain their
+linker requests lower the whole program from checked-MIR dependency artifacts.
+A program of at least 4096 functions then compiles as 64 units in parallel, and
+`<executable>.backend-units` keeps each unit's object for the next build. Units
+copy the small functions they call, so inlining still crosses crates.
+`FLUX_BACKEND_UNITS` sets the number of units for any program size; 1 restores a
+single backend module. Other builds retain their
 separate native dependency objects. Executable freshness re-resolves native
 libraries and checks their contents, search precedence, symlink targets, platform
 runtime and dynamic interfaces. Records are accepted only when the linker
@@ -365,8 +369,7 @@ unaligned `u128` reads and ordered-set queries. The generated source generator
 reported that the AST was up to date; `difftest gen 42` matched the Rust bootstrap.
 Dependency sources were not patched and no fallback to rustc was enabled.
 Native C build tools remain necessary for dependencies such as BLAKE3.
-Native-linked builds cache checked dependency MIR and retain a whole-program
-backend pass.
+Native-linked builds cache checked dependency MIR and lower the whole program.
 
 Native spans support root-context `resolved_at` while retaining source locations.
 Mixed-site contexts and inputs carrying non-root macro_rules hygiene remain

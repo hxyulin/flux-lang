@@ -16,6 +16,7 @@
 mod aarch64_asm;
 mod darwin_names;
 mod error;
+mod partition;
 pub use error::{Error, Stage};
 mod lifecycle;
 mod linux;
@@ -34,10 +35,12 @@ pub use keel_opt::OptimizationTier;
 pub use lower::{
     Compilation, LoweredCrate, LoweringTimings, NativeDefinitions, OutputKind, lower_crate,
     lower_crate_with_requirements, lower_linked_executable, lower_module, lower_native_object,
-    lower_partitioned_crate, lower_with_native_definitions, lower_with_optimization,
+    lower_partitioned_crate, lower_program, lower_with_native_definitions, lower_with_optimization,
     lower_with_requirements_and_timings, lower_with_timings,
 };
 pub use native::{NativeLink, NativeLinkInputs};
+pub use partition::{InlineCopies, Partition};
+pub use slice_last::CallHints;
 pub use units::split_fast_module;
 
 /// Verifies, optimizes and compiles `module` to an object file for
@@ -131,6 +134,19 @@ pub fn compile_lowered_object(
         Some(&lowered.call_hints),
         timings,
     )
+}
+
+/// Compiles one unit of a lowered crate. `hints` come from the whole crate.
+///
+/// # Errors
+/// Returns staged verification, optimization, code generation or assembly errors.
+pub fn compile_unit(
+    module: &mut Module,
+    hints: &CallHints,
+    target: Target,
+    options: ObjectOptions,
+) -> Result<Vec<u8>, Error> {
+    compile_options(module, target, options, Some(hints), None)
 }
 
 fn compile_options(

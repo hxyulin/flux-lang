@@ -67,8 +67,8 @@ its worker thread. Worker stacks reserve 8 MiB for recursive parsing and
 constant evaluation.
 
 Freshness records reuse complete crate artifacts and executables. Native-linked
-binaries cache checked dependency MIR, then lower one whole-program backend
-module; ordinary object builds retain separately compiled dependency objects.
+binaries cache checked dependency MIR, then lower one whole-program module,
+which large programs compile as cached units; ordinary object builds retain separately compiled dependency objects.
 Native records re-resolve archives, search paths, runtime files and SDK interface
 semantics, and verify the bytes actually consumed during linking.
 
@@ -97,8 +97,17 @@ existing symbol contracts. The binary borrows the graph's worker budget after
 its dependencies complete. Unit persistence hashes complete IR, including unused
 indirect signatures, and validates object bytes before reuse. Opaque assembly
 and debug context keep one module and decline this cache. Each unit retains only
-its latest cached object. Full optimization continues to use the existing
-whole-program backend.
+its latest cached object.
+
+A large whole program splits after lowering (`flux-codegen/src/partition.rs`).
+Ordinary functions group by source module, and a generic instance joins its
+callers when they share a unit. Each unit copies the literals, vtables and small
+functions it uses. Calls between units keep keel's `cc(fast)` through hidden
+symbols. A unit's key covers everything it contains, so unchanged units are
+found without building their modules. Symbol names and `TypeId`s come from
+package identities and definition paths, which survive source edits. Two builds
+of one package with the same version, root, edition and `cfg` would share those
+names, so linking both is an error.
 
 Compiled Flux build scripts and macro hosts have separate whole-graph freshness
 records, including generated-wrapper contents and original physical roots.

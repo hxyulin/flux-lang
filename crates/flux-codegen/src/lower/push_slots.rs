@@ -200,7 +200,6 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
     let mut field_helpers = FxHashMap::default();
     let mut range_helpers = FxHashMap::default();
     let mut scalar_helpers = FxHashMap::default();
-    let mut next_helper = 0;
     let mut bodies = Vec::new();
     for (function, plans) in module.functions.iter_mut().zip(plans) {
         for plan in plans {
@@ -214,7 +213,7 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
                     let name = field_helpers
                         .entry((callee.name.clone(), fields.clone(), span))
                         .or_insert_with(|| {
-                            let name = next_name(&names, &mut next_helper);
+                            let name = helper_name(&names, &callee.name, &(&fields, span));
                             bodies.extend(make_helpers(
                                 &name,
                                 callee,
@@ -251,7 +250,7 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
                     let name = range_helpers
                         .entry((callee.name.clone(), written.clone()))
                         .or_insert_with(|| {
-                            let name = next_name(&names, &mut next_helper);
+                            let name = helper_name(&names, &callee.name, &written);
                             bodies.push(make_slot_writer(
                                 &name,
                                 &signature,
@@ -280,7 +279,7 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
                     let name = scalar_helpers
                         .entry(callee.name.clone())
                         .or_insert_with(|| {
-                            let name = next_name(&names, &mut next_helper);
+                            let name = helper_name(&names, &callee.name, &"scalar");
                             let slow_name = format!("{name}_slow");
                             bodies.push(make_original_call(&slow_name, &signature, callee));
                             bodies.push(make_slot_writer(
@@ -307,14 +306,16 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
     module.sync_function_attrs();
 }
 
-fn next_name(names: &FxHashSet<String>, next: &mut usize) -> String {
-    loop {
-        let name = format!("{HELPER_PREFIX}{next}");
-        *next += 2;
-        if !names.contains(&name) && !names.contains(&format!("{name}_slow")) {
-            return name;
-        }
-    }
+/// Names a helper by what it does, so that other helpers do not change the name.
+fn helper_name(names: &FxHashSet<String>, push: &str, writes: &impl std::fmt::Debug) -> String {
+    (0..)
+        .map(|attempt| {
+            let digest = flux_hir::flib::digest(format!("{push} {writes:?} {attempt}").as_bytes());
+            let hash = u128::from_le_bytes(digest[..16].try_into().expect("16 bytes"));
+            format!("{HELPER_PREFIX}{hash:032x}")
+        })
+        .find(|name| !names.contains(name) && !names.contains(&format!("{name}_slow")))
+        .expect("the module has finitely many names")
 }
 
 fn plan_pushes(
@@ -1213,7 +1214,8 @@ entry(v0: ptr, v1: i64, v2: i64):
                 Some(module.functions[0].callee(*func).name.as_str())
             })
             .collect();
-        assert_eq!(names, ["__flux_push_slot_0", "escape", "push"]);
+        assert!(names[0].starts_with(HELPER_PREFIX), "{names:?}");
+        assert_eq!(names[1..], ["escape", "push"]);
         let slow = &module.functions[1];
         assert!(slow.attrs.cold);
         assert!(slow.layout_insts().any(|(_, inst)| {

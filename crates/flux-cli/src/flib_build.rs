@@ -195,7 +195,7 @@ pub(crate) fn compile_native_pipelined(
         crate::builtins::activate_selected()?;
         "dependency artifact load"
     };
-    let units = crate::backend_units::count(options.fast_build && kind == CrateType::Bin)?;
+    let units = backend_units(options, kind, whole_program)?;
     let cache_specializations = cache_specializations(options, kind, libraries)
         && !metadata_only
         && link_dependency_objects
@@ -393,6 +393,9 @@ pub(crate) fn compile_native_pipelined(
     if let Some(directory) = &input.compilation_dir {
         state.db.set_crate_directory(root, directory.clone())?;
     }
+    if let Some(package) = package(input) {
+        state.db.set_crate_package(root, package);
+    }
     if let Some(environment) = &input.environment {
         state.db.set_crate_env(root, environment.clone())?;
         state
@@ -518,7 +521,9 @@ pub(crate) fn compile_native_pipelined(
         .map(|d| (d.krate, d.hash))
         .chain(std::iter::once((own, hash)))
         .collect();
-    loaded.signatures().type_ids.set_crate_hashes(&hashes);
+    // Type identities survive source edits, in this crate and its consumers.
+    let identities = crate_identities(&hir.items, &hashes)?;
+    loaded.signatures().type_ids.set_crate_hashes(&identities);
     let mut imported = if kind == CrateType::Lib
         && defer_functions
         && crate::builtins::active().is_some_and(|suite| suite.use_object(options.optimized()))
@@ -650,19 +655,18 @@ pub(crate) fn compile_native_pipelined(
             (Vec::new(), &[][..])
         };
         // Whole-program lowering retains its ownership and cross-crate inlining.
-        let compilation = (!whole_program || builtin_object || units.get() > 1).then_some(
-            flux_codegen::Compilation {
-                kind: match kind {
-                    CrateType::Lib => flux_codegen::OutputKind::Library(own),
-                    CrateType::Bin => flux_codegen::OutputKind::Executable,
-                },
-                crate_hashes: &hashes,
-                imported: &imported_crates,
-                required_functions: &codegen_roots,
-                required_instances,
-                builtin_object,
+        let partitioned_program = whole_program && !builtin_object && units.get() > 1;
+        let compilation = (!whole_program || builtin_object).then(|| flux_codegen::Compilation {
+            kind: match kind {
+                CrateType::Lib => flux_codegen::OutputKind::Library(own),
+                CrateType::Bin => flux_codegen::OutputKind::Executable,
             },
-        );
+            crate_hashes: &hashes,
+            imported: &imported_crates,
+            required_functions: &codegen_roots,
+            required_instances,
+            builtin_object,
+        });
         if let Some((native_symbols, mut specializations)) = specialization_inputs {
             let result = (|| {
                 let compilation =
@@ -776,38 +780,40 @@ pub(crate) fn compile_native_pipelined(
                 } else {
                     lower(None)
                 }
-            } else if units.get() == 1 && options.timings {
-                timings.time_lowering(|parts| {
-                    flux_codegen::lower_with_optimization(
-                        &hir,
-                        &typed,
-                        &mir,
-                        compilation,
-                        options.object_options().optimization,
-                        Some(parts),
-                    )
+            } else if let Some(compilation) = compilation
+                && units.get() > 1
+            {
+                timings.time("mono + keel lowering", || {
+                    flux_codegen::lower_partitioned_crate(&hir, &typed, &mir, compilation)
                 })
             } else {
-                timings.time("mono + keel lowering", || {
-                    if let Some(compilation) = compilation
-                        && units.get() > 1
-                    {
-                        return flux_codegen::lower_partitioned_crate(
+                let optimization = options.object_options().optimization;
+                let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
+                    if partitioned_program {
+                        flux_codegen::lower_program(
+                            &hir,
+                            &typed,
+                            &mir,
+                            &identities,
+                            optimization,
+                            parts,
+                        )
+                    } else {
+                        flux_codegen::lower_with_optimization(
                             &hir,
                             &typed,
                             &mir,
                             compilation,
-                        );
+                            optimization,
+                            parts,
+                        )
                     }
-                    flux_codegen::lower_with_optimization(
-                        &hir,
-                        &typed,
-                        &mir,
-                        compilation,
-                        options.object_options().optimization,
-                        None,
-                    )
-                })
+                };
+                if options.timings {
+                    timings.time_lowering(|parts| lower(Some(parts)))
+                } else {
+                    timings.time("mono + keel lowering", || lower(None))
+                }
             }
             .map_err(|mut errors| {
                 report_all(&state.db, &mut errors);
@@ -835,7 +841,18 @@ pub(crate) fn compile_native_pipelined(
                 })?;
                 publish(&metadata)?;
             }
-            let object = if units.get() > 1 {
+            let object = if partitioned_program {
+                timings.time("backend units (parallel inclusive)", || {
+                    crate::backend_units::compile_program(
+                        &mut lowered,
+                        units,
+                        target,
+                        output,
+                        options.object_options(),
+                        options.timings,
+                    )
+                })?
+            } else if units.get() > 1 {
                 timings.time("backend units (parallel inclusive)", || {
                     crate::backend_units::compile(
                         lowered.module,
@@ -1400,6 +1417,64 @@ fn experimental_native_mode() -> Option<std::ffi::OsString> {
     std::env::var_os("FLUX_EXPERIMENTAL_NATIVE_LINK")
 }
 
+/// The manifest, name and version of the package that `input` belongs to.
+fn package(input: &SourceInput) -> Option<String> {
+    if let Some((manifest, name, version)) = &input.package_identity {
+        return Some(format!("{}\n{name}\n{version:?}", manifest.display()));
+    }
+    let environment = input.environment.as_ref()?;
+    let variable = |name| environment.get(name);
+    Some(format!(
+        "{}\n{}\n{}",
+        variable("CARGO_MANIFEST_DIR")?,
+        variable("CARGO_PKG_NAME")?,
+        variable("CARGO_PKG_VERSION")?
+    ))
+}
+
+/// Names each crate so that source edits keep the name. Built-in crates
+/// already have such identities, and a crate without a package keeps its
+/// content hash.
+pub(crate) fn crate_identities(
+    items: &flux_hir::ItemTree,
+    hashes: &[(flux_hir::CrateId, [u8; 32])],
+) -> Result<Vec<(flux_hir::CrateId, [u8; 32])>, String> {
+    let mut seen = std::collections::HashSet::new();
+    hashes
+        .iter()
+        .map(|&(krate, hash)| {
+            let data = &items.crates[krate.0 as usize];
+            let Some(package) = &data.package else {
+                return Ok((krate, hash));
+            };
+            let root = &items.modules[data.root];
+            let path = &items
+                .files
+                .get(&root.file)
+                .ok_or("missing crate root source identity")?
+                .path;
+            let mut e = Encoder::new();
+            "flux-crate-identity-v1"
+                .encode(&mut e)
+                .and_then(|()| package.encode(&mut e))
+                .and_then(|()| path.encode(&mut e))
+                .and_then(|()| data.name.encode(&mut e))
+                .and_then(|()| data.edition.encode(&mut e))
+                .and_then(|()| data.cfg.as_deref().encode(&mut e))
+                .map_err(|e| e.to_string())?;
+            let identity = crate::flib::digest(&e.into_bytes());
+            // Their types would have the same `TypeId`s.
+            if !seen.insert(identity) {
+                return Err(format!(
+                    "cannot link two builds of package crate `{}`",
+                    data.name
+                ));
+            }
+            Ok((krate, identity))
+        })
+        .collect()
+}
+
 fn native_cutoff_enabled() -> bool {
     experimental_native_mode().is_none_or(|mode| mode != "separate")
 }
@@ -1407,6 +1482,18 @@ fn native_cutoff_enabled() -> bool {
 pub(crate) fn whole_program_native(native: &flux_codegen::NativeLink) -> bool {
     *native != Default::default()
         && !experimental_native_mode().is_some_and(|mode| mode == "separate" || mode == "cutoff")
+}
+
+fn backend_units(
+    options: BuildOptions,
+    kind: CrateType,
+    whole_program: bool,
+) -> Result<std::num::NonZeroUsize, String> {
+    if whole_program {
+        crate::backend_units::program_count()
+    } else {
+        crate::backend_units::count(kind == CrateType::Bin && options.fast_build)
+    }
 }
 
 fn native_function_symbols(
@@ -1495,7 +1582,7 @@ fn configuration(
     encode(options.fast_build.encode(&mut e))?;
     encode(options.optimize_build_script.encode(&mut e))?;
     encode(
-        crate::backend_units::count(options.fast_build && kind == CrateType::Bin)?
+        backend_units(options, kind, whole_program)?
             .get()
             .encode(&mut e),
     )?;

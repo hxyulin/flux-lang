@@ -269,6 +269,9 @@ pub struct CrateData {
     pub(crate) input_trace: crate::inputs::InputTrace,
     /// Compiler process cwd, distinct from CARGO_MANIFEST_DIR.
     pub compilation_dir: Option<PathBuf>,
+    /// The manifest, name and version of the package it belongs to. Source
+    /// edits keep it.
+    pub package: Option<String>,
     /// Isolated compilation inputs; None retains standalone process lookup.
     pub environment: Option<Arc<std::collections::BTreeMap<String, String>>>,
     /// Exported macros imported with this crate's `#[macro_use] extern crate`.

@@ -1,4 +1,4 @@
-//! Experimental fast-build partitioning under the native graph's worker budget.
+//! Compiles one binary as several cached units under the native graph's worker budget.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -6,21 +6,32 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-/// The experiment is explicit and participates in executable freshness.
+const VARIABLE: &str = "FLUX_BACKEND_UNITS";
+const PROGRAM_UNITS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+/// Smaller programs compile quickly as one module, which optimizes best.
+const MIN_PROGRAM_FUNCTIONS: usize = 4096;
+/// The units of a fast build, which are opt-in. The number participates in
+/// executable freshness.
 pub(crate) fn count(enabled: bool) -> Result<NonZeroUsize, String> {
-    let count = if enabled {
-        match std::env::var_os("FLUX_BACKEND_UNITS") {
-            None => 1,
-            Some(value) => value
+    let requested = if enabled { requested()? } else { None };
+    Ok(requested.unwrap_or(NonZeroUsize::MIN))
+}
+
+/// The units of a whole program, used once it is large enough.
+pub(crate) fn program_count() -> Result<NonZeroUsize, String> {
+    Ok(requested()?.unwrap_or(PROGRAM_UNITS))
+}
+
+fn requested() -> Result<Option<NonZeroUsize>, String> {
+    std::env::var_os(VARIABLE)
+        .map(|value| {
+            value
                 .to_str()
-                .and_then(|value| value.parse::<usize>().ok())
-                .filter(|&count| (1..=256).contains(&count))
-                .ok_or("FLUX_BACKEND_UNITS must be between 1 and 256")?,
-        }
-    } else {
-        1
-    };
-    Ok(NonZeroUsize::new(count).expect("unit count is positive"))
+                .and_then(|value| value.parse().ok())
+                .filter(|&count: &NonZeroUsize| count.get() <= 256)
+                .ok_or_else(|| format!("{VARIABLE} must be between 1 and 256"))
+        })
+        .transpose()
 }
 
 pub(crate) fn compile(
@@ -125,6 +136,104 @@ pub(crate) fn compile(
         .collect()
 }
 
+/// Compiles a whole program as `count` units, and reuses the objects of units
+/// that did not change since the last build of `output`.
+pub(crate) fn compile_program(
+    lowered: &mut flux_codegen::LoweredCrate,
+    count: NonZeroUsize,
+    target: flux_codegen::Target,
+    output: &Path,
+    options: flux_codegen::ObjectOptions,
+    timings: bool,
+) -> Result<Vec<Vec<u8>>, String> {
+    // Copies let units inline what a single module would. Faster builds inline
+    // too little to repay their size.
+    let full = matches!(
+        options.optimization,
+        flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::Full)
+    );
+    let copies = flux_codegen::InlineCopies {
+        instructions: if full { 32 } else { 0 },
+        depth: 8,
+    };
+    let start = std::time::Instant::now();
+    let split = lowered.module.functions.len() >= MIN_PROGRAM_FUNCTIONS || requested()?.is_some();
+    let Some(program) = split
+        .then(|| flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies))
+        .flatten()
+    else {
+        return flux_codegen::compile_lowered_object(lowered, target, options, None)
+            .map(|object| vec![object])
+            .map_err(|e| e.to_string());
+    };
+    let directory = output.with_extension("backend-units");
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let compiler = crate::flib::compiler_identity()?;
+    let entries: Vec<Entry> = (0..program.len())
+        .map(|unit| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"flux-program-unit-v1");
+            hash.update(&compiler);
+            hash.update(target.triple().as_bytes());
+            hash.update(format!("{options:?}").as_bytes());
+            hash.update(&program.key(unit));
+            Entry::at(&directory, unit, *hash.finalize().as_bytes())
+        })
+        .collect();
+    let planned = start.elapsed();
+    let mut objects: Vec<Option<Vec<u8>>> = entries.iter().map(Entry::read).collect();
+    let missing: Vec<usize> = (0..objects.len())
+        .filter(|&unit| objects[unit].is_none())
+        .collect();
+    let workers = crate::backend_workers::limit().get();
+    let jobs = workers.min(missing.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(missing.len()));
+    std::thread::scope(|scope| -> Result<(), String> {
+        for _ in 0..jobs {
+            let work = || {
+                while let Some(&unit) =
+                    missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let result = crate::backend_workers::with_limit(workers / jobs, || {
+                        let mut module = program.module(unit);
+                        flux_codegen::compile_unit(
+                            &mut module,
+                            &lowered.call_hints,
+                            target,
+                            options,
+                        )
+                    });
+                    if let Ok(object) = &result {
+                        entries[unit].record(object);
+                    }
+                    results
+                        .lock()
+                        .expect("backend results lock poisoned")
+                        .push((unit, result));
+                }
+            };
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, work)
+                .map_err(|e| format!("cannot start backend worker: {e}"))?;
+        }
+        Ok(())
+    })?;
+    for (unit, result) in results.into_inner().expect("backend results lock poisoned") {
+        objects[unit] = Some(result.map_err(|e| e.to_string())?);
+    }
+    if timings || missing.len() < objects.len() {
+        eprintln!(
+            "backend units reused: {}/{}, planned in {planned:.2?}, total {:.2?}",
+            objects.len() - missing.len(),
+            objects.len(),
+            start.elapsed()
+        );
+    }
+    Ok(objects.into_iter().flatten().collect())
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     key: [u8; 32],
@@ -174,10 +283,14 @@ impl Entry {
                 writeln!(&mut hash, "{signature:?}").expect("hash text writes cannot fail");
             }
         }
+        Self::at(directory, index, *hash.0.finalize().as_bytes())
+    }
+
+    fn at(directory: &Path, index: usize, key: [u8; 32]) -> Self {
         Self {
             metadata: directory.join(format!("unit-{index}.json")),
             object: directory.join(format!("unit-{index}.o")),
-            key: *hash.0.finalize().as_bytes(),
+            key,
         }
     }
 
