@@ -343,9 +343,7 @@ fn compile_object_inner(
         } else {
             Default::default()
         };
-        let clean_imports =
-            optimized_darwin && call_hints.is_some_and(|hints| hints.native_imports);
-        profile::optimize(module, tier, clean_imports)?;
+        profile::optimize(module, tier, target, optimized_darwin)?;
         if optimized_darwin {
             profile::share_terminal_returns(module)?;
             if let Some(hints) = call_hints {

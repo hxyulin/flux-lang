@@ -1271,7 +1271,6 @@ fn lower_inner(
     }
     module.functions.append(&mut ctx.generated_functions);
     if !inline_copies.is_empty() {
-        ctx.call_hints.native_imports = provided_symbols.is_some();
         redirect_small_import_calls(&mut module, inline_copies);
     }
     unwind::declare_personality(&mut module);

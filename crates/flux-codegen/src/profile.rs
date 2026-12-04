@@ -3,8 +3,11 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use keel_ir::{InstData, Module};
-use keel_opt::{OptError, OptimizationReport, OptimizationTier, Pass, Pipeline};
+use keel_ir::{InstData, Module, Target};
+use keel_opt::{
+    OptError, OptimizationContext, OptimizationReport, OptimizationTier, Pass, Pipeline,
+    VectorTarget,
+};
 
 use crate::{Error, Stage, workers};
 
@@ -47,54 +50,92 @@ pub(crate) fn share_terminal_returns(module: &mut Module) -> Result<(), Error> {
     private_returns::run(module, &seeds).map_err(Error::optimize)
 }
 
+/// Once per module, before any inlining.
+const PROLOGUE: [&str; 6] = [
+    "specialize-zero-flags",
+    "private-aggregate-cleanup",
+    "known-bits",
+    "const-fold",
+    "devirtualize-const-table",
+    "loop-matmul",
+];
+
+/// Inlines one layer of calls and simplifies the result. Iterator chains are
+/// many small functions deep, and their state lives in stack slots until
+/// "stack-promote-large" moves it to registers; only then do the next calls
+/// look cheap enough to inline.
+const INLINE_ROUND: [&str; 20] = [
+    "inline-cheap-reserve",
+    "compact-unused-functions",
+    "simplify-cfg",
+    "canonicalize",
+    "instcombine",
+    "call-contracts",
+    "thread-jumps",
+    "simplify-cfg",
+    "gvn",
+    "small-memory",
+    "constant-data",
+    "stack-forward",
+    "stack-notrap",
+    "load-reuse",
+    "stack-promote-large",
+    "phi-simplify",
+    "canonicalize",
+    "instcombine",
+    "simplify-cfg",
+    "dce",
+];
+
+/// Vectorizes the loops that the rounds before it have laid bare.
+const VECTORIZE: [&str; 10] = [
+    "gvn",
+    "branch-facts",
+    "simplify-cfg",
+    "dce",
+    "gcm",
+    "adjacent-abs",
+    "counter-first",
+    "fast-loop-dot",
+    "loop-vectorize",
+    "loop-reduce",
+];
+
+/// The end of keel's full pipeline, from its first pass after the inlining
+/// rounds.
+const KEEL_EPILOGUE: &str = "stack-promote-large";
+
+/// Runs after every pass that can still change a loop's shape, because
+/// rotation only accepts a simplified loop.
+const LATE_LOOPS: [&str; 10] = [
+    "dce",
+    "counter-first",
+    "loop-vectorize",
+    "loop-reduce",
+    "loop-reduce-multi",
+    "loop-unroll",
+    "loop-rotate",
+    "phi-simplify",
+    "gcm",
+    "dce",
+];
+
 pub(crate) fn optimize(
     module: &mut Module,
     tier: OptimizationTier,
-    clean_imports: bool,
+    target: Target,
+    native_darwin: bool,
 ) -> Result<(), Error> {
-    if tier == OptimizationTier::Full {
+    let context = context(target);
+    let full = tier == OptimizationTier::Full;
+    if full {
         mark_faults_undefined(module);
-    }
-    let mut schedule = passes(tier);
-    if clean_imports {
-        // Inlined dependency methods expose initialization and mutation of
-        // caller-owned stack temporaries. Clean those up before and after
-        // inlining newly cheap callees.
-        let promote = [
-            "stack-forward",
-            "load-reuse",
-            "stack-promote-large",
-            "phi-simplify",
-            "canonicalize",
-            "instcombine",
-            "simplify-cfg",
-            "dce",
-        ];
-        schedule.extend(promote);
-        for _ in 0..2 {
-            schedule.extend([
-                "inline-cheap-reserve",
-                "private-aggregate-cleanup",
-                "small-memory",
-            ]);
-            schedule.extend(promote);
-        }
-    }
-    if clean_imports {
-        schedule.extend([
-            "if-convert",
-            "simplify-cfg",
-            "instcombine",
-            "branch-facts",
-            "phi-simplify",
-            "simplify-cfg",
-            "dce",
-        ]);
+        suggest_inlining(module);
     }
     let directory = std::env::var_os("FLUX_KEEL_PROFILE");
     let directory = directory.as_deref().map(Path::new);
-    optimize_pipeline(module, &schedule, directory)?;
-    if clean_imports && local_indirect::run(module) {
+    optimize_pipeline(module, &passes(tier), context, directory)?;
+    if native_darwin && local_indirect::run(module) {
         optimize_pipeline(
             module,
             &[
@@ -112,13 +153,33 @@ pub(crate) fn optimize(
                 "dce",
                 "compact-unused-functions",
             ],
+            context,
             directory,
         )?;
     }
-    if clean_imports && widened_products::run(module) {
-        optimize_pipeline(module, &["dce", "instcombine", "gvn", "dce"], directory)?;
+    if native_darwin && widened_products::run(module) {
+        optimize_pipeline(
+            module,
+            &["dce", "instcombine", "gvn", "dce"],
+            context,
+            directory,
+        )?;
+    }
+    if full {
+        optimize_pipeline(module, &LATE_LOOPS, context, directory)?;
     }
     Ok(())
+}
+
+/// What keel may assume of the target. Without it, keel leaves out the passes
+/// that need to know the pointer layout or the vector instructions.
+fn context(target: Target) -> OptimizationContext {
+    match target {
+        Target::Aarch64AppleDarwin | Target::Aarch64LinuxGnu => VectorTarget::Aarch64Neon,
+        Target::X86_64LinuxGnu => VectorTarget::X86Sse2,
+        Target::Wasm32UnknownUnknown => VectorTarget::Portable,
+    }
+    .into()
 }
 
 /// Says that no program relies on an ordinary access faulting. In Rust, such
@@ -136,6 +197,16 @@ fn mark_faults_undefined(module: &mut Module) {
     }
 }
 
+/// Doubles the size of function that keel considers inlining. Its limit of eight
+/// blocks suits C; a Rust iterator's `next` is often past it, because of checks
+/// that disappear once it is inlined.
+fn suggest_inlining(module: &mut Module) {
+    for function in &mut module.functions {
+        let attrs = &mut function.attrs;
+        attrs.inlinehint |= !(attrs.noinline || attrs.cold || attrs.noreturn);
+    }
+}
+
 /// How many instructions inlining may copy. keel's default, half of the
 /// module, runs out in Rust code: most of a module is small generic functions
 /// that disappear once inlined and cleaned up.
@@ -150,12 +221,14 @@ fn inline_allowance(module: &Module) -> usize {
 fn optimize_pipeline(
     module: &mut Module,
     schedule: &[&str],
+    context: OptimizationContext,
     directory: Option<&Path>,
 ) -> Result<(), Error> {
     if let Some(directory) = directory {
-        return record(module, schedule, directory);
+        return record(module, schedule, context, directory);
     }
     pipeline(schedule)?
+        .context(context)
         .inline_allowance(inline_allowance(module))
         .workers(workers::limit())
         .run(module)
@@ -163,46 +236,34 @@ fn optimize_pipeline(
 }
 
 fn passes(tier: OptimizationTier) -> Vec<&'static str> {
-    let standard = tier.pipeline();
-    if keel_opt::find_pass("compact-unused-functions").is_none() {
-        return standard.to_vec();
+    let standard = tier.pipeline().iter().map(|&pass| match pass {
+        "unused-functions" => "compact-unused-functions",
+        pass => pass,
+    });
+    if tier != OptimizationTier::Full {
+        return standard.collect();
     }
-    let mut passes = Vec::with_capacity(standard.len() + 3);
-    for &pass in standard {
-        // Promotion skips functions that still have unreachable blocks.
-        if tier == OptimizationTier::Full && pass == "stack-promote-large" {
-            passes.push("simplify-cfg");
-        }
-        passes.push(if pass == "unused-functions" {
-            "compact-unused-functions"
-        } else {
-            pass
-        });
-        if tier == OptimizationTier::Full && pass == "inline-cheap-reserve" {
-            passes.push("compact-unused-functions");
-        }
-        // Inlining has exposed these jumps; the next simplify-cfg removes
-        // the blocks they skip.
-        if tier == OptimizationTier::Full && pass == "call-contracts" {
-            passes.push("thread-jumps");
-        }
-        // Iterators leave memory here, after keel's last vectorizer run.
-        if tier == OptimizationTier::Full && pass == "stack-promote-large" {
-            passes.extend([
-                "phi-simplify",
-                "gvn",
-                "branch-facts",
-                "simplify-cfg",
-                "dce",
-                "counter-first",
-                "loop-vectorize",
-            ]);
-        }
+    let epilogue = tier
+        .pipeline()
+        .iter()
+        .rposition(|&pass| pass == KEEL_EPILOGUE);
+    let mut passes = PROLOGUE.to_vec();
+    for _ in 0..2 {
+        passes.extend(INLINE_ROUND);
+        passes.extend(INLINE_ROUND);
+        passes.extend(VECTORIZE);
     }
+    passes.extend(["load-reuse", "simplify-cfg"]);
+    passes.extend(standard.skip(epilogue.expect("keel's full pipeline promotes stack slots")));
     passes
 }
 
-fn record(module: &mut Module, schedule: &[&str], directory: &Path) -> Result<(), Error> {
+fn record(
+    module: &mut Module,
+    schedule: &[&str],
+    context: OptimizationContext,
+    directory: &Path,
+) -> Result<(), Error> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let io = |error| Error::io(Stage::Write, "cannot write keel optimizer profile", error);
     std::fs::create_dir_all(directory).map_err(io)?;
@@ -217,6 +278,7 @@ fn record(module: &mut Module, schedule: &[&str], directory: &Path) -> Result<()
     input.flush().map_err(io)?;
     let mut report = OptimizationReport::default();
     let result = pipeline(schedule)?
+        .context(context)
         .inline_allowance(inline_allowance(module))
         .report(&mut report)
         .run(module);
@@ -269,7 +331,13 @@ mod tests {
             .unwrap();
         let directory =
             std::env::temp_dir().join(format!("flux-keel-profile-{}", std::process::id()));
-        record(&mut module, &passes(OptimizationTier::Full), &directory).unwrap();
+        record(
+            &mut module,
+            &passes(OptimizationTier::Full),
+            context(Target::Aarch64AppleDarwin),
+            &directory,
+        )
+        .unwrap();
         assert_eq!(module.to_string(), expected.to_string());
         let files: Vec<_> = std::fs::read_dir(&directory)
             .unwrap()
