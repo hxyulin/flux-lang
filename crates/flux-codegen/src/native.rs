@@ -42,7 +42,7 @@ impl NativeLinkInputs {
 
     pub(crate) fn contents(&mut self, bytes: &[u8]) {
         self.context
-            .extend_from_slice(&flux_hir::flib::digest(bytes));
+            .extend_from_slice(&crate::digest::digest(bytes));
     }
 
     pub(crate) fn dylib(&mut self, dylib: &keel_link::Dylib) {

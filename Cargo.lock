@@ -284,6 +284,7 @@ dependencies = [
  "keel-link",
  "keel-opt",
  "rustc-hash",
+ "sha2",
  "smallvec",
 ]
 

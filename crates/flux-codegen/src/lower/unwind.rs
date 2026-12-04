@@ -1,5 +1,5 @@
 //! Exceptional call edges and typed forwarding for Keel's direct-only invoke.
-use super::{Ctx, Lower, Values, aligned};
+use super::{Ctx, Lower, Values, aligned, content_symbol};
 use flux_mir::{Body, TerminatorKind, UnwindAction};
 use keel_frontend::FunctionBuilder;
 use keel_ir::{
@@ -97,7 +97,7 @@ impl Ctx<'_> {
             !original.variadic,
             "variadic indirect invoke needs a concrete call signature"
         );
-        let name = format!("__flux_unwind_indirect_{}", self.indirect_thunks.len());
+        let name = content_symbol("unwind_indirect", format!("{original:?}").as_bytes());
         let mut function = Function::new(&name, signature.clone());
         function.local = true;
         // Inlining an indirect call into an invoke would need indirect-invoke

@@ -12,7 +12,7 @@ use keel_ir::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Ctx, instance_symbol, keel_type, popped_payload::field};
+use super::{Ctx, instance_symbol, keel_type, popped_payload::field, sync_function_attrs};
 
 const MIN_ELEMENT_BYTES: u64 = 128;
 // Smaller savings rarely justify an additional helper and capacity check.
@@ -303,14 +303,14 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
         }
     }
     module.functions.extend(bodies);
-    module.sync_function_attrs();
+    sync_function_attrs(module);
 }
 
 /// Names a helper by what it does, so that other helpers do not change the name.
 fn helper_name(names: &FxHashSet<String>, push: &str, writes: &impl std::fmt::Debug) -> String {
     (0..)
         .map(|attempt| {
-            let digest = flux_hir::flib::digest(format!("{push} {writes:?} {attempt}").as_bytes());
+            let digest = crate::digest::digest(format!("{push} {writes:?} {attempt}").as_bytes());
             let hash = u128::from_le_bytes(digest[..16].try_into().expect("16 bytes"));
             format!("{HELPER_PREFIX}{hash:032x}")
         })

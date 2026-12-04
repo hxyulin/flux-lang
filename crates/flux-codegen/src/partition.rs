@@ -160,7 +160,7 @@ impl<'a> Partition<'a> {
         }
         let hashes = parallel(symbols, |symbol| match symbol.checked_sub(functions) {
             None => hash_function(&module.functions[symbol], hints),
-            Some(data) => flux_hir::flib::digest(module.data[data].to_string().as_bytes()),
+            Some(data) => crate::digest::digest(module.data[data].to_string().as_bytes()),
         });
         let declarations = module
             .decls
@@ -170,7 +170,7 @@ impl<'a> Partition<'a> {
         Some(Self {
             module,
             hashes,
-            declarations: flux_hir::flib::digest(declarations.as_bytes()),
+            declarations: crate::digest::digest(declarations.as_bytes()),
             units,
             exported,
         })
@@ -213,7 +213,7 @@ impl<'a> Partition<'a> {
             key.extend_from_slice(text.as_bytes());
             key.push(0);
         }
-        flux_hir::flib::digest(&key)
+        crate::digest::digest(&key)
     }
 
     /// Builds `unit` as a module of its own.
@@ -357,7 +357,7 @@ fn source_group(symbol: &str) -> Option<&str> {
 }
 
 fn spread(name: &str, count: NonZeroUsize) -> usize {
-    let hash = flux_hir::flib::digest(name.as_bytes());
+    let hash = crate::digest::digest(name.as_bytes());
     let hash = u64::from_le_bytes(hash[..8].try_into().expect("eight bytes"));
     (hash % count.get() as u64) as usize
 }
@@ -435,11 +435,11 @@ fn hash_function(function: &Function, hints: &CallHints) -> [u8; 32] {
             writeln!(text, "unwrap {}", callee.name).expect("writing to a string succeeds");
         }
     }
-    flux_hir::flib::digest(text.as_bytes())
+    crate::digest::digest(text.as_bytes())
 }
 
 /// Maps `0..count` in order on the current compile job's workers.
-fn parallel<T: Send>(count: usize, map: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn parallel<T: Send>(count: usize, map: impl Fn(usize) -> T + Sync) -> Vec<T> {
     const CHUNK: usize = 256;
     let chunk = CHUNK.min(count.div_ceil(64)).max(1);
     let next = AtomicUsize::new(0);

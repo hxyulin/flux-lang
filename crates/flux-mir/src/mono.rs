@@ -13,6 +13,7 @@
 //! a `Drop` impl, the outer before the inner and fields in order, and
 //! for an enum, of the variant it holds.
 
+mod ahead;
 mod unwind;
 
 use std::borrow::Cow;
@@ -270,7 +271,7 @@ fn neon_lane_transfer_bounds(name: &str) -> Option<(u128, Option<u128>)> {
 /// they are found from `main`: other functions nothing calls are not
 /// built, nor are the instances only they need.
 pub fn collect(hir: &Hir, sigs: &Signatures, mir: &FileMir) -> Result<Vec<Instance>, Diagnostic> {
-    collect_all(hir, sigs, mir).map(|c| c.instances)
+    collect_all(hir, sigs, mir, 1).map(|c| c.instances)
 }
 
 /// The instances a program needs, and those of them whose address it
@@ -283,9 +284,14 @@ pub struct Collected {
     pub const_values: FxHashMap<flux_ty::ConstInstance, crate::eval::Value>,
 }
 
-/// [`collect`], with the instances whose address is taken.
-pub fn collect_all(hir: &Hir, sigs: &Signatures, mir: &FileMir) -> Result<Collected, Diagnostic> {
-    collect_roots(hir, sigs, mir, None, &[], StaticRoots::All, None)
+/// [`collect`] on `workers` threads, with the instances whose address is taken.
+pub fn collect_all(
+    hir: &Hir,
+    sigs: &Signatures,
+    mir: &FileMir,
+    workers: usize,
+) -> Result<Collected, Diagnostic> {
+    collect_roots(hir, sigs, mir, None, &[], StaticRoots::All, None, workers)
 }
 
 /// Collects executable roots and additional concrete instances in one traversal.
@@ -304,6 +310,7 @@ pub fn collect_all_with_roots(
         additional_roots,
         StaticRoots::All,
         None,
+        1,
     )
 }
 
@@ -314,7 +321,7 @@ pub fn collect_from_roots(
     mir: &FileMir,
     roots: &[Instance],
 ) -> Result<Collected, Diagnostic> {
-    collect_roots(hir, sigs, mir, Some(roots), &[], StaticRoots::All, None)
+    collect_roots(hir, sigs, mir, Some(roots), &[], StaticRoots::All, None, 1)
 }
 
 /// Collects explicit roots and only the selected crates' static initializers.
@@ -334,6 +341,7 @@ pub fn collect_from_roots_in_crates(
         &[],
         StaticRoots::Crates(static_crates),
         None,
+        1,
     )
 }
 
@@ -353,6 +361,7 @@ pub fn collect_all_with_roots_and_statics(
         additional_roots,
         StaticRoots::Items(statics),
         None,
+        1,
     )
 }
 
@@ -372,6 +381,7 @@ pub fn collect_from_roots_and_statics(
         &[],
         StaticRoots::Items(statics),
         None,
+        1,
     )
 }
 
@@ -393,6 +403,7 @@ pub fn collect_linked_executable(
         additional_roots,
         StaticRoots::Items(statics),
         native_leaf,
+        1,
     )
 }
 
@@ -413,6 +424,7 @@ pub fn collect_linked_roots(
         &[],
         StaticRoots::Items(&[]),
         native_leaf,
+        1,
     )
 }
 
@@ -444,149 +456,93 @@ fn local_range(body: &Body, local: crate::Local) -> Option<flux_syntax::TextRang
     })
 }
 
-fn collect_roots(
-    hir: &Hir,
-    sigs: &Signatures,
-    mir: &FileMir,
-    roots: Option<&[Instance]>,
-    additional_roots: &[Instance],
-    statics: StaticRoots<'_>,
-    native_leaf: Option<&dyn Fn(Instance) -> bool>,
-) -> Result<Collected, Diagnostic> {
-    let mut reified = FxHashSet::default();
-    let mut instances = Vec::new();
-    let mut chains: FxHashMap<Instance, Chain> = FxHashMap::default();
-    let items = &hir.items;
-    let root = items.module_of(items.main_crate());
-    let main = mir.bodies.iter().map(|(id, _)| id).find(|&id| {
-        let f = &items.functions[id];
-        !items.uses_native_entry(items.main_crate())
-            && f.name.as_str() == items.entry_function_name(items.main_crate())
-            && f.loc.module == root
-            && f.owner.is_none()
-    });
-    if let Some(roots) = roots {
-        for &instance in roots {
-            if chains.insert(instance, Chain::ROOT).is_none() {
-                instances.push(instance);
-            }
+/// What one instance uses, in order.
+struct Uses {
+    file: flux_hir::FileId,
+    found: Vec<Use>,
+    /// Why the search stopped early, after everything in `found`.
+    error: Option<Diagnostic>,
+}
+
+enum Use {
+    /// Its address is taken.
+    Reified(Instance),
+    /// It needs code, for the operation in the range.
+    Reached(Instance, flux_syntax::TextRange),
+}
+
+impl Uses {
+    fn reified(&mut self, instance: Instance) {
+        self.found.push(Use::Reified(instance));
+    }
+
+    fn reach(&mut self, instance: Instance, range: flux_syntax::TextRange) {
+        self.found.push(Use::Reached(instance, range));
+    }
+}
+
+/// Finds what instances use. The answers depend only on the program; the
+/// fields that change are caches.
+struct Scan<'a> {
+    hir: &'a Hir,
+    sigs: &'a Signatures,
+    mir: &'a FileMir,
+    /// The functions in each static's value, including none.
+    static_functions: FxHashMap<flux_hir::ConstId, Vec<Instance>>,
+    object_layouts: crate::layout::Layouts<'a>,
+    /// The types known not to be too big.
+    measured: FxHashSet<Ty>,
+    evaluator: crate::eval::Evaluator<'a>,
+    const_values: FxHashMap<flux_ty::ConstInstance, crate::eval::Value>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(
+        hir: &'a Hir,
+        sigs: &'a Signatures,
+        mir: &'a FileMir,
+        names: &'a dyn Fn(flux_hir::ConstId) -> String,
+    ) -> Self {
+        Scan {
+            hir,
+            sigs,
+            mir,
+            static_functions: FxHashMap::default(),
+            object_layouts: crate::layout::Layouts::new(&hir.items, sigs, &mir.discriminants),
+            measured: FxHashSet::default(),
+            evaluator: crate::eval::Evaluator::new(
+                &hir.items,
+                sigs,
+                &mir.bodies,
+                &mir.consts,
+                names,
+            )
+            .with_file_mir(mir),
+            const_values: FxHashMap::default(),
         }
-    } else if let Some(function) = main {
-        let instance = Instance {
-            function,
-            args: &[],
+    }
+
+    fn uses(&mut self, caller: Instance) -> Uses {
+        let mut uses = Uses {
+            file: self.hir.items.functions[caller.function].loc.file,
+            found: Vec::new(),
+            error: None,
         };
-        chains.insert(instance, Chain::ROOT);
-        instances.push(instance);
-        let ret = flux_solve::traits::reveal(sigs, sigs[function].ret);
-        if ret != Ty::UNIT
-            && ret != Ty::NEVER
-            && let Some(runner) = flux_ty::entry::main_runner(items, sigs)
-        {
-            reified.insert(instance);
-            let instance = Instance {
-                function: runner,
-                args: Ty::list(&[ret]),
-            };
-            chains.insert(instance, Chain::ROOT);
-            instances.push(instance);
-        }
-        // Runtime hooks invoked around the user main function.
-        for hook in ["args_init", "flush_stdout"] {
-            if let Some(&function) = items.lang_fns.get(&Symbol::intern(hook))
-                && mir.has_function_body(function)
-            {
-                let instance = Instance {
-                    function,
-                    args: &[],
-                };
-                chains.insert(instance, Chain::ROOT);
-                instances.push(instance);
-            }
-        }
+        uses.error = self.find(caller, &mut uses).err();
+        uses
     }
-    if roots.is_none() {
-        for (function, data) in items.functions.iter() {
-            if !data.is_extern && data.link_name.is_some() && mir.has_function_body(function) {
-                let instance = Instance {
-                    function,
-                    args: &[],
-                };
-                if chains.insert(instance, Chain::ROOT).is_none() {
-                    instances.push(instance);
-                }
-            }
-        }
-    }
-    for &instance in additional_roots {
-        if chains.insert(instance, Chain::ROOT).is_none() {
-            instances.push(instance);
-        }
-    }
-    // Static values and their vtables are fixed for this collection. Cache the
-    // complete traversal result, including empty answers, but still process
-    // reification and chains separately for every use below.
-    let mut static_functions: FxHashMap<flux_hir::ConstId, Vec<Instance>> = FxHashMap::default();
-    let object_layouts = crate::layout::Layouts::new(items, sigs, &mir.discriminants);
-    let mut measured = FxHashSet::default();
-    // All statics are emitted, but an ordinary constant becomes a root only
-    // when reachable code uses it. Otherwise an unused pointer could trigger
-    // unbounded monomorphization of a function that is never called.
-    for (id, value) in mir.const_values.items.iter() {
-        let item = &items.consts[id];
-        let selected = match statics {
-            StaticRoots::All => true,
-            StaticRoots::Crates(crates) => crates.contains(&items.modules[item.loc.module].krate),
-            StaticRoots::Items(statics) => statics.contains(&id),
-        };
-        if item.is_static.is_none() || !selected {
-            continue;
-        }
-        let mut found = Vec::new();
-        value_functions(value, &mir.const_values, items, sigs, &mut found);
-        static_functions.insert(id, found.clone());
-        for instance in found {
-            reified.insert(instance);
-            if (mir.has_instance_body(items, instance) || is_builtin_shim(items, instance))
-                && !chains.contains_key(&instance)
-            {
-                chains.insert(instance, Chain::ROOT);
-                instances.push(instance);
-            }
-        }
-    }
-    let names = |id| items.const_name(id);
-    let mut evaluator = crate::eval::Evaluator::new(items, sigs, &mir.bodies, &mir.consts, &names)
-        .with_file_mir(mir);
-    // Rustc evaluates inline constants in all monomorphic functions during
-    // code generation, including unused ones. Generic function bodies defer
-    // their expressions until an instance is requested.
-    for (function, body) in mir
-        .bodies
-        .iter()
-        .filter(|(_, body)| !body.inline_constants.is_empty())
-    {
-        let data = &items.functions[function];
-        if !flux_ty::generic_names(items, data.owner, &data.generics).is_empty() {
-            continue;
-        }
-        for constant in &body.inline_constants {
-            evaluator
-                .eval_inline_constant(constant, &[], data.def_range)
-                .map_err(|error| Diagnostic {
-                    file: data.loc.file,
-                    range: error.range,
-                    message: error.message,
-                })?;
-        }
-    }
-    let mut const_values = FxHashMap::default();
-    let mut next = 0;
-    while let Some(&caller) = instances.get(next) {
-        next += 1;
-        if native_leaf.is_some_and(|leaf| leaf(caller)) {
-            continue;
-        }
+
+    fn find(&mut self, caller: Instance, uses: &mut Uses) -> Result<(), Diagnostic> {
+        let (hir, sigs, mir) = (self.hir, self.sigs, self.mir);
+        let items = &hir.items;
+        let Scan {
+            static_functions,
+            object_layouts,
+            measured,
+            evaluator,
+            const_values,
+            ..
+        } = self;
         if let Some(message) = neon_immediate_error(items, caller) {
             let function = &items.functions[caller.function];
             let mut error = Diagnostic::new(function.def_range, message);
@@ -626,6 +582,7 @@ fn collect_roots(
             (None, Some(flux_ty::ClosureOwner::Const(konst))) => items.consts[konst].loc.file,
             (None, _) => items.functions[caller.function].loc.file,
         };
+        uses.file = file;
         // A generic wrapper can acquire a vtable tail only at this instance.
         // Validate its represented prefix chain before intrinsic expansion.
         let mut types: Vec<_> = body
@@ -688,19 +645,11 @@ fn collect_roots(
                         for entry in drop.into_iter().chain(entries) {
                             match entry {
                                 crate::vtable::Entry::Method(instance) => {
-                                    reified.insert(instance);
+                                    uses.reified(instance);
                                     let has_body = mir.has_instance_body(items, instance)
                                         || is_builtin_shim(&hir.items, instance);
                                     if has_body {
-                                        reach(
-                                            hir,
-                                            &mut chains,
-                                            &mut instances,
-                                            caller,
-                                            instance,
-                                            file,
-                                            data.terminator.range,
-                                        )?;
+                                        uses.reach(instance, data.terminator.range);
                                     }
                                 }
                                 crate::vtable::Entry::Super(sup) => {
@@ -818,19 +767,11 @@ fn collect_roots(
                     _ => {}
                 }
                 for instance in found {
-                    reified.insert(instance);
+                    uses.reified(instance);
                     let has_body =
                         mir.has_instance_body(items, instance) || is_builtin_shim(items, instance);
                     if has_body {
-                        reach(
-                            hir,
-                            &mut chains,
-                            &mut instances,
-                            caller,
-                            instance,
-                            file,
-                            data.terminator.range,
-                        )?;
+                        uses.reach(instance, data.terminator.range);
                     }
                 }
             }
@@ -1096,18 +1037,167 @@ fn collect_roots(
                 if !mir.has_instance_body(items, callee) && !is_builtin_shim(&hir.items, callee) {
                     continue;
                 }
-                reach(
-                    hir,
-                    &mut chains,
-                    &mut instances,
-                    caller,
-                    callee,
-                    file,
-                    data.terminator.range,
-                )?;
+                uses.reach(callee, data.terminator.range);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_roots(
+    hir: &Hir,
+    sigs: &Signatures,
+    mir: &FileMir,
+    roots: Option<&[Instance]>,
+    additional_roots: &[Instance],
+    statics: StaticRoots<'_>,
+    native_leaf: Option<&dyn Fn(Instance) -> bool>,
+    workers: usize,
+) -> Result<Collected, Diagnostic> {
+    let mut reified = FxHashSet::default();
+    let mut instances = Vec::new();
+    let mut chains: FxHashMap<Instance, Chain> = FxHashMap::default();
+    let items = &hir.items;
+    let root = items.module_of(items.main_crate());
+    let main = mir.bodies.iter().map(|(id, _)| id).find(|&id| {
+        let f = &items.functions[id];
+        !items.uses_native_entry(items.main_crate())
+            && f.name.as_str() == items.entry_function_name(items.main_crate())
+            && f.loc.module == root
+            && f.owner.is_none()
+    });
+    if let Some(roots) = roots {
+        for &instance in roots {
+            if chains.insert(instance, Chain::ROOT).is_none() {
+                instances.push(instance);
+            }
+        }
+    } else if let Some(function) = main {
+        let instance = Instance {
+            function,
+            args: &[],
+        };
+        chains.insert(instance, Chain::ROOT);
+        instances.push(instance);
+        let ret = flux_solve::traits::reveal(sigs, sigs[function].ret);
+        if ret != Ty::UNIT
+            && ret != Ty::NEVER
+            && let Some(runner) = flux_ty::entry::main_runner(items, sigs)
+        {
+            reified.insert(instance);
+            let instance = Instance {
+                function: runner,
+                args: Ty::list(&[ret]),
+            };
+            chains.insert(instance, Chain::ROOT);
+            instances.push(instance);
+        }
+        // Runtime hooks invoked around the user main function.
+        for hook in ["args_init", "flush_stdout"] {
+            if let Some(&function) = items.lang_fns.get(&Symbol::intern(hook))
+                && mir.has_function_body(function)
+            {
+                let instance = Instance {
+                    function,
+                    args: &[],
+                };
+                chains.insert(instance, Chain::ROOT);
+                instances.push(instance);
             }
         }
     }
+    if roots.is_none() {
+        for (function, data) in items.functions.iter() {
+            if !data.is_extern && data.link_name.is_some() && mir.has_function_body(function) {
+                let instance = Instance {
+                    function,
+                    args: &[],
+                };
+                if chains.insert(instance, Chain::ROOT).is_none() {
+                    instances.push(instance);
+                }
+            }
+        }
+    }
+    for &instance in additional_roots {
+        if chains.insert(instance, Chain::ROOT).is_none() {
+            instances.push(instance);
+        }
+    }
+    let names = |id| items.const_name(id);
+    let mut scan = Scan::new(hir, sigs, mir, &names);
+    // All statics are emitted, but an ordinary constant becomes a root only
+    // when reachable code uses it. Otherwise an unused pointer could trigger
+    // unbounded monomorphization of a function that is never called.
+    for (id, value) in mir.const_values.items.iter() {
+        let item = &items.consts[id];
+        let selected = match statics {
+            StaticRoots::All => true,
+            StaticRoots::Crates(crates) => crates.contains(&items.modules[item.loc.module].krate),
+            StaticRoots::Items(statics) => statics.contains(&id),
+        };
+        if item.is_static.is_none() || !selected {
+            continue;
+        }
+        let mut found = Vec::new();
+        value_functions(value, &mir.const_values, items, sigs, &mut found);
+        scan.static_functions.insert(id, found.clone());
+        for instance in found {
+            reified.insert(instance);
+            if (mir.has_instance_body(items, instance) || is_builtin_shim(items, instance))
+                && !chains.contains_key(&instance)
+            {
+                chains.insert(instance, Chain::ROOT);
+                instances.push(instance);
+            }
+        }
+    }
+    // Rustc evaluates inline constants in all monomorphic functions during
+    // code generation, including unused ones. Generic function bodies defer
+    // their expressions until an instance is requested.
+    for (function, body) in mir
+        .bodies
+        .iter()
+        .filter(|(_, body)| !body.inline_constants.is_empty())
+    {
+        let data = &items.functions[function];
+        if !flux_ty::generic_names(items, data.owner, &data.generics).is_empty() {
+            continue;
+        }
+        for constant in &body.inline_constants {
+            scan.evaluator
+                .eval_inline_constant(constant, &[], data.def_range)
+                .map_err(|error| Diagnostic {
+                    file: data.loc.file,
+                    range: error.range,
+                    message: error.message,
+                })?;
+        }
+    }
+    let merge = |instances: &mut Vec<Instance>, caller, uses: Uses| {
+        for used in uses.found {
+            match used {
+                Use::Reified(instance) => {
+                    reified.insert(instance);
+                }
+                Use::Reached(callee, range) => {
+                    reach(
+                        hir,
+                        &mut chains,
+                        instances,
+                        caller,
+                        callee,
+                        uses.file,
+                        range,
+                    )?;
+                }
+            }
+        }
+        uses.error.map_or(Ok(()), Err)
+    };
+    let const_values =
+        ahead::scan_in_order(&mut scan, &mut instances, native_leaf, workers, merge)?;
     // Code generation needs concrete types: a type that is an error or
     // a parameter here is a bug in flux, which must not reach it.
     let abstract_ty = |a: &Ty| a.has_error() || a.has_params() || a.has_infer();

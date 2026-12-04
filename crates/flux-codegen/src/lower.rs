@@ -33,6 +33,7 @@
 
 mod abi;
 mod deferred_copy;
+mod instances;
 mod popped_payload;
 mod push_slots;
 mod reachability;
@@ -85,8 +86,9 @@ pub fn lower_module(
         .map(|lowered| lowered.module)
 }
 
-/// Time spent in parts of lowering, for `--timings`. Each field sums its part
-/// over all instances; lowering MIR to keel IR is the rest of the call.
+/// Time spent in parts of lowering, for `--timings`. `substitute` and
+/// `validate` cover the calling thread, not the workers beside it. Lowering MIR
+/// to keel IR is the rest of the call.
 #[derive(Default, Debug)]
 pub struct LoweringTimings {
     /// Discovering native roots from interfaces and their MIR templates.
@@ -504,32 +506,26 @@ fn lower_inner(
     let items = &hir.items;
     let stable_names = compilation.is_some() || program.is_some();
     let identities = program.unwrap_or_else(|| compilation.map_or(&[][..], |c| c.crate_hashes));
-    let definitions = std::cell::RefCell::new(DefinitionKeys::new(items, identities));
     let queries = (identity == SymbolIdentity::Query).then(|| {
         QuerySymbols::new(
             items,
             compilation.expect("query symbols require object ownership"),
         )
     });
-    let symbols = Symbols {
+    let naming = Naming {
         items,
-        functions: (0..items.functions.len())
-            .map(|_| std::cell::OnceCell::new())
-            .collect(),
         separate: stable_names,
         program: program.is_some(),
-        definitions,
-        queries,
+        identities,
+        queries: queries.as_ref(),
         query_all_instances: identity == SymbolIdentity::Query
             && compilation.is_some_and(|c| {
                 matches!(c.kind, OutputKind::Executable)
                     && c.imported.is_empty()
                     && !c.builtin_object
             }),
-        query_type_keys: std::cell::RefCell::new(FxHashMap::default()),
-        type_keys: std::cell::RefCell::new(FxHashMap::default()),
-        instances: std::cell::RefCell::new(FxHashMap::default()),
     };
+    let symbols = Symbols::new(naming);
     let admitted = std::cell::RefCell::new(FxHashSet::default());
     let native_leaf = |instance: Instance| {
         let Some(provided) = &provided_symbols else {
@@ -772,7 +768,10 @@ fn lower_inner(
             &static_roots,
             native_leaf,
         ),
-        None => flux_mir::mono::collect_all(hir, &typed.sigs, mir),
+        None => {
+            let workers = crate::workers::limit().get();
+            flux_mir::mono::collect_all(hir, &typed.sigs, mir, workers)
+        }
     }
     .map_err(|d| vec![d])?;
     if let (Some(timings), Some(start)) = (timings.as_deref_mut(), collection) {
@@ -785,7 +784,7 @@ fn lower_inner(
             admitted.len()
         );
     }
-    let instances = collected.instances;
+    let instances = &collected.instances;
     let strong_symbols: FxHashSet<_> = instances
         .iter()
         .filter_map(|instance| {
@@ -808,7 +807,7 @@ fn lower_inner(
             .filter(|&instance| !owns_instance(&hir.items, instance, compilation))
             .collect()
     });
-    let errors = check_c_abi(hir, typed, mir, &instances, &admitted);
+    let errors = check_c_abi(hir, typed, mir, instances, &admitted);
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -890,7 +889,7 @@ fn lower_inner(
             let identity;
             if stable_names || id.index() >= items.core.consts as usize {
                 identity = if stable_names {
-                    if let Some(key) = symbols.queries.as_ref().and_then(|queries| {
+                    if let Some(key) = symbols.naming.queries.and_then(|queries| {
                         queries.definition(items, flux_hir::flib::IdKind::Const, id.into_raw())
                     }) {
                         content_symbol("query_definition", key)
@@ -937,100 +936,50 @@ fn lower_inner(
     } else {
         None
     };
-    let mut ctx = Ctx {
-        last_and_unwrap,
-        call_hints: crate::slice_last::CallHints::default(),
-        inline_refs: defer_inline_copies.then(FxHashMap::default),
-        external_signatures: module
-            .decls
-            .iter()
-            .map(|decl| (decl.name.clone(), decl.sig.clone()))
-            .collect(),
-        panic_strategy: mir.panic_strategy,
-        mir,
-        specialize_string_scans: inline_small_builtins,
-        projected_pop: if matches!(
-            optimization,
-            Some(crate::ObjectOptimization::Tier(
-                crate::OptimizationTier::Full
-            ))
-        ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort
-        {
-            items
-                .lang_fns
-                .get(&flux_intern::Symbol::intern("vec_pop"))
-                .copied()
-        } else {
-            None
-        },
-        pop_slot_helpers: FxHashMap::default(),
-        direct_push: if matches!(
-            optimization,
-            Some(crate::ObjectOptimization::Tier(
-                crate::OptimizationTier::Full
-            ))
-        ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort
-            && cfg!(target_arch = "aarch64")
-        {
-            items
-                .lang_fns
-                .get(&flux_intern::Symbol::intern("vec_push"))
-                .copied()
-        } else {
-            None
-        },
-        push_layouts: FxHashMap::default(),
-        checked_pushes: FxHashSet::default(),
-        defer_aggregate_copies: matches!(
-            optimization,
-            Some(crate::ObjectOptimization::Tier(
-                crate::OptimizationTier::Full
-            ))
-        ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort,
-        indirect_thunks: FxHashMap::default(),
-        generated_functions: Vec::new(),
-        builder_context: FunctionBuilderContext::new(),
+    let full_abort = matches!(
+        optimization,
+        Some(crate::ObjectOptimization::Tier(
+            crate::OptimizationTier::Full
+        ))
+    ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort;
+    let lang_fn = |name| {
+        let name = flux_intern::Symbol::intern(name);
+        items.lang_fns.get(&name).copied()
+    };
+    let external_signatures = module
+        .decls
+        .iter()
+        .map(|decl| (decl.name.clone(), decl.sig.clone()))
+        .collect();
+    let inputs = Inputs {
         hir,
         typed,
+        mir,
         compilation,
-        retained_statics,
-        pending_statics: if compilation.is_some() {
-            static_roots
-        } else {
-            statics.keys().copied().collect()
-        },
-        const_values: &mir.const_values,
-        discriminants: &mir.discriminants,
-        evaluator: flux_mir::eval::Evaluator::new(
-            items,
-            &typed.sigs,
-            &mir.bodies,
-            &mir.consts,
-            &names,
-        )
-        .with_file_mir(mir),
-        instance_values: collected.const_values,
-        resolved_instances: FxHashMap::default(),
-        normalized_signatures: FxHashMap::default(),
-        symbols: &symbols,
+        last_and_unwrap,
+        projected_pop: full_abort.then(|| lang_fn("vec_pop")).flatten(),
+        direct_push: (full_abort && cfg!(target_arch = "aarch64"))
+            .then(|| lang_fn("vec_push"))
+            .flatten(),
+        specialize_string_scans: inline_small_builtins,
+        defer_aggregate_copies: full_abort,
+        defer_inline_copies,
+        collected: &collected,
+        external_signatures: &external_signatures,
         statics: &statics,
-        reified: collected.reified,
-        uses_abort: false,
-        locations: FxHashMap::default(),
-        line_starts: FxHashMap::default(),
-        strings: FxHashMap::default(),
-        vtables: FxHashMap::default(),
-        promoted: FxHashMap::default(),
-        referenced_storage: FxHashMap::default(),
-        named_constants: FxHashMap::default(),
-        data: Vec::new(),
-        data_errors: Vec::new(),
-        layouts,
+        retained_statics: &retained_statics,
+    };
+    let mut ctx = Ctx::new(inputs, &symbols, &names);
+    ctx.pending_statics = if compilation.is_some() {
+        static_roots
+    } else {
+        statics.keys().copied().collect()
     };
     let defer_imports = compilation.is_some_and(|c| matches!(c.kind, OutputKind::Library(_)));
     let mut inline_copies = Vec::new();
     let mut deferred_inline = Vec::new();
-    for instance in instances {
+    let mut owned = Vec::new();
+    for &instance in instances {
         if is_overridden(&items.functions[instance.function]) {
             ctx.declare_instance(instance, &mut declared, &mut module.decls);
             continue;
@@ -1057,32 +1006,22 @@ fn lower_inner(
             }
             continue;
         }
-        let start = timings.is_some().then(std::time::Instant::now);
-        let body = flux_mir::mono::body_of(hir, &typed.sigs, mir, instance);
-        let substituted = start.map(|start| (start.elapsed(), std::time::Instant::now()));
-        flux_mir::validate::assert_valid(
-            &hir.items,
-            &typed.sigs,
-            &[],
-            &body,
-            &hir.items.functions[instance.function].name,
-        );
-        if let (Some(timings), Some((substitute, start))) = (timings.as_deref_mut(), substituted) {
-            timings.substitute += substitute;
-            timings.validate += start.elapsed();
-        }
         if items.functions[instance.function].is_naked {
+            let body = flux_mir::mono::body_of(hir, &typed.sigs, mir, instance);
             let assembly = ctx.naked_assembly(instance, &body)?;
             ctx.declare_instance(instance, &mut declared, &mut module.decls);
             module.assembly.push(assembly);
             continue;
         }
-        let function = ctx.function(instance, &body, false);
-        module.functions.push(function);
-        if ctx.has_pointer_wrapper(instance) {
-            module.functions.push(ctx.function(instance, &body, true));
-        }
+        owned.push(instance);
     }
+    // Without stable names, a symbol counts the instances named before it.
+    let workers = if stable_names {
+        crate::workers::limit().get()
+    } else {
+        1
+    };
+    module.functions = instances::lower(&mut ctx, inputs, naming, &owned, workers, timings);
     if !deferred_inline.is_empty() {
         inline_copies = used_inline_copies(&mut ctx, &module.functions, &deferred_inline);
     }
@@ -1158,7 +1097,10 @@ fn lower_inner(
         ctx.data_errors.dedup();
         return Err(ctx.data_errors);
     }
-    ctx.data.sort_by(|a, b| a.name.cmp(&b.name));
+    // Workers may have made the same object; a definition replaces declarations.
+    ctx.data
+        .sort_by(|a, b| (&a.name, a.init.is_none()).cmp(&(&b.name, b.init.is_none())));
+    ctx.data.dedup_by(|a, b| a.name == b.name);
     if defer_imports {
         // Downstream instantiations still need the full requirements list.
         // This object's declarations only need symbols requested while lowering
@@ -1203,7 +1145,7 @@ fn lower_inner(
             &typed.sigs,
             &ctx.layouts,
             sig,
-            compilation.is_some() || ctx.reified.contains(&instance),
+            compilation.is_some() || collected.reified.contains(&instance),
         );
         let flush = items
             .lang_fns
@@ -1269,12 +1211,14 @@ fn lower_inner(
         );
         module.functions.push(entry);
     }
+    ctx.generated_functions.sort_by(|a, b| a.name.cmp(&b.name));
+    ctx.generated_functions.dedup_by(|a, b| a.name == b.name);
     module.functions.append(&mut ctx.generated_functions);
     if !inline_copies.is_empty() {
         redirect_small_import_calls(&mut module, inline_copies);
     }
     unwind::declare_personality(&mut module);
-    module.sync_function_attrs();
+    sync_function_attrs(&mut module);
     if !ctx.push_layouts.is_empty() {
         push_slots::forward_module(&mut module, &ctx.push_layouts);
     }
@@ -1288,10 +1232,33 @@ fn lower_inner(
     })
 }
 
+/// [`Module::sync_function_attrs`] on the compile job's workers.
+fn sync_function_attrs(module: &mut Module) {
+    let attrs: FxHashMap<_, _> = module
+        .decls
+        .iter()
+        .map(|decl| (decl.name.as_str(), &decl.attrs))
+        .chain(module.functions.iter().map(|f| (f.name.as_str(), &f.attrs)))
+        .collect();
+    let updates = crate::partition::parallel(module.functions.len(), |index| {
+        let changed = |(callee, decl): (FuncRef, &FuncDecl)| {
+            let attrs = *attrs.get(decl.name.as_str())?;
+            (decl.attrs != *attrs).then(|| (callee, attrs.clone()))
+        };
+        let callees = module.functions[index].callees();
+        callees.filter_map(changed).collect::<Vec<_>>()
+    });
+    for (function, updates) in module.functions.iter_mut().zip(updates) {
+        for (callee, attrs) in updates {
+            function.set_callee_attrs(callee, attrs);
+        }
+    }
+}
+
 fn content_symbol(domain: &str, bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut name = format!("__flux_{domain}_");
-    for byte in flux_hir::flib::digest(bytes) {
+    for byte in crate::digest::digest(bytes) {
         write!(&mut name, "{byte:02x}").expect("writing to a string succeeds");
     }
     name
@@ -1430,29 +1397,52 @@ struct FunctionSymbol {
     query_identity: bool,
 }
 
-struct Symbols<'a> {
+/// What decides the symbols of a module.
+#[derive(Clone, Copy)]
+struct Naming<'a> {
     items: &'a flux_hir::ItemTree,
-    functions: Vec<std::cell::OnceCell<FunctionSymbol>>,
     separate: bool,
     /// No other object names these symbols, so short keys suffice.
     program: bool,
+    identities: &'a [(flux_hir::CrateId, [u8; 32])],
+    queries: Option<&'a QuerySymbols>,
+    query_all_instances: bool,
+}
+
+struct Symbols<'a> {
+    naming: Naming<'a>,
+    functions: Vec<std::cell::OnceCell<FunctionSymbol>>,
     /// The keys of definitions, under the compilation's crate identities.
     definitions: std::cell::RefCell<DefinitionKeys<'a>>,
-    queries: Option<QuerySymbols>,
-    query_all_instances: bool,
     query_type_keys: std::cell::RefCell<FxHashMap<Ty, Vec<u8>>>,
     type_keys: std::cell::RefCell<FxHashMap<Ty, Vec<u8>>>,
     /// The symbol of each instance named so far.
     instances: std::cell::RefCell<FxHashMap<Instance, String>>,
 }
 
-impl Symbols<'_> {
+impl<'a> Symbols<'a> {
+    fn new(naming: Naming<'a>) -> Self {
+        Symbols {
+            functions: (0..naming.items.functions.len())
+                .map(|_| std::cell::OnceCell::new())
+                .collect(),
+            definitions: std::cell::RefCell::new(DefinitionKeys::new(
+                naming.items,
+                naming.identities,
+            )),
+            query_type_keys: std::cell::RefCell::default(),
+            type_keys: std::cell::RefCell::default(),
+            instances: std::cell::RefCell::default(),
+            naming,
+        }
+    }
+
     fn function(&self, id: FunctionId) -> &FunctionSymbol {
         self.functions[id.index()].get_or_init(|| self.make_function_symbol(id))
     }
 
     fn make_function_symbol(&self, id: FunctionId) -> FunctionSymbol {
-        let items = self.items;
+        let items = self.naming.items;
         let f = &items.functions[id];
         let mut query_identity = false;
         let name = if f.is_extern || f.link_name.is_some() {
@@ -1495,9 +1485,9 @@ impl Symbols<'_> {
             // Separate objects use the definition owner's crate identity;
             // the whole-program path retains its process-local suffix.
             let identity;
-            if self.separate || id.index() >= items.core.functions as usize {
-                identity = if self.separate {
-                    if let Some(key) = self.queries.as_ref().and_then(|queries| {
+            if self.naming.separate || id.index() >= items.core.functions as usize {
+                identity = if self.naming.separate {
+                    if let Some(key) = self.naming.queries.and_then(|queries| {
                         queries.definition(items, flux_hir::flib::IdKind::Function, id.into_raw())
                     }) {
                         query_identity = true;
@@ -1838,7 +1828,7 @@ fn instance_symbol_uncached(hir: &Hir, symbols: &Symbols<'_>, instance: Instance
     if instance.args.is_empty() && block.is_none() {
         return base.clone();
     }
-    if !symbols.separate {
+    if !symbols.naming.separate {
         // Private whole-program instances only need distinct names within this
         // module. Avoid encoding and hashing their complete type identities.
         let suffix = format!("__flux_instance{}", symbols.instances.borrow().len());
@@ -1849,7 +1839,7 @@ fn instance_symbol_uncached(hir: &Hir, symbols: &Symbols<'_>, instance: Instance
     let mut feed = |bytes: &[u8]| key.extend_from_slice(bytes);
     feed(base.as_bytes());
     for &arg in instance.args {
-        if symbols.query_all_instances || function_symbol.query_identity {
+        if symbols.naming.query_all_instances || function_symbol.query_identity {
             encode_query_type(arg, symbols, &mut feed);
         } else {
             // Imported and built-in instances must retain exactly the names
@@ -1859,8 +1849,8 @@ fn instance_symbol_uncached(hir: &Hir, symbols: &Symbols<'_>, instance: Instance
     }
     use std::fmt::Write;
     let mut hash = String::new();
-    let digest = flux_hir::flib::digest(&key);
-    let digest = &digest[..if symbols.program { 16 } else { 32 }];
+    let digest = crate::digest::digest(&key);
+    let digest = &digest[..if symbols.naming.program { 16 } else { 32 }];
     for byte in digest {
         write!(&mut hash, "{byte:02x}").expect("writing to a string succeeds");
     }
@@ -1872,8 +1862,8 @@ fn encode_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])) {
     let key = keys.entry(ty).or_insert_with(|| {
         let key = (symbols.definitions.borrow_mut().stable_key(ty))
             .expect("code generation uses fully resolved types");
-        if symbols.program {
-            flux_hir::flib::digest(&key).to_vec()
+        if symbols.naming.program {
+            crate::digest::digest(&key).to_vec()
         } else {
             key
         }
@@ -1885,6 +1875,7 @@ fn encode_query_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])
     let mut keys = symbols.query_type_keys.borrow_mut();
     let key = keys.entry(ty).or_insert_with(|| {
         symbols
+            .naming
             .queries
             .as_ref()
             .and_then(|queries| queries.definitions.type_key(ty))
@@ -2260,6 +2251,25 @@ struct ReferencedStorage {
     length: Option<u64>,
 }
 
+/// What lowering every instance reads.
+#[derive(Clone, Copy)]
+struct Inputs<'a> {
+    hir: &'a Hir,
+    typed: &'a TypedFile,
+    mir: &'a FileMir,
+    compilation: Option<Compilation<'a>>,
+    last_and_unwrap: Option<(FunctionId, FunctionId)>,
+    projected_pop: Option<FunctionId>,
+    direct_push: Option<FunctionId>,
+    specialize_string_scans: bool,
+    defer_aggregate_copies: bool,
+    defer_inline_copies: bool,
+    collected: &'a flux_mir::mono::Collected,
+    external_signatures: &'a FxHashMap<String, Signature>,
+    statics: &'a FxHashMap<flux_hir::ConstId, String>,
+    retained_statics: &'a FxHashSet<flux_hir::ConstId>,
+}
+
 struct Ctx<'a> {
     last_and_unwrap: Option<(FunctionId, FunctionId)>,
     call_hints: crate::slice_last::CallHints,
@@ -2290,6 +2300,8 @@ struct Ctx<'a> {
     /// Evaluates the others, for the instances that use them.
     evaluator: flux_mir::eval::Evaluator<'a>,
     instance_values: FxHashMap<flux_ty::ConstInstance, flux_mir::eval::Value>,
+    /// The instances of the program and the constants they were found to use.
+    collected: &'a flux_mir::mono::Collected,
     /// Trait selection and argument normalization are fixed during lowering.
     resolved_instances: FxHashMap<Instance, Instance>,
     /// Normalization reads the fixed items and signatures of this lowering.
@@ -2297,8 +2309,6 @@ struct Ctx<'a> {
     symbols: &'a Symbols<'a>,
     /// The data object of each static.
     statics: &'a FxHashMap<flux_hir::ConstId, String>,
-    /// The instances whose address the program takes.
-    reified: FxHashSet<Instance>,
     uses_abort: bool,
     /// The data object of each `Location` a `#[track_caller]` function
     /// is passed, by file and offset.
@@ -2320,12 +2330,72 @@ struct Ctx<'a> {
     data_errors: Vec<Diagnostic>,
     // Keel requires a single declared signature for each native symbol. Calls
     // through other source declarations retain their own typed indirect ABI.
-    external_signatures: FxHashMap<String, Signature>,
+    external_signatures: &'a FxHashMap<String, Signature>,
     /// How values are laid out in memory, as rustc lays them out.
     layouts: Layouts<'a>,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn new(
+        inputs: Inputs<'a>,
+        symbols: &'a Symbols<'a>,
+        names: &'a dyn Fn(flux_hir::ConstId) -> String,
+    ) -> Self {
+        let Inputs {
+            hir, typed, mir, ..
+        } = inputs;
+        Ctx {
+            last_and_unwrap: inputs.last_and_unwrap,
+            call_hints: crate::slice_last::CallHints::default(),
+            inline_refs: inputs.defer_inline_copies.then(FxHashMap::default),
+            projected_pop: inputs.projected_pop,
+            pop_slot_helpers: FxHashMap::default(),
+            direct_push: inputs.direct_push,
+            push_layouts: FxHashMap::default(),
+            checked_pushes: FxHashSet::default(),
+            panic_strategy: mir.panic_strategy,
+            mir,
+            specialize_string_scans: inputs.specialize_string_scans,
+            defer_aggregate_copies: inputs.defer_aggregate_copies,
+            indirect_thunks: FxHashMap::default(),
+            generated_functions: Vec::new(),
+            builder_context: FunctionBuilderContext::new(),
+            hir,
+            typed,
+            compilation: inputs.compilation,
+            retained_statics: inputs.retained_statics.clone(),
+            pending_statics: Vec::new(),
+            const_values: &mir.const_values,
+            discriminants: &mir.discriminants,
+            evaluator: flux_mir::eval::Evaluator::new(
+                &hir.items,
+                &typed.sigs,
+                &mir.bodies,
+                &mir.consts,
+                names,
+            )
+            .with_file_mir(mir),
+            instance_values: FxHashMap::default(),
+            collected: inputs.collected,
+            resolved_instances: FxHashMap::default(),
+            normalized_signatures: FxHashMap::default(),
+            symbols,
+            statics: inputs.statics,
+            uses_abort: false,
+            locations: FxHashMap::default(),
+            line_starts: FxHashMap::default(),
+            strings: FxHashMap::default(),
+            vtables: FxHashMap::default(),
+            promoted: FxHashMap::default(),
+            referenced_storage: FxHashMap::default(),
+            named_constants: FxHashMap::default(),
+            data: Vec::new(),
+            data_errors: Vec::new(),
+            external_signatures: inputs.external_signatures,
+            layouts: Layouts::new(&hir.items, &typed.sigs, &mir.discriminants),
+        }
+    }
+
     fn naked_assembly(
         &mut self,
         instance: Instance,
@@ -2452,6 +2522,7 @@ impl Ctx<'_> {
         if let Some(value) = self
             .const_values
             .get(instance.konst, instance.args)
+            .or_else(|| self.collected.const_values.get(&instance))
             .or_else(|| self.instance_values.get(&instance))
         {
             return Some(value.clone());
@@ -2662,7 +2733,7 @@ impl Ctx<'_> {
         } else if function.is_extern
             || function.link_name.is_some()
             || self.compilation.is_some()
-            || self.reified.contains(&instance)
+            || self.collected.reified.contains(&instance)
         {
             // Imported and exported Rust symbols use the same convention as
             // Rust function pointers and separately compiled Rust functions.
@@ -2735,7 +2806,7 @@ impl Ctx<'_> {
     /// compiles separately.
     fn has_pointer_wrapper(&self, instance: Instance) -> bool {
         self.takes_location(instance)
-            && (self.compilation.is_some() || self.reified.contains(&instance))
+            && (self.compilation.is_some() || self.collected.reified.contains(&instance))
     }
 
     fn pointer_symbol(&self, instance: Instance) -> String {
