@@ -132,6 +132,18 @@ impl<T, const N: usize> crate::borrow::BorrowMut<[T]> for [T; N] {
 /// An array of `N` elements, each `cb(i)` for its index `i`, made in
 /// order.
 pub fn from_fn<T, const N: usize, F: FnMut(usize) -> T>(mut cb: F) -> [T; N] {
+    if !crate::mem::needs_drop::<T>() {
+        let mut array: MaybeUninit<[T; N]> = MaybeUninit::uninit();
+        let mut i = 0;
+        while i < N {
+            let value = cb(i);
+            // SAFETY: `i` is the next unwritten slot in the array.
+            unsafe { write((array.as_mut_ptr() as *mut T).add(i), value) };
+            i += 1;
+        }
+        // SAFETY: every element is initialized.
+        return unsafe { array.assume_init() };
+    }
     // This guard owns exactly the prefix that has been initialized so far.
     let mut array: IntoIter<T, N> = IntoIter {
         data: MaybeUninit::uninit(),

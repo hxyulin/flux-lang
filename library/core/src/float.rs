@@ -316,6 +316,10 @@ fn format_float(
                 f,
             );
         }
+        let (mantissa, exponent, _) = format.decode(magnitude);
+        if let Some(scaled) = scaled_float(mantissa, exponent, precision) {
+            return short_fixed_float(positive, scaled, precision, f);
+        }
         return fixed_float(positive, exact_decimal(magnitude, format), precision, f);
     }
     if magnitude == 0 {
@@ -487,6 +491,65 @@ fn round_decimal(decimal: &mut DecimalSeq, cutoff: usize) {
             decimal.digits[i - 1] += 1;
         }
     }
+}
+
+/// `mantissa * 2^exponent * 10^precision` rounded half to even, if 64 bits
+/// hold it and 128 bits hold the exact product.
+fn scaled_float(mantissa: u64, exponent: i32, precision: usize) -> Option<u64> {
+    if precision > 19 {
+        return None;
+    }
+    let product = mantissa as u128 * 10u64.pow(precision as u32) as u128;
+    let scaled = if exponent >= 0 {
+        if exponent > 10 {
+            return None;
+        }
+        product << exponent
+    } else if exponent <= -128 {
+        // The product is below 2^117, so this is less than a half.
+        0
+    } else {
+        let shift = -exponent as u32;
+        let floor = product >> shift;
+        let rest = product - (floor << shift);
+        let half = 1u128 << (shift - 1);
+        floor + (rest > half || rest == half && floor % 2 != 0) as u128
+    };
+    if scaled <= u64::MAX as u128 { Some(scaled as u64) } else { None }
+}
+
+/// Writes `scaled / 10^precision`.
+fn short_fixed_float(
+    positive: bool,
+    mut scaled: u64,
+    precision: usize,
+    f: &mut crate::fmt::Formatter<'_>,
+) -> crate::fmt::Result {
+    // At most 20 digits and the point.
+    let mut buffer = [0u8; 21];
+    let mut start = buffer.len();
+    let mut left = precision;
+    while left != 0 {
+        start -= 1;
+        buffer[start] = b'0' + (scaled % 10) as u8;
+        scaled /= 10;
+        left -= 1;
+    }
+    if precision != 0 {
+        start -= 1;
+        buffer[start] = b'.';
+    }
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (scaled % 10) as u8;
+        scaled /= 10;
+        if scaled == 0 {
+            break;
+        }
+    }
+    // SAFETY: only ASCII decimal digits and '.' were written.
+    let text = unsafe { crate::str::from_utf8_unchecked(&buffer[start..]) };
+    f.pad_integral(positive, "", text)
 }
 
 fn fixed_float(

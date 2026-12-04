@@ -243,11 +243,17 @@ const fn validate_utf8(v: &[u8]) -> Result<(), Utf8Error> {
 }
 
 /// The character that starts at `v[at]`, valid UTF-8, and its width.
+#[inline]
 const fn decode_at(v: &[u8], at: usize) -> (char, usize) {
+    let first = v[at];
+    if first < 0x80 { (first as char, 1) } else { decode_wide(v, at) }
+}
+
+/// [`decode_at`] for a character past ASCII.
+#[inline(never)]
+const fn decode_wide(v: &[u8], at: usize) -> (char, usize) {
     let first = v[at] as u32;
-    let (code, width) = if first < 0x80 {
-        (first, 1)
-    } else if first < 0xE0 {
+    let (code, width) = if first < 0xE0 {
         (((first & 0x1F) << 6) | (v[at + 1] as u32 & 0x3F), 2)
     } else if first < 0xF0 {
         let code = ((first & 0x0F) << 12)

@@ -307,9 +307,13 @@ impl char {
     }
 
     /// Whether the `char` has Unicode's `White_Space` property.
+    #[inline]
     pub const fn is_whitespace(self) -> bool {
+        if (self as u32) < 0x80 {
+            return self == ' ' || (self as u32).wrapping_sub(9) < 5;
+        }
         match self {
-            '\t'..='\r' | ' ' | '\u{85}' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
+            '\u{85}' | '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
             | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => true,
             _ => false,
         }

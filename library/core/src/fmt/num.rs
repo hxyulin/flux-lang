@@ -125,17 +125,19 @@ fn fmt_radix(n: u128, shift: u32, upper: bool, prefix: &str, f: &mut Formatter<'
     let mut buf = [0u8; 128];
     let mut curr = buf.len();
     let mut n = n;
-    let mask = (1u128 << shift) - 1;
+    let mask = (1u8 << shift) - 1;
+    let letter = if upper { b'A' - 10 } else { b'a' - 10 };
+    while n > u64::MAX as u128 {
+        curr -= 1;
+        let d = n as u8 & mask;
+        buf[curr] = d + if d < 10 { b'0' } else { letter };
+        n >>= shift;
+    }
+    let mut n = n as u64;
     loop {
         curr -= 1;
-        let d = (n & mask) as u8;
-        buf[curr] = if d < 10 {
-            b'0' + d
-        } else if upper {
-            b'A' + d - 10
-        } else {
-            b'a' + d - 10
-        };
+        let d = n as u8 & mask;
+        buf[curr] = d + if d < 10 { b'0' } else { letter };
         n >>= shift;
         if n == 0 {
             break;

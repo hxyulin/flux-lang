@@ -17,6 +17,10 @@ use crate::result::Result::{self, Err, Ok};
 pub(crate) mod bytes;
 #[doc(hidden)]
 pub use bytes::is_zero as __is_zero;
+#[doc(hidden)]
+pub use bytes::fill_scalar as __fill_scalar;
+#[doc(hidden)]
+pub use bytes::is_scalar as __is_scalar;
 mod sort;
 #[doc(hidden)]
 pub use sort::stable as __stable_sort;
@@ -473,9 +477,10 @@ impl<T> [T] {
     /// An iterator over references to the elements, in order.
     pub fn iter(&self) -> Iter<'_, T> {
         Iter {
-            slice: self,
+            ptr: self.as_ptr(),
             start: 0,
             end: self.len(),
+            marker: crate::marker::PhantomData,
         }
     }
 
@@ -1141,19 +1146,10 @@ impl<T> [T] {
         if dest > len - count {
             panic("dest is out of bounds")
         }
-        if dest <= r.start {
-            let mut i = 0;
-            while i < count {
-                self[dest + i] = self[r.start + i];
-                i += 1;
-            }
-        } else {
-            let mut i = count;
-            while i > 0 {
-                i -= 1;
-                self[dest + i] = self[r.start + i];
-            }
-        }
+        let base = self.as_mut_ptr();
+        // SAFETY: both ranges of `count` elements are in the slice, and `T`
+        // is `Copy`.
+        unsafe { crate::ptr::copy(base.add(r.start), base.add(dest), count) }
     }
 
     /// Where `x` is in the slice, which must be sorted: `Ok` of the index
@@ -1291,24 +1287,33 @@ impl<T> [T] {
 /// [`[T]::iter`] and `for x in slice` give.
 #[lang = "slice_iter"]
 pub struct Iter<'a, T> {
-    slice: &'a [T],
+    ptr: *const T,
+    // `start <= end`, and the elements between them are initialized.
     start: usize,
     end: usize,
+    marker: crate::marker::PhantomData<&'a T>,
 }
+
+// SAFETY: the iterator exposes only shared references to the elements.
+unsafe impl<T: Sync> Send for Iter<'_, T> {}
+// SAFETY: as above.
+unsafe impl<T: Sync> Sync for Iter<'_, T> {}
 
 impl<'a, T> Iter<'a, T> {
     /// The iterator's remaining elements, with the original slice's lifetime.
     pub fn as_slice(&self) -> &'a [T] {
-        &self.slice[self.start..self.end]
+        // SAFETY: the interval is part of the borrowed slice.
+        unsafe { from_raw_parts(self.ptr.add(self.start), self.end - self.start) }
     }
 }
 
 impl<'a, T> crate::clone::Clone for Iter<'a, T> {
     fn clone(&self) -> Self {
         Iter {
-            slice: self.slice,
+            ptr: self.ptr,
             start: self.start,
             end: self.end,
+            marker: crate::marker::PhantomData,
         }
     }
 }
@@ -1330,14 +1335,16 @@ impl<'a, T> Iterator for Iter<'a, T> {
     const __MAY_HAVE_SIDE_EFFECT: bool = false;
 
     fn __iterator_get_unchecked(&mut self, idx: usize) -> &'a T {
-        &self.slice[self.start + idx]
+        // SAFETY: the trusted random-access caller asks for remaining elements.
+        unsafe { &*self.ptr.add(self.start + idx) }
     }
 
     fn next(&mut self) -> Option<&'a T> {
         if self.start < self.end {
-            let item = &self.slice[self.start];
+            let i = self.start;
             self.start += 1;
-            Some(item)
+            // SAFETY: `i` is in the interval, which is part of the slice.
+            Some(unsafe { &*self.ptr.add(i) })
         } else {
             None
         }
@@ -1369,7 +1376,8 @@ impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
     fn next_back(&mut self) -> Option<&'a T> {
         if self.start < self.end {
             self.end -= 1;
-            Some(&self.slice[self.end])
+            // SAFETY: `end` was above `start`, so it is now in the interval.
+            Some(unsafe { &*self.ptr.add(self.end) })
         } else {
             None
         }

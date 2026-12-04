@@ -23,6 +23,11 @@ impl<T> [T] {
     where
         T: Ord,
     {
+        if core::slice::__is_scalar::<T>() {
+            // Equal numbers are the same, so their order doesn't matter.
+            self.sort_unstable();
+            return;
+        }
         stable_sort(self, &mut |a: &T, b: &T| a.lt(b));
     }
 

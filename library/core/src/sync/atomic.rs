@@ -77,6 +77,7 @@ use self::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 
 // Join the two Rust CAS orders without weakening either on Keel's
 // single-order instruction. All fifteen valid pairs are accepted.
+#[inline]
 #[track_caller]
 fn cas_order(success:Ordering,failure:Ordering)->Ordering {
     match failure {
@@ -89,6 +90,7 @@ fn cas_order(success:Ordering,failure:Ordering)->Ordering {
 }
 macro_rules! native_cas {
     ($scalar:ty,$relaxed:ident,$acquire:ident,$release:ident,$acqrel:ident,$seqcst:ident)=>{
+        #[inline]
         #[track_caller]
         pub fn compare_exchange(&self,current:$scalar,new:$scalar,success:Ordering,failure:Ordering)->Result<$scalar,$scalar> {
             // SAFETY: this type owns initialized and naturally aligned storage;
@@ -102,6 +104,7 @@ macro_rules! native_cas {
             }};
             if old==current {Ok(old)} else {Err(old)}
         }
+        #[inline]
         #[track_caller]
         pub fn compare_exchange_weak(&self,current:$scalar,new:$scalar,success:Ordering,failure:Ordering)->Result<$scalar,$scalar> {
             self.compare_exchange(current,new,success,failure)
@@ -112,6 +115,7 @@ macro_rules! atomic_updates {
     ($scalar:ty)=>{
         /// Stores `new` when the current value equals `current` and returns the observed value.
         #[deprecated(since = "1.50.0", note = "Use `compare_exchange` or `compare_exchange_weak` instead")]
+        #[inline]
         #[track_caller]
         pub fn compare_and_swap(&self, current: $scalar, new: $scalar, order: Ordering) -> $scalar {
             let failure = match order {
@@ -123,12 +127,14 @@ macro_rules! atomic_updates {
                 Ok(previous) | Err(previous) => previous,
             }
         }
+        #[inline]
         #[track_caller]
         pub fn fetch_update<F>(&self,set_order:Ordering,fetch_order:Ordering,update:F)->Result<$scalar,$scalar>
         where F:FnMut($scalar)->Option<$scalar> {
             self.try_update(set_order, fetch_order, update)
         }
         /// Updates the value when the closure returns `Some`, and returns the previous value.
+        #[inline]
         #[track_caller]
         pub fn try_update(&self,set_order:Ordering,fetch_order:Ordering,mut update:impl FnMut($scalar)->Option<$scalar>)->Result<$scalar,$scalar> {
             let mut old=self.load(fetch_order);
@@ -140,12 +146,14 @@ macro_rules! atomic_updates {
             }
         }
         /// Updates the value and returns the value before the successful update.
+        #[inline]
         #[track_caller]
         pub fn update(&self,set_order:Ordering,fetch_order:Ordering,mut update:impl FnMut($scalar)->$scalar)->$scalar {
             match self.try_update(set_order, fetch_order, |old| Some(update(old))) {
                 Ok(previous) | Err(previous) => previous,
             }
         }
+        #[inline]
         #[track_caller]
         pub fn swap(&self,value:$scalar,order:Ordering)->$scalar {
             match self.fetch_update(order,Relaxed,|_|Some(value)) {Ok(old)|Err(old)=>old}
@@ -154,26 +162,32 @@ macro_rules! atomic_updates {
 }
 macro_rules! atomic_integer_ops {
     ($scalar:ty)=>{
+        #[inline]
         #[track_caller]
         pub fn fetch_and(&self,value:$scalar,order:Ordering)->$scalar {
             match self.fetch_update(order,Relaxed,|old|Some(old & value)) {Ok(old)|Err(old)=>old}
         }
+        #[inline]
         #[track_caller]
         pub fn fetch_or(&self,value:$scalar,order:Ordering)->$scalar {
             match self.fetch_update(order,Relaxed,|old|Some(old | value)) {Ok(old)|Err(old)=>old}
         }
+        #[inline]
         #[track_caller]
         pub fn fetch_xor(&self,value:$scalar,order:Ordering)->$scalar {
             match self.fetch_update(order,Relaxed,|old|Some(old ^ value)) {Ok(old)|Err(old)=>old}
         }
+        #[inline]
         #[track_caller]
         pub fn fetch_nand(&self,value:$scalar,order:Ordering)->$scalar {
             match self.fetch_update(order,Relaxed,|old|Some(!(old & value))) {Ok(old)|Err(old)=>old}
         }
+        #[inline]
         #[track_caller]
         pub fn fetch_max(&self,value:$scalar,order:Ordering)->$scalar {
             match self.fetch_update(order,Relaxed,|old|Some(if old>value {old} else {value})) {Ok(old)|Err(old)=>old}
         }
+        #[inline]
         #[track_caller]
         pub fn fetch_min(&self,value:$scalar,order:Ordering)->$scalar {
             match self.fetch_update(order,Relaxed,|old|Some(if old<value {old} else {value})) {Ok(old)|Err(old)=>old}
@@ -195,6 +209,7 @@ impl AtomicUsize {
     atomic_integer_ops!(usize);
 
     /// Loads with Relaxed, Acquire or SeqCst; other orders panic.
+    #[inline]
     #[track_caller]
     pub fn load(&self, order: Ordering) -> usize {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -210,6 +225,7 @@ impl AtomicUsize {
     }
 
     /// Stores with Relaxed, Release or SeqCst; other orders panic.
+    #[inline]
     #[track_caller]
     pub fn store(&self, value: usize, order: Ordering) {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -225,6 +241,7 @@ impl AtomicUsize {
     }
 
     /// Adds with wrapping arithmetic and returns the previous value.
+    #[inline]
     #[track_caller]
     pub fn fetch_add(&self, value: usize, order: Ordering) -> usize {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -240,6 +257,7 @@ impl AtomicUsize {
     }
 
     /// Subtracts with wrapping arithmetic and returns the previous value.
+    #[inline]
     #[track_caller]
     pub fn fetch_sub(&self, value: usize, order: Ordering) -> usize {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -256,6 +274,7 @@ impl AtomicUsize {
 
     /// Replaces `current`, returning the old value in Ok on success or Err
     /// on failure. Failure Release and AcqRel panic; all other pairs are valid.
+    #[inline]
     #[track_caller]
     pub fn compare_exchange(
         &self,
@@ -282,6 +301,7 @@ impl AtomicUsize {
     }
 
     /// This bounded implementation uses strong CAS, which is allowed for weak CAS.
+    #[inline]
     #[track_caller]
     pub fn compare_exchange_weak(
         &self,
@@ -310,20 +330,26 @@ impl AtomicU64 {
 
     atomic_updates!(u64);
     atomic_integer_ops!(u64);
+    #[inline]
     #[track_caller]
     pub fn load(&self, order: Ordering) -> u64 { self.unsigned().load(order) as u64 }
+    #[inline]
     #[track_caller]
     pub fn store(&self, value: u64, order: Ordering) { self.unsigned().store(value as usize, order); }
+    #[inline]
     #[track_caller]
     pub fn fetch_add(&self, value: u64, order: Ordering) -> u64 { self.unsigned().fetch_add(value as usize, order) as u64 }
+    #[inline]
     #[track_caller]
     pub fn fetch_sub(&self, value: u64, order: Ordering) -> u64 { self.unsigned().fetch_sub(value as usize, order) as u64 }
+    #[inline]
     #[track_caller]
     pub fn compare_exchange(&self, current: u64, new: u64, success: Ordering, failure: Ordering) -> Result<u64, u64> {
         match self.unsigned().compare_exchange(current as usize, new as usize, success, failure) {
             Ok(old) => Ok(old as u64), Err(old) => Err(old as u64),
         }
     }
+    #[inline]
     #[track_caller]
     pub fn compare_exchange_weak(&self, current: u64, new: u64, success: Ordering, failure: Ordering) -> Result<u64, u64> {
         self.compare_exchange(current, new, success, failure)
@@ -354,10 +380,12 @@ impl AtomicU32 {
     atomic_updates!(u32);
     atomic_integer_ops!(u32);
     native_cas!(u32,__atomic_u32_cas_relaxed,__atomic_u32_cas_acquire,__atomic_u32_cas_release,__atomic_u32_cas_acqrel,__atomic_u32_cas_seqcst);
+    #[inline]
     #[track_caller]
     pub fn fetch_sub(&self,value:u32,order:Ordering)->u32 {match self.fetch_update(order,Relaxed,|old|Some(old.wrapping_sub(value))) {Ok(old)|Err(old)=>old}}
 
     /// Loads with Relaxed, Acquire or SeqCst; other orders panic.
+    #[inline]
     #[track_caller]
     pub fn load(&self, order: Ordering) -> u32 {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -373,6 +401,7 @@ impl AtomicU32 {
     }
 
     /// Stores with Relaxed, Release or SeqCst; other orders panic.
+    #[inline]
     #[track_caller]
     pub fn store(&self, value: u32, order: Ordering) {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -388,6 +417,7 @@ impl AtomicU32 {
     }
 
     /// Adds with wrapping arithmetic and returns the previous value.
+    #[inline]
     #[track_caller]
     pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -410,10 +440,13 @@ unsafe impl Sync for AtomicU8 {}
 impl AtomicU8 {
     atomic_updates!(u8);
     atomic_integer_ops!(u8);
+    #[inline]
     #[track_caller]
     pub fn fetch_add(&self,value:u8,order:Ordering)->u8 {match self.fetch_update(order,Relaxed,|old|Some(old.wrapping_add(value))) {Ok(old)|Err(old)=>old}}
+    #[inline]
     #[track_caller]
     pub fn fetch_sub(&self,value:u8,order:Ordering)->u8 {match self.fetch_update(order,Relaxed,|old|Some(old.wrapping_sub(value))) {Ok(old)|Err(old)=>old}}
+    #[inline]
     #[track_caller]
     pub fn load(&self,order:Ordering)->u8{
         // SAFETY: the live byte storage is initialized; each branch uses an
@@ -426,6 +459,7 @@ impl AtomicU8 {
             AcqRel=>panic("there is no such thing as an acquire-release load"),
         }}
     }
+    #[inline]
     #[track_caller]
     pub fn store(&self,value:u8,order:Ordering){
         // SAFETY: the live byte storage is initialized and all shared accesses
@@ -440,6 +474,7 @@ impl AtomicU8 {
     }
     /// Replaces `current`, returning the old value in Ok on success or Err
     /// on failure. Failure Release and AcqRel panic; all other pairs are valid.
+    #[inline]
     #[track_caller]
     pub fn compare_exchange(
         &self,
@@ -466,6 +501,7 @@ impl AtomicU8 {
     }
 
     /// This bounded implementation uses strong CAS, which is allowed for weak CAS.
+    #[inline]
     #[track_caller]
     pub fn compare_exchange_weak(
         &self,
@@ -491,10 +527,13 @@ impl AtomicU16 {
     atomic_updates!(u16);
     atomic_integer_ops!(u16);
     native_cas!(u16,__atomic_u16_cas_relaxed,__atomic_u16_cas_acquire,__atomic_u16_cas_release,__atomic_u16_cas_acqrel,__atomic_u16_cas_seqcst);
+    #[inline]
     #[track_caller]
     pub fn fetch_add(&self,value:u16,order:Ordering)->u16 {match self.fetch_update(order,Relaxed,|old|Some(old.wrapping_add(value))) {Ok(old)|Err(old)=>old}}
+    #[inline]
     #[track_caller]
     pub fn fetch_sub(&self,value:u16,order:Ordering)->u16 {match self.fetch_update(order,Relaxed,|old|Some(old.wrapping_sub(value))) {Ok(old)|Err(old)=>old}}
+    #[inline]
     #[track_caller]
     pub fn load(&self,order:Ordering)->u16{
         // SAFETY: the live halfword storage is initialized; each branch uses an
@@ -507,6 +546,7 @@ impl AtomicU16 {
             AcqRel=>panic("there is no such thing as an acquire-release load"),
         }}
     }
+    #[inline]
     #[track_caller]
     pub fn store(&self,value:u16,order:Ordering){
         // SAFETY: the live halfword storage is initialized and all shared accesses
@@ -527,6 +567,7 @@ impl crate::fmt::Debug for AtomicU16{
 }
 
 /// An atomic fence. Relaxed is invalid and panics.
+#[inline]
 #[track_caller]
 pub fn fence(order: Ordering) {
     // SAFETY: fences have no storage preconditions.
@@ -590,6 +631,7 @@ impl<T> AtomicPtr<T> {
     }
 
     /// Loads with Relaxed, Acquire or SeqCst; other orders panic.
+    #[inline]
     #[track_caller]
     pub fn load(&self, order: Ordering) -> *mut T {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -605,6 +647,7 @@ impl<T> AtomicPtr<T> {
     }
 
     /// Stores with Relaxed, Release or SeqCst; other orders panic.
+    #[inline]
     #[track_caller]
     pub fn store(&self, value: *mut T, order: Ordering) {
         // SAFETY: storage is initialized, aligned and accessed atomically.
@@ -637,20 +680,26 @@ macro_rules! signed_atomic {
 
             atomic_updates!($signed);
             atomic_integer_ops!($signed);
+            #[inline]
             #[track_caller]
             pub fn compare_exchange(&self,current:$signed,new:$signed,success:Ordering,failure:Ordering)->Result<$signed,$signed> {
                 match self.unsigned().compare_exchange(current as $unsigned,new as $unsigned,success,failure) {Ok(old)=>Ok(old as $signed),Err(old)=>Err(old as $signed)}
             }
+            #[inline]
             #[track_caller]
             pub fn compare_exchange_weak(&self,current:$signed,new:$signed,success:Ordering,failure:Ordering)->Result<$signed,$signed> {
                 self.compare_exchange(current,new,success,failure)
             }
+            #[inline]
             #[track_caller]
             pub fn fetch_add(&self,value:$signed,order:Ordering)->$signed {match self.fetch_update(order,Relaxed,|old|Some(old.wrapping_add(value))) {Ok(old)|Err(old)=>old}}
+            #[inline]
             #[track_caller]
             pub fn fetch_sub(&self,value:$signed,order:Ordering)->$signed {match self.fetch_update(order,Relaxed,|old|Some(old.wrapping_sub(value))) {Ok(old)|Err(old)=>old}}
+            #[inline]
             #[track_caller]
             pub fn load(&self,order:Ordering)->$signed { self.unsigned().load(order) as $signed }
+            #[inline]
             #[track_caller]
             pub fn store(&self,value:$signed,order:Ordering) { self.unsigned().store(value as $unsigned,order); }
         }
@@ -680,24 +729,32 @@ impl AtomicBool {
         unsafe { AtomicU8::from_ptr(self.value.get() as *mut u8) }
     }
 
+    #[inline]
     #[track_caller]
     pub fn fetch_nand(&self,value:bool,order:Ordering)->bool {match self.fetch_update(order,Relaxed,|old|Some(!(old & value))) {Ok(old)|Err(old)=>old}}
+    #[inline]
     #[track_caller]
     pub fn fetch_xor(&self,value:bool,order:Ordering)->bool {match self.fetch_update(order,Relaxed,|old|Some(old ^ value)) {Ok(old)|Err(old)=>old}}
+    #[inline]
     #[track_caller]
     pub fn fetch_or(&self,value:bool,order:Ordering)->bool {match self.fetch_update(order,Relaxed,|old|Some(old | value)) {Ok(old)|Err(old)=>old}}
+    #[inline]
     #[track_caller]
     pub fn fetch_and(&self,value:bool,order:Ordering)->bool {match self.fetch_update(order,Relaxed,|old|Some(old & value)) {Ok(old)|Err(old)=>old}}
     atomic_updates!(bool);
+    #[inline]
     #[track_caller]
     pub fn compare_exchange(&self,current:bool,new:bool,success:Ordering,failure:Ordering)->Result<bool,bool> {
         match self.unsigned().compare_exchange(current as u8,new as u8,success,failure) {Ok(old)=>Ok(old!=0),Err(old)=>Err(old!=0)}
     }
+    #[inline]
     #[track_caller]
     pub fn compare_exchange_weak(&self,current:bool,new:bool,success:Ordering,failure:Ordering)->Result<bool,bool> {self.compare_exchange(current,new,success,failure)}
 
+    #[inline]
     #[track_caller]
     pub fn load(&self,order:Ordering)->bool { self.unsigned().load(order)!=0 }
+    #[inline]
     #[track_caller]
     pub fn store(&self,value:bool,order:Ordering) { self.unsigned().store(value as u8,order); }
 }
@@ -754,6 +811,7 @@ impl<T> crate::fmt::Pointer for AtomicPtr<T> {
 
 /// A fence for the compiler's reordering only. Flux emits a full fence of
 /// the same order, which is at least as strong. Relaxed is invalid and panics.
+#[inline]
 #[track_caller]
 pub fn compiler_fence(order: Ordering) {
     match order {

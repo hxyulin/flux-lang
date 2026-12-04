@@ -14,6 +14,7 @@
 use crate::mem::{ManuallyDrop, MaybeUninit, size_of};
 use crate::ops::{Drop, FnMut};
 use crate::option::Option::{self, None, Some};
+use crate::panicking::__panic_unwind_enabled;
 use crate::ptr;
 
 /// Slices and runs this long or shorter are sorted by insertion, as rustc
@@ -190,17 +191,25 @@ unsafe fn merge_up<T, F: FnMut(&T, &T) -> bool>(
     end: *mut T,
     is_less: &mut F,
 ) {
-    while left.start != left.end && right != end {
+    // `left` is up to date whenever `is_less` may unwind.
+    let (mut start, last, mut dst) = (left.start, left.end, left.dst);
+    while start != last && right != end {
         // SAFETY: neither run is empty.
         unsafe {
-            let take_right = is_less(&*right, &*left.start);
-            let source = if take_right { right } else { left.start };
-            ptr::copy_nonoverlapping(source, left.dst, 1);
+            let take_right = is_less(&*right, &*start);
+            let source = if take_right { right } else { start };
+            ptr::copy_nonoverlapping(source, dst, 1);
             right = right.add(take_right as usize);
-            left.start = left.start.add(!take_right as usize);
-            left.dst = left.dst.add(1);
+            start = start.add(!take_right as usize);
+            dst = dst.add(1);
+        }
+        if __panic_unwind_enabled() {
+            left.start = start;
+            left.dst = dst;
         }
     }
+    left.start = start;
+    left.dst = dst;
 }
 
 /// Merges `right`, taken out, with `base..right.dst`, which is before its
@@ -211,19 +220,27 @@ unsafe fn merge_down<T, F: FnMut(&T, &T) -> bool>(
     mut end: *mut T,
     is_less: &mut F,
 ) {
-    while right.start != right.end && right.dst != base {
+    // `right` is up to date whenever `is_less` may unwind.
+    let (first, mut last, mut dst) = (right.start, right.end, right.dst);
+    while first != last && dst != base {
         // SAFETY: neither run is empty.
         unsafe {
-            let left_last = right.dst.sub(1);
-            let right_last = right.end.sub(1);
+            let left_last = dst.sub(1);
+            let right_last = last.sub(1);
             end = end.sub(1);
             let take_left = is_less(&*right_last, &*left_last);
             let source = if take_left { left_last } else { right_last };
             ptr::copy_nonoverlapping(source, end, 1);
-            right.dst = right.dst.sub(take_left as usize);
-            right.end = right.end.sub(!take_left as usize);
+            dst = dst.sub(take_left as usize);
+            last = last.sub(!take_left as usize);
+        }
+        if __panic_unwind_enabled() {
+            right.dst = dst;
+            right.end = last;
         }
     }
+    right.dst = dst;
+    right.end = last;
 }
 
 /// Sorts `v` in place, maybe reordering equal elements.

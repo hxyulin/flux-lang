@@ -23,7 +23,7 @@ pub(crate) const fn is_same<T, U>() -> bool {
 /// Whether `T` is an integer type, `bool` or `char`: its values are equal
 /// when their bytes are, and cloning one copies them. This stands in for
 /// rustc's specializations of slices' methods.
-pub(crate) const fn is_scalar<T>() -> bool {
+pub const fn is_scalar<T>() -> bool {
     match size_of::<T>() {
         1 => is_same::<T, u8>() || is_same::<T, i8>() || is_same::<T, bool>(),
         2 => is_same::<T, u16>() || is_same::<T, i16>(),
@@ -101,6 +101,21 @@ pub(crate) unsafe fn fill<T>(dst: *mut T, value: &T, count: usize) {
         unsafe { ptr::write(dst.add(i), ptr::read(value)) };
         i += 1;
     }
+}
+
+/// Makes the `count` elements from `dst` on copies of `value` if it is a
+/// number, `bool` or `char`, and returns whether it is.
+///
+/// # Safety
+///
+/// `dst` must be valid for writing `count` elements.
+#[inline]
+pub unsafe fn fill_scalar<T>(dst: *mut T, value: &T, count: usize) -> bool {
+    if is_scalar::<T>() {
+        // SAFETY: the caller gives room for the elements.
+        unsafe { fill(dst, value, count) };
+    }
+    is_scalar::<T>()
 }
 
 const LOW: u64 = 0x0101_0101_0101_0101;

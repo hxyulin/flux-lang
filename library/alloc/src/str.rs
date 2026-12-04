@@ -33,7 +33,13 @@ impl str {
     /// Returns Unicode default uppercase, mapping each character on its own.
     pub fn to_uppercase(&self) -> String {
         let mut result = String::with_capacity(self.len());
-        for c in self.chars() { result.extend(c.to_uppercase()); }
+        for c in self.chars() {
+            if c.is_ascii() {
+                result.push(c.to_ascii_uppercase());
+            } else {
+                result.extend(c.to_uppercase());
+            }
+        }
         result
     }
 

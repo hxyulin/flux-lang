@@ -619,6 +619,11 @@ impl<T, A: Allocator> Vec<T, A> {
         T: Clone,
     {
         self.reserve(n);
+        // SAFETY: `reserve` made room for `n` more elements.
+        if unsafe { core::slice::__fill_scalar(self.as_mut_ptr().add(self.len), &value, n) } {
+            self.len += n;
+            return;
+        }
         unsafe {
             let base = self.as_mut_ptr();
             for _ in 1..n {
