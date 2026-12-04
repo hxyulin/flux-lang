@@ -737,6 +737,11 @@ pub(crate) fn compile_native_pipelined(
                 },
                 &mut timings,
             )
+            .inspect_err(|error| {
+                if options.timings {
+                    eprintln!("Selective specialization failed: {error}");
+                }
+            })
             .ok();
         }
         if linked.is_some() {
@@ -1041,7 +1046,8 @@ pub(crate) fn prepare_library_specializations(
                 )
             })
             .ok()?;
-        if executable.is_some() && large_specialization_graph(&state) {
+        // The executable selects what it needs from a large graph.
+        if large_specialization_graph(&state) {
             return None;
         }
         let native = native_function_symbols(&state.objects).ok()?;

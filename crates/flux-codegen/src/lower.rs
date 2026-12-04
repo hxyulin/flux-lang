@@ -803,6 +803,7 @@ fn lower_inner(
                 && function.link_name.is_some()
                 && !function.is_naked
                 && !is_overridden(function)
+                && !admitted.contains(&instance)
                 && compilation.is_none_or(|c| owns_instance(items, instance, c))
         })
         .map(|instance| symbols.function(instance.function).name.clone())

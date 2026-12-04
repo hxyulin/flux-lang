@@ -881,6 +881,49 @@ fn main() {}
     .unwrap();
 }
 
+/// A runtime hook has a fixed link name. If a linked object supplies it, the
+/// executable calls it without defining it, so must declare it.
+#[test]
+fn supplied_runtime_hooks_are_declared() {
+    let (_db, _root, hir) = flux_hir::lower_text(
+        "supplied.rs",
+        "fn main() { let x = Box::new(std::env::args().count()); println!(\"{x}\"); }",
+    );
+    let typed = flux_mir::check_file(&hir);
+    let mir = flux_mir::build_file(&hir, &typed);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    let hashes = [(hir.items.main_crate(), [72; 32])];
+    let supplied = ["alloc", "alloc_zeroed", "dealloc", "realloc"]
+        .map(|name| format!("__flux_global_{name}"))
+        .into();
+    let mut lowered = flux_codegen::lower_native_object(
+        &hir,
+        &typed,
+        &mir,
+        Compilation {
+            kind: OutputKind::Executable,
+            crate_hashes: &hashes,
+            builtin_object: false,
+            imported: &[],
+            required_instances: &[],
+            required_functions: &[],
+        },
+        flux_codegen::NativeDefinitions {
+            dependencies: &Default::default(),
+            specializations: Some(&supplied),
+            specialization_roots: None,
+        },
+        flux_codegen::ObjectOptimization::Tier(OptimizationTier::None),
+        None,
+    )
+    .unwrap();
+    let module = &mut lowered.module;
+    assert!(module.decls.iter().any(|d| supplied.contains(&d.name)));
+    assert!(!module.functions.iter().any(|f| supplied.contains(&f.name)));
+    flux_codegen::compile_object(module, Target::Aarch64AppleDarwin, OptimizationTier::None)
+        .unwrap();
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn exported_interfaces_retain_helpers_without_instantiating_dead_private_code() {
