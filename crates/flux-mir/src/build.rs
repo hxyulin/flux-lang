@@ -5361,6 +5361,8 @@ impl Builder<'_> {
                         || matches!(
                             body.exprs[*inner],
                             Expr::Array(_)
+                                | Expr::Repeat { .. }
+                                | Expr::Record { .. }
                                 | Expr::Tuple(_)
                                 | Expr::Call { .. }
                                 | Expr::Binary { .. }
