@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::build::CompileRequest;
 use crate::flib::freshness::Snapshot;
+use crate::proc_macro::local::Export;
 
 #[derive(Deserialize, Serialize)]
 struct Record {
@@ -22,17 +23,40 @@ pub(crate) struct HostCache {
 }
 
 fn path(output: &Path) -> PathBuf {
+    beside(output, ".host-fresh.json")
+}
+
+fn exports_path(output: &Path) -> PathBuf {
+    beside(output, ".host-exports.json")
+}
+
+fn beside(output: &Path, suffix: &str) -> PathBuf {
     let mut name = output.as_os_str().to_owned();
-    name.push(".host-fresh.json");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
 pub(crate) fn invalidate(output: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path(output)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
+    for path in [exports_path(output), path(output)] {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.to_string());
+            }
+            _ => {}
+        }
     }
+    Ok(())
+}
+
+/// The macros that the host at `output` exports, if a build recorded them.
+/// They only describe the current sources while [`HostCache::is_fresh`] holds.
+pub(crate) fn exports(output: &Path) -> Option<Vec<Export>> {
+    serde_json::from_slice(&std::fs::read(exports_path(output)).ok()?).ok()
+}
+
+pub(crate) fn record_exports(output: &Path, exports: &[Export]) -> Result<(), String> {
+    let bytes = serde_json::to_vec(exports).map_err(|error| error.to_string())?;
+    crate::flib::write_atomic(&exports_path(output), &bytes).map_err(|error| error.to_string())
 }
 
 impl HostCache {

@@ -15,6 +15,7 @@ use flux_proc_macro::{
 use flux_syntax::Edition;
 use flux_syntax::ast::{self, AstNode};
 use flux_syntax::{SyntaxKind, T, TextRange, TokenOrigin};
+use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -167,9 +168,19 @@ fn run(command: &mut Command, action: &str) -> Result<(), String> {
         ))
     }
 }
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ProcMacroKind")]
+enum ExportKind {
+    Derive,
+    Attribute,
+    Function,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Export {
     pub name: String,
     pub function: String,
+    #[serde(with = "ExportKind")]
     pub kind: ProcMacroKind,
     pub helpers: Vec<String>,
 }

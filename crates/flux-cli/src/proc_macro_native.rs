@@ -80,10 +80,8 @@ pub(crate) fn build_host_graph(
             native,
         },
         &output.join("runner.rs"),
-        |items| {
-            let exports = discover_exports(items, &cfg)?;
-            Ok((generate_runner(&exports), exports))
-        },
+        |items| discover_exports(items, &cfg),
+        generate_runner,
     )?
     .ok_or("cannot compile procedural macro host with flux")?;
     Ok(local::descriptors(&executable, exports))

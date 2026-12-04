@@ -10,6 +10,7 @@ use flux_codegen::Target;
 use flux_hir::SourceDb;
 use flux_intern::Symbol;
 
+use crate::proc_macro::local::Export;
 use crate::{BuildOptions, report_all};
 
 /// The crate name for a file: its stem, with anything that cannot appear
@@ -167,12 +168,16 @@ pub(crate) fn compile_cached(
 }
 
 /// Collects the actual macro crate before adding its executable entry point.
-pub(crate) fn compile_macro_host<T>(
+pub(crate) fn compile_macro_host(
     request: CompileRequest<'_>,
     runner_path: &Path,
-    generate: impl FnOnce(&flux_hir::ItemTree) -> Result<(String, T), String>,
-) -> Result<Option<T>, String> {
+    discover: impl FnOnce(&flux_hir::ItemTree) -> Result<Vec<Export>, String>,
+    generate: impl Fn(&[Export]) -> String,
+) -> Result<Option<Vec<Export>>, String> {
     request.options.validate()?;
+    if let Some(exports) = fresh_macro_host(&request, &generate)? {
+        return Ok(Some(exports));
+    }
     let _strategy = crate::builtins::compilation_scope(request.options.panic_strategy)?;
     let mut timings = Timings::new(request.options.timings, "compile scoped elapsed");
     let (mut db, root, graph) = load_sources(&request, &mut timings)?;
@@ -189,12 +194,14 @@ pub(crate) fn compile_macro_host<T>(
         report_all(&db, &mut errors);
         return Ok(None);
     }
-    let (runner, exports) = generate(&collected.items)?;
+    let exports = discover(&collected.items)?;
+    let runner = generate(&exports);
     let cache = crate::host_cache::HostCache::new(&request, Some((&runner, &original)), None)?;
     if let Some(cache) = &cache
         && cache.is_fresh(&request)?
     {
         eprintln!("fresh flux host {}", request.crate_name);
+        crate::host_cache::record_exports(request.output, &exports)?;
         return Ok(Some(exports));
     }
     crate::host_cache::invalidate(request.output)?;
@@ -217,7 +224,36 @@ pub(crate) fn compile_macro_host<T>(
     );
     let hir = collected.lower(&db);
     let cache = cache.as_ref().map(|cache| (cache, Some(original.as_str())));
-    Ok(compile_lowered(&request, &mut timings, db, hir, cache)?.then_some(exports))
+    if !compile_lowered(&request, &mut timings, db, hir, cache)? {
+        return Ok(None);
+    }
+    crate::host_cache::record_exports(request.output, &exports)?;
+    Ok(Some(exports))
+}
+
+/// The exports of a macro host that is still fresh, found without expanding
+/// its crate: unchanged sources have the exports recorded when they were built.
+fn fresh_macro_host(
+    request: &CompileRequest<'_>,
+    generate: impl Fn(&[Export]) -> String,
+) -> Result<Option<Vec<Export>>, String> {
+    let Some(exports) = crate::host_cache::exports(request.output) else {
+        return Ok(None);
+    };
+    let Ok(original) = std::fs::read_to_string(request.file) else {
+        return Ok(None);
+    };
+    let _strategy = crate::builtins::strategy_scope(request.options.panic_strategy)?;
+    let runner = generate(&exports);
+    let generated = Some((runner.as_str(), original.as_str()));
+    let Some(cache) = crate::host_cache::HostCache::new(request, generated, None)? else {
+        return Ok(None);
+    };
+    if !cache.is_fresh(request)? {
+        return Ok(None);
+    }
+    eprintln!("fresh flux host {}", request.crate_name);
+    Ok(Some(exports))
 }
 
 fn compile_host_cached(
