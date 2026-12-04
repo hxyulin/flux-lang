@@ -184,6 +184,16 @@ impl<'a> Partition<'a> {
         self.units.is_empty()
     }
 
+    /// The size of `unit`, which its compile time roughly follows.
+    pub fn weight(&self, unit: usize) -> usize {
+        let Unit { owned, copied, .. } = &self.units[unit];
+        let symbols = owned.iter().chain(copied);
+        symbols
+            .filter_map(|&symbol| self.module.functions.get(symbol))
+            .map(Function::num_values)
+            .sum()
+    }
+
     /// Identifies everything that [`Partition::module`] puts in `unit`.
     pub fn key(&self, unit: usize) -> [u8; 32] {
         let Unit {

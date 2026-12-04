@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -182,20 +182,27 @@ pub(crate) fn compile_program(
         .collect();
     let planned = start.elapsed();
     let mut objects: Vec<Option<Vec<u8>>> = entries.iter().map(Entry::read).collect();
-    let missing: Vec<usize> = (0..objects.len())
+    let mut missing: Vec<(usize, usize)> = (0..objects.len())
         .filter(|&unit| objects[unit].is_none())
+        .map(|unit| (program.weight(unit), unit))
         .collect();
+    // The largest unit decides when the build ends, so it starts first and
+    // gets threads in proportion to its size.
+    missing.sort_unstable_by_key(|&(weight, _)| std::cmp::Reverse(weight));
+    let total: usize = missing.iter().map(|&(weight, _)| weight).sum();
     let workers = crate::backend_workers::limit().get();
     let jobs = workers.min(missing.len()).max(1);
+    let threads = Threads::new(workers);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(missing.len()));
     std::thread::scope(|scope| -> Result<(), String> {
         for _ in 0..jobs {
             let work = || {
-                while let Some(&unit) =
+                while let Some(&(weight, unit)) =
                     missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
-                    let result = crate::backend_workers::with_limit(workers / jobs, || {
+                    let share = (weight * workers).div_ceil(total.max(1));
+                    let result = threads.run(share, || {
                         let mut module = program.module(unit);
                         flux_codegen::compile_unit(
                             &mut module,
@@ -232,6 +239,44 @@ pub(crate) fn compile_program(
         );
     }
     Ok(objects.into_iter().flatten().collect())
+}
+
+/// The threads of one build, divided among the units compiling at the moment.
+struct Threads {
+    count: usize,
+    idle: Mutex<usize>,
+    released: Condvar,
+}
+
+impl Threads {
+    fn new(count: usize) -> Self {
+        Self {
+            count,
+            idle: Mutex::new(count),
+            released: Condvar::new(),
+        }
+    }
+
+    /// Waits for `share` threads and runs `work` with them.
+    fn run<T>(&self, share: usize, work: impl FnOnce() -> T) -> T {
+        struct Release<'a>(&'a Threads, usize);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                *self.0.idle.lock().expect("thread count lock poisoned") += self.1;
+                self.0.released.notify_all();
+            }
+        }
+        let share = share.clamp(1, self.count);
+        let idle = self.idle.lock().expect("thread count lock poisoned");
+        let mut idle = self
+            .released
+            .wait_while(idle, |idle| *idle < share)
+            .expect("thread count lock poisoned");
+        *idle -= share;
+        drop(idle);
+        let _release = Release(self, share);
+        crate::backend_workers::with_limit(share, work)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
