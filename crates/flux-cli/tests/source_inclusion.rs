@@ -360,11 +360,17 @@ fn actual_keel_selector_include_and_generated_table() {
         &selector[target.syntax().text_range().start() as usize..selector.find(inclusion).unwrap()];
     case.write("declarations.rs", declarations);
     let inst = std::fs::read_to_string(keel.join("crates/keel-ir/src/inst.rs")).unwrap();
+    // The declaration is the body of a `text_enum!` call.
     let start = inst.find("pub enum BinaryOp {").unwrap();
     let end = start + inst[start..].find("\n}").unwrap() + 2;
-    let start = inst[..start].rfind("#[derive(").unwrap();
+    let start = inst[..start].rfind("text_enum! {").unwrap();
     case.write("binary_op.rs", &inst[start..end]);
     case.write("main.rs", format!(r#"
+macro_rules! text_enum {{
+    ($(#[$attr:meta])* pub enum $name:ident {{ $($(#[$doc:meta])* $variant:ident => $text:literal,)* }}) => {{
+        $(#[$attr])* pub enum $name {{ $($(#[$doc])* $variant,)* }}
+    }};
+}}
 include!("binary_op.rs");
 include!("declarations.rs");
 {inclusion}

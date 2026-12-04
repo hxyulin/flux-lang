@@ -142,7 +142,10 @@ fn worker() {
         sources.push(flux_hir::SourceCrate {
             root: consumer,
             name: flux_intern::Symbol::intern("consumer"),
-            dependencies: vec![(flux_intern::Symbol::intern("keel_ir"), 2)],
+            dependencies: vec![(
+                flux_intern::Symbol::intern("keel_ir"),
+                support::keel_ir::KEEL_IR,
+            )],
         });
         let hir = flux_hir::lower_sources(&mut db, &sources);
         report(&root, "syntax", &db, &db.syntax_errors());

@@ -55,7 +55,7 @@ fn unchanged_keel_float_folding_matches_rustc_default_environment() {
         package["source"]
             .as_str()
             .unwrap()
-            .ends_with("#ee0a6c4b5fadd2ff34ca73ebb7d0faa1cd3d8296")
+            .ends_with("#0166a34a0d69608d84cdca97c70d91262ef91151")
     );
     let opt = packages.iter().find(|p| p["name"] == "keel-opt").unwrap();
     let fp = PathBuf::from(opt["manifest_path"].as_str().unwrap())
@@ -116,7 +116,10 @@ fn unchanged_keel_float_folding_matches_rustc_default_environment() {
         sources.push(flux_hir::SourceCrate {
             root: consumer,
             name: flux_intern::Symbol::intern("consumer"),
-            dependencies: vec![(flux_intern::Symbol::intern("keel_ir"), 2)],
+            dependencies: vec![(
+                flux_intern::Symbol::intern("keel_ir"),
+                support::keel_ir::KEEL_IR,
+            )],
         });
         let hir = flux_hir::lower_sources(&mut db, &sources);
         let files: Vec<_> = db
