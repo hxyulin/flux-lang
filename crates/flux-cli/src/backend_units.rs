@@ -8,11 +8,55 @@ use serde::{Deserialize, Serialize};
 
 const VARIABLE: &str = "FLUX_BACKEND_UNITS";
 const PROGRAM_UNITS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-/// Smaller programs compile quickly as one module, which optimizes best.
-pub(crate) const MIN_PROGRAM_FUNCTIONS: usize = 4096;
-/// The same for an executable linked with its dependencies' objects. Its own
-/// object is rebuilt after every edit, so splitting pays off sooner.
-pub(crate) const MIN_EXECUTABLE_FUNCTIONS: usize = 1024;
+/// What [`compile_program`] compiles, which decides when it splits and what
+/// each unit copies.
+#[derive(Clone, Copy)]
+pub(crate) enum Program {
+    /// A whole program, dependencies included, lowered as one module.
+    Whole,
+    /// An executable's own object, linked with its dependencies' objects.
+    Executable,
+}
+
+impl Program {
+    /// Smaller programs compile quickly as one module, which optimizes best.
+    /// An executable's own object is rebuilt after every edit, so splitting
+    /// it pays off sooner.
+    fn min_functions(self) -> usize {
+        match self {
+            Program::Whole => 4096,
+            Program::Executable => 1024,
+        }
+    }
+
+    /// Copies let units inline what a single module would. Faster builds
+    /// inline too little to repay their size.
+    ///
+    /// On 25 arm64 benchmark kernels, an executable whose units copied
+    /// functions of up to 96 instructions, 8 calls deep, ran 4 to 5% slower
+    /// than one module, and calls through trait objects 1.6x slower: the
+    /// iterator layers around them were not copied. Copying generic and
+    /// `#[inline]` functions at any size and depth ran within 1% of one module
+    /// with 8% more code. In a whole program as large as `fluxc`, the same
+    /// copies made it 13% faster but 64% larger and doubled backend time.
+    /// There the speed comes from the size limit: 48, 64 and 96 instructions
+    /// rather than 32 made `fluxc` 6.5, 9 and 11.5% faster and 11, 15 and 33%
+    /// larger.
+    fn copies(self, full: bool) -> flux_codegen::InlineCopies {
+        match self {
+            Program::Whole => flux_codegen::InlineCopies {
+                instructions: if full { 64 } else { 0 },
+                templates: false,
+                depth: 8,
+            },
+            Program::Executable => flux_codegen::InlineCopies {
+                instructions: if full { 96 } else { 0 },
+                templates: full,
+                depth: 64,
+            },
+        }
+    }
+}
 /// The units of a fast build, which are opt-in. The number participates in
 /// executable freshness.
 pub(crate) fn count(enabled: bool) -> Result<NonZeroUsize, String> {
@@ -142,41 +186,30 @@ pub(crate) fn compile(
 /// Whether [`compile_program`] splits `lowered` rather than compiling one module.
 pub(crate) fn splits(
     lowered: &flux_codegen::LoweredCrate,
-    min_functions: usize,
+    program: Program,
 ) -> Result<bool, String> {
-    Ok(lowered.module.functions.len() >= min_functions || requested()?.is_some())
+    Ok(lowered.module.functions.len() >= program.min_functions() || requested()?.is_some())
 }
 
-/// Compiles a program as `count` units once it has `min_functions`, and
-/// reuses the objects of units that did not change since the last build of
-/// `output`.
+/// Compiles a program as `count` units once it is large enough, and reuses
+/// the objects of units that did not change since the last build of `output`.
 pub(crate) fn compile_program(
     lowered: &mut flux_codegen::LoweredCrate,
     count: NonZeroUsize,
-    min_functions: usize,
+    kind: Program,
     target: flux_codegen::Target,
     output: &Path,
     options: flux_codegen::ObjectOptions,
     timings: bool,
 ) -> Result<Vec<Vec<u8>>, String> {
-    // Copies let units inline what a single module would. Faster builds inline
-    // too little to repay their size. On 25 arm64 benchmark kernels, copies of
-    // up to 96 instructions, 8 calls deep, ran 4 to 5% slower than one module;
-    // calls through trait objects ran 1.6x slower, because the iterator layers
-    // around them were not copied. Copying generic and `#[inline]` functions
-    // at any size and depth runs within 1% of one module, with 8% more code.
     let full = matches!(
         options.optimization,
         flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::Full)
     );
-    let copies = flux_codegen::InlineCopies {
-        instructions: if full { 96 } else { 0 },
-        templates: full,
-        depth: 64,
-    };
+    let copies = kind.copies(full);
     let start = std::time::Instant::now();
     let functions = lowered.module.functions.len();
-    let split = splits(lowered, min_functions)?;
+    let split = splits(lowered, kind)?;
     let Some(program) = split
         .then(|| flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies))
         .flatten()

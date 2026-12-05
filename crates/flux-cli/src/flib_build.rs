@@ -855,7 +855,7 @@ pub(crate) fn compile_native_pipelined(
                     crate::backend_units::compile_program(
                         &mut lowered,
                         units,
-                        crate::backend_units::MIN_PROGRAM_FUNCTIONS,
+                        crate::backend_units::Program::Whole,
                         target,
                         output,
                         options.object_options(),
@@ -876,7 +876,7 @@ pub(crate) fn compile_native_pipelined(
                 && link_dependency_objects
                 && crate::backend_units::splits(
                     &lowered,
-                    crate::backend_units::MIN_EXECUTABLE_FUNCTIONS,
+                    crate::backend_units::Program::Executable,
                 )?
             {
                 // Dependencies arrive as objects, so only this crate's code is
@@ -885,7 +885,7 @@ pub(crate) fn compile_native_pipelined(
                     crate::backend_units::compile_program(
                         &mut lowered,
                         crate::backend_units::program_count()?,
-                        crate::backend_units::MIN_EXECUTABLE_FUNCTIONS,
+                        crate::backend_units::Program::Executable,
                         target,
                         output,
                         options.object_options(),
