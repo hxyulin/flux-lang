@@ -161,15 +161,18 @@ pub(crate) fn compile_program(
 ) -> Result<Vec<Vec<u8>>, String> {
     // Copies let units inline what a single module would. Faster builds inline
     // too little to repay their size. On 25 arm64 benchmark kernels, copies of
-    // up to 32 instructions ran 11% slower than one module, 96 ran 4 to 5% slower
-    // with 6% more code, and 256 ran slower again with 16% more code.
+    // up to 96 instructions, 8 calls deep, ran 4 to 5% slower than one module;
+    // calls through trait objects ran 1.6x slower, because the iterator layers
+    // around them were not copied. Copying generic and `#[inline]` functions
+    // at any size and depth runs within 1% of one module, with 8% more code.
     let full = matches!(
         options.optimization,
         flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::Full)
     );
     let copies = flux_codegen::InlineCopies {
         instructions: if full { 96 } else { 0 },
-        depth: 8,
+        templates: full,
+        depth: 64,
     };
     let start = std::time::Instant::now();
     let functions = lowered.module.functions.len();

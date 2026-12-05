@@ -274,12 +274,14 @@ single backend module. Other builds retain their
 separate native dependency objects, and their executable's own object splits the
 same way once it has 1024 functions. The executable names its own symbols by its
 package identity, not its source, so an edit rebuilds only the units it reaches.
-On 25 arm64 benchmark kernels, an edit rebuilt in 1.0 s rather than 2.5 s, and
-the program ran 4 to 5% slower than one module. Executable freshness re-resolves native
-libraries and checks their contents, search precedence, symlink targets, platform
-runtime and dynamic interfaces. Records are accepted only when the linker
-consumed the tracked inputs. A native-only change rebuilds the final executable
-while leaving unchanged checked Rust libraries reusable.
+Each unit copies the generic and `#[inline]` functions it uses, as rustc's codegen
+units do. On 25 arm64 benchmark kernels, an edit rebuilt in 1.0 s rather than
+2.5 s, and the program ran within 1% of one module with 8% more code.
+Executable freshness re-resolves native libraries and checks their contents,
+search precedence, symlink targets, platform runtime and dynamic interfaces.
+Records are accepted only when the linker consumed the tracked inputs. A
+native-only change rebuilds the final executable while leaving unchanged
+checked Rust libraries reusable.
 
 Single-unit executables that link separate dependency objects skip runtime MIR
 traversal when a checked object supplies the exact function instance.

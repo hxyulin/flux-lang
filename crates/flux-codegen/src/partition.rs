@@ -18,6 +18,10 @@ pub struct InlineCopies {
     /// The largest function copied, in instructions. One marked `#[inline]`
     /// may be four times as large.
     pub instructions: usize,
+    /// Whether generic instances and functions marked `#[inline]` are copied
+    /// whatever their size, as rustc instantiates them in each codegen unit.
+    /// Iterator chains nest many such layers, which shrink only once inlined.
+    pub templates: bool,
     /// How many calls deep the copies go.
     pub depth: usize,
 }
@@ -92,7 +96,11 @@ impl<'a> Partition<'a> {
         let small: Vec<bool> = module
             .functions
             .iter()
-            .map(|function| is_small(function, copies.instructions))
+            .map(|function| {
+                let template = source_group(&function.name).is_none() || function.attrs.inlinehint;
+                is_small(function, copies.instructions)
+                    || (copies.templates && template && is_small(function, usize::MAX / 4))
+            })
             .collect();
         let mut owned: Vec<Vec<usize>> = (0..count.get()).map(|_| Vec::new()).collect();
         for (symbol, &unit) in home.iter().enumerate() {
@@ -506,6 +514,7 @@ mod tests {
     const COUNT: NonZeroUsize = NonZeroUsize::new(8).unwrap();
     const COPIES: InlineCopies = InlineCopies {
         instructions: 4,
+        templates: false,
         depth: 1,
     };
 
@@ -590,6 +599,51 @@ mod tests {
         }
         // Its own unit defines it for other objects, and `big`'s unit inlines a copy.
         assert_eq!((definitions, copies), (1, 1));
+    }
+
+    #[test]
+    fn templates_are_copied_whatever_their_size() {
+        // A generic instance too large to copy by size, called from two source
+        // modules in different units.
+        let generic = format!("_ZN1g4work65h{}E", "c".repeat(64));
+        let body: String = (0..8)
+            .map(|i| format!(" v{} = iadd v{i}, v0\n", i + 1))
+            .collect();
+        let mut module = keel_ir::parse(&format!(
+            "func @{generic}() -> i64 cc(fast) local {{\nblock0:\n v0 = iconst.i64 3\n{body} return v8\n}}\n\
+             func @_ZN1a1x3oneE() -> i64 {{\nblock0:\n v0 = call @{generic}()\n return v0\n}}\n\
+             func @_ZN1b1y3twoE() -> i64 {{\nblock0:\n v0 = call @{generic}()\n return v0\n}}\n"
+        ))
+        .unwrap();
+        module.sync_function_attrs();
+        let definitions = |templates| {
+            let copies = InlineCopies {
+                templates,
+                ..COPIES
+            };
+            let program = Partition::new(&module, &CallHints::default(), COUNT, copies).unwrap();
+            let units: Vec<Module> = (0..program.len())
+                .map(|unit| program.module(unit))
+                .collect();
+            let unit_of = |name: &str| {
+                units
+                    .iter()
+                    .position(|u| u.functions.iter().any(|f| f.name == name))
+            };
+            assert_ne!(unit_of("_ZN1a1x3oneE"), unit_of("_ZN1b1y3twoE"));
+            for unit in &units {
+                keel_ir::verify_module(unit).unwrap();
+            }
+            // Whether each caller's unit has a definition to inline.
+            ["_ZN1a1x3oneE", "_ZN1b1y3twoE"].map(|caller| {
+                units[unit_of(caller).unwrap()]
+                    .functions
+                    .iter()
+                    .any(|f| f.name == generic)
+            })
+        };
+        assert_eq!(definitions(false).iter().filter(|&&d| d).count(), 0);
+        assert_eq!(definitions(true), [true, true]);
     }
 
     #[test]
