@@ -655,12 +655,22 @@ pub(crate) fn compile_native_pipelined(
         };
         // Whole-program lowering retains its ownership and cross-crate inlining.
         let partitioned_program = whole_program && !builtin_object && units.get() > 1;
+        // No other object names an executable's own symbols, so they can use
+        // the crate's edit-stable identity and keep their names across edits.
+        let symbol_hashes: Vec<_> = if kind == CrateType::Bin {
+            let mut stable = hashes.clone();
+            *stable.last_mut().expect("the crate itself is listed") =
+                *identities.last().expect("the crate itself is listed");
+            stable
+        } else {
+            hashes.clone()
+        };
         let compilation = (!whole_program || builtin_object).then(|| flux_codegen::Compilation {
             kind: match kind {
                 CrateType::Lib => flux_codegen::OutputKind::Library(own),
                 CrateType::Bin => flux_codegen::OutputKind::Executable,
             },
-            crate_hashes: &hashes,
+            crate_hashes: &symbol_hashes,
             imported: &imported_crates,
             required_functions: &codegen_roots,
             required_instances,
@@ -845,6 +855,7 @@ pub(crate) fn compile_native_pipelined(
                     crate::backend_units::compile_program(
                         &mut lowered,
                         units,
+                        crate::backend_units::MIN_PROGRAM_FUNCTIONS,
                         target,
                         output,
                         options.object_options(),
@@ -859,6 +870,26 @@ pub(crate) fn compile_native_pipelined(
                         target,
                         output,
                         options.panic_strategy,
+                    )
+                })?
+            } else if kind == CrateType::Bin
+                && link_dependency_objects
+                && crate::backend_units::splits(
+                    &lowered,
+                    crate::backend_units::MIN_EXECUTABLE_FUNCTIONS,
+                )?
+            {
+                // Dependencies arrive as objects, so only this crate's code is
+                // compiled. Units let an edit rebuild only the units it reaches.
+                timings.time("backend units (parallel inclusive)", || {
+                    crate::backend_units::compile_program(
+                        &mut lowered,
+                        crate::backend_units::program_count()?,
+                        crate::backend_units::MIN_EXECUTABLE_FUNCTIONS,
+                        target,
+                        output,
+                        options.object_options(),
+                        options.timings,
                     )
                 })?
             } else {

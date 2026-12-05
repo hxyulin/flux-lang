@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 const VARIABLE: &str = "FLUX_BACKEND_UNITS";
 const PROGRAM_UNITS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 /// Smaller programs compile quickly as one module, which optimizes best.
-const MIN_PROGRAM_FUNCTIONS: usize = 4096;
+pub(crate) const MIN_PROGRAM_FUNCTIONS: usize = 4096;
+/// The same for an executable linked with its dependencies' objects. Its own
+/// object is rebuilt after every edit, so splitting pays off sooner.
+pub(crate) const MIN_EXECUTABLE_FUNCTIONS: usize = 1024;
 /// The units of a fast build, which are opt-in. The number participates in
 /// executable freshness.
 pub(crate) fn count(enabled: bool) -> Result<NonZeroUsize, String> {
@@ -136,28 +139,41 @@ pub(crate) fn compile(
         .collect()
 }
 
-/// Compiles a whole program as `count` units, and reuses the objects of units
-/// that did not change since the last build of `output`.
+/// Whether [`compile_program`] splits `lowered` rather than compiling one module.
+pub(crate) fn splits(
+    lowered: &flux_codegen::LoweredCrate,
+    min_functions: usize,
+) -> Result<bool, String> {
+    Ok(lowered.module.functions.len() >= min_functions || requested()?.is_some())
+}
+
+/// Compiles a program as `count` units once it has `min_functions`, and
+/// reuses the objects of units that did not change since the last build of
+/// `output`.
 pub(crate) fn compile_program(
     lowered: &mut flux_codegen::LoweredCrate,
     count: NonZeroUsize,
+    min_functions: usize,
     target: flux_codegen::Target,
     output: &Path,
     options: flux_codegen::ObjectOptions,
     timings: bool,
 ) -> Result<Vec<Vec<u8>>, String> {
     // Copies let units inline what a single module would. Faster builds inline
-    // too little to repay their size.
+    // too little to repay their size. On 25 arm64 benchmark kernels, copies of
+    // up to 32 instructions ran 11% slower than one module, 96 ran 4 to 5% slower
+    // with 6% more code, and 256 ran slower again with 16% more code.
     let full = matches!(
         options.optimization,
         flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::Full)
     );
     let copies = flux_codegen::InlineCopies {
-        instructions: if full { 32 } else { 0 },
+        instructions: if full { 96 } else { 0 },
         depth: 8,
     };
     let start = std::time::Instant::now();
-    let split = lowered.module.functions.len() >= MIN_PROGRAM_FUNCTIONS || requested()?.is_some();
+    let functions = lowered.module.functions.len();
+    let split = splits(lowered, min_functions)?;
     let Some(program) = split
         .then(|| flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies))
         .flatten()
@@ -232,7 +248,7 @@ pub(crate) fn compile_program(
     }
     if timings || missing.len() < objects.len() {
         eprintln!(
-            "backend units reused: {}/{}, planned in {planned:.2?}, total {:.2?}",
+            "backend units reused: {}/{}, {functions} functions, planned in {planned:.2?}, total {:.2?}",
             objects.len() - missing.len(),
             objects.len(),
             start.elapsed()

@@ -271,7 +271,11 @@ A program of at least 4096 functions then compiles as 64 units in parallel, and
 copy the small functions they call, so inlining still crosses crates.
 `FLUX_BACKEND_UNITS` sets the number of units for any program size; 1 restores a
 single backend module. Other builds retain their
-separate native dependency objects. Executable freshness re-resolves native
+separate native dependency objects, and their executable's own object splits the
+same way once it has 1024 functions. The executable names its own symbols by its
+package identity, not its source, so an edit rebuilds only the units it reaches.
+On 25 arm64 benchmark kernels, an edit rebuilt in 1.0 s rather than 2.5 s, and
+the program ran 4 to 5% slower than one module. Executable freshness re-resolves native
 libraries and checks their contents, search precedence, symlink targets, platform
 runtime and dynamic interfaces. Records are accepted only when the linker
 consumed the tracked inputs. A native-only change rebuilds the final executable

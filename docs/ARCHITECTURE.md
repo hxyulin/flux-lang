@@ -99,10 +99,11 @@ indirect signatures, and validates object bytes before reuse. Opaque assembly
 and debug context keep one module and decline this cache. Each unit retains only
 its latest cached object.
 
-A large whole program splits after lowering (`flux-codegen/src/partition.rs`).
+A large whole program splits after lowering (`flux-codegen/src/partition.rs`),
+and so does the own object of a large executable linked with dependency objects.
 Ordinary functions group by source module, and a generic instance joins its
 callers when they share a unit. Each unit copies the literals, vtables and small
-functions it uses. Calls between units keep keel's `cc(fast)` through hidden
+functions it uses; a copy of a global function is private to its unit. Calls between units keep keel's `cc(fast)` through hidden
 symbols. A unit's key covers everything it contains, so unchanged units are
 found without building their modules. Symbol names and `TypeId`s come from
 package identities and definition paths, which survive source edits. Two builds

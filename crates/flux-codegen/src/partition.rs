@@ -262,7 +262,15 @@ impl<'a> Partition<'a> {
         }
         for &symbol in copied {
             match symbol.checked_sub(functions) {
-                None => module.functions.push(self.module.functions[symbol].clone()),
+                // A copy is private to its unit, even of a function that other
+                // objects call: Rust gives functions no unique address.
+                None => {
+                    let mut function = self.module.functions[symbol].clone();
+                    function.local = true;
+                    function.hidden = false;
+                    function.weak_odr = false;
+                    module.functions.push(function);
+                }
                 Some(data) => module.data.push(self.module.data[data].clone()),
             }
         }
@@ -355,7 +363,7 @@ fn source_group(symbol: &str) -> Option<&str> {
         let length: usize = rest[..digits].parse().ok()?;
         let segment = rest.get(digits..digits + length)?;
         rest = &rest[digits + length..];
-        if length == 33 && segment.starts_with('h') {
+        if is_instance_hash(segment) {
             return None;
         }
         segments += 1;
@@ -364,6 +372,14 @@ fn source_group(symbol: &str) -> Option<&str> {
         }
     }
     (end > 0).then(|| &symbol[..end])
+}
+
+/// `h` and the hex digits of a 128-bit hash (whole programs) or a 256-bit
+/// one (executables linked with dependency objects).
+fn is_instance_hash(segment: &str) -> bool {
+    segment.strip_prefix('h').is_some_and(|hex| {
+        matches!(hex.len(), 32 | 64) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 fn spread(name: &str, count: NonZeroUsize) -> usize {
@@ -384,7 +400,8 @@ fn has_no_identity(object: &DataObject) -> bool {
 fn is_small(function: &Function, limit: usize) -> bool {
     let attrs = &function.attrs;
     let limit = if attrs.inlinehint { limit * 4 } else { limit };
-    function.local
+    // Another object may replace a weak definition.
+    !attrs.weak
         && !attrs.noinline
         && !attrs.cold
         && !attrs.naked
@@ -543,5 +560,44 @@ mod tests {
         assert_eq!(changed(&keys(&program(9, 2))), 1);
         // The unit of `big` also holds a copy of `tiny`.
         assert_eq!(changed(&keys(&program(1, 9))), 2);
+    }
+
+    #[test]
+    fn global_functions_are_copied_as_private_definitions() {
+        let mut module = program(1, 2);
+        let tiny = module
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "_ZN1a1x4tinyE")
+            .unwrap();
+        tiny.local = false;
+        tiny.hidden = true;
+        tiny.attrs.noninterposable = true;
+        module.sync_function_attrs();
+        let program = Partition::new(&module, &CallHints::default(), COUNT, COPIES).unwrap();
+        let mut definitions = 0;
+        let mut copies = 0;
+        for unit in 0..program.len() {
+            let unit = program.module(unit);
+            keel_ir::verify_module(&unit).unwrap();
+            for function in unit.functions.iter().filter(|f| f.name == "_ZN1a1x4tinyE") {
+                if function.local {
+                    copies += 1;
+                } else {
+                    definitions += 1;
+                }
+            }
+        }
+        // Its own unit defines it for other objects, and `big`'s unit inlines a copy.
+        assert_eq!((definitions, copies), (1, 1));
+    }
+
+    #[test]
+    fn instances_have_no_source_group_whatever_their_hash_width() {
+        let short = format!("_ZN4core4iter3map33h{}E", "a".repeat(32));
+        let long = format!("_ZN4core4iter3map65h{}E", "b".repeat(64));
+        assert_eq!(source_group(&short), None);
+        assert_eq!(source_group(&long), None);
+        assert_eq!(source_group("_ZN4core4iter3mapE"), Some("_ZN4core4iter"));
     }
 }

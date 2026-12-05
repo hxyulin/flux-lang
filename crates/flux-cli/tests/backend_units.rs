@@ -406,3 +406,56 @@ fn optimized_whole_programs_split_and_match_rustc() {
         .unwrap();
     assert!((4..8).contains(&reused), "{stderr}");
 }
+
+#[test]
+fn executable_units_keep_their_objects_across_edits_elsewhere() {
+    let scratch =
+        support::scratch::Scratch::new(std::env::temp_dir().join("flux-executable-units"));
+    let root = scratch.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='exe-units'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='exe-units'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    let build = |source: &str, expected: &[u8]| {
+        std::fs::write(root.join("src/main.rs"), source).unwrap();
+        let output = support::process::run(
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .args(["build", "--offline", "--release", "-j2", "--manifest-path"])
+                .arg(root.join("Cargo.toml"))
+                .env("FLUX_BACKEND_UNITS", "8"),
+            root,
+            "build",
+            Duration::from_secs(120),
+        )
+        .completed();
+        support::oracle::success(&output, "executable units");
+        let actual = Command::new(root.join("target/flux/release/exe-units"))
+            .output()
+            .unwrap();
+        support::oracle::success(&actual, "unit executable");
+        assert_eq!(actual.stdout, expected);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("backend units reused: "))
+            .map(|rest| rest[..rest.find(',').unwrap()].to_owned())
+    };
+    let source = "mod a { pub fn helper(v: &[u32]) -> u32 { v.iter().map(|x| x * 7).sum() } }\n\
+                  mod b { pub fn other(v: &[u32]) -> usize { v.iter().filter(|x| **x > 2).count() } }\n\
+                  fn main() { let v = vec![1, 2, 3, 4]; println!(\"{} {}\", a::helper(&v), b::other(&v)); }\n";
+    build(source, b"70 2\n");
+    // Symbols are named by the crate's identity, not its source, so a
+    // comment changes no unit.
+    let comment = build(&format!("{source}// comment\n"), b"70 2\n");
+    assert_eq!(comment.as_deref(), Some("8/8"));
+    let body = build(&source.replace("x * 7", "x * 9"), b"90 2\n").unwrap();
+    let reused: usize = body.split('/').next().unwrap().parse().unwrap();
+    assert!(reused >= 5, "{body}");
+}
