@@ -13,6 +13,22 @@ struct Record {
     snapshot: Option<Vec<u8>>,
     semantic: [u8; 32],
     native: crate::native_link::Snapshot,
+    #[serde(default)]
+    relink: Option<Relink>,
+}
+
+/// What linking an executable again needs when only its dependencies' code
+/// changed: its own objects stay valid while their interfaces stay the same.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Relink {
+    /// The executable's own objects.
+    pub objects: Vec<crate::backend_units::ObjectFile>,
+    /// Dependency artifacts whose objects the link reads, in link order.
+    pub dependencies: Vec<PathBuf>,
+    /// The crate graph's native libraries, as name and kind.
+    pub libraries: Vec<(String, u8)>,
+    /// Hash of the global symbols the dependency objects define and need.
+    pub symbols: [u8; 32],
 }
 
 fn path(output: &Path) -> PathBuf {
@@ -26,6 +42,7 @@ pub(crate) fn record(
     snapshot: Option<&Snapshot>,
     semantic: [u8; 32],
     native: Option<crate::native_link::Snapshot>,
+    relink: Option<Relink>,
 ) -> Result<(), String> {
     let Some(native) = native else {
         // An untracked link must not inherit an older tracked result.
@@ -42,6 +59,7 @@ pub(crate) fn record(
         snapshot: snapshot.map(Snapshot::to_bytes).transpose()?,
         semantic,
         native,
+        relink,
     };
     crate::flib::write_atomic(
         &path(output),
@@ -75,6 +93,37 @@ pub(crate) fn is_fresh(
         return Ok(false);
     }
     Ok(record.native.is_fresh() && hash_file(output).ok() == Some(record.output))
+}
+
+/// The snapshot and relink inputs of an executable whose sources,
+/// configuration and published dependency hashes are unchanged, while some
+/// dependency contents differ. The first `published` dependency hashes are
+/// the ones the executable's own objects depend on; the rest name dependency
+/// contents. The returned snapshot names the current contents.
+pub(crate) fn relinkable(
+    output: &Path,
+    configuration: &[u8],
+    dependencies: &[[u8; 32]],
+    published: usize,
+    environment: Option<&BTreeMap<String, String>>,
+) -> Result<Option<(Snapshot, Relink)>, String> {
+    let Some(Record {
+        snapshot: Some(bytes),
+        relink: Some(relink),
+        ..
+    }) = read(output)
+    else {
+        return Ok(None);
+    };
+    let Ok(mut snapshot) = Snapshot::from_bytes(&bytes) else {
+        return Ok(None);
+    };
+    if !snapshot.relink_dependencies(published, dependencies)
+        || !snapshot.is_fresh(configuration, dependencies, environment)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((snapshot, relink)))
 }
 
 /// Called only after current macro expansion and HIR diagnostics have completed.

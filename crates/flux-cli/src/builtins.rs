@@ -107,6 +107,25 @@ pub(crate) fn object_hash(optimized: bool) -> Option<&'static [u8]> {
     selected()?.object_hash(optimized)
 }
 
+/// The selected suite's native object for a program tier, read without
+/// decoding the suite when it is not active yet.
+pub(crate) fn link_object(optimized: bool) -> Option<std::borrow::Cow<'static, [u8]>> {
+    if let Some(suite) = active() {
+        return suite
+            .use_object(optimized)
+            .then_some(suite.object.as_deref())
+            .flatten()
+            .map(std::borrow::Cow::Borrowed);
+    }
+    selected()?.object_hash(optimized)?;
+    let suite = selected()?;
+    let archive = suite.archive.lock().unwrap_or_else(|e| e.into_inner());
+    let archive = archive.as_ref()?;
+    Some(std::borrow::Cow::Owned(
+        archive.index.object(&archive.bytes)?.to_vec(),
+    ))
+}
+
 pub(crate) fn payload_checksum() -> Option<[u8; 32]> {
     selected().map(|suite| suite.payload_checksum)
 }

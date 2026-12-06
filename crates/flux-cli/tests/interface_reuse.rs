@@ -66,6 +66,11 @@ fn build_around(
             .replace("VALUE", &value.to_string())
             .replace("GENERIC", &generic.to_string())
         + around.1;
+    build_source(root, &text, release)
+}
+
+/// Builds with `text` as `base`'s source.
+fn build_source(root: &Path, text: &str, release: bool) -> (String, String) {
     std::fs::write(root.join("base/src/lib.rs"), text).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
     command.args(["build", "--offline", "-j2", "--manifest-path"]);
@@ -100,6 +105,17 @@ fn body_edits_reuse_dependents_and_interface_edits_rebuild_them() {
     assert_eq!(output, "6 15\n");
     assert!(stderr.contains("Compiling base"), "{stderr}");
     assert!(!stderr.contains("Compiling mid"), "{stderr}");
+    assert!(stderr.contains("Relinked app"), "{stderr}");
+
+    // A body that adds generic instances to `base`'s object changes what
+    // `app`'s object may import, so `app` compiles again.
+    let added = BASE
+        .replace("VALUE", "[1u64, 2].iter().copied().sum::<u64>() as u32")
+        .replace("GENERIC", "10");
+    let (stderr, output) = build_source(root, &added, false);
+    assert_eq!(output, "6 15\n");
+    assert!(stderr.contains("Compiling app"), "{stderr}");
+    build(root, 3, 10, false);
 
     // A generic body, which `mid` compiled its own copy of.
     let (stderr, output) = build(root, 3, 20, false);

@@ -295,6 +295,20 @@ fn compile_request_pipelined(
         crate::flib_build::replay_warnings(&request.output);
         return Ok(true);
     }
+    if !request.library
+        && crate::flib_build::relink_executable(
+            &source,
+            &request.output,
+            options,
+            libraries,
+            &native,
+            artifacts,
+        )?
+    {
+        eprintln!("Relinked {}", request.name);
+        crate::flib_build::replay_warnings(&request.output);
+        return Ok(true);
+    }
     eprintln!("Compiling {}", request.name);
     crate::backend_workers::with_limit(workers, || {
         crate::flib_build::compile_native_pipelined(

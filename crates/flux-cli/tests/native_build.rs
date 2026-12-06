@@ -337,15 +337,16 @@ fn diamond_build_reuses_inputs_and_recovers_from_failures() {
     // A corrupted record or executable cannot authorize reuse.
     f.write("target/flux/debug/app.fresh.json", "incomplete record");
     assert!(f.success(&[], "second").contains("Compiling app"));
+    // Its own objects are checked separately, so it links again from them.
     f.write("target/flux/debug/app", "corrupt executable");
-    assert!(f.success(&[], "second").contains("Compiling app"));
+    assert!(f.success(&[], "second").contains("Relinked app"));
     f.run(b"23 second\n");
-    // A body edit keeps `shared`'s interface, so its dependents stay.
+    // A body edit keeps `shared`'s interface, so its dependents stay and the
+    // executable only links again.
     f.write("shared/src/lib.rs", "pub fn value()->u32 { 20 }\n");
     let changed = f.success(&[], "second");
-    for name in ["shared", "app"] {
-        assert!(changed.contains(&format!("Compiling {name}")), "{changed}");
-    }
+    assert!(changed.contains("Compiling shared"), "{changed}");
+    assert!(changed.contains("Relinked app"), "{changed}");
     for name in ["left", "right"] {
         assert!(changed.contains(&format!("Fresh {name}")), "{changed}");
     }

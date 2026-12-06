@@ -698,6 +698,9 @@ pub(crate) fn compile_native_pipelined(
     let mut object_requirements = Vec::new();
     let function_summary = std::cell::OnceCell::new();
     let mut linked = None;
+    // Set when an executable's own objects can be linked again later.
+    let mut own_files = None;
+    let mut imported_symbols = None;
     let object = if metadata_only {
         None
     } else {
@@ -771,7 +774,7 @@ pub(crate) fn compile_native_pipelined(
                     lower(None)
                 }
                 .ok()?;
-                let objects =
+                let (objects, _) =
                     compile_executable_object(&mut module, target, output, options, &mut timings)
                         .ok()?;
                 link_executable(
@@ -833,9 +836,10 @@ pub(crate) fn compile_native_pipelined(
                 && !state.objects.is_empty()
                 && native_cutoff_enabled()
             {
-                let defined = timings.time("native dependency symbols", || {
-                    native_function_symbols(&state.objects)
+                let (defined, symbols) = timings.time("native dependency symbols", || {
+                    dependency_symbols(&state.objects)
                 })?;
+                imported_symbols = Some(symbols);
                 let compilation = compilation.expect("separate executable has native requirements");
                 let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
                     flux_codegen::lower_native_object(
@@ -943,7 +947,10 @@ pub(crate) fn compile_native_pipelined(
                     )
                 })?
             } else if kind == CrateType::Bin && link_dependency_objects {
-                compile_executable_object(&mut lowered, target, output, options, &mut timings)?
+                let (objects, files) =
+                    compile_executable_object(&mut lowered, target, output, options, &mut timings)?;
+                own_files = Some(files);
+                objects
             } else if kind == CrateType::Lib
                 && crate::backend_units::splits(
                     &lowered,
@@ -980,7 +987,9 @@ pub(crate) fn compile_native_pipelined(
                     options,
                     native: &effective_native,
                     dependencies: &state.objects,
-                    objects: &object.expect("executable compilation emits an object"),
+                    objects: object
+                        .as_deref()
+                        .expect("executable compilation emits an object"),
                     specialization: None,
                 },
                 &mut timings,
@@ -1004,18 +1013,29 @@ pub(crate) fn compile_native_pipelined(
             &dependency_hashes,
             macro_freshness,
         )?;
-        // Resolve and hash again after linking. A changing archive or search
-        // result must not authorize reuse of a link made from earlier inputs.
-        let native_after = crate::native_link::Snapshot::capture(&effective_native).ok();
-        let stable_native = match (native_before, native_after) {
-            (Some(before), Some(after))
-                if before == after && after.matches_consumed(&consumed_native) =>
-            {
-                Some(after)
+        let stable_native = stable_native(&effective_native, &consumed_native, native_before);
+        let relink = match own_files {
+            Some(files) if !options.optimized() => {
+                let symbols = match imported_symbols {
+                    Some(symbols) => Some(symbols),
+                    None => dependency_symbols(&state.objects)
+                        .ok()
+                        .map(|(_, hash)| hash),
+                };
+                symbols.and_then(|symbols| {
+                    relink_inputs(
+                        output,
+                        files,
+                        object.as_deref(),
+                        &state.objects,
+                        &hir.items.native_libraries,
+                        symbols,
+                    )
+                })
             }
             _ => None,
         };
-        crate::artifact_cache::record(output, freshness.as_ref(), hash, stable_native)?;
+        crate::artifact_cache::record(output, freshness.as_ref(), hash, stable_native, relink)?;
     } else {
         let dependency_hashes: Vec<_> = state.dependencies.iter().map(|d| d.hash).collect();
         let freshness = if input.host_macros.is_some() {
@@ -1230,14 +1250,17 @@ fn compile_executable_object(
     output: &Path,
     options: BuildOptions,
     timings: &mut crate::build::Timings,
-) -> Result<Vec<Vec<u8>>, String> {
+) -> Result<crate::backend_units::ObjectsWithFiles, String> {
     let program = crate::backend_units::Program::Executable;
     let units = program.units(options.codegen_units)?;
     if !crate::backend_units::splits(module, program, units)? {
-        return Ok(vec![compile_object(module, target, options, timings)?]);
+        return Ok((
+            vec![compile_object(module, target, options, timings)?],
+            None,
+        ));
     }
     timings.time("backend units (parallel inclusive)", || {
-        crate::backend_units::compile_program(
+        crate::backend_units::compile_program_files(
             module,
             units,
             program,
@@ -1366,7 +1389,7 @@ fn specialize_on_demand(
     // The first executable object exposes dependency calls and their native
     // reachability. Never publish or execute a probe image.
     let mut scout = timings.time("specialization probe lowering", || lower(&calls))?;
-    let scout =
+    let (scout, _) =
         compile_executable_object(&mut scout, link.target, link.output, link.options, timings)?;
     let probe_link = ExecutableLink {
         objects: &scout,
@@ -1411,7 +1434,7 @@ fn specialize_on_demand(
         )
         .ok_or("cannot lower required dependency specializations")?;
     let mut module = timings.time("mono + keel lowering", || lower(&specialized.symbols))?;
-    let objects =
+    let (objects, _) =
         compile_executable_object(&mut module, link.target, link.output, link.options, timings)?;
     let result = link_executable(
         ExecutableLink {
@@ -1478,15 +1501,11 @@ fn with_executable_inputs<T>(
         .zip(&names)
         .map(|(bytes, name)| flux_codegen::ObjectInput { name, bytes })
         .collect();
-    if let Some(suite) =
-        crate::builtins::active().filter(|s| s.use_object(link.options.optimized()))
-    {
+    let builtins = crate::builtins::link_object(link.options.optimized());
+    if let Some(bytes) = builtins.as_deref() {
         inputs.push(flux_codegen::ObjectInput {
             name: "flux-builtins",
-            bytes: suite
-                .object
-                .as_deref()
-                .expect("selected suite object exists"),
+            bytes,
         });
     }
     let names: Vec<_> = link
@@ -1509,6 +1528,222 @@ fn with_executable_inputs<T>(
         }));
     }
     f(&inputs)
+}
+
+/// The native inputs of a finished link, when resolving them again after
+/// linking finds the same files. A changing archive or search result must not
+/// authorize reuse of a link made from earlier inputs.
+fn stable_native(
+    native: &flux_codegen::NativeLink,
+    consumed: &flux_codegen::NativeLinkInputs,
+    before: Option<crate::native_link::Snapshot>,
+) -> Option<crate::native_link::Snapshot> {
+    let after = crate::native_link::Snapshot::capture(native).ok()?;
+    (before.as_ref() == Some(&after) && after.matches_consumed(consumed)).then_some(after)
+}
+
+/// What linking an unoptimized executable again needs, or `None` when its
+/// own objects cannot be read back.
+fn relink_inputs(
+    output: &Path,
+    files: Option<Vec<crate::backend_units::ObjectFile>>,
+    objects: Option<&[Vec<u8>]>,
+    dependencies: &[(std::path::PathBuf, Vec<u8>)],
+    libraries: &[flux_hir::NativeLibrary],
+    symbols: [u8; 32],
+) -> Option<crate::artifact_cache::Relink> {
+    let objects = match files {
+        Some(files) => files,
+        None => {
+            // A single object has no unit cache, so keep a copy.
+            let [object] = objects? else { return None };
+            let mut path = output.as_os_str().to_owned();
+            path.push(".relink.o");
+            let path = std::path::PathBuf::from(path);
+            crate::flib::write_atomic(&path, object).ok()?;
+            vec![(path, *blake3::hash(object).as_bytes())]
+        }
+    };
+    // Each artifact's objects are adjacent.
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    for (path, _) in dependencies {
+        if paths.last() != Some(path) {
+            paths.push(path.clone());
+        }
+    }
+    Some(crate::artifact_cache::Relink {
+        objects,
+        dependencies: paths,
+        libraries: libraries
+            .iter()
+            .map(|library| {
+                let kind = match library.kind {
+                    flux_hir::NativeKind::Dylib => 0,
+                    flux_hir::NativeKind::Static => 1,
+                    flux_hir::NativeKind::Framework => 2,
+                };
+                (library.name.as_str().to_owned(), kind)
+            })
+            .collect(),
+        symbols,
+    })
+}
+
+/// The functions dependency objects define, and a hash of every global
+/// symbol they define or need. An executable's own objects define the generic
+/// instances its dependencies need and import the ones they define.
+fn dependency_symbols(
+    objects: &[(std::path::PathBuf, Vec<u8>)],
+) -> Result<(std::collections::HashSet<String>, [u8; 32]), String> {
+    use object::{Object, ObjectSymbol};
+
+    let mut functions = std::collections::HashSet::new();
+    let mut defined = Vec::new();
+    let mut needed = Vec::new();
+    for (path, bytes) in objects {
+        let object = object::File::parse(bytes.as_slice()).map_err(|error| {
+            format!(
+                "cannot read native symbols from {}: {error}",
+                path.display()
+            )
+        })?;
+        for symbol in object.symbols().filter(|symbol| !symbol.is_local()) {
+            let Ok(name) = symbol.name() else { continue };
+            let name = if object.format() == object::BinaryFormat::MachO {
+                name.strip_prefix('_').unwrap_or(name)
+            } else {
+                name
+            };
+            if symbol.is_undefined() {
+                needed.push(name);
+            } else {
+                if symbol.is_definition() && symbol.kind() == object::SymbolKind::Text {
+                    functions.insert(name.to_owned());
+                }
+                defined.push(name);
+            }
+        }
+    }
+    let mut hash = blake3::Hasher::new();
+    for names in [&mut defined, &mut needed] {
+        names.sort_unstable();
+        names.dedup();
+        hash.update(&(names.len() as u64).to_le_bytes());
+        for name in names.iter() {
+            hash.update(&(name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+        }
+    }
+    Ok((functions, *hash.finalize().as_bytes()))
+}
+
+/// Links an unoptimized executable again from its cached objects when only
+/// its dependencies' code changed. Its own objects depend on its sources and
+/// configuration, the hashes its dependencies publish, and the symbols their
+/// objects define, so they stay valid while all of those match.
+pub(crate) fn relink_executable(
+    input: &SourceInput,
+    output: &Path,
+    options: BuildOptions,
+    libraries: ExternalLibraries<'_>,
+    native: &flux_codegen::NativeLink,
+    artifacts: &crate::flib::semantic::FreshArtifacts,
+) -> Result<bool, String> {
+    if options.optimized() || whole_program_native(native) {
+        return Ok(false);
+    }
+    let (config, dependencies, published) = freshness_configuration(
+        input,
+        options,
+        libraries,
+        CrateType::Bin,
+        native,
+        false,
+        artifacts,
+    )?;
+    let Some((snapshot, relink)) = crate::artifact_cache::relinkable(
+        output,
+        &config,
+        &dependencies,
+        published,
+        input.environment.as_ref(),
+    )?
+    else {
+        return Ok(false);
+    };
+    let _strategy = crate::builtins::strategy_scope(options.panic_strategy)?;
+    let mut timings = crate::build::Timings::new(options.timings, "relink scoped elapsed");
+    let mut objects = Vec::with_capacity(relink.objects.len());
+    for (path, hash) in &relink.objects {
+        match std::fs::read(path) {
+            Ok(bytes) if blake3::hash(&bytes).as_bytes() == hash => objects.push(bytes),
+            _ => return Ok(false),
+        }
+    }
+    // Only artifacts of the current dependency graph, whose contents the
+    // snapshot now names.
+    let current: std::collections::HashSet<&Path> = libraries
+        .externs
+        .iter()
+        .map(|(_, path)| path.as_path())
+        .chain(libraries.dependency_files.into_iter().flatten().copied())
+        .collect();
+    let mut linked = Vec::new();
+    for path in &relink.dependencies {
+        if !current.contains(path.as_path()) {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let index = crate::flib::ArchiveIndex::decode(&bytes).map_err(|e| e.to_string())?;
+        let Some(object) = index.object(&bytes) else {
+            return Ok(false);
+        };
+        for object in crate::flib::unpack_objects(object).map_err(|e| e.to_string())? {
+            linked.push((path.clone(), object.to_vec()));
+        }
+    }
+    if dependency_symbols(&linked)?.1 != relink.symbols {
+        return Ok(false);
+    }
+    let mut effective_native = options.native_link(native);
+    for (name, kind) in &relink.libraries {
+        let kind = match kind {
+            0 => flux_hir::NativeKind::Dylib,
+            1 => flux_hir::NativeKind::Static,
+            2 => flux_hir::NativeKind::Framework,
+            _ => return Ok(false),
+        };
+        effective_native.add_library(flux_hir::NativeLibrary {
+            name: flux_intern::Symbol::intern(name),
+            kind,
+        });
+    }
+    let (warnings, consumed, before) = link_executable(
+        ExecutableLink {
+            output,
+            target: flux_codegen::Target::host().ok_or("unsupported host target")?,
+            name: &input.name,
+            options,
+            native: &effective_native,
+            dependencies: &linked,
+            objects: &objects,
+            specialization: None,
+        },
+        &mut timings,
+    )?;
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    // A relinked output has no crate hash to reuse after expansion.
+    crate::artifact_cache::record(
+        output,
+        Some(&snapshot),
+        [0; 32],
+        stable_native(&effective_native, &consumed, before),
+        Some(relink),
+    )?;
+    Ok(true)
 }
 
 fn link_executable(
@@ -1818,7 +2053,7 @@ pub(crate) fn is_fresh_with_capability(
     let Ok(artifact) = artifacts.read(output) else {
         return Ok(false);
     };
-    let (config, dependencies) = freshness_configuration(
+    let (config, dependencies, _) = freshness_configuration(
         input,
         options,
         libraries,
@@ -1848,7 +2083,7 @@ pub(crate) fn is_binary_fresh(
     native: &flux_codegen::NativeLink,
     artifacts: &crate::flib::semantic::FreshArtifacts,
 ) -> Result<bool, String> {
-    let (config, dependencies) = freshness_configuration(
+    let (config, dependencies, _) = freshness_configuration(
         input,
         options,
         libraries,
@@ -1860,6 +2095,10 @@ pub(crate) fn is_binary_fresh(
     crate::artifact_cache::is_fresh(output, &config, &dependencies, input.environment.as_ref())
 }
 
+/// A crate's freshness configuration, its dependency hashes, and how many
+/// leading ones are published hashes rather than contents.
+type FreshnessInputs = (Vec<u8>, Vec<[u8; 32]>, usize);
+
 fn freshness_configuration(
     input: &SourceInput,
     options: BuildOptions,
@@ -1868,7 +2107,7 @@ fn freshness_configuration(
     native: &flux_codegen::NativeLink,
     metadata_only: bool,
     artifacts: &crate::flib::semantic::FreshArtifacts,
-) -> Result<(Vec<u8>, Vec<[u8; 32]>), String> {
+) -> Result<FreshnessInputs, String> {
     options.validate()?;
     let _strategy = crate::builtins::strategy_scope(options.panic_strategy)?;
     let mut dependencies = crate::flib::semantic::embedded_hashes()?;
@@ -1883,6 +2122,7 @@ fn freshness_configuration(
         contents
     });
     dependencies.extend(identities.ordered);
+    let published = dependencies.len();
     dependencies.extend(contents.into_iter().flatten());
     let aliases: Vec<_> = externs
         .iter()
@@ -1902,7 +2142,7 @@ fn freshness_configuration(
         native,
         libraries.macro_freshness(),
     )?;
-    Ok((config, dependencies))
+    Ok((config, dependencies, published))
 }
 
 #[cfg(test)]

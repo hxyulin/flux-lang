@@ -72,6 +72,13 @@ which large programs compile as cached units; ordinary object builds retain sepa
 Native records re-resolve archives, search paths, runtime files and SDK interface
 semantics, and verify the bytes actually consumed during linking.
 
+An unoptimized executable linked with dependency objects records its own
+object files. When only dependency contents changed, with the same sources,
+configuration and published dependency hashes, it links again from those files
+(`Relinked`). The global symbols the dependency objects define and need must
+also match, because its own objects define the generic instances its
+dependencies need and import the ones they define.
+
 Procedural macros still execute before their consumers can reuse checked code.
 After HIR lowering, the canonical crate identity includes actual expansion tokens,
 hygiene, includes, environment observations and exact dependencies. An unchanged

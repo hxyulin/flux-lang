@@ -296,6 +296,22 @@ impl Snapshot {
     }
 
     /// Encodes a snapshot for metadata section two.
+    /// Replaces the dependency hashes when the first `published` of them
+    /// are unchanged. Returns whether they were.
+    pub(crate) fn relink_dependencies(
+        &mut self,
+        published: usize,
+        dependencies: &[[u8; 32]],
+    ) -> bool {
+        if published > dependencies.len()
+            || self.dependencies.get(..published) != Some(&dependencies[..published])
+        {
+            return false;
+        }
+        self.dependencies = dependencies.to_vec();
+        true
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut e = Encoder::new();
         self.encode(&mut e).map_err(|e| e.to_string())?;

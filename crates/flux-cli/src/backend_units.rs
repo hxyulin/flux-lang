@@ -155,7 +155,8 @@ pub(crate) fn compile(
                                         panic_strategy,
                                     )
                                 });
-                            let cached = entry.as_ref().and_then(Entry::read);
+                            let cached =
+                                entry.as_ref().and_then(Entry::read).map(|(bytes, _)| bytes);
                             let hit = cached.is_some();
                             let result = if let Some(bytes) = cached {
                                 Ok(bytes)
@@ -170,7 +171,7 @@ pub(crate) fn compile(
                                 )
                             };
                             if !hit && let (Some(entry), Ok(bytes)) = (&entry, &result) {
-                                entry.record(bytes);
+                                let _ = entry.record(bytes);
                             }
                             results
                                 .lock()
@@ -228,6 +229,29 @@ pub(crate) fn compile_program(
     options: flux_codegen::ObjectOptions,
     timings: bool,
 ) -> Result<Vec<Vec<u8>>, String> {
+    compile_program_files(lowered, count, kind, salt, target, output, options, timings)
+        .map(|(objects, _)| objects)
+}
+
+/// A cached object file and the blake3 hash of its contents.
+pub(crate) type ObjectFile = (PathBuf, [u8; 32]);
+
+/// Objects, and their cache files when every one has a file.
+pub(crate) type ObjectsWithFiles = (Vec<Vec<u8>>, Option<Vec<ObjectFile>>);
+
+/// Like [`compile_program`], and also names the cache file of each object
+/// when every unit is cached on disk.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_program_files(
+    lowered: &mut flux_codegen::LoweredCrate,
+    count: NonZeroUsize,
+    kind: Program,
+    salt: &str,
+    target: flux_codegen::Target,
+    output: &Path,
+    options: flux_codegen::ObjectOptions,
+    timings: bool,
+) -> Result<ObjectsWithFiles, String> {
     let full = matches!(
         options.optimization,
         flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::Full)
@@ -243,7 +267,7 @@ pub(crate) fn compile_program(
         .flatten()
     else {
         return flux_codegen::compile_lowered_object(lowered, target, options, None)
-            .map(|object| vec![object])
+            .map(|object| (vec![object], None))
             .map_err(|e| e.to_string());
     };
     let directory = output.with_extension("backend-units");
@@ -267,8 +291,16 @@ pub(crate) fn compile_program(
         })
         .collect();
     let planned = start.elapsed();
-    let mut objects: Vec<Option<Vec<u8>>> =
-        entries.iter().map(|entry| entry.as_ref()?.read()).collect();
+    let mut files: Vec<Option<[u8; 32]>> = vec![None; entries.len()];
+    let mut objects: Vec<Option<Vec<u8>>> = entries
+        .iter()
+        .zip(&mut files)
+        .map(|(entry, file)| {
+            let (bytes, hash) = entry.as_ref()?.read()?;
+            *file = Some(hash);
+            Some(bytes)
+        })
+        .collect();
     let mut missing: Vec<(usize, usize)> = (0..objects.len())
         .filter(|&unit| objects[unit].is_none())
         .map(|unit| (program.weight(unit), unit))
@@ -285,13 +317,14 @@ pub(crate) fn compile_program(
     let compile = |unit: usize| {
         let mut module = program.module(unit);
         let result = flux_codegen::compile_unit(&mut module, &lowered.call_hints, target, options);
-        if let (Ok(object), Some(entry)) = (&result, &entries[unit]) {
-            entry.record(object);
-        }
+        let file = match (&result, &entries[unit]) {
+            (Ok(object), Some(entry)) => entry.record(object),
+            _ => None,
+        };
         results
             .lock()
             .expect("backend results lock poisoned")
-            .push((unit, result));
+            .push((unit, result, file));
     };
     let claim = || missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     // A library whose dependents are still compiling keeps one slot, but the
@@ -333,8 +366,9 @@ pub(crate) fn compile_program(
         }
         Ok(())
     })?;
-    for (unit, result) in results.into_inner().expect("backend results lock poisoned") {
+    for (unit, result, file) in results.into_inner().expect("backend results lock poisoned") {
         objects[unit] = Some(result.map_err(|e| e.to_string())?);
+        files[unit] = file;
     }
     if timings || missing.len() < objects.len() {
         eprintln!(
@@ -344,7 +378,12 @@ pub(crate) fn compile_program(
             start.elapsed()
         );
     }
-    Ok(objects.into_iter().flatten().collect())
+    let files = entries
+        .iter()
+        .zip(files)
+        .map(|(entry, hash)| Some((entry.as_ref()?.object.clone(), hash?)))
+        .collect();
+    Ok((objects.into_iter().flatten().collect(), files))
 }
 
 /// The threads of one build, divided among the units compiling at the moment.
@@ -445,16 +484,18 @@ impl Entry {
         }
     }
 
-    fn read(&self) -> Option<Vec<u8>> {
+    /// The cached object and its hash, when its key matches.
+    fn read(&self) -> Option<(Vec<u8>, [u8; 32])> {
         let record: Record = serde_json::from_slice(&std::fs::read(&self.metadata).ok()?).ok()?;
         if record.key != self.key {
             return None;
         }
         let bytes = std::fs::read(&self.object).ok()?;
-        (blake3::hash(&bytes).as_bytes() == &record.object).then_some(bytes)
+        (blake3::hash(&bytes).as_bytes() == &record.object).then_some((bytes, record.object))
     }
 
-    fn record(&self, bytes: &[u8]) {
+    /// Caches `bytes` and returns their hash, or `None` when writing failed.
+    fn record(&self, bytes: &[u8]) -> Option<[u8; 32]> {
         let record = Record {
             key: self.key,
             object: *blake3::hash(bytes).as_bytes(),
@@ -464,8 +505,12 @@ impl Entry {
                 serde_json::to_vec(&record).expect("unit record contains only byte arrays");
             crate::flib::write_atomic(&self.metadata, &metadata)
         });
-        if let Err(error) = result {
-            eprintln!("warning: cannot cache backend unit: {error}");
+        match result {
+            Ok(()) => Some(record.object),
+            Err(error) => {
+                eprintln!("warning: cannot cache backend unit: {error}");
+                None
+            }
         }
     }
 }
