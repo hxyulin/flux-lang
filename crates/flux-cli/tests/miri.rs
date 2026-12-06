@@ -13,6 +13,7 @@ fn interpreted_output_matches_rustc() {
         r#"
 fn apply(f: fn(u32) -> u32, value: u32) -> u32 { f(value) }
 fn main() {
+    assert_eq!(size_of::<u32>(), 4);
     let values = vec![7, apply(|x| x * 2, 21)];
     let offset = values[0];
     let add: Box<dyn Fn(u32) -> u32> = Box::new(move |x| x + offset);
@@ -93,6 +94,23 @@ fn main() {
         String::from_utf8_lossy(&actual.stderr)
     );
     assert_eq!(actual.stdout, b"test\nenv\n");
+}
+
+#[test]
+fn interpreted_foreign_symbols() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/run/foreign_macro_items.rs");
+    let actual = Command::new(env!("CARGO_BIN_EXE_fluxc"))
+        .arg("miri")
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        actual.status.success(),
+        "{}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(actual.stdout, b"23 47\n");
 }
 
 #[test]

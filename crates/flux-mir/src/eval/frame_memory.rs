@@ -460,6 +460,7 @@ impl Evaluator<'_> {
         if let Value::Static(id) = base
             && self.is_runtime()
         {
+            let id = self.runtime_linked_static(id);
             let ty = self.sigs.consts[id];
             if !self.items.consts[id].is_static_mut()
                 && !flux_solve::traits::has_interior_mutability(self.items, self.sigs, ty)

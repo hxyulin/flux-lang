@@ -2690,6 +2690,7 @@ impl<'a> Evaluator<'a> {
     /// not read a `static mut`, whose value may change; a static's
     /// initializer reads its initial value.
     fn static_value(&mut self, id: ConstId, range: TextRange) -> Result<Value, EvalError> {
+        let id = self.runtime_linked_static(id);
         let in_static = self
             .in_progress
             .first()
@@ -4198,7 +4199,7 @@ impl<'a> Evaluator<'a> {
                 )
             }
             Operand::Const(constant) => match *constant {
-                Constant::Static { id, .. } => Ok(Value::Static(id)),
+                Constant::Static { id, .. } => Ok(Value::Static(self.runtime_linked_static(id))),
                 Constant::ItemRef { id, args, .. } => {
                     let instance = flux_ty::ConstInstance {
                         konst: id,

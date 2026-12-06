@@ -5,7 +5,7 @@ use std::io::Read;
 use std::sync::Arc;
 
 use flux_hir::{Diagnostic, FunctionId, Hir};
-
+use flux_intern::Symbol;
 use flux_syntax::TextRange;
 use flux_ty::{GenericArgs, IntTy, Metadata, Signatures, Ty, TyKind};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -39,6 +39,7 @@ pub(super) struct Runtime<'a> {
     bodies: &'a FxHashMap<flux_ty::Instance, Body>,
     args: &'a [OsString],
     environment: FxHashMap<Vec<u8>, Vec<u8>>,
+    exported_statics: FxHashMap<Symbol, ConstId>,
     heap: FxHashSet<u64>,
     freed: FxHashSet<u64>,
     argv: Option<(Value, Value)>,
@@ -121,6 +122,11 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
                     value.as_encoded_bytes().to_vec(),
                 )
             })
+            .collect(),
+        exported_statics: items
+            .consts
+            .iter()
+            .filter_map(|(id, data)| Some((data.export_symbol?, id)))
             .collect(),
         heap: FxHashSet::default(),
         freed: FxHashSet::default(),
@@ -213,7 +219,20 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
 
 impl<'a> Evaluator<'a> {
     pub(super) fn is_runtime(&self) -> bool {
-        self.runtime.is_some() && self.in_progress.is_empty()
+        self.runtime.is_some() && self.in_progress.is_empty() && self.inline_depth == 0
+    }
+
+    pub(super) fn runtime_linked_static(&self, id: ConstId) -> ConstId {
+        if let Some(runtime) = &self.runtime
+            && self.in_progress.is_empty()
+            && self.inline_depth == 0
+            && let Some(symbol) = self.items.consts[id].extern_symbol
+            && let Some(&definition) = runtime.exported_statics.get(&symbol)
+            && self.sigs.consts[definition] == self.sigs.consts[id]
+        {
+            return definition;
+        }
+        id
     }
 
     pub(super) fn runtime_place_pointer(
@@ -508,12 +527,12 @@ impl<'a> Evaluator<'a> {
 
     pub(super) fn foreign(
         &mut self,
-        function: FunctionId,
+        id: FunctionId,
         args: Vec<Value>,
         generics: GenericArgs,
         range: TextRange,
     ) -> Result<Value, EvalError> {
-        let function = &self.items.functions[function];
+        let function = &self.items.functions[id];
         let name = function.link_name.unwrap_or(function.name);
         match (function.intrinsic, args.as_slice()) {
             (Some(flux_hir::Intrinsic::BlackBox), [value]) => return Ok(value.clone()),
@@ -574,10 +593,17 @@ impl<'a> Evaluator<'a> {
             }
             ("getpid", []) => Ok(integer(u128::from(std::process::id()), IntTy::I32)),
             ("abs", [value]) => {
-                let result = (bits(value, range)? as i32)
+                // A C int can appear in MIR as one or more transparent wrappers.
+                let sig = &self.sigs[id];
+                let [param] = sig.params.as_ref() else {
+                    return Err(error(range, "invalid abs signature".into()));
+                };
+                let int = Ty::int(IntTy::I32);
+                let value = self.transmute(value.clone(), *param, int, range)?;
+                let result = (bits(&value, range)? as i32)
                     .checked_abs()
                     .ok_or_else(|| error(range, "arithmetic precondition violated".into()))?;
-                Ok(integer(result as u128, IntTy::I32))
+                self.transmute(integer(result as u128, IntTy::I32), int, sig.ret, range)
             }
             ("strlen", [value]) => Ok(integer(
                 self.runtime_c_string(value, range)?.len() as u128,
@@ -952,7 +978,7 @@ impl<'a> Evaluator<'a> {
         let (base, source, offset) = self.pointer_origin(value, ty, range)?;
         let key = match &base {
             Value::RawAddr(address) => return Ok(address.wrapping_add(offset)),
-            Value::Static(id) => AddressKey::Static(*id),
+            Value::Static(id) => AddressKey::Static(self.runtime_linked_static(*id)),
             Value::FramePointer { origin, .. } => AddressKey::Frame(origin.token),
             Value::Ref(value) | Value::InteriorRef(value) => {
                 AddressKey::Frozen(Arc::as_ptr(value) as usize)
