@@ -5,6 +5,42 @@ mod scratch;
 use std::process::Command;
 
 #[test]
+fn missing_main_reports_source_location() {
+    let scratch = scratch::Scratch::new(std::env::temp_dir().join("flux-interpreter-no-main"));
+    let source = scratch.path().join("no_main.rs");
+    std::fs::write(
+        &source,
+        r#"
+#![no_main]
+mod nested {
+    #[unsafe(no_mangle)]
+    extern "C" fn main() -> i32 { 0 }
+}
+"#,
+    )
+    .unwrap();
+    let panic_handler = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/run/core_panic_handler.rs");
+    for file in [source, panic_handler] {
+        let actual = Command::new(env!("CARGO_BIN_EXE_fluxc"))
+            .arg("miri")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&actual.stderr);
+        assert_eq!(actual.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("missing main function"), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "{}:1:1",
+                file.file_name().unwrap().to_string_lossy()
+            )),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn interpreted_output_matches_rustc() {
     let scratch = scratch::Scratch::new(std::env::temp_dir().join("flux-interpreter"));
     let source = scratch.path().join("main.rs");

@@ -65,12 +65,11 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
             && f.loc.module == root
             && f.owner.is_none()
     }) else {
+        let mut diagnostic = Diagnostic::new(TextRange::default(), "missing main function");
+        diagnostic.file = items.modules[root].file;
         return Execution {
             status: 1,
-            diagnostic: Some(Diagnostic::new(
-                TextRange::default(),
-                "missing main function",
-            )),
+            diagnostic: Some(diagnostic),
             ..Execution::default()
         };
     };
