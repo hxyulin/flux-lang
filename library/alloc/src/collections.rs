@@ -1,4 +1,4 @@
-//! Ordered collections backed by the shared balanced tree.
+//! Ordered collections backed by the shared B-tree.
 pub mod vec_deque;
 pub use vec_deque::VecDeque;
 pub mod binary_heap;

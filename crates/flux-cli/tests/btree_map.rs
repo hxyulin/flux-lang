@@ -15,7 +15,10 @@ fn compile(path: &Path, output: &Path, flux: bool, optimized: bool) -> std::proc
     if flux {
         command.arg("build");
     } else {
-        command.args(["--edition=2024", "-C", "panic=abort"]);
+        // The map's `Drop` impls use `#[may_dangle]`, as Rust's do.
+        command
+            .env("RUSTC_BOOTSTRAP", "1")
+            .args(["--edition=2024", "-C", "panic=abort"]);
     }
     command.arg(path).arg("-o").arg(output);
     if optimized {
@@ -74,7 +77,7 @@ struct NoTraits;
     let dir = std::env::temp_dir().join(format!("flux-btree-map-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let wrapper = format!(
-        "mod vec {{ pub use std::vec::{{Vec, IntoIter}}; }}\n#[path = {implementation:?}] mod implementation;\n"
+        "#![feature(dropck_eyepatch)]\nmod vec {{ pub use std::vec::{{Vec, IntoIter}}; }}\n#[path = {implementation:?}] mod implementation;\n"
     );
     // The implementation file is loaded verbatim. Only the driver's import changes.
     let wrapped = format!(

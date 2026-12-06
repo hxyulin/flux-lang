@@ -1,4 +1,4 @@
-//! Ordered set storage shares the map's balanced tree and key ownership.
+//! Ordered set storage shares the map's B-tree and key ownership.
 use super::btree_map;
 use super::BTreeMap;
 use core::borrow::Borrow;

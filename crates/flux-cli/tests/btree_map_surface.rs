@@ -18,11 +18,12 @@ fn btree_map_host_storage_invariants() {
     let directory = repo.join(format!("out/btree-map-invariants/{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let wrapper = directory.join("host.rs");
-    std::fs::write(&wrapper, format!("#![allow(dead_code)]\nmod vec {{ pub use std::vec::{{Vec, IntoIter}}; }}\n#[path = {implementation:?}] mod implementation;\n")).unwrap();
+    std::fs::write(&wrapper, format!("#![feature(dropck_eyepatch)]\n#![allow(dead_code)]\nmod vec {{ pub use std::vec::{{Vec, IntoIter}}; }}\n#[path = {implementation:?}] mod implementation;\n")).unwrap();
     let executable = directory.join("host");
     for optimized in [false, true] {
         let mut compile = std::process::Command::new("rustc");
         compile
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2024", "--test"])
             .arg(&wrapper)
             .arg("-o")

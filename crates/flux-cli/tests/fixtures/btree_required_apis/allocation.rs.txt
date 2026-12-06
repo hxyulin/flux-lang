@@ -1,3 +1,4 @@
+#![feature(dropck_eyepatch)]
 // Keep the actual map implementation unchanged. This allocation-only Vec
 // adapter injects safe method unwinds; GlobalAlloc itself must not unwind.
 mod vec {

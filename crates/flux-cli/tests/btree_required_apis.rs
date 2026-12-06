@@ -158,6 +158,7 @@ fn btree_allocation_unwinds_preserve_ownership() {
         let exe = root.join(format!("host-{optimized}"));
         let mut rustc = Command::new("rustc");
         rustc
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2024", "-Awarnings"])
             .arg(&source)
             .arg("-o")
