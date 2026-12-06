@@ -273,7 +273,9 @@ impl Evaluator<'_> {
                 crate::LocalKind::Param | crate::LocalKind::User { mutable: true, .. }
             ) || mutable == flux_ty::Mutability::Mut
                 || shared_cell;
-            let origin = self.local_origin(place.local, writable);
+            let mut origin = self.local_origin(place.local, writable);
+            // An earlier shared address can name the same allocation as a later drop borrow.
+            origin.mutable |= self.is_runtime() && writable;
             if !self.frame_memory.contains_key(&origin.token) {
                 let value = self.byte_storage(value, ty, range)?;
                 self.frame_memory.insert(
@@ -319,13 +321,28 @@ impl Evaluator<'_> {
         let mut pointer =
             self.projected_address(pointer, source, projection, locals, target, range)?;
         if mutable == flux_ty::Mutability::Not {
-            let bounds = if shared_cell && let Value::PointerOffset { offset, .. } = pointer {
-                let layout = self.view_layout(target_ty, range)?;
-                layout.exact.then_some((offset, offset + layout.size))
+            // Flux's RefCell implementation stores its interior-mutable payload directly.
+            let ref_cell_payload = self.is_runtime()
+                && !raw
+                && matches!((pointer_pointee(source).map(Ty::kind), projection),
+                    (Some(TyKind::Adt(adt, _)), [ProjectionElem::Field(index)])
+                    if flux_solve::is_lang_struct(self.items, adt.strukt, "ref_cell")
+                        && self.items.structs[adt.strukt].fields[*index as usize].name.as_str() == "value");
+            if self.is_runtime()
+                && (shared_cell || ref_cell_payload)
+                && !self.sigs.is_unsized(target_ty)
+                && let Some(interior) = self.runtime_cell_cast(&pointer, target, target, range)?
+            {
+                pointer = interior;
             } else {
-                None
-            };
-            Self::restrict_frame_writes(&mut pointer, bounds);
+                let bounds = if shared_cell && let Value::PointerOffset { offset, .. } = pointer {
+                    let layout = self.view_layout(target_ty, range)?;
+                    layout.exact.then_some((offset, offset + layout.size))
+                } else {
+                    None
+                };
+                Self::restrict_frame_writes(&mut pointer, bounds);
+            }
         }
         if !raw {
             let value = self.pointer_value(&pointer, target, target, range)?;
