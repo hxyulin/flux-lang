@@ -5154,8 +5154,19 @@ impl<'a> Evaluator<'a> {
                 );
                 if self.is_runtime()
                     && (flux_ty::nonnull_pointee(self.items, to).is_some()
-                        || flux_solve::box_pointee(to)
-                            .is_some_and(|ty| self.sigs.metadata(ty) == flux_ty::Metadata::VTable))
+                        || pointer_pointee(to).is_some_and(|ty| {
+                            matches!(ty.kind(), TyKind::Adt(..))
+                                && self.sigs.metadata(ty) == flux_ty::Metadata::Length
+                                && pointer_pointee(from).is_some_and(|source| {
+                                    self.sigs.structural_tail(source).array_len().is_some()
+                                })
+                        })
+                        || flux_solve::box_pointee(to).is_some_and(|ty| {
+                            matches!(
+                                self.sigs.metadata(ty),
+                                flux_ty::Metadata::VTable | flux_ty::Metadata::Length
+                            )
+                        }))
                 {
                     return self.runtime_unsize_owned(value, from, to, range);
                 }

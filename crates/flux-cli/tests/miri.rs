@@ -155,6 +155,7 @@ fn main() {
 #[test]
 fn interpreted_library_programs() {
     for (name, status, stdout) in [
+        ("boxed_iterator_last", 0, "boxed last 100 5\n"),
         ("fib", 109, "0112358314"),
         ("foreign_macro_items", 0, "23 47\n"),
         ("thread_local_no_semicolon", 0, "42\n"),

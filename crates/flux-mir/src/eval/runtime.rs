@@ -285,10 +285,10 @@ impl<'a> Evaluator<'a> {
         if from == to {
             return Ok(value);
         }
-        if let (Some(concrete), TyKind::RawPtr(mutable, pointee)) =
-            (pointer_pointee(from), to.kind())
-        {
-            if self.sigs.metadata(pointee) == Metadata::VTable {
+        if let (Some(concrete), Some(pointee)) = (pointer_pointee(from), pointer_pointee(to)) {
+            if self.sigs.metadata(pointee) == Metadata::VTable
+                && let TyKind::RawPtr(mutable, _) = to.kind()
+            {
                 let (pointer, concrete) = match value {
                     Value::DynPointer {
                         pointer, concrete, ..
@@ -302,10 +302,17 @@ impl<'a> Evaluator<'a> {
                     mutable,
                 });
             }
-            if let Some(len) = concrete.array_len()
-                && matches!(pointee.kind(), TyKind::Slice(_))
+            if self.sigs.metadata(pointee) == Metadata::Length
+                && let Some(len) = self.sigs.structural_tail(concrete).array_len()
             {
-                return self.slice_from_pointer(value, from, len, to, range);
+                let (pointer, source, offset) = self.pointer_origin(value, from, range)?;
+                return Ok(Value::PointerOffset {
+                    pointer: Arc::new(pointer),
+                    source,
+                    offset,
+                    target: to,
+                    len: Some(len),
+                });
             }
         }
         let (Some(source), Some(target)) = (
