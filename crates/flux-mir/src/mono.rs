@@ -2022,6 +2022,7 @@ pub(crate) fn expand_execution_intrinsics(
         matches!(
             intrinsic,
             flux_hir::Intrinsic::DropInPlace
+                | flux_hir::Intrinsic::PtrWithAddr
                 | flux_hir::Intrinsic::IsCopy
                 | flux_hir::Intrinsic::SizeOfVal
                 | flux_hir::Intrinsic::AlignOfVal
@@ -2866,8 +2867,7 @@ pub fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body) {
             continue;
         };
         let ty = body.place_ty(&place, sigs);
-        let mut glue = Vec::new();
-        drop_glue(items, sigs, place, ty, &mut glue);
+        let glue = drop_place_glue::<false>(items, sigs, body, place, ty);
         let mut expand = Expand {
             items,
             sigs,
@@ -2880,6 +2880,24 @@ pub fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body) {
         let data = &mut body.blocks[block];
         data.statements.extend(statements);
         data.terminator.kind = kind;
+    }
+}
+
+fn drop_place_glue<const GROUPED: bool>(
+    items: &ItemTree,
+    sigs: &Signatures,
+    body: &Body,
+    place: Place,
+    ty: Ty,
+) -> Vec<Glue> {
+    let packed = crate::alignment::packing(items, sigs, body, &place).is_some();
+    let mut glue = Vec::new();
+    drop_glue_inner::<GROUPED>(items, sigs, place.clone(), ty, &mut glue);
+    // A partial move can leave an unaligned field as the root of a drop.
+    if packed && !glue.is_empty() {
+        vec![Glue::Unaligned(place, ty, glue)]
+    } else {
+        glue
     }
 }
 

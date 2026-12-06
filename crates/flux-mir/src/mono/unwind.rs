@@ -1,5 +1,5 @@
 //! Drop glue with normal and exceptional continuations.
-use super::{Glue, GlueLen, drop_fn, drop_glue_inner, dynamic_drop_fn};
+use super::{Glue, GlueLen, drop_fn, drop_glue_inner, drop_place_glue, dynamic_drop_fn};
 use crate::{
     BasicBlock, BasicBlockData, BinOp, Body, Constant, Local, LocalDecl, LocalKind, Operand,
     Rvalue, Statement, StatementKind, Terminator, TerminatorKind, UnwindAction,
@@ -105,8 +105,7 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
             body.fn_spans.remove(&block);
             continue;
         }
-        let mut glue = Vec::new();
-        drop_glue_inner::<true>(items, sigs, place, ty, &mut glue);
+        let glue = drop_place_glue::<true>(items, sigs, body, place, ty);
         let entry = Expand {
             items,
             sigs,

@@ -113,11 +113,13 @@ fn main() {
 
 #[test]
 fn interpreted_library_programs() {
-    for (name, stdout) in [
-        ("foreign_macro_items", "23 47\n"),
-        ("thread_local_no_semicolon", "42\n"),
+    for (name, status, stdout) in [
+        ("fib", 109, "0112358314"),
+        ("foreign_macro_items", 0, "23 47\n"),
+        ("thread_local_no_semicolon", 0, "42\n"),
         (
             "const_operand_promotion",
+            0,
             "[4, 8, 8, 3, 18446744073709551615, 4] [true, false, false, false] (4, -4, 3.5)\n0\n8\nitem\n2\n",
         ),
     ] {
@@ -128,8 +130,9 @@ fn interpreted_library_programs() {
             .arg(source)
             .output()
             .unwrap();
-        assert!(
-            actual.status.success(),
+        assert_eq!(
+            actual.status.code(),
+            Some(status),
             "{name}: {}",
             String::from_utf8_lossy(&actual.stderr)
         );

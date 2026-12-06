@@ -3404,6 +3404,32 @@ impl<'a> Evaluator<'a> {
                             .ok_or_else(|| error(range, "entering unreachable code".into()))?;
                         continue;
                     }
+                    if self.is_runtime()
+                        && let Some(
+                            intrinsic @ (flux_hir::Intrinsic::PtrMetadataWord
+                            | flux_hir::Intrinsic::PtrWithMetadata),
+                        ) = self.items.functions[*func].intrinsic
+                    {
+                        let first_ty = body.operand_ty(&args[0], self.sigs).subst(generics);
+                        let first = self.operand(body, locals, generics, &args[0], range)?;
+                        let value = if intrinsic == flux_hir::Intrinsic::PtrMetadataWord {
+                            let word = self.runtime_pointer_metadata(&first, first_ty, range)?;
+                            Value::Int {
+                                bits: u128::from(word),
+                                ty: IntTy::Usize,
+                            }
+                        } else {
+                            let metadata = self.operand(body, locals, generics, &args[1], range)?;
+                            let result = body.place_ty(dest, self.sigs).subst(generics);
+                            self.runtime_pointer_with_metadata(
+                                first, first_ty, &metadata, result, range,
+                            )?
+                        };
+                        self.frame_assign(body, locals, generics, dest, value, range)?;
+                        block = target
+                            .ok_or_else(|| error(range, "entering unreachable code".into()))?;
+                        continue;
+                    }
                     if self.items.functions[*func].intrinsic == Some(flux_hir::Intrinsic::PtrIsNull)
                     {
                         let pointer = self.operand(body, locals, generics, &args[0], range)?;

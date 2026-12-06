@@ -42,6 +42,7 @@ pub(super) struct Runtime<'a> {
     exported_statics: FxHashMap<Symbol, ConstId>,
     thread_slots: Vec<Option<Value>>,
     thread_exit: Vec<(flux_ty::Instance, Value)>,
+    start: std::time::Instant,
     heap: FxHashSet<u64>,
     freed: FxHashSet<u64>,
     argv: Option<(Value, Value)>,
@@ -136,6 +137,7 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
             .collect(),
         thread_slots: Vec::new(),
         thread_exit: Vec::new(),
+        start: std::time::Instant::now(),
         heap: FxHashSet::default(),
         freed: FxHashSet::default(),
         argv: None,
@@ -650,6 +652,16 @@ impl<'a> Evaluator<'a> {
                     .extend(text);
                 Ok(integer(0, IntTy::I32))
             }
+            ("putchar", [value]) => {
+                let byte = bits(value, range)? as u8;
+                self.runtime
+                    .as_mut()
+                    .expect("executing a program")
+                    .output
+                    .stdout
+                    .push(byte);
+                Ok(integer(u128::from(byte), IntTy::I32))
+            }
             ("printf", [format, arguments @ ..]) => {
                 let data = self.format_foreign(format, arguments, range)?;
                 let size = data.len();
@@ -724,6 +736,38 @@ impl<'a> Evaluator<'a> {
                 Ok(integer(0, IntTy::I32))
             }
             ("getpid", []) => Ok(integer(u128::from(std::process::id()), IntTy::I32)),
+            ("clock_gettime", [clock, destination]) => {
+                let monotonic = if cfg!(target_os = "macos") { 8 } else { 1 };
+                let nanos = match bits(clock, range)? {
+                    0 => match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                        Ok(elapsed) => elapsed.as_nanos() as i128,
+                        Err(before_epoch) => -(before_epoch.duration().as_nanos() as i128),
+                    },
+                    id if id == monotonic => {
+                        self.runtime.as_ref().unwrap().start.elapsed().as_nanos() as i128
+                    }
+                    _ => {
+                        self.io_error(22, range)?;
+                        return Ok(integer(u128::MAX, IntTy::I32));
+                    }
+                };
+                let seconds = nanos.div_euclid(1_000_000_000);
+                let nanos = nanos.rem_euclid(1_000_000_000);
+                let ty = Ty::array(Ty::int(IntTy::I64), 2);
+                self.frame_store(
+                    destination,
+                    Ty::raw_ptr(flux_ty::Mutability::Mut, ty),
+                    Value::Aggregate(
+                        [
+                            integer(seconds as u128, IntTy::I64),
+                            integer(nanos as u128, IntTy::I64),
+                        ]
+                        .into(),
+                    ),
+                    range,
+                )?;
+                Ok(integer(0, IntTy::I32))
+            }
             ("abs", [value]) => {
                 // A C int can appear in MIR as one or more transparent wrappers.
                 let sig = &self.sigs[id];
@@ -1026,6 +1070,13 @@ impl<'a> Evaluator<'a> {
                 b'x' => format!("{:x}", bits(value, range)?).into_bytes(),
                 b'X' => format!("{:X}", bits(value, range)?).into_bytes(),
                 b'o' => format!("{:o}", bits(value, range)?).into_bytes(),
+                b'g' if let Value::Float {
+                    bits,
+                    ty: flux_ty::FloatTy::F64,
+                } = value =>
+                {
+                    printf_general(f64::from_bits(*bits)).into_bytes()
+                }
                 _ => return Err(error(range, "unsupported printf conversion".into())),
             };
             output.resize(
@@ -1201,17 +1252,7 @@ impl<'a> Evaluator<'a> {
         range: TextRange,
     ) -> Result<Value, EvalError> {
         let key = |this: &mut Self, value: Value| -> Result<(u64, u64), EvalError> {
-            let metadata = match pointer_pointee(ty).map(|pointee| this.sigs.metadata(pointee)) {
-                Some(Metadata::Length) => this.slice_pointer_len(&value, ty, range)?,
-                Some(Metadata::VTable)
-                    if let Value::DynPointer {
-                        object, concrete, ..
-                    } = value =>
-                {
-                    this.virtual_address(AddressKey::Vtable(object, concrete), range)?
-                }
-                _ => 0,
-            };
+            let metadata = this.runtime_pointer_metadata(&value, ty, range)?;
             let address = this.runtime_address(value, ty, false, range)?;
             Ok((address, metadata))
         };
@@ -1227,6 +1268,61 @@ impl<'a> Evaluator<'a> {
             _ => return Err(error(range, "invalid pointer operation".into())),
         };
         Ok(Value::Bool(result))
+    }
+
+    pub(super) fn runtime_pointer_metadata(
+        &mut self,
+        value: &Value,
+        ty: Ty,
+        range: TextRange,
+    ) -> Result<u64, EvalError> {
+        match pointer_pointee(ty).map(|pointee| self.sigs.metadata(pointee)) {
+            Some(Metadata::Length) => self.slice_pointer_len(value, ty, range),
+            Some(Metadata::VTable) => {
+                let (object, concrete) = vtable_types(value, range)?;
+                self.virtual_address(AddressKey::Vtable(object, concrete), range)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    pub(super) fn runtime_pointer_with_metadata(
+        &mut self,
+        data: Value,
+        data_ty: Ty,
+        metadata: &Value,
+        target: Ty,
+        range: TextRange,
+    ) -> Result<Value, EvalError> {
+        let TyKind::RawPtr(mutable, pointee) = target.kind() else {
+            return Err(error(
+                range,
+                "pointer metadata requires a raw pointer".into(),
+            ));
+        };
+        match self.sigs.metadata(pointee) {
+            Metadata::Length => {
+                let len = self.slice_pointer_len(metadata, target, range)?;
+                let (pointer, source, offset) = self.pointer_origin(data, data_ty, range)?;
+                Ok(Value::PointerOffset {
+                    pointer: Arc::new(pointer),
+                    source,
+                    offset,
+                    target,
+                    len: Some(len),
+                })
+            }
+            Metadata::VTable => {
+                let (object, concrete) = vtable_types(metadata, range)?;
+                Ok(Value::DynPointer {
+                    pointer: Arc::new(pointer_view(data, data_ty, Ty::raw_ptr(mutable, concrete))),
+                    concrete,
+                    object,
+                    mutable,
+                })
+            }
+            _ => Ok(pointer_view(data, data_ty, target)),
+        }
     }
 
     pub(super) fn runtime_equal(
@@ -1256,6 +1352,20 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+fn vtable_types(mut pointer: &Value, range: TextRange) -> Result<(Ty, Ty), EvalError> {
+    while let Value::PointerView { pointer: inner, .. } = pointer {
+        pointer = inner;
+    }
+    if let Value::DynPointer {
+        object, concrete, ..
+    } = pointer
+    {
+        Ok((*object, *concrete))
+    } else {
+        Err(error(range, "invalid vtable metadata".into()))
+    }
+}
+
 fn integer(bits: u128, ty: IntTy) -> Value {
     Value::Int {
         bits: truncate(bits, ty),
@@ -1267,6 +1377,40 @@ fn bits(value: &Value, range: TextRange) -> Result<u128, EvalError> {
     match value {
         Value::Int { bits, .. } => Ok(*bits),
         _ => Err(error(range, "foreign call expects an integer".into())),
+    }
+}
+
+fn printf_general(value: f64) -> String {
+    if value.is_nan() {
+        return if value.is_sign_negative() {
+            "-nan"
+        } else {
+            "nan"
+        }
+        .into();
+    }
+    if value.is_infinite() {
+        return value.to_string();
+    }
+    fn trim_fraction(text: &str) -> &str {
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            text
+        }
+    }
+
+    // Default %g keeps six significant digits and selects notation after rounding.
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("finite scientific notation");
+    let exponent: i32 = exponent.parse().expect("decimal exponent");
+    if (-4..6).contains(&exponent) {
+        let decimals = (5 - exponent) as usize;
+        trim_fraction(&format!("{value:.decimals$}")).to_owned()
+    } else {
+        format!("{}e{exponent:+03}", trim_fraction(mantissa))
     }
 }
 
