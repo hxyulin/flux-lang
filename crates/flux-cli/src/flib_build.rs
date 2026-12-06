@@ -959,7 +959,7 @@ pub(crate) fn compile_native_pipelined(
                 publish(&metadata)?;
             }
             let object = if partitioned_program {
-                timings.time("backend units (parallel inclusive)", || {
+                let objects = timings.time("backend units (parallel inclusive)", || {
                     crate::backend_units::compile_program(
                         &mut lowered,
                         units,
@@ -970,7 +970,14 @@ pub(crate) fn compile_native_pipelined(
                         options.object_options(),
                         options.timings,
                     )
-                })?
+                })?;
+                // Freeing a whole program's functions takes about 0.2 s; the
+                // link does not need to wait for it.
+                let module = std::mem::take(&mut lowered.module);
+                let _ = std::thread::Builder::new()
+                    .name("flux release module".into())
+                    .spawn(move || drop(module));
+                objects
             } else if units.get() > 1 {
                 timings.time("backend units (parallel inclusive)", || {
                     crate::backend_units::compile(
