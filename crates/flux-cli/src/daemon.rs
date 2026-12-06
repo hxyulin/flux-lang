@@ -8,6 +8,13 @@
 //! run one at a time. The daemon refuses a client whose environment differs
 //! from its own, because build scripts and `env!` read the environment, and
 //! it exits when the compiler or its built-in libraries change on disk.
+//!
+//! Between requests, a watching daemon polls the sources of the local
+//! packages its last build planned. Once they have changed and then stayed
+//! unchanged for one poll, it runs that build again with its output
+//! discarded, so the next `flux build` finds its crates fresh. That build
+//! still runs in full and prints the result, so output never comes from the
+//! background build.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -19,6 +26,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -46,7 +55,27 @@ const IGNORED_VARIABLES: [&str; 13] = [
     "STY",
 ];
 
+/// How often an idle watching daemon looks at its sources.
+const POLL: Duration = Duration::from_millis(150);
+
 static SERVING: AtomicBool = AtomicBool::new(false);
+
+/// The directories of the local packages the last build planned, and its
+/// lockfile.
+static PLANNED: Mutex<Option<(Vec<PathBuf>, PathBuf)>> = Mutex::new(None);
+
+/// Records the packages a build planned, for the daemon to watch.
+pub(crate) fn watch_packages<'a>(manifests: impl Iterator<Item = &'a Path>, lockfile: &Path) {
+    if !serving() {
+        return;
+    }
+    let directories = manifests
+        .filter_map(Path::parent)
+        .map(Path::to_path_buf)
+        .collect();
+    *PLANNED.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some((directories, lockfile.to_path_buf()));
+}
 
 /// Whether this process is a daemon, which keeps lowered code between builds.
 pub(crate) fn serving() -> bool {
@@ -199,6 +228,109 @@ impl State {
     }
 }
 
+type Sources = Vec<(PathBuf, Option<Stamp>)>;
+
+/// The Rust sources and manifests under `packages`, skipping `target` and
+/// hidden directories, with the lockfile and the manifest beside it.
+fn sources(packages: &[PathBuf], lockfile: &Path) -> Sources {
+    let mut files = vec![lockfile.to_path_buf()];
+    if let Some(root) = lockfile.parent() {
+        files.push(root.join("Cargo.toml"));
+    }
+    let mut pending = packages.to_vec();
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let (Ok(kind), name) = (entry.file_type(), entry.file_name()) else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if name != "target" && !name.as_bytes().starts_with(b".") {
+                    pending.push(path);
+                }
+            } else if name == "Cargo.toml" || path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+        .into_iter()
+        .map(|path| {
+            let stamp = stamp(&path);
+            (path, stamp)
+        })
+        .collect()
+}
+
+/// The last build and the sources it saw.
+struct Watch {
+    args: Vec<OsString>,
+    directory: PathBuf,
+    packages: Vec<PathBuf>,
+    lockfile: PathBuf,
+    built: Sources,
+    /// The sources at the last poll, while they differ from `built`.
+    seen: Option<Sources>,
+}
+
+impl Watch {
+    /// Watches the build that ran `args` in `directory` from `started`.
+    /// Without a plan from it, the previous build's packages are kept if
+    /// it ran in the same directory.
+    fn after(
+        previous: Option<Watch>,
+        args: Vec<OsString>,
+        directory: PathBuf,
+        started: SystemTime,
+    ) -> Option<Watch> {
+        let planned = PLANNED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let (packages, lockfile) = match planned {
+            Some(planned) => planned,
+            None => {
+                let previous = previous.filter(|watch| watch.directory == directory)?;
+                (previous.packages, previous.lockfile)
+            }
+        };
+        // A file saved while the build ran may not be in it.
+        let built = sources(&packages, &lockfile)
+            .into_iter()
+            .map(|(path, stamp)| {
+                let stamp = stamp.filter(|&(_, modified)| modified < started);
+                (path, stamp)
+            })
+            .collect();
+        Some(Watch {
+            args,
+            directory,
+            packages,
+            lockfile,
+            built,
+            seen: None,
+        })
+    }
+
+    /// Whether the sources differ from the build's and did not change since
+    /// the last poll.
+    fn settled(&mut self) -> bool {
+        let now = sources(&self.packages, &self.lockfile);
+        if now == self.built {
+            self.seen = None;
+            return false;
+        }
+        let settled = self.seen.as_ref() == Some(&now);
+        self.seen = Some(now);
+        settled
+    }
+}
+
 /// Removes the socket when the daemon stops.
 struct Socket(PathBuf);
 
@@ -208,8 +340,9 @@ impl Drop for Socket {
     }
 }
 
-/// Serves builds until the compiler changes on disk.
-pub(crate) fn serve() -> Result<ExitCode, String> {
+/// Serves builds until the compiler changes on disk. A watching daemon
+/// builds again in the background after the last build's sources change.
+pub(crate) fn serve(watching: bool) -> Result<ExitCode, String> {
     let path = socket_path()?;
     if UnixStream::connect(&path).is_ok() {
         return Err(format!(
@@ -231,9 +364,39 @@ pub(crate) fn serve() -> Result<ExitCode, String> {
     SERVING.store(true, Ordering::Relaxed);
     flux_codegen::enable_reuse();
     eprintln!("flux daemon: listening on {}", path.display());
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        match handle(&state, &own, stream) {
+    listener
+        .set_nonblocking(watching)
+        .map_err(|e| e.to_string())?;
+    let mut watch = None;
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if !watch.as_mut().is_some_and(Watch::settled) {
+                    std::thread::sleep(POLL);
+                    continue;
+                }
+                if state.compiler_changed() {
+                    break;
+                }
+                match rebuild(&own, &mut watch) {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(error) => {
+                        eprintln!("flux daemon: {error}");
+                        watch = None;
+                        continue;
+                    }
+                }
+            }
+            Err(_) => continue,
+        };
+        // Accepted sockets inherit the listener's non-blocking mode.
+        if let Err(error) = stream.set_nonblocking(false) {
+            eprintln!("flux daemon: {error}");
+            continue;
+        }
+        match handle(&state, &own, stream, watching.then_some(&mut watch)) {
             Ok(true) => {}
             Ok(false) => break,
             Err(error) => eprintln!("flux daemon: {error}"),
@@ -244,7 +407,12 @@ pub(crate) fn serve() -> Result<ExitCode, String> {
 }
 
 /// Runs one request. `Ok(false)` stops the daemon.
-fn handle(state: &State, own: &Streams, mut stream: UnixStream) -> Result<bool, String> {
+fn handle(
+    state: &State,
+    own: &Streams,
+    mut stream: UnixStream,
+    watch: Option<&mut Option<Watch>>,
+) -> Result<bool, String> {
     let (streams, request) = receive(&stream)?;
     let refuse = |stream: &mut UnixStream, reason: &str| {
         let _ = stream.write_all(b"R");
@@ -281,6 +449,46 @@ fn handle(state: &State, own: &Streams, mut stream: UnixStream) -> Result<bool, 
     drop(streams);
     crate::flib_build::forget_shown_warnings();
     let args: Vec<_> = request.args.into_iter().map(OsString::from_vec).collect();
+    let started = SystemTime::now();
+    let (code, healthy) = build(args.clone())?;
+    own.install().map_err(|e| e.to_string())?;
+    let _ = stream.write_all(&[code]);
+    if let Some(watch) = watch {
+        *watch = Watch::after(watch.take(), args, directory, started);
+    }
+    Ok(healthy)
+}
+
+/// Runs the watched build again with its output discarded. `Ok(false)`
+/// stops the daemon.
+fn rebuild(own: &Streams, watch: &mut Option<Watch>) -> Result<bool, String> {
+    let Some(current) = watch.take() else {
+        return Ok(true);
+    };
+    std::env::set_current_dir(&current.directory)
+        .map_err(|e| format!("cannot enter {}: {e}", current.directory.display()))?;
+    // The daemon's own stderr may be closed; a background build goes on.
+    let _ = writeln!(
+        std::io::stderr(),
+        "flux daemon: sources changed; building {} again",
+        current.directory.display()
+    );
+    Streams::null()
+        .and_then(|null| null.install())
+        .map_err(|e| e.to_string())?;
+    crate::flib_build::forget_shown_warnings();
+    let started = SystemTime::now();
+    let result = build(current.args.clone());
+    own.install().map_err(|e| e.to_string())?;
+    let (_, healthy) = result?;
+    let (args, directory) = (current.args.clone(), current.directory.clone());
+    *watch = Watch::after(Some(current), args, directory, started);
+    Ok(healthy)
+}
+
+/// Runs `flux build` with `args` on a thread of its own, and returns its
+/// exit code and whether the daemon can go on.
+fn build(args: Vec<OsString>) -> Result<(u8, bool), String> {
     let result = std::thread::Builder::new()
         .name("flux daemon build".into())
         .stack_size(64 << 20)
@@ -288,16 +496,13 @@ fn handle(state: &State, own: &Streams, mut stream: UnixStream) -> Result<bool, 
         .map_err(|e| e.to_string())?
         .join();
     let _ = std::io::stdout().flush();
-    let (code, healthy) = match result {
+    Ok(match result {
         Ok(code) => (exit_byte(code), true),
         Err(_) => {
             eprintln!("error: the flux daemon panicked and will stop");
             (101, false)
         }
-    };
-    own.install().map_err(|e| e.to_string())?;
-    let _ = stream.write_all(&[code]);
-    Ok(healthy)
+    })
 }
 
 fn receive(stream: &UnixStream) -> Result<(Streams, Request), String> {
@@ -360,6 +565,22 @@ impl Streams {
             input: copy(std::io::stdin().as_fd())?,
             output: copy(std::io::stdout().as_fd())?,
             error: copy(std::io::stderr().as_fd())?,
+        })
+    }
+
+    /// Streams that read nothing and discard what is written.
+    fn null() -> std::io::Result<Self> {
+        let open = || -> std::io::Result<OwnedFd> {
+            Ok(std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")?
+                .into())
+        };
+        Ok(Streams {
+            input: open()?,
+            output: open()?,
+            error: open()?,
         })
     }
 

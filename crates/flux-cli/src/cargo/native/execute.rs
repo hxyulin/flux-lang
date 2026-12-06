@@ -451,6 +451,15 @@ fn run_scoped<'scope>(
         plan,
         outputs,
     };
+    crate::daemon::watch_packages(
+        prepared
+            .plan
+            .packages
+            .iter()
+            .filter(|package| package.source.is_none())
+            .map(|package| package.manifest.as_path()),
+        &prepared.plan.lockfile,
+    );
     let path = options.plan.clone().unwrap_or_else(|| {
         prepared
             .plan

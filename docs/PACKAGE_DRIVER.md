@@ -189,6 +189,13 @@ one build at a time and stops when `fluxc` or its staged built-in libraries
 change on disk. Interrupting a client does not stop a build already running in
 the daemon.
 
+Between requests the daemon polls the Rust sources and manifests of the local
+packages its last build planned, and the lockfile. Once they have changed and
+then stayed unchanged for one poll, it runs that build again with its output
+discarded. The next `flux build` still runs in full and prints its own output,
+but finds the crates fresh. A request that arrives during a background build
+waits for it. `flux daemon --no-watch` turns this off.
+
 The daemon reuses lowered code in unoptimized whole programs, which are
 executables with native link requests. After an edit to the body of a
 non-generic function in a dependency, only that crate's functions outside its

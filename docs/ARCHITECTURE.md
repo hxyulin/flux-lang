@@ -94,6 +94,12 @@ Each reused or lowered instance starts from empty memo tables, so its entry
 holds every data object and helper it uses; the module deduplicates them by
 name as it does for parallel workers.
 
+Between requests the daemon polls the sources of the local packages the last
+build planned (`daemon::watch_packages`, called by the planner) and, once they
+settle after a change, runs that build again with its output discarded. The
+next request is an ordinary build that finds fresh artifacts, so its output and
+exit code never come from the background build.
+
 Procedural macros still execute before their consumers can reuse checked code.
 After HIR lowering, the canonical crate identity includes actual expansion tokens,
 hygiene, includes, environment observations and exact dependencies. An unchanged

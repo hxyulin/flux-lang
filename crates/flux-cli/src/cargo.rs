@@ -59,7 +59,12 @@ pub(crate) enum Command {
     },
     /// Serve `flux build` from one process that keeps lowered code between
     /// builds. Builds whose environment matches the daemon's use it.
-    Daemon,
+    Daemon {
+        /// Do not build again in the background when a source file of the
+        /// last build changes.
+        #[arg(long)]
+        no_watch: bool,
+    },
 }
 
 #[derive(clap::Args, Clone)]
@@ -281,8 +286,8 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
     if let Command::Package { command } = command {
         return crate::package::execute(command);
     }
-    if let Command::Daemon = command {
-        return crate::daemon::serve();
+    if let Command::Daemon { no_watch } = command {
+        return crate::daemon::serve(!no_watch);
     }
     if let Command::GenerateLockfile(options) = command {
         return native::generate_lockfile(options);

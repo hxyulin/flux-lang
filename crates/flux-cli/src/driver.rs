@@ -738,7 +738,7 @@ pub(crate) fn run_package_args(args: Vec<std::ffi::OsString>) -> ExitCode {
     match Cli::try_parse_from(args) {
         Ok(Cli {
             command: Command::PackageDriver { command },
-        }) if !matches!(command, cargo::Command::Daemon) => execute_package(&command),
+        }) if !matches!(command, cargo::Command::Daemon { .. }) => execute_package(&command),
         Ok(_) => {
             eprintln!("error: the flux daemon runs package commands only");
             ExitCode::from(2)

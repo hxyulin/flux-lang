@@ -1,5 +1,6 @@
 //! `flux daemon` reuses a whole program's lowered instances across builds,
-//! and its executables match the ones a build without it makes.
+//! its executables match the ones a build without it makes, and a watching
+//! daemon builds again when the sources change.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod support;
 
@@ -62,9 +63,10 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn start(root: &Path, socket: PathBuf) -> Daemon {
+    fn start(root: &Path, socket: PathBuf, watching: bool) -> Daemon {
         let mut child = Command::new(env!("CARGO_BIN_EXE_fluxc"))
             .args(["package-driver", "daemon"])
+            .args((!watching).then_some("--no-watch"))
             .env("FLUX_DAEMON_SOCKET", &socket)
             .current_dir(root)
             .stdin(Stdio::null())
@@ -147,7 +149,8 @@ fn daemon_reuses_unchanged_instances() {
     base(root, "add_one(0)", 10);
     // Socket paths are limited to about 100 bytes.
     let socket = std::env::temp_dir().join(format!("fxd-{}.sock", std::process::id()));
-    let _daemon = Daemon::start(root, socket.clone());
+    // A background build could find the edits below first.
+    let _daemon = Daemon::start(root, socket.clone(), false);
 
     let (stderr, output) = build(root, &socket, false);
     assert_eq!(output, "1 15 2\n");
@@ -173,4 +176,40 @@ fn daemon_reuses_unchanged_instances() {
     let (_, output) = build(root, &socket, false);
     assert_eq!(output, "3 25 2\n");
     matches_local_build(root, &socket);
+}
+
+#[test]
+fn watching_daemon_builds_after_sources_change() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-watch"));
+    let root = scratch.path();
+    package(root);
+    base(root, "add_one(0)", 10);
+    let socket = std::env::temp_dir().join(format!("fxw-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone(), true);
+    let (_, output) = build(root, &socket, false);
+    assert_eq!(output, "1 15 2\n");
+
+    // Without a request, the daemon builds the edited dependency and relinks.
+    let modified = || {
+        std::fs::metadata(executable(root))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before = modified();
+    base(root, "add_one(2)", 10);
+    let start = std::time::Instant::now();
+    while modified() == before {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "the daemon did not build again"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The next build finds everything fresh and prints its own output.
+    let (stderr, output) = build(root, &socket, false);
+    assert_eq!(output, "3 15 2\n");
+    assert!(stderr.contains("Fresh app"), "{stderr}");
+    assert!(!stderr.contains("Compiling"), "{stderr}");
 }
