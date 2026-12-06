@@ -1,0 +1,75 @@
+fn word() -> u16 {
+    let mut _0: u16;
+    let mut _1: MaybeUninit<u16>; // word
+    let _2: *mut u8; // bytes
+    let _3: *mut u16;
+    let _4: &mut MaybeUninit<u16>;
+    let _5: *mut u16;
+    let _6: ();
+    let _7: *mut u8;
+    let _8: ();
+    let _9: *mut u8;
+    let _10: *mut u8;
+    let _11: *mut u8;
+    let _12: MaybeUninit<u16>;
+
+    bb0: {
+        _1 = uninit::<u16>() -> bb1;
+    }
+
+    bb1: {
+        _4 = &two_phase _1;
+        _3 = as_mut_ptr::<u16>(move _4) -> bb2;
+    }
+
+    bb2: {
+        _5 = copy _3;
+        _2 = cast::<u16, u8>(copy _5) -> bb3;
+    }
+
+    bb3: {
+        StorageDead(_3);
+        _7 = copy _2;
+        _6 = write::<u8>(copy _7, const 7_u8) -> bb4;
+    }
+
+    bb4: {
+        _10 = copy _2;
+        _9 = add::<u8>(copy _10, const 1_usize) -> bb5;
+    }
+
+    bb5: {
+        _11 = copy _9;
+        _8 = write::<u8>(copy _11, const 13_u8) -> bb6;
+    }
+
+    bb6: {
+        StorageDead(_9);
+        _12 = copy _1;
+        _0 = assume_init::<u16>(copy _12) -> bb7;
+    }
+
+    bb7: {
+        StorageDead(_2);
+        StorageDead(_1);
+        return;
+    }
+}
+
+fn main() -> () {
+    let mut _0: ();
+    let _1: (u16, u8);
+    let _2: u8;
+    let _3: &u8;
+
+    bb0: {
+        _3 = const RESTORED;
+        _2 = copy (*_3);
+        _1 = (const WORD, copy _2);
+        StorageDead(_1);
+        StorageDead(_3);
+        _0 = const ();
+        return;
+    }
+}
+
