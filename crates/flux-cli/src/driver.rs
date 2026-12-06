@@ -86,6 +86,10 @@ enum Command {
         output: Option<PathBuf>,
         #[command(flatten)]
         options: BuildArgs,
+        /// Write the executable as a JIT image, which runs under keel's JIT,
+        /// instead of linking it (arm64 macOS).
+        #[arg(long)]
+        jit: bool,
     },
     /// Compile a program and run it, exiting with its exit code.
     Run {
@@ -96,6 +100,10 @@ enum Command {
         /// linking an executable (arm64 macOS).
         #[arg(long)]
         jit: bool,
+        /// Write the compiler's diagnostics to this file instead of
+        /// stderr, which the program keeps.
+        #[arg(long, value_name = "FILE")]
+        compiler_output: Option<PathBuf>,
         /// Arguments for the program.
         #[arg(last = true)]
         args: Vec<String>,
@@ -159,6 +167,7 @@ impl BuildArgs {
             debug_assertions: None,
             panic_strategy: PanicStrategy::Abort,
             codegen_units: None,
+            jit: false,
         };
         self.codegen.apply(&mut options);
         options
@@ -175,6 +184,9 @@ pub(crate) struct BuildOptions {
     /// The profile's `codegen-units`, which bounds how many backend units a
     /// crate splits into. `None` keeps flux's default.
     pub(crate) codegen_units: Option<std::num::NonZeroUsize>,
+    /// Write executables as JIT images, which fluxc runs under keel's JIT,
+    /// instead of linking them.
+    pub(crate) jit: bool,
 }
 
 impl BuildOptions {
@@ -281,6 +293,7 @@ pub fn compiler_main() -> ExitCode {
             debug_assertions: None,
             panic_strategy: PanicStrategy::Abort,
             codegen_units: None,
+            jit: false,
         };
         codegen.apply(&mut options);
         let result = match kind {
@@ -364,7 +377,10 @@ pub fn compiler_main() -> ExitCode {
     if let Command::PackageDriver { command } = &cli.command {
         if matches!(
             command,
-            cargo::Command::Build { .. } | cargo::Command::Check { .. }
+            cargo::Command::Build { .. }
+                | cargo::Command::Check { .. }
+                | cargo::Command::Run { .. }
+                | cargo::Command::Test { .. }
         ) {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
             if let Some(code) = crate::daemon::forward(&args) {
@@ -393,11 +409,15 @@ pub fn compiler_main() -> ExitCode {
         file,
         options,
         jit,
+        compiler_output,
         args,
     } = &cli.command
     {
         let run = if *jit { build::run_jit } else { build::run };
-        return match run(file, options.resolve(), args) {
+        let ran = build::with_compiler_output(compiler_output.as_deref(), || {
+            run(file, options.resolve(), args)
+        });
+        return match ran {
             Ok(code) => code,
             Err(message) => {
                 eprintln!("error: {message}");
@@ -432,6 +452,7 @@ fn run(command: Command) -> Result<bool, String> {
                 debug_assertions: None,
                 panic_strategy: PanicStrategy::Abort,
                 codegen_units: None,
+                jit: false,
             };
             codegen.apply(&mut options);
             let path = crate::builtins::stage_with_strategy(
@@ -530,8 +551,10 @@ fn run(command: Command) -> Result<bool, String> {
             crate_name,
             metadata_only,
             externs,
+            jit,
         } => {
-            let options = options.resolve();
+            let mut options = options.resolve();
+            options.jit = jit;
             let name = crate_name.unwrap_or_else(|| build::crate_name(&file));
             if crate_type == Some(CrateType::Lib) {
                 let output = output.unwrap_or_else(|| PathBuf::from(format!("{name}.flib")));

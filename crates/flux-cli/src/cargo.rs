@@ -34,6 +34,9 @@ pub(crate) enum Command {
         fast_build: bool,
         #[arg(long)]
         no_run: bool,
+        /// Run test harnesses under keel's JIT instead of linking them.
+        #[arg(long)]
+        jit: bool,
         #[arg(long, conflicts_with_all=["no_run","test_target","tests"])]
         doc: bool,
         #[arg(long = "test")]
@@ -56,6 +59,25 @@ pub(crate) enum Command {
         /// Print host preparation and compilation timings.
         #[arg(long)]
         timings: bool,
+        /// Write binaries as JIT images, which run under keel's JIT,
+        /// instead of linking them.
+        #[arg(long)]
+        jit: bool,
+    },
+    /// Build one binary and run it with `args`.
+    Run {
+        #[command(flatten)]
+        options: Options,
+        #[arg(short = 'r', long = "release", short_alias = 'O')]
+        optimize: bool,
+        /// Use a short optimization pipeline for faster builds.
+        #[arg(long, conflicts_with = "optimize")]
+        fast_build: bool,
+        /// Run the binary under keel's JIT instead of linking it.
+        #[arg(long)]
+        jit: bool,
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Check selected workspace targets for errors without generating code.
     Check {
@@ -95,6 +117,9 @@ pub(crate) struct Options {
     pub(crate) test_no_run: bool,
     #[arg(skip)]
     pub(crate) test_args: Vec<String>,
+    /// For `flux run`: the arguments of the binary to run.
+    #[arg(skip)]
+    pub(crate) run_args: Option<Vec<String>>,
     #[arg(long, default_value = "Cargo.toml")]
     manifest_path: PathBuf,
     #[arg(short = 'p', long)]
@@ -260,6 +285,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
         optimize,
         fast_build,
         no_run,
+        jit,
         doc,
         test_target,
         tests,
@@ -293,6 +319,34 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: false,
                 debug_assertions: None,
                 codegen_units: None,
+                jit: *jit,
+            }),
+        );
+    }
+    if let Command::Run {
+        options,
+        optimize,
+        fast_build,
+        jit,
+        args,
+    } = command
+    {
+        if options.cargo {
+            return Err("`flux run` requires the native package pipeline".into());
+        }
+        let mut options = options.clone();
+        options.run_args = Some(args.clone());
+        return native::prepare(
+            &options,
+            Some(crate::BuildOptions {
+                panic_strategy: flux_syntax::PanicStrategy::Abort,
+                optimize: *optimize,
+                fast_build: *fast_build,
+                optimize_build_script: false,
+                timings: false,
+                debug_assertions: None,
+                codegen_units: None,
+                jit: *jit,
             }),
         );
     }
@@ -323,6 +377,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: false,
                 debug_assertions: None,
                 codegen_units: None,
+                jit: false,
             }),
         );
     }
@@ -350,6 +405,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 optimize,
                 fast_build,
                 timings,
+                jit,
                 ..
             } => Some(crate::BuildOptions {
                 panic_strategy: flux_syntax::PanicStrategy::Abort,
@@ -359,6 +415,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: *timings,
                 debug_assertions: None,
                 codegen_units: None,
+                jit: *jit,
             }),
             _ => None,
         };
@@ -618,6 +675,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 &metadata.workspace_root.join("Cargo.toml"),
                 *optimize || *fast_build,
             )?,
+            jit: false,
         },
         native,
         jit: None,

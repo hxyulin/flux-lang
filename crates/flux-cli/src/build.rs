@@ -557,6 +557,11 @@ fn compile_lowered(
                 *jit.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(JitProgram { objects, native });
+            } else if request.options.jit {
+                let interpreter = std::env::current_exe().map_err(|e| e.to_string())?;
+                timings.time("jit image", || {
+                    flux_codegen::jit::write_image(&inputs, &native, &interpreter, output)
+                })?;
             } else {
                 let (warnings, consumed) = timings.time("link", || {
                     flux_codegen::link_objects_with_inputs(&inputs, target, output, &native)
@@ -581,10 +586,58 @@ fn compile_lowered(
 
 /// Builds `file` into a temporary executable and runs it with `args`,
 /// returning its exit code (128 plus the signal if one killed it).
+/// Runs `compile` with stderr sent to `path`, if given, and restores it
+/// afterwards. `fluxc run` runs the program after this returns, so the
+/// program writes to the original stderr.
+pub(crate) fn with_compiler_output<T>(
+    path: Option<&Path>,
+    compile: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    use std::os::fd::AsFd;
+    let Some(path) = path else {
+        return compile();
+    };
+    let file =
+        std::fs::File::create(path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let saved =
+        rustix::io::fcntl_dupfd_cloexec(std::io::stderr().as_fd(), 3).map_err(|e| e.to_string())?;
+    rustix::stdio::dup2_stderr(&file).map_err(|e| e.to_string())?;
+    let result = compile();
+    rustix::stdio::dup2_stderr(&saved).map_err(|e| e.to_string())?;
+    result
+}
+
 /// A program compiled for the JIT, with its arguments, waiting for the
 /// process's main thread.
 static PENDING_JIT: std::sync::Mutex<Option<(JitProgram, Vec<String>)>> =
     std::sync::Mutex::new(None);
+
+/// Runs the JIT image that fluxc was started with, when the kernel started
+/// it for an image's `#!` line: `fluxc __jit-exec IMAGE ARGS...`.
+pub fn jit_exec() -> Option<ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != flux_codegen::jit::EXEC_ARGUMENT {
+        return None;
+    }
+    let Some(image) = args.next() else {
+        eprintln!("error: expected a JIT image");
+        return Some(ExitCode::from(2));
+    };
+    // The image's path is the program's name, as an executable's would be.
+    let argv: Vec<String> = std::iter::once(image.clone())
+        .chain(args)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    Some(
+        match flux_codegen::jit::run_image(Path::new(&image), &argv) {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::from(2)
+            }
+        },
+    )
+}
 
 /// Runs the program [`run_jit`] compiled, if any, and returns its exit code.
 /// Call it on the process's main thread, which the program's `std` treats as

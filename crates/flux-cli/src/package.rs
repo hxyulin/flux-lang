@@ -98,6 +98,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 &options.manifest_path,
                 options.optimize || options.fast_build,
             )?,
+            jit: false,
         };
         let compiled = compile_libraries(&plan, build_options)?;
         (plan, compiled)

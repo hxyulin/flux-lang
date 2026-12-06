@@ -18,7 +18,7 @@ mod native_link;
 mod package;
 mod proc_macro_native;
 
-pub use build::run_pending_jit;
+pub use build::{jit_exec, run_pending_jit};
 use driver::{BuildOptions, CrateType, report_all};
 pub use driver::{compiler_main, package_main};
 use flux_codegen::workers as backend_workers;

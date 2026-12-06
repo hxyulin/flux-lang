@@ -1,5 +1,6 @@
-//! `flux daemon`: one compiler process that runs `flux build` and
-//! `flux check` for clients and keeps what it lowered between builds.
+//! `flux daemon`: one compiler process that runs `flux build`, `flux check`,
+//! `flux run` and `flux test` for clients and keeps what it lowered between
+//! builds.
 //!
 //! A client connects to a socket named after the compiler executable and
 //! passes its standard streams, arguments, directory and environment. The
@@ -8,6 +9,11 @@
 //! run one at a time. The daemon refuses a client whose environment differs
 //! from its own, because build scripts and `env!` read the environment, and
 //! it exits when the compiler or its built-in libraries change on disk.
+//!
+//! The daemon does not run the programs it builds. `flux run`'s binary and
+//! `flux test`'s harnesses come back to the client, which runs them, so a
+//! long-running program does not hold the daemon and gets the client's
+//! signals. Doctest examples still run in the daemon.
 //!
 //! Between requests, a watching daemon polls the sources of the local
 //! packages its last build planned. Once they have changed and then stayed
@@ -103,6 +109,73 @@ fn socket_path() -> Result<PathBuf, String> {
     Ok(std::env::temp_dir().join(format!("flux-daemon-{key}.sock")))
 }
 
+/// A program that a request runs. The daemon sends it to the client.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Deferred {
+    program: Vec<u8>,
+    args: Vec<Vec<u8>>,
+    /// Variables to set, or with `None` to remove.
+    environment: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    directory: Option<Vec<u8>>,
+    /// The exit code of the request if the program fails; `None` makes the
+    /// program's own exit code the request's.
+    failure: Option<u8>,
+}
+
+/// While the daemon builds a request: the programs it runs.
+static DEFERRED: Mutex<Option<Vec<Deferred>>> = Mutex::new(None);
+
+/// While the daemon builds a request, records `command` for the client to
+/// run and returns true. Otherwise the caller runs it. `failure` is the
+/// request's exit code if the program fails, or `None` to use the
+/// program's own.
+pub(crate) fn defer(command: &std::process::Command, failure: Option<u8>) -> bool {
+    let mut deferred = DEFERRED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(deferred) = deferred.as_mut() else {
+        return false;
+    };
+    let bytes = |s: &std::ffi::OsStr| s.as_bytes().to_vec();
+    deferred.push(Deferred {
+        program: bytes(command.get_program()),
+        args: command.get_args().map(bytes).collect(),
+        environment: (command.get_envs())
+            .map(|(name, value)| (bytes(name), value.map(bytes)))
+            .collect(),
+        directory: command.get_current_dir().map(|d| bytes(d.as_os_str())),
+        failure,
+    });
+    true
+}
+
+/// Runs the programs a daemon sent back, in order, and returns the
+/// request's exit code.
+fn run_deferred(programs: Vec<Deferred>) -> ExitCode {
+    let mut code = ExitCode::SUCCESS;
+    for program in programs {
+        let mut command = std::process::Command::new(OsString::from_vec(program.program));
+        command.args(program.args.into_iter().map(OsString::from_vec));
+        for (name, value) in program.environment {
+            match value {
+                Some(value) => command.env(OsString::from_vec(name), OsString::from_vec(value)),
+                None => command.env_remove(OsString::from_vec(name)),
+            };
+        }
+        if let Some(directory) = program.directory {
+            command.current_dir(OsString::from_vec(directory));
+        }
+        match (command.status(), program.failure) {
+            (Ok(status), None) => code = ExitCode::from(crate::build::exit_code(status)),
+            (Ok(status), Some(failure)) if !status.success() => code = ExitCode::from(failure),
+            (Ok(_), Some(_)) => {}
+            (Err(error), _) => {
+                eprintln!("error: cannot run {:?}: {error}", command.get_program());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    code
+}
+
 /// Runs `args` in a daemon if one is listening, and returns its exit code.
 /// `None` means the caller builds itself.
 pub(crate) fn forward(args: &[OsString]) -> Option<ExitCode> {
@@ -141,6 +214,20 @@ pub(crate) fn forward(args: &[OsString]) -> Option<ExitCode> {
             // The build has the streams now. Wait for its exit code.
             let mut code = [0];
             match stream.read_exact(&mut code) {
+                Ok(()) if code[0] == 0 => {
+                    let mut programs = Vec::new();
+                    if stream.read_to_end(&mut programs).is_err() {
+                        eprintln!("error: the flux daemon stopped during the build");
+                        return Some(ExitCode::from(2));
+                    }
+                    Some(match postcard::from_bytes(&programs) {
+                        Ok(programs) => run_deferred(programs),
+                        Err(error) => {
+                            eprintln!("error: the flux daemon sent a bad answer: {error}");
+                            ExitCode::from(2)
+                        }
+                    })
+                }
                 Ok(()) => Some(ExitCode::from(code[0])),
                 Err(_) => {
                     eprintln!("error: the flux daemon stopped during the build");
@@ -450,9 +537,13 @@ fn handle(
     crate::flib_build::forget_shown_warnings();
     let args: Vec<_> = request.args.into_iter().map(OsString::from_vec).collect();
     let started = SystemTime::now();
-    let (code, healthy) = build(args.clone())?;
+    let (code, healthy, programs) = build(args.clone())?;
     own.install().map_err(|e| e.to_string())?;
     let _ = stream.write_all(&[code]);
+    if code == 0 {
+        let programs = postcard::to_allocvec(&programs).map_err(|e| e.to_string())?;
+        let _ = stream.write_all(&programs);
+    }
     if let Some(watch) = watch {
         *watch = Watch::after(watch.take(), args, directory, started);
     }
@@ -480,27 +571,32 @@ fn rebuild(own: &Streams, watch: &mut Option<Watch>) -> Result<bool, String> {
     let started = SystemTime::now();
     let result = build(current.args.clone());
     own.install().map_err(|e| e.to_string())?;
-    let (_, healthy) = result?;
+    // A background build runs no programs.
+    let (_, healthy, _) = result?;
     let (args, directory) = (current.args.clone(), current.directory.clone());
     *watch = Watch::after(Some(current), args, directory, started);
     Ok(healthy)
 }
 
-/// Runs `flux build` with `args` on a thread of its own, and returns its
-/// exit code and whether the daemon can go on.
-fn build(args: Vec<OsString>) -> Result<(u8, bool), String> {
+/// Runs the package command `args` on a thread of its own, and returns its
+/// exit code, whether the daemon can go on, and the programs it would have
+/// run.
+fn build(args: Vec<OsString>) -> Result<(u8, bool, Vec<Deferred>), String> {
+    *DEFERRED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
     let result = std::thread::Builder::new()
         .name("flux daemon build".into())
         .stack_size(64 << 20)
         .spawn(move || crate::driver::run_package_args(args))
-        .map_err(|e| e.to_string())?
-        .join();
+        .map(|thread| thread.join());
+    let programs = (DEFERRED.lock().unwrap_or_else(PoisonError::into_inner))
+        .take()
+        .unwrap_or_default();
     let _ = std::io::stdout().flush();
-    Ok(match result {
-        Ok(code) => (exit_byte(code), true),
+    Ok(match result.map_err(|e| e.to_string())? {
+        Ok(code) => (exit_byte(code), true, programs),
         Err(_) => {
             eprintln!("error: the flux daemon panicked and will stop");
-            (101, false)
+            (101, false, Vec::new())
         }
     })
 }

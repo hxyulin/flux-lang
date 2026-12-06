@@ -1,42 +1,164 @@
-//! Running a program in this process under keel's JIT instead of linking an
-//! executable and starting it.
+//! Running a program under keel's JIT instead of linking an executable.
+//!
+//! A JIT image stands in for an executable: its first line, `#!FLUXC
+//! __jit-exec`, makes the kernel start fluxc with the image's path, and the
+//! rest holds the program's object files. fluxc then loads them with
+//! [`run_image`]. Test runners and other programs start an image as they
+//! would an executable.
+
+use std::path::Path;
+
+use flux_hir::{NativeKind, NativeLibrary};
 
 use crate::{NativeLink, ObjectInput};
 
-/// Loads `objects`, Mach-O object bytes that together define `main`, into a
-/// new JIT image and calls `main` with `args`, the program name first. A
-/// program that calls `exit` ends this process.
-///
-/// # Errors
-/// Returns an error for native libraries other than the system's, which the
-/// JIT cannot load yet, or when loading fails.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn run(
-    objects: &[ObjectInput<'_>],
-    native: &NativeLink,
-    args: &[String],
-) -> Result<i32, String> {
-    if let Some(library) = native.libraries.iter().find(|library| {
-        !matches!(
+/// Follows the `#!` line.
+const MAGIC: &[u8; 12] = b"FLUX-JIT-v2\n";
+
+/// The argument after fluxc's path in an image's `#!` line.
+pub const EXEC_ARGUMENT: &str = "__jit-exec";
+
+/// Libraries every program has loaded already.
+fn system(library: &NativeLibrary) -> bool {
+    library.kind != NativeKind::Static
+        && matches!(
             library.name.as_str(),
             "c" | "m" | "System" | "pthread" | "c++"
         )
-    }) {
-        return Err(format!(
-            "native library `{}` cannot be used with --jit yet",
-            library.name
-        ));
-    }
-    let jit = keel_jit::Jit::new(keel_jit::Options::default())?;
-    let units = objects
+}
+
+/// Writes `objects` to `output` as an image that `interpreter`, a fluxc
+/// executable, runs.
+///
+/// # Errors
+/// Returns an error for an interpreter path that a `#!` line cannot hold,
+/// or when writing fails.
+pub fn write_image(
+    objects: &[ObjectInput<'_>],
+    native: &NativeLink,
+    interpreter: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let interpreter = interpreter
+        .to_str()
+        .filter(|path| !path.contains(char::is_whitespace) && path.len() < 400)
+        .ok_or_else(|| {
+            format!(
+                "--jit needs a fluxc path without spaces, not {}",
+                interpreter.display()
+            )
+        })?;
+    let size: usize = objects
         .iter()
-        .map(|object| keel_jit::Unit::MachO {
-            name: object.name.to_owned(),
-            bytes: object.bytes.into(),
-        })
-        .collect();
-    jit.load(units)?;
-    jit.run_main(args)
+        .map(|o| o.name.len() + o.bytes.len() + 12)
+        .sum();
+    let mut image = Vec::with_capacity(size + 512);
+    image.extend_from_slice(format!("#!{interpreter} {EXEC_ARGUMENT}\n").as_bytes());
+    image.extend_from_slice(MAGIC);
+    let string = |image: &mut Vec<u8>, bytes: &[u8]| {
+        image.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        image.extend_from_slice(bytes);
+    };
+    let libraries: Vec<_> = native.libraries.iter().filter(|l| !system(l)).collect();
+    image.extend_from_slice(&(libraries.len() as u32).to_le_bytes());
+    for library in libraries {
+        image.push(match library.kind {
+            NativeKind::Dylib => 0,
+            NativeKind::Static => 1,
+            NativeKind::Framework => 2,
+        });
+        string(&mut image, library.name.as_str().as_bytes());
+    }
+    for paths in [&native.search_paths, &native.framework_paths] {
+        image.extend_from_slice(&(paths.len() as u32).to_le_bytes());
+        for path in paths {
+            string(&mut image, path.as_os_str().as_encoded_bytes());
+        }
+    }
+    image.extend_from_slice(&(objects.len() as u32).to_le_bytes());
+    for object in objects {
+        image.extend_from_slice(&(object.name.len() as u32).to_le_bytes());
+        image.extend_from_slice(object.name.as_bytes());
+        image.extend_from_slice(&(object.bytes.len() as u64).to_le_bytes());
+        image.extend_from_slice(object.bytes);
+    }
+    let error = |e: std::io::Error| format!("cannot write {}: {e}", output.display());
+    // Replace rather than overwrite, which a running image may be reading.
+    let temporary = output.with_extension("jit-partial");
+    std::fs::write(&temporary, &image).map_err(error)?;
+    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).map_err(error)?;
+    std::fs::rename(&temporary, output).map_err(error)
+}
+
+/// What [`write_image`] wrote: native libraries and objects, which borrow
+/// from the image.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Program<'a> {
+    native: NativeLink,
+    objects: Vec<(String, &'a [u8])>,
+}
+
+fn parse(image: &[u8]) -> Option<Program<'_>> {
+    let newline = image.iter().position(|&b| b == b'\n')?;
+    let mut rest = image[newline + 1..].strip_prefix(MAGIC.as_slice())?;
+    let mut take = |n: usize| {
+        let (head, tail) = rest.split_at_checked(n)?;
+        rest = tail;
+        Some(head)
+    };
+    let mut program = Program::default();
+    let libraries = u32::from_le_bytes(take(4)?.try_into().ok()?);
+    for _ in 0..libraries {
+        let kind = match take(1)?[0] {
+            0 => NativeKind::Dylib,
+            1 => NativeKind::Static,
+            2 => NativeKind::Framework,
+            _ => return None,
+        };
+        let length = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let name = std::str::from_utf8(take(length)?).ok()?;
+        program.native.libraries.push(NativeLibrary {
+            name: flux_intern::Symbol::intern(name),
+            kind,
+        });
+    }
+    for paths in [
+        &mut program.native.search_paths,
+        &mut program.native.framework_paths,
+    ] {
+        for _ in 0..u32::from_le_bytes(take(4)?.try_into().ok()?) {
+            let length = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(take(length)?);
+            paths.push(std::path::PathBuf::from(path));
+        }
+    }
+    for _ in 0..u32::from_le_bytes(take(4)?.try_into().ok()?) {
+        let length = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let name = String::from_utf8(take(length)?.to_vec()).ok()?;
+        let length = usize::try_from(u64::from_le_bytes(take(8)?.try_into().ok()?)).ok()?;
+        program.objects.push((name, take(length)?));
+    }
+    Some(program)
+}
+
+/// Runs the image at `path` in this process, with `args`, the program name
+/// first. A program that calls `exit` ends this process.
+///
+/// # Errors
+/// Returns an error when `path` is not an image or loading fails.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn run_image(path: &Path, args: &[String]) -> Result<i32, String> {
+    // Mapped, not read: the loader reads each object once. `write_image`
+    // replaces images by renaming, so a running image's mapping stays valid.
+    let image = keel_jit::MappedFile::open(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let program =
+        parse(image.bytes()).ok_or_else(|| format!("{} is not a JIT image", path.display()))?;
+    // `std::env::current_exe()` names the image, so a program that starts
+    // itself again starts the image.
+    let executable = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    load_and_run(&program.native, program.objects, args, Some(&executable))
 }
 
 /// The JIT runs on arm64 macOS only.
@@ -44,6 +166,135 @@ pub fn run(
 /// # Errors
 /// Always.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub fn run(_: &[ObjectInput<'_>], _: &NativeLink, _: &[String]) -> Result<i32, String> {
+pub fn run_image(_: &Path, _: &[String]) -> Result<i32, String> {
+    Err("JIT images run only on arm64 macOS".into())
+}
+
+/// Loads `objects`, Mach-O object bytes that together define `main`, into a
+/// new JIT image and calls `main` with `args`, the program name first. A
+/// program that calls `exit` ends this process.
+///
+/// # Errors
+/// Returns an error when a native library or the objects cannot be loaded.
+pub fn run(
+    objects: &[ObjectInput<'_>],
+    native: &NativeLink,
+    args: &[String],
+) -> Result<i32, String> {
+    load_and_run(
+        native,
+        objects
+            .iter()
+            .map(|object| (object.name.to_owned(), object.bytes))
+            .collect(),
+        args,
+        None,
+    )
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn load_and_run(
+    native: &NativeLink,
+    objects: Vec<(String, &[u8])>,
+    args: &[String],
+    executable: Option<&Path>,
+) -> Result<i32, String> {
+    let jit = keel_jit::Jit::new(keel_jit::Options::default())?;
+    if executable.is_some() {
+        jit.set_executable_path(executable)?;
+    }
+    for library in native.libraries.iter().filter(|l| !system(l)) {
+        let name = library.name.as_str();
+        match library.kind {
+            NativeKind::Dylib => {
+                jit.load_library(name, keel_jit::LibraryKind::Dylib, &native.search_paths)?;
+            }
+            NativeKind::Framework => {
+                let paths = &native.framework_paths;
+                jit.load_library(name, keel_jit::LibraryKind::Framework, paths)?;
+            }
+            NativeKind::Static => {
+                let file = format!("lib{name}.a");
+                let path = (native.search_paths.iter())
+                    .map(|directory| directory.join(&file))
+                    .find(|path| path.is_file())
+                    .ok_or_else(|| format!("cannot find native library {file}"))?;
+                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                jit.add_archive(path.to_string_lossy(), bytes);
+            }
+        }
+    }
+    let units = objects
+        .into_iter()
+        .map(|(name, bytes)| keel_jit::Unit::MachO {
+            name,
+            bytes: bytes.into(),
+        })
+        .collect();
+    jit.load(units)?;
+    jit.run_main(args)
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn load_and_run(
+    _: &NativeLink,
+    _: Vec<(String, &[u8])>,
+    _: &[String],
+    _: Option<&Path>,
+) -> Result<i32, String> {
     Err("--jit is only supported on arm64 macOS".into())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn images_keep_their_objects() {
+        let directory = std::env::temp_dir().join(format!("flux-jit-image-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("program");
+        let inputs = [
+            crate::ObjectInput {
+                name: "a-0",
+                bytes: b"first",
+            },
+            crate::ObjectInput {
+                name: "b",
+                bytes: b"",
+            },
+        ];
+        let library = |name, kind| flux_hir::NativeLibrary {
+            name: flux_intern::Symbol::intern(name),
+            kind,
+        };
+        let native = crate::NativeLink {
+            libraries: vec![
+                library("c", flux_hir::NativeKind::Dylib),
+                library("z", flux_hir::NativeKind::Dylib),
+                library("CoreFoundation", flux_hir::NativeKind::Framework),
+            ],
+            search_paths: vec!["/opt/lib".into()],
+            framework_paths: Vec::new(),
+        };
+        super::write_image(
+            &inputs,
+            &native,
+            std::path::Path::new("/bin/fluxc"),
+            &output,
+        )
+        .unwrap();
+        let image = std::fs::read(&output).unwrap();
+        assert!(image.starts_with(b"#!/bin/fluxc __jit-exec\n"));
+        let program = super::parse(&image).unwrap();
+        // The system's libraries are loaded already.
+        assert_eq!(program.native.libraries, native.libraries[1..]);
+        assert_eq!(program.native.search_paths, native.search_paths);
+        assert_eq!(
+            program.objects,
+            [
+                ("a-0".to_owned(), &b"first"[..]),
+                ("b".to_owned(), &b""[..])
+            ]
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

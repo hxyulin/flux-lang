@@ -288,6 +288,30 @@ pub fn debug_only_documentation(){}
         stdout.contains("doctest result: 14 passed; 0 failed; 1 ignored"),
         "{stdout}"
     );
+    // JIT images stand in for the harnesses and for the binary that
+    // `cargo_environment` starts.
+    let jit = run(
+        root,
+        "package-jit",
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .args(["test", "--offline", "--jit", "--tests", "--manifest-path"])
+            .arg(root.join("Cargo.toml")),
+    );
+    success(&jit);
+    let stdout = String::from_utf8_lossy(&jit.stdout);
+    assert!(stdout.contains("test unit::works ... ok"), "{stdout}");
+    assert!(stdout.contains("test cargo_environment ... ok"), "{stdout}");
+    let binary = root.join("target/flux/debug/harness-probe");
+    assert!(std::fs::read(&binary).unwrap().starts_with(b"#!"));
+    let ran = run(
+        root,
+        "run-jit",
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .args(["run", "--offline", "--jit", "--manifest-path"])
+            .arg(root.join("Cargo.toml")),
+    );
+    success(&ran);
+    assert!(String::from_utf8_lossy(&ran.stdout).ends_with("binary\n"));
     let docs = run(
         root,
         "docs-only",

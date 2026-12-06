@@ -833,6 +833,7 @@ fn flux_unit(
         timings,
         debug_assertions: Some(debug_assertions),
         codegen_units: None,
+        jit: false,
     };
     let compiled = if shared_dependencies && native == flux_codegen::NativeLink::default() {
         super::build::run_script(
@@ -1826,21 +1827,63 @@ fn compile_plan(
             let output = directory.join(format!("{}-{}", unit.target.kind, unit.target.name));
             let mut command = Command::new(output);
             clean_environment(&mut command);
-            let status = command
+            command
                 .args(&cli.test_args)
                 .envs(unit_environment(plan, root, script)?)
                 .envs(binary_paths(plan, root, &directory))
-                .current_dir(package_directory(&prepared.plan, root)?)
-                .status()
-                .map_err(|e| e.to_string())?;
+                .current_dir(package_directory(&prepared.plan, root)?);
+            if crate::daemon::defer(&command, Some(101)) {
+                continue;
+            }
+            let status = command.status().map_err(|e| e.to_string())?;
             failed |= !status.success();
         }
+    }
+    if let Some(args) = &cli.run_args {
+        return run_binary(prepared, options, args);
     }
     Ok(if failed {
         ExitCode::from(101)
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Runs the one binary `flux run` built, in the current directory.
+fn run_binary(
+    prepared: &Prepared,
+    options: crate::BuildOptions,
+    args: &[String],
+) -> Result<ExitCode> {
+    let plan = &prepared.plan;
+    let binaries: Vec<usize> = (plan.root_units.iter().copied())
+        .filter(|&root| plan.units[root].target.kind == "bin")
+        .collect();
+    let &[root] = binaries.as_slice() else {
+        let names: Vec<_> = binaries
+            .iter()
+            .map(|&id| plan.units[id].target.name.as_str())
+            .collect();
+        return Err(if names.is_empty() {
+            "no binary to run".into()
+        } else {
+            format!("choose a binary with --bin: {}", names.join(", "))
+        });
+    };
+    let unit = &plan.units[root];
+    let script = unit
+        .build_script
+        .and_then(|id| prepared.outputs[id].script.as_ref());
+    let mut command = Command::new(output_directory(plan, options).join(&unit.target.name));
+    clean_environment(&mut command);
+    command
+        .args(args)
+        .envs(unit_environment(plan, root, script)?);
+    if crate::daemon::defer(&command, None) {
+        return Ok(ExitCode::SUCCESS);
+    }
+    let status = command.status().map_err(|e| e.to_string())?;
+    Ok(ExitCode::from(crate::build::exit_code(status)))
 }
 
 fn output_directory(plan: &Plan, options: crate::BuildOptions) -> PathBuf {

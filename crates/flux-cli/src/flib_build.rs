@@ -1855,6 +1855,15 @@ fn link_executable(
     timings: &mut crate::build::Timings,
 ) -> Result<LinkedExecutable, String> {
     let native_before = crate::native_link::Snapshot::capture(link.native).ok();
+    if link.options.jit {
+        let interpreter = std::env::current_exe().map_err(|e| e.to_string())?;
+        timings.time("jit image", || {
+            with_executable_inputs(&link, |inputs| {
+                flux_codegen::jit::write_image(inputs, link.native, &interpreter, link.output)
+            })
+        })?;
+        return Ok((Vec::new(), Default::default(), native_before));
+    }
     let (warnings, consumed_native) = timings
         .time("link", || {
             with_executable_inputs(&link, |inputs| {
@@ -2087,6 +2096,8 @@ fn configuration(
     )?;
     encode(options.debug_assertions().encode(&mut e))?;
     encode(options.panic_strategy.encode(&mut e))?;
+    // Libraries are the same either way.
+    encode((kind == CrateType::Bin && options.jit).encode(&mut e))?;
     encode(
         options
             .codegen_units
@@ -2266,6 +2277,7 @@ mod tests {
             debug_assertions: None,
             panic_strategy: flux_syntax::PanicStrategy::Unwind,
             codegen_units: None,
+            jit: false,
         };
         let native = flux_codegen::NativeLink::default();
         let explicit = options.native_link(&native);

@@ -173,6 +173,29 @@ run inherits the invoking working directory and environment, forwards arguments 
 `--`, and returns the program's exit status (128 plus signal on Unix).
 Existing `fluxc build FILE` and `fluxc run FILE` retain their behavior.
 
+`flux run` builds the selected package and runs its one binary in the current
+directory, with arguments after `--`. `--bin` picks a binary when there are
+several.
+
+## JIT images
+
+`flux build --jit`, `flux run --jit` and `flux test --jit` write each binary
+and test harness as a JIT image instead of linking it, on arm64 macOS. An
+image starts with the line `#!<fluxc> __jit-exec`, followed by the
+program's object files and native library requests. Starting the image, as a
+test runner or `CARGO_BIN_EXE_*` user would start an executable, runs fluxc,
+which loads the objects into memory with keel's JIT and calls `main` on its
+main thread. The link is skipped. Native libraries are opened the way the
+linker would find them. Libraries are built the same with and without
+`--jit`, so switching rebuilds only binaries.
+
+`std::env::current_exe()` names the image, so a program can start itself
+again. `fluxc build --jit FILE` writes one file's image. `fluxc run --jit FILE`
+compiles one file and runs it in the compiler's process without writing an
+image; there `current_exe()` names fluxc.
+`--compiler-output FILE` sends the compiler's diagnostics to a file so that
+stderr holds only the program's.
+
 ## Checking
 
 `flux check` runs the same plan as `flux build`, but stops each crate after
@@ -196,13 +219,16 @@ interface is unchanged leaves its dependents fresh, as in builds.
 
 ## Build daemon
 
-`flux daemon` starts a compiler process that runs `flux build` and
-`flux check` for other shells and keeps what it lowered between builds. It
-listens on a socket in the temporary directory, named after the `fluxc`
-executable, or on `FLUX_DAEMON_SOCKET`. `flux build` and `flux check` use a
-listening daemon, which runs the command with the client's standard streams,
-arguments and working directory. Without one, they run by themselves.
-`FLUX_DAEMON=0` skips the daemon.
+`flux daemon` starts a compiler process that runs `flux build`, `flux check`,
+`flux run` and `flux test` for other shells and keeps what it lowered between
+builds. It listens on a socket in the temporary directory, named after the
+`fluxc` executable, or on `FLUX_DAEMON_SOCKET`. These commands use a listening
+daemon, which runs the command with the client's standard streams, arguments
+and working directory. Without one, they run by themselves. `FLUX_DAEMON=0`
+skips the daemon. The daemon sends the binary that `flux run` starts and the
+harnesses that `flux test` starts back to the client, which runs them, so a
+long-running program neither holds the daemon nor misses the client's signals.
+Doctest examples still run in the daemon.
 
 The daemon serves only clients whose environment equals its own, apart from
 shell and terminal session variables, because build scripts and `env!` read

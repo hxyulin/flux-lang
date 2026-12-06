@@ -11,6 +11,10 @@
 //! given the program's path relative to the repository, which panic
 //! messages show; the thread id they show differs between runs.
 //!
+//! The three standalone flux modes run under `fluxc run --jit`, which
+//! skips the link, and programs in `IMAGES` as JIT images. The library mode
+//! links an executable, which keeps the linker covered.
+//!
 //! Executables can only be linked for arm64 macOS so far; elsewhere the
 //! test reports that it was skipped.
 
@@ -66,6 +70,14 @@ const TIME_LIMIT: Duration = Duration::from_secs(10);
 /// the end.
 const SLOW_PROGRAM: &str = "unicode_properties";
 
+/// Programs that start `current_exe()`, which under `fluxc run --jit` is
+/// fluxc. They run as JIT images, whose `current_exe()` is the image.
+const IMAGES: &[&str] = &[
+    "std_backtrace",
+    "std_storage_process_traits",
+    "unix_command_extensions",
+];
+
 /// `stderr` with the thread id of `thread 'main' (123) panicked`
 /// replaced by `N`.
 fn normalize(stderr: &str) -> String {
@@ -88,12 +100,16 @@ fn normalize(stderr: &str) -> String {
 }
 
 fn run(executable: &Path, time_limit: Duration) -> Outcome {
-    let mut child = Command::new(executable)
+    run_command(&mut Command::new(executable), time_limit)
+}
+
+fn run_command(command: &mut Command, time_limit: Duration) -> Outcome {
+    let mut child = command
         .env_remove("RUST_BACKTRACE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap_or_else(|e| panic!("cannot run {}: {e}", executable.display()));
+        .unwrap_or_else(|e| panic!("cannot run {command:?}: {e}"));
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let reader = std::thread::spawn(move || {
@@ -407,6 +423,7 @@ fn compare_program(root: &Path, dir: &Path, program: &Path) -> Vec<String> {
     } else {
         None
     };
+    let image = IMAGES.contains(&name.as_str());
     let dependency = format!("empty={}", dir.join("empty.flib").display());
     let linked = ["-O", "--extern", &dependency];
     for (suffix, flags) in [
@@ -420,19 +437,45 @@ fn compare_program(root: &Path, dir: &Path, program: &Path) -> Vec<String> {
             Some(release) if optimize => release,
             _ => &debug,
         };
-        let executable = dir.join(format!("{name}-flux{suffix}"));
-        let mut flux = Command::new(env!("CARGO_BIN_EXE_fluxc"));
-        flux.current_dir(root)
-            .arg("build")
-            .arg(program)
-            .arg("-o")
-            .arg(&executable)
-            .args(flags);
-        if let Err(message) = compile(&mut flux, "flux") {
-            failures.push(format!("{name}{suffix}: {message}"));
-            continue;
-        }
-        let actual = run(&executable, time_limit);
+        let linked = suffix == "-linked";
+        let actual = if !linked && !image {
+            // The compiler's diagnostics go to a file so that stderr holds
+            // only the program's.
+            let diagnostics = dir.join(format!("{name}-flux{suffix}.stderr"));
+            let actual = run_command(
+                Command::new(env!("CARGO_BIN_EXE_fluxc"))
+                    .current_dir(root)
+                    .args(["run", "--jit", "--compiler-output"])
+                    .arg(&diagnostics)
+                    .args(flags)
+                    .arg(program),
+                time_limit,
+            );
+            let diagnostics = std::fs::read_to_string(&diagnostics).unwrap_or_default();
+            if diagnostics
+                .lines()
+                .any(|line| line.starts_with("error") || line.contains(": error"))
+            {
+                failures.push(format!("{name}{suffix}: flux failed:\n{diagnostics}"));
+                continue;
+            }
+            actual
+        } else {
+            let executable = dir.join(format!("{name}-flux{suffix}"));
+            let mut flux = Command::new(env!("CARGO_BIN_EXE_fluxc"));
+            flux.current_dir(root)
+                .arg("build")
+                .arg(program)
+                .arg("-o")
+                .arg(&executable)
+                .args(flags)
+                .args((!linked).then_some("--jit"));
+            if let Err(message) = compile(&mut flux, "flux") {
+                failures.push(format!("{name}{suffix}: {message}"));
+                continue;
+            }
+            run(&executable, time_limit)
+        };
         if actual != *expected {
             failures.push(format!(
                 "{name}{suffix}: expected {}, got {}",

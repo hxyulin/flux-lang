@@ -68,6 +68,8 @@ struct Request {
     timings: bool,
     #[serde(default)]
     codegen_units: Option<std::num::NonZeroUsize>,
+    #[serde(default)]
+    jit: bool,
     native: crate::native_link::Request,
 }
 
@@ -168,6 +170,7 @@ impl Request {
             panic_strategy: options.panic_strategy.as_str().into(),
             timings: options.timings,
             codegen_units: options.codegen_units,
+            jit: options.jit,
             native: Default::default(),
         })
     }
@@ -271,6 +274,7 @@ fn compile_request_pipelined(
         debug_assertions: Some(request.debug_assertions),
         timings: request.timings,
         codegen_units: request.codegen_units,
+        jit: request.jit,
     };
     options.validate()?;
     crate::builtins::select_for_strategy(options.panic_strategy)?;
