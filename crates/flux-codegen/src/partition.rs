@@ -101,16 +101,16 @@ impl<'a> Partition<'a> {
                 .checked_sub(functions)
                 .is_some_and(|data| has_no_identity(&module.data[data]))
         };
-        let home = place(&references, count, name, copied_data);
-        let small: Vec<bool> = module
-            .functions
-            .iter()
-            .map(|function| {
-                let template = source_group(&function.name).is_none() || function.attrs.inlinehint;
-                is_small(function, copies.instructions)
-                    || (copies.templates && template && is_small(function, usize::MAX / 4))
-            })
-            .collect();
+        let groups: Vec<Option<usize>> = parallel(symbols, |symbol| {
+            source_group(name(symbol)).map(|group| spread(group, count))
+        });
+        let home = place(&references, &groups, count, name, copied_data);
+        let small: Vec<bool> = parallel(functions, |symbol| {
+            let function = &module.functions[symbol];
+            let template = groups[symbol].is_none() || function.attrs.inlinehint;
+            is_small(function, copies.instructions)
+                || (copies.templates && template && is_small(function, usize::MAX / 4))
+        });
         let mut owned: Vec<Vec<usize>> = (0..count.get()).map(|_| Vec::new()).collect();
         for (symbol, &unit) in home.iter().enumerate() {
             let external = symbol
@@ -120,14 +120,13 @@ impl<'a> Partition<'a> {
                 owned[unit].push(symbol);
             }
         }
-        for symbols in &mut owned {
-            symbols.sort_unstable_by_key(|&symbol| name(symbol));
-        }
         let units: Vec<Unit> = parallel(count.get(), |unit| {
-            let mut present: FxHashSet<usize> = owned[unit].iter().copied().collect();
+            let mut owned = owned[unit].clone();
+            owned.sort_unstable_by_key(|&symbol| name(symbol));
+            let mut present: FxHashSet<usize> = owned.iter().copied().collect();
             let mut copied = Vec::new();
             let mut declared = FxHashSet::default();
-            let mut level = owned[unit].clone();
+            let mut level = owned.clone();
             let mut depth = 0;
             while !level.is_empty() {
                 let mut next = Vec::new();
@@ -164,7 +163,7 @@ impl<'a> Partition<'a> {
             copied.sort_unstable_by_key(|&symbol| name(symbol));
             declared.sort_unstable_by_key(|&symbol| name(symbol));
             Unit {
-                owned: owned[unit].clone(),
+                owned,
                 copied,
                 declared,
             }
@@ -221,6 +220,11 @@ impl<'a> Partition<'a> {
             .filter_map(|&symbol| self.module.functions.get(symbol))
             .map(Function::num_values)
             .sum()
+    }
+
+    /// [`Partition::key`] of every unit.
+    pub fn keys(&self) -> Vec<[u8; 32]> {
+        parallel(self.units.len(), |unit| self.key(unit))
     }
 
     /// Identifies everything that [`Partition::module`] puts in `unit`.
@@ -362,9 +366,10 @@ fn rename(module: &mut Module, new: impl Fn(&str) -> Option<String>) {
 /// its only user. The rest spread by name.
 fn place<'n>(
     references: &[Vec<usize>],
+    groups: &[Option<usize>],
     count: NonZeroUsize,
-    name: impl Fn(usize) -> &'n str,
-    copied: impl Fn(usize) -> bool,
+    name: impl Fn(usize) -> &'n str + Sync,
+    copied: impl Fn(usize) -> bool + Sync,
 ) -> Vec<usize> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Users {
@@ -372,9 +377,6 @@ fn place<'n>(
         Unit(usize),
         Several,
     }
-    let groups: Vec<Option<usize>> = (0..references.len())
-        .map(|symbol| source_group(name(symbol)).map(|group| spread(group, count)))
-        .collect();
     let mut users = vec![Users::None; references.len()];
     let mut pending: Vec<usize> = (0..references.len())
         .filter(|&symbol| groups[symbol].is_some())
@@ -404,22 +406,20 @@ fn place<'n>(
             }
         }
     }
-    (0..references.len())
-        .map(|start| {
-            let mut symbol = start;
-            for _ in 0..64 {
-                if let Some(unit) = groups[symbol] {
-                    return unit;
-                }
-                match users[symbol] {
-                    Users::Unit(unit) => return unit,
-                    _ if user[symbol].0 == 1 && !copied(symbol) => symbol = user[symbol].1,
-                    _ => break,
-                }
+    parallel(references.len(), |start| {
+        let mut symbol = start;
+        for _ in 0..64 {
+            if let Some(unit) = groups[symbol] {
+                return unit;
             }
-            spread(name(symbol), count)
-        })
-        .collect()
+            match users[symbol] {
+                Users::Unit(unit) => return unit,
+                _ if user[symbol].0 == 1 && !copied(symbol) => symbol = user[symbol].1,
+                _ => break,
+            }
+        }
+        spread(name(symbol), count)
+    })
 }
 
 /// The crate and top module of an ordinary function's symbol. Generic
@@ -519,20 +519,21 @@ fn declare_data(object: &DataObject) -> DataObject {
 
 fn hash_function(function: &Function, hints: &CallHints) -> [u8; 32] {
     use std::fmt::Write;
-    let mut text = function.to_string();
+    let mut text = crate::digest::Writer::default();
+    write!(text, "{function}").expect("hashing text succeeds");
     // The text shows only the signatures and callees that the body uses.
     for (_, signature) in function.signatures() {
-        writeln!(text, "{signature:?}").expect("writing to a string succeeds");
+        writeln!(text, "{signature:?}").expect("hashing text succeeds");
     }
     for (_, callee) in function.callees() {
         if let Some(stride) = hints.last.get(&callee.name) {
-            writeln!(text, "last {} {stride}", callee.name).expect("writing to a string succeeds");
+            writeln!(text, "last {} {stride}", callee.name).expect("hashing text succeeds");
         }
         if hints.unwrap.contains(&callee.name) {
-            writeln!(text, "unwrap {}", callee.name).expect("writing to a string succeeds");
+            writeln!(text, "unwrap {}", callee.name).expect("hashing text succeeds");
         }
     }
-    crate::digest::digest(text.as_bytes())
+    text.finish()
 }
 
 /// Maps `0..count` in order on the current compile job's workers.

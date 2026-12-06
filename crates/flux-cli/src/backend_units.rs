@@ -276,31 +276,38 @@ pub(crate) fn compile_program_files(
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     }
     let compiler = crate::flib::compiler_identity()?;
+    let keys = if cached { program.keys() } else { Vec::new() };
     let entries: Vec<Option<Entry>> = (0..program.len())
         .map(|unit| {
-            if !cached {
-                return None;
-            }
             let mut hash = blake3::Hasher::new();
             hash.update(b"flux-program-unit-v1");
             hash.update(&compiler);
             hash.update(target.triple().as_bytes());
             hash.update(format!("{options:?}").as_bytes());
-            hash.update(&program.key(unit));
+            hash.update(keys.get(unit)?);
             Some(Entry::at(&directory, unit, *hash.finalize().as_bytes()))
         })
         .collect();
     let planned = start.elapsed();
-    let mut files: Vec<Option<[u8; 32]>> = vec![None; entries.len()];
-    let mut objects: Vec<Option<Vec<u8>>> = entries
-        .iter()
-        .zip(&mut files)
-        .map(|(entry, file)| {
-            let (bytes, hash) = entry.as_ref()?.read()?;
-            *file = Some(hash);
-            Some(bytes)
-        })
-        .collect();
+    let read: Vec<Option<(Vec<u8>, [u8; 32])>> = std::thread::scope(|scope| {
+        let readers: Vec<_> = entries
+            .chunks(entries.len().div_ceil(16).max(1))
+            .map(|entries| {
+                scope.spawn(|| {
+                    let read = |entry: &Option<Entry>| entry.as_ref()?.read();
+                    entries.iter().map(read).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .flat_map(|reader| reader.join().expect("backend cache reader panicked"))
+            .collect()
+    });
+    let (mut objects, mut files): (Vec<_>, Vec<_>) = read
+        .into_iter()
+        .map(|read| read.map_or((None, None), |(bytes, hash)| (Some(bytes), Some(hash))))
+        .unzip();
     let mut missing: Vec<(usize, usize)> = (0..objects.len())
         .filter(|&unit| objects[unit].is_none())
         .map(|unit| (program.weight(unit), unit))
