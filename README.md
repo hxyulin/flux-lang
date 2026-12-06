@@ -5,7 +5,7 @@
   <a href="Cargo.toml"><img alt="Rust edition 2024" src="https://img.shields.io/badge/edition-2024-dea584"></a>
   <a href="docs/SELF_HOSTING.md"><img alt="Target arm64 macOS" src="https://img.shields.io/badge/target-arm64%20macOS-lightgrey?logo=apple"></a>
   <a href="docs/SELF_HOSTING.md"><img alt="Target x86-64 Linux" src="https://img.shields.io/badge/target-x86--64%20Linux-lightgrey?logo=linux"></a>
-  <a href="https://github.com/hxyulin/keel/commit/2daac231054ae38a479fea73d48b4ab0e4768299"><img alt="Keel 2daac231" src="https://img.shields.io/badge/Keel-2daac231-6e56cf"></a>
+  <a href="https://github.com/hxyulin/keel/commit/ae630b54602066503223a1cdc48ae08b0650a5d1"><img alt="Keel ae630b54" src="https://img.shields.io/badge/Keel-ae630b54-6e56cf"></a>
   <a href="#size"><img alt="About 520k lines of compiler source" src="https://img.shields.io/badge/source-~520k%20lines-informational"></a>
   <a href="https://github.com/hxyulin/flux-lang/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/hxyulin/flux-lang/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="#license"><img alt="MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>

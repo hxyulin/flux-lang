@@ -469,7 +469,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "keel-asm"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 dependencies = [
  "bumpalo",
  "keel-asm-ir",
@@ -483,7 +483,7 @@ dependencies = [
 [[package]]
 name = "keel-asm-ir"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 dependencies = [
  "smallvec",
 ]
@@ -491,7 +491,7 @@ dependencies = [
 [[package]]
 name = "keel-codegen"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 dependencies = [
  "keel-asm",
  "keel-asm-ir",
@@ -503,7 +503,7 @@ dependencies = [
 [[package]]
 name = "keel-frontend"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 dependencies = [
  "keel-ir",
  "smallvec",
@@ -512,7 +512,7 @@ dependencies = [
 [[package]]
 name = "keel-ir"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 dependencies = [
  "keel-asm-ir",
  "keel-util",
@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "keel-link"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 dependencies = [
  "keel-asm-ir",
  "keel-object",
@@ -534,7 +534,7 @@ dependencies = [
 [[package]]
 name = "keel-object"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 dependencies = [
  "zerocopy",
 ]
@@ -542,7 +542,7 @@ dependencies = [
 [[package]]
 name = "keel-opt"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 dependencies = [
  "keel-ir",
  "profiling",
@@ -551,7 +551,7 @@ dependencies = [
 [[package]]
 name = "keel-util"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
 
 [[package]]
 name = "libc"

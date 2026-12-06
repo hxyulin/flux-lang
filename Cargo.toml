@@ -37,13 +37,13 @@ flux-codegen = { path = "crates/flux-codegen" }
 # keel, pinned to a commit on its main branch. To build against a local
 # checkout, add a `[patch."https://github.com/hxyulin/keel"]` section to
 # `.cargo/config.toml` (git-ignored); see CONTRIBUTING.md.
-keel-asm = { git = "https://github.com/hxyulin/keel", rev = "2daac231054ae38a479fea73d48b4ab0e4768299" }
-keel-asm-ir = { git = "https://github.com/hxyulin/keel", rev = "2daac231054ae38a479fea73d48b4ab0e4768299" }
-keel-codegen = { git = "https://github.com/hxyulin/keel", rev = "2daac231054ae38a479fea73d48b4ab0e4768299" }
-keel-frontend = { git = "https://github.com/hxyulin/keel", rev = "2daac231054ae38a479fea73d48b4ab0e4768299" }
-keel-ir = { git = "https://github.com/hxyulin/keel", rev = "2daac231054ae38a479fea73d48b4ab0e4768299" }
-keel-link = { git = "https://github.com/hxyulin/keel", rev = "2daac231054ae38a479fea73d48b4ab0e4768299" }
-keel-opt = { git = "https://github.com/hxyulin/keel", rev = "2daac231054ae38a479fea73d48b4ab0e4768299" }
+keel-asm = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
+keel-asm-ir = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
+keel-codegen = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
+keel-frontend = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
+keel-ir = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
+keel-link = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
+keel-opt = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
