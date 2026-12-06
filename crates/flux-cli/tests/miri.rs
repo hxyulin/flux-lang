@@ -50,6 +50,8 @@ fn interpreted_output_matches_rustc() {
 fn apply(f: fn(u32) -> u32, value: u32) -> u32 { f(value) }
 #[repr(C, packed)]
 struct Packed { byte: u8, word: u32 }
+#[repr(C, packed)]
+struct PackedString { prefix: u8, tail: String }
 #[repr(C)]
 struct Pair { left: u32, right: u32 }
 fn main() {
@@ -69,6 +71,9 @@ fn main() {
         (*pointer).left
     };
     println!("{word} {left}");
+    let boxed = Box::new(PackedString { prefix: 7, tail: String::from("words") });
+    let tail = boxed.tail;
+    println!("{} {tail}", boxed.prefix);
     eprintln!("{}", std::env::args().nth(1).unwrap());
 }
 "#,

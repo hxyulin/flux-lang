@@ -2489,6 +2489,14 @@ impl<'a> Evaluator<'a> {
             let source = self.projection_type(root, prefix);
             let pointer = self.projected_value(locals, value, prefix, root, &[], range)?;
             let (pointer, source) = self.runtime_place_pointer(pointer, source, range)?;
+            let alignment = if deref + 1 < projection.len() {
+                let pointee = pointer_pointee(source).ok_or_else(|| unsupported_view(range))?;
+                let align = self.view_layout(pointee, range)?.align;
+                let (_, _, offset) = self.pointer_origin(pointer.clone(), source, range)?;
+                Some((align, offset))
+            } else {
+                None
+            };
             let target = self.projection_type(root, projection);
             let target = Ty::raw_ptr(flux_ty::Mutability::Not, target);
             let pointer = self.projected_address(
@@ -2499,7 +2507,7 @@ impl<'a> Evaluator<'a> {
                 target,
                 range,
             )?;
-            return self.pointer_value(&pointer, target, target, range);
+            return self.pointer_value_at(&pointer, target, target, alignment, range);
         }
         if let Value::Memory { ty, .. } = value {
             let ty = *ty;
