@@ -722,6 +722,16 @@ impl Evaluator<'_> {
             *stored_bits = (*stored_bits & !(0xffu128 << shift)) | ((byte & 0xff) << shift);
             return Ok(());
         }
+        if (ty.as_int().is_some() || ty.as_float().is_some())
+            && matches!(stored, Value::Int { .. } | Value::Float { .. })
+            && matches!(
+                value,
+                Value::Int { .. } | Value::Float { .. } | Value::Bool(_)
+            )
+        {
+            *stored = self.overwrite_scalar_bytes(stored, ty, offset, &value, target, range)?;
+            return Ok(());
+        }
         if matches!(stored, Value::Uninit(_)) {
             *stored = self.expand_storage(ty, range)?;
         } else if let Value::ByteFill { byte, .. } = *stored {

@@ -10,6 +10,30 @@ fn const_pointer_reads_match_rustc() {
     std::fs::create_dir_all(&dir).unwrap();
     for (name, rustc_accepted, flux_accepted, text) in [
         (
+            "enum_byte_views",
+            true,
+            true,
+            include_str!("../../../tests/run/const_enum_byte_views.rs"),
+        ),
+        (
+            "invalid_payload_enum_tag",
+            false,
+            false,
+            r#"#[repr(u8)] enum E { A(u8) = 7, B(u8) = 13 } const X:E=unsafe{core::mem::transmute([3u8,0])};fn main(){let _=X;}"#,
+        ),
+        (
+            "uninitialized_struct_padding",
+            false,
+            false,
+            r#"#[repr(C)] struct S(u8,u32);const X:[u8;8]=unsafe{core::mem::transmute(S(1,42))};fn main(){let _=X;}"#,
+        ),
+        (
+            "symbolic_pointer_bytes",
+            false,
+            false,
+            r#"#[repr(transparent)] struct S(&'static u8);const X:[u8;8]=unsafe{core::mem::transmute(S(&9))};fn main(){let _=X;}"#,
+        ),
+        (
             "byte_backed_raw_slice",
             true,
             true,
@@ -96,7 +120,7 @@ fn const_pointer_reads_match_rustc() {
         (
             "raw_reborrow_of_temp_snapshot",
             true,
-            false,
+            true,
             r#"const X:u8={let mut n=7u8;let r=&n;let p=&raw const **(&r);n=9;unsafe{*p}};fn main(){assert_eq!(X,9);}"#,
         ),
         (
@@ -108,13 +132,13 @@ fn const_pointer_reads_match_rustc() {
         (
             "shared_snapshot_after_write",
             true,
-            false,
+            true,
             r#"const X:u8={let mut n=7u8;let p=&n as *const u8;n=9;unsafe{*p}};fn main(){assert_eq!(X,9);}"#,
         ),
         (
             "shared_snapshot_after_raw_write",
             true,
-            false,
+            true,
             r#"const X:u8={let mut n=7u8;let p=&n as *const u8;let q=&raw mut n;unsafe{*q=9;*p}};fn main(){assert_eq!(X,9);}"#,
         ),
         (
@@ -463,6 +487,20 @@ fn const_pointer_reads_match_rustc() {
             }
         }
         assert_eq!(errors.is_empty(), flux_accepted, "flux {name}: {errors:?}");
+        let reason = match name {
+            "invalid_payload_enum_tag" => Some("invalid enum discriminant in constant value"),
+            "uninitialized_struct_padding" => Some("use of an uninitialized value"),
+            "symbolic_pointer_bytes" => Some("unable to turn pointer into integer"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            assert!(
+                errors
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains(reason)),
+                "{name}: {errors:?}"
+            );
+        }
         if rustc_accepted && !flux_accepted {
             assert!(
                 errors.iter().any(|d| d.message.contains("not supported")

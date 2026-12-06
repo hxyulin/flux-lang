@@ -30,6 +30,7 @@ use crate::{
     StatementKind, TerminatorKind, UnOp,
 };
 
+mod bytes;
 mod copy;
 mod frame_memory;
 mod zeroed;
@@ -1806,52 +1807,11 @@ impl<'a> Evaluator<'a> {
                 .ok_or_else(|| unsupported_view(range))?;
             return self.memory_value(value, ty, offset, to, range, depth + 1);
         }
-        // Explicit integer representations make fieldless enum storage exact.
-        // Decode only a declared discriminant; holes are invalid values.
-        if let TyKind::Adt(adt, _) = to.kind()
-            && let Some(repr) = self.items.structs[adt.strukt]
-                .repr
-                .and_then(IntTy::from_name)
-            && flux_solve::variants(self.sigs, to)
-                .is_some_and(|variants| variants.iter().all(|fields| fields.is_empty()))
+        if stored.size <= MAX_ELEMENTS
+            && (matches!(stored.shape, crate::layout::Shape::Enum { .. })
+                || matches!(viewed.shape, crate::layout::Shape::Enum { .. }))
         {
-            let value = self.memory_value(value, from, offset, Ty::int(repr), range, depth + 1)?;
-            let Value::Int { bits, .. } = value else {
-                return Err(unsupported_view(range));
-            };
-            let values = self.discriminants(adt.strukt)?;
-            let Some(index) = values
-                .iter()
-                .position(|&value| truncate(value, repr) == bits)
-            else {
-                return Err(error(
-                    range,
-                    "invalid enum discriminant in constant value".into(),
-                ));
-            };
-            return Ok(Value::Variant {
-                strukt: adt.strukt,
-                index: index as u32,
-                fields: Vec::new().into(),
-            });
-        }
-        if let (Value::Variant { index, fields, .. }, TyKind::Adt(adt, _)) = (value, from.kind())
-            && fields.is_empty()
-            && let Some(repr) = self.items.structs[adt.strukt]
-                .repr
-                .and_then(IntTy::from_name)
-            && flux_solve::variants(self.sigs, from)
-                .is_some_and(|variants| variants.iter().all(|fields| fields.is_empty()))
-        {
-            let bits = truncate(self.discriminant(adt.strukt, *index)?, repr);
-            return self.memory_value(
-                &Value::Int { bits, ty: repr },
-                Ty::int(repr),
-                offset,
-                to,
-                range,
-                depth + 1,
-            );
+            return self.reinterpret_bytes(value, from, stored.size, offset, to, range);
         }
         let bits = match value {
             Value::Float { bits, .. } if from.as_float().is_some() => Some(u128::from(*bits)),
@@ -3505,31 +3465,8 @@ impl<'a> Evaluator<'a> {
                     {
                         let from = generic_args[0].subst(generics);
                         let to = generic_args[1].subst(generics);
-                        let source = self.view_layout(from, range)?;
-                        let destination = self.view_layout(to, range)?;
-                        if source.size != destination.size {
-                            return Err(error(
-                                range,
-                                "cannot transmute between types of different sizes".into(),
-                            ));
-                        }
                         let value = self.operand(body, locals, generics, &args[0], range)?;
-                        // Symbolic addresses are never materialized as integer bits.
-                        if from.is_pointer() && to.scalar_int().is_some() {
-                            return Err(error(
-                                range,
-                                "pointer-to-integer transmute in constants is not supported yet"
-                                    .into(),
-                            ));
-                        }
-                        let value = if matches!(
-                            (from.kind(), to.kind(), &value),
-                            (TyKind::FnPtr(_), TyKind::FnPtr(_), Value::Function(_))
-                        ) {
-                            value
-                        } else {
-                            self.memory_value(&value, from, 0, to, range, 0)?
-                        };
+                        let value = self.transmute(value, from, to, range)?;
                         self.frame_assign(body, locals, generics, dest, value, range)?;
                         match target {
                             Some(target) => {
@@ -4372,14 +4309,19 @@ impl<'a> Evaluator<'a> {
                     _ => unreachable!("discriminants are of enums"),
                 }
             }
-            // A shared reference is to a value that cannot change while
-            // it is borrowed: a copy of it.
+            // A raw pointer cast from a shared borrow of a mutable local
+            // still uses the local's allocation after the borrow ends.
             Rvalue::Ref {
                 raw,
                 mutability,
                 place,
                 ..
             } if (*mutability == flux_ty::Mutability::Mut
+                || !place.projection.contains(&ProjectionElem::Deref)
+                    && matches!(
+                        body.locals[place.local].kind,
+                        crate::LocalKind::User { mutable: true, .. }
+                    )
                 || *raw
                     && matches!(
                         body.locals[place.local].kind,
