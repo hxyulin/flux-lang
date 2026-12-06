@@ -469,7 +469,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "keel-asm"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 dependencies = [
  "bumpalo",
  "keel-asm-ir",
@@ -483,7 +483,7 @@ dependencies = [
 [[package]]
 name = "keel-asm-ir"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 dependencies = [
  "smallvec",
 ]
@@ -491,7 +491,7 @@ dependencies = [
 [[package]]
 name = "keel-codegen"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 dependencies = [
  "keel-asm",
  "keel-asm-ir",
@@ -503,7 +503,7 @@ dependencies = [
 [[package]]
 name = "keel-frontend"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 dependencies = [
  "keel-ir",
  "smallvec",
@@ -512,7 +512,7 @@ dependencies = [
 [[package]]
 name = "keel-ir"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 dependencies = [
  "keel-asm-ir",
  "keel-util",
@@ -521,19 +521,20 @@ dependencies = [
 [[package]]
 name = "keel-link"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 dependencies = [
  "keel-asm-ir",
  "keel-object",
  "keel-util",
  "object",
+ "sha1",
  "sha2",
 ]
 
 [[package]]
 name = "keel-object"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 dependencies = [
  "zerocopy",
 ]
@@ -541,7 +542,7 @@ dependencies = [
 [[package]]
 name = "keel-opt"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 dependencies = [
  "keel-ir",
  "profiling",
@@ -550,7 +551,7 @@ dependencies = [
 [[package]]
 name = "keel-util"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=43b8fe061dda7a2385e07f18416a06321046f802#43b8fe061dda7a2385e07f18416a06321046f802"
+source = "git+https://github.com/hxyulin/keel?rev=2daac231054ae38a479fea73d48b4ab0e4768299#2daac231054ae38a479fea73d48b4ab0e4768299"
 
 [[package]]
 name = "libc"
@@ -710,6 +711,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
 ]
 
 [[package]]

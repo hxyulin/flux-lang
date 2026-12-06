@@ -634,6 +634,7 @@ fn lifecycle_arrays_survive_object_emission_on_both_native_formats() {
         module.data.push(DataObject {
             name: "registration".into(),
             local: false,
+            literal: false,
             hidden: false,
             thread_local: false,
             weak_odr: false,
