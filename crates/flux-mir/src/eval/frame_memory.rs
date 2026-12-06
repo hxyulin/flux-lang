@@ -695,7 +695,14 @@ impl Evaluator<'_> {
             self.decode_bytes(bytes, 0, ty, range, depth)?;
             return Ok(());
         }
-        if let Value::ByteFill { byte, .. } = *value {
+        if let Value::ByteFill { ty: stored, byte } = *value {
+            if self.is_runtime()
+                && matches!((ty.kind(), stored.kind()),
+                    (TyKind::Slice(expected), TyKind::Array(element, _)) if expected == element)
+                && self.view_layout(stored, range)?.size == 0
+            {
+                return Ok(());
+            }
             self.decode_byte_fill(ty, byte, range, depth)?;
             return Ok(());
         }

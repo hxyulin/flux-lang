@@ -1301,13 +1301,21 @@ impl<'a> Evaluator<'a> {
             if !self.sigs.is_unsized(pointee) && self.view_layout(pointee, range)?.size == 0 {
                 return Ok(Value::RawAddr(address.wrapping_add(offset)));
             }
-            if sequence_len == Some(0) && matches!(pointee.kind(), TyKind::Slice(_) | TyKind::Str) {
+            if let Some(len) = sequence_len
+                && match pointee.kind() {
+                    TyKind::Slice(element) => {
+                        len == 0 || self.view_layout(element, range)?.size == 0
+                    }
+                    TyKind::Str => len == 0,
+                    _ => false,
+                }
+            {
                 return Ok(Value::PointerOffset {
                     pointer: Arc::new(pointer),
                     source,
                     offset,
                     target,
-                    len: Some(0),
+                    len: Some(len),
                 });
             }
         }
@@ -1460,6 +1468,23 @@ impl<'a> Evaluator<'a> {
                 target
             };
             let to = pointer_pointee(target).ok_or_else(|| unsupported_view(range))?;
+            if self.is_runtime()
+                && let (Value::RawAddr(address), Some(count), TyKind::Slice(element)) =
+                    (base.as_ref(), *len, to.kind())
+            {
+                let layout = self.view_layout(element, range)?;
+                let address = address.wrapping_add(*offset);
+                if layout.size == 0
+                    && !layout.uninhabited
+                    && address != 0
+                    && address % layout.align == 0
+                {
+                    return Ok(Value::ByteFill {
+                        ty: Ty::array(element, count),
+                        byte: 0,
+                    });
+                }
+            }
             if *offset == 0
                 && *len == Some(0)
                 && let Value::RawAddr(address) = **base
@@ -1592,14 +1617,20 @@ impl<'a> Evaluator<'a> {
             return Err(unsupported_view(range));
         }
         match to.kind() {
-            TyKind::Slice(element) => self.memory_value(
-                value,
-                from,
-                offset,
-                Ty::array(element, len.ok_or_else(|| unsupported_view(range))?),
-                range,
-                depth + 1,
-            ),
+            TyKind::Slice(element) => {
+                let count = len.ok_or_else(|| unsupported_view(range))?;
+                let ty = Ty::array(element, count);
+                if self.is_runtime() {
+                    let layout = self.view_layout(element, range)?;
+                    if layout.size == 0
+                        && !layout.uninhabited
+                        && offset <= self.view_layout(from, range)?.size
+                    {
+                        return Ok(Value::ByteFill { ty, byte: 0 });
+                    }
+                }
+                self.memory_value(value, from, offset, ty, range, depth + 1)
+            }
             TyKind::CStr => {
                 let count = len.ok_or_else(|| unsupported_view(range))?;
                 let result = self.memory_value(
@@ -2568,7 +2599,7 @@ impl<'a> Evaluator<'a> {
         let offset = offset
             .checked_add(delta)
             .ok_or_else(|| unsupported_view(range))?;
-        if mutable && (start != end) {
+        if mutable && start != end && (!self.is_runtime() || size != 0) {
             let bytes = ((end - start) as u64)
                 .checked_mul(size)
                 .ok_or_else(|| unsupported_view(range))?;
@@ -2625,7 +2656,11 @@ impl<'a> Evaluator<'a> {
             .ok_or_else(|| unsupported_view(range))?;
         let mutable = matches!(result_ty.kind(), TyKind::Ref(flux_ty::Mutability::Mut, _));
         if let Value::RawAddr(address) = value
-            && len == 0
+            && (len == 0
+                || self.is_runtime() && {
+                    let layout = self.view_layout(element, range)?;
+                    layout.size == 0 && !layout.uninhabited
+                })
         {
             if matches!(result_ty.kind(), TyKind::Ref(..))
                 && (address == 0 || address % self.view_layout(element, range)?.align != 0)
@@ -2640,7 +2675,7 @@ impl<'a> Evaluator<'a> {
                 source: pointer_ty,
                 offset: 0,
                 target: result_ty,
-                len: Some(0),
+                len: Some(len),
             });
         }
         let mut stored = pointer_pointee(pointer_ty);
@@ -2653,6 +2688,17 @@ impl<'a> Evaluator<'a> {
         }
         if matches!(value, Value::PointerOffset { .. }) {
             let (pointer, source, offset) = self.pointer_origin(value, pointer_ty, range)?;
+            if self.is_runtime()
+                && let Value::RawAddr(address) = pointer
+            {
+                return self.slice_from_pointer(
+                    Value::RawAddr(address.wrapping_add(offset)),
+                    pointer_ty,
+                    len,
+                    result_ty,
+                    range,
+                );
+            }
             let storage = self.allocation_type(&pointer, source, range)?;
             let size = self.view_layout(storage, range)?.size;
             let bytes = len
@@ -2662,7 +2708,10 @@ impl<'a> Evaluator<'a> {
             if offset.checked_add(bytes).is_none_or(|end| end > size) {
                 return Err(error(range, "constant raw slice is out of bounds".into()));
             }
-            if mutable && (len != 0) && Self::frame_write_origin(&pointer, offset, bytes).is_none()
+            if mutable
+                && len != 0
+                && (!self.is_runtime() || bytes != 0)
+                && Self::frame_write_origin(&pointer, offset, bytes).is_none()
             {
                 return Err(error(
                     range,
@@ -3685,18 +3734,25 @@ impl<'a> Evaluator<'a> {
                             .ok_or_else(|| error(range, "entering unreachable code".into()))?;
                         continue;
                     }
-                    if matches!(
-                        self.items.functions[*func].intrinsic,
-                        Some(
+                    if let Some(intrinsic) = self.items.functions[*func].intrinsic
+                        && (matches!(
+                            intrinsic,
                             flux_hir::Intrinsic::Write
                                 | flux_hir::Intrinsic::Read
                                 | flux_hir::Intrinsic::ReadUnaligned
-                        )
-                    ) {
-                        let intrinsic = self.items.functions[*func].intrinsic.unwrap();
+                        ) || self.is_runtime()
+                            && matches!(
+                                intrinsic,
+                                flux_hir::Intrinsic::ReadVolatile
+                                    | flux_hir::Intrinsic::WriteVolatile
+                            ))
+                    {
                         let pointer = self.operand(body, locals, generics, &args[0], range)?;
                         let ty = subst_list(generic_args, generics)[0];
-                        let value = if intrinsic == flux_hir::Intrinsic::Write {
+                        let value = if matches!(
+                            intrinsic,
+                            flux_hir::Intrinsic::Write | flux_hir::Intrinsic::WriteVolatile
+                        ) {
                             let value = self.operand(body, locals, generics, &args[1], range)?;
                             self.release_frame(locals);
                             self.frame_store(
