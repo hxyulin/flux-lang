@@ -24,7 +24,8 @@ workflows. Compatibility is the goal; the implementation is still experimental
 and has [documented gaps](docs/LANGUAGE.md).
 
 `fluxc` compiles Rust source files; `flux` manages packages and dependencies.
-Use `flux build` where you would use `cargo build`. `flux run` does not exist
+Use `flux build` and `flux check` where you would use `cargo build` and
+`cargo check`. `flux run` does not exist
 yet; `fluxc run` compiles and runs a single file. Install both binaries
 together. Flux generates native code through
 [Keel](https://github.com/hxyulin/keel), without LLVM in its code-generation

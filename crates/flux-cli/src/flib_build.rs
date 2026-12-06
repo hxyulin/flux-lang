@@ -173,8 +173,11 @@ pub(crate) fn compile_native_pipelined(
     debug_assert!(pipeline.is_none() || (kind == CrateType::Lib && !metadata_only));
     options.validate()?;
     let _strategy = crate::builtins::strategy_scope(options.panic_strategy)?;
-    let whole_program = kind == CrateType::Bin && whole_program_native(native);
-    let link_dependency_objects = kind == CrateType::Bin && !whole_program;
+    // A checked executable is recorded like a metadata-only library: it
+    // links nothing and depends only on its dependencies' interfaces.
+    let checked_only = kind == CrateType::Bin && metadata_only;
+    let whole_program = kind == CrateType::Bin && !metadata_only && whole_program_native(native);
+    let link_dependency_objects = kind == CrateType::Bin && !whole_program && !metadata_only;
     let capability = if metadata_only {
         Capability::Metadata
     } else {
@@ -188,7 +191,7 @@ pub(crate) fn compile_native_pipelined(
         && libraries.dependency_files.is_some()
         && libraries.cache.is_some();
     use semantic::{ArchiveRead, Recheck};
-    let archive_read = if kind == CrateType::Lib && defer_functions {
+    let archive_read = if (kind == CrateType::Lib || checked_only) && defer_functions {
         ArchiveRead::Metadata
     } else {
         ArchiveRead::Full
@@ -223,7 +226,7 @@ pub(crate) fn compile_native_pipelined(
                 dependencies.all_linkable(pipeline.as_ref().map(|stage| stage.directory));
             let mut checked_dependencies = Vec::new();
             let mut identities = 0;
-            if kind == CrateType::Lib
+            if (kind == CrateType::Lib || checked_only)
                 && libraries.dependency_files.is_some()
                 && input.host_macros.is_none()
                 && let Ok(root) = std::fs::read(&input.file)
@@ -463,19 +466,19 @@ pub(crate) fn compile_native_pipelined(
     };
     // An executable links its dependencies' code, so its hash covers that
     // code, not just the interfaces a library's hash covers.
-    let hash_dependencies: std::borrow::Cow<'_, [semantic::Dependency]> = if kind == CrateType::Bin
-    {
-        state
-            .dependencies
-            .iter()
-            .map(|d| semantic::Dependency {
-                hash: d.content,
-                ..d.clone()
-            })
-            .collect()
-    } else {
-        std::borrow::Cow::Borrowed(&state.dependencies)
-    };
+    let hash_dependencies: std::borrow::Cow<'_, [semantic::Dependency]> =
+        if kind == CrateType::Bin && !checked_only {
+            state
+                .dependencies
+                .iter()
+                .map(|d| semantic::Dependency {
+                    hash: d.content,
+                    ..d.clone()
+                })
+                .collect()
+        } else {
+            std::borrow::Cow::Borrowed(&state.dependencies)
+        };
     let observation_count = collected.items.crates[own.0 as usize].observation_count();
     let pre_lower_hash = if recheck == Recheck::Collect && !collected.has_errors() {
         let hash = crate_hash_with_indices(
@@ -520,7 +523,7 @@ pub(crate) fn compile_native_pipelined(
         && crate::identifiers::diagnostics(&state.db).is_empty()
         && hir.diagnostics.is_empty()
     {
-        let reusable = if kind == CrateType::Bin {
+        let reusable = if kind == CrateType::Bin && !checked_only {
             crate::artifact_cache::is_semantically_fresh(output, hash, &effective_native)
         } else {
             reused_library(hash, recheck.min(Recheck::LowerBodies))
@@ -1018,7 +1021,7 @@ pub(crate) fn compile_native_pipelined(
             Some(object)
         }
     };
-    if kind == CrateType::Bin {
+    if kind == CrateType::Bin && !checked_only {
         let (warnings, consumed_native, native_before) = match linked {
             Some(result) => result,
             None => link_executable(
@@ -2030,7 +2033,8 @@ fn configuration(
     native: &flux_codegen::NativeLink,
     macro_freshness: MacroFreshness,
 ) -> Result<Vec<u8>, String> {
-    let whole_program = kind == CrateType::Bin && whole_program_native(native);
+    let whole_program =
+        kind == CrateType::Bin && capability == Capability::Object && whole_program_native(native);
     let effective_native = options.native_link(native);
     let native = &effective_native;
     let mut e = Encoder::new();
@@ -2138,16 +2142,19 @@ pub(crate) fn is_fresh(
             dependency_files: None,
             cache: None,
         },
+        CrateType::Lib,
         false,
         &Default::default(),
     )
 }
 
+/// Checks a library, or a checked executable's metadata-only record.
 pub(crate) fn is_fresh_with_capability(
     input: &SourceInput,
     output: &Path,
     options: BuildOptions,
     libraries: ExternalLibraries<'_>,
+    kind: CrateType,
     metadata_only: bool,
     artifacts: &crate::flib::semantic::FreshArtifacts,
 ) -> Result<bool, String> {
@@ -2158,7 +2165,7 @@ pub(crate) fn is_fresh_with_capability(
         input,
         options,
         libraries,
-        CrateType::Lib,
+        kind,
         &Default::default(),
         metadata_only,
         artifacts,
@@ -2217,7 +2224,7 @@ fn freshness_configuration(
     let identities = artifacts.dependencies(&paths, &dependencies, libraries.dependency_files)?;
     // An executable links its dependencies' code, which can change while
     // their interfaces stay the same.
-    let contents = (kind == CrateType::Bin).then(|| {
+    let contents = (kind == CrateType::Bin && !metadata_only).then(|| {
         let mut contents = dependencies.clone();
         contents.extend(identities.contents);
         contents

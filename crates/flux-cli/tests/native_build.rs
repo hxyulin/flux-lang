@@ -51,11 +51,14 @@ impl Fixture {
         self.command_from(Path::new(env!("CARGO_BIN_EXE_flux")), args, value)
     }
     fn command_from(&self, executable: &Path, args: &[&str], value: &str) -> Command {
+        self.subcommand(executable, "build", args, value)
+    }
+    fn subcommand(&self, executable: &Path, name: &str, args: &[&str], value: &str) -> Command {
         let mut paths = vec![self.path().join("tools")];
         paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
         let mut command = Command::new(executable);
         command
-            .args(["build", "--offline", "--manifest-path"])
+            .args([name, "--offline", "--manifest-path"])
             .arg(self.path().join("Cargo.toml"))
             .args(args)
             .env("PATH", std::env::join_paths(paths).unwrap())
@@ -71,6 +74,18 @@ impl Fixture {
         support::oracle::success(&output, "native Flux crate build");
         assert!(!self.path().join("compiler-was-called").exists());
         String::from_utf8(output.stderr).unwrap()
+    }
+    fn check(&self, args: &[&str]) -> (bool, String) {
+        let executable = Path::new(env!("CARGO_BIN_EXE_flux"));
+        let mut command = self.subcommand(executable, "check", args, "");
+        let output =
+            support::process::run(&mut command, self.path(), "check", Duration::from_secs(120))
+                .completed();
+        assert!(!self.path().join("compiler-was-called").exists());
+        (
+            output.status.success(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
     }
     fn run(&self, expected: &[u8]) {
         let output = Command::new(self.path().join("target/flux/debug/app"))
@@ -135,7 +150,7 @@ fn build_scripts_without_directives_track_package_files() {
 
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn panic_profiles_rebuild_dependencies_and_preserve_target_cfg() {
+fn panic_profiles_keep_separate_dependencies_and_preserve_target_cfg() {
     let f = Fixture::new();
     let manifest = "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nhelper={path='helper'}\n";
     f.write(
@@ -187,8 +202,10 @@ fn main(){
         "Cargo.toml",
         &format!("{manifest}[profile.dev]\npanic='unwind'\n"),
     );
+    // Each strategy keeps its own dependency artifacts, so switching back
+    // reuses the unwinding build.
     let unwind = f.success(&["-j", "2"], "unused");
-    assert!(unwind.contains("Compiling helper"), "{unwind}");
+    assert!(unwind.contains("Fresh helper"), "{unwind}");
     f.run(b"dependency cleanup\nunwind\n");
 }
 
@@ -1022,4 +1039,85 @@ fn optimized_executable_reuses_current_dependency_specializations() {
     let launcher = changed.find("Compiling app").expect(&changed);
     assert!(prepared < launcher, "{changed}");
     assert_ne!(std::fs::read(&cache).unwrap()[..32], original[..32]);
+}
+
+#[test]
+fn check_reports_errors_without_generating_code_and_keeps_build_outputs() {
+    let f = Fixture::new();
+    f.write("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nhelper={path='helper'}\n");
+    f.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n[[package]]\nname='helper'\nversion='0.1.0'\n");
+    // Build scripts still run: the library includes what this one writes.
+    f.write("helper/build.rs", "fn main(){let out=std::env::var(\"OUT_DIR\").unwrap();std::fs::write(format!(\"{out}/generated.rs\"),\"pub fn base()->u32{20}\").unwrap();}\n");
+    f.write("helper/src/lib.rs", "include!(concat!(env!(\"OUT_DIR\"),\"/generated.rs\"));\npub fn twice(x: u32) -> u32 { x * 2 + base() - 20 }\n");
+    f.write(
+        "src/lib.rs",
+        "pub fn value() -> u32 { helper::twice(21) }\n",
+    );
+    let main = "fn main() { println!(\"{}\", app::value()); }\n";
+    f.write("src/main.rs", main);
+    f.write(
+        "tests/it.rs",
+        "#[test] fn it() { assert_eq!(app::value(), 42); }\n",
+    );
+
+    let (ok, log) = f.check(&[]);
+    assert!(ok, "{log}");
+    for name in ["helper", "app"] {
+        assert!(log.contains(&format!("Checking {name}")), "{log}");
+    }
+    assert!(!log.contains("Compiling"), "{log}");
+    assert!(!f.path().join("target/flux/debug/app").exists());
+    let (ok, log) = f.check(&[]);
+    assert!(ok && !log.contains("Checking"), "{log}");
+
+    // A body edit keeps the library's interface, so its dependents stay fresh.
+    f.write("helper/src/lib.rs", "include!(concat!(env!(\"OUT_DIR\"),\"/generated.rs\"));\npub fn twice(x: u32) -> u32 { x + x + base() - 20 }\n");
+    let (ok, log) = f.check(&[]);
+    assert!(ok, "{log}");
+    assert!(
+        log.contains("Checking helper") && log.contains("Fresh app"),
+        "{log}"
+    );
+
+    for (source, error) in [
+        (
+            "fn main() { let s = String::new(); let t = s; println!(\"{s}{t}\"); }\n",
+            "borrow of moved value",
+        ),
+        ("unsafe fn f() {}\nfn main() { f(); }\n", "requires unsafe"),
+        ("fn mian() {}\n", "`main` function not found"),
+    ] {
+        f.write("src/main.rs", source);
+        let (ok, log) = f.check(&[]);
+        assert!(!ok && log.contains(error), "{log}");
+    }
+    f.write("src/main.rs", main);
+
+    // Tests are checked only on request, with `cfg(test)`.
+    f.write(
+        "tests/it.rs",
+        "#[test] fn it() { let x: u32 = \"text\"; }\n",
+    );
+    let (ok, log) = f.check(&[]);
+    assert!(ok, "{log}");
+    let (ok, log) = f.check(&["--tests"]);
+    assert!(!ok && log.contains("mismatched types"), "{log}");
+    f.write(
+        "tests/it.rs",
+        "#[test] fn it() { assert_eq!(app::value(), 42); }\n",
+    );
+    let (ok, log) = f.check(&["--tests"]);
+    assert!(ok, "{log}");
+
+    // Builds keep their own artifacts, and checking leaves them fresh.
+    f.success(&[], "");
+    f.run(b"42\n");
+    let (ok, log) = f.check(&[]);
+    assert!(ok && !log.contains("Checking"), "{log}");
+    let log = f.success(&[], "");
+    assert!(!log.contains("Compiling"), "{log}");
 }

@@ -55,6 +55,9 @@ struct Request {
     output: PathBuf,
     library: bool,
     metadata_only: bool,
+    /// Type and borrow checking only, for `flux check`.
+    #[serde(default)]
+    check: bool,
     backend_jobs: usize,
     optimize: bool,
     fast_build: bool,
@@ -76,6 +79,7 @@ impl Request {
     ) -> Result<PathBuf, String> {
         // Identity excludes plan position, compiler version, timing output and dependency contents.
         // Configuration and compiler changes are checked by the artifact's input snapshot.
+        // Tests unwind and builds abort, so each keeps its own artifacts.
         let identity = serde_json::to_vec(&(
             &self.file,
             &self.name,
@@ -83,6 +87,7 @@ impl Request {
             &self.package,
             &self.cfg,
             self.metadata_only,
+            &self.panic_strategy,
         ))
         .map_err(|e| e.to_string())?;
         // Script subgraphs may build concurrently into the same directory.
@@ -154,6 +159,7 @@ impl Request {
             output: PathBuf::new(),
             library: true,
             metadata_only: false,
+            check: false,
             backend_jobs: 1,
             optimize: options.optimize,
             fast_build: options.fast_build,
@@ -252,6 +258,11 @@ fn compile_request_pipelined(
     workers: usize,
     specializations: Option<Specializations>,
 ) -> Result<bool, String> {
+    let kind = if request.library {
+        CrateType::Lib
+    } else {
+        CrateType::Bin
+    };
     let options = BuildOptions {
         panic_strategy: crate::cargo::parse_panic_strategy(&request.panic_strategy)?,
         optimize: request.optimize,
@@ -271,12 +282,13 @@ fn compile_request_pipelined(
         dependency_files,
         cache: Some(artifacts),
     };
-    let fresh = if request.library {
+    let fresh = if request.library || request.metadata_only {
         crate::flib_build::is_fresh_with_capability(
             &source,
             &request.output,
             options,
             libraries,
+            kind,
             request.metadata_only,
             artifacts,
         )?
@@ -296,6 +308,7 @@ fn compile_request_pipelined(
         return Ok(true);
     }
     if !request.library
+        && !request.metadata_only
         && crate::flib_build::relink_executable(
             &source,
             &request.output,
@@ -309,7 +322,11 @@ fn compile_request_pipelined(
         crate::flib_build::replay_warnings(&request.output);
         return Ok(true);
     }
-    eprintln!("Compiling {}", request.name);
+    if request.check {
+        eprintln!("Checking {}", request.name);
+    } else {
+        eprintln!("Compiling {}", request.name);
+    }
     crate::backend_workers::with_limit(workers, || {
         crate::flib_build::compile_native_pipelined(
             &source,
@@ -319,11 +336,7 @@ fn compile_request_pipelined(
                 specializations,
             },
             options,
-            if request.library {
-                CrateType::Lib
-            } else {
-                CrateType::Bin
-            },
+            kind,
             request.metadata_only,
             libraries,
             &native,
@@ -411,6 +424,40 @@ pub(super) fn run_with_early_libraries(
             shared_outputs: false,
             optimize_root: false,
             early_libraries,
+            check: false,
+        },
+        options,
+        jobs,
+        library,
+        native,
+    )
+}
+
+/// Type- and borrow-checks the root and its dependencies without generating
+/// code. Libraries are metadata-only artifacts beside those of builds, and a
+/// checked executable records its result at `output`.
+pub(super) fn check(
+    sources: &[SourceInput],
+    root: usize,
+    output: &Path,
+    options: BuildOptions,
+    jobs: usize,
+    library: bool,
+    native: &flux_codegen::NativeLink,
+) -> Result<ExitCode, String> {
+    let parent = output.parent().ok_or("check output has no parent")?;
+    let artifacts = FreshArtifacts::for_outputs(parent);
+    run_in_directory(
+        sources,
+        root,
+        Destination {
+            output,
+            dependencies: &parent.join("deps"),
+            artifacts: &artifacts,
+            shared_outputs: false,
+            optimize_root: false,
+            early_libraries: &BTreeMap::new(),
+            check: true,
         },
         options,
         jobs,
@@ -440,6 +487,7 @@ pub(super) fn run_script(
             shared_outputs: true,
             optimize_root: options.optimize_build_script,
             early_libraries: &BTreeMap::new(),
+            check: false,
         },
         BuildOptions {
             optimize_build_script: false,
@@ -458,6 +506,7 @@ struct Destination<'a> {
     shared_outputs: bool,
     optimize_root: bool,
     early_libraries: &'a BTreeMap<PathBuf, PathBuf>,
+    check: bool,
 }
 
 fn run_in_directory(
@@ -470,6 +519,7 @@ fn run_in_directory(
         shared_outputs,
         optimize_root,
         early_libraries,
+        check,
     }: Destination<'_>,
     options: BuildOptions,
     jobs: usize,
@@ -489,8 +539,9 @@ fn run_in_directory(
         }
         // Native-linked executables keep one whole-program backend pass. The
         // DAG caches checked MIR instead of multiplying generic native objects.
-        request.metadata_only =
-            (index != root) && !library && crate::flib_build::whole_program_native(native);
+        request.metadata_only = check
+            || ((index != root) && !library && crate::flib_build::whole_program_native(native));
+        request.check = check;
         request.externs = sources[index]
             .dependencies
             .iter()
@@ -509,6 +560,7 @@ fn run_in_directory(
     // executable-owned cache.
     let mut specialization_producer = None;
     if !library
+        && !check
         && !shared_outputs
         && !optimize_root
         && !crate::flib_build::whole_program_native(native)
@@ -544,7 +596,8 @@ fn run_in_directory(
     }
     // An executable's dependencies can start from each other's metadata. The
     // executable itself links their objects, so it waits for them to finish.
-    let pipeline = (library || !crate::flib_build::whole_program_native(native))
+    let pipeline = !check
+        && (library || !crate::flib_build::whole_program_native(native))
         && jobs > 1
         && !shared_outputs
         && needed.len() > 1;
@@ -564,6 +617,7 @@ fn run_in_directory(
                     dependency_files: Some(&[]),
                     cache: Some(artifacts),
                 },
+                CrateType::Lib,
                 false,
                 artifacts,
             )?
@@ -845,7 +899,7 @@ fn run_in_directory(
         std::fs::rename(&path, output)
             .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
     }
-    if library {
+    if library && !check {
         let request = &requests[&root];
         let files = dependency_files(root)?;
         if !shared_outputs && crate::flib_build::supports_dependency_specializations(options) {
@@ -868,6 +922,7 @@ fn run_in_directory(
                 dependency_files: Some(&files),
                 cache: Some(artifacts),
             },
+            CrateType::Lib,
             false,
             artifacts,
         )? {

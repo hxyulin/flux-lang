@@ -57,8 +57,19 @@ pub(crate) enum Command {
         #[arg(long)]
         timings: bool,
     },
-    /// Serve `flux build` from one process that keeps lowered code between
-    /// builds. Builds whose environment matches the daemon's use it.
+    /// Check selected workspace targets for errors without generating code.
+    Check {
+        #[command(flatten)]
+        options: Options,
+        /// Check unit and integration tests instead of libraries and binaries.
+        #[arg(long)]
+        tests: bool,
+        #[arg(short = 'r', long = "release", short_alias = 'O')]
+        optimize: bool,
+    },
+    /// Serve `flux build` and `flux check` from one process that keeps
+    /// lowered code between builds. Clients whose environment matches the
+    /// daemon's use it.
     Daemon {
         /// Do not build again in the background when a source file of the
         /// last build changes.
@@ -71,6 +82,9 @@ pub(crate) enum Command {
 pub(crate) struct Options {
     #[arg(skip)]
     pub(crate) test_mode: bool,
+    /// Stop each crate after type and borrow checking.
+    #[arg(skip)]
+    pub(crate) check_mode: bool,
     #[arg(skip)]
     pub(crate) doc_mode: bool,
     #[arg(skip)]
@@ -283,6 +297,35 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
         );
     }
 
+    if let Command::Check {
+        options,
+        tests,
+        optimize,
+    } = command
+    {
+        let mut options = options.clone();
+        options.check_mode = true;
+        if *tests {
+            options.test_mode = true;
+            options.tests_only = true;
+            options.test_no_run = true;
+        }
+        if options.cargo {
+            return Err("checking requires the native package pipeline".into());
+        }
+        return native::prepare(
+            &options,
+            Some(crate::BuildOptions {
+                panic_strategy: flux_syntax::PanicStrategy::Abort,
+                optimize: *optimize,
+                fast_build: false,
+                optimize_build_script: false,
+                timings: false,
+                debug_assertions: None,
+                codegen_units: None,
+            }),
+        );
+    }
     if let Command::Package { command } = command {
         return crate::package::execute(command);
     }

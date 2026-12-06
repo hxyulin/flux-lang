@@ -357,7 +357,10 @@ pub fn compiler_main() -> ExitCode {
         };
     }
     if let Command::PackageDriver { command } = &cli.command {
-        if matches!(command, cargo::Command::Build { .. }) {
+        if matches!(
+            command,
+            cargo::Command::Build { .. } | cargo::Command::Check { .. }
+        ) {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
             if let Some(code) = crate::daemon::forward(&args) {
                 return code;

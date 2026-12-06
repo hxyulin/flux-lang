@@ -173,14 +173,36 @@ run inherits the invoking working directory and environment, forwards arguments 
 `--`, and returns the program's exit status (128 plus signal on Unix).
 Existing `fluxc build FILE` and `fluxc run FILE` retain their behavior.
 
+## Checking
+
+`flux check` runs the same plan as `flux build`, but stops each crate after
+type checking and MIR building, which includes borrow checking and the
+unsafe-operation checks. It does not monomorphize, lower or link. Build
+scripts and procedural macro hosts are still compiled and run, because
+checking the crates that use them needs their output. Errors that appear only
+during monomorphization or linking are reported by `flux build` alone.
+
+It selects targets as `flux build` does: by default the library and every
+binary. `--tests` checks unit and integration tests instead, with `cfg(test)`
+and dev-dependencies, as `flux test` builds them.
+
+Libraries are checked into metadata-only artifacts in `target/flux/<profile>/deps`.
+They sit beside a build's artifacts, so `flux check` and `flux build` don't
+replace each other's outputs. Whole programs already build their dependencies
+as metadata-only artifacts, so for them a check and a build share
+dependencies. A checked binary or test records its result in
+`target/flux/<profile>/check-<panic strategy>-<target>`. A library whose
+interface is unchanged leaves its dependents fresh, as in builds.
+
 ## Build daemon
 
-`flux daemon` starts a compiler process that runs `flux build` for other
-shells and keeps what it lowered between builds. It listens on a socket in the
-temporary directory, named after the `fluxc` executable, or on
-`FLUX_DAEMON_SOCKET`. `flux build` uses a listening daemon, which runs the build
-with the client's standard streams, arguments and working directory, and
-builds by itself otherwise. `FLUX_DAEMON=0` skips the daemon.
+`flux daemon` starts a compiler process that runs `flux build` and
+`flux check` for other shells and keeps what it lowered between builds. It
+listens on a socket in the temporary directory, named after the `fluxc`
+executable, or on `FLUX_DAEMON_SOCKET`. `flux build` and `flux check` use a
+listening daemon, which runs the command with the client's standard streams,
+arguments and working directory. Without one, they run by themselves.
+`FLUX_DAEMON=0` skips the daemon.
 
 The daemon serves only clients whose environment equals its own, apart from
 shell and terminal session variables, because build scripts and `env!` read
@@ -191,9 +213,9 @@ the daemon.
 
 Between requests the daemon polls the Rust sources and manifests of the local
 packages its last build planned, and the lockfile. Once they have changed and
-then stayed unchanged for one poll, it runs that build again with its output
-discarded. The next `flux build` still runs in full and prints its own output,
-but finds the crates fresh. A request that arrives during a background build
+then stayed unchanged for one poll, it runs that build or check again with its
+output discarded. The next `flux build` or `flux check` still runs in full and
+prints its own output, but finds the crates fresh. A request that arrives during a background build
 waits for it. `flux daemon --no-watch` turns this off.
 
 The daemon reuses lowered code in unoptimized whole programs, which are

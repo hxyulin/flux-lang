@@ -191,6 +191,7 @@ fn run_scoped<'scope>(
     };
     let early_root = build.filter(|_| {
         jobs > 1
+            && !options.check_mode
             && !native_macros
             && selected.iter().any(|&host| host)
             && plan
@@ -1798,11 +1799,20 @@ fn compile_plan(
 ) -> Result<ExitCode> {
     let mut failed = false;
     for &root in &prepared.plan.root_units {
-        let status = compile_root(prepared, root, options, jobs, macro_server, early_libraries)?;
+        let status = compile_root(
+            prepared,
+            root,
+            options,
+            jobs,
+            cli.check_mode,
+            macro_server,
+            early_libraries,
+        )?;
         if status != ExitCode::SUCCESS {
             return Ok(status);
         }
         if cli.test_mode
+            && !cli.check_mode
             && prepared.plan.units[root].target.kind.starts_with("test")
             && !cli.test_no_run
         {
@@ -1950,6 +1960,7 @@ fn compile_root(
     root_unit: usize,
     options: crate::BuildOptions,
     jobs: usize,
+    check: bool,
     macro_server: &OnceLock<Result<PathBuf>>,
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<ExitCode> {
@@ -2130,15 +2141,24 @@ fn compile_root(
             .collect();
         crate::cargo::link_arguments(&mut native, &arguments, package_directory(plan, root_unit)?)?;
     }
-    let output = output_directory(plan, options).join(if library {
+    let name = if library {
         format!("lib{}.flib", binary.target.name.replace('-', "_"))
     } else if test {
         format!("{}-{}", binary.target.kind, binary.target.name)
     } else {
         binary.target.name.clone()
-    });
-    std::fs::create_dir_all(output.parent().ok_or("build output has no parent")?)
-        .map_err(|e| e.to_string())?;
+    };
+    let directory = output_directory(plan, options);
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    if check {
+        // Libraries are checked into `deps`. An executable's record lies
+        // beside the build's output and never replaces it. Integration tests
+        // check the package's binaries too, with unwinding.
+        let strategy = options.panic_strategy.as_str();
+        let output = directory.join(format!("check-{strategy}-{name}"));
+        return super::build::check(&sources, root, &output, options, jobs, library, &native);
+    }
+    let output = directory.join(name);
     super::build::run_with_early_libraries(
         &sources,
         root,

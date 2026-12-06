@@ -1,5 +1,5 @@
-//! `flux daemon`: one compiler process that runs `flux build` for clients and
-//! keeps what it lowered between builds.
+//! `flux daemon`: one compiler process that runs `flux build` and
+//! `flux check` for clients and keeps what it lowered between builds.
 //!
 //! A client connects to a socket named after the compiler executable and
 //! passes its standard streams, arguments, directory and environment. The
@@ -11,8 +11,8 @@
 //!
 //! Between requests, a watching daemon polls the sources of the local
 //! packages its last build planned. Once they have changed and then stayed
-//! unchanged for one poll, it runs that build again with its output
-//! discarded, so the next `flux build` finds its crates fresh. That build
+//! unchanged for one poll, it runs that build or check again with its
+//! output discarded, so the next one finds its crates fresh. That build
 //! still runs in full and prints the result, so output never comes from the
 //! background build.
 
