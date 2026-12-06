@@ -36,6 +36,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
         .map(|(i, c)| Dependency {
             krate: flux_hir::CrateId(i as u32),
             hash: flux_hir::flib::digest(c.name.as_str().as_bytes()),
+            content: flux_hir::flib::digest(c.name.as_str().as_bytes()),
             indices: CrateIndices::collect(&hir.items, flux_hir::CrateId(i as u32)),
         })
         .collect();
@@ -45,6 +46,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
         mir: &mir,
         krate: own,
         hash: [7; 32],
+        content: [7; 32],
         dependencies: &deps,
         object: None,
         required_instances: &[],
@@ -92,6 +94,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
         mir: &mir,
         krate: own,
         hash: [7; 32],
+        content: [7; 32],
         dependencies: &deps,
         object: None,
         required_instances: &[],
@@ -105,6 +108,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
         mir: &mir,
         krate: own,
         hash: [7; 32],
+        content: [7; 32],
         dependencies: &deps,
         object: Some(vec![1, 2, 3]),
         required_instances: &[],
@@ -180,6 +184,7 @@ fn call_positions_inside_utf8_codepoints_are_rejected() {
             Dependency {
                 krate,
                 hash: flux_hir::flib::digest(c.name.as_str().as_bytes()),
+                content: flux_hir::flib::digest(c.name.as_str().as_bytes()),
                 indices: CrateIndices::collect(&hir.items, krate),
             }
         })
@@ -190,6 +195,7 @@ fn call_positions_inside_utf8_codepoints_are_rejected() {
         mir: &mir,
         krate: own,
         hash: [9; 32],
+        content: [9; 32],
         dependencies: &deps,
         object: None,
         required_instances: &[],

@@ -56,6 +56,7 @@ fn round_trip(fixture: &str) {
             Dependency {
                 krate,
                 hash: flux_hir::flib::digest(data.name.as_str().as_bytes()),
+                content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                 indices: CrateIndices::collect(&hir.items, krate),
             }
         })
@@ -67,6 +68,7 @@ fn round_trip(fixture: &str) {
         mir: &mir,
         krate: own,
         hash,
+        content: hash,
         dependencies: &dependencies,
         object: None,
         required_instances: &[],
@@ -138,6 +140,7 @@ fn round_trip(fixture: &str) {
         mir: &target_mir,
         krate: loaded.dependency.krate,
         hash,
+        content: hash,
         dependencies: &dependencies,
         object: None,
         required_instances: &[],

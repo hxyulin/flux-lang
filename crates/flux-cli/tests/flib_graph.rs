@@ -45,6 +45,7 @@ fn sibling_artifacts_resolve_transitive_hashes_before_semantic_loading() {
         mir: &mir,
         krate: a_id,
         hash: a_hash,
+        content: a_hash,
         dependencies: &initial.dependencies,
         object: None,
         required_instances: &[],
@@ -55,6 +56,7 @@ fn sibling_artifacts_resolve_transitive_hashes_before_semantic_loading() {
     dependencies.push(Dependency {
         krate: a_id,
         hash: a_hash,
+        content: a_hash,
         indices: CrateIndices::collect(&hir.items, a_id),
     });
     let b_bytes = write_checked(CheckedCrate {
@@ -63,6 +65,7 @@ fn sibling_artifacts_resolve_transitive_hashes_before_semantic_loading() {
         mir: &mir,
         krate: b_id,
         hash: b_hash,
+        content: b_hash,
         dependencies: &dependencies,
         object: None,
         required_instances: &[],

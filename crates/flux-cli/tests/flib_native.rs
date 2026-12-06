@@ -61,6 +61,7 @@ fn decoded_generic_mir_and_library_object_link_into_downstream_program() {
             Dependency {
                 krate,
                 hash: digest(c.name.as_str().as_bytes()),
+                content: digest(c.name.as_str().as_bytes()),
                 indices: CrateIndices::collect(&a.items, krate),
             }
         })
@@ -97,6 +98,7 @@ fn decoded_generic_mir_and_library_object_link_into_downstream_program() {
             mir: &a_mir,
             krate: own,
             hash: a_hash,
+            content: a_hash,
             dependencies: &dependencies,
             object: Some(object),
             required_instances: &[],

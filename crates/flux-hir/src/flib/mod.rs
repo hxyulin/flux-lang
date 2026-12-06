@@ -67,10 +67,101 @@ pub enum IdKind {
     File,
 }
 
+/// How an [`Encoder`] writes source positions.
+#[derive(Clone, Default)]
+pub enum Positions {
+    /// Byte ranges, which a decoder restores.
+    #[default]
+    Exact,
+    /// Nothing, for a hash that must not change when an edit moves code.
+    Omitted,
+    /// The file, line and column of each offset in the given file: what a
+    /// panic location shows, without the offset that an edit above moves.
+    Lines(std::sync::Arc<SourceLines>, crate::FileId),
+}
+
+/// Where lines start in a crate's files, for [`Positions::Lines`].
+#[derive(Debug)]
+pub struct SourceLines {
+    files: rustc_hash::FxHashMap<crate::FileId, FileLines>,
+}
+
+#[derive(Debug)]
+struct FileLines {
+    /// Its position among the crate's files.
+    index: u32,
+    /// Where an included fragment's coordinates start; 0 for a file's own.
+    base: u32,
+    text: std::sync::Arc<str>,
+    starts: Vec<u32>,
+}
+
+impl SourceLines {
+    pub fn new(items: &crate::ItemTree, files: &[u32]) -> Self {
+        let files = files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &file)| {
+                let file = crate::FileId(file);
+                let source = items.files.get(&file)?;
+                let text: std::sync::Arc<str> = source.text().into();
+                let starts = std::iter::once(0)
+                    .chain(text.match_indices('\n').map(|(at, _)| at as u32 + 1))
+                    .collect();
+                let lines = FileLines {
+                    index: index as u32,
+                    base: source.range_base,
+                    text,
+                    starts,
+                };
+                Some((file, lines))
+            })
+            .collect();
+        Self { files }
+    }
+
+    /// The file index, one-based line and one-based column in characters of
+    /// `offset` in `file`, as code generation computes a panic location.
+    fn locate(&self, file: crate::FileId, offset: u32) -> [u32; 3] {
+        // An included fragment has coordinates of its own above every file's.
+        let included = self.files.values().find(|lines| {
+            lines.base != 0 && (lines.base..=lines.base + lines.text.len() as u32).contains(&offset)
+        });
+        let (lines, offset) = match included {
+            Some(lines) => (lines, offset - lines.base),
+            None => match self.files.get(&file) {
+                Some(lines) => (lines, offset),
+                None => return [u32::MAX, 0, offset],
+            },
+        };
+        let mut at = (offset as usize).min(lines.text.len());
+        while !lines.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        let line = lines.starts.partition_point(|&start| start as usize <= at);
+        let start = lines.starts[line - 1] as usize;
+        let column = lines.text[start..at].chars().count() + 1;
+        [lines.index, line as u32, column as u32]
+    }
+}
+
+impl std::fmt::Debug for Positions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Exact => "Exact",
+            Self::Omitted => "Omitted",
+            Self::Lines(..) => "Lines",
+        })
+    }
+}
+
 /// A binary metadata writer with explicit item identity mappings.
 #[derive(Debug, Default)]
 pub struct Encoder {
     pub(crate) trusted_builtin_suite: bool,
+    /// Anything other than [`Positions::Exact`] writes bytes for hashing
+    /// only, which no decoder reads.
+    pub positions: Positions,
     bytes: Vec<u8>,
     depth: u32,
     pub ids: IdMap,
@@ -92,6 +183,7 @@ impl Encoder {
     pub fn with_ids(ids: IdMap) -> Self {
         Self {
             trusted_builtin_suite: false,
+            positions: Positions::Exact,
             bytes: Vec::new(),
             depth: 0,
             ids,
@@ -114,6 +206,7 @@ impl Encoder {
     ) -> Result<(), Error> {
         let mut child = Self::with_ids(std::mem::take(&mut self.ids));
         child.trusted_builtin_suite = self.trusted_builtin_suite;
+        child.positions = self.positions.clone();
         child.expanded_allocation_bytes = self.expanded_allocation_bytes;
         child.bytes = std::mem::take(&mut self.bytes);
         let offset = child.bytes.len();
@@ -703,6 +796,21 @@ fn archive_symbols_reuse_only_preceding_names() {
 
 impl Encode for flux_syntax::TextRange {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
+        match &e.positions {
+            Positions::Exact => {}
+            Positions::Omitted => return 2u8.encode(e),
+            Positions::Lines(lines, file) => {
+                let (start, end) = (
+                    lines.locate(*file, self.start()),
+                    lines.locate(*file, self.end()),
+                );
+                3u8.encode(e)?;
+                for value in start.into_iter().chain(end) {
+                    value.encode(e)?;
+                }
+                return Ok(());
+            }
+        }
         if let Some((file, base)) = e.ids.source_range(*self) {
             1u8.encode(e)?;
             crate::FileId(file).encode(e)?;
@@ -746,6 +854,11 @@ impl Decode for flux_syntax::TextRange {
 }
 impl Encode for flux_syntax::NodeId {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
+        // Syntax indices shift when an edit adds nodes above; no other
+        // crate reads them.
+        if !matches!(e.positions, Positions::Exact) {
+            return 0u32.encode(e);
+        }
         // A syntax index is a u32 and does not size a metadata allocation.
         (self.index() as u32).encode(e)
     }

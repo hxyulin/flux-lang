@@ -138,6 +138,26 @@ fall back to dependency source. Package freshness separately compares recorded
 inputs with current files; an internally valid artifact can still be stale.
 Hashes detect mismatches, not authenticity.
 
+### Interface hashes
+
+A package library built without optimization publishes an interface hash
+where dependents would see its crate hash. The identity section keeps both: the
+published hash, which dependents record, check and fold into their own hashes,
+and the crate hash, which decides whether the library itself can be reused.
+The interface hash covers what such a dependent reads: the item and signature
+sections with source positions left out, the function summary, the MIR of
+generic, `#[inline]` and `const` functions and of every closure and constant,
+and the dependencies' published hashes. Those bodies record each position as a
+file, line and column, which is what a panic location shows. A `#[track_caller]`
+function's definition is recorded the same way, since a call through a pointer
+reports it. An edit to any other function's body keeps the interface hash, so
+dependent libraries stay fresh. The library also names its symbols with its
+published hash, so a dependent's object still links.
+
+An executable links its dependencies' code, so its own hash and freshness use
+their crate hashes. Optimized dependents copy small bodies of any function and
+inspect others, so an optimized library publishes its crate hash.
+
 ## Remapping and loading
 
 Artifact item references are `(crate slot, item kind, local index)`. Slot zero

@@ -340,7 +340,21 @@ fn diamond_build_reuses_inputs_and_recovers_from_failures() {
     f.write("target/flux/debug/app", "corrupt executable");
     assert!(f.success(&[], "second").contains("Compiling app"));
     f.run(b"23 second\n");
+    // A body edit keeps `shared`'s interface, so its dependents stay.
     f.write("shared/src/lib.rs", "pub fn value()->u32 { 20 }\n");
+    let changed = f.success(&[], "second");
+    for name in ["shared", "app"] {
+        assert!(changed.contains(&format!("Compiling {name}")), "{changed}");
+    }
+    for name in ["left", "right"] {
+        assert!(changed.contains(&format!("Fresh {name}")), "{changed}");
+    }
+    f.run(b"43 second\n");
+    // An interface edit rebuilds them.
+    f.write(
+        "shared/src/lib.rs",
+        "pub fn value()->u32 { 20 }\npub fn unused()->u32 { 0 }\n",
+    );
     let changed = f.success(&[], "second");
     for name in ["shared", "left", "right", "app"] {
         assert!(changed.contains(&format!("Compiling {name}")), "{changed}");

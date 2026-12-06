@@ -105,7 +105,10 @@ impl<'a> ArtifactView<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
     pub krate: CrateId,
+    /// What dependents use: the crate hash, or its interface hash.
     pub hash: [u8; 32],
+    /// The crate hash, which changes with any of its code.
+    pub content: [u8; 32],
     pub indices: CrateIndices,
 }
 
@@ -271,7 +274,10 @@ pub struct CheckedCrate<'a> {
     pub sigs: &'a Signatures,
     pub mir: &'a FileMir,
     pub krate: CrateId,
+    /// What dependents see: the crate hash, or its [`interface_hash`].
     pub hash: [u8; 32],
+    /// The crate hash, which decides whether this artifact can be reused.
+    pub content: [u8; 32],
     pub dependencies: &'a [Dependency],
     pub object: Option<Vec<u8>>,
     pub required_instances: &'a [flux_ty::Instance],
@@ -296,20 +302,13 @@ pub(crate) fn write_checked_with_indices(
         mir,
         krate,
         hash,
+        content,
         dependencies,
         object,
         required_instances,
         freshness,
     } = checked;
-    let mut ids = IdMap::for_dependencies(dependencies.len()).map_err(|e| e.to_string())?;
-    indices
-        .add_mapping(&mut ids, krate, 0)
-        .map_err(|e| e.to_string())?;
-    for (i, dep) in dependencies.iter().enumerate() {
-        dep.indices
-            .add_mapping(&mut ids, dep.krate, (i + 1) as u32)
-            .map_err(|e| e.to_string())?;
-    }
+    let ids = artifact_ids(indices, krate, dependencies)?;
     let mut identity = Encoder::new();
     items.crates[krate.0 as usize]
         .name
@@ -320,6 +319,10 @@ pub(crate) fn write_checked_with_indices(
         .map_err(|e| e.to_string())?;
     let hashes: Vec<_> = dependencies.iter().map(|d| d.hash.to_vec()).collect();
     hashes.encode(&mut identity).map_err(|e| e.to_string())?;
+    content
+        .as_slice()
+        .encode(&mut identity)
+        .map_err(|e| e.to_string())?;
     let mut names = Encoder::with_ids(ids);
     super::time("HIR encode", || {
         flux_hir::flib::write_items_with_indices(items, krate, indices, &mut names)
@@ -402,6 +405,93 @@ pub(crate) fn write_checked_with_indices(
         .encode()
         .map_err(|e| e.to_string())
 }
+fn artifact_ids(
+    indices: &CrateIndices,
+    krate: CrateId,
+    dependencies: &[Dependency],
+) -> Result<IdMap, String> {
+    let mut ids = IdMap::for_dependencies(dependencies.len()).map_err(|e| e.to_string())?;
+    indices
+        .add_mapping(&mut ids, krate, 0)
+        .map_err(|e| e.to_string())?;
+    for (i, dep) in dependencies.iter().enumerate() {
+        dep.indices
+            .add_mapping(&mut ids, dep.krate, (i + 1) as u32)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(ids)
+}
+
+/// Hashes what a dependent compiled without optimization reads from a
+/// library: its items and signatures without source positions, the bodies
+/// `instantiated` selects plus every closure and constant, with their panic
+/// locations, and its dependencies' own interface hashes. An edit to the
+/// body of any other function keeps the hash, so dependents are reused.
+///
+/// Optimized dependents also copy small function bodies and query others,
+/// so they use the crate hash instead.
+pub(crate) fn interface_hash(
+    checked: &CheckedCrate<'_>,
+    indices: &CrateIndices,
+    configuration: &[u8],
+    instantiated: impl Fn(flux_hir::FunctionId) -> bool,
+) -> Result<[u8; 32], String> {
+    use flux_hir::flib::{Positions, SourceLines};
+    let CheckedCrate {
+        items,
+        sigs,
+        mir,
+        krate,
+        dependencies,
+        ..
+    } = *checked;
+    let error = |e: flux_hir::flib::Error| e.to_string();
+    let mut e = Encoder::new();
+    "flux-interface-v1".encode(&mut e).map_err(error)?;
+    compiler_identity()?
+        .as_slice()
+        .encode(&mut e)
+        .map_err(error)?;
+    items.crates[krate.0 as usize]
+        .name
+        .encode(&mut e)
+        .map_err(error)?;
+    configuration.encode(&mut e).map_err(error)?;
+    let hashes: Vec<_> = dependencies.iter().map(|d| d.hash.to_vec()).collect();
+    hashes.encode(&mut e).map_err(error)?;
+    let mut section = Encoder::with_ids(artifact_ids(indices, krate, dependencies)?);
+    section.positions = Positions::Omitted;
+    flux_hir::flib::write_items_with_indices(items, krate, indices, &mut section)
+        .map_err(|e| section.describe(&e, items))?;
+    sigs.encode_flib(&mut section)
+        .map_err(|e| section.describe(&e, items))?;
+    if let Some(summary) =
+        flux_mir::imported::FunctionSummary::collect(mir, items, &indices.functions)
+    {
+        summary.encode(&mut section).map_err(error)?;
+    }
+    let lines = std::sync::Arc::new(SourceLines::new(items, &indices.files));
+    mir.encode_interface(&mut section, instantiated, |owner| {
+        let file = match owner {
+            flux_ty::ClosureOwner::Function(f) => items.functions[f].loc.file,
+            flux_ty::ClosureOwner::Const(c) => items.consts[c].loc.file,
+        };
+        Positions::Lines(lines.clone(), file)
+    })
+    .map_err(error)?;
+    // A call through a pointer reports a `#[track_caller]` function's
+    // definition as its location.
+    for &index in &indices.functions {
+        let function = &items.functions[flux_hir::FunctionId::from_raw(index)];
+        if function.track_caller {
+            section.positions = Positions::Lines(lines.clone(), function.loc.file);
+            function.def_range.encode(&mut section).map_err(error)?;
+        }
+    }
+    e.blob(&section.into_bytes()).map_err(error)?;
+    Ok(crate::flib::digest(&e.into_bytes()))
+}
+
 fn identity_bytes(e: &mut Encoder) -> Vec<u8> {
     std::mem::take(e).into_bytes()
 }
@@ -506,6 +596,7 @@ fn prepare_hir<'a, 'dep>(
     let name = flux_intern::Symbol::decode(&mut identity).map_err(|e| e.to_string())?;
     let hash = decode_hash(&mut identity)?;
     let hashes = Vec::<Vec<u8>>::decode(&mut identity).map_err(|e| e.to_string())?;
+    let content = decode_hash(&mut identity)?;
     identity.finish().map_err(|e| e.to_string())?;
     let mut ids = IdMap::for_dependencies(hashes.len()).map_err(|e| e.to_string())?;
     for (i, hash) in hashes.iter().enumerate() {
@@ -527,6 +618,7 @@ fn prepare_hir<'a, 'dep>(
     Ok(PreparedHir {
         name,
         hash,
+        content,
         names,
         prepared,
     })
@@ -535,12 +627,13 @@ fn prepare_hir<'a, 'dep>(
 struct PreparedHir<'a> {
     name: flux_intern::Symbol,
     hash: [u8; 32],
+    content: [u8; 32],
     names: Decoder<'a>,
     prepared: PreparedItems,
 }
 
 struct DecodedHir<'a> {
-    header: (flux_intern::Symbol, [u8; 32]),
+    header: (flux_intern::Symbol, [u8; 32], [u8; 32]),
     names: Decoder<'a>,
     records: DecodedItems,
 }
@@ -553,7 +646,7 @@ impl<'a> PreparedHir<'a> {
                 .map_or_else(|| located(&e, &self.names, "item"), str::to_owned)
         })?;
         Ok(DecodedHir {
-            header: (self.name, self.hash),
+            header: (self.name, self.hash, self.content),
             names: self.names,
             records,
         })
@@ -571,7 +664,7 @@ impl DecodedHir<'_> {
             .append(items, db, &self.names.ids)
             .map_err(|e| e.to_string())?;
         self.names.finish().map_err(|e| e.to_string())?;
-        let (name, hash) = self.header;
+        let (name, hash, content) = self.header;
         if items.crates[krate.0 as usize].name != name {
             return Err("inconsistent flux crate identity".into());
         }
@@ -579,6 +672,7 @@ impl DecodedHir<'_> {
             Dependency {
                 krate,
                 hash,
+                content,
                 indices,
             },
             self.names.ids,
@@ -727,7 +821,10 @@ fn decode_hash(d: &mut Decoder<'_>) -> Result<[u8; 32], String> {
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub name: String,
+    /// What dependents use: the crate hash, or its interface hash.
     pub hash: [u8; 32],
+    /// The crate hash.
+    pub content: [u8; 32],
     pub dependencies: Vec<[u8; 32]>,
     pub linkable: bool,
 }
@@ -754,10 +851,12 @@ fn decode_manifest(bytes: &[u8], linkable: bool) -> Result<Manifest, String> {
                 .map_err(|_| "invalid dependency hash".to_owned())
         })
         .collect::<Result<_, _>>()?;
+    let content = decode_hash(&mut d)?;
     d.finish().map_err(|e| e.to_string())?;
     Ok(Manifest {
         name,
         hash,
+        content,
         dependencies,
         linkable,
     })
@@ -965,6 +1064,7 @@ mod dependency_tests {
             Ok(Manifest {
                 name: path.display().to_string(),
                 hash,
+                content: hash,
                 dependencies,
                 linkable: true,
             })
@@ -1017,6 +1117,7 @@ mod dependency_tests {
         "dep".encode(&mut identity).unwrap();
         vec![0u8; 32].encode(&mut identity).unwrap();
         Vec::<Vec<u8>>::new().encode(&mut identity).unwrap();
+        vec![0u8; 32].encode(&mut identity).unwrap();
         let object = vec![17, 42, 50];
         let mut linkage = Encoder::new();
         (
@@ -1159,6 +1260,25 @@ impl DependencyInputs {
         result
     }
 
+    /// The published hash of each dependency, which binds everything a
+    /// checked dependent read, plus the built-in payload.
+    pub(crate) fn identities(&self) -> Vec<u8> {
+        if self.artifacts.is_empty() {
+            return Vec::new();
+        }
+        let mut result = Vec::with_capacity(33 + self.artifacts.len() * 32);
+        if let Some(checksum) = crate::builtins::payload_checksum() {
+            result.push(1);
+            result.extend_from_slice(&checksum);
+        } else {
+            result.push(0);
+        }
+        for artifact in &self.artifacts {
+            result.extend_from_slice(&artifact.manifest.hash);
+        }
+        result
+    }
+
     pub(crate) fn all_linkable(&self, staging: Option<&std::path::Path>) -> bool {
         self.artifacts.iter().all(|artifact| {
             artifact.manifest.linkable
@@ -1175,11 +1295,18 @@ pub(crate) enum Recheck {
 }
 
 /// Reads the prior checked output only from the package build's own cache.
+///
+/// `checked` lists what the earlier check depended on: its first `identities`
+/// bytes the dependencies' published hashes, the rest their exact metadata.
+/// Matching identities alone carry the earlier result over; the returned flag
+/// says whether the metadata matched too, so that dependency IR loaded on
+/// demand was validated already.
 pub(crate) fn reusable_library(
     output: &std::path::Path,
-    checksums: &[u8],
+    checked: &[u8],
+    identities: usize,
     cache: Option<&FreshArtifacts>,
-) -> Result<(Manifest, Recheck), String> {
+) -> Result<(Manifest, Recheck, bool), String> {
     let artifact = if let Some(cache) = cache {
         cache.read_resolved(output, ArchiveRead::Full)?
     } else {
@@ -1187,15 +1314,22 @@ pub(crate) fn reusable_library(
         Resolved::new(output.to_owned(), bytes)?
     };
     let view = artifact.index.view(&artifact.bytes);
-    let recheck = match view.section(4)?.split_last() {
-        Some((&flag, recorded)) if !checksums.is_empty() && recorded == checksums => match flag {
-            0 => Recheck::LowerBodies,
-            1 => Recheck::Collect,
-            _ => Recheck::Full,
-        },
-        _ => Recheck::Full,
+    let (recheck, exact) = match view.section(4)?.split_last() {
+        Some((&flag, recorded))
+            if !checked.is_empty()
+                && recorded.len() == checked.len()
+                && recorded[..identities] == checked[..identities] =>
+        {
+            let recheck = match flag {
+                0 => Recheck::LowerBodies,
+                1 => Recheck::Collect,
+                _ => Recheck::Full,
+            };
+            (recheck, recorded == checked)
+        }
+        _ => (Recheck::Full, false),
     };
-    Ok((artifact.manifest, recheck))
+    Ok((artifact.manifest, recheck, exact))
 }
 
 impl DependencyState {
@@ -1232,6 +1366,7 @@ impl DependencyState {
                 Dependency {
                     krate,
                     hash: embedded_hash(&compiler, c.name.as_str()),
+                    content: embedded_hash(&compiler, c.name.as_str()),
                     indices: CrateIndices::collect(&items, krate),
                 }
             })
@@ -1577,6 +1712,8 @@ pub(crate) struct FreshArtifact {
 
 pub(crate) struct DependencyIdentities {
     pub ordered: Vec<[u8; 32]>,
+    /// The crate hashes, in the same order.
+    pub contents: Vec<[u8; 32]>,
     pub explicit: Vec<[u8; 32]>,
 }
 
@@ -1830,6 +1967,10 @@ impl FreshArtifacts {
             ordered: artifacts
                 .iter()
                 .map(|artifact| artifact.manifest.hash)
+                .collect(),
+            contents: artifacts
+                .iter()
+                .map(|artifact| artifact.manifest.content)
                 .collect(),
             explicit: roots,
         })

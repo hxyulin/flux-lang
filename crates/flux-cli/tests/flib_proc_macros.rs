@@ -125,6 +125,7 @@ use proc_macro::TokenStream;
         .map(|(index, data)| Dependency {
             krate: CrateId(index as u32),
             hash: flux_hir::flib::digest(data.name.as_str().as_bytes()),
+            content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
             indices: CrateIndices::collect(&hir.items, CrateId(index as u32)),
         })
         .collect();
@@ -134,6 +135,7 @@ use proc_macro::TokenStream;
         mir: &mir,
         krate: owner,
         hash: [8; 32],
+        content: [8; 32],
         dependencies: &dependencies,
         object: None,
         required_instances: &[],
@@ -364,6 +366,7 @@ fn body_only_host_observations_change_identity_with_identical_source_and_host() 
                 Dependency {
                     krate,
                     hash: flux_hir::flib::digest(data.name.as_str().as_bytes()),
+                    content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                     indices: CrateIndices::collect(&hir.items, krate),
                 }
             })

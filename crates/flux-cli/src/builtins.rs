@@ -673,6 +673,7 @@ pub fn graph_hashes(items: &ItemTree) -> Result<Vec<(flux_hir::CrateId, [u8; 32]
         .map(|(krate, hash)| Dependency {
             krate,
             hash,
+            content: hash,
             indices: CrateIndices::collect(items, krate),
         })
         .collect();
@@ -685,6 +686,7 @@ pub fn graph_hashes(items: &ItemTree) -> Result<Vec<(flux_hir::CrateId, [u8; 32]
         dependencies.push(Dependency {
             krate,
             hash,
+            content: hash,
             indices: CrateIndices::collect(items, krate),
         });
     }

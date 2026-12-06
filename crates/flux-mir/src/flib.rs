@@ -1528,6 +1528,91 @@ impl FileMir {
         self.encode_flib_records(e, indexed, Some((items, sigs)))
     }
 
+    /// Writes, for a hash, what other crates can instantiate: the bodies of
+    /// the functions `keep` selects, every closure and constant, and the
+    /// evaluated values. `positions` sets how a body's source positions are
+    /// written, by the function or constant that owns it.
+    pub fn encode_interface(
+        &self,
+        e: &mut Encoder,
+        keep: impl Fn(FunctionId) -> bool,
+        positions: impl Fn(flux_ty::ClosureOwner) -> flux_hir::flib::Positions,
+    ) -> Result<(), Error> {
+        use flux_ty::ClosureOwner;
+        self.check_encodable()?;
+        self.panic_strategy.encode(e)?;
+        let bodies: Vec<_> = self
+            .bodies
+            .iter()
+            .filter(|(id, _)| e.ids.contains_owned(IdKind::Function, id.into_raw()) && keep(*id))
+            .collect();
+        bodies.len().encode(e)?;
+        for (id, body) in bodies {
+            e.positions = positions(ClosureOwner::Function(id));
+            id.encode(e)?;
+            body.encode(e)?;
+        }
+        let owned = |e: &Encoder, owner: ClosureOwner| match owner {
+            ClosureOwner::Function(f) => e.ids.contains_owned(IdKind::Function, f.into_raw()),
+            ClosureOwner::Const(c) => e.ids.contains_owned(IdKind::Const, c.into_raw()),
+        };
+        let mut closures: Vec<_> = self
+            .closures
+            .iter()
+            .filter(|((id, _), _)| owned(e, id.owner))
+            .collect();
+        closures.sort_by_key(|((id, kind), _)| {
+            (
+                match id.owner {
+                    ClosureOwner::Function(f) => (0, f.into_raw()),
+                    ClosureOwner::Const(c) => (1, c.into_raw()),
+                },
+                id.expr.into_raw(),
+                *kind as u8,
+            )
+        });
+        closures.len().encode(e)?;
+        for (key, body) in closures {
+            e.positions = positions(key.0.owner);
+            key.encode(e)?;
+            body.encode(e)?;
+        }
+        let consts: Vec<_> = self
+            .consts
+            .iter()
+            .filter(|(id, _)| e.ids.contains_owned(IdKind::Const, id.into_raw()))
+            .collect();
+        consts.len().encode(e)?;
+        for (id, body) in consts {
+            e.positions = positions(ClosureOwner::Const(id));
+            id.encode(e)?;
+            body.encode(e)?;
+        }
+        e.positions = flux_hir::flib::Positions::Omitted;
+        let values: Vec<_> = self
+            .const_values
+            .items
+            .iter()
+            .filter(|(id, _)| e.ids.contains_owned(IdKind::Const, id.into_raw()))
+            .collect();
+        values.len().encode(e)?;
+        for (id, value) in values {
+            id.encode(e)?;
+            value.encode(e)?;
+        }
+        let discriminants: Vec<_> = self
+            .discriminants
+            .iter()
+            .filter(|(id, _)| e.ids.contains_owned(IdKind::Struct, id.into_raw()))
+            .collect();
+        discriminants.len().encode(e)?;
+        for (id, values) in discriminants {
+            id.encode(e)?;
+            values.encode(e)?;
+        }
+        Ok(())
+    }
+
     /// Reports whether an evaluated data value can stand in for its initializer.
     pub fn has_exported_data_value(
         &self,

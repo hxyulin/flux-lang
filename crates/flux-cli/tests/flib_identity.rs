@@ -73,6 +73,7 @@ fn graph_hash(padding: bool, alias: &str, dependency_hash: [u8; 32]) -> [u8; 32]
     let dependencies = [Dependency {
         krate: a,
         hash: dependency_hash,
+        content: dependency_hash,
         indices: CrateIndices::collect(&hir.items, a),
     }];
     crate_hash(&hir.items, own, &dependencies, b"config").unwrap()

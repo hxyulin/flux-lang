@@ -140,6 +140,7 @@ fn compare(source: &str, stage: &'static str, message: &str, span: &str) {
             Dependency {
                 krate,
                 hash: flux_hir::flib::digest(data.name.as_str().as_bytes()),
+                content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                 indices: CrateIndices::collect(&library.items, krate),
             }
         })
@@ -150,6 +151,7 @@ fn compare(source: &str, stage: &'static str, message: &str, span: &str) {
         mir: &mir,
         krate: own,
         hash: [7; 32],
+        content: [7; 32],
         dependencies: &dependencies,
         object: None,
         required_instances: &[],

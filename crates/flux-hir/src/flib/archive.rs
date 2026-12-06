@@ -39,7 +39,9 @@ fn write_item_records(
             .get(&FileId(index))
             .ok_or(Error("missing artifact diagnostic source"))?;
         file.path.encode(e)?;
-        file.text().encode(e)?;
+        if matches!(e.positions, super::Positions::Exact) {
+            file.text().encode(e)?;
+        }
         file.edition.encode(e)?;
         (file.range_base != 0).encode(e)?;
         file.expansion_of

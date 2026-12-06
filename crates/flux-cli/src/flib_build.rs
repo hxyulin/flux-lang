@@ -204,7 +204,7 @@ pub(crate) fn compile_native_pipelined(
     let (
         mut state,
         deferred,
-        mut checked_dependencies,
+        (mut checked_dependencies, checked_identities),
         all_linkable,
         recheck,
         specialization_checksums,
@@ -214,27 +214,39 @@ pub(crate) fn compile_native_pipelined(
             let all_linkable =
                 dependencies.all_linkable(pipeline.as_ref().map(|stage| stage.directory));
             let mut checked_dependencies = Vec::new();
+            let mut identities = 0;
             if kind == CrateType::Lib
                 && libraries.dependency_files.is_some()
                 && input.host_macros.is_none()
                 && let Ok(root) = std::fs::read(&input.file)
             {
-                checked_dependencies = dependencies.checksums();
+                checked_dependencies = dependencies.identities();
                 if !checked_dependencies.is_empty() {
                     checked_dependencies.extend_from_slice(&crate::flib::digest(&root));
+                    identities = checked_dependencies.len();
+                    checked_dependencies.extend_from_slice(&dependencies.checksums());
                 }
             }
-            let recheck = if checked_dependencies.is_empty() {
-                Recheck::Full
+            let (recheck, exact) = if checked_dependencies.is_empty() {
+                (Recheck::Full, false)
             } else {
-                semantic::reusable_library(output, &checked_dependencies, libraries.cache)
-                    .ok()
-                    .filter(|(manifest, _)| metadata_only || manifest.linkable)
-                    .map_or(Recheck::Full, |(_, recheck)| recheck)
+                semantic::reusable_library(
+                    output,
+                    &checked_dependencies,
+                    identities,
+                    libraries.cache,
+                )
+                .ok()
+                .filter(|(manifest, ..)| metadata_only || manifest.linkable)
+                .map_or((Recheck::Full, false), |(_, recheck, exact)| {
+                    (recheck, exact)
+                })
             };
             let specialization_checksums =
                 (cache_specializations && all_linkable).then(|| dependencies.checksums());
-            let defer_ir = recheck != Recheck::Full;
+            // Changed dependency metadata is loaded, and so validated, up
+            // front, even when its interface leaves this crate's check valid.
+            let defer_ir = recheck != Recheck::Full && exact;
             let state = state.load_inputs(
                 &dependencies,
                 defer_ir,
@@ -251,7 +263,7 @@ pub(crate) fn compile_native_pipelined(
             Ok::<_, String>((
                 state,
                 deferred,
-                checked_dependencies,
+                (checked_dependencies, identities),
                 all_linkable,
                 recheck,
                 specialization_checksums,
@@ -423,19 +435,38 @@ pub(crate) fn compile_native_pipelined(
     )?;
     let own_indices = flux_hir::flib::CrateIndices::collect(&collected.items, own);
     let reused_library = |hash, minimum| {
-        semantic::reusable_library(output, &checked_dependencies, libraries.cache).is_ok_and(
-            |(manifest, recheck)| {
-                let mut actual = manifest.dependencies;
-                let mut expected: Vec<_> = state.dependencies.iter().map(|d| d.hash).collect();
-                actual.sort_unstable();
-                expected.sort_unstable();
-                manifest.hash == hash
-                    && manifest.name == input.name
-                    && (metadata_only || manifest.linkable)
-                    && actual == expected
-                    && recheck >= minimum
-            },
+        semantic::reusable_library(
+            output,
+            &checked_dependencies,
+            checked_identities,
+            libraries.cache,
         )
+        .is_ok_and(|(manifest, recheck, _)| {
+            let mut actual = manifest.dependencies;
+            let mut expected: Vec<_> = state.dependencies.iter().map(|d| d.hash).collect();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            manifest.content == hash
+                && manifest.name == input.name
+                && (metadata_only || manifest.linkable)
+                && actual == expected
+                && recheck >= minimum
+        })
+    };
+    // An executable links its dependencies' code, so its hash covers that
+    // code, not just the interfaces a library's hash covers.
+    let hash_dependencies: std::borrow::Cow<'_, [semantic::Dependency]> = if kind == CrateType::Bin
+    {
+        state
+            .dependencies
+            .iter()
+            .map(|d| semantic::Dependency {
+                hash: d.content,
+                ..d.clone()
+            })
+            .collect()
+    } else {
+        std::borrow::Cow::Borrowed(&state.dependencies)
     };
     let observation_count = collected.items.crates[own.0 as usize].observation_count();
     let pre_lower_hash = if recheck == Recheck::Collect && !collected.has_errors() {
@@ -443,7 +474,7 @@ pub(crate) fn compile_native_pipelined(
             &collected.items,
             own,
             &own_indices,
-            &state.dependencies,
+            &hash_dependencies,
             &configuration,
         )?;
         if reused_library(hash, Recheck::Collect)
@@ -467,7 +498,7 @@ pub(crate) fn compile_native_pipelined(
             &hir.items,
             own,
             &own_indices,
-            &state.dependencies,
+            &hash_dependencies,
             &configuration,
         )?,
     };
@@ -637,6 +668,33 @@ pub(crate) fn compile_native_pipelined(
         return Err(error.to_string());
     }
     let mir = imported.finish(local_mir);
+    // Dependents built without optimization read only a library's interface,
+    // so an edit that keeps it lets them be reused.
+    let published = if kind == CrateType::Lib
+        && !options.optimized()
+        && input.host_macros.is_none()
+        && hir.items.crates[own.0 as usize].package.is_some()
+    {
+        let checked = CheckedCrate {
+            items: &hir.items,
+            sigs: &typed.sigs,
+            mir: &mir,
+            krate: own,
+            hash,
+            content: hash,
+            dependencies: &state.dependencies,
+            object: None,
+            required_instances: &[],
+            freshness: None,
+        };
+        timings.time("interface hash", || {
+            semantic::interface_hash(&checked, &own_indices, &configuration, |function| {
+                instantiated(&hir.items, function)
+            })
+        })?
+    } else {
+        hash
+    };
     let mut object_requirements = Vec::new();
     let function_summary = std::cell::OnceCell::new();
     let mut linked = None;
@@ -667,7 +725,12 @@ pub(crate) fn compile_native_pipelined(
                 *identities.last().expect("the crate itself is listed");
             stable
         } else {
-            hashes.clone()
+            let mut published_hashes = hashes.clone();
+            published_hashes
+                .last_mut()
+                .expect("the crate itself is listed")
+                .1 = published;
+            published_hashes
         };
         let compilation = (!whole_program || builtin_object).then(|| flux_codegen::Compilation {
             kind: match kind {
@@ -842,7 +905,8 @@ pub(crate) fn compile_native_pipelined(
                             sigs: &typed.sigs,
                             mir: &mir,
                             krate: own,
-                            hash,
+                            hash: published,
+                            content: hash,
                             dependencies: &state.dependencies,
                             object: None,
                             required_instances: &object_requirements,
@@ -925,7 +989,13 @@ pub(crate) fn compile_native_pipelined(
         for warning in warnings {
             eprintln!("warning: {warning}");
         }
-        let dependency_hashes: Vec<_> = state.dependencies.iter().map(|d| d.hash).collect();
+        // As `freshness_configuration` lists them for an executable.
+        let dependency_hashes: Vec<_> = state
+            .dependencies
+            .iter()
+            .map(|d| d.hash)
+            .chain(state.dependencies.iter().map(|d| d.content))
+            .collect();
         let freshness = Snapshot::capture_with_indices(
             &hir.items,
             own,
@@ -982,7 +1052,8 @@ pub(crate) fn compile_native_pipelined(
                 sigs: &typed.sigs,
                 mir: &mir,
                 krate: own,
-                hash,
+                hash: published,
+                content: hash,
                 dependencies: &state.dependencies,
                 object: object
                     .map(crate::flib::pack_objects)
@@ -1177,6 +1248,22 @@ fn compile_executable_object(
             options.timings,
         )
     })
+}
+
+/// Whether other crates can compile their own copy of `function`'s body: a
+/// generic, `#[inline]` or `const` function's.
+fn instantiated(items: &flux_hir::ItemTree, function: flux_hir::FunctionId) -> bool {
+    let data = &items.functions[function];
+    data.is_const
+        || matches!(
+            data.inline,
+            Some(flux_hir::InlineHint::Hint | flux_hir::InlineHint::Always)
+        )
+        || !data.generics.is_empty()
+        || matches!(data.owner, Some(flux_hir::Owner::Trait(_)))
+        || items
+            .owner_generics(data.owner)
+            .is_some_and(|generics| !generics.is_empty())
 }
 
 fn library_units(options: BuildOptions) -> Result<std::num::NonZeroUsize, String> {
@@ -1788,7 +1875,15 @@ fn freshness_configuration(
     let externs = libraries.externs;
     let paths: Vec<_> = externs.iter().map(|(_, path)| path.clone()).collect();
     let identities = artifacts.dependencies(&paths, &dependencies, libraries.dependency_files)?;
+    // An executable links its dependencies' code, which can change while
+    // their interfaces stay the same.
+    let contents = (kind == CrateType::Bin).then(|| {
+        let mut contents = dependencies.clone();
+        contents.extend(identities.contents);
+        contents
+    });
     dependencies.extend(identities.ordered);
+    dependencies.extend(contents.into_iter().flatten());
     let aliases: Vec<_> = externs
         .iter()
         .zip(identities.explicit)
