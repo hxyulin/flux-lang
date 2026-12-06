@@ -9,7 +9,7 @@ pub struct HashSet<T, S = crate::hash::RandomState> { map: HashMap<T, (), S> }
 impl<T> HashSet<T, crate::hash::RandomState> {
     pub fn new() -> Self { Self::with_hasher(crate::hash::RandomState::new()) }
     pub fn with_capacity(capacity: usize) -> Self {
-        let mut set = Self::new(); set.reserve(capacity); set
+        Self::with_capacity_and_hasher(capacity, crate::hash::RandomState::new())
     }
 }
 impl<T, S> HashSet<T, S> {
@@ -22,10 +22,6 @@ impl<T, S> HashSet<T, S> {
     pub fn capacity(&self) -> usize { self.map.capacity() }
     pub fn hasher(&self) -> &S { self.map.hasher() }
     pub fn clear(&mut self) { self.map.clear(); }
-    pub fn reserve(&mut self, additional: usize) { self.map.reserve(additional); }
-    pub fn try_reserve(&mut self, additional: usize) -> Result<(), super::TryReserveError> {
-        self.map.try_reserve(additional)
-    }
     pub fn iter(&self) -> Iter<'_, T> { Iter { inner: self.map.keys() } }
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F) { self.map.retain(|key, _| f(key)); }
     /// Lazily removes elements accepted by the predicate.
@@ -39,6 +35,10 @@ impl<T, S: Default> Default for HashSet<T, S> {
     fn default() -> Self { Self::with_hasher(S::default()) }
 }
 impl<T: Eq + Hash, S: BuildHasher> HashSet<T, S> {
+    pub fn reserve(&mut self, additional: usize) { self.map.reserve(additional); }
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), super::TryReserveError> {
+        self.map.try_reserve(additional)
+    }
     pub fn shrink_to_fit(&mut self) { self.map.shrink_to_fit(); }
     pub fn shrink_to(&mut self, min_capacity: usize) { self.map.shrink_to(min_capacity); }
     pub fn insert(&mut self, value: T) -> bool { self.map.insert(value, ()).is_none() }
@@ -95,7 +95,9 @@ impl<T: Eq + Hash, S: BuildHasher + Default> FromIterator<T> for HashSet<T, S> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self { let mut set = Self::default(); set.extend(iter); set }
 }
 impl<T: Eq + Hash, S: BuildHasher> Extend<T> for HashSet<T, S> {
-    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { for value in iter { self.insert(value); } }
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        self.map.extend(iter.into_iter().map(|value| (value, ())));
+    }
 }
 pub struct Iter<'a, T> { inner: hash_map::Keys<'a, T, ()> }
 impl<T> Default for Iter<'_, T> {
@@ -318,7 +320,7 @@ impl<'a, T, S> IntoIterator for &'a HashSet<T, S> {
 }
 
 impl<'a,T: 'a+Copy+Eq+Hash,S:BuildHasher> Extend<&'a T> for HashSet<T,S> {
-    fn extend<I:IntoIterator<Item=&'a T>>(&mut self,iter:I) {for &value in iter {self.insert(value);}}
+    fn extend<I:IntoIterator<Item=&'a T>>(&mut self,iter:I) {self.extend(iter.into_iter().copied());}
 }
 
 impl<T:Eq+Hash,const N:usize> From<[T;N]> for HashSet<T> {
