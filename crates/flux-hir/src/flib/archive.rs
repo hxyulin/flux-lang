@@ -160,7 +160,16 @@ fn write_item_records(
         .map(|(&k, &v)| (k, v))
         .collect();
     constants.encode(e)?;
-    items.native_libraries.encode(e)
+    items.native_libraries.encode(e)?;
+    // A whole program lowers this crate again from its MIR, without the
+    // object that holds its `global_asm!`.
+    let assembly: Vec<&String> = items
+        .global_assembly
+        .iter()
+        .filter(|(owner, _)| *owner == krate)
+        .map(|(_, text)| text)
+        .collect();
+    assembly.encode(e)
 }
 
 /// Appends decoded records. Dependency mappings must already be installed.
@@ -323,6 +332,7 @@ impl PreparedItems {
                 blocks: Decode::decode(d)?,
                 anonymous: Decode::decode(d)?,
                 native: Decode::decode(d)?,
+                assembly: Decode::decode(d)?,
                 prepared: self,
             })
         })();
@@ -370,6 +380,7 @@ impl DecodedItems {
             blocks,
             anonymous,
             native,
+            assembly,
             ..
         } = self;
         let own_module = |id: crate::ModuleId| ids.contains_owned(IdKind::Module, id.into_raw());
@@ -540,6 +551,9 @@ impl DecodedItems {
         items.exported_macros.extend(exported);
         items.block_modules.extend(blocks);
         items.anon_consts.extend(anonymous);
+        items
+            .global_assembly
+            .extend(assembly.into_iter().map(|text| (krate, text)));
         // Archives include transitive link requirements, so the same library
         // can arrive through several dependencies. Keep the first link order.
         if !native.is_empty() {
@@ -618,4 +632,5 @@ pub struct DecodedItems {
     blocks: FxHashMap<(FileId, flux_syntax::NodeId), crate::ModuleId>,
     anonymous: FxHashMap<(FileId, flux_syntax::NodeId), crate::ConstId>,
     native: Vec<crate::NativeLibrary>,
+    assembly: Vec<String>,
 }

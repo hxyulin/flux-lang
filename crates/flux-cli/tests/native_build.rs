@@ -770,6 +770,49 @@ fn arena_library_export_dispatch_terminates() {
     assert!(f.path().join("arena.flib").is_file());
 }
 
+#[test]
+fn dependency_global_asm_survives_whole_program_lowering() {
+    // A build script's link request makes the executable one program, which
+    // lowers the fresh dependency again from its metadata.
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nhelper={path='helper'}\n",
+    );
+    f.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n[[package]]\nname='helper'\nversion='0.1.0'\n");
+    f.write(
+        "helper/build.rs",
+        "fn main() { println!(\"cargo:rustc-link-lib=m\"); }\n",
+    );
+    f.write(
+        "helper/src/lib.rs",
+        r#"
+#[cfg(target_arch = "aarch64")]
+std::arch::global_asm!(".globl _helper_seven", ".p2align 2", "_helper_seven:", "mov x0, #7", "ret");
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(".globl helper_seven", "helper_seven:", "mov eax, 7", "ret");
+unsafe extern "C" { fn helper_seven() -> u32; }
+pub fn seven() -> u32 { unsafe { helper_seven() } }
+"#,
+    );
+    f.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", helper::seven()); }\n",
+    );
+    f.success(&[], "unused");
+    f.run(b"7\n");
+    f.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", helper::seven() + 1); }\n",
+    );
+    assert!(f.success(&[], "unused").contains("Fresh helper"));
+    f.run(b"8\n");
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn x86_asm_survives_library_artifact_reuse() {
