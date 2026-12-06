@@ -5,6 +5,9 @@
 //! Also reviewed at rustc 0ef1bc386059596dada8fb65b50425aab2ea637a. Protocol 6
 //! keeps these declarations and flat-token/span encodings; upstream changes only
 //! map hashers and equivalent array flattening, with no wire field/order changes.
+//! rustc 1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf) is a point release
+//! of 1.100.0 with the same `proc_macro` sources; its server passes the same
+//! expansion tests.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
 use std::ops::Range;

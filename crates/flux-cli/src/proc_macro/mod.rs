@@ -17,8 +17,12 @@ use std::time::Duration;
 // Accept a reviewed schema only; do not send mismatched bytes to a host dylib.
 // Persisted host descriptors use the original reviewed schema identity.
 const SUPPORTED_COMMIT: &str = "58cf8f9c35b355199727627d07ae34a4e2846d67";
-const SUPPORTED_RUSTC_COMMITS: &[&str] =
-    &[SUPPORTED_COMMIT, "0ef1bc386059596dada8fb65b50425aab2ea637a"];
+// 1.100.0 and 1.100.1 ship the same `proc_macro` sources.
+const SUPPORTED_RUSTC_COMMITS: &[&str] = &[
+    SUPPORTED_COMMIT,
+    "0ef1bc386059596dada8fb65b50425aab2ea637a",
+    "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+];
 fn reviewed_rustc(rustc: &str) -> bool {
     SUPPORTED_RUSTC_COMMITS
         .iter()
@@ -535,6 +539,7 @@ mod tests {
         for commit in [
             "58cf8f9c35b355199727627d07ae34a4e2846d67",
             "0ef1bc386059596dada8fb65b50425aab2ea637a",
+            "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
         ] {
             assert!(reviewed_rustc(&format!("commit-hash: {commit}\n")));
         }
