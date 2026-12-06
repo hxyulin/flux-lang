@@ -57,6 +57,9 @@ pub(crate) enum Command {
         #[arg(long)]
         timings: bool,
     },
+    /// Serve `flux build` from one process that keeps lowered code between
+    /// builds. Builds whose environment matches the daemon's use it.
+    Daemon,
 }
 
 #[derive(clap::Args, Clone)]
@@ -277,6 +280,9 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
 
     if let Command::Package { command } = command {
         return crate::package::execute(command);
+    }
+    if let Command::Daemon = command {
+        return crate::daemon::serve();
     }
     if let Command::GenerateLockfile(options) = command {
         return native::generate_lockfile(options);

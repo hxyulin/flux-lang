@@ -34,6 +34,8 @@
 mod abi;
 mod deferred_copy;
 mod instances;
+mod reuse;
+pub use reuse::{COVERED, ProgramReuse, enable as enable_reuse};
 mod popped_payload;
 mod push_slots;
 mod reachability;
@@ -99,6 +101,8 @@ pub struct LoweringTimings {
     pub substitute: std::time::Duration,
     /// Checking each substituted body with the MIR validator.
     pub validate: std::time::Duration,
+    /// Instances copied from an earlier build in this process, and all of them.
+    pub reused: Option<(usize, usize)>,
 }
 
 /// [`lower_module`] or [`lower_crate`], recording [`LoweringTimings`].
@@ -271,6 +275,9 @@ pub fn lower_with_optimization(
 ///
 /// # Errors
 /// Returns the same diagnostics as [`lower_crate`].
+///
+/// With `reuse` and [`enable_reuse`], an unoptimized program copies the
+/// instances whose inputs are unchanged since its last build in this process.
 pub fn lower_program(
     hir: &Hir,
     typed: &TypedFile,
@@ -278,6 +285,7 @@ pub fn lower_program(
     identities: &[(flux_hir::CrateId, [u8; 32])],
     optimization: crate::ObjectOptimization,
     timings: Option<&mut LoweringTimings>,
+    reuse: Option<&ProgramReuse<'_>>,
 ) -> Result<LoweredCrate, Vec<Diagnostic>> {
     lower_inner(
         hir,
@@ -288,6 +296,7 @@ pub fn lower_program(
         LoweringPolicy {
             program: Some(identities),
             optimization: Some(optimization),
+            reuse,
             ..LoweringPolicy::default()
         },
     )
@@ -357,6 +366,7 @@ struct LoweringPolicy<'a> {
     provided_symbols: Option<NativeDefinitions<'a>>,
     inline_small_builtins: bool,
     optimization: Option<crate::ObjectOptimization>,
+    reuse: Option<&'a ProgramReuse<'a>>,
 }
 
 /// Lowers a separately linked executable. The symbol set must come from the
@@ -458,6 +468,7 @@ fn lower_inner(
         provided_symbols,
         inline_small_builtins,
         optimization,
+        reuse,
     } = policy;
     // Exceptional bodies cannot silently use abort-mode object emission.
     if mir.panic_strategy == flux_mir::PanicStrategy::Abort
@@ -1021,7 +1032,32 @@ fn lower_inner(
     } else {
         1
     };
-    module.functions = instances::lower(&mut ctx, inputs, naming, &owned, workers, timings);
+    // Only whole programs name instances by stable crate identities alone,
+    // and only unoptimized lowering reads no other function's body.
+    let reuse = reuse.filter(|_| {
+        reuse::enabled()
+            && compilation.is_none()
+            && program.is_some()
+            && !inputs.specialize_string_scans
+            && !inputs.defer_aggregate_copies
+            && !inputs.defer_inline_copies
+            && inputs.last_and_unwrap.is_none()
+            && inputs.projected_pop.is_none()
+            && inputs.direct_push.is_none()
+            && inputs.retained_statics.is_empty()
+    });
+    let session = reuse.map(|reuse| {
+        // A callee's convention depends on whether it is reified anywhere.
+        let mut reified: Vec<_> = collected
+            .reified
+            .iter()
+            .map(|&instance| instance_symbol(hir, &symbols, instance))
+            .collect();
+        reified.sort_unstable();
+        reuse::Session::start(reuse, &reified)
+    });
+    module.functions =
+        instances::lower(&mut ctx, inputs, naming, &owned, workers, timings, session);
     if !deferred_inline.is_empty() {
         inline_copies = used_inline_copies(&mut ctx, &module.functions, &deferred_inline);
     }
@@ -2412,6 +2448,20 @@ impl<'a> Ctx<'a> {
             external_signatures: inputs.external_signatures,
             layouts: Layouts::new(&hir.items, &typed.sigs, &mir.discriminants),
         }
+    }
+
+    /// Forgets what earlier instances made, so the next one makes all it uses.
+    fn forget_instance_tables(&mut self) {
+        self.checked_pushes.clear();
+        self.pop_slot_helpers.clear();
+        self.indirect_thunks.clear();
+        self.retained_statics.clear();
+        self.locations.clear();
+        self.strings.clear();
+        self.vtables.clear();
+        self.promoted.clear();
+        self.referenced_storage.clear();
+        self.named_constants.clear();
     }
 
     fn naked_assembly(

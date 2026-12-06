@@ -9,6 +9,7 @@ mod artifact_cache;
 mod backend_units;
 mod build;
 mod cargo;
+mod daemon;
 mod doctest;
 mod driver;
 mod flib_build;

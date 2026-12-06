@@ -1,0 +1,176 @@
+//! `flux daemon` reuses a whole program's lowered instances across builds,
+//! and its executables match the ones a build without it makes.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod support;
+
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+/// A native link request makes `app` a whole program.
+fn package(root: &Path) {
+    for directory in ["src", "base/src"] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nbase={path='base'}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("base/Cargo.toml"),
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2024'\nbuild='build.rs'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("base/build.rs"),
+        "fn main() { println!(\"cargo:rustc-link-lib=framework=CoreFoundation\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['base']\n\
+         [[package]]\nname='base'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() { println!(\"{} {} {}\", base::value(), base::generic(5u8), base::add_one(1)); }\n",
+    )
+    .unwrap();
+}
+
+/// `base` with `value`'s body and `generic`'s added constant.
+fn base(root: &Path, value: &str, generic: u32) {
+    std::fs::write(
+        root.join("base/src/lib.rs"),
+        format!(
+            "pub fn value() -> u32 {{ {value} }}\n\
+             pub fn add_one(x: u32) -> u32 {{ x + 1 }}\n\
+             pub fn generic<T: Into<u32>>(x: T) -> u32 {{ x.into() + {generic} }}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// A daemon on its own socket, so other tests' builds do not reach it.
+struct Daemon {
+    child: Child,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    fn start(root: &Path, socket: PathBuf) -> Daemon {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fluxc"))
+            .args(["package-driver", "daemon"])
+            .env("FLUX_DAEMON_SOCKET", &socket)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.contains("listening"), "{line}");
+        Daemon { child, socket }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// Builds `app` with `--timings`, through the daemon unless `local`, and
+/// returns the build's stderr and the program's output.
+fn build(root: &Path, socket: &Path, local: bool) -> (String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+    command
+        .args(["build", "--offline", "-j2", "--timings", "--manifest-path"])
+        .arg(root.join("Cargo.toml"))
+        .env("FLUX_DAEMON_SOCKET", socket);
+    if local {
+        command.env("FLUX_DAEMON", "0");
+    }
+    let output =
+        support::process::run(&mut command, root, "build", Duration::from_secs(300)).completed();
+    support::oracle::success(&output, "daemon build");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!stderr.contains("not using the flux daemon"), "{stderr}");
+    let run = Command::new(executable(root)).output().unwrap();
+    support::oracle::success(&run, "app");
+    (stderr, String::from_utf8(run.stdout).unwrap())
+}
+
+fn executable(root: &Path) -> PathBuf {
+    root.join("target/flux/debug/app")
+}
+
+/// How many instances the build reused, and how many it lowered in all.
+fn reused(stderr: &str) -> (usize, usize) {
+    let line = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("lowering reused "))
+        .unwrap_or_else(|| panic!("no reuse line:\n{stderr}"));
+    let (reused, total) = line.trim_end_matches(" instances").split_once('/').unwrap();
+    (reused.parse().unwrap(), total.parse().unwrap())
+}
+
+/// Builds `app` again without the daemon and checks that the executable is
+/// the same.
+fn matches_local_build(root: &Path, socket: &Path) {
+    let daemon = std::fs::read(executable(root)).unwrap();
+    let mut record = executable(root).into_os_string();
+    record.push(".fresh.json");
+    std::fs::remove_file(record).unwrap();
+    let (stderr, _) = build(root, socket, true);
+    assert!(stderr.contains("Compiling app"), "{stderr}");
+    assert!(
+        daemon == std::fs::read(executable(root)).unwrap(),
+        "the daemon's executable differs from a local build"
+    );
+}
+
+#[test]
+fn daemon_reuses_unchanged_instances() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-reuse"));
+    let root = scratch.path();
+    package(root);
+    base(root, "add_one(0)", 10);
+    // Socket paths are limited to about 100 bytes.
+    let socket = std::env::temp_dir().join(format!("fxd-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone());
+
+    let (stderr, output) = build(root, &socket, false);
+    assert_eq!(output, "1 15 2\n");
+    assert_eq!(reused(&stderr).0, 0, "{stderr}");
+
+    // A body edit in a dependency lowers that body again and copies the rest.
+    base(root, "add_one(2)", 10);
+    let (stderr, output) = build(root, &socket, false);
+    assert_eq!(output, "3 15 2\n");
+    let (reused, total) = reused(&stderr);
+    assert!(0 < reused && reused < total, "{stderr}");
+    matches_local_build(root, &socket);
+
+    // An interface edit changes what every instance may read.
+    base(root, "add_one(2)", 20);
+    let (stderr, output) = build(root, &socket, false);
+    assert_eq!(output, "3 25 2\n");
+    assert_eq!(self::reused(&stderr).0, 0, "{stderr}");
+
+    // Taking `add_one`'s address changes its convention, which `main`'s call
+    // to it uses, though no interface changes.
+    base(root, "let f: fn(u32) -> u32 = add_one; f(2)", 20);
+    let (_, output) = build(root, &socket, false);
+    assert_eq!(output, "3 25 2\n");
+    matches_local_build(root, &socket);
+}

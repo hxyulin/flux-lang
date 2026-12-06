@@ -109,6 +109,14 @@ fn warnings_path(output: &Path) -> std::path::PathBuf {
 static SHOWN_WARNINGS: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Lets the next build in this process print every warning again.
+pub(crate) fn forget_shown_warnings() {
+    SHOWN_WARNINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 fn first_report(output: &Path) -> bool {
     let mut shown = SHOWN_WARNINGS.lock().expect("no panic while recording");
     shown.insert(output.to_owned())
@@ -869,6 +877,32 @@ pub(crate) fn compile_native_pipelined(
                 })
             } else {
                 let optimization = options.object_options().optimization;
+                let reuse = if partitioned_program && crate::daemon::serving() {
+                    Some(program_reuse(
+                        &hir.items,
+                        output,
+                        own,
+                        &own_indices,
+                        &state.dependencies,
+                        &configuration,
+                        &identities,
+                    )?)
+                } else {
+                    None
+                };
+                let body = |function| {
+                    reuse
+                        .as_ref()
+                        .and_then(|(_, _, bodies): &ProgramBodies| bodies(function))
+                };
+                let reuse =
+                    reuse
+                        .as_ref()
+                        .map(|&(program, environment, _)| flux_codegen::ProgramReuse {
+                            program,
+                            environment,
+                            body: &body,
+                        });
                 let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
                     if partitioned_program {
                         flux_codegen::lower_program(
@@ -878,6 +912,7 @@ pub(crate) fn compile_native_pipelined(
                             &identities,
                             optimization,
                             parts,
+                            reuse.as_ref(),
                         )
                     } else {
                         flux_codegen::lower_with_optimization(
@@ -1275,6 +1310,65 @@ fn compile_executable_object(
 
 /// Whether other crates can compile their own copy of `function`'s body: a
 /// generic, `#[inline]` or `const` function's.
+/// A program's key, its environment, and the identity of each function body
+/// the environment does not cover.
+type ProgramBodies<'a> = (
+    [u8; 32],
+    [u8; 32],
+    Box<dyn Fn(flux_hir::FunctionId) -> Option<[u8; 32]> + Sync + 'a>,
+);
+
+/// What lets a whole program reuse the instances of its last build in this
+/// process. The environment covers the compiler, the configuration, every
+/// dependency's published hash and this crate's hash against those. A body
+/// outside a dependency's interface is identified by that crate's content.
+fn program_reuse<'a>(
+    items: &'a flux_hir::ItemTree,
+    output: &Path,
+    own: flux_hir::CrateId,
+    own_indices: &flux_hir::flib::CrateIndices,
+    dependencies: &[semantic::Dependency],
+    configuration: &[u8],
+    identities: &[(flux_hir::CrateId, [u8; 32])],
+) -> Result<ProgramBodies<'a>, String> {
+    let own_hash =
+        semantic::crate_hash_with_indices(items, own, own_indices, dependencies, configuration)?;
+    let mut e = Encoder::new();
+    let encode = |result: Result<(), flux_hir::flib::Error>| result.map_err(|e| e.to_string());
+    encode("flux-program-reuse-v1".encode(&mut e))?;
+    encode(crate::flib::compiler_identity()?.as_slice().encode(&mut e))?;
+    let builtins = crate::builtins::payload_checksum();
+    encode(builtins.as_ref().map(|hash| hash.as_slice()).encode(&mut e))?;
+    encode(configuration.encode(&mut e))?;
+    for dependency in dependencies {
+        encode(dependency.krate.0.encode(&mut e))?;
+        encode(dependency.hash.as_slice().encode(&mut e))?;
+    }
+    encode(own_hash.as_slice().encode(&mut e))?;
+    for (krate, identity) in identities {
+        encode(krate.0.encode(&mut e))?;
+        encode(identity.as_slice().encode(&mut e))?;
+    }
+    let environment = crate::flib::digest(&e.into_bytes());
+    let program = crate::flib::digest(output.as_os_str().as_encoded_bytes());
+    let mut contents = vec![None; items.crates.len()];
+    for dependency in dependencies {
+        contents[dependency.krate.0 as usize] = Some(dependency.content);
+    }
+    contents[own.0 as usize] = Some(flux_codegen::COVERED);
+    let core = items.core.functions;
+    let bodies = move |function: flux_hir::FunctionId| {
+        // The compiler identity and the built-in suite cover `core`, and the
+        // interface hashes cover generic and inline bodies.
+        if function.into_raw() < core || instantiated(items, function) {
+            return Some(flux_codegen::COVERED);
+        }
+        let krate = items.modules[items.functions[function].loc.module].krate;
+        contents.get(krate.0 as usize).copied().flatten()
+    };
+    Ok((program, environment, Box::new(bodies)))
+}
+
 fn instantiated(items: &flux_hir::ItemTree, function: flux_hir::FunctionId) -> bool {
     let data = &items.functions[function];
     data.is_const

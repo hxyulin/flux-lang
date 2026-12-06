@@ -170,6 +170,27 @@ run inherits the invoking working directory and environment, forwards arguments 
 `--`, and returns the program's exit status (128 plus signal on Unix).
 Existing `fluxc build FILE` and `fluxc run FILE` retain their behavior.
 
+## Build daemon
+
+`flux daemon` starts a compiler process that runs `flux build` for other
+shells and keeps what it lowered between builds. It listens on a socket in the
+temporary directory, named after the `fluxc` executable, or on
+`FLUX_DAEMON_SOCKET`. `flux build` uses a listening daemon, which runs the build
+with the client's standard streams, arguments and working directory, and
+builds by itself otherwise. `FLUX_DAEMON=0` skips the daemon.
+
+The daemon serves only clients whose environment equals its own, apart from
+shell and terminal session variables, because build scripts and `env!` read
+the environment; other clients build by themselves and print a note. It runs
+one build at a time and stops when `fluxc` or its staged built-in libraries
+change on disk. Interrupting a client does not stop a build already running in
+the daemon.
+
+The daemon reuses lowered code in unoptimized whole programs, which are
+executables with native link requests. After an edit to the body of a
+non-generic function in a dependency, only that crate's functions outside its
+interface are lowered again.
+
 Validate with `cargo test --offline -p flux-cli --test package`. The tests
 block Cargo and rustc with rejecting executables on `PATH`; arm64 macOS tests
 also compile and execute a path-library graph with a Flux-built proc macro.

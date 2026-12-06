@@ -79,6 +79,21 @@ configuration and published dependency hashes, it links again from those files
 also match, because its own objects define the generic instances its
 dependencies need and import the ones they define.
 
+`flux daemon` (`flux-cli/src/daemon.rs`) runs builds in one long-lived process,
+which receives each client's standard streams over a Unix socket. There,
+lowering an unoptimized whole program keeps each instance's keel functions,
+generated helpers and data in memory (`flux-codegen/src/lower/reuse.rs`). Such
+lowering reads an instance's own MIR body, what the crates' interface hashes
+cover, and which instances are reified, because that picks a callee's calling
+convention. The environment key hashes the compiler, the configuration, every
+dependency's published hash, the crate's own hash against those, and the
+reified symbols. An instance with the same environment, symbol and body
+identity copies its last result. A body inside a crate's interface needs no
+identity of its own; any other body is identified by its crate's content hash.
+Each reused or lowered instance starts from empty memo tables, so its entry
+holds every data object and helper it uses; the module deduplicates them by
+name as it does for parallel workers.
+
 Procedural macros still execute before their consumers can reuse checked code.
 After HIR lowering, the canonical crate identity includes actual expansion tokens,
 hygiene, includes, environment observations and exact dependencies. An unchanged

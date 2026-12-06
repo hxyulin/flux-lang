@@ -13,34 +13,57 @@ use super::*;
 const CHUNK: usize = 32;
 
 /// Lowers `instances` in order. `ctx` then knows everything they refer to.
+///
+/// With `reuse`, each instance starts from empty tables, so what it made can
+/// be kept on its own, and an unchanged instance copies what it made before.
 pub(super) fn lower<'a>(
     ctx: &mut Ctx<'a>,
     inputs: Inputs<'a>,
     naming: Naming<'a>,
     instances: &[Instance],
     workers: usize,
-    timings: Option<&mut LoweringTimings>,
+    mut timings: Option<&mut LoweringTimings>,
+    reuse: Option<reuse::Session<'_>>,
 ) -> Vec<Function> {
     let next = AtomicUsize::new(0);
     let workers = workers.min(instances.len().div_ceil(CHUNK));
-    let mut chunks = std::thread::scope(|scope| {
+    let session = reuse.as_ref();
+    // A whole program's statics are pending from the start. They belong to
+    // no instance, so keep them out of the first one's tables.
+    let statics = session.map(|_| std::mem::take(&mut ctx.pending_statics));
+    let (mut chunks, kept) = std::thread::scope(|scope| {
         let mut helpers = Vec::new();
         for _ in 1..workers {
             let helper = std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, || help(inputs, naming, instances, &next));
+                .spawn_scoped(scope, || help(inputs, naming, instances, &next, session));
             // The calling worker can finish all remaining instances.
             let Ok(helper) = helper else { break };
             helpers.push(helper);
         }
-        let mut chunks = drain(ctx, instances, &next, timings);
+        let (mut chunks, mut kept) = drain(ctx, instances, &next, timings.as_deref_mut(), session);
         for helper in helpers {
-            let (lowered, part) = helper.join().expect("lowering worker panicked");
+            let (lowered, part, helper_kept) = helper.join().expect("lowering worker panicked");
             chunks.extend(lowered);
+            kept.extend(helper_kept);
             part.merge(ctx);
         }
-        chunks
+        (chunks, kept)
     });
+    if let Some(mut statics) = statics {
+        statics.append(&mut ctx.pending_statics);
+        ctx.pending_statics = statics;
+    }
+    if let Some(session) = reuse {
+        if let Some(timings) = timings {
+            timings.reused = Some((session.reused(), instances.len()));
+        }
+        // An evaluation failure is reported only by the first instance that
+        // needs the constant, so the others' entries would hide it.
+        if ctx.evaluator.failures.is_empty() && ctx.data_errors.is_empty() {
+            session.finish(kept);
+        }
+    }
     chunks.sort_unstable_by_key(|&(start, _)| start);
     chunks
         .into_iter()
@@ -55,20 +78,79 @@ fn drain(
     instances: &[Instance],
     next: &AtomicUsize,
     mut timings: Option<&mut LoweringTimings>,
-) -> Vec<Chunk> {
+    reuse: Option<&reuse::Session<'_>>,
+) -> (Vec<Chunk>, Vec<reuse::Kept>) {
     let mut chunks = Vec::new();
+    let mut kept = Vec::new();
+    // What this worker's instances made, while `ctx` holds one instance's.
+    let mut made = reuse.map(|_| Part::take(ctx));
     loop {
         let start = next.fetch_add(CHUNK, Ordering::Relaxed);
         if start >= instances.len() {
-            return chunks;
+            if let Some(made) = made {
+                made.merge(ctx);
+            }
+            return (chunks, kept);
         }
         let end = (start + CHUNK).min(instances.len());
         let mut functions = Vec::new();
         for &instance in &instances[start..end] {
-            lower_instance(ctx, instance, &mut functions, timings.as_deref_mut());
+            match (reuse, &mut made) {
+                (Some(session), Some(made)) => reuse_or_lower(
+                    ctx,
+                    session,
+                    instance,
+                    &mut functions,
+                    made,
+                    &mut kept,
+                    timings.as_deref_mut(),
+                ),
+                _ => lower_instance(ctx, instance, &mut functions, timings.as_deref_mut()),
+            }
         }
         chunks.push((start, functions));
     }
+}
+
+/// Copies what `instance` made in the last build if its body is unchanged,
+/// and otherwise lowers it from empty tables and keeps what it makes.
+fn reuse_or_lower(
+    ctx: &mut Ctx<'_>,
+    session: &reuse::Session<'_>,
+    instance: Instance,
+    functions: &mut Vec<Function>,
+    made: &mut Part,
+    kept: &mut Vec<reuse::Kept>,
+    timings: Option<&mut LoweringTimings>,
+) {
+    let symbol = instance_symbol(ctx.hir, ctx.symbols, instance);
+    let body = session.body(instance.function);
+    if let Some(entry) = body.and_then(|body| session.reusable(&symbol, body)) {
+        functions.extend(entry.functions.iter().cloned());
+        made.generated_functions
+            .extend(entry.generated.iter().cloned());
+        made.data.extend(entry.data.iter().cloned());
+        made.uses_abort |= entry.uses_abort;
+        kept.push((symbol, std::sync::Arc::clone(entry)));
+        return;
+    }
+    ctx.forget_instance_tables();
+    let first = functions.len();
+    lower_instance(ctx, instance, functions, timings);
+    let part = Part::take(ctx);
+    if let Some(body) = body
+        && part.is_reusable()
+    {
+        let entry = reuse::Entry::new(
+            body,
+            functions[first..].to_vec(),
+            part.generated_functions.clone(),
+            part.data.clone(),
+            part.uses_abort,
+        );
+        kept.push((symbol, std::sync::Arc::new(entry)));
+    }
+    made.append(part);
 }
 
 fn lower_instance(
@@ -104,7 +186,8 @@ fn help(
     naming: Naming<'_>,
     instances: &[Instance],
     next: &AtomicUsize,
-) -> (Vec<Chunk>, Part) {
+    reuse: Option<&reuse::Session<'_>>,
+) -> (Vec<Chunk>, Part, Vec<reuse::Kept>) {
     let (items, sigs) = (&inputs.hir.items, &inputs.typed.sigs);
     let _shapes = shapes::scope(sigs);
     let _queries = flux_solve::remember_solver_queries(items, sigs);
@@ -113,20 +196,10 @@ fn help(
     let symbols = Symbols::new(naming);
     let names = |id: flux_hir::ConstId| items.const_name(id);
     let mut ctx = Ctx::new(inputs, &symbols, &names);
-    let chunks = drain(&mut ctx, instances, next, None);
-    let part = Part {
-        named: symbols.instances.take(),
-        call_hints: ctx.call_hints,
-        inline_refs: ctx.inline_refs,
-        push_layouts: ctx.push_layouts,
-        generated_functions: ctx.generated_functions,
-        pending_statics: ctx.pending_statics,
-        failures: ctx.evaluator.failures,
-        uses_abort: ctx.uses_abort,
-        data: ctx.data,
-        data_errors: ctx.data_errors,
-    };
-    (chunks, part)
+    let (chunks, kept) = drain(&mut ctx, instances, next, None, reuse);
+    let mut part = Part::take(&mut ctx);
+    part.named = symbols.instances.take();
+    (chunks, part, kept)
 }
 
 /// What a helper's instances add to the module besides their functions.
@@ -144,6 +217,49 @@ struct Part {
 }
 
 impl Part {
+    /// Moves out what `ctx` made, leaving it as a new worker's.
+    fn take(ctx: &mut Ctx<'_>) -> Part {
+        Part {
+            named: FxHashMap::default(),
+            call_hints: std::mem::take(&mut ctx.call_hints),
+            inline_refs: ctx.inline_refs.as_mut().map(std::mem::take),
+            push_layouts: std::mem::take(&mut ctx.push_layouts),
+            generated_functions: std::mem::take(&mut ctx.generated_functions),
+            pending_statics: std::mem::take(&mut ctx.pending_statics),
+            failures: std::mem::take(&mut ctx.evaluator.failures),
+            uses_abort: std::mem::replace(&mut ctx.uses_abort, false),
+            data: std::mem::take(&mut ctx.data),
+            data_errors: std::mem::take(&mut ctx.data_errors),
+        }
+    }
+
+    /// Whether a later build can copy this instance's part. A whole program
+    /// emits every static, so its pending statics need not be kept.
+    fn is_reusable(&self) -> bool {
+        self.call_hints.last.is_empty()
+            && self.call_hints.unwrap.is_empty()
+            && self.inline_refs.as_ref().is_none_or(FxHashMap::is_empty)
+            && self.push_layouts.is_empty()
+            && self.failures.is_empty()
+            && self.data_errors.is_empty()
+    }
+
+    fn append(&mut self, other: Part) {
+        self.named.extend(other.named);
+        self.call_hints.last.extend(other.call_hints.last);
+        self.call_hints.unwrap.extend(other.call_hints.unwrap);
+        if let (Some(refs), Some(other)) = (&mut self.inline_refs, other.inline_refs) {
+            refs.extend(other);
+        }
+        self.push_layouts.extend(other.push_layouts);
+        self.generated_functions.extend(other.generated_functions);
+        self.pending_statics.extend(other.pending_statics);
+        self.failures.extend(other.failures);
+        self.uses_abort |= other.uses_abort;
+        self.data.extend(other.data);
+        self.data_errors.extend(other.data_errors);
+    }
+
     fn merge(self, ctx: &mut Ctx<'_>) {
         ctx.symbols.instances.borrow_mut().extend(self.named);
         ctx.call_hints.last.extend(self.call_hints.last);

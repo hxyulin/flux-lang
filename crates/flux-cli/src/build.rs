@@ -74,6 +74,9 @@ impl Timings {
             ("  mir validation", parts.validate),
             ("  keel lowering", inclusive.saturating_sub(measured)),
         ]);
+        if let Some((reused, total)) = parts.reused {
+            eprintln!("lowering reused {reused}/{total} instances");
+        }
         result
     }
 }

@@ -357,6 +357,12 @@ pub fn compiler_main() -> ExitCode {
         };
     }
     if let Command::PackageDriver { command } = &cli.command {
+        if matches!(command, cargo::Command::Build { .. }) {
+            let args: Vec<_> = std::env::args_os().skip(2).collect();
+            if let Some(code) = crate::daemon::forward(&args) {
+                return code;
+            }
+        }
         return execute_package(command);
     }
     if !matches!(
@@ -719,6 +725,27 @@ pub fn package_main() -> ExitCode {
                 compiler.display()
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+/// Runs the package command `args`, which follow `package-driver`, in this
+/// process.
+pub(crate) fn run_package_args(args: Vec<std::ffi::OsString>) -> ExitCode {
+    let args = ["fluxc".into(), "package-driver".into()]
+        .into_iter()
+        .chain(args);
+    match Cli::try_parse_from(args) {
+        Ok(Cli {
+            command: Command::PackageDriver { command },
+        }) if !matches!(command, cargo::Command::Daemon) => execute_package(&command),
+        Ok(_) => {
+            eprintln!("error: the flux daemon runs package commands only");
+            ExitCode::from(2)
+        }
+        Err(error) => {
+            let _ = error.print();
+            ExitCode::from(error.exit_code() as u8)
         }
     }
 }
