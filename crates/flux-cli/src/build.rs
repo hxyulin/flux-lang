@@ -104,7 +104,15 @@ pub(crate) fn build(file: &Path, output: &Path, options: BuildOptions) -> Result
         options,
         sources: &[],
         native: Default::default(),
+        jit: None,
     })
+}
+
+/// What a program needs to run under the JIT instead of being linked.
+pub(crate) struct JitProgram {
+    /// Mach-O object bytes, by name.
+    objects: Vec<(String, Vec<u8>)>,
+    native: flux_codegen::NativeLink,
 }
 
 /// One compilation under Flux's host configuration; source crates retain their editions.
@@ -119,6 +127,8 @@ pub(crate) struct CompileRequest<'a> {
     /// Native libraries and search directories from build scripts, linked
     /// with those the sources' `#[link]` attributes request.
     pub native: flux_codegen::NativeLink,
+    /// Receives the program's objects instead of linking them at `output`.
+    pub jit: Option<&'a std::sync::Mutex<Option<JitProgram>>>,
 }
 
 #[derive(Clone)]
@@ -539,13 +549,23 @@ fn compile_lowered(
                         .expect("native object exists"),
                 });
             }
-            let (warnings, consumed) = timings.time("link", || {
-                flux_codegen::link_objects_with_inputs(&inputs, target, output, &native)
-                    .map_err(|error| error.to_string())
-            })?;
-            linked_inputs = Some(consumed);
-            for warning in warnings {
-                eprintln!("warning: {warning}");
+            if let Some(jit) = request.jit {
+                let objects = inputs
+                    .iter()
+                    .map(|input| (input.name.to_owned(), input.bytes.to_vec()))
+                    .collect();
+                *jit.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(JitProgram { objects, native });
+            } else {
+                let (warnings, consumed) = timings.time("link", || {
+                    flux_codegen::link_objects_with_inputs(&inputs, target, output, &native)
+                        .map_err(|error| error.to_string())
+                })?;
+                linked_inputs = Some(consumed);
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
             }
         }
     }
@@ -561,6 +581,64 @@ fn compile_lowered(
 
 /// Builds `file` into a temporary executable and runs it with `args`,
 /// returning its exit code (128 plus the signal if one killed it).
+/// A program compiled for the JIT, with its arguments, waiting for the
+/// process's main thread.
+static PENDING_JIT: std::sync::Mutex<Option<(JitProgram, Vec<String>)>> =
+    std::sync::Mutex::new(None);
+
+/// Runs the program [`run_jit`] compiled, if any, and returns its exit code.
+/// Call it on the process's main thread, which the program's `std` treats as
+/// its main thread, after the compiler's thread has finished.
+pub fn run_pending_jit() -> Option<ExitCode> {
+    let (JitProgram { objects, native }, argv) = PENDING_JIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()?;
+    let inputs: Vec<_> = objects
+        .iter()
+        .map(|(name, bytes)| flux_codegen::ObjectInput { name, bytes })
+        .collect();
+    Some(match flux_codegen::jit::run(&inputs, &native, &argv) {
+        Ok(status) => ExitCode::from(status as u8),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(2)
+        }
+    })
+}
+
+/// Compiles `file` for [`run_pending_jit`], which runs it in this process
+/// under keel's JIT without writing an executable.
+pub(crate) fn run_jit(
+    file: &Path,
+    options: BuildOptions,
+    args: &[String],
+) -> Result<ExitCode, String> {
+    let program = std::sync::Mutex::new(None);
+    let output = std::env::temp_dir().join(format!("flux-jit-{}", std::process::id()));
+    if !compile(CompileRequest {
+        file,
+        crate_name: &crate_name(file),
+        output: &output,
+        options,
+        sources: &[],
+        native: Default::default(),
+        jit: Some(&program),
+    })? {
+        return Ok(ExitCode::FAILURE);
+    }
+    let program = program
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ok_or("the program was not compiled to objects")?;
+    let mut argv = vec![file.display().to_string()];
+    argv.extend_from_slice(args);
+    *PENDING_JIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((program, argv));
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) fn run(file: &Path, options: BuildOptions, args: &[String]) -> Result<ExitCode, String> {
     let output = std::env::temp_dir().join(format!(
         "flux-run-{}-{}",

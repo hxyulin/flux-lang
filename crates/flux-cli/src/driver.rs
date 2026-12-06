@@ -92,6 +92,10 @@ enum Command {
         file: PathBuf,
         #[command(flatten)]
         options: BuildArgs,
+        /// Run the program in this process under keel's JIT instead of
+        /// linking an executable (arm64 macOS).
+        #[arg(long)]
+        jit: bool,
         /// Arguments for the program.
         #[arg(last = true)]
         args: Vec<String>,
@@ -335,6 +339,7 @@ pub fn compiler_main() -> ExitCode {
                 options,
                 sources: &[source],
                 native: Default::default(),
+                jit: None,
             })? {
                 return Ok(ExitCode::FAILURE);
             }
@@ -387,10 +392,12 @@ pub fn compiler_main() -> ExitCode {
     if let Command::Run {
         file,
         options,
+        jit,
         args,
     } = &cli.command
     {
-        return match build::run(file, options.resolve(), args) {
+        let run = if *jit { build::run_jit } else { build::run };
+        return match run(file, options.resolve(), args) {
             Ok(code) => code,
             Err(message) => {
                 eprintln!("error: {message}");
@@ -553,6 +560,7 @@ fn run(command: Command) -> Result<bool, String> {
                     options,
                     sources: &[],
                     native: Default::default(),
+                    jit: None,
                 })
             }
         }

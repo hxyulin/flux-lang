@@ -79,6 +79,7 @@ pub(crate) fn build_host_graph(
             },
             sources: &sources,
             native,
+            jit: None,
         },
         &output.join("runner.rs"),
         |items| discover_exports(items, &cfg),

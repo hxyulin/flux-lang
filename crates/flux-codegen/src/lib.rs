@@ -17,6 +17,7 @@ mod aarch64_asm;
 mod darwin_names;
 mod digest;
 mod error;
+pub mod jit;
 mod partition;
 pub use error::{Error, Stage};
 mod lifecycle;

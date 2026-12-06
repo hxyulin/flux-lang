@@ -292,6 +292,7 @@ dependencies = [
  "keel-codegen",
  "keel-frontend",
  "keel-ir",
+ "keel-jit",
  "keel-link",
  "keel-opt",
  "rustc-hash",
@@ -516,6 +517,20 @@ source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae0
 dependencies = [
  "keel-asm-ir",
  "keel-util",
+]
+
+[[package]]
+name = "keel-jit"
+version = "0.1.0"
+source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+dependencies = [
+ "keel-asm",
+ "keel-asm-ir",
+ "keel-codegen",
+ "keel-ir",
+ "keel-link",
+ "keel-object",
+ "libc",
 ]
 
 [[package]]

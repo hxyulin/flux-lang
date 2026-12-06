@@ -853,6 +853,7 @@ fn flux_unit(
                 sources: &sources,
                 native,
                 options,
+                jit: None,
             },
             sdk,
         )?

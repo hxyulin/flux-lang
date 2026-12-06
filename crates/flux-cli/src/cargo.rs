@@ -620,6 +620,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             )?,
         },
         native,
+        jit: None,
     })?;
     Ok(if ok {
         ExitCode::SUCCESS

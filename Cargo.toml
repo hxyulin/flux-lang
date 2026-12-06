@@ -44,6 +44,7 @@ keel-frontend = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066
 keel-ir = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
 keel-link = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
 keel-opt = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
+keel-jit = { git = "https://github.com/hxyulin/keel", rev = "ae630b54602066503223a1cdc48ae08b0650a5d1" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

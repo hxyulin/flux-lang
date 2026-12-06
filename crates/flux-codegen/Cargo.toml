@@ -26,6 +26,7 @@ keel-frontend.workspace = true
 keel-ir.workspace = true
 keel-link.workspace = true
 keel-opt.workspace = true
+keel-jit.workspace = true
 
 [lints]
 workspace = true
