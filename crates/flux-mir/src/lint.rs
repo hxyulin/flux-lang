@@ -242,6 +242,7 @@ fn operand(
             | Value::Variant { .. }
             | Value::Union { .. }
             | Value::UnionBytes(_)
+            | Value::Memory { .. }
             | Value::Static(_)
             | Value::StaticPart { .. }
             | Value::Ref(_)
@@ -249,7 +250,6 @@ fn operand(
             | Value::PointerOffset { .. }
             | Value::PointerView { .. }
             | Value::FramePointer { .. }
-            | Value::LocalRef { .. }
             | Value::RawAddr(_) => None,
         },
         Operand::Const(
@@ -337,6 +337,7 @@ fn evaluate(
                 | Value::Variant { .. }
                 | Value::Union { .. }
                 | Value::UnionBytes(_)
+                | Value::Memory { .. }
                 | Value::Static(_)
                 | Value::StaticPart { .. }
                 | Value::Ref(_)
@@ -344,7 +345,6 @@ fn evaluate(
                 | Value::PointerOffset { .. }
                 | Value::PointerView { .. }
                 | Value::FramePointer { .. }
-                | Value::LocalRef { .. }
                 | Value::RawAddr(_) => {
                     return None;
                 }

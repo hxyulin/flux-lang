@@ -1313,10 +1313,7 @@ pub(crate) fn visit_value_references<'a>(
                     values.extend(fields.iter());
                 }
             }
-            Value::Ref(value)
-            | Value::Union { value, .. }
-            | Value::InteriorRef(value)
-            | Value::LocalRef { value, .. }
+            Value::Ref(value) | Value::Union { value, .. } | Value::InteriorRef(value)
                 if allocations.insert((0, std::sync::Arc::as_ptr(value) as usize)) =>
             {
                 values.push(value);
@@ -1325,6 +1322,11 @@ pub(crate) fn visit_value_references<'a>(
                 if allocations.insert((0, std::sync::Arc::as_ptr(pointer) as usize)) =>
             {
                 values.push(pointer);
+            }
+            Value::Memory { bytes, .. } => {
+                if allocations.insert((2, std::sync::Arc::as_ptr(bytes) as usize)) {
+                    values.extend(bytes.pointers().map(|(_, _, value)| value));
+                }
             }
             Value::Static(id) | Value::StaticPart { id, .. } if globals.insert(*id) => {
                 if let Some(value) = constants.and_then(|constants| constants.items.get(*id)) {

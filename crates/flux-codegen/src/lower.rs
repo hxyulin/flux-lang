@@ -3086,7 +3086,7 @@ impl<'a> Ctx<'a> {
                     put(bytes, at + 8, u128::from(len), 8);
                 }
             }
-            V::FramePointer { .. } | V::InteriorRef(_) | V::LocalRef { .. } => {
+            V::FramePointer { .. } | V::InteriorRef(_) => {
                 unreachable!("escaping transient borrows are rejected")
             }
             V::PointerOffset {
@@ -3157,6 +3157,13 @@ impl<'a> Ctx<'a> {
             V::Union { field, value } => {
                 let ty = flux_solve::fields(&self.typed.sigs, ty).unwrap()[*field as usize];
                 self.write_bytes(value, ty, at, bytes, addresses);
+            }
+            V::Memory { bytes: storage, .. } => {
+                let raw = storage.data();
+                bytes[at..at + raw.len()].copy_from_slice(raw);
+                for (offset, ty, value) in storage.pointers() {
+                    self.write_bytes(value, ty, at + offset as usize, bytes, addresses);
+                }
             }
             V::UnionBytes(raw) => bytes[at..at + raw.len()].copy_from_slice(raw),
             V::Aggregate(elements) if matches!(ty.kind(), TyKind::Array(..)) => {
@@ -5113,6 +5120,10 @@ impl Lower<'_, '_, '_> {
             self.fill_memory(address, ty, *byte);
             return;
         }
+        if matches!(value, V::Memory { .. }) {
+            self.copy_constant_storage(address, value, ty);
+            return;
+        }
         let sigs = self.sigs;
         if !is_memory(sigs, ty) {
             let mut leaves = Values::new();
@@ -5263,7 +5274,7 @@ impl Lower<'_, '_, '_> {
                     out.push(self.int_const(u128::from(len), IntTy::Usize));
                 }
             }
-            V::FramePointer { .. } | V::InteriorRef(_) | V::LocalRef { .. } => {
+            V::FramePointer { .. } | V::InteriorRef(_) => {
                 unreachable!("escaping transient borrows are rejected")
             }
             V::PointerOffset {
@@ -5300,7 +5311,9 @@ impl Lower<'_, '_, '_> {
                     out.push(self.int_const(u128::from(len), IntTy::Usize));
                 }
             }
-            V::Union { .. } | V::UnionBytes(_) => unreachable!("union values use memory storage"),
+            V::Union { .. } | V::UnionBytes(_) | V::Memory { .. } => {
+                unreachable!("union values use memory storage")
+            }
             V::Aggregate(fields) => {
                 let types = flux_solve::fields(self.sigs, ty).unwrap_or_default();
                 for (field, &field_ty) in fields.iter().zip(types) {

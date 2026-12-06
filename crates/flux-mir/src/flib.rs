@@ -1,4 +1,6 @@
 //! Checked MIR templates stored in Fluxlib metadata.
+use std::sync::Arc;
+
 use crate::eval::{StaticProjection, Value};
 use crate::*;
 use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error, FlibItem, IdKind};
@@ -969,6 +971,25 @@ impl Encode for Value {
                 17u8.encode(e)?;
                 bytes.as_ref().encode(e)
             }
+            Self::Memory { ty, bytes } => {
+                18u8.encode(e)?;
+                ty.encode(e)?;
+                bytes.data().encode(e)?;
+                bytes.initialized.as_slice().encode(e)?;
+                bytes.relocations.len().encode(e)?;
+                if bytes.has_partial_pointers() {
+                    return Err(Error::new(
+                        "encountered partial pointer in final value of constant",
+                    ));
+                }
+                for (&offset, pointer) in &bytes.relocations {
+                    offset.encode(e)?;
+                    pointer.ty.encode(e)?;
+                    pointer.size.encode(e)?;
+                    allocations::encode_value(&pointer.value, e)?;
+                }
+                Ok(())
+            }
             Self::Float { bits, ty } => {
                 0u8.encode(e)?;
                 bits.encode(e)?;
@@ -1081,9 +1102,7 @@ impl Encode for Value {
                 ty.encode(e)?;
                 byte.encode(e)
             }
-            Self::FramePointer { .. } | Self::LocalRef { .. } => {
-                Err(Error::new("frame-local value cannot be serialized"))
-            }
+            Self::FramePointer { .. } => Err(Error::new("frame-local value cannot be serialized")),
         })
     }
 }
@@ -1143,6 +1162,48 @@ impl Decode for Value {
                     byte: Decode::decode(d)?,
                 }),
                 17 => Ok(Self::UnionBytes(Vec::<u8>::decode(d)?.into())),
+                18 => {
+                    let ty = Ty::decode(d)?;
+                    let data = Vec::<u8>::decode(d)?;
+                    let initialized = Vec::<bool>::decode(d)?;
+                    let count = usize::decode(d)?;
+                    if data.len() != initialized.len() || count > data.len() {
+                        return Err(Error::new("invalid constant memory size"));
+                    }
+                    let mut relocations = std::collections::BTreeMap::new();
+                    let mut end = 0;
+                    for _ in 0..count {
+                        let offset = u64::decode(d)?;
+                        let ty = Ty::decode(d)?;
+                        let size = u64::decode(d)?;
+                        if offset < end || size == 0 {
+                            return Err(Error::new("invalid constant memory relocation"));
+                        }
+                        end = offset
+                            .checked_add(size)
+                            .filter(|&end| end <= data.len() as u64)
+                            .ok_or_else(|| Error::new("invalid constant memory relocation"))?;
+                        let value = allocations::decode_value(d)?;
+                        relocations.insert(
+                            offset,
+                            crate::eval::bytes::Relocation {
+                                value,
+                                ty,
+                                size,
+                                part_start: 0,
+                                part_len: size,
+                            },
+                        );
+                    }
+                    Ok(Self::Memory {
+                        ty,
+                        bytes: Arc::new(crate::eval::Bytes {
+                            data: smallvec::SmallVec::from_vec(data),
+                            initialized: smallvec::SmallVec::from_vec(initialized),
+                            relocations,
+                        }),
+                    })
+                }
                 _ => Err(Error::new("invalid MIR metadata tag")),
             }?;
             allocations::decoded_height(&value, d)?;

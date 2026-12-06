@@ -43,6 +43,13 @@ pub(super) fn value_height(value: &Value, e: &mut Encoder, level: u32) -> Result
         Value::Aggregate(fields) | Value::Variant { fields, .. } => {
             fields_height(fields, e, level + 1)?
         }
+        Value::Memory { bytes, .. } => {
+            let mut depth = 0;
+            for pointer in bytes.relocations.values() {
+                depth = depth.max(arc_height(&pointer.value, e, level + 1)?);
+            }
+            depth
+        }
         Value::StaticPart { path, .. } => {
             if path.is_empty() {
                 1
@@ -51,7 +58,7 @@ pub(super) fn value_height(value: &Value, e: &mut Encoder, level: u32) -> Result
             }
         }
         Value::Function(_) => 1,
-        Value::FramePointer { .. } | Value::LocalRef { .. } => {
+        Value::FramePointer { .. } => {
             return Err(Error::new("frame-local value cannot be serialized"));
         }
         _ => 0,
@@ -156,6 +163,16 @@ pub(super) fn decoded_height(value: &Value, d: &Decoder<'_>) -> Result<u32, Erro
         Value::Aggregate(fields) | Value::Variant { fields, .. } => d
             .allocation_depth(FIELDS, fields_key(fields))
             .ok_or(Error::new("missing constant fields depth"))?,
+        Value::Memory { bytes, .. } => {
+            let mut depth = 0;
+            for pointer in bytes.relocations.values() {
+                depth = depth.max(
+                    d.allocation_depth(VALUE, value_key(&pointer.value))
+                        .ok_or(Error::new("missing constant allocation depth"))?,
+                );
+            }
+            depth
+        }
         Value::StaticPart { path, .. } => {
             if path.is_empty() {
                 1
@@ -164,7 +181,7 @@ pub(super) fn decoded_height(value: &Value, d: &Decoder<'_>) -> Result<u32, Erro
             }
         }
         Value::Function(_) => 1,
-        Value::FramePointer { .. } | Value::LocalRef { .. } => {
+        Value::FramePointer { .. } => {
             return Err(Error::new("frame-local allocation metadata"));
         }
         _ => 0,
@@ -237,6 +254,39 @@ pub(super) fn decode_fields(d: &mut Decoder<'_>) -> Result<Arc<[Value]>, Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_storage_round_trips_initialization_and_relocations() {
+        use crate::eval::{Bytes, bytes::Relocation};
+        use flux_ty::{IntTy, Mutability, Ty};
+        let byte = Ty::int(IntTy::U8);
+        let pointer = Ty::raw_ptr(Mutability::Not, byte);
+        let value = Value::Memory {
+            ty: Ty::array(byte, 16),
+            bytes: Arc::new(Bytes {
+                data: smallvec::smallvec![0; 16],
+                initialized: [false, true].into_iter().chain([false; 14]).collect(),
+                relocations: std::collections::BTreeMap::from([(
+                    8,
+                    Relocation {
+                        value: Arc::new(Value::Ref(Arc::new(Value::Int {
+                            bits: 7,
+                            ty: IntTy::U8,
+                        }))),
+                        ty: pointer,
+                        size: 8,
+                        part_start: 0,
+                        part_len: 8,
+                    },
+                )]),
+            }),
+        };
+        let bytes = encoded(&value);
+        let mut decoder = Decoder::new(&bytes);
+        let restored = Value::decode(&mut decoder).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(restored, value);
+    }
 
     fn dag(levels: usize) -> Value {
         let mut shared = Arc::new(Value::Bool(true));

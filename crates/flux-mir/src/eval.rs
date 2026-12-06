@@ -30,7 +30,8 @@ use crate::{
     StatementKind, TerminatorKind, UnOp,
 };
 
-mod bytes;
+pub(crate) mod bytes;
+pub use bytes::Bytes;
 mod copy;
 mod frame_memory;
 mod zeroed;
@@ -87,6 +88,11 @@ pub enum Value {
     },
     /// Fully initialized union bytes with no selected typed field.
     UnionBytes(Arc<[u8]>),
+    /// Storage that can contain padding, uninitialized bytes and relocations.
+    Memory {
+        ty: Ty,
+        bytes: Arc<Bytes>,
+    },
     /// Variant `index` of enum `strukt`, its fields in order.
     Variant {
         strukt: flux_hir::StructId,
@@ -123,14 +129,6 @@ pub enum Value {
         offset: u64,
         target: Ty,
         len: Option<u64>,
-    },
-    /// A shared snapshot of named local storage. Raw reads require that its
-    /// source has not changed since the borrow was evaluated.
-    LocalRef {
-        value: Arc<Value>,
-        origin: LocalOrigin,
-        version: u64,
-        raw: bool,
     },
 }
 
@@ -190,7 +188,7 @@ fn project_static_value(
             }
             (
                 StaticProjection::Field(field),
-                value @ (Value::Union { .. } | Value::UnionBytes(_)),
+                value @ (Value::Union { .. } | Value::UnionBytes(_) | Value::Memory { .. }),
             ) => {
                 let ty = static_path_type(evaluator.items, evaluator.sigs, base, &path[..index])
                     .ok_or_else(|| unsupported_view(range))?;
@@ -268,6 +266,7 @@ impl Value {
     /// How many elements the array or slice `self` has.
     pub fn array_len(&self) -> Option<u64> {
         match self {
+            Value::Memory { ty, .. } => ty.array_len(),
             Value::Aggregate(elements) => Some(elements.len() as u64),
             Value::ByteFill { ty, .. } => ty.array_len(),
             _ => None,
@@ -494,9 +493,8 @@ pub struct Evaluator<'a> {
     arguments: Vec<Vec<Value>>,
     local_borrows: Vec<Vec<Option<LocalOrigin>>>,
     borrow_frames: Vec<Vec<Option<LocalOrigin>>>,
-    live_borrows: FxHashSet<u64>,
-    snapshot_versions: FxHashMap<u64, u64>,
     frame_memory: FxHashMap<u64, FrameAllocation>,
+    static_memory: FxHashMap<ConstId, Value>,
     frame_slots: Vec<Vec<(usize, u64)>>,
     next_borrow: u64,
     view_nodes: u64,
@@ -556,9 +554,8 @@ impl<'a> Evaluator<'a> {
             arguments: Vec::new(),
             local_borrows: Vec::new(),
             borrow_frames: Vec::new(),
-            live_borrows: FxHashSet::default(),
-            snapshot_versions: FxHashMap::default(),
             frame_memory: FxHashMap::default(),
+            static_memory: FxHashMap::default(),
             frame_slots: Vec::new(),
             next_borrow: 1,
             view_nodes: 0,
@@ -774,7 +771,7 @@ impl<'a> Evaluator<'a> {
     ) -> Result<(), EvalError> {
         let ty = flux_solve::traits::normalize(self.items, self.sigs, &[], ty);
         match value {
-            Value::LocalRef { .. } | Value::FramePointer { .. } => return Err(error(range,
+            Value::FramePointer { .. } => return Err(error(range,
                 "reference to local storage cannot escape constant evaluation".into())),
 
             Value::PointerOffset { pointer, source, target, .. } => {
@@ -814,6 +811,14 @@ impl<'a> Evaluator<'a> {
                     return Err(error(range, "shared borrow of a temporary with interior mutability cannot escape constant evaluation".into()));
                 }
                 self.check_escaping_borrows(inner, target, range)?;
+            }
+            Value::Memory { bytes, .. } => {
+                if bytes.has_partial_pointers() {
+                    return Err(error(range, "encountered partial pointer in final value of constant".into()));
+                }
+                for (_, ty, value) in bytes.pointers() {
+                    self.check_escaping_borrows(value, ty, range)?;
+                }
             }
             Value::Union { field, value } => {
                 let types = flux_solve::fields(self.sigs, ty).ok_or_else(|| unsupported_view(range))?;
@@ -914,15 +919,6 @@ impl<'a> Evaluator<'a> {
         }
         let inner = match value {
             Value::Ref(value) | Value::InteriorRef(value) => Some(value),
-            Value::LocalRef { value, origin, .. } => {
-                if !self.live_borrows.contains(&origin.token) {
-                    return Err(error(
-                        range,
-                        "dangling reference to local constant storage".into(),
-                    ));
-                }
-                Some(value)
-            }
             Value::Static(_) => None,
             _ => {
                 return Err(error(
@@ -964,10 +960,9 @@ impl<'a> Evaluator<'a> {
             (Value::Static(lhs), Value::Static(rhs)) => lhs == rhs,
             (Value::Ref(lhs), Value::Ref(rhs))
             | (Value::InteriorRef(lhs), Value::InteriorRef(rhs)) => Arc::ptr_eq(lhs, rhs),
-            (
-                Value::FramePointer { origin: lhs, .. } | Value::LocalRef { origin: lhs, .. },
-                Value::FramePointer { origin: rhs, .. } | Value::LocalRef { origin: rhs, .. },
-            ) => lhs.token == rhs.token,
+            (Value::FramePointer { origin: lhs, .. }, Value::FramePointer { origin: rhs, .. }) => {
+                lhs.token == rhs.token
+            }
             _ => false,
         };
         if !same_allocation {
@@ -1051,8 +1046,7 @@ impl<'a> Evaluator<'a> {
                 | Value::InteriorRef(_)
                 | Value::Static(_)
                 | Value::StaticPart { .. }
-                | Value::FramePointer { .. }
-                | Value::LocalRef { .. } => return Some(false),
+                | Value::FramePointer { .. } => return Some(false),
                 Value::PointerView { pointer, .. } | Value::DynPointer { pointer, .. } => {
                     value = pointer;
                 }
@@ -1189,9 +1183,7 @@ impl<'a> Evaluator<'a> {
         }
         match view {
             Value::PointerOffset { len: Some(len), .. } => Some(*len),
-            Value::Ref(inner)
-            | Value::InteriorRef(inner)
-            | Value::LocalRef { value: inner, .. } => inner.array_len(),
+            Value::Ref(inner) | Value::InteriorRef(inner) => inner.array_len(),
             Value::Static(id) => self.sigs.consts[*id].array_len(),
             Value::StaticPart { id, path } => {
                 static_path_type(self.items, self.sigs, self.sigs.consts[*id], path)
@@ -1222,12 +1214,10 @@ impl<'a> Evaluator<'a> {
         let mut sequence_len = ty.array_len().or_else(|| match view {
             Value::PointerOffset { len, .. } => *len,
             Value::FramePointer { ty, .. } => ty.array_len(),
-            Value::Ref(inner)
-            | Value::InteriorRef(inner)
-            | Value::LocalRef { value: inner, .. } => inner.array_len(),
+            Value::Ref(inner) | Value::InteriorRef(inner) => inner.array_len(),
             _ => None,
         });
-        let (mut pointer, source, mut offset) = self.pointer_origin(value, source_ty, range)?;
+        let (pointer, source, mut offset) = self.pointer_origin(value, source_ty, range)?;
         let mut variant = 0;
         let mut metadata = None;
         for p in projection {
@@ -1257,7 +1247,7 @@ impl<'a> Evaluator<'a> {
                     at
                 }
                 ProjectionElem::Index(i) => {
-                    let i = index(locals, i) as u64;
+                    let i = index(locals, i, range)? as u64;
                     if sequence_len.is_none_or(|len| i >= len) {
                         return Err(error(range, "constant index is out of bounds".into()));
                     }
@@ -1324,9 +1314,6 @@ impl<'a> Evaluator<'a> {
         if pointer_pointee(target).is_some_and(|ty| self.sigs.is_unsized(ty)) && metadata.is_none()
         {
             return Err(unsupported_view(range));
-        }
-        if matches!(target.kind(), TyKind::RawPtr(..)) {
-            mark_raw_origin(&mut pointer);
         }
         Ok(Value::PointerOffset {
             pointer: Arc::new(pointer),
@@ -1470,7 +1457,16 @@ impl<'a> Evaluator<'a> {
                     "unaligned reference or pointer read in constant".into(),
                 ));
             }
-            let stored = self.pointer_value(base, *allocation, *allocation, range)?;
+            let stored = match base.as_ref() {
+                Value::FramePointer { origin, .. } => {
+                    self.frame_allocation(*origin, range)?.value.clone()
+                }
+                Value::Static(id) => self.static_value(*id, range)?,
+                Value::Ref(value) if matches!(value.as_ref(), Value::Memory { .. }) => {
+                    value.as_ref().clone()
+                }
+                _ => self.pointer_value(base, *allocation, *allocation, range)?,
+            };
             let result = self.memory_view(&stored, from, *offset, to, *len, range, 0)?;
             if matches!(pointer_pointee(target).map(Ty::kind), Some(TyKind::Str))
                 && str_value(&Value::Ref(Arc::new(result.clone()))).is_none()
@@ -1484,38 +1480,6 @@ impl<'a> Evaluator<'a> {
                 self.frame_allocation(*origin, range)?.value.clone()
             }
             Value::Ref(value) | Value::InteriorRef(value) => (**value).clone(),
-            Value::LocalRef {
-                value,
-                origin,
-                version,
-                raw,
-            } => {
-                if !self.live_borrows.contains(&origin.token) {
-                    return Err(error(
-                        range,
-                        "dangling reference to local constant storage".into(),
-                    ));
-                }
-                if *raw
-                    && origin.mutable
-                    && self
-                        .snapshot_versions
-                        .get(&origin.token)
-                        .copied()
-                        .unwrap_or(0)
-                        != *version
-                {
-                    return Err(error(
-                        range,
-                        "raw reads of changed local snapshots in constants are not supported yet"
-                            .into(),
-                    ));
-                }
-                if source == Ty::ERROR {
-                    return Ok((**value).clone());
-                }
-                (**value).clone()
-            }
             Value::Static(_) | Value::StaticPart { .. } => {
                 if let Value::StaticPart { id, path } = pointer
                     && let Some(target) = pointer_pointee(target)
@@ -1757,6 +1721,9 @@ impl<'a> Evaluator<'a> {
             .checked_add(viewed.size)
             .filter(|&end| end <= stored.size)
             .ok_or_else(|| error(range, "constant pointer read is out of bounds".into()))?;
+        if let Value::Memory { bytes, .. } = value {
+            return self.decode_bytes(bytes, offset, to, range, depth);
+        }
         if let Value::ByteFill { byte, .. } = *value {
             return self.decode_byte_fill(to, byte, range, depth);
         }
@@ -2294,7 +2261,6 @@ impl<'a> Evaluator<'a> {
                 mutable,
             };
             self.next_borrow += 1;
-            self.live_borrows.insert(origin.token);
             origin
         })
     }
@@ -2308,6 +2274,38 @@ impl<'a> Evaluator<'a> {
         generics: GenericArgs,
         range: TextRange,
     ) -> Result<Value, EvalError> {
+        if let Value::Memory { ty, .. } = value {
+            let ty = *ty;
+            let first_deref = projection
+                .iter()
+                .position(|p| *p == ProjectionElem::Deref)
+                .unwrap_or(projection.len());
+            let prefix = &projection[..first_deref];
+            let target_ty = self.projection_type(ty, prefix);
+            let mutable = flux_ty::Mutability::Not;
+            let source = Ty::raw_ptr(mutable, ty);
+            let target = Ty::raw_ptr(mutable, target_ty);
+            let address = self.projected_address(
+                Value::Ref(Arc::new(value.clone())),
+                source,
+                prefix,
+                locals,
+                target,
+                range,
+            )?;
+            let value = self.pointer_value(&address, target, target, range)?;
+            if first_deref == projection.len() {
+                return Ok(value);
+            }
+            return self.projected_value(
+                locals,
+                &value,
+                &projection[first_deref..],
+                target_ty,
+                &[],
+                range,
+            );
+        }
         let mut reader = |value: &Value, read, range| match read {
             ProjectionRead::Pointer(source, target) => match value {
                 Value::Uninit(ty) => self.expand_storage(*ty, range),
@@ -2351,7 +2349,7 @@ impl<'a> Evaluator<'a> {
         let target = *fields
             .get(field as usize)
             .ok_or_else(|| unsupported_view(range))?;
-        if matches!(value, Value::UnionBytes(_)) {
+        if matches!(value, Value::UnionBytes(_) | Value::Memory { .. }) {
             return self.memory_value(value, union, 0, target, range, 0);
         }
         let Value::Union {
@@ -2384,7 +2382,13 @@ impl<'a> Evaluator<'a> {
             .ok_or_else(|| unsupported_view(range))?;
         self.check_static_address(id, path, ty, range)?;
         let value = self.static_value(id, range)?;
-        Ok((project_static_value(self, base, value, path, range)?, ty))
+        let projected = if matches!(value, Value::Memory { .. }) {
+            let (offset, _) = self.static_path_layout(id, path, range)?;
+            self.memory_value(&value, base, offset, ty, range, 0)?
+        } else {
+            project_static_value(self, base, value, path, range)?
+        };
+        Ok((projected, ty))
     }
 
     /// Slice an existing constant reference while retaining static allocation
@@ -2443,7 +2447,7 @@ impl<'a> Evaluator<'a> {
         let offset = offset
             .checked_add(delta)
             .ok_or_else(|| unsupported_view(range))?;
-        if mutable && (start != end || matches!(pointer, Value::LocalRef { .. })) {
+        if mutable && (start != end) {
             let bytes = ((end - start) as u64)
                 .checked_mul(size)
                 .ok_or_else(|| unsupported_view(range))?;
@@ -2537,9 +2541,7 @@ impl<'a> Evaluator<'a> {
             if offset.checked_add(bytes).is_none_or(|end| end > size) {
                 return Err(error(range, "constant raw slice is out of bounds".into()));
             }
-            if mutable
-                && (len != 0 || matches!(pointer, Value::LocalRef { .. }))
-                && Self::frame_write_origin(&pointer, offset, bytes).is_none()
+            if mutable && (len != 0) && Self::frame_write_origin(&pointer, offset, bytes).is_none()
             {
                 return Err(error(
                     range,
@@ -2569,9 +2571,7 @@ impl<'a> Evaluator<'a> {
             Some(TyKind::Array(element, count)) => (element, count.as_usize()),
             Some(TyKind::Slice(element)) => {
                 let count = match &value {
-                    Value::Ref(inner)
-                    | Value::InteriorRef(inner)
-                    | Value::LocalRef { value: inner, .. } => inner.array_len(),
+                    Value::Ref(inner) | Value::InteriorRef(inner) => inner.array_len(),
                     _ => None,
                 };
                 (element, count)
@@ -2637,8 +2637,14 @@ impl<'a> Evaluator<'a> {
                 "constant accesses mutable global memory".to_owned(),
             ));
         }
+        if let Some(value) = self.static_memory.get(&id) {
+            return Ok(value.clone());
+        }
         let outermost = self.in_progress.len() == 1;
-        self.eval_const(id).map_err(|e| used(e, range, outermost))
+        let value = self.eval_const(id).map_err(|e| used(e, range, outermost))?;
+        let value = self.byte_storage(value, self.sigs.consts[id], range)?;
+        self.static_memory.insert(id, value.clone());
+        Ok(value)
     }
 
     /// Why writing to a static at compile time fails, as rustc says.
@@ -2955,9 +2961,7 @@ impl<'a> Evaluator<'a> {
         self.inline_constants.pop();
         let mut borrows = self.local_borrows.pop().unwrap();
         for origin in borrows.drain(..).flatten() {
-            self.live_borrows.remove(&origin.token);
             self.frame_memory.remove(&origin.token);
-            self.snapshot_versions.remove(&origin.token);
         }
         self.borrow_frames.push(borrows);
         // No evaluated values survive in scratch storage: in particular, a
@@ -2995,9 +2999,7 @@ impl<'a> Evaluator<'a> {
                         .and_then(|frame| frame.get_mut(local.index()))
                         .and_then(Option::take)
                 {
-                    self.live_borrows.remove(&origin.token);
                     self.frame_memory.remove(&origin.token);
-                    self.snapshot_versions.remove(&origin.token);
                     self.frame_slots
                         .last_mut()
                         .unwrap()
@@ -3040,6 +3042,7 @@ impl<'a> Evaluator<'a> {
                         | Value::Variant { .. }
                         | Value::Union { .. }
                         | Value::UnionBytes(_)
+                        | Value::Memory { .. }
                         | Value::Static(_)
                         | Value::StaticPart { .. }
                         | Value::RawAddr(_)
@@ -3047,8 +3050,7 @@ impl<'a> Evaluator<'a> {
                         | Value::InteriorRef(_)
                         | Value::PointerOffset { .. }
                         | Value::PointerView { .. }
-                        | Value::FramePointer { .. }
-                        | Value::LocalRef { .. } => {
+                        | Value::FramePointer { .. } => {
                             unreachable!("switches on scalars")
                         }
                     };
@@ -3926,8 +3928,12 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Option<String>, EvalError> {
         for _ in 0..=DEPTH_LIMIT {
             value = match value {
-                Value::LocalRef { .. } => {
-                    self.pointer_value(&value, Ty::ERROR, Ty::ERROR, range)?
+                Value::PointerOffset { target, .. } => {
+                    self.pointer_value(&value, target, target, range)?
+                }
+                Value::FramePointer { ty, .. } => {
+                    let pointer = Ty::raw_ptr(flux_ty::Mutability::Not, ty);
+                    self.pointer_value(&value, pointer, pointer, range)?
                 }
                 Value::PointerView {
                     pointer,
@@ -4097,15 +4103,19 @@ impl<'a> Evaluator<'a> {
                     self.promoted_layouts(field, range)?;
                 }
             }
+            Value::Memory { bytes, .. } => {
+                for (_, _, value) in bytes.pointers() {
+                    self.promoted_layouts(value, range)?;
+                }
+            }
             Value::Aggregate(fields) => {
                 for field in fields.iter() {
                     self.promoted_layouts(field, range)?;
                 }
             }
-            Value::Ref(value)
-            | Value::Union { value, .. }
-            | Value::InteriorRef(value)
-            | Value::LocalRef { value, .. } => self.promoted_layouts(value, range)?,
+            Value::Ref(value) | Value::Union { value, .. } | Value::InteriorRef(value) => {
+                self.promoted_layouts(value, range)?
+            }
             Value::PointerView { pointer, .. }
             | Value::PointerOffset { pointer, .. }
             | Value::DynPointer { pointer, .. } => self.promoted_layouts(pointer, range)?,
@@ -4251,7 +4261,7 @@ impl<'a> Evaluator<'a> {
                         });
                     }
                     match pointer {
-                        Some(pointer @ (Value::LocalRef { .. } | Value::FramePointer { .. })) => {
+                        Some(pointer @ Value::FramePointer { .. }) => {
                             // A slice's length belongs to its pointer metadata,
                             // not to the mutable elements. The allocation shape
                             // is fixed for this borrow; checking its frame token
@@ -4320,7 +4330,7 @@ impl<'a> Evaluator<'a> {
                 || !place.projection.contains(&ProjectionElem::Deref)
                     && matches!(
                         body.locals[place.local].kind,
-                        crate::LocalKind::User { mutable: true, .. }
+                        crate::LocalKind::User { .. } | crate::LocalKind::Param
                     )
                 || *raw
                     && matches!(
@@ -4335,7 +4345,9 @@ impl<'a> Evaluator<'a> {
                 || locals
                     .get(place.local.index())
                     .and_then(Option::as_ref)
-                    .is_some_and(Self::is_frame_pointer)
+                    .is_some_and(|value| {
+                        Self::is_frame_pointer(value) || matches!(value, Value::Memory { .. })
+                    })
                 || self
                     .local_borrows
                     .last()
@@ -4369,7 +4381,7 @@ impl<'a> Evaluator<'a> {
                         let mut pointer_place = place.clone();
                         pointer_place.projection = place.projection[..deref].to_vec().into();
                         let source = body.place_ty(&pointer_place, self.sigs).subst(generics);
-                        let mut pointer = self.operand(
+                        let pointer = self.operand(
                             body,
                             locals,
                             generics,
@@ -4377,9 +4389,7 @@ impl<'a> Evaluator<'a> {
                             range,
                         )?;
                         if projection.is_empty() {
-                            if *raw {
-                                mark_raw_origin(&mut pointer);
-                            } else {
+                            if !*raw {
                                 match &pointer {
                                     Value::PointerView {
                                         pointer,
@@ -4411,7 +4421,6 @@ impl<'a> Evaluator<'a> {
                             value @ (Value::Ref(_)
                             | Value::InteriorRef(_)
                             | Value::FramePointer { .. }
-                            | Value::LocalRef { .. }
                             | Value::PointerView { .. }
                             | Value::PointerOffset { .. }),
                         ) = pointer
@@ -4501,7 +4510,7 @@ impl<'a> Evaluator<'a> {
                                 ProjectionElem::Field(i) => StaticProjection::Field(i),
                                 ProjectionElem::Downcast(i) => StaticProjection::Downcast(i),
                                 ProjectionElem::Index(local) => {
-                                    StaticProjection::Index(index(locals, local) as u64)
+                                    StaticProjection::Index(index(locals, local, range)? as u64)
                                 }
                                 ProjectionElem::ConstantIndex {
                                     offset, from_end, ..
@@ -4587,12 +4596,7 @@ impl<'a> Evaluator<'a> {
                             self.expand_byte_fill(*ty, *byte, range)
                         }
                         ProjectionRead::Pointer(source, target)
-                            if matches!(
-                                value,
-                                Value::LocalRef { .. }
-                                    | Value::Static(_)
-                                    | Value::StaticPart { .. }
-                            ) =>
+                            if matches!(value, Value::Static(_) | Value::StaticPart { .. }) =>
                         {
                             self.pointer_value(value, source, target, range)
                         }
@@ -4615,48 +4619,35 @@ impl<'a> Evaluator<'a> {
                         &mut reader,
                     )?
                 };
-                if !place.projection.contains(&ProjectionElem::Deref) {
-                    let mutable = match body.locals[place.local].kind {
-                        crate::LocalKind::User { mutable, .. } => Some(mutable),
-                        crate::LocalKind::Param => Some(false),
-                        kind if kind.is_temp() => {
-                            let flags = self.temporary_flags(body)[place.local.index()];
-                            let ty = body.place_ty(place, self.sigs).subst(generics);
-                            let promoted = flags & 2 != 0
-                                || (flags & 1 != 0
-                                    && !self.inline_interior(&value, ty)
-                                    && !flux_solve::traits::needs_drop(
-                                        self.items,
-                                        self.sigs,
-                                        &[],
-                                        ty,
-                                    ));
-                            (!promoted).then_some(flags & 4 != 0)
-                        }
-                        _ => None,
-                    };
-                    if let Some(mutable) = mutable {
-                        origin.local = Some(self.local_origin(place.local, mutable));
-                    }
-                }
                 let ty = body.place_ty(place, self.sigs).subst(generics);
-                // The structural evaluator cannot reinterpret this storage as
-                // bytes. Keep the new primitive out of borrowed constant memory
-                // until those reads can validate the source and target layouts.
+                // Keep temporary UnsafeCell borrows within the supported constant rules.
                 if self.inline_lang(&value, ty, &["unsafe_cell"]) {
                     return Err(error(
                         range,
                         "borrowing UnsafeCell in constants is not supported yet".into(),
                     ));
                 }
-                Ok(if let Some(origin) = origin.local {
-                    Value::LocalRef {
-                        value: Arc::new(value),
-                        origin,
-                        version: *self.snapshot_versions.entry(origin.token).or_default(),
-                        raw: *raw,
+                if !place.projection.contains(&ProjectionElem::Deref)
+                    && body.locals[place.local].kind.is_temp()
+                {
+                    let flags = self.temporary_flags(body)[place.local.index()];
+                    let promoted = flags & 2 != 0
+                        || (flags & 1 != 0
+                            && !self.inline_interior(&value, ty)
+                            && !flux_solve::traits::needs_drop(self.items, self.sigs, &[], ty));
+                    if !promoted {
+                        return self.frame_address(
+                            body,
+                            locals,
+                            generics,
+                            place,
+                            *raw,
+                            *mutability,
+                            range,
+                        );
                     }
-                } else if origin.interior || self.inline_interior(&value, ty) {
+                }
+                Ok(if origin.interior || self.inline_interior(&value, ty) {
                     Value::InteriorRef(Arc::new(value))
                 } else {
                     Value::Ref(Arc::new(value))
@@ -4735,7 +4726,6 @@ impl<'a> Evaluator<'a> {
                         | Value::Static(_)
                         | Value::StaticPart { .. }
                         | Value::FramePointer { .. }
-                        | Value::LocalRef { .. }
                         | Value::InteriorRef(_)
                         | Value::PointerView { .. }
                         | Value::PointerOffset { .. } => {
@@ -4892,8 +4882,7 @@ impl<'a> Evaluator<'a> {
                         | Value::StaticPart { .. }
                         | Value::PointerOffset { .. }
                         | Value::PointerView { .. }
-                        | Value::FramePointer { .. }
-                        | Value::LocalRef { .. } => Ok(pointer_view(
+                        | Value::FramePointer { .. } => Ok(pointer_view(
                             value,
                             flux_solve::traits::normalize(
                                 self.items,
@@ -4924,8 +4913,7 @@ impl<'a> Evaluator<'a> {
                 | Value::RawAddr(_)
                 | Value::PointerOffset { .. }
                 | Value::PointerView { .. }
-                | Value::FramePointer { .. }
-                | Value::LocalRef { .. } = value
+                | Value::FramePointer { .. } = value
                 {
                     return Err(error(
                         range,
@@ -4949,6 +4937,7 @@ impl<'a> Evaluator<'a> {
                     | Value::Variant { .. }
                     | Value::Union { .. }
                     | Value::UnionBytes(_)
+                    | Value::Memory { .. }
                     | Value::Static(_)
                     | Value::StaticPart { .. }
                     | Value::RawAddr(_)
@@ -4956,8 +4945,7 @@ impl<'a> Evaluator<'a> {
                     | Value::InteriorRef(_)
                     | Value::PointerOffset { .. }
                     | Value::PointerView { .. }
-                    | Value::FramePointer { .. }
-                    | Value::LocalRef { .. } => {
+                    | Value::FramePointer { .. } => {
                         return Err(error(
                             range,
                             "this constant value cannot be cast to a scalar".into(),
@@ -5044,22 +5032,9 @@ fn pointer_pointee(ty: Ty) -> Option<Ty> {
     }
 }
 
-fn mark_raw_origin(value: &mut Value) {
-    match value {
-        Value::LocalRef { raw, .. } => *raw = true,
-        Value::PointerOffset { pointer, .. } | Value::PointerView { pointer, .. } => {
-            mark_raw_origin(Arc::make_mut(pointer))
-        }
-        _ => {}
-    }
-}
-
-fn pointer_view(mut value: Value, source: Ty, target: Ty) -> Value {
+fn pointer_view(value: Value, source: Ty, target: Ty) -> Value {
     if matches!(value, Value::RawAddr(_)) {
         return value;
-    }
-    if matches!(target.kind(), TyKind::RawPtr(..)) {
-        mark_raw_origin(&mut value);
     }
     let (pointer, source) = match value {
         Value::PointerView {
@@ -5111,10 +5086,15 @@ fn at_call(e: EvalError, range: TextRange) -> EvalError {
 }
 
 /// The value of the index in `local`, checked against the length before.
-fn index(locals: &[Option<Value>], local: crate::Local) -> usize {
-    match locals[local.index()] {
-        Some(Value::Int { bits, .. }) => bits as usize,
-        _ => unreachable!("indices are integers"),
+fn index(
+    locals: &[Option<Value>],
+    local: crate::Local,
+    range: TextRange,
+) -> Result<usize, EvalError> {
+    match &locals[local.index()] {
+        Some(Value::Int { bits, .. }) => Ok(*bits as usize),
+        Some(Value::Memory { bytes, .. }) => Ok(bytes.read_bits(0, 8, range)? as usize),
+        _ => Err(error(range, "use of an uninitialized value".into())),
     }
 }
 
@@ -5137,7 +5117,6 @@ pub struct LocalOrigin {
 #[derive(Default)]
 struct BorrowOrigin {
     interior: bool,
-    local: Option<LocalOrigin>,
 }
 
 #[cfg(test)]
@@ -5211,7 +5190,10 @@ fn project_with_reader(
                 Value::Aggregate(fields) | Value::Variant { fields, .. },
             ) => &fields[*i as usize],
             (ProjectionElem::Field(i), Value::Union { field, value }) if i == field => value,
-            (ProjectionElem::Field(field), Value::Union { .. } | Value::UnionBytes(_)) => {
+            (
+                ProjectionElem::Field(field),
+                Value::Union { .. } | Value::UnionBytes(_) | Value::Memory { .. },
+            ) => {
                 let field = reader(
                     value,
                     ProjectionRead::UnionField {
@@ -5230,7 +5212,7 @@ fn project_with_reader(
                 );
             }
             (ProjectionElem::Index(local), Value::Aggregate(elements)) => {
-                &elements[index(locals, *local)]
+                &elements[index(locals, *local, range)?]
             }
             (
                 &ProjectionElem::ConstantIndex {
@@ -5298,34 +5280,12 @@ fn project_with_reader(
                 );
             }
             (ProjectionElem::Deref, Value::InteriorRef(pointee)) => {
-                *origin = BorrowOrigin {
-                    interior: true,
-                    local: None,
-                };
+                *origin = BorrowOrigin { interior: true };
                 pointee
             }
             (ProjectionElem::Deref, Value::Ref(pointee)) => {
                 *origin = BorrowOrigin::default();
                 pointee
-            }
-            (ProjectionElem::Deref, reference @ Value::LocalRef { origin: local, .. }) => {
-                *origin = BorrowOrigin {
-                    interior: false,
-                    local: Some(*local),
-                };
-                let viewed = reader(
-                    reference,
-                    ProjectionRead::Pointer(Ty::ERROR, Ty::ERROR),
-                    range,
-                )?;
-                return project_with_reader(
-                    locals,
-                    &viewed,
-                    &projection[k + 1..],
-                    range,
-                    origin,
-                    reader,
-                );
             }
             // A reference to a named constant stored in another
             // constant's value (`&[&ROUND]`): its value is read.
@@ -5366,10 +5326,6 @@ fn project_with_reader(
             ) => {
                 *origin = BorrowOrigin {
                     interior: matches!(**pointer, Value::InteriorRef(_)),
-                    local: match **pointer {
-                        Value::LocalRef { origin, .. } => Some(origin),
-                        _ => None,
-                    },
                 };
                 let viewed = reader(pointer, ProjectionRead::Pointer(*source, *target), range)?;
                 return project_with_reader(
@@ -5415,7 +5371,7 @@ fn write(
     };
     for (elem, i) in place.projection.iter().zip(indices.iter_mut()) {
         if let ProjectionElem::Index(local) = elem {
-            *i = index(locals, *local);
+            *i = index(locals, *local, range)?;
         }
     }
     if place
@@ -5441,7 +5397,10 @@ fn write(
                 ProjectionElem::Field(i),
                 Value::Aggregate(fields) | Value::Variant { fields, .. },
             ) => &mut Arc::make_mut(fields)[*i as usize],
-            (ProjectionElem::Field(_), Value::Union { .. } | Value::UnionBytes(_)) => {
+            (
+                ProjectionElem::Field(_),
+                Value::Union { .. } | Value::UnionBytes(_) | Value::Memory { .. },
+            ) => {
                 return Err(error(
                     range,
                     "writing union fields in constants is not supported yet".into(),
@@ -5641,7 +5600,8 @@ pub fn show(value: &Value) -> String {
         Value::Aggregate(_)
         | Value::Variant { .. }
         | Value::Union { .. }
-        | Value::UnionBytes(_) => "{aggregate}".to_owned(),
+        | Value::UnionBytes(_)
+        | Value::Memory { .. } => "{aggregate}".to_owned(),
         Value::Static(_) | Value::StaticPart { .. } => "{static}".to_owned(),
         Value::RawAddr(address) => format!("0x{address:x}"),
         Value::PointerOffset {
@@ -5650,7 +5610,6 @@ pub fn show(value: &Value) -> String {
             ..
         } => format!("{}+{offset}", show(pointer)),
         Value::PointerView { ref pointer, .. } => show(pointer),
-        Value::LocalRef { ref value, .. } => format!("&{}", show(value)),
         Value::Ref(ref pointee) | Value::InteriorRef(ref pointee) => format!("&{}", show(pointee)),
     }
 }

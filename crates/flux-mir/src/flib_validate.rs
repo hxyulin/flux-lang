@@ -1000,7 +1000,14 @@ fn value_at(
             ty_at(*target, items, sigs, 0, &mut memo.types)?;
             value_at(pointer, items, sigs, depth + 1, memo)?;
         }
-        Value::FramePointer { .. } | Value::LocalRef { .. } => return Err(invalid()),
+        Value::Memory { ty, bytes } => {
+            ty_at(*ty, items, sigs, 0, &mut memo.types)?;
+            for (_, ty, value) in bytes.pointers() {
+                ty_at(ty, items, sigs, 0, &mut memo.types)?;
+                value_at(value, items, sigs, depth + 1, memo)?;
+            }
+        }
+        Value::FramePointer { .. } => return Err(invalid()),
         _ => {}
     }
     memo.values.insert(key);
@@ -1083,6 +1090,38 @@ fn value_for_storage(
             let layout = crate::layout::Layouts::new(items, sigs, &discriminants).of(expected);
             if !layout.exact || layout.size != bytes.len() as u64 {
                 return Err(invalid());
+            }
+        }
+        (Value::Memory { ty, bytes }, _)
+            if storage
+                || matches!(expected.kind(),
+            TyKind::Adt(adt, _) if sigs.unions.contains(&adt.strukt))
+                || expected.sequence_elem().is_some_and(|elem| matches!(elem.kind(),
+                    TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "maybe_uninit"))) =>
+        {
+            let discriminants = crate::Discriminants::new();
+            let layouts = crate::layout::Layouts::new(items, sigs, &discriminants);
+            let layout = layouts.of(expected);
+            if *ty != expected || !layout.exact || layout.size != bytes.data().len() as u64 {
+                return Err(invalid());
+            }
+            for pointer in bytes.relocations.values() {
+                let layout = layouts.of(pointer.ty);
+                if !(pointer.ty.is_pointer() || matches!(pointer.ty.kind(), TyKind::FnPtr(_)))
+                    || !layout.exact
+                    || layout.size != pointer.size
+                {
+                    return Err(invalid());
+                }
+                value_for_storage(
+                    &pointer.value,
+                    pointer.ty,
+                    items,
+                    sigs,
+                    depth + 1,
+                    memo,
+                    false,
+                )?;
             }
         }
         (Value::Aggregate(values), TyKind::Array(element, len)) => {

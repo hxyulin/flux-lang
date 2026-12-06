@@ -30,10 +30,13 @@ impl Evaluator<'_> {
         source_ty: Ty,
         range: TextRange,
     ) -> Result<Value, EvalError> {
-        if let Value::FramePointer { origin, .. } = source {
-            return Ok(self.frame_allocation(*origin, range)?.value.clone());
+        match source {
+            Value::FramePointer { origin, .. } => {
+                Ok(self.frame_allocation(*origin, range)?.value.clone())
+            }
+            Value::Static(id) => self.static_value(*id, range),
+            _ => self.pointer_value(source, source_ty, source_ty, range),
         }
-        self.pointer_value(source, source_ty, source_ty, range)
     }
 
     pub(super) fn fill_storage(
@@ -115,9 +118,6 @@ impl Evaluator<'_> {
             Ok(())
         })();
         self.frame_memory.insert(origin.token, allocation);
-        if let Some(version) = self.snapshot_versions.get_mut(&origin.token) {
-            *version += 1;
-        }
         result
     }
 
@@ -190,21 +190,8 @@ impl Evaluator<'_> {
                     "constant copies require mutable local storage".into(),
                 )
             })?;
-        let allocation = self.frame_allocation(origin, range)?;
-        // Shared snapshots of projected locals retain the root token but not
-        // their root-relative offset. Do not infer nonoverlap from that view's
-        // offset until the evaluator has an allocation-relative address.
         if operation == flux_hir::Intrinsic::CopyNonoverlapping
-            && matches!(&source, Value::LocalRef { origin: other, .. } if other.token == origin.token)
-            && pointer_pointee(source_ty) != Some(allocation.ty)
-        {
-            return Err(error(
-                range,
-                "nonoverlap of projected local snapshots in constants is not supported yet".into(),
-            ));
-        }
-        if operation == flux_hir::Intrinsic::CopyNonoverlapping
-            && matches!(&source, Value::FramePointer { origin: other, .. } | Value::LocalRef { origin: other, .. } if other.token == origin.token)
+            && matches!(&source, Value::FramePointer { origin: other, .. } if other.token == origin.token)
             && source_offset < destination_offset + bytes
             && destination_offset < source_offset + bytes
         {
@@ -216,6 +203,30 @@ impl Evaluator<'_> {
         let stored_ty = self.allocation_type(&source, source_ty, range)?;
         // Snapshot before the first write: copy permits overlap in either direction.
         let stored = self.copy_source_storage(&source, source_ty, range)?;
+        if matches!(
+            self.frame_allocation(origin, range)?.value,
+            Value::Memory { .. }
+        ) && self.view_layout(stored_ty, range)?.size <= MAX_ELEMENTS
+        {
+            let incoming = self.copy_bytes(&stored, stored_ty, source_offset, bytes, range)?;
+            let Value::Memory { ty, .. } = &incoming else {
+                unreachable!("raw copy is backed by bytes")
+            };
+            let mut allocation = self
+                .frame_memory
+                .remove(&origin.token)
+                .expect("validated destination allocation");
+            let result = self.overwrite_bytes(
+                &mut allocation.value,
+                allocation.ty,
+                destination_offset,
+                &incoming,
+                *ty,
+                range,
+            );
+            self.frame_memory.insert(origin.token, allocation);
+            return result;
+        }
         self.charge_view(count, range)?;
         let mut values = Vec::with_capacity(count as usize);
         for i in 0..count {
@@ -247,9 +258,6 @@ impl Evaluator<'_> {
             Ok(())
         })();
         self.frame_memory.insert(origin.token, allocation);
-        if let Some(version) = self.snapshot_versions.get_mut(&origin.token) {
-            *version += 1;
-        }
         result
     }
 

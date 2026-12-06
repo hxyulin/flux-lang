@@ -62,6 +62,14 @@ fn storage_and_initialized_payloads() {
 fn uninitialized_reads_are_rejected() {
     for (name, source) in [
         (
+            "escaped_pointer_fragment",
+            r#"use core::mem::MaybeUninit as M; static S:u8=7; const X:M<u8>={let p=&S;let mut dst=M::<u8>::uninit();unsafe{core::ptr::copy_nonoverlapping((&raw const p).cast::<M<u8>>(),&raw mut dst,1)};dst};fn main(){}"#,
+        ),
+        (
+            "partially_initialized_integer",
+            r#"use core::mem::MaybeUninit as M;const X:u16={let mut x=M::<u16>::uninit();unsafe{x.as_mut_ptr().cast::<u8>().write(1);x.assume_init()}};fn main(){}"#,
+        ),
+        (
             "integer",
             "const X:u32=unsafe{core::mem::MaybeUninit::<u32>::uninit().assume_init()};fn main(){}",
         ),
@@ -84,6 +92,11 @@ fn uninitialized_reads_are_rejected() {
 
 #[test]
 fn partial_initialization_and_live_storage() {
+    compare(
+        "byte_storage",
+        include_str!("../../../tests/run/const_byte_storage.rs"),
+        true,
+    );
     compare(
         "write_method",
         r###"use core::mem::MaybeUninit as M;const X:u32={let mut x=M::uninit();x.write(42);unsafe{x.assume_init()}};fn main(){println!("{}",X);}"###,

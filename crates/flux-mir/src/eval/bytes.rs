@@ -1,6 +1,7 @@
 //! The target byte representation used by constant reinterpretation.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use smallvec::{SmallVec, smallvec};
 
@@ -11,19 +12,190 @@ use super::{
 use crate::layout::{Shape, TagEncoding};
 
 /// CTFE can copy a pointer's representation without knowing its machine address.
-struct Relocation {
-    value: Value,
-    ty: Ty,
-    size: u64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Relocation {
+    pub(crate) value: Arc<Value>,
+    pub(crate) ty: Ty,
+    pub(crate) size: u64,
+    pub(crate) part_start: u64,
+    pub(crate) part_len: u64,
 }
 
-struct Bytes {
-    data: SmallVec<[u8; 16]>,
-    initialized: SmallVec<[bool; 16]>,
-    relocations: BTreeMap<u64, Relocation>,
+impl Relocation {
+    fn same_pointer(&self, other: &Self) -> bool {
+        fn same_value(left: &Value, right: &Value) -> bool {
+            match (left, right) {
+                (Value::Ref(left), Value::Ref(right))
+                | (Value::InteriorRef(left), Value::InteriorRef(right)) => Arc::ptr_eq(left, right),
+                (
+                    Value::PointerView {
+                        pointer: left,
+                        source: ls,
+                        target: lt,
+                    },
+                    Value::PointerView {
+                        pointer: right,
+                        source: rs,
+                        target: rt,
+                    },
+                ) => ls == rs && lt == rt && same_value(left, right),
+                (
+                    Value::PointerOffset {
+                        pointer: left,
+                        source: ls,
+                        offset: lo,
+                        target: lt,
+                        len: ll,
+                    },
+                    Value::PointerOffset {
+                        pointer: right,
+                        source: rs,
+                        offset: ro,
+                        target: rt,
+                        len: rl,
+                    },
+                ) => ls == rs && lo == ro && lt == rt && ll == rl && same_value(left, right),
+                (
+                    Value::Static(_)
+                    | Value::StaticPart { .. }
+                    | Value::FramePointer { .. }
+                    | Value::Function(_)
+                    | Value::RawAddr(_),
+                    _,
+                ) => left == right,
+                _ => false,
+            }
+        }
+        self.ty == other.ty
+            && self.size == other.size
+            && (Arc::ptr_eq(&self.value, &other.value) || same_value(&self.value, &other.value))
+    }
+}
+
+/// Bytes and provenance for an allocation of constant storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bytes {
+    pub(crate) data: SmallVec<[u8; 16]>,
+    pub(crate) initialized: SmallVec<[bool; 16]>,
+    pub(crate) relocations: BTreeMap<u64, Relocation>,
 }
 
 impl Bytes {
+    /// The byte storage, with zeroes in unwritten bytes.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Pointer relocations in allocation order.
+    pub fn pointers(&self) -> impl Iterator<Item = (u64, Ty, &Value)> {
+        self.relocations
+            .iter()
+            .map(|(&offset, pointer)| (offset, pointer.ty, pointer.value.as_ref()))
+    }
+
+    pub(crate) fn has_partial_pointers(&self) -> bool {
+        self.relocations
+            .values()
+            .any(|pointer| pointer.part_len != pointer.size)
+    }
+
+    fn copy_from(&mut self, offset: u64, source: &Self) {
+        let start = offset as usize;
+        let end = start + source.data.len();
+        self.data[start..end].copy_from_slice(&source.data);
+        self.initialized[start..end].copy_from_slice(&source.initialized);
+        for (&at, pointer) in &source.relocations {
+            self.insert_relocation(offset + at, pointer.clone());
+        }
+    }
+
+    fn insert_relocation(&mut self, mut at: u64, mut pointer: Relocation) {
+        let contiguous = |left: &Relocation, right: &Relocation| {
+            left.part_start + left.part_len == right.part_start && left.same_pointer(right)
+        };
+        if pointer.part_start != 0
+            && let Some((&before, previous)) = self.relocations.range(..at).next_back()
+            && before + previous.part_len == at
+            && contiguous(previous, &pointer)
+        {
+            at = before;
+            pointer.part_start = previous.part_start;
+            pointer.part_len += previous.part_len;
+            self.relocations.remove(&before);
+        }
+        let end = at + pointer.part_len;
+        if pointer.part_start + pointer.part_len < pointer.size
+            && let Some(next) = self.relocations.get(&end)
+            && contiguous(&pointer, next)
+        {
+            pointer.part_len += next.part_len;
+            self.relocations.remove(&end);
+        }
+        self.relocations.insert(at, pointer);
+    }
+
+    fn first_overlap(&self, offset: u64) -> u64 {
+        self.relocations
+            .range(..offset)
+            .next_back()
+            .filter(|&(start, p)| *start + p.part_len > offset)
+            .map_or(offset, |(&start, _)| start)
+    }
+
+    fn slice(&self, offset: u64, size: u64) -> Self {
+        let end = offset + size;
+        let at = offset as usize..end as usize;
+        let mut storage = Self::new(size);
+        storage.data.copy_from_slice(&self.data[at.clone()]);
+        storage.initialized.copy_from_slice(&self.initialized[at]);
+        if size != 0 {
+            for (&start, pointer) in self.relocations.range(self.first_overlap(offset)..end) {
+                let left = start.max(offset);
+                let right = (start + pointer.part_len).min(end);
+                let mut fragment = pointer.clone();
+                fragment.part_start += left - start;
+                fragment.part_len = right - left;
+                storage.relocations.insert(left - offset, fragment);
+            }
+        }
+        storage
+    }
+
+    fn clear(&mut self, offset: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let end = offset + size;
+        let overlapping: SmallVec<[_; 2]> = self
+            .relocations
+            .range(self.first_overlap(offset)..end)
+            .map(|(&at, _)| at)
+            .collect();
+        for at in overlapping {
+            let mut pointer = self
+                .relocations
+                .remove(&at)
+                .expect("overlapping relocation exists");
+            let pointer_end = at + pointer.part_len;
+            if at < offset {
+                self.relocations.insert(
+                    at,
+                    Relocation {
+                        part_len: offset - at,
+                        ..pointer.clone()
+                    },
+                );
+            }
+            if pointer_end > end {
+                pointer.part_start += end - at;
+                pointer.part_len = pointer_end - end;
+                self.relocations.insert(end, pointer);
+            }
+        }
+        self.data[offset as usize..end as usize].fill(0);
+        self.initialized[offset as usize..end as usize].fill(false);
+    }
+
     fn new(size: u64) -> Self {
         Self {
             data: smallvec![0; size as usize],
@@ -49,11 +221,16 @@ impl Bytes {
         self.relocations
             .range(..offset + size)
             .next_back()
-            .filter(|&(start, pointer)| *start + pointer.size > offset)
+            .filter(|&(start, pointer)| *start + pointer.part_len > offset)
             .map(|(_, pointer)| pointer)
     }
 
-    fn read_bits(&self, offset: u64, size: u64, range: TextRange) -> Result<u128, EvalError> {
+    pub(super) fn read_bits(
+        &self,
+        offset: u64,
+        size: u64,
+        range: TextRange,
+    ) -> Result<u128, EvalError> {
         if self.relocation_overlapping(offset, size).is_some() {
             return Err(error(range, "unable to turn pointer into integer".into()));
         }
@@ -109,29 +286,85 @@ impl Evaluator<'_> {
         self.decode_bytes(&bytes, offset, to, range, 0)
     }
 
-    pub(super) fn overwrite_scalar_bytes(
+    /// Lower addressable storage when its layout is known.
+    pub(super) fn byte_storage(
         &mut self,
-        stored: &Value,
+        value: Value,
+        ty: Ty,
+        range: TextRange,
+    ) -> Result<Value, EvalError> {
+        if matches!(value, Value::Memory { .. }) {
+            return Ok(value);
+        }
+        let ty = flux_solve::traits::normalize(self.items, self.sigs, &[], ty);
+        let layout = self.view_layout(ty, range)?;
+        if !layout.exact || layout.size > MAX_ELEMENTS || self.sigs.is_unsized(ty) {
+            return Ok(value);
+        }
+        let mut bytes = Bytes::new(layout.size);
+        self.encode_bytes(&mut bytes, 0, ty, &value, range, 0)?;
+        Ok(Value::Memory {
+            ty,
+            bytes: Arc::new(bytes),
+        })
+    }
+
+    pub(super) fn overwrite_bytes(
+        &mut self,
+        stored: &mut Value,
         ty: Ty,
         offset: u64,
         value: &Value,
         target: Ty,
         range: TextRange,
-    ) -> Result<Value, EvalError> {
+    ) -> Result<(), EvalError> {
         let layout = self.view_layout(ty, range)?;
         let written = self.view_layout(target, range)?;
         if !layout.exact
             || !written.exact
+            || layout.size > MAX_ELEMENTS
             || offset
                 .checked_add(written.size)
                 .is_none_or(|end| end > layout.size)
         {
             return Err(unsupported_view(range));
         }
-        let mut bytes = Bytes::new(layout.size);
-        self.encode_bytes(&mut bytes, 0, ty, stored, range, 0)?;
-        self.encode_bytes(&mut bytes, offset, target, value, range, 0)?;
-        self.decode_bytes(&bytes, 0, ty, range, 0)
+        let mut incoming = Bytes::new(written.size);
+        self.encode_bytes(&mut incoming, 0, target, value, range, 0)?;
+        if let Value::Memory { bytes, .. } = stored {
+            let bytes = Arc::make_mut(bytes);
+            bytes.clear(offset, written.size);
+            bytes.copy_from(offset, &incoming);
+        } else {
+            let mut bytes = Bytes::new(layout.size);
+            self.encode_bytes(&mut bytes, 0, ty, stored, range, 0)?;
+            bytes.clear(offset, written.size);
+            bytes.copy_from(offset, &incoming);
+            *stored = Value::Memory {
+                ty,
+                bytes: Arc::new(bytes),
+            };
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_bytes(
+        &mut self,
+        source: &Value,
+        source_ty: Ty,
+        source_offset: u64,
+        size: u64,
+        range: TextRange,
+    ) -> Result<Value, EvalError> {
+        let storage = self.byte_storage(source.clone(), source_ty, range)?;
+        let Value::Memory { bytes, .. } = &storage else {
+            return Err(unsupported_view(range));
+        };
+        let ty = Ty::array(Ty::int(flux_ty::IntTy::U8), size);
+        Ok(Value::Memory {
+            ty,
+            bytes: Arc::new(bytes.slice(source_offset, size)),
+        })
     }
 
     fn encode_bytes(
@@ -157,6 +390,12 @@ impl Evaluator<'_> {
         }
         match value {
             Value::Uninit(_) => {}
+            Value::Memory { bytes: source, .. } => {
+                if source.data.len() as u64 != layout.size {
+                    return Err(unsupported_view(range));
+                }
+                bytes.copy_from(offset, source);
+            }
             Value::ByteFill { byte, .. } => {
                 let at = offset as usize..(offset + layout.size) as usize;
                 bytes.data[at.clone()].fill(*byte);
@@ -204,9 +443,11 @@ impl Evaluator<'_> {
                 bytes.relocations.insert(
                     offset,
                     Relocation {
-                        value: value.clone(),
+                        value: Arc::new(value.clone()),
                         ty,
                         size: layout.size,
+                        part_start: 0,
+                        part_len: layout.size,
                     },
                 );
             }
@@ -256,7 +497,7 @@ impl Evaluator<'_> {
         Ok(())
     }
 
-    fn decode_bytes(
+    pub(super) fn decode_bytes(
         &mut self,
         bytes: &Bytes,
         offset: u64,
@@ -301,7 +542,7 @@ impl Evaluator<'_> {
             if let Some(pointer) = bytes
                 .relocations
                 .get(&offset)
-                .filter(|p| p.size == layout.size)
+                .filter(|p| p.part_len == layout.size && p.size == layout.size)
             {
                 if pointer.ty == ty
                     || matches!(
@@ -309,7 +550,7 @@ impl Evaluator<'_> {
                         (TyKind::FnPtr(_), TyKind::FnPtr(_))
                     )
                 {
-                    return Ok(pointer.value.clone());
+                    return Ok(pointer.value.as_ref().clone());
                 }
                 if pointer.ty.is_pointer() && ty.is_pointer() {
                     return self.memory_value(&pointer.value, pointer.ty, 0, ty, range, depth + 1);
@@ -323,6 +564,14 @@ impl Evaluator<'_> {
         if let (TyKind::Array(element, _), Shape::Array { stride, count }) =
             (ty.kind(), &layout.shape)
         {
+            if self.maybe_uninit(element)
+                && bytes.relocation_overlapping(offset, layout.size).is_some()
+            {
+                return Ok(Value::Memory {
+                    ty,
+                    bytes: Arc::new(bytes.slice(offset, layout.size)),
+                });
+            }
             if *count > MAX_ELEMENTS {
                 return Err(unsupported_view(range));
             }
@@ -362,12 +611,16 @@ impl Evaluator<'_> {
                         let nonnull_pointer = first == last
                             && start == 0
                             && size == 8
-                            && bytes.relocations.get(&offset).is_some_and(|pointer| {
-                                matches!(pointer.ty.kind(), TyKind::FnPtr(_))
-                                    || (pointer_pointee(pointer.ty).is_some()
-                                        && self.pointer_is_null(&pointer.value, range)
-                                            == Some(false))
-                            });
+                            && bytes
+                                .relocations
+                                .get(&offset)
+                                .filter(|p| p.size == p.part_len)
+                                .is_some_and(|pointer| {
+                                    matches!(pointer.ty.kind(), TyKind::FnPtr(_))
+                                        || (pointer_pointee(pointer.ty).is_some()
+                                            && self.pointer_is_null(&pointer.value, range)
+                                                == Some(false))
+                                });
                         if nonnull_pointer {
                             untagged
                         } else {
@@ -410,7 +663,10 @@ impl Evaluator<'_> {
             if bytes.relocation_overlapping(offset, layout.size).is_some()
                 || bytes.initialized[at.clone()].contains(&false)
             {
-                return Err(unsupported_view(range));
+                return Ok(Value::Memory {
+                    ty,
+                    bytes: Arc::new(bytes.slice(offset, layout.size)),
+                });
             }
             return Ok(Value::UnionBytes(bytes.data[at].into()));
         }

@@ -55,7 +55,6 @@ impl Evaluator<'_> {
     ) -> Result<&FrameAllocation, EvalError> {
         self.frame_memory
             .get(&origin.token)
-            .filter(|_| self.live_borrows.contains(&origin.token))
             .ok_or_else(|| error(range, "dangling reference to local constant storage".into()))
     }
     pub(super) fn sync_frame(&self, locals: &mut [Option<Value>]) {
@@ -85,17 +84,6 @@ impl Evaluator<'_> {
         range: TextRange,
     ) -> Result<(), EvalError> {
         self.sync_frame(locals);
-        if !dest.projection.contains(&ProjectionElem::Deref)
-            && let Some(origin) = self
-                .local_borrows
-                .last()
-                .and_then(|frame| frame.get(dest.local.index()))
-                .copied()
-                .flatten()
-            && let Some(version) = self.snapshot_versions.get_mut(&origin.token)
-        {
-            *version += 1;
-        }
         if let Some(Dereference {
             pointer,
             source,
@@ -119,14 +107,51 @@ impl Evaluator<'_> {
                 range,
             );
         }
-        let token = self
+        let origin = self
             .local_borrows
             .last()
-            .and_then(|f| f.get(dest.local.index()))
+            .and_then(|frame| frame.get(dest.local.index()))
             .copied()
-            .flatten()
-            .map(|o| o.token)
-            .filter(|t| self.frame_memory.contains_key(t));
+            .flatten();
+        if let Some(origin) = origin
+            && let Some(allocation) = self.frame_memory.get(&origin.token)
+            && matches!(allocation.value, Value::Memory { .. })
+        {
+            let ty = allocation.ty;
+            let target = body.place_ty(dest, self.sigs).subst(generics);
+            let offset = if dest.projection.is_empty() {
+                0
+            } else {
+                let mutable = flux_ty::Mutability::Mut;
+                let pointer_ty = Ty::raw_ptr(mutable, target);
+                let pointer = self.projected_address(
+                    Value::FramePointer {
+                        origin,
+                        ty,
+                        writable: true,
+                        write_bounds: None,
+                    },
+                    Ty::raw_ptr(mutable, ty),
+                    &dest.projection,
+                    locals,
+                    pointer_ty,
+                    range,
+                )?;
+                self.pointer_origin(pointer, pointer_ty, range)?.2
+            };
+            locals[dest.local.index()] = None;
+            let mut allocation = self
+                .frame_memory
+                .remove(&origin.token)
+                .expect("live local allocation");
+            let result =
+                self.overwrite_bytes(&mut allocation.value, ty, offset, &value, target, range);
+            self.frame_memory.insert(origin.token, allocation);
+            return result;
+        }
+        let token = origin
+            .map(|origin| origin.token)
+            .filter(|token| self.frame_memory.contains_key(token));
         if let Some(token) = token {
             locals[dest.local.index()] = None;
             locals[dest.local.index()] = Some(std::mem::replace(
@@ -218,10 +243,10 @@ impl Evaluator<'_> {
             ) || mutable == flux_ty::Mutability::Mut
                 || shared_cell;
             let origin = self.local_origin(place.local, writable);
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                self.frame_memory.entry(origin.token)
-            {
-                entry.insert(FrameAllocation { ty, value });
+            if !self.frame_memory.contains_key(&origin.token) {
+                let value = self.byte_storage(value, ty, range)?;
+                self.frame_memory
+                    .insert(origin.token, FrameAllocation { ty, value });
                 self.frame_slots
                     .last_mut()
                     .unwrap()
@@ -390,9 +415,6 @@ impl Evaluator<'_> {
         if layout.align < target_layout.align || offset % target_layout.align != 0 {
             return Err(error(range, "unaligned constant pointer write".into()));
         }
-        if let Some(version) = self.snapshot_versions.get_mut(&origin.token) {
-            *version += 1;
-        }
         let mut allocation = self.frame_memory.remove(&origin.token).unwrap();
         let result = self.write_memory(&mut allocation.value, ty, offset, target, value, range, 0);
         self.frame_memory.insert(origin.token, allocation);
@@ -403,6 +425,11 @@ impl Evaluator<'_> {
         value: Value,
         range: TextRange,
     ) -> Result<Value, EvalError> {
+        if let Value::Memory { ty, bytes } = &value
+            && !matches!(ty.kind(), TyKind::Adt(adt, _) if self.sigs.unions.contains(&adt.strukt))
+        {
+            return self.decode_bytes(bytes, 0, *ty, range, 0);
+        }
         if let Value::ByteFill { ty, byte } = value {
             return self.decode_byte_fill(ty, byte, range, 0);
         }
@@ -442,6 +469,12 @@ impl Evaluator<'_> {
         }
         if self.maybe_uninit(ty) {
             return Ok(false);
+        }
+        if let Value::Memory { bytes, .. } = value
+            && !matches!(ty.kind(), TyKind::Adt(adt, _) if self.sigs.unions.contains(&adt.strukt))
+        {
+            *value = self.decode_bytes(bytes, 0, ty, range, depth)?;
+            return Ok(true);
         }
         if let Value::ByteFill { byte, .. } = *value
             && !self.keeps_byte_fill(ty, byte)
@@ -523,6 +556,10 @@ impl Evaluator<'_> {
             return Err(unsupported_view(range));
         }
         if self.maybe_uninit(ty) {
+            return Ok(());
+        }
+        if let Value::Memory { bytes, .. } = value {
+            self.decode_bytes(bytes, 0, ty, range, depth)?;
             return Ok(());
         }
         if let Value::ByteFill { byte, .. } = *value {
@@ -645,6 +682,9 @@ impl Evaluator<'_> {
         if depth > DEPTH_LIMIT {
             return Err(unsupported_view(range));
         }
+        if matches!(stored, Value::Memory { .. }) {
+            return self.overwrite_bytes(stored, ty, offset, &value, target, range);
+        }
         if offset == 0 && ty == target {
             *stored = value;
             return Ok(());
@@ -722,15 +762,8 @@ impl Evaluator<'_> {
             *stored_bits = (*stored_bits & !(0xffu128 << shift)) | ((byte & 0xff) << shift);
             return Ok(());
         }
-        if (ty.as_int().is_some() || ty.as_float().is_some())
-            && matches!(stored, Value::Int { .. } | Value::Float { .. })
-            && matches!(
-                value,
-                Value::Int { .. } | Value::Float { .. } | Value::Bool(_)
-            )
-        {
-            *stored = self.overwrite_scalar_bytes(stored, ty, offset, &value, target, range)?;
-            return Ok(());
+        if ty.scalar_int().is_some() || ty.as_float().is_some() || ty == Ty::BOOL {
+            return self.overwrite_bytes(stored, ty, offset, &value, target, range);
         }
         if matches!(stored, Value::Uninit(_)) {
             *stored = self.expand_storage(ty, range)?;

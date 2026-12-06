@@ -1274,6 +1274,11 @@ impl<'a> Reach<'a> {
         while let Some(value) = pending.pop() {
             match value {
                 Value::Function(instance) => self.call(instance.function, instance.args, true),
+                Value::Memory { bytes, .. } => {
+                    if allocations.insert((2, std::sync::Arc::as_ptr(bytes) as usize)) {
+                        pending.extend(bytes.pointers().map(|(_, _, value)| value));
+                    }
+                }
                 Value::Static(c) | Value::StaticPart { id: c, .. } => self.konst(*c),
                 Value::DynPointer {
                     pointer,
@@ -1298,7 +1303,6 @@ impl<'a> Reach<'a> {
                 | Value::InteriorRef(value)
                 | Value::PointerView { pointer: value, .. }
                 | Value::PointerOffset { pointer: value, .. }
-                | Value::LocalRef { value, .. }
                     if allocations.insert((0, std::sync::Arc::as_ptr(value) as usize)) =>
                 {
                     pending.push(value);
