@@ -1596,7 +1596,15 @@ fn small_import_body(info: &flux_hir::Function, body: &Body) -> bool {
         && info.inline != Some(flux_hir::InlineHint::Never)
         && (requested || body.locals[Body::RETURN].ty != Ty::NEVER)
         && (!info.cold || empty_cold_marker(info, body))
-        && body.blocks.len() <= blocks
+        // An empty block that only jumps, as `match` arms leave, costs nothing.
+        && body
+            .blocks
+            .values()
+            .filter(|block| {
+                !block.statements.is_empty() || !matches!(block.terminator.kind, TerminatorKind::Goto(_))
+            })
+            .count()
+            <= blocks
         && body.locals.len() <= locals
         && body
             .blocks
@@ -1604,7 +1612,17 @@ fn small_import_body(info: &flux_hir::Function, body: &Body) -> bool {
             .map(|block| block.statements.len())
             .sum::<usize>()
             <= statements
-        && !body.has_unwind()
+        // Calls that only pass an unwind on to the caller need no landing
+        // pad, so `panic=unwind` builds copy them as abort builds do.
+        && body.blocks.values().all(|block| {
+            matches!(
+                block.terminator.unwind,
+                flux_mir::UnwindAction::Unreachable | flux_mir::UnwindAction::Continue
+            ) && !matches!(
+                block.terminator.kind,
+                TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate
+            )
+        })
         && body.blocks.values().all(|block| {
             block.statements.iter().all(|statement| {
                 !matches!(

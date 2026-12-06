@@ -4,6 +4,9 @@ mod support;
 mod string {
     pub use std::string::String;
 }
+mod vec {
+    pub use std::vec::Vec;
+}
 #[path = "../../../library/alloc/src/str/lowercase.rs"]
 mod actual;
 

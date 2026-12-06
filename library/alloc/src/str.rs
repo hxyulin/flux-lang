@@ -32,8 +32,8 @@ impl str {
 
     /// Returns Unicode default uppercase, mapping each character on its own.
     pub fn to_uppercase(&self) -> String {
-        let mut result = String::with_capacity(self.len());
-        for c in self.chars() {
+        let (mut result, start) = lowercase::convert_while_ascii(self, false);
+        for c in self[start..].chars() {
             if c.is_ascii() {
                 result.push(c.to_ascii_uppercase());
             } else {
