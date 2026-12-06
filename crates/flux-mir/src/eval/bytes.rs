@@ -742,7 +742,8 @@ impl Evaluator<'_> {
             (ty.kind(), &layout.shape)
         {
             if self.maybe_uninit(element)
-                && bytes.relocation_overlapping(offset, layout.size).is_some()
+                && (*count >= super::MIN_FILL
+                    || bytes.relocation_overlapping(offset, layout.size).is_some())
             {
                 return Ok(Value::Memory {
                     ty,

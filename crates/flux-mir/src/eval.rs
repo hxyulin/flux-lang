@@ -1860,6 +1860,9 @@ impl<'a> Evaluator<'a> {
             .filter(|&end| end <= stored.size)
             .ok_or_else(|| error(range, "constant pointer read is out of bounds".into()))?;
         if let Value::Memory { bytes, .. } = value {
+            if offset == 0 && from == to && self.maybe_uninit_array(to) {
+                return Ok(value.clone());
+            }
             return self.decode_bytes(bytes, offset, to, range, depth);
         }
         if let Value::ByteFill { byte, .. } = *value {
@@ -2500,6 +2503,9 @@ impl<'a> Evaluator<'a> {
         }
         if let Value::Memory { ty, .. } = value {
             let ty = *ty;
+            if projection.is_empty() && self.maybe_uninit_array(ty) {
+                return Ok(value.clone());
+            }
             let first_deref = projection
                 .iter()
                 .position(|p| *p == ProjectionElem::Deref)
@@ -4668,7 +4674,14 @@ impl<'a> Evaluator<'a> {
                     body.operand_ty(op, self.sigs).subst(generics),
                 );
                 let count = count.subst(generics).as_usize().unwrap_or(0);
-                value.repeated(Ty::array(element, count)).ok_or_else(|| {
+                let ty = Ty::array(element, count);
+                if count >= MIN_FILL
+                    && matches!(value, Value::Uninit(_))
+                    && self.maybe_uninit(element)
+                {
+                    return self.byte_storage(Value::Uninit(ty), ty, range);
+                }
+                value.repeated(ty).ok_or_else(|| {
                     error(
                         range,
                         "arrays this large in constants are not supported yet".to_owned(),
@@ -5880,7 +5893,26 @@ fn write(
     let mut value = slot
         .as_mut()
         .ok_or_else(|| error(range, "use of an uninitialized value".to_owned()))?;
-    for (elem, &i) in place.projection.iter().zip(indices.iter()) {
+    let mut projections = place.projection.iter().zip(indices.iter()).peekable();
+    while let Some((elem, &i)) = projections.next() {
+        if projections.peek().is_none()
+            && let Value::Memory { ty, .. } = value
+            && let TyKind::Array(element, len) = ty.kind()
+            && let Some(len) = len.as_usize()
+        {
+            let index = match *elem {
+                ProjectionElem::Index(_) => Some(i as u64),
+                ProjectionElem::ConstantIndex {
+                    offset, from_end, ..
+                } => Some(constant_index(len as usize, offset, from_end) as u64),
+                _ => None,
+            };
+            if let Some(index) = index {
+                let ty = *ty;
+                let offset = index * evaluator.view_layout(element, range)?.size;
+                return evaluator.overwrite_bytes(value, ty, offset, &new, element, range);
+            }
+        }
         if let Value::ByteFill { ty, byte } = *value {
             *value = evaluator.expand_byte_fill(ty, byte, range)?;
         }

@@ -538,6 +538,7 @@ impl Evaluator<'_> {
     ) -> Result<Value, EvalError> {
         if let Value::Memory { ty, bytes } = &value
             && !matches!(ty.kind(), TyKind::Adt(adt, _) if self.sigs.unions.contains(&adt.strukt))
+            && !self.maybe_uninit_array(*ty)
         {
             return self.decode_bytes(bytes, 0, *ty, range, 0);
         }
@@ -557,6 +558,9 @@ impl Evaluator<'_> {
     }
     pub(super) fn maybe_uninit(&self, ty: Ty) -> bool {
         matches!(ty.kind(), TyKind::Adt(adt, _) if flux_solve::is_lang_struct(self.items, adt.strukt, "maybe_uninit"))
+    }
+    pub(super) fn maybe_uninit_array(&self, ty: Ty) -> bool {
+        matches!(ty.kind(), TyKind::Array(element, _) if self.maybe_uninit(element))
     }
     pub(super) fn materialize_storage(
         &mut self,
@@ -583,6 +587,7 @@ impl Evaluator<'_> {
         }
         if let Value::Memory { bytes, .. } = value
             && !matches!(ty.kind(), TyKind::Adt(adt, _) if self.sigs.unions.contains(&adt.strukt))
+            && !self.maybe_uninit_array(ty)
         {
             *value = self.decode_bytes(bytes, 0, ty, range, depth)?;
             return Ok(true);
@@ -676,7 +681,9 @@ impl Evaluator<'_> {
                 }
                 _ => ty,
             };
-            self.decode_bytes(bytes, 0, ty, range, depth)?;
+            if !self.maybe_uninit_array(ty) {
+                self.decode_bytes(bytes, 0, ty, range, depth)?;
+            }
             return Ok(());
         }
         if let Value::ByteFill { ty: stored, byte } = *value {
