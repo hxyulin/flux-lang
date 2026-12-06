@@ -1426,6 +1426,17 @@ impl<'a> Evaluator<'a> {
         target: Ty,
         range: TextRange,
     ) -> Result<Value, EvalError> {
+        self.pointer_value_at(pointer, source, target, None, range)
+    }
+
+    fn pointer_value_at(
+        &mut self,
+        pointer: &Value,
+        source: Ty,
+        target: Ty,
+        alignment: Option<(u64, u64)>,
+        range: TextRange,
+    ) -> Result<Value, EvalError> {
         if let Value::PointerView {
             pointer,
             source,
@@ -1433,7 +1444,7 @@ impl<'a> Evaluator<'a> {
         } = pointer
         {
             let target = if target == Ty::ERROR { *view } else { target };
-            return self.pointer_value(pointer, *source, target, range);
+            return self.pointer_value_at(pointer, *source, target, alignment, range);
         }
         if let Value::PointerOffset {
             pointer: base,
@@ -1459,13 +1470,11 @@ impl<'a> Evaluator<'a> {
                 return Ok(Value::unit());
             }
             let from = self.allocation_type(base, *allocation, range)?;
-            let base_align = self.allocation_align(base, from, range)?;
-            let align = if *offset == 0 {
-                base_align
-            } else {
-                base_align.min(1u64 << offset.trailing_zeros())
+            let (align, align_at) = match alignment {
+                Some(alignment) => alignment,
+                None => (self.view_layout(to, range)?.align, *offset),
             };
-            if align < self.view_layout(to, range)?.align {
+            if self.allocation_align(base, from, range)? < align || align_at % align != 0 {
                 return Err(error(
                     range,
                     "unaligned reference or pointer read in constant".into(),
@@ -2313,6 +2322,41 @@ impl<'a> Evaluator<'a> {
         range: TextRange,
     ) -> Result<Value, EvalError> {
         if self.is_runtime()
+            && let Some(deref) = projection
+                .iter()
+                .rposition(|elem| *elem == ProjectionElem::Deref)
+            && deref + 1 < projection.len()
+        {
+            let root = root.subst(generics);
+            let prefix = &projection[..deref];
+            let source = self.projection_type(root, prefix);
+            if let TyKind::RawPtr(_, pointee) = source.kind() {
+                // A raw-place load reads only the projected field. Other fields may be uninitialized.
+                let pointer = self.projected_value(locals, value, prefix, root, &[], range)?;
+                let (base, _, offset) = self.pointer_origin(pointer.clone(), source, range)?;
+                if !matches!(base, Value::RawAddr(_)) {
+                    let align = self.view_layout(pointee, range)?.align;
+                    let target = self.projection_type(root, projection);
+                    let target = Ty::raw_ptr(flux_ty::Mutability::Not, target);
+                    let address = self.projected_address(
+                        pointer,
+                        source,
+                        &projection[deref + 1..],
+                        locals,
+                        target,
+                        range,
+                    )?;
+                    return self.pointer_value_at(
+                        &address,
+                        target,
+                        target,
+                        Some((align, offset)),
+                        range,
+                    );
+                }
+            }
+        }
+        if self.is_runtime()
             && matches!(value, Value::RawAddr(_))
             && projection.first() == Some(&ProjectionElem::Deref)
         {
@@ -2363,7 +2407,14 @@ impl<'a> Evaluator<'a> {
                 target,
                 range,
             )?;
-            let value = self.pointer_value(&address, target, target, range)?;
+            let value = if self.is_runtime()
+                && let Value::PointerOffset { offset, len, .. } = address
+            {
+                // Loading a field by value uses the aggregate's alignment.
+                self.memory_view(value, ty, offset, target_ty, len, range, 0)?
+            } else {
+                self.pointer_value(&address, target, target, range)?
+            };
             if first_deref == projection.len() {
                 return Ok(value);
             }
@@ -3753,8 +3804,15 @@ impl<'a> Evaluator<'a> {
                             continue;
                         }
                     }
-                    // Only code generation expands the remaining intrinsics.
-                    if self.items.functions[*func].intrinsic.is_some() {
+                    if let Some(intrinsic) = self.items.functions[*func].intrinsic
+                        && !(self.is_runtime() && intrinsic.is_coroutine())
+                    {
+                        if self.is_runtime() {
+                            return Err(error(
+                                range,
+                                format!("intrinsic `{}` is unsupported", intrinsic.name()),
+                            ));
+                        }
                         return Err(error(
                             range,
                             "this operation is not supported in constants yet".to_owned(),
@@ -3884,23 +3942,9 @@ impl<'a> Evaluator<'a> {
         location: (FileId, u32),
     ) -> Result<Value, EvalError> {
         if self.is_runtime()
-            && let Some(slot) =
-                crate::vtable::method_index(self.items, self.sigs, instance.function, instance.args)
-            && let Some(Value::DynPointer {
-                pointer,
-                concrete,
-                object,
-                ..
-            }) = args.first()
+            && let Some(receiver) = args.first_mut()
         {
-            let entries = crate::vtable::entries(self.items, self.sigs, *object, *concrete);
-            let Some(crate::vtable::Entry::Method(method)) =
-                entries.get(slot - crate::vtable::HEADER)
-            else {
-                return Err(error(range, "invalid virtual method".into()));
-            };
-            args[0] = pointer.as_ref().clone();
-            instance = *method;
+            instance = self.runtime_virtual_call(instance, receiver, range)?;
         }
         let instance = flux_solve::traits::resolve_instance(self.items, self.sigs, instance);
         let func: FunctionId = instance.function;
@@ -3928,6 +3972,12 @@ impl<'a> Evaluator<'a> {
             None
         };
         let Some(callee) = callee else {
+            if runtime {
+                return Err(error(
+                    range,
+                    format!("missing mir body for `{}`", self.items.functions[func].name),
+                ));
+            }
             self.unbuilt_functions.push(func);
             return Err(error(
                 range,
@@ -4599,12 +4649,12 @@ impl<'a> Evaluator<'a> {
                 place,
                 ..
             } if *raw || *mutability == flux_ty::Mutability::Not => {
-                if place.projection.first() == Some(&ProjectionElem::Deref) {
-                    let deref = place
+                if (self.is_runtime() || place.projection.first() == Some(&ProjectionElem::Deref))
+                    && let Some(deref) = place
                         .projection
                         .iter()
                         .rposition(|p| *p == ProjectionElem::Deref)
-                        .expect("the place starts with a dereference");
+                {
                     let projection = &place.projection[deref + 1..];
                     let nested = if deref != 0 {
                         // A reference stored in a static/aggregate carries the

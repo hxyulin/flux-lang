@@ -40,6 +40,8 @@ pub(super) struct Runtime<'a> {
     args: &'a [OsString],
     environment: FxHashMap<Vec<u8>, Vec<u8>>,
     exported_statics: FxHashMap<Symbol, ConstId>,
+    thread_slots: Vec<Option<Value>>,
+    thread_exit: Vec<(flux_ty::Instance, Value)>,
     heap: FxHashSet<u64>,
     freed: FxHashSet<u64>,
     argv: Option<(Value, Value)>,
@@ -87,8 +89,12 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
         .copied()
         .filter(|instance| !items.functions[instance.function].is_extern)
         .map(|instance| {
-            let body = if let Some((template, args)) = mir.instance_body(items, instance) {
-                let mut body = crate::mono::subst_body(hir, sigs, template, args);
+            let execution_body =
+                crate::coroutine::body_of(hir, sigs, mir, instance).or_else(|| {
+                    let (template, args) = mir.instance_body(items, instance)?;
+                    Some(crate::mono::subst_body(hir, sigs, template, args))
+                });
+            let body = if let Some(mut body) = execution_body {
                 crate::mono::expand_execution_intrinsics(
                     items,
                     sigs,
@@ -128,6 +134,8 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
             .iter()
             .filter_map(|(id, data)| Some((data.export_symbol?, id)))
             .collect(),
+        thread_slots: Vec::new(),
+        thread_exit: Vec::new(),
         heap: FxHashSet::default(),
         freed: FxHashSet::default(),
         argv: None,
@@ -166,6 +174,9 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
         evaluator.call(instance, Vec::new(), 0, range, false, location)
     };
     let result = run_main.and_then(|value| {
+        while let Some((callback, arg)) = evaluator.runtime.as_mut().unwrap().thread_exit.pop() {
+            evaluator.call(callback, vec![arg], 0, range, false, location)?;
+        }
         if let Some(&function) = items
             .lang_fns
             .get(&flux_intern::Symbol::intern("flush_stdout"))
@@ -203,6 +214,12 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
                     }
                     "unaligned constant pointer write" => "misaligned write".into(),
                     "unaligned reference or pointer read in constant" => "misaligned read".into(),
+                    "inline assembly is not allowed in constants" => {
+                        "inline assembly is unsupported".into()
+                    }
+                    "constant writes require mutable local storage" => {
+                        "write requires mutable storage".into()
+                    }
                     message => message
                         .replace(" in constant value", "")
                         .replace("constant pointer ", "pointer "),
@@ -311,6 +328,46 @@ impl<'a> Evaluator<'a> {
         self.runtime.as_ref()?.bodies.get(&instance)
     }
 
+    pub(super) fn runtime_virtual_call(
+        &self,
+        instance: flux_ty::Instance,
+        receiver: &mut Value,
+        range: TextRange,
+    ) -> Result<flux_ty::Instance, EvalError> {
+        let Some(slot) =
+            crate::vtable::method_index(self.items, self.sigs, instance.function, instance.args)
+        else {
+            return Ok(instance);
+        };
+        // A dispatchable receiver may wrap the object pointer, as Pin and Box do.
+        fn take_vtable(receiver: &mut Value) -> Option<(Ty, Ty)> {
+            match receiver {
+                Value::DynPointer {
+                    pointer,
+                    concrete,
+                    object,
+                    ..
+                } => {
+                    let vtable = (*concrete, *object);
+                    *receiver = (**pointer).clone();
+                    Some(vtable)
+                }
+                Value::Aggregate(fields) => {
+                    Arc::make_mut(fields).iter_mut().rev().find_map(take_vtable)
+                }
+                _ => None,
+            }
+        }
+        let (concrete, object) =
+            take_vtable(receiver).ok_or_else(|| error(range, "invalid virtual receiver".into()))?;
+        let entries = crate::vtable::entries(self.items, self.sigs, object, concrete);
+        let Some(crate::vtable::Entry::Method(method)) = entries.get(slot - crate::vtable::HEADER)
+        else {
+            return Err(error(range, "invalid virtual method".into()));
+        };
+        Ok(*method)
+    }
+
     pub(super) fn runtime_failure(&mut self, body: &Body, error: &EvalError) {
         if let Some(runtime) = &mut self.runtime
             && let Some(id) = body.owner
@@ -324,9 +381,11 @@ impl<'a> Evaluator<'a> {
                     | "unchecked_shl"
                     | "unchecked_shr"
             );
-            runtime
-                .failure
-                .get_or_insert((self.items.functions[id].loc.file, error.range));
+            if !error.range.is_empty() {
+                runtime
+                    .failure
+                    .get_or_insert((self.items.functions[id].loc.file, error.range));
+            }
         }
     }
 
@@ -525,6 +584,28 @@ impl<'a> Evaluator<'a> {
         Ok(integer(u128::MAX, IntTy::Isize))
     }
 
+    fn runtime_write_bytes(
+        &mut self,
+        destination: &Value,
+        bytes: &[u8],
+        range: TextRange,
+    ) -> Result<(), EvalError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let ty = Ty::array(Ty::int(IntTy::U8), bytes.len() as u64);
+        let value = Value::Memory {
+            ty,
+            bytes: Arc::new(Bytes::from_data(bytes)),
+        };
+        self.frame_store(
+            destination,
+            Ty::raw_ptr(flux_ty::Mutability::Mut, ty),
+            value,
+            range,
+        )
+    }
+
     pub(super) fn foreign(
         &mut self,
         id: FunctionId,
@@ -582,6 +663,57 @@ impl<'a> Evaluator<'a> {
             }
             ("pthread_self", []) => Ok(integer(1, IntTy::Usize)),
             ("pthread_main_np", []) => Ok(integer(1, IntTy::I32)),
+            ("pthread_key_create", [destination, _]) => {
+                let &[pointer, _] = self.sigs[id].params.as_ref() else {
+                    return Err(error(range, "invalid pthread key signature".into()));
+                };
+                let key_ty = pointer_pointee(pointer)
+                    .and_then(Ty::as_int)
+                    .ok_or_else(|| error(range, "invalid pthread key signature".into()))?;
+                let key = self.runtime.as_ref().unwrap().thread_slots.len();
+                self.frame_store(destination, pointer, integer(key as u128, key_ty), range)?;
+                self.runtime
+                    .as_mut()
+                    .unwrap()
+                    .thread_slots
+                    .push(Some(Value::RawAddr(0)));
+                Ok(integer(0, IntTy::I32))
+            }
+            ("pthread_getspecific", [key]) => {
+                let key = bits(key, range)? as usize;
+                let slots = &self.runtime.as_ref().unwrap().thread_slots;
+                Ok(slots
+                    .get(key)
+                    .and_then(Clone::clone)
+                    .unwrap_or(Value::RawAddr(0)))
+            }
+            ("pthread_setspecific", [key, value]) => {
+                let key = bits(key, range)? as usize;
+                let slots = &mut self.runtime.as_mut().unwrap().thread_slots;
+                let Some(Some(slot)) = slots.get_mut(key) else {
+                    return Ok(integer(22, IntTy::I32));
+                };
+                *slot = value.clone();
+                Ok(integer(0, IntTy::I32))
+            }
+            ("pthread_key_delete", [key]) => {
+                let key = bits(key, range)? as usize;
+                let slots = &mut self.runtime.as_mut().unwrap().thread_slots;
+                let status = if slots.get_mut(key).and_then(Option::take).is_some() {
+                    0
+                } else {
+                    22
+                };
+                Ok(integer(status, IntTy::I32))
+            }
+            ("_tlv_atexit", [Value::Function(callback), argument]) => {
+                self.runtime
+                    .as_mut()
+                    .unwrap()
+                    .thread_exit
+                    .push((*callback, argument.clone()));
+                Ok(Value::unit())
+            }
             ("pthread_threadid_np", [_, dest]) => {
                 self.frame_store(
                     dest,
@@ -609,6 +741,23 @@ impl<'a> Evaluator<'a> {
                 self.runtime_c_string(value, range)?.len() as u128,
                 IntTy::Usize,
             )),
+            ("getentropy", [destination, count]) => {
+                let count = bits(count, range)?;
+                if count > 256 {
+                    self.io_error(5, range)?;
+                    return Ok(integer(u128::MAX, IntTy::I32));
+                }
+                let mut bytes = [0u8; 256];
+                let bytes = &mut bytes[..count as usize];
+                if let Err(error) = std::fs::File::open("/dev/urandom")
+                    .and_then(|mut source| source.read_exact(bytes))
+                {
+                    self.io_error(error.raw_os_error().unwrap_or(5), range)?;
+                    return Ok(integer(u128::MAX, IntTy::I32));
+                }
+                self.runtime_write_bytes(destination, bytes, range)?;
+                Ok(integer(0, IntTy::I32))
+            }
             ("getcwd", [output, size]) => {
                 let mut directory = match std::env::current_dir() {
                     Ok(directory) => directory.as_os_str().as_encoded_bytes().to_vec(),
@@ -623,17 +772,7 @@ impl<'a> Evaluator<'a> {
                     self.io_error(34, range)?;
                     return Ok(Value::RawAddr(0));
                 }
-                let ty = Ty::array(Ty::int(IntTy::U8), count);
-                let value = Value::Memory {
-                    ty,
-                    bytes: Arc::new(Bytes::from_data(&directory)),
-                };
-                self.frame_store(
-                    output,
-                    Ty::raw_ptr(flux_ty::Mutability::Mut, ty),
-                    value,
-                    range,
-                )?;
+                self.runtime_write_bytes(output, &directory, range)?;
                 Ok(output.clone())
             }
             ("isatty", [_]) => Ok(integer(0, IntTy::I32)),
@@ -647,19 +786,7 @@ impl<'a> Evaluator<'a> {
                     Ok(actual) => actual,
                     Err(error) => return self.io_error(error.raw_os_error().unwrap_or(5), range),
                 };
-                if actual != 0 {
-                    let ty = Ty::array(Ty::int(IntTy::U8), actual as u64);
-                    let value = Value::Memory {
-                        ty,
-                        bytes: Arc::new(Bytes::from_data(&bytes[..actual])),
-                    };
-                    self.frame_store(
-                        destination,
-                        Ty::raw_ptr(flux_ty::Mutability::Mut, ty),
-                        value,
-                        range,
-                    )?;
-                }
+                self.runtime_write_bytes(destination, &bytes[..actual], range)?;
                 Ok(integer(actual as u128, IntTy::Isize))
             }
             ("memcpy" | "memmove", [dst, src, count]) => {

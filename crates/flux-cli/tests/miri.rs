@@ -12,12 +12,27 @@ fn interpreted_output_matches_rustc() {
         &source,
         r#"
 fn apply(f: fn(u32) -> u32, value: u32) -> u32 { f(value) }
+#[repr(C, packed)]
+struct Packed { byte: u8, word: u32 }
+#[repr(C)]
+struct Pair { left: u32, right: u32 }
 fn main() {
     assert_eq!(size_of::<u32>(), 4);
     let values = vec![7, apply(|x| x * 2, 21)];
     let offset = values[0];
     let add: Box<dyn Fn(u32) -> u32> = Box::new(move |x| x + offset);
     println!("{} {} {}", values[0], values[1], add(3));
+    let mut packed = Packed { byte: 0, word: 8 };
+    let reference = &mut packed;
+    reference.word += 3;
+    let word = reference.word;
+    let mut pair = core::mem::MaybeUninit::<Pair>::uninit();
+    let pointer = pair.as_mut_ptr();
+    let left = unsafe {
+        (&raw mut (*pointer).left).write(7);
+        (*pointer).left
+    };
+    println!("{word} {left}");
     eprintln!("{}", std::env::args().nth(1).unwrap());
 }
 "#,
@@ -97,20 +112,29 @@ fn main() {
 }
 
 #[test]
-fn interpreted_foreign_symbols() {
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/run/foreign_macro_items.rs");
-    let actual = Command::new(env!("CARGO_BIN_EXE_fluxc"))
-        .arg("miri")
-        .arg(source)
-        .output()
-        .unwrap();
-    assert!(
-        actual.status.success(),
-        "{}",
-        String::from_utf8_lossy(&actual.stderr)
-    );
-    assert_eq!(actual.stdout, b"23 47\n");
+fn interpreted_library_programs() {
+    for (name, stdout) in [
+        ("foreign_macro_items", "23 47\n"),
+        ("thread_local_no_semicolon", "42\n"),
+        (
+            "const_operand_promotion",
+            "[4, 8, 8, 3, 18446744073709551615, 4] [true, false, false, false] (4, -4, 3.5)\n0\n8\nitem\n2\n",
+        ),
+    ] {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../tests/run/{name}.rs"));
+        let actual = Command::new(env!("CARGO_BIN_EXE_fluxc"))
+            .arg("miri")
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(
+            actual.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, stdout.as_bytes(), "{name}");
+    }
 }
 
 #[test]
@@ -135,6 +159,11 @@ fn memory_errors_include_a_source_location() {
         (
             "misaligned",
             r#"fn main() { let x = [0u32; 2]; let p = x.as_ptr().cast::<u8>(); unsafe { std::hint::black_box(*p.add(1).cast::<u32>()); } }"#,
+            "misaligned",
+        ),
+        (
+            "misaligned_projection",
+            r#"#[repr(C)] struct S { byte: u8, word: u32 } fn main() { let x = [0u32; 3]; let p = x.as_ptr().cast::<u8>(); unsafe { std::hint::black_box((*p.add(1).cast::<S>()).byte); } }"#,
             "misaligned",
         ),
         (

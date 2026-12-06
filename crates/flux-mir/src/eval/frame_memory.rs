@@ -111,6 +111,15 @@ impl Evaluator<'_> {
         }) = self.deref_base(body, locals, generics, dest, range)?
         {
             let ty = body.place_ty(dest, self.sigs).subst(generics);
+            let alignment = if self.is_runtime() && !remaining.is_empty() {
+                // A packed field may be unaligned even when the dereferenced pointer is aligned.
+                let pointee = pointer_pointee(source).ok_or_else(|| unsupported_view(range))?;
+                let align = self.view_layout(pointee, range)?.align;
+                let (_, _, offset) = self.pointer_origin(pointer.clone(), source, range)?;
+                Some((align, offset))
+            } else {
+                None
+            };
             let pointer = self.projected_address(
                 pointer,
                 source,
@@ -120,10 +129,11 @@ impl Evaluator<'_> {
                 range,
             )?;
             self.release_frame(locals);
-            return self.frame_store(
+            return self.frame_store_at(
                 &pointer,
                 Ty::raw_ptr(flux_ty::Mutability::Mut, ty),
                 value,
+                alignment,
                 range,
             );
         }
@@ -435,18 +445,29 @@ impl Evaluator<'_> {
         value: Value,
         range: TextRange,
     ) -> Result<(), EvalError> {
+        self.frame_store_at(pointer, pointer_ty, value, None, range)
+    }
+
+    fn frame_store_at(
+        &mut self,
+        pointer: &Value,
+        pointer_ty: Ty,
+        value: Value,
+        alignment: Option<(u64, u64)>,
+        range: TextRange,
+    ) -> Result<(), EvalError> {
         let target = pointer_pointee(pointer_ty).ok_or_else(|| unsupported_view(range))?;
         self.initialized(&value, target, range)?;
         let (base, _, offset) = self.pointer_origin(pointer.clone(), pointer_ty, range)?;
         let target_layout = self.view_layout(target, range)?;
+        let (align, align_at) = alignment.unwrap_or((target_layout.align, offset));
         if self.is_runtime()
             && let Value::RawAddr(address) = base
         {
-            let address = address.wrapping_add(offset);
-            if address == 0 {
+            if address.wrapping_add(align_at) == 0 {
                 return Err(error(range, "null pointer write".into()));
             }
-            if address % target_layout.align != 0 {
+            if address.wrapping_add(align_at) % align != 0 {
                 return Err(error(range, "misaligned write".into()));
             }
             if target_layout.size == 0 {
@@ -475,7 +496,7 @@ impl Evaluator<'_> {
             {
                 return Err(error(range, "out-of-bounds write".into()));
             }
-            if layout.align < target_layout.align || offset % target_layout.align != 0 {
+            if layout.align < align || align_at % align != 0 {
                 return Err(error(range, "misaligned write".into()));
             }
             self.overwrite_bytes(&mut storage, ty, offset, &value, target, range)?;
@@ -501,9 +522,7 @@ impl Evaluator<'_> {
                 "constant pointer write is out of bounds".into(),
             ));
         }
-        if self.allocation_align(&base, ty, range)? < target_layout.align
-            || offset % target_layout.align != 0
-        {
+        if self.allocation_align(&base, ty, range)? < align || align_at % align != 0 {
             return Err(error(range, "unaligned constant pointer write".into()));
         }
         let mut allocation = self.frame_memory.remove(&origin.token).unwrap();
