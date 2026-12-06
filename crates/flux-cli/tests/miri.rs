@@ -164,6 +164,7 @@ fn interpreted_library_programs() {
             0,
             "[4, 8, 8, 3, 18446744073709551615, 4] [true, false, false, false] (4, -4, 3.5)\n0\n8\nitem\n2\n",
         ),
+        ("transparent_structs", 0, "transparent 3 37 3 transparent\n"),
     ] {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../tests/run/{name}.rs"));

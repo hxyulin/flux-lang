@@ -421,14 +421,28 @@ impl Evaluator<'_> {
             ));
         }
         if self.is_runtime() && source.size == 8 {
-            if (from.is_pointer() || matches!(from.kind(), TyKind::FnPtr(_)))
-                && let Some(ty) = to.as_int()
-            {
-                let bits = self.runtime_address(value, from, true, range)?;
-                return Ok(Value::Int {
-                    bits: u128::from(bits),
-                    ty,
-                });
+            if let Some(ty) = to.as_int() {
+                let mut represented = from;
+                if matches!(from.kind(), TyKind::Adt(..)) {
+                    let discriminants = self.layout_discriminants(from, range)?;
+                    let layouts =
+                        crate::layout::Layouts::new(self.items, self.sigs, &discriminants);
+                    while let Some(field) = layouts.transparent_field(represented) {
+                        represented = field;
+                    }
+                }
+                if represented.is_pointer() || matches!(represented.kind(), TyKind::FnPtr(_)) {
+                    let pointer = if represented == from {
+                        value
+                    } else {
+                        self.reinterpret_bytes(&value, from, source.size, 0, represented, range)?
+                    };
+                    let bits = self.runtime_address(pointer, represented, true, range)?;
+                    return Ok(Value::Int {
+                        bits: u128::from(bits),
+                        ty,
+                    });
+                }
             }
             if let Value::Int { bits, .. } = value
                 && matches!(to.kind(), TyKind::FnPtr(_))
