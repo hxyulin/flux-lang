@@ -60,6 +60,12 @@ enum Command {
     Hir { file: PathBuf },
     /// Type-check a file and print the MIR of its functions.
     Mir { file: PathBuf },
+    /// Interpret the program's MIR and check its memory accesses.
+    Miri {
+        file: PathBuf,
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Report syntax errors in files.
     Check {
         #[arg(required = true)]
@@ -425,6 +431,15 @@ pub fn compiler_main() -> ExitCode {
             }
         };
     }
+    if let Command::Miri { file, args } = cli.command {
+        return match mir_command(&file, Some(args)) {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run(cli.command) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
@@ -497,52 +512,8 @@ fn run(command: Command) -> Result<bool, String> {
             errors.extend(hir.diagnostics.iter().cloned());
             Ok(report_all(&db, &mut errors))
         }
-        Command::Mir { file } => {
-            let (db, hir) = load(&file)?;
-            let providers = crate::builtins::active()
-                .map(|s| s.providers())
-                .transpose()?;
-            let roots = providers.as_ref().map(|(loaded, imported)| {
-                imported.required_functions(&hir.items, loaded.signatures())
-            });
-            let typed = if let Some((loaded, imported)) = &providers {
-                flux_mir::check_file_from(
-                    &hir,
-                    loaded,
-                    imported,
-                    &roots.as_ref().expect("provider roots").functions,
-                )
-            } else {
-                flux_mir::check_file(&hir)
-            };
-            let mut errors = db.syntax_errors();
-            errors.extend(crate::identifiers::diagnostics(&db));
-            errors.extend(hir.diagnostics.iter().cloned());
-            errors.extend(typed.diagnostics.iter().cloned());
-            if !errors.is_empty() {
-                let more = if let Some((_, imported)) = &providers {
-                    flux_mir::check_clean_bodies_from(&hir, &typed, &errors, imported)
-                } else {
-                    flux_mir::check_clean_bodies(&hir, &typed, &errors)
-                };
-                errors.extend(more);
-                return Ok(report_all(&db, &mut errors));
-            }
-            let mir = if let Some((_, imported)) = &providers {
-                flux_mir::build_file_from(
-                    &hir,
-                    &typed,
-                    imported,
-                    &roots.as_ref().expect("provider roots").functions,
-                )
-            } else {
-                flux_mir::build_file(&hir, &typed)
-            };
-            print!("{}", mir.debug_dump(&hir));
-            report_warnings(&db, &mir.warnings);
-            let mut errors = mir.diagnostics.clone();
-            Ok(report_all(&db, &mut errors))
-        }
+        Command::Mir { file } => mir_command(&file, None).map(|status| status == ExitCode::SUCCESS),
+        Command::Miri { .. } => unreachable!("handled in main"),
         Command::Build {
             file,
             output,
@@ -605,6 +576,78 @@ fn run(command: Command) -> Result<bool, String> {
             }
             Ok(ok)
         }
+    }
+}
+
+fn mir_command(
+    file: &std::path::Path,
+    args: Option<Vec<std::ffi::OsString>>,
+) -> Result<ExitCode, String> {
+    let (db, hir) = load(file)?;
+    let providers = crate::builtins::active()
+        .map(|s| s.providers())
+        .transpose()?;
+    let roots = providers
+        .as_ref()
+        .map(|(loaded, imported)| imported.required_functions(&hir.items, loaded.signatures()));
+    let typed = if let Some((loaded, imported)) = &providers {
+        flux_mir::check_file_from(
+            &hir,
+            loaded,
+            imported,
+            &roots.as_ref().expect("provider roots").functions,
+        )
+    } else {
+        flux_mir::check_file(&hir)
+    };
+    let mut errors = db.syntax_errors();
+    errors.extend(crate::identifiers::diagnostics(&db));
+    errors.extend(hir.diagnostics.iter().cloned());
+    errors.extend(typed.diagnostics.iter().cloned());
+    if !errors.is_empty() {
+        let more = if let Some((_, imported)) = &providers {
+            flux_mir::check_clean_bodies_from(&hir, &typed, &errors, imported)
+        } else {
+            flux_mir::check_clean_bodies(&hir, &typed, &errors)
+        };
+        errors.extend(more);
+        report_all(&db, &mut errors);
+        return Ok(ExitCode::FAILURE);
+    }
+    let mir = if let Some((_, imported)) = &providers {
+        flux_mir::build_file_from(
+            &hir,
+            &typed,
+            imported,
+            &roots.as_ref().expect("provider roots").functions,
+        )
+    } else {
+        flux_mir::build_file(&hir, &typed)
+    };
+    if args.is_none() {
+        print!("{}", mir.debug_dump(&hir));
+    }
+    report_warnings(&db, &mir.warnings);
+    let mut errors = mir.diagnostics.clone();
+    if !report_all(&db, &mut errors) {
+        return Ok(ExitCode::FAILURE);
+    }
+    if let Some(mut args) = args {
+        use std::io::Write;
+        args.insert(0, file.as_os_str().to_owned());
+        let executed = flux_mir::eval::execute(&hir, &typed.sigs, &mir, &args);
+        std::io::stdout()
+            .write_all(&executed.stdout)
+            .map_err(|error| error.to_string())?;
+        std::io::stderr()
+            .write_all(&executed.stderr)
+            .map_err(|error| error.to_string())?;
+        if let Some(diagnostic) = executed.diagnostic {
+            report_all(&db, &mut [diagnostic]);
+        }
+        Ok(ExitCode::from(executed.status))
+    } else {
+        Ok(ExitCode::SUCCESS)
     }
 }
 

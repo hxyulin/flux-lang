@@ -2008,6 +2008,36 @@ pub fn expand_intrinsics(
     discriminants: &crate::Discriminants,
     body: &mut Body,
 ) {
+    expand_selected_intrinsics(items, sigs, discriminants, body, |_| true);
+}
+
+/// Expands only the intrinsics whose execution uses the native MIR lowering.
+pub(crate) fn expand_execution_intrinsics(
+    items: &ItemTree,
+    sigs: &Signatures,
+    discriminants: &crate::Discriminants,
+    body: &mut Body,
+) {
+    expand_selected_intrinsics(items, sigs, discriminants, body, |intrinsic| {
+        matches!(
+            intrinsic,
+            flux_hir::Intrinsic::DropInPlace
+                | flux_hir::Intrinsic::IsCopy
+                | flux_hir::Intrinsic::SizeOfVal
+                | flux_hir::Intrinsic::AlignOfVal
+                | flux_hir::Intrinsic::DiscriminantValue
+                | flux_hir::Intrinsic::SizedDispatch
+        )
+    });
+}
+
+fn expand_selected_intrinsics(
+    items: &ItemTree,
+    sigs: &Signatures,
+    discriminants: &crate::Discriminants,
+    body: &mut Body,
+    selected: impl Fn(flux_hir::Intrinsic) -> bool,
+) {
     let unwinding = body.has_unwind();
     let mut intrinsic_blocks = Vec::new();
     let layouts = crate::layout::Layouts::new(items, sigs, discriminants);
@@ -2025,7 +2055,7 @@ pub fn expand_intrinsics(
             continue;
         };
         let data = &items.functions[func];
-        let Some(intrinsic) = data.intrinsic else {
+        let Some(intrinsic) = data.intrinsic.filter(|&intrinsic| selected(intrinsic)) else {
             continue;
         };
         if unwinding {

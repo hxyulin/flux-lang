@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct FrameAllocation {
     pub ty: Ty,
     pub value: Value,
+    pub align: Option<u64>,
 }
 
 // Retain the original allocation so pointer identity cannot be reused while
@@ -53,10 +54,29 @@ impl Evaluator<'_> {
         origin: LocalOrigin,
         range: TextRange,
     ) -> Result<&FrameAllocation, EvalError> {
-        self.frame_memory
-            .get(&origin.token)
-            .ok_or_else(|| error(range, "dangling reference to local constant storage".into()))
+        self.frame_memory.get(&origin.token).ok_or_else(|| {
+            let message = if self.was_freed(origin.token) {
+                "use after free"
+            } else {
+                "dangling reference to local constant storage"
+            };
+            error(range, message.into())
+        })
     }
+    pub(super) fn allocation_align(
+        &mut self,
+        value: &Value,
+        ty: Ty,
+        range: TextRange,
+    ) -> Result<u64, EvalError> {
+        if let Value::FramePointer { origin, .. } = value
+            && let Some(align) = self.frame_allocation(*origin, range)?.align
+        {
+            return Ok(align);
+        }
+        Ok(self.view_layout(ty, range)?.align)
+    }
+
     pub(super) fn sync_frame(&self, locals: &mut [Option<Value>]) {
         if let Some(frame) = self.frame_slots.last() {
             for &(index, token) in frame {
@@ -228,7 +248,8 @@ impl Evaluator<'_> {
                 .ok_or_else(|| error(range, "use of an uninitialized value".into()))?
                 .clone();
             let ty = body.locals[place.local].ty.subst(generics);
-            if !shared_cell
+            if !self.is_runtime()
+                && !shared_cell
                 && mutable != flux_ty::Mutability::Mut
                 && self.inline_interior(&value, ty)
             {
@@ -245,8 +266,14 @@ impl Evaluator<'_> {
             let origin = self.local_origin(place.local, writable);
             if !self.frame_memory.contains_key(&origin.token) {
                 let value = self.byte_storage(value, ty, range)?;
-                self.frame_memory
-                    .insert(origin.token, FrameAllocation { ty, value });
+                self.frame_memory.insert(
+                    origin.token,
+                    FrameAllocation {
+                        ty,
+                        value,
+                        align: None,
+                    },
+                );
                 self.frame_slots
                     .last_mut()
                     .unwrap()
@@ -263,6 +290,22 @@ impl Evaluator<'_> {
                 &place.projection[..],
             )
         };
+        if self.is_runtime()
+            && projection.is_empty()
+            && let Value::DynPointer {
+                pointer,
+                concrete,
+                object,
+                ..
+            } = pointer
+        {
+            return Ok(Value::DynPointer {
+                pointer,
+                concrete,
+                object,
+                mutable,
+            });
+        }
         let mut pointer =
             self.projected_address(pointer, source, projection, locals, target, range)?;
         if mutable == flux_ty::Mutability::Not {
@@ -311,11 +354,9 @@ impl Evaluator<'_> {
         place: &'p Place,
         range: TextRange,
     ) -> Result<Option<Dereference<'p>>, EvalError> {
-        let Some(index) = place
-            .projection
-            .iter()
-            .rposition(|p| *p == ProjectionElem::Deref)
-        else {
+        let Some(index) = place.projection.iter().rposition(|p| {
+            *p == ProjectionElem::Deref || (self.is_runtime() && *p == ProjectionElem::BoxDeref)
+        }) else {
             return Ok(None);
         };
         let base = Place {
@@ -324,6 +365,11 @@ impl Evaluator<'_> {
         };
         let source = body.place_ty(&base, self.sigs).subst(generics);
         let pointer = self.operand(body, locals, generics, &Operand::Copy(base), range)?;
+        let (pointer, source) = if self.is_runtime() {
+            self.runtime_place_pointer(pointer, source, range)?
+        } else {
+            (pointer, source)
+        };
         Ok(Some(Dereference {
             pointer,
             source,
@@ -393,6 +439,48 @@ impl Evaluator<'_> {
         self.initialized(&value, target, range)?;
         let (base, _, offset) = self.pointer_origin(pointer.clone(), pointer_ty, range)?;
         let target_layout = self.view_layout(target, range)?;
+        if self.is_runtime()
+            && let Value::RawAddr(address) = base
+        {
+            let address = address.wrapping_add(offset);
+            if address == 0 {
+                return Err(error(range, "null pointer write".into()));
+            }
+            if address % target_layout.align != 0 {
+                return Err(error(range, "misaligned write".into()));
+            }
+            if target_layout.size == 0 {
+                return Ok(());
+            }
+            return Err(error(
+                range,
+                "writing through a pointer without provenance".into(),
+            ));
+        }
+        if let Value::Static(id) = base
+            && self.is_runtime()
+        {
+            let ty = self.sigs.consts[id];
+            if !self.items.consts[id].is_static_mut()
+                && !flux_solve::traits::has_interior_mutability(self.items, self.sigs, ty)
+            {
+                return Err(error(range, "writing to read-only memory".into()));
+            }
+            let mut storage = self.static_value(id, range)?;
+            let layout = self.view_layout(ty, range)?;
+            if offset
+                .checked_add(target_layout.size)
+                .is_none_or(|end| end > layout.size)
+            {
+                return Err(error(range, "out-of-bounds write".into()));
+            }
+            if layout.align < target_layout.align || offset % target_layout.align != 0 {
+                return Err(error(range, "misaligned write".into()));
+            }
+            self.overwrite_bytes(&mut storage, ty, offset, &value, target, range)?;
+            self.static_memory.insert(id, storage);
+            return Ok(());
+        }
         let origin =
             Self::frame_write_origin(&base, offset, target_layout.size).ok_or_else(|| {
                 error(
@@ -412,7 +500,9 @@ impl Evaluator<'_> {
                 "constant pointer write is out of bounds".into(),
             ));
         }
-        if layout.align < target_layout.align || offset % target_layout.align != 0 {
+        if self.allocation_align(&base, ty, range)? < target_layout.align
+            || offset % target_layout.align != 0
+        {
             return Err(error(range, "unaligned constant pointer write".into()));
         }
         let mut allocation = self.frame_memory.remove(&origin.token).unwrap();

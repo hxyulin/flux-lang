@@ -34,6 +34,8 @@ pub(crate) mod bytes;
 pub use bytes::Bytes;
 mod copy;
 mod frame_memory;
+mod runtime;
+pub use runtime::{Execution, execute};
 mod zeroed;
 use frame_memory::FrameAllocation;
 
@@ -514,6 +516,7 @@ pub struct Evaluator<'a> {
     /// The callees asked for that had no MIR, in order.
     pub(crate) unbuilt_functions: Vec<FunctionId>,
     steps: u64,
+    runtime: Option<runtime::Runtime<'a>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -542,6 +545,7 @@ impl<'a> Evaluator<'a> {
             unbuilt: Vec::new(),
             unbuilt_functions: Vec::new(),
             steps: 0,
+            runtime: None,
             promoted: Vec::new(),
             inline_constants: Vec::new(),
             inline_depth: 0,
@@ -1207,16 +1211,9 @@ impl<'a> Evaluator<'a> {
         range: TextRange,
     ) -> Result<Value, EvalError> {
         let mut ty = pointer_pointee(source_ty).ok_or_else(|| unsupported_view(range))?;
-        let mut view = &value;
-        while let Value::PointerView { pointer, .. } = view {
-            view = pointer;
-        }
-        let mut sequence_len = ty.array_len().or_else(|| match view {
-            Value::PointerOffset { len, .. } => *len,
-            Value::FramePointer { ty, .. } => ty.array_len(),
-            Value::Ref(inner) | Value::InteriorRef(inner) => inner.array_len(),
-            _ => None,
-        });
+        let mut sequence_len = ty
+            .array_len()
+            .or_else(|| self.slice_pointer_len(&value, source_ty, range).ok());
         let (pointer, source, mut offset) = self.pointer_origin(value, source_ty, range)?;
         let mut variant = 0;
         let mut metadata = None;
@@ -1296,6 +1293,23 @@ impl<'a> Evaluator<'a> {
             offset = offset
                 .checked_add(delta)
                 .ok_or_else(|| unsupported_view(range))?;
+        }
+        if self.is_runtime()
+            && let Value::RawAddr(address) = pointer
+            && let Some(pointee) = pointer_pointee(target)
+        {
+            if !self.sigs.is_unsized(pointee) && self.view_layout(pointee, range)?.size == 0 {
+                return Ok(Value::RawAddr(address.wrapping_add(offset)));
+            }
+            if sequence_len == Some(0) && matches!(pointee.kind(), TyKind::Slice(_) | TyKind::Str) {
+                return Ok(Value::PointerOffset {
+                    pointer: Arc::new(pointer),
+                    source,
+                    offset,
+                    target,
+                    len: Some(0),
+                });
+            }
         }
         let storage = self.allocation_type(&pointer, source, range)?;
         let layout = self.view_layout(storage, range)?;
@@ -1438,14 +1452,14 @@ impl<'a> Evaluator<'a> {
             if *offset == 0
                 && *len == Some(0)
                 && let Value::RawAddr(address) = **base
-                && matches!(to.kind(), TyKind::Slice(_))
+                && (matches!(to.kind(), TyKind::Slice(_)) || (self.is_runtime() && to == Ty::STR))
                 && address != 0
                 && address % self.view_layout(to, range)?.align == 0
             {
                 return Ok(Value::unit());
             }
             let from = self.allocation_type(base, *allocation, range)?;
-            let base_align = self.view_layout(from, range)?.align;
+            let base_align = self.allocation_align(base, from, range)?;
             let align = if *offset == 0 {
                 base_align
             } else {
@@ -1474,6 +1488,25 @@ impl<'a> Evaluator<'a> {
                 return Err(error(range, "invalid utf-8 in constant reference".into()));
             }
             return Ok(result);
+        }
+        if self.is_runtime()
+            && let Value::RawAddr(address) = pointer
+        {
+            let ty = pointer_pointee(target).ok_or_else(|| unsupported_view(range))?;
+            let layout = self.view_layout(ty, range)?;
+            if *address == 0 {
+                return Err(error(range, "null pointer dereference".into()));
+            }
+            if *address % layout.align != 0 {
+                return Err(error(range, "misaligned read".into()));
+            }
+            if layout.size == 0 && !self.sigs.is_unsized(ty) {
+                return self.zero_sized(ty, range);
+            }
+            return Err(error(
+                range,
+                "dereferencing a pointer without provenance".into(),
+            ));
         }
         let value = match pointer {
             Value::FramePointer { origin, .. } => {
@@ -1521,7 +1554,7 @@ impl<'a> Evaluator<'a> {
         }
         let stored = self.view_layout(from, range)?;
         let viewed = self.view_layout(to, range)?;
-        if !stored.exact || stored.align < viewed.align {
+        if !stored.exact || self.allocation_align(pointer, from, range)? < viewed.align {
             return Err(unsupported_view(range));
         }
         let result = self.memory_view(&value, from, 0, to, metadata, range, 0)?;
@@ -1698,7 +1731,7 @@ impl<'a> Evaluator<'a> {
         depth: u32,
     ) -> Result<Value, EvalError> {
         self.steps += 1;
-        if self.steps > STEP_LIMIT {
+        if self.steps > STEP_LIMIT && !self.is_runtime() {
             return Err(error(
                 range,
                 "constant evaluation is taking a long time".into(),
@@ -1983,6 +2016,9 @@ impl<'a> Evaluator<'a> {
     }
 
     fn charge_view(&mut self, fields: u64, range: TextRange) -> Result<(), EvalError> {
+        if self.is_runtime() && fields <= MAX_ELEMENTS {
+            return Ok(());
+        }
         self.view_nodes = self
             .view_nodes
             .checked_add(fields)
@@ -2088,7 +2124,9 @@ impl<'a> Evaluator<'a> {
         if let TyKind::Adt(adt, _) = ty.kind() {
             self.validate_lang_fields(adt.strukt, fields, range)?;
         }
-        if let Some(pointee) = flux_solve::box_pointee(ty) {
+        if !self.is_runtime()
+            && let Some(pointee) = flux_solve::box_pointee(ty)
+        {
             let layout = self.view_layout(pointee, range)?;
             // There is no const heap allocator here. A nonempty Box cannot
             // acquire ownership of promoted/read-only data by changing types.
@@ -2274,6 +2312,38 @@ impl<'a> Evaluator<'a> {
         generics: GenericArgs,
         range: TextRange,
     ) -> Result<Value, EvalError> {
+        if self.is_runtime()
+            && matches!(value, Value::RawAddr(_))
+            && projection.first() == Some(&ProjectionElem::Deref)
+        {
+            let root = root.subst(generics);
+            let value = self.pointer_value(value, root, root, range)?;
+            let pointee = self.projection_type(root, &projection[..1]);
+            return self.projected_value(locals, &value, &projection[1..], pointee, &[], range);
+        }
+        if self.is_runtime()
+            && projection.contains(&ProjectionElem::BoxDeref)
+            && let Some(deref) = projection
+                .iter()
+                .rposition(|elem| matches!(elem, ProjectionElem::Deref | ProjectionElem::BoxDeref))
+        {
+            let root = root.subst(generics);
+            let prefix = &projection[..deref];
+            let source = self.projection_type(root, prefix);
+            let pointer = self.projected_value(locals, value, prefix, root, &[], range)?;
+            let (pointer, source) = self.runtime_place_pointer(pointer, source, range)?;
+            let target = self.projection_type(root, projection);
+            let target = Ty::raw_ptr(flux_ty::Mutability::Not, target);
+            let pointer = self.projected_address(
+                pointer,
+                source,
+                &projection[deref + 1..],
+                locals,
+                target,
+                range,
+            )?;
+            return self.pointer_value(&pointer, target, target, range);
+        }
         if let Value::Memory { ty, .. } = value {
             let ty = *ty;
             let first_deref = projection
@@ -2624,7 +2694,8 @@ impl<'a> Evaluator<'a> {
             .in_progress
             .first()
             .is_some_and(|c| self.items.consts[c.konst].is_static.is_some());
-        if !in_static
+        if !self.is_runtime()
+            && !in_static
             && (self.items.consts[id].is_static_mut()
                 || flux_solve::traits::has_interior_mutability(
                     self.items,
@@ -2956,6 +3027,11 @@ impl<'a> Evaluator<'a> {
             .push(self.borrow_frames.pop().unwrap_or_default());
         self.frame_slots.push(Vec::new());
         let result = self.run_body(body, &mut locals, generics, depth, checked, caller_location);
+        if self.is_runtime()
+            && let Err(error) = &result
+        {
+            self.runtime_failure(body, error);
+        }
         self.frame_slots.pop();
         self.promoted.pop();
         self.inline_constants.pop();
@@ -2986,7 +3062,7 @@ impl<'a> Evaluator<'a> {
             for statement in &data.statements {
                 self.sync_frame(locals);
                 self.steps += 1;
-                if self.steps > STEP_LIMIT {
+                if self.steps > STEP_LIMIT && !self.is_runtime() {
                     return Err(error(
                         statement.range,
                         "constant evaluation is taking a long time".to_owned(),
@@ -3008,6 +3084,7 @@ impl<'a> Evaluator<'a> {
                 if let StatementKind::Assign(dest, rvalue) = &statement.kind {
                     if let Some(Some(Value::Static(_))) = locals.get(dest.local.index())
                         && !dest.projection.is_empty()
+                        && !self.is_runtime()
                     {
                         return Err(error(statement.range, self.static_write().to_owned()));
                     }
@@ -3624,6 +3701,28 @@ impl<'a> Evaluator<'a> {
                             .ok_or_else(|| error(range, "entering unreachable code".into()))?;
                         continue;
                     }
+                    if self.is_runtime() {
+                        let function = &self.items.functions[*func];
+                        let name = function.name.as_str();
+                        let runtime_intrinsic = crate::mono::atomic_intrinsic(name).is_some()
+                            || matches!(
+                                function.intrinsic,
+                                Some(flux_hir::Intrinsic::BlackBox | flux_hir::Intrinsic::SpinLoop)
+                            );
+                        if runtime_intrinsic {
+                            let values = args
+                                .iter()
+                                .map(|arg| self.operand(body, locals, generics, arg, range))
+                                .collect::<Result<_, _>>()?;
+                            self.release_frame(locals);
+                            let args = Ty::list(&subst_list(generic_args, generics));
+                            let value = self.foreign(*func, values, args, range)?;
+                            self.frame_assign(body, locals, generics, dest, value, range)?;
+                            block = target
+                                .ok_or_else(|| error(range, "entering unreachable code".into()))?;
+                            continue;
+                        }
+                    }
                     // Only code generation expands the remaining intrinsics.
                     if self.items.functions[*func].intrinsic.is_some() {
                         return Err(error(
@@ -3655,6 +3754,36 @@ impl<'a> Evaluator<'a> {
                         None => return Err(error(range, "entering unreachable code".to_owned())),
                     }
                 }
+                TerminatorKind::CallIndirect {
+                    callee,
+                    args,
+                    dest,
+                    target,
+                } if self.is_runtime() => {
+                    let Value::Function(instance) =
+                        self.operand(body, locals, generics, callee, range)?
+                    else {
+                        return Err(error(range, "invalid function pointer".into()));
+                    };
+                    let values = args
+                        .iter()
+                        .map(|arg| self.operand(body, locals, generics, arg, range))
+                        .collect::<Result<_, _>>()?;
+                    let file = body
+                        .owner
+                        .map_or(FileId::UNKNOWN, |id| self.items.functions[id].loc.file);
+                    self.release_frame(locals);
+                    let value = self.call(
+                        instance,
+                        values,
+                        depth,
+                        range,
+                        checked,
+                        (file, range.start()),
+                    )?;
+                    self.frame_assign(body, locals, generics, dest, value, range)?;
+                    target.ok_or_else(|| error(range, "entering unreachable code".into()))?
+                }
                 // Reported by type checking.
                 TerminatorKind::CallIndirect { .. } => {
                     return Err(error(
@@ -3679,10 +3808,11 @@ impl<'a> Evaluator<'a> {
                     *target
                 }
                 TerminatorKind::Return => {
+                    let ty = body.locals[Body::RETURN].ty.subst(generics);
                     let mut value = locals[Body::RETURN.index()]
                         .take()
+                        .or_else(|| (self.is_runtime() && ty == Ty::UNIT).then(Value::unit))
                         .ok_or_else(|| error(range, "constant has no value".into()))?;
-                    let ty = body.locals[Body::RETURN].ty.subst(generics);
                     self.materialize_storage(&mut value, ty, range)?;
                     self.initialized(&value, ty, range)?;
                     return Ok(value);
@@ -3700,13 +3830,32 @@ impl<'a> Evaluator<'a> {
     /// call.
     fn call(
         &mut self,
-        instance: flux_ty::Instance,
-        args: Vec<Value>,
+        mut instance: flux_ty::Instance,
+        mut args: Vec<Value>,
         depth: u32,
         range: TextRange,
         checked: bool,
         location: (FileId, u32),
     ) -> Result<Value, EvalError> {
+        if self.is_runtime()
+            && let Some(slot) =
+                crate::vtable::method_index(self.items, self.sigs, instance.function, instance.args)
+            && let Some(Value::DynPointer {
+                pointer,
+                concrete,
+                object,
+                ..
+            }) = args.first()
+        {
+            let entries = crate::vtable::entries(self.items, self.sigs, *object, *concrete);
+            let Some(crate::vtable::Entry::Method(method)) =
+                entries.get(slot - crate::vtable::HEADER)
+            else {
+                return Err(error(range, "invalid virtual method".into()));
+            };
+            args[0] = pointer.as_ref().clone();
+            instance = *method;
+        }
         let instance = flux_solve::traits::resolve_instance(self.items, self.sigs, instance);
         let func: FunctionId = instance.function;
         if flux_ty::const_dependencies::queries_pointer_metadata(self.items, func)
@@ -3714,7 +3863,13 @@ impl<'a> Evaluator<'a> {
         {
             self.check_field_layout_dependency(ty, range)?;
         }
-        let callee = if let Some(body) = self.functions.get(func) {
+        let runtime = self.is_runtime();
+        if runtime && self.items.functions[func].is_extern {
+            return self.foreign(func, args, instance.args, range);
+        }
+        let callee = if runtime {
+            self.runtime_body(instance)
+        } else if let Some(body) = self.functions.get(func) {
             Some(body)
         } else if let Some(provider) = self.imported_provider {
             provider
@@ -3750,7 +3905,7 @@ impl<'a> Evaluator<'a> {
         self.run(
             callee,
             args,
-            instance.args,
+            if runtime { &[] } else { instance.args },
             depth + 1,
             checked,
             caller_location,
@@ -4163,6 +4318,26 @@ impl<'a> Evaluator<'a> {
         wrapping: bool,
     ) -> Result<Value, EvalError> {
         match rvalue {
+            Rvalue::WithAddr(ptr, address) if self.is_runtime() => {
+                let ty = body.operand_ty(ptr, self.sigs).subst(generics);
+                let ptr = self.operand(body, locals, generics, ptr, range)?;
+                let Value::Int { bits, .. } =
+                    self.operand(body, locals, generics, address, range)?
+                else {
+                    return Err(error(
+                        range,
+                        "pointer mapping needs an integer address".into(),
+                    ));
+                };
+                let original = self.runtime_address(ptr.clone(), ty, false, range)?;
+                self.pointer_byte_offset(
+                    ptr,
+                    ty,
+                    i128::from(bits as u64) - i128::from(original),
+                    true,
+                    range,
+                )
+            }
             Rvalue::WithAddr(..) => Err(error(
                 range,
                 "pointer address mapping is not supported in constants".into(),
@@ -4326,7 +4501,16 @@ impl<'a> Evaluator<'a> {
                 mutability,
                 place,
                 ..
-            } if (*mutability == flux_ty::Mutability::Mut
+            } if (self.is_runtime()
+                && (place.projection.contains(&ProjectionElem::BoxDeref)
+                    || place
+                        .projection
+                        .iter()
+                        .filter(|elem| **elem == ProjectionElem::Deref)
+                        .take(2)
+                        .count()
+                        == 2)
+                || *mutability == flux_ty::Mutability::Mut
                 || !place.projection.contains(&ProjectionElem::Deref)
                     && matches!(
                         body.locals[place.local].kind,
@@ -4355,10 +4539,11 @@ impl<'a> Evaluator<'a> {
                     .copied()
                     .flatten()
                     .is_some_and(|o| self.frame_memory.contains_key(&o.token)))
-                && !matches!(
-                    locals.get(place.local.index()),
-                    Some(Some(Value::Static(_) | Value::StaticPart { .. }))
-                ) =>
+                && (self.is_runtime()
+                    || !matches!(
+                        locals.get(place.local.index()),
+                        Some(Some(Value::Static(_) | Value::StaticPart { .. }))
+                    )) =>
             {
                 self.frame_address(body, locals, generics, place, *raw, *mutability, range)
             }
@@ -4621,7 +4806,7 @@ impl<'a> Evaluator<'a> {
                 };
                 let ty = body.place_ty(place, self.sigs).subst(generics);
                 // Keep temporary UnsafeCell borrows within the supported constant rules.
-                if self.inline_lang(&value, ty, &["unsafe_cell"]) {
+                if !self.is_runtime() && self.inline_lang(&value, ty, &["unsafe_cell"]) {
                     return Err(error(
                         range,
                         "borrowing UnsafeCell in constants is not supported yet".into(),
@@ -4852,6 +5037,30 @@ impl<'a> Evaluator<'a> {
             Rvalue::Cast(op, to) => {
                 let value = self.operand(body, locals, generics, op, range)?;
                 let from = body.operand_ty(op, self.sigs).subst(generics);
+                let target = to.subst(generics);
+                if self.is_runtime() {
+                    if pointer_pointee(from).is_some_and(|pointee| self.interior_cell(pointee))
+                        && matches!(target.kind(), TyKind::RawPtr(flux_ty::Mutability::Mut, _))
+                        && let Some(pointer) =
+                            self.runtime_cell_cast(&value, from, target, range)?
+                    {
+                        return Ok(pointer);
+                    }
+                    if (from.is_pointer() || matches!(from.kind(), TyKind::FnPtr(_)))
+                        && let Some(ty) = target.scalar_int()
+                    {
+                        let bits = self.runtime_address(value, from, true, range)?;
+                        return Ok(Value::Int {
+                            bits: truncate(u128::from(bits), ty),
+                            ty,
+                        });
+                    }
+                    if let Value::Int { bits, ty } = value
+                        && matches!(target.kind(), TyKind::RawPtr(_, pointee) if !self.sigs.is_unsized(pointee))
+                    {
+                        return Ok(self.runtime_from_address(sign_extend(bits, ty) as u64, target));
+                    }
+                }
                 if let Some(view) =
                     self.frame_slice_view(&value, from, to.subst(generics), range)?
                 {
@@ -4988,12 +5197,16 @@ impl<'a> Evaluator<'a> {
                 }
             }
             Rvalue::BinaryOp(op, l, r) => {
-                // Pointer values do not carry concrete runtime addresses here.
-                // Never compare their referents or synthesize an address order.
-                if matches!(body.operand_ty(l, self.sigs).kind(), TyKind::RawPtr(..)) {
+                let pointer = body.operand_ty(l, self.sigs).subst(generics);
+                if matches!(pointer.kind(), TyKind::RawPtr(..)) {
+                    if self.is_runtime() {
+                        let left = self.operand(body, locals, generics, l, range)?;
+                        let right = self.operand(body, locals, generics, r, range)?;
+                        return self.runtime_pointer_cmp(*op, left, right, pointer, range);
+                    }
                     return Err(error(
                         range,
-                        "pointers cannot be reliably compared during const eval".to_owned(),
+                        "pointers cannot be reliably compared during const eval".into(),
                     ));
                 }
                 let l = self.operand(body, locals, generics, l, range)?;

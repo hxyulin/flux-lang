@@ -196,6 +196,14 @@ impl Bytes {
         self.initialized[offset as usize..end as usize].fill(false);
     }
 
+    pub(super) fn from_data(data: &[u8]) -> Self {
+        Self {
+            data: SmallVec::from_slice(data),
+            initialized: smallvec![true; data.len()],
+            relocations: BTreeMap::new(),
+        }
+    }
+
     fn new(size: u64) -> Self {
         Self {
             data: smallvec![0; size as usize],
@@ -223,6 +231,16 @@ impl Bytes {
             .next_back()
             .filter(|&(start, pointer)| *start + pointer.part_len > offset)
             .map(|(_, pointer)| pointer)
+    }
+
+    pub(super) fn read_concrete(&self, range: TextRange) -> Result<Vec<u8>, EvalError> {
+        if !self.relocations.is_empty() {
+            return Err(error(range, "unable to read pointer as bytes".into()));
+        }
+        if self.initialized.contains(&false) {
+            return Err(error(range, "use of an uninitialized value".into()));
+        }
+        Ok(self.data.to_vec())
     }
 
     pub(super) fn read_bits(
@@ -261,6 +279,27 @@ impl Evaluator<'_> {
                 range,
                 "cannot transmute between types of different sizes".into(),
             ));
+        }
+        if self.is_runtime() && source.size == 8 {
+            if (from.is_pointer() || matches!(from.kind(), TyKind::FnPtr(_)))
+                && let Some(ty) = to.as_int()
+            {
+                let bits = self.runtime_address(value, from, true, range)?;
+                return Ok(Value::Int {
+                    bits: u128::from(bits),
+                    ty,
+                });
+            }
+            if let Value::Int { bits, .. } = value
+                && matches!(to.kind(), TyKind::FnPtr(_))
+            {
+                return self.runtime_function_at(bits as u64, range);
+            }
+            if let Value::Int { bits, .. } = value
+                && matches!(to.kind(), TyKind::RawPtr(..))
+            {
+                return Ok(self.runtime_from_address(bits as u64, to));
+            }
         }
         if !source.exact || !target.exact || source.size > MAX_ELEMENTS {
             return self.memory_value(&value, from, 0, to, range, 0);

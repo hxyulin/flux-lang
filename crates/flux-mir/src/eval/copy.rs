@@ -24,7 +24,7 @@ impl Evaluator<'_> {
         self.memory_value(&stored, stored_ty, offset, target, range, 0)
     }
 
-    fn copy_source_storage(
+    pub(super) fn copy_source_storage(
         &mut self,
         source: &Value,
         source_ty: Ty,
@@ -66,7 +66,10 @@ impl Evaluator<'_> {
         }
         let ty = self.allocation_type(&destination, pointer, range)?;
         let storage = self.view_layout(ty, range)?;
-        if !storage.exact || storage.align < layout.align || offset % layout.align != 0 {
+        if !storage.exact
+            || self.allocation_align(&destination, ty, range)? < layout.align
+            || offset % layout.align != 0
+        {
             return Err(error(range, "unaligned constant write_bytes".into()));
         }
         if offset
@@ -167,7 +170,7 @@ impl Evaluator<'_> {
                 let ty = self.allocation_type(pointer, pointer_ty, range)?;
                 let layout = self.view_layout(ty, range)?;
                 if !layout.exact
-                    || layout.align < element_layout.align
+                    || self.allocation_align(pointer, ty, range)? < element_layout.align
                     || offset % element_layout.align != 0
                 {
                     return Err(error(range, "unaligned constant copy".into()));
