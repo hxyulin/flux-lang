@@ -145,7 +145,6 @@ impl Evaluator<'_> {
             .flatten();
         if let Some(origin) = origin
             && let Some(allocation) = self.frame_memory.get(&origin.token)
-            && matches!(allocation.value, Value::Memory { .. })
         {
             let ty = allocation.ty;
             let target = body.place_ty(dest, self.sigs).subst(generics);
@@ -179,22 +178,7 @@ impl Evaluator<'_> {
             self.frame_memory.insert(origin.token, allocation);
             return result;
         }
-        let token = origin
-            .map(|origin| origin.token)
-            .filter(|token| self.frame_memory.contains_key(token));
-        if let Some(token) = token {
-            locals[dest.local.index()] = None;
-            locals[dest.local.index()] = Some(std::mem::replace(
-                &mut self.frame_memory.get_mut(&token).unwrap().value,
-                Value::unit(),
-            ));
-            let result = write(self, locals, dest, value, range);
-            self.frame_memory.get_mut(&token).unwrap().value =
-                locals[dest.local.index()].take().unwrap();
-            result
-        } else {
-            write(self, locals, dest, value, range)
-        }
+        write(self, locals, dest, value, range)
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn frame_address(
@@ -543,7 +527,7 @@ impl Evaluator<'_> {
             return Err(error(range, "unaligned constant pointer write".into()));
         }
         let mut allocation = self.frame_memory.remove(&origin.token).unwrap();
-        let result = self.write_memory(&mut allocation.value, ty, offset, target, value, range, 0);
+        let result = self.overwrite_bytes(&mut allocation.value, ty, offset, &value, target, range);
         self.frame_memory.insert(origin.token, allocation);
         result
     }
@@ -807,156 +791,5 @@ impl Evaluator<'_> {
             })
             .collect::<Result<Arc<[_]>, _>>()?;
         Ok(Value::Aggregate(fields))
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn write_memory(
-        &mut self,
-        stored: &mut Value,
-        ty: Ty,
-        offset: u64,
-        target: Ty,
-        value: Value,
-        range: TextRange,
-        depth: u32,
-    ) -> Result<(), EvalError> {
-        if depth > DEPTH_LIMIT {
-            return Err(unsupported_view(range));
-        }
-        if matches!(stored, Value::Memory { .. }) {
-            return self.overwrite_bytes(stored, ty, offset, &value, target, range);
-        }
-        if offset == 0 && ty == target {
-            *stored = value;
-            return Ok(());
-        }
-        if let Value::UnionBytes(bytes) = stored
-            && target == Ty::int(IntTy::U8)
-            && let Value::Int {
-                bits,
-                ty: IntTy::U8,
-            } = value
-        {
-            let byte = Arc::make_mut(bytes)
-                .get_mut(offset as usize)
-                .ok_or_else(|| unsupported_view(range))?;
-            *byte = bits as u8;
-            return Ok(());
-        }
-        if self.maybe_uninit(ty) {
-            // The first field is the payload. A write through a pointer to
-            // that payload keeps all other bytes in their prior state.
-            let field_ty = flux_solve::fields(self.sigs, ty)
-                .and_then(|fields| fields.first().copied())
-                .ok_or_else(|| unsupported_view(range))?;
-            let mut field = match stored {
-                Value::Union { field: 0, value } => (**value).clone(),
-                Value::ByteFill { byte, .. } => Value::ByteFill {
-                    ty: field_ty,
-                    byte: *byte,
-                },
-                Value::Uninit(_) | Value::Union { .. } => Value::Uninit(field_ty),
-                Value::UnionBytes(_)
-                    if offset == 0
-                        && self.view_layout(target, range)?.size
-                            == self.view_layout(field_ty, range)?.size =>
-                {
-                    Value::Uninit(field_ty)
-                }
-                Value::UnionBytes(_) => {
-                    self.memory_value(stored, ty, 0, field_ty, range, depth + 1)?
-                }
-                _ => return Err(unsupported_view(range)),
-            };
-            self.write_memory(
-                &mut field,
-                field_ty,
-                offset,
-                target,
-                value,
-                range,
-                depth + 1,
-            )?;
-            *stored = Value::Union {
-                field: 0,
-                value: Arc::new(field),
-            };
-            return Ok(());
-        }
-        if target == Ty::int(IntTy::U8)
-            && let Value::ByteFill { byte, .. } = *stored
-            && ty.as_int().is_some()
-        {
-            *stored = self.decode_byte_fill(ty, byte, range, depth)?;
-        }
-        if target == Ty::int(IntTy::U8)
-            && let (
-                Value::Int {
-                    bits: stored_bits, ..
-                },
-                Value::Int { bits: byte, .. },
-            ) = (&mut *stored, &value)
-            && ty.as_int().is_some()
-            && offset < self.view_layout(ty, range)?.size
-        {
-            let shift = offset * 8;
-            *stored_bits = (*stored_bits & !(0xffu128 << shift)) | ((byte & 0xff) << shift);
-            return Ok(());
-        }
-        if ty.scalar_int().is_some() || ty.as_float().is_some() || ty == Ty::BOOL {
-            return self.overwrite_bytes(stored, ty, offset, &value, target, range);
-        }
-        if matches!(stored, Value::Uninit(_)) {
-            *stored = self.expand_storage(ty, range)?;
-        } else if let Value::ByteFill { byte, .. } = *stored {
-            *stored = self.expand_byte_fill(ty, byte, range)?;
-        }
-        let (variant, fields) = match stored {
-            Value::Aggregate(fields) => (0, fields),
-            Value::Variant { index, fields, .. } => (*index, fields),
-            _ => {
-                return Err(error(
-                    range,
-                    "partial scalar writes in constants are not supported yet".into(),
-                ));
-            }
-        };
-        let target_size = self.view_layout(target, range)?.size;
-        if let TyKind::Array(element, _) = ty.kind() {
-            let stride = self.view_layout(element, range)?.size;
-            let index = offset.checked_div(stride).unwrap_or(0);
-            let within = offset.checked_rem(stride).unwrap_or(0);
-            if within
-                .checked_add(target_size)
-                .is_none_or(|end| end > stride)
-            {
-                return Err(unsupported_view(range));
-            }
-            let field = Arc::make_mut(fields)
-                .get_mut(index as usize)
-                .ok_or_else(|| unsupported_view(range))?;
-            return self.write_memory(field, element, within, target, value, range, depth + 1);
-        }
-        let index = self.memory_fields(ty, variant, range)?;
-        let end = offset
-            .checked_add(target_size)
-            .ok_or_else(|| unsupported_view(range))?;
-        let next = index.partition_point(|field| field.at <= offset);
-        if let Some(field) = next.checked_sub(1).and_then(|i| index.get(i))
-            && end <= field.end
-        {
-            return self.write_memory(
-                &mut Arc::make_mut(fields)[field.index as usize],
-                field.ty,
-                offset - field.at,
-                target,
-                value,
-                range,
-                depth + 1,
-            );
-        }
-        Err(error(
-            range,
-            "constant pointer write does not select a represented field".into(),
-        ))
     }
 }

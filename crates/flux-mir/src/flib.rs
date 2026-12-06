@@ -974,8 +974,8 @@ impl Encode for Value {
             Self::Memory { ty, bytes } => {
                 18u8.encode(e)?;
                 ty.encode(e)?;
-                bytes.data().encode(e)?;
-                bytes.initialized.as_slice().encode(e)?;
+                bytes.data().as_ref().encode(e)?;
+                bytes.initialized_bits().as_ref().encode(e)?;
                 bytes.relocations.len().encode(e)?;
                 if bytes.has_partial_pointers() {
                     return Err(Error::new(
@@ -1197,11 +1197,11 @@ impl Decode for Value {
                     }
                     Ok(Self::Memory {
                         ty,
-                        bytes: Arc::new(crate::eval::Bytes {
-                            data: smallvec::SmallVec::from_vec(data),
-                            initialized: smallvec::SmallVec::from_vec(initialized),
+                        bytes: Arc::new(crate::eval::Bytes::from_parts(
+                            smallvec::SmallVec::from_vec(data),
+                            smallvec::SmallVec::from_vec(initialized),
                             relocations,
-                        }),
+                        )),
                     })
                 }
                 _ => Err(Error::new("invalid MIR metadata tag")),

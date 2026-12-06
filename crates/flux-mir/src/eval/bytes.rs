@@ -1,5 +1,6 @@
 //! The target byte representation used by constant reinterpretation.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -10,6 +11,9 @@ use super::{
     pointer_pointee, unsupported_view,
 };
 use crate::layout::{Shape, TagEncoding};
+
+mod paged;
+use paged::Paged;
 
 /// CTFE can copy a pointer's representation without knowing its machine address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,17 +77,87 @@ impl Relocation {
 }
 
 /// Bytes and provenance for an allocation of constant storage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Bytes {
-    pub(crate) data: SmallVec<[u8; 16]>,
-    pub(crate) initialized: SmallVec<[bool; 16]>,
+    data: SmallVec<[u8; 16]>,
+    initialized: SmallVec<[bool; 16]>,
     pub(crate) relocations: BTreeMap<u64, Relocation>,
+    paged: Option<Box<Paged>>,
 }
+
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Self) -> bool {
+        if self.byte_len() != other.byte_len() {
+            return false;
+        }
+        let same_payload = match (&self.paged, &other.paged) {
+            (None, None) => self.data == other.data && self.initialized == other.initialized,
+            (Some(left), Some(right)) => left.matches(right),
+            (Some(paged), None) => paged.matches_dense(&other.data, &other.initialized),
+            (None, Some(paged)) => paged.matches_dense(&self.data, &self.initialized),
+        };
+        same_payload && self.relocations == other.relocations
+    }
+}
+
+impl Eq for Bytes {}
 
 impl Bytes {
     /// The byte storage, with zeroes in unwritten bytes.
-    pub fn data(&self) -> &[u8] {
-        &self.data
+    pub fn data(&self) -> Cow<'_, [u8]> {
+        self.data_range(0, self.byte_len())
+    }
+
+    /// Copy a complete allocation's bytes into an equally sized destination.
+    pub fn copy_data(&self, destination: &mut [u8]) {
+        assert_eq!(self.byte_len(), destination.len() as u64);
+        if let Some(paged) = &self.paged {
+            paged.copy_data(0, destination);
+        } else {
+            destination.copy_from_slice(&self.data);
+        }
+    }
+
+    fn data_range(&self, offset: u64, size: u64) -> Cow<'_, [u8]> {
+        if let Some(paged) = &self.paged {
+            let mut data = vec![0; size as usize];
+            paged.copy_data(offset, &mut data);
+            Cow::Owned(data)
+        } else {
+            Cow::Borrowed(&self.data[offset as usize..(offset + size) as usize])
+        }
+    }
+
+    pub(crate) fn initialized_bits(&self) -> Cow<'_, [bool]> {
+        if let Some(paged) = &self.paged {
+            let mut initialized = vec![paged.default.is_some(); paged.len as usize];
+            paged.pages(0, paged.len, |at, _, init| {
+                initialized[at as usize..at as usize + init.len()].copy_from_slice(init);
+            });
+            Cow::Owned(initialized)
+        } else {
+            Cow::Borrowed(&self.initialized)
+        }
+    }
+
+    /// The allocation's size in bytes.
+    pub fn byte_len(&self) -> u64 {
+        self.paged
+            .as_ref()
+            .map_or(self.data.len() as u64, |bytes| bytes.len)
+    }
+
+    pub(crate) fn from_parts(
+        data: SmallVec<[u8; 16]>,
+        initialized: SmallVec<[bool; 16]>,
+        relocations: BTreeMap<u64, Relocation>,
+    ) -> Self {
+        Self {
+            data,
+            initialized,
+            relocations,
+            paged: None,
+        }
     }
 
     /// Pointer relocations in allocation order.
@@ -100,12 +174,25 @@ impl Bytes {
     }
 
     fn copy_from(&mut self, offset: u64, source: &Self) {
-        let start = offset as usize;
-        let end = start + source.data.len();
-        self.data[start..end].copy_from_slice(&source.data);
-        self.initialized[start..end].copy_from_slice(&source.initialized);
+        self.copy_payload(offset, source, 0, source.byte_len());
         for (&at, pointer) in &source.relocations {
             self.insert_relocation(offset + at, pointer.clone());
+        }
+    }
+
+    fn copy_payload(&mut self, offset: u64, source: &Self, from: u64, len: u64) {
+        if let Some(paged) = &source.paged {
+            self.fill(offset, len, paged.default);
+            paged.pages(from, len, |at, data, initialized| {
+                self.write_payload(offset + at, data, Some(initialized));
+            });
+        } else {
+            let at = from as usize..(from + len) as usize;
+            self.write_payload(
+                offset,
+                &source.data[at.clone()],
+                Some(&source.initialized[at]),
+            );
         }
     }
 
@@ -144,10 +231,8 @@ impl Bytes {
 
     fn slice(&self, offset: u64, size: u64) -> Self {
         let end = offset + size;
-        let at = offset as usize..end as usize;
         let mut storage = Self::new(size);
-        storage.data.copy_from_slice(&self.data[at.clone()]);
-        storage.initialized.copy_from_slice(&self.initialized[at]);
+        storage.copy_payload(0, self, offset, size);
         if size != 0 {
             for (&start, pointer) in self.relocations.range(self.first_overlap(offset)..end) {
                 let left = start.max(offset);
@@ -192,8 +277,7 @@ impl Bytes {
                 self.relocations.insert(end, pointer);
             }
         }
-        self.data[offset as usize..end as usize].fill(0);
-        self.initialized[offset as usize..end as usize].fill(false);
+        self.fill(offset, size, None);
     }
 
     pub(super) fn from_data(data: &[u8]) -> Self {
@@ -201,21 +285,73 @@ impl Bytes {
             data: SmallVec::from_slice(data),
             initialized: smallvec![true; data.len()],
             relocations: BTreeMap::new(),
+            paged: None,
         }
     }
 
     fn new(size: u64) -> Self {
+        if size > MAX_ELEMENTS {
+            return Self {
+                data: SmallVec::new(),
+                initialized: SmallVec::new(),
+                relocations: BTreeMap::new(),
+                paged: Some(Box::new(Paged::new(size))),
+            };
+        }
         Self {
             data: smallvec![0; size as usize],
             initialized: smallvec![false; size as usize],
             relocations: BTreeMap::new(),
+            paged: None,
         }
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) {
+        self.write_payload(offset, data, None);
+    }
+
+    fn fill(&mut self, offset: u64, size: u64, value: Option<u8>) {
+        if let Some(paged) = &mut self.paged {
+            paged.fill(offset, size, value);
+            return;
+        }
+        let at = offset as usize..(offset + size) as usize;
+        self.data[at.clone()].fill(value.unwrap_or(0));
+        self.initialized[at].fill(value.is_some());
+    }
+
+    fn all_initialized(&self, offset: u64, size: u64) -> bool {
+        if let Some(paged) = &self.paged {
+            return paged.initialized(offset, size);
+        }
+        !self.initialized[offset as usize..(offset + size) as usize].contains(&false)
+    }
+
+    fn uniform(&self, offset: u64, size: u64) -> Option<u8> {
+        if self.relocation_overlapping(offset, size).is_some() {
+            return None;
+        }
+        if let Some(paged) = &self.paged {
+            return paged.uniform(offset, size);
+        }
+        let data = &self.data[offset as usize..(offset + size) as usize];
+        let first = data.first().copied().unwrap_or(0);
+        (data.iter().all(|&byte| byte == first) && self.all_initialized(offset, size))
+            .then_some(first)
+    }
+
+    fn write_payload(&mut self, offset: u64, data: &[u8], initialized: Option<&[bool]>) {
+        if let Some(paged) = &mut self.paged {
+            paged.write(offset, data, initialized);
+            return;
+        }
         let at = offset as usize..offset as usize + data.len();
         self.data[at.clone()].copy_from_slice(data);
-        self.initialized[at].fill(true);
+        if let Some(initialized) = initialized {
+            self.initialized[at].copy_from_slice(initialized);
+        } else {
+            self.initialized[at].fill(true);
+        }
     }
 
     fn write_bits(&mut self, offset: u64, size: u64, bits: u128) {
@@ -237,10 +373,10 @@ impl Bytes {
         if !self.relocations.is_empty() {
             return Err(error(range, "unable to read pointer as bytes".into()));
         }
-        if self.initialized.contains(&false) {
+        if !self.all_initialized(0, self.byte_len()) {
             return Err(error(range, "use of an uninitialized value".into()));
         }
-        Ok(self.data.to_vec())
+        Ok(self.data().into_owned())
     }
 
     pub(super) fn read_bits(
@@ -252,12 +388,16 @@ impl Bytes {
         if self.relocation_overlapping(offset, size).is_some() {
             return Err(error(range, "unable to turn pointer into integer".into()));
         }
-        let at = offset as usize..(offset + size) as usize;
-        if self.initialized[at.clone()].contains(&false) {
+        if !self.all_initialized(offset, size) {
             return Err(error(range, "use of an uninitialized value".into()));
         }
         let mut bits = [0; 16];
-        bits[..size as usize].copy_from_slice(&self.data[at]);
+        let bytes = &mut bits[..size as usize];
+        if let Some(paged) = &self.paged {
+            paged.copy_data(offset, bytes);
+        } else {
+            bytes.copy_from_slice(&self.data[offset as usize..(offset + size) as usize]);
+        }
         Ok(u128::from_le_bytes(bits))
     }
 }
@@ -337,8 +477,8 @@ impl Evaluator<'_> {
         }
         let ty = flux_solve::traits::normalize(self.items, self.sigs, &[], ty);
         let layout = self.view_layout(ty, range)?;
-        if !layout.exact || layout.size > MAX_ELEMENTS || self.sigs.is_unsized(ty) {
-            return Ok(value);
+        if !layout.exact || self.sigs.is_unsized(ty) {
+            return Err(unsupported_view(range));
         }
         let mut bytes = Bytes::new(layout.size);
         self.encode_bytes(&mut bytes, 0, ty, &value, range, 0)?;
@@ -361,7 +501,6 @@ impl Evaluator<'_> {
         let written = self.view_layout(target, range)?;
         if !layout.exact
             || !written.exact
-            || layout.size > MAX_ELEMENTS
             || offset
                 .checked_add(written.size)
                 .is_none_or(|end| end > layout.size)
@@ -370,21 +509,22 @@ impl Evaluator<'_> {
         }
         let mut incoming = Bytes::new(written.size);
         self.encode_bytes(&mut incoming, 0, target, value, range, 0)?;
-        if let Value::Memory { bytes, .. } = stored {
-            let bytes = Arc::make_mut(bytes);
-            bytes.clear(offset, written.size);
-            bytes.copy_from(offset, &incoming);
-        } else {
-            let mut bytes = Bytes::new(layout.size);
-            self.encode_bytes(&mut bytes, 0, ty, stored, range, 0)?;
-            bytes.clear(offset, written.size);
-            bytes.copy_from(offset, &incoming);
-            *stored = Value::Memory {
-                ty,
-                bytes: Arc::new(bytes),
-            };
-        }
+        let Value::Memory { bytes, .. } = stored else {
+            unreachable!("addressable allocations use bytes");
+        };
+        let bytes = Arc::make_mut(bytes);
+        bytes.clear(offset, written.size);
+        bytes.copy_from(offset, &incoming);
         Ok(())
+    }
+
+    pub(super) fn fill_bytes(stored: &mut Value, offset: u64, size: u64, byte: u8) {
+        let Value::Memory { bytes, .. } = stored else {
+            unreachable!("addressable allocations use bytes");
+        };
+        let bytes = Arc::make_mut(bytes);
+        bytes.clear(offset, size);
+        bytes.fill(offset, size, Some(byte));
     }
 
     pub(super) fn copy_bytes(
@@ -430,15 +570,13 @@ impl Evaluator<'_> {
         match value {
             Value::Uninit(_) => {}
             Value::Memory { bytes: source, .. } => {
-                if source.data.len() as u64 != layout.size {
+                if source.byte_len() != layout.size {
                     return Err(unsupported_view(range));
                 }
                 bytes.copy_from(offset, source);
             }
             Value::ByteFill { byte, .. } => {
-                let at = offset as usize..(offset + layout.size) as usize;
-                bytes.data[at.clone()].fill(*byte);
-                bytes.initialized[at].fill(true);
+                bytes.fill(offset, layout.size, Some(*byte));
             }
             Value::Int { bits, .. } => bytes.write_bits(offset, layout.size, *bits),
             Value::Float { bits, .. } => bytes.write_bits(offset, layout.size, u128::from(*bits)),
@@ -611,6 +749,12 @@ impl Evaluator<'_> {
                     bytes: Arc::new(bytes.slice(offset, layout.size)),
                 });
             }
+            if super::keeps_array_fill(ty, 0)
+                && let Some(byte) = bytes.uniform(offset, layout.size)
+                && super::keeps_array_fill(ty, byte)
+            {
+                return Ok(Value::ByteFill { ty, byte });
+            }
             if *count > MAX_ELEMENTS {
                 return Err(unsupported_view(range));
             }
@@ -698,16 +842,17 @@ impl Evaluator<'_> {
             });
         }
         if matches!(ty.kind(), TyKind::Adt(adt, _) if self.sigs.unions.contains(&adt.strukt)) {
-            let at = offset as usize..(offset + layout.size) as usize;
             if bytes.relocation_overlapping(offset, layout.size).is_some()
-                || bytes.initialized[at.clone()].contains(&false)
+                || !bytes.all_initialized(offset, layout.size)
             {
                 return Ok(Value::Memory {
                     ty,
                     bytes: Arc::new(bytes.slice(offset, layout.size)),
                 });
             }
-            return Ok(Value::UnionBytes(bytes.data[at].into()));
+            return Ok(Value::UnionBytes(
+                bytes.data_range(offset, layout.size).as_ref().into(),
+            ));
         }
         if matches!(ty.kind(), TyKind::FnDef(_)) {
             return Ok(Value::unit());

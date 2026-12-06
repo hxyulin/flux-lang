@@ -263,10 +263,10 @@ mod tests {
         let pointer = Ty::raw_ptr(Mutability::Not, byte);
         let value = Value::Memory {
             ty: Ty::array(byte, 16),
-            bytes: Arc::new(Bytes {
-                data: smallvec::smallvec![0; 16],
-                initialized: [false, true].into_iter().chain([false; 14]).collect(),
-                relocations: std::collections::BTreeMap::from([(
+            bytes: Arc::new(Bytes::from_parts(
+                smallvec::smallvec![0; 16],
+                [false, true].into_iter().chain([false; 14]).collect(),
+                std::collections::BTreeMap::from([(
                     8,
                     Relocation {
                         value: Arc::new(Value::Ref(Arc::new(Value::Int {
@@ -279,7 +279,7 @@ mod tests {
                         part_len: 8,
                     },
                 )]),
-            }),
+            )),
         };
         let bytes = encoded(&value);
         let mut decoder = Decoder::new(&bytes);

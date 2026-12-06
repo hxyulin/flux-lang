@@ -1102,7 +1102,7 @@ fn value_for_storage(
             let discriminants = crate::Discriminants::new();
             let layouts = crate::layout::Layouts::new(items, sigs, &discriminants);
             let layout = layouts.of(expected);
-            if *ty != expected || !layout.exact || layout.size != bytes.data().len() as u64 {
+            if *ty != expected || !layout.exact || layout.size != bytes.byte_len() {
                 return Err(invalid());
             }
             for pointer in bytes.relocations.values() {

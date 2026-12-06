@@ -3159,8 +3159,7 @@ impl<'a> Ctx<'a> {
                 self.write_bytes(value, ty, at, bytes, addresses);
             }
             V::Memory { bytes: storage, .. } => {
-                let raw = storage.data();
-                bytes[at..at + raw.len()].copy_from_slice(raw);
+                storage.copy_data(&mut bytes[at..at + storage.byte_len() as usize]);
                 for (offset, ty, value) in storage.pointers() {
                     self.write_bytes(value, ty, at + offset as usize, bytes, addresses);
                 }

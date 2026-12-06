@@ -1985,7 +1985,8 @@ including through promoted subslices. Nonzero byte displacements must fit
 `isize` and stay in bounds or at the one-past address. One-past pointers can
 move back into bounds, but cannot be read or turned into nonempty references.
 Zero displacements, including arbitrary counts on zero-sized pointees, preserve
-unbacked raw addresses. Wrapping offsets and `offset_from` remain runtime-only.
+unbacked raw addresses. Wrapping offsets preserve the original allocation even
+outside its bounds. `offset_from` can compute the distance within one allocation.
 Thin integer-to-pointer casts preserve thin raw addresses in constants. These
 addresses grant no reference validity: dereferencing these unbacked addresses,
 constant pointer comparisons,

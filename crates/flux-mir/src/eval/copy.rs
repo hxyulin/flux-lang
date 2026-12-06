@@ -90,38 +90,12 @@ impl Evaluator<'_> {
         if offset != 0 || bytes != storage.size {
             self.charge_view(count, range)?;
         }
-        let mut allocation = self
+        let allocation = self
             .frame_memory
-            .remove(&origin.token)
+            .get_mut(&origin.token)
             .expect("validated allocation");
-        let result = (|| {
-            if offset == 0 && bytes == storage.size {
-                allocation.value = Value::ByteFill { ty, byte };
-                return Ok(());
-            }
-            let value = if element == Ty::int(IntTy::U8) {
-                Value::Int {
-                    ty: IntTy::U8,
-                    bits: u128::from(byte),
-                }
-            } else {
-                Value::ByteFill { ty: element, byte }
-            };
-            for i in 0..count {
-                self.write_memory(
-                    &mut allocation.value,
-                    ty,
-                    offset + i * layout.size,
-                    element,
-                    value.clone(),
-                    range,
-                    0,
-                )?;
-            }
-            Ok(())
-        })();
-        self.frame_memory.insert(origin.token, allocation);
-        result
+        Self::fill_bytes(&mut allocation.value, offset, bytes, byte);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -206,119 +180,23 @@ impl Evaluator<'_> {
         let stored_ty = self.allocation_type(&source, source_ty, range)?;
         // Snapshot before the first write: copy permits overlap in either direction.
         let stored = self.copy_source_storage(&source, source_ty, range)?;
-        if matches!(
-            self.frame_allocation(origin, range)?.value,
-            Value::Memory { .. }
-        ) && self.view_layout(stored_ty, range)?.size <= MAX_ELEMENTS
-        {
-            let incoming = self.copy_bytes(&stored, stored_ty, source_offset, bytes, range)?;
-            let Value::Memory { ty, .. } = &incoming else {
-                unreachable!("raw copy is backed by bytes")
-            };
-            let mut allocation = self
-                .frame_memory
-                .remove(&origin.token)
-                .expect("validated destination allocation");
-            let result = self.overwrite_bytes(
-                &mut allocation.value,
-                allocation.ty,
-                destination_offset,
-                &incoming,
-                *ty,
-                range,
-            );
-            self.frame_memory.insert(origin.token, allocation);
-            return result;
-        }
-        self.charge_view(count, range)?;
-        let mut values = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            values.push(self.copy_value(
-                &stored,
-                stored_ty,
-                source_offset + i * element_layout.size,
-                element,
-                range,
-                0,
-            )?);
-        }
+        let incoming = self.copy_bytes(&stored, stored_ty, source_offset, bytes, range)?;
+        let Value::Memory { ty, .. } = &incoming else {
+            unreachable!("raw copy is backed by bytes")
+        };
         let mut allocation = self
             .frame_memory
             .remove(&origin.token)
             .expect("validated destination allocation");
-        let result = (|| {
-            for (i, value) in values.into_iter().enumerate() {
-                self.write_memory(
-                    &mut allocation.value,
-                    allocation.ty,
-                    destination_offset + i as u64 * element_layout.size,
-                    element,
-                    value,
-                    range,
-                    0,
-                )?;
-            }
-            Ok(())
-        })();
+        let result = self.overwrite_bytes(
+            &mut allocation.value,
+            allocation.ty,
+            destination_offset,
+            &incoming,
+            *ty,
+            range,
+        );
         self.frame_memory.insert(origin.token, allocation);
         result
-    }
-
-    /// Unlike a typed read, a raw copy does not require initialized payloads.
-    #[allow(clippy::too_many_arguments)]
-    fn copy_value(
-        &mut self,
-        value: &Value,
-        from: Ty,
-        offset: u64,
-        to: Ty,
-        range: TextRange,
-        depth: u32,
-    ) -> Result<Value, EvalError> {
-        if depth > DEPTH_LIMIT {
-            return Err(unsupported_view(range));
-        }
-        let from = flux_solve::traits::normalize(self.items, self.sigs, &[], from);
-        let to = flux_solve::traits::normalize(self.items, self.sigs, &[], to);
-        if offset == 0 && from == to {
-            return Ok(value.clone());
-        }
-        if matches!(value, Value::Uninit(_)) {
-            return Ok(Value::Uninit(to));
-        }
-        if let Value::ByteFill { byte, .. } = *value {
-            return Ok(Value::ByteFill { ty: to, byte });
-        }
-        let size = self.view_layout(to, range)?.size;
-        if let Value::Aggregate(fields) = value {
-            if let TyKind::Array(element, _) = from.kind() {
-                let stride = self.view_layout(element, range)?.size;
-                if stride != 0
-                    && size <= stride - offset % stride
-                    && let Some(value) = fields.get((offset / stride) as usize)
-                {
-                    return self.copy_value(value, element, offset % stride, to, range, depth + 1);
-                }
-            } else {
-                let index = self.memory_fields(from, 0, range)?;
-                let next = index.partition_point(|field| field.at <= offset);
-                if let Some(field) = next.checked_sub(1).and_then(|i| index.get(i))
-                    && offset + size <= field.end
-                    && let Some(value) = fields.get(field.index as usize)
-                {
-                    return self.copy_value(
-                        value,
-                        field.ty,
-                        offset - field.at,
-                        to,
-                        range,
-                        depth + 1,
-                    );
-                }
-            }
-        }
-        // Reinterpret initialized scalar bytes using the existing validity and
-        // relocation checks. Padding and partial pointer representations fail.
-        self.memory_value(value, from, offset, to, range, depth + 1)
     }
 }
