@@ -328,7 +328,7 @@ impl Evaluator<'_> {
                 Self::restrict_frame_writes(&mut pointer, bounds);
             }
         }
-        if !raw {
+        if !raw && !self.validate_frame_sequence(&pointer, target, range)? {
             let value = self.pointer_value(&pointer, target, target, range)?;
             self.initialized(&value, target_ty, range)?;
         }

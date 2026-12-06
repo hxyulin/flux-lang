@@ -1427,6 +1427,71 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Read the value a cast pointer views, without changing its allocation.
+    /// Validates a reference to a scalar sequence without materializing every element.
+    fn validate_reference(
+        &mut self,
+        pointer: &Value,
+        source: Ty,
+        target: Ty,
+        range: TextRange,
+    ) -> Result<(), EvalError> {
+        if !self.validate_frame_sequence(pointer, target, range)? {
+            self.pointer_value(pointer, source, target, range)?;
+        }
+        Ok(())
+    }
+
+    fn validate_frame_sequence(
+        &mut self,
+        pointer: &Value,
+        target: Ty,
+        range: TextRange,
+    ) -> Result<bool, EvalError> {
+        if let Value::PointerOffset {
+            pointer: base,
+            offset,
+            len,
+            ..
+        } = pointer
+            && let Value::FramePointer { origin, .. } = base.as_ref()
+            && let Some(pointee) = pointer_pointee(target)
+            && let Some(element) = pointee.sequence_elem()
+            && (element.as_int().is_some() || element.as_float().is_some())
+            && let Some(count) = pointee.array_len().or(*len)
+        {
+            let layout = self.view_layout(element, range)?;
+            let allocation = self.frame_allocation(*origin, range)?;
+            let storage_ty = allocation.ty;
+            let Value::Memory { bytes, .. } = &allocation.value else {
+                unreachable!("frame allocations use bytes");
+            };
+            let bytes = bytes.clone();
+            let size = count
+                .checked_mul(layout.size)
+                .filter(|&size| {
+                    offset
+                        .checked_add(size)
+                        .is_some_and(|end| end <= bytes.byte_len())
+                })
+                .ok_or_else(|| error(range, "constant pointer read is out of bounds".into()))?;
+            if self.allocation_align(base, storage_ty, range)? < layout.align
+                || offset % layout.align != 0
+            {
+                return Err(error(
+                    range,
+                    "unaligned reference or pointer read in constant".into(),
+                ));
+            }
+            if bytes.relocation_overlapping(*offset, size).is_none()
+                && bytes.all_initialized(*offset, size)
+            {
+                return Ok(true);
+            }
+            // Use the typed read for failures to preserve the first element's diagnostic.
+        }
+        Ok(false)
+    }
+
     fn pointer_value(
         &mut self,
         pointer: &Value,
@@ -2352,7 +2417,12 @@ impl<'a> Evaluator<'a> {
         generics: GenericArgs,
         range: TextRange,
     ) -> Result<Value, EvalError> {
-        if self.is_runtime()
+        let indexed = matches!(
+            projection.last(),
+            Some(ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. })
+        );
+        let runtime = self.is_runtime();
+        if (runtime || indexed)
             && let Some(deref) = projection
                 .iter()
                 .rposition(|elem| *elem == ProjectionElem::Deref)
@@ -2361,11 +2431,20 @@ impl<'a> Evaluator<'a> {
             let root = root.subst(generics);
             let prefix = &projection[..deref];
             let source = self.projection_type(root, prefix);
-            if let TyKind::RawPtr(_, pointee) = source.kind() {
-                // A raw-place load reads only the projected field. Other fields may be uninitialized.
+            if let TyKind::Ref(_, pointee) | TyKind::RawPtr(_, pointee) = source.kind()
+                && (runtime && matches!(source.kind(), TyKind::RawPtr(..))
+                    || indexed
+                        && deref + 2 == projection.len()
+                        && pointee.sequence_elem().is_some()
+                        && matches!(source.kind(), TyKind::Ref(..)))
+            {
+                // Load the projected element without decoding the rest of its allocation.
                 let pointer = self.projected_value(locals, value, prefix, root, &[], range)?;
-                let (base, _, offset) = self.pointer_origin(pointer.clone(), source, range)?;
-                if !matches!(base, Value::RawAddr(_)) {
+                if (matches!(source.kind(), TyKind::RawPtr(..)) || Self::is_frame_pointer(&pointer))
+                    && let (base, _, offset) =
+                        self.pointer_origin(pointer.clone(), source, range)?
+                    && !matches!(base, Value::RawAddr(_))
+                {
                     let align = self.view_layout(pointee, range)?.align;
                     let target = self.projection_type(root, projection);
                     let target = Ty::raw_ptr(flux_ty::Mutability::Not, target);
@@ -2726,7 +2805,7 @@ impl<'a> Evaluator<'a> {
                 len: Some(len),
             };
             if matches!(result_ty.kind(), TyKind::Ref(..)) {
-                self.pointer_value(&view, result_ty, result_ty, range)?;
+                self.validate_reference(&view, result_ty, result_ty, range)?;
             }
             return Ok(view);
         }
@@ -4759,10 +4838,10 @@ impl<'a> Evaluator<'a> {
                                         source,
                                         target,
                                     } => {
-                                        self.pointer_value(pointer, *source, *target, range)?;
+                                        self.validate_reference(pointer, *source, *target, range)?;
                                     }
                                     _ => {
-                                        self.pointer_value(&pointer, source, source, range)?;
+                                        self.validate_reference(&pointer, source, source, range)?;
                                     }
                                 }
                             }
@@ -4803,7 +4882,7 @@ impl<'a> Evaluator<'a> {
                             range,
                         )?;
                         if !*raw {
-                            self.pointer_value(&value, target, target, range)?;
+                            self.validate_reference(&value, target, target, range)?;
                         }
                         return Ok(value);
                     }
@@ -4834,10 +4913,10 @@ impl<'a> Evaluator<'a> {
                                 target,
                             } = value
                         {
-                            self.pointer_value(pointer, *source, *target, range)?;
+                            self.validate_reference(pointer, *source, *target, range)?;
                         }
                         if !*raw && let Value::PointerOffset { target, .. } = value {
-                            self.pointer_value(value, *target, *target, range)?;
+                            self.validate_reference(value, *target, *target, range)?;
                         }
                         let pointee = body.place_ty(place, self.sigs).subst(generics);
                         return Ok(pointer_view(

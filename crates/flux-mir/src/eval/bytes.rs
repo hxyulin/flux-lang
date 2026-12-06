@@ -320,7 +320,7 @@ impl Bytes {
         self.initialized[at].fill(value.is_some());
     }
 
-    fn all_initialized(&self, offset: u64, size: u64) -> bool {
+    pub(super) fn all_initialized(&self, offset: u64, size: u64) -> bool {
         if let Some(paged) = &self.paged {
             return paged.initialized(offset, size);
         }
@@ -358,7 +358,7 @@ impl Bytes {
         self.write(offset, &bits.to_le_bytes()[..size as usize]);
     }
 
-    fn relocation_overlapping(&self, offset: u64, size: u64) -> Option<&Relocation> {
+    pub(super) fn relocation_overlapping(&self, offset: u64, size: u64) -> Option<&Relocation> {
         if size == 0 {
             return None;
         }
