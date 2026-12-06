@@ -14,7 +14,7 @@ use core::borrow::Borrow;
 use core::hash::{BuildHasher, Hash};
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
-use core::mem;
+use core::mem::{self, MaybeUninit};
 use core::ops::Index;
 use core::ptr::{self, NonNull};
 
@@ -141,43 +141,99 @@ impl Fallibility {
     }
 }
 
-/// The slots and control bytes. Without an allocation, `bucket_mask` is 0
-/// and `ctrl` dangles; `items` is then 0, and lookups check it first.
-struct RawTable<K, V> {
+/// The size and alignment of a table's `(K, V)` slots. The code that
+/// allocates, resizes and rehashes tables takes it instead of `K` and `V`,
+/// so it is compiled once rather than for every entry type.
+#[derive(Clone, Copy)]
+struct SlotLayout {
+    size: usize,
+    align: usize,
+}
+
+impl SlotLayout {
+    fn of<T>() -> Self {
+        Self {
+            size: mem::size_of::<T>(),
+            align: mem::align_of::<T>(),
+        }
+    }
+
+    /// The allocation for `buckets` slots and the offset of its control bytes.
+    fn table(self, buckets: usize) -> Option<(Layout, usize)> {
+        let offset = self.size.checked_mul(buckets)?;
+        let size = offset.checked_add(buckets)?.checked_add(GROUP)?;
+        Some((Layout::from_size_align(size, self.align).ok()?, offset))
+    }
+}
+
+/// Hashes the key in slot `index` of the table whose control bytes start at
+/// the pointer. It is only called for slots that hold an entry.
+type SlotHasher<'a> = &'a dyn Fn(*mut u8, usize) -> u64;
+
+/// Drops the entry at a slot, or `None` if entries need no dropping.
+type SlotDrop = Option<unsafe fn(*mut u8)>;
+
+/// # Safety
+///
+/// `slot` points to an initialized `T` that is not used again.
+unsafe fn drop_slot<T>(slot: *mut u8) {
+    // SAFETY: guaranteed by the caller.
+    unsafe { ptr::drop_in_place(slot.cast::<T>()) }
+}
+
+/// Copies a slot of `size` bytes. Slots of up to eight words are copied a
+/// word at a time, which is faster than calling `memcpy` for each one.
+///
+/// # Safety
+///
+/// Both slots span `size` bytes and do not overlap.
+#[inline]
+unsafe fn copy_slot(from: *const u8, to: *mut u8, size: usize) {
+    if size.is_multiple_of(8) && size <= 64 {
+        let mut offset = 0;
+        while offset < size {
+            // SAFETY: the word lies inside both slots. `MaybeUninit` keeps
+            // padding bytes uninitialized rather than reading them as integers.
+            unsafe {
+                let word = ptr::read_unaligned(from.add(offset).cast::<MaybeUninit<u64>>());
+                ptr::write_unaligned(to.add(offset).cast::<MaybeUninit<u64>>(), word);
+            }
+            offset += 8;
+        }
+    } else {
+        // SAFETY: guaranteed by the caller.
+        unsafe { ptr::copy_nonoverlapping(from, to, size) };
+    }
+}
+
+/// A table's control bytes and counts, without its entry type. Without an
+/// allocation, `bucket_mask` is 0 and `ctrl` dangles; `items` is then 0,
+/// and lookups check it first.
+struct RawTableInner {
     ctrl: NonNull<u8>,
     bucket_mask: usize,
     /// Entries that can still go into `EMPTY` slots before a resize.
     growth_left: usize,
     items: usize,
-    marker: PhantomData<(K, V)>,
 }
 
-// SAFETY: the table owns its entries like a `Vec<(K, V)>` does.
-unsafe impl<K: Send, V: Send> Send for RawTable<K, V> {}
-// SAFETY: shared access only reads entries, as through `&Vec<(K, V)>`.
-unsafe impl<K: Sync, V: Sync> Sync for RawTable<K, V> {}
-
-impl<K, V> RawTable<K, V> {
+impl RawTableInner {
     const fn new() -> Self {
         Self {
             ctrl: NonNull::dangling(),
             bucket_mask: 0,
             growth_left: 0,
             items: 0,
-            marker: PhantomData,
         }
     }
 
-    /// The allocation for `buckets` slots and the offset of its control bytes.
-    fn layout(buckets: usize) -> Option<(Layout, usize)> {
-        let slots = Layout::array::<(K, V)>(buckets).ok()?;
-        let ctrl = Layout::array::<u8>(buckets.checked_add(GROUP)?).ok()?;
-        slots.extend(ctrl).ok()
-    }
-
     /// An empty table with `buckets` slots, a power of two of at least 4.
-    fn allocate(buckets: usize, fallibility: Fallibility) -> Result<Self, TryReserveError> {
-        let Some((layout, offset)) = Self::layout(buckets) else {
+    fn allocate(
+        slot: SlotLayout,
+        buckets: usize,
+        fallibility: Fallibility,
+    ) -> Result<Self, TryReserveError> {
+        let Some((layout, offset)) = slot.table(buckets) else {
             return Err(fallibility.capacity_overflow());
         };
         // SAFETY: the layout holds at least `GROUP` control bytes, so it is not empty.
@@ -197,39 +253,37 @@ impl<K, V> RawTable<K, V> {
             bucket_mask: buckets - 1,
             growth_left: bucket_mask_to_capacity(buckets - 1),
             items: 0,
-            marker: PhantomData,
         })
     }
 
-    fn with_capacity(capacity: usize, fallibility: Fallibility) -> Result<Self, TryReserveError> {
+    fn with_capacity(
+        slot: SlotLayout,
+        capacity: usize,
+        fallibility: Fallibility,
+    ) -> Result<Self, TryReserveError> {
         if capacity == 0 {
             return Ok(Self::new());
         }
-        match capacity_to_buckets(capacity, mem::size_of::<(K, V)>()) {
-            Some(buckets) => Self::allocate(buckets, fallibility),
+        match capacity_to_buckets(capacity, slot.size) {
+            Some(buckets) => Self::allocate(slot, buckets, fallibility),
             None => Err(fallibility.capacity_overflow()),
         }
     }
 
     /// Frees the allocation without dropping entries.
-    fn free_buckets(&mut self) {
+    fn free_buckets(&mut self, slot: SlotLayout) {
         if self.bucket_mask == 0 {
             return;
         }
-        if let Some((layout, offset)) = Self::layout(self.bucket_mask + 1) {
+        if let Some((layout, offset)) = slot.table(self.buckets()) {
             // SAFETY: `allocate` made this allocation with the same layout.
             unsafe { dealloc(self.ctrl.as_ptr().sub(offset), layout) };
         }
-        self.bucket_mask = 0;
-        self.ctrl = NonNull::dangling();
+        *self = Self::new();
     }
 
     fn buckets(&self) -> usize {
         self.bucket_mask + 1
-    }
-
-    fn capacity(&self) -> usize {
-        self.items + self.growth_left
     }
 
     /// The control byte of slot `index`, which is below `buckets() + GROUP`.
@@ -262,101 +316,11 @@ impl<K, V> RawTable<K, V> {
         }
     }
 
-    /// Slot `index` of an allocated table, `index < buckets()`.
+    /// Slot `index` of an allocated table, `index < buckets()`, as bytes.
     #[inline]
-    fn slot(&self, index: usize) -> *mut (K, V) {
+    fn slot_bytes(&self, index: usize, size: usize) -> *mut u8 {
         // SAFETY: the slots fill the `buckets()` positions below the control bytes.
-        unsafe { slot_at(self.ctrl.as_ptr(), index) }
-    }
-
-    /// The entry in full slot `index`.
-    #[inline]
-    fn entry(&self, index: usize) -> (&K, &V) {
-        // SAFETY: full slots hold initialized entries the table owns.
-        let (key, value) = unsafe { &*self.slot(index) };
-        (key, value)
-    }
-
-    /// The entry in full slot `index`, with its value mutable.
-    #[inline]
-    fn entry_mut(&mut self, index: usize) -> (&K, &mut V) {
-        // SAFETY: full slots hold initialized entries the table owns.
-        let (key, value) = unsafe { &mut *self.slot(index) };
-        (key, value)
-    }
-
-    /// The full slot holding `key` in an allocated table.
-    #[inline]
-    fn find<Q: ?Sized + Eq>(&self, hash: u64, key: &Q) -> Option<usize>
-    where
-        K: Borrow<Q>,
-    {
-        // Locals, so the probe loop keeps them in registers.
-        let ctrl = self.ctrl.as_ptr();
-        let mask = self.bucket_mask;
-        let tag = tag(hash);
-        let mut pos = hash as usize & mask;
-        let mut stride = 0;
-        loop {
-            // SAFETY: the table is allocated and `pos` is below `buckets()`.
-            let group = unsafe { load_group(ctrl, pos) };
-            let mut matches = match_tag(group, tag);
-            while matches != 0 {
-                let index = (pos + lowest(matches)) & mask;
-                // SAFETY: a matching tag marks a full slot.
-                let stored = unsafe { &(*slot_at::<K, V>(ctrl, index)).0 };
-                if stored.borrow() == key {
-                    return Some(index);
-                }
-                matches &= matches - 1;
-            }
-            if match_empty(group) != 0 {
-                return None;
-            }
-            stride += GROUP;
-            pos = (pos + stride) & mask;
-        }
-    }
-
-    /// The full slot holding `key`, or else the first `EMPTY` or `DELETED`
-    /// slot of its probe sequence. The table must have growth left.
-    #[inline]
-    fn find_or_insert_slot(&self, hash: u64, key: &K) -> Result<usize, usize>
-    where
-        K: Eq,
-    {
-        let ctrl = self.ctrl.as_ptr();
-        let mask = self.bucket_mask;
-        let tag = tag(hash);
-        let mut pos = hash as usize & mask;
-        let mut stride = 0;
-        let mut insert = None;
-        loop {
-            // SAFETY: the table is allocated and `pos` is below `buckets()`.
-            let group = unsafe { load_group(ctrl, pos) };
-            let mut matches = match_tag(group, tag);
-            while matches != 0 {
-                let index = (pos + lowest(matches)) & mask;
-                // SAFETY: a matching tag marks a full slot.
-                if unsafe { &(*slot_at::<K, V>(ctrl, index)).0 } == key {
-                    return Ok(index);
-                }
-                matches &= matches - 1;
-            }
-            if insert.is_none() {
-                let vacant = match_empty_or_deleted(group);
-                if vacant != 0 {
-                    insert = Some((pos + lowest(vacant)) & mask);
-                }
-            }
-            if let Some(index) = insert
-                && match_empty(group) != 0
-            {
-                return Err(self.fix_insert_slot(index));
-            }
-            stride += GROUP;
-            pos = (pos + stride) & mask;
-        }
+        unsafe { self.ctrl.as_ptr().sub((index + 1) * size) }
     }
 
     /// The first `EMPTY` or `DELETED` slot of the probe sequence for `hash`.
@@ -389,20 +353,8 @@ impl<K, V> RawTable<K, V> {
         }
     }
 
-    /// Fills vacant slot `index`, returning it.
-    #[inline]
-    fn insert_in_slot(&mut self, hash: u64, index: usize, key: K, value: V) -> usize {
-        // EMPTY is 0xFF and DELETED 0x80: only filling an EMPTY slot uses growth.
-        self.growth_left -= (self.ctrl(index) & 1) as usize;
-        self.set_ctrl(index, tag(hash));
-        // SAFETY: the slot is vacant and in bounds.
-        unsafe { ptr::write(self.slot(index), (key, value)) };
-        self.items += 1;
-        index
-    }
-
-    /// Removes the entry in full slot `index`.
-    fn erase(&mut self, index: usize) -> (K, V) {
+    /// Marks full slot `index` vacant; the caller takes its entry.
+    fn erase(&mut self, index: usize) {
         // If no group-wide run of non-EMPTY slots covers this slot, no probe
         // ever went past it, so it can become EMPTY rather than DELETED.
         let before = index.wrapping_sub(GROUP) & self.bucket_mask;
@@ -417,17 +369,6 @@ impl<K, V> RawTable<K, V> {
         };
         self.set_ctrl(index, ctrl);
         self.items -= 1;
-        // SAFETY: the slot was full; its control byte no longer claims it.
-        unsafe { ptr::read(self.slot(index)) }
-    }
-
-    /// Takes the entry out of full slot `index` and marks it `EMPTY`, for
-    /// tables that are emptied as a whole and never probed meanwhile.
-    fn take(&mut self, index: usize) -> (K, V) {
-        self.set_ctrl(index, EMPTY);
-        self.items -= 1;
-        // SAFETY: the slot was full; its control byte no longer claims it.
-        unsafe { ptr::read(self.slot(index)) }
     }
 
     fn iter(&self) -> RawIter {
@@ -444,51 +385,16 @@ impl<K, V> RawTable<K, V> {
         self.growth_left = bucket_mask_to_capacity(self.bucket_mask);
     }
 
-    /// Drops every entry. If a destructor unwinds, the table is still left
-    /// empty and the entries after that one are leaked, as in rustc.
-    fn clear(&mut self) {
-        if self.items == 0 {
-            return;
-        }
-        let clearing = Clearing(self);
-        clearing.0.drop_entries();
-    }
-
-    fn drop_entries(&mut self) {
-        if mem::needs_drop::<(K, V)>() {
-            let mut iter = self.iter();
-            while let Some(index) = iter.next() {
-                // SAFETY: the iterator yields each full slot once.
-                unsafe { ptr::drop_in_place(self.slot(index)) };
-            }
-        }
-    }
-
-    fn reserve(&mut self, additional: usize, hasher: &dyn Fn(&K) -> u64) {
-        if additional > self.growth_left {
-            // Infallible reservations panic or abort instead of failing.
-            let _ = self.reserve_rehash(additional, hasher, Fallibility::Infallible);
-        }
-    }
-
-    fn try_reserve(
-        &mut self,
-        additional: usize,
-        hasher: &dyn Fn(&K) -> u64,
-    ) -> Result<(), TryReserveError> {
-        if additional > self.growth_left {
-            self.reserve_rehash(additional, hasher, Fallibility::Fallible)
-        } else {
-            Ok(())
-        }
-    }
-
+    /// Makes room for `additional` more entries, rehashing in place or
+    /// moving to a larger allocation.
     #[cold]
     #[inline(never)]
     fn reserve_rehash(
         &mut self,
+        slot: SlotLayout,
         additional: usize,
-        hasher: &dyn Fn(&K) -> u64,
+        hasher: SlotHasher<'_>,
+        drop: SlotDrop,
         fallibility: Fallibility,
     ) -> Result<(), TryReserveError> {
         let Some(needed) = self.items.checked_add(additional) else {
@@ -497,10 +403,10 @@ impl<K, V> RawTable<K, V> {
         let full_capacity = bucket_mask_to_capacity(self.bucket_mask);
         if needed <= full_capacity / 2 {
             // Plenty of the capacity is held by DELETED slots.
-            self.rehash_in_place(hasher);
+            self.rehash_in_place(slot, hasher, drop);
             Ok(())
         } else {
-            self.resize(needed.max(full_capacity + 1), hasher, fallibility)
+            self.resize(slot, needed.max(full_capacity + 1), hasher, fallibility)
         }
     }
 
@@ -508,40 +414,47 @@ impl<K, V> RawTable<K, V> {
     /// entries. If `hasher` unwinds, the table is unchanged.
     fn resize(
         &mut self,
+        slot: SlotLayout,
         capacity: usize,
-        hasher: &dyn Fn(&K) -> u64,
+        hasher: SlotHasher<'_>,
         fallibility: Fallibility,
     ) -> Result<(), TryReserveError> {
-        let Some(buckets) = capacity_to_buckets(capacity, mem::size_of::<(K, V)>()) else {
+        let Some(buckets) = capacity_to_buckets(capacity, slot.size) else {
             return Err(fallibility.capacity_overflow());
         };
-        // Until the end, `next` has no items, so unwinding only frees it.
-        let mut next = Self::allocate(buckets, fallibility)?;
+        let mut next = Unfilled {
+            table: Self::allocate(slot, buckets, fallibility)?,
+            slot,
+        };
         let mut iter = self.iter();
         while let Some(index) = iter.next() {
-            let hash = hasher(self.entry(index).0);
-            let slot = next.find_insert_slot(hash);
-            next.set_ctrl(slot, tag(hash));
+            let hash = hasher(self.ctrl.as_ptr(), index);
+            let target = next.table.find_insert_slot(hash);
+            next.table.set_ctrl(target, tag(hash));
             // SAFETY: the entry moves to a vacant slot of the new table; the
             // old allocation is freed below without dropping it.
-            unsafe { ptr::copy_nonoverlapping(self.slot(index), next.slot(slot), 1) };
+            unsafe {
+                copy_slot(
+                    self.slot_bytes(index, slot.size),
+                    next.table.slot_bytes(target, slot.size),
+                    slot.size,
+                )
+            };
         }
-        next.items = self.items;
-        next.growth_left -= self.items;
-        // The entries moved out, so dropping the old table only frees it.
-        let mut old = mem::replace(self, next);
-        old.items = 0;
+        let mut table = mem::replace(&mut next.table, Self::new());
+        table.items = self.items;
+        table.growth_left -= self.items;
+        mem::replace(self, table).free_buckets(slot);
         Ok(())
     }
 
     /// Clears the DELETED slots by moving entries within the allocation.
-    fn rehash_in_place(&mut self, hasher: &dyn Fn(&K) -> u64) {
+    fn rehash_in_place(&mut self, slot: SlotLayout, hasher: SlotHasher<'_>, drop: SlotDrop) {
         // Mark full slots DELETED and the others EMPTY: DELETED now means
         // "not yet rehashed".
         let mut pos = 0;
         while pos < self.buckets() {
-            let group = self.group(pos);
-            let full = match_full(group);
+            let full = match_full(self.group(pos));
             let converted = (!full).wrapping_add(full >> 7);
             // SAFETY: allocated tables have `buckets() + GROUP` control bytes.
             unsafe {
@@ -568,16 +481,19 @@ impl<K, V> RawTable<K, V> {
             ptr::copy_nonoverlapping(self.ctrl.as_ptr(), self.ctrl.as_ptr().add(copy_to), tail)
         };
 
-        let guard = Rehashing(self);
-        let table = &mut *guard.0;
+        let guard = Rehashing {
+            table: self,
+            slot,
+            drop,
+        };
+        let table = &mut *guard.table;
         let mask = table.bucket_mask;
         for index in 0..table.buckets() {
             if table.ctrl(index) != DELETED {
                 continue;
             }
             loop {
-                // SAFETY: DELETED slots still hold entries during a rehash.
-                let hash = hasher(unsafe { &(*table.slot(index)).0 });
+                let hash = hasher(table.ctrl.as_ptr(), index);
                 let next = table.find_insert_slot(hash);
                 let probe = hash as usize & mask;
                 // Within the same probe group the move gains nothing.
@@ -589,62 +505,74 @@ impl<K, V> RawTable<K, V> {
                 }
                 let previous = table.ctrl(next);
                 table.set_ctrl(next, tag(hash));
+                let from = table.slot_bytes(index, slot.size);
+                let to = table.slot_bytes(next, slot.size);
                 if previous == EMPTY {
                     table.set_ctrl(index, EMPTY);
                     // SAFETY: the entry moves to an EMPTY slot.
-                    unsafe { ptr::copy_nonoverlapping(table.slot(index), table.slot(next), 1) };
+                    unsafe { copy_slot(from, to, slot.size) };
                     break;
                 }
                 // The target holds an entry not yet rehashed: swap it here
                 // and place it next.
                 // SAFETY: both slots hold entries and are distinct.
-                unsafe { ptr::swap_nonoverlapping(table.slot(index), table.slot(next), 1) };
+                unsafe { ptr::swap_nonoverlapping(from, to, slot.size) };
             }
         }
     }
 
     /// Shrinks the allocation to fit at least `min_size` entries.
-    fn shrink_to(&mut self, min_size: usize, hasher: &dyn Fn(&K) -> u64) {
+    fn shrink_to(&mut self, slot: SlotLayout, min_size: usize, hasher: SlotHasher<'_>) {
         let min_size = self.items.max(min_size);
         if min_size == 0 {
-            *self = Self::new();
+            self.free_buckets(slot);
             return;
         }
-        let Some(buckets) = capacity_to_buckets(min_size, mem::size_of::<(K, V)>()) else {
+        let Some(buckets) = capacity_to_buckets(min_size, slot.size) else {
             return;
         };
         if buckets < self.buckets() {
             // Infallible: the allocations panic or abort instead of failing.
             if self.items == 0 {
-                if let Ok(table) = Self::allocate(buckets, Fallibility::Infallible) {
-                    *self = table;
+                if let Ok(table) = Self::allocate(slot, buckets, Fallibility::Infallible) {
+                    mem::replace(self, table).free_buckets(slot);
                 }
             } else {
-                let _ = self.resize(min_size, hasher, Fallibility::Infallible);
+                let _ = self.resize(slot, min_size, hasher, Fallibility::Infallible);
             }
         }
     }
 }
 
-/// Leaves the table empty however dropping its entries ends.
-struct Clearing<'a, K, V>(&'a mut RawTable<K, V>);
-impl<K, V> Drop for Clearing<'_, K, V> {
+/// A table being filled by `resize`; if the hasher unwinds, it is freed
+/// while the old table keeps the entries.
+struct Unfilled {
+    table: RawTableInner,
+    slot: SlotLayout,
+}
+impl Drop for Unfilled {
     fn drop(&mut self) {
-        self.0.clear_no_drop();
+        self.table.free_buckets(self.slot);
     }
 }
 
 /// Drops the entries a panicking hasher left unplaced during an in-place
 /// rehash, and recounts the growth left.
-struct Rehashing<'a, K, V>(&'a mut RawTable<K, V>);
-impl<K, V> Drop for Rehashing<'_, K, V> {
+struct Rehashing<'a> {
+    table: &'a mut RawTableInner,
+    slot: SlotLayout,
+    drop: SlotDrop,
+}
+impl Drop for Rehashing<'_> {
     fn drop(&mut self) {
-        let table = &mut *self.0;
+        let table = &mut *self.table;
         for index in 0..table.buckets() {
             if table.ctrl(index) == DELETED {
                 table.set_ctrl(index, EMPTY);
-                // SAFETY: DELETED slots still hold entries during a rehash.
-                unsafe { ptr::drop_in_place(table.slot(index)) };
+                if let Some(drop) = self.drop {
+                    // SAFETY: DELETED slots still hold entries during a rehash.
+                    unsafe { drop(table.slot_bytes(index, self.slot.size)) };
+                }
                 table.items -= 1;
             }
         }
@@ -652,12 +580,225 @@ impl<K, V> Drop for Rehashing<'_, K, V> {
     }
 }
 
+/// Leaves the table empty however dropping its entries ends.
+struct Clearing<'a>(&'a mut RawTableInner);
+impl Drop for Clearing<'_> {
+    fn drop(&mut self) {
+        self.0.clear_no_drop();
+    }
+}
+
+/// A table of `(K, V)` entries: lookups and entry access, typed.
+struct RawTable<K, V> {
+    inner: RawTableInner,
+    marker: PhantomData<(K, V)>,
+}
+
+// SAFETY: the table owns its entries like a `Vec<(K, V)>` does.
+unsafe impl<K: Send, V: Send> Send for RawTable<K, V> {}
+// SAFETY: shared access only reads entries, as through `&Vec<(K, V)>`.
+unsafe impl<K: Sync, V: Sync> Sync for RawTable<K, V> {}
+
 impl<K, V> RawTable<K, V> {
-    fn drop_table(&mut self) {
-        if self.items != 0 {
-            self.drop_entries();
+    const fn new() -> Self {
+        Self {
+            inner: RawTableInner::new(),
+            marker: PhantomData,
         }
-        self.free_buckets();
+    }
+
+    fn slot_layout() -> SlotLayout {
+        SlotLayout::of::<(K, V)>()
+    }
+
+    fn slot_drop() -> SlotDrop {
+        if mem::needs_drop::<(K, V)>() {
+            Some(drop_slot::<(K, V)>)
+        } else {
+            None
+        }
+    }
+
+    fn with_capacity(capacity: usize, fallibility: Fallibility) -> Result<Self, TryReserveError> {
+        Ok(Self {
+            inner: RawTableInner::with_capacity(Self::slot_layout(), capacity, fallibility)?,
+            marker: PhantomData,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.inner.items
+    }
+
+    fn capacity(&self) -> usize {
+        self.inner.items + self.inner.growth_left
+    }
+
+    /// Slot `index` of an allocated table, `index < buckets()`.
+    #[inline]
+    fn slot(&self, index: usize) -> *mut (K, V) {
+        // SAFETY: the slots fill the `buckets()` positions below the control bytes.
+        unsafe { slot_at(self.inner.ctrl.as_ptr(), index) }
+    }
+
+    /// The entry in full slot `index`.
+    #[inline]
+    fn entry(&self, index: usize) -> (&K, &V) {
+        // SAFETY: full slots hold initialized entries the table owns.
+        let (key, value) = unsafe { &*self.slot(index) };
+        (key, value)
+    }
+
+    /// The entry in full slot `index`, with its value mutable.
+    #[inline]
+    fn entry_mut(&mut self, index: usize) -> (&K, &mut V) {
+        // SAFETY: full slots hold initialized entries the table owns.
+        let (key, value) = unsafe { &mut *self.slot(index) };
+        (key, value)
+    }
+
+    /// The full slot holding `key` in an allocated table.
+    #[inline]
+    fn find<Q: ?Sized + Eq>(&self, hash: u64, key: &Q) -> Option<usize>
+    where
+        K: Borrow<Q>,
+    {
+        // Locals, so the probe loop keeps them in registers.
+        let ctrl = self.inner.ctrl.as_ptr();
+        let mask = self.inner.bucket_mask;
+        let tag = tag(hash);
+        let mut pos = hash as usize & mask;
+        let mut stride = 0;
+        loop {
+            // SAFETY: the table is allocated and `pos` is below `buckets()`.
+            let group = unsafe { load_group(ctrl, pos) };
+            let mut matches = match_tag(group, tag);
+            while matches != 0 {
+                let index = (pos + lowest(matches)) & mask;
+                // SAFETY: a matching tag marks a full slot.
+                let stored = unsafe { &(*slot_at::<K, V>(ctrl, index)).0 };
+                if stored.borrow() == key {
+                    return Some(index);
+                }
+                matches &= matches - 1;
+            }
+            if match_empty(group) != 0 {
+                return None;
+            }
+            stride += GROUP;
+            pos = (pos + stride) & mask;
+        }
+    }
+
+    /// The full slot holding `key`, or else the first `EMPTY` or `DELETED`
+    /// slot of its probe sequence. The table must have growth left.
+    #[inline]
+    fn find_or_insert_slot(&self, hash: u64, key: &K) -> Result<usize, usize>
+    where
+        K: Eq,
+    {
+        let ctrl = self.inner.ctrl.as_ptr();
+        let mask = self.inner.bucket_mask;
+        let tag = tag(hash);
+        let mut pos = hash as usize & mask;
+        let mut stride = 0;
+        let mut insert = None;
+        loop {
+            // SAFETY: the table is allocated and `pos` is below `buckets()`.
+            let group = unsafe { load_group(ctrl, pos) };
+            let mut matches = match_tag(group, tag);
+            while matches != 0 {
+                let index = (pos + lowest(matches)) & mask;
+                // SAFETY: a matching tag marks a full slot.
+                if unsafe { &(*slot_at::<K, V>(ctrl, index)).0 } == key {
+                    return Ok(index);
+                }
+                matches &= matches - 1;
+            }
+            if insert.is_none() {
+                let vacant = match_empty_or_deleted(group);
+                if vacant != 0 {
+                    insert = Some((pos + lowest(vacant)) & mask);
+                }
+            }
+            if let Some(index) = insert
+                && match_empty(group) != 0
+            {
+                return Err(self.inner.fix_insert_slot(index));
+            }
+            stride += GROUP;
+            pos = (pos + stride) & mask;
+        }
+    }
+
+    /// Fills vacant slot `index`, returning it.
+    #[inline]
+    fn insert_in_slot(&mut self, hash: u64, index: usize, key: K, value: V) -> usize {
+        // EMPTY is 0xFF and DELETED 0x80: only filling an EMPTY slot uses growth.
+        self.inner.growth_left -= (self.inner.ctrl(index) & 1) as usize;
+        self.inner.set_ctrl(index, tag(hash));
+        // SAFETY: the slot is vacant and in bounds.
+        unsafe { ptr::write(self.slot(index), (key, value)) };
+        self.inner.items += 1;
+        index
+    }
+
+    /// Removes the entry in full slot `index`.
+    fn erase(&mut self, index: usize) -> (K, V) {
+        self.inner.erase(index);
+        // SAFETY: the slot was full; its control byte no longer claims it.
+        unsafe { ptr::read(self.slot(index)) }
+    }
+
+    /// Takes the entry out of full slot `index` and marks it `EMPTY`, for
+    /// tables that are emptied as a whole and never probed meanwhile.
+    fn take(&mut self, index: usize) -> (K, V) {
+        self.inner.set_ctrl(index, EMPTY);
+        self.inner.items -= 1;
+        // SAFETY: the slot was full; its control byte no longer claims it.
+        unsafe { ptr::read(self.slot(index)) }
+    }
+
+    fn iter(&self) -> RawIter {
+        self.inner.iter()
+    }
+
+    /// Drops every entry. If a destructor unwinds, the table is still left
+    /// empty and the entries after that one are leaked, as in rustc.
+    fn clear(&mut self) {
+        if self.inner.items == 0 {
+            return;
+        }
+        let clearing = Clearing(&mut self.inner);
+        Self::drop_entries(clearing.0);
+    }
+
+    fn drop_entries(table: &RawTableInner) {
+        if mem::needs_drop::<(K, V)>() {
+            let mut iter = table.iter();
+            while let Some(index) = iter.next() {
+                // SAFETY: the iterator yields each full slot once.
+                unsafe { ptr::drop_in_place(slot_at::<K, V>(table.ctrl.as_ptr(), index)) };
+            }
+        }
+    }
+
+    fn reserve_rehash(
+        &mut self,
+        additional: usize,
+        hasher: SlotHasher<'_>,
+        fallibility: Fallibility,
+    ) -> Result<(), TryReserveError> {
+        let (slot, drop) = (Self::slot_layout(), Self::slot_drop());
+        self.inner
+            .reserve_rehash(slot, additional, hasher, drop, fallibility)
+    }
+
+    fn drop_table(&mut self) {
+        if self.inner.items != 0 {
+            Self::drop_entries(&self.inner);
+        }
+        self.inner.free_buckets(Self::slot_layout());
     }
 }
 
@@ -680,12 +821,20 @@ impl<K, V> Drop for RawTable<K, V> {
 
 impl<K: Clone, V: Clone> Clone for RawTable<K, V> {
     fn clone(&self) -> Self {
-        if self.bucket_mask == 0 {
+        if self.inner.bucket_mask == 0 {
             return Self::new();
         }
         // Infallible: the allocation panics or aborts instead of failing.
-        let Ok(mut next) = Self::allocate(self.buckets(), Fallibility::Infallible) else {
+        let Ok(inner) = RawTableInner::allocate(
+            Self::slot_layout(),
+            self.inner.buckets(),
+            Fallibility::Infallible,
+        ) else {
             return Self::new();
+        };
+        let mut next = Self {
+            inner,
+            marker: PhantomData,
         };
         // Each clone is counted as it lands, so a panicking clone drops only those.
         let mut iter = self.iter();
@@ -694,19 +843,19 @@ impl<K: Clone, V: Clone> Clone for RawTable<K, V> {
             let entry = (key.clone(), value.clone());
             // SAFETY: the slot is vacant in the new table.
             unsafe { ptr::write(next.slot(index), entry) };
-            next.set_ctrl(index, self.ctrl(index));
-            next.items += 1;
+            next.inner.set_ctrl(index, self.inner.ctrl(index));
+            next.inner.items += 1;
         }
         // SAFETY: both tables have `buckets() + GROUP` control bytes; this
         // also copies the DELETED bytes, keeping the same capacity.
         unsafe {
             ptr::copy_nonoverlapping(
-                self.ctrl.as_ptr(),
-                next.ctrl.as_ptr(),
-                self.buckets() + GROUP,
+                self.inner.ctrl.as_ptr(),
+                next.inner.ctrl.as_ptr(),
+                self.inner.buckets() + GROUP,
             )
         };
-        next.growth_left = self.growth_left;
+        next.inner.growth_left = self.inner.growth_left;
         next
     }
 }
@@ -820,10 +969,10 @@ impl<K, V, S> HashMap<K, V, S> {
         }
     }
     pub fn len(&self) -> usize {
-        self.table.items
+        self.table.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.table.items == 0
+        self.table.len() == 0
     }
     pub fn capacity(&self) -> usize {
         self.table.capacity()
@@ -908,14 +1057,31 @@ impl<K, V, S: Default> Default for HashMap<K, V, S> {
 
 impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     pub fn reserve(&mut self, additional: usize) {
-        let hash_builder = &self.hash_builder;
-        self.table
-            .reserve(additional, &|key: &K| hash_builder.hash_one(key));
+        if additional > self.table.inner.growth_left {
+            // Infallible: overflow panics and allocation failure aborts.
+            let _ = self.reserve_rehash(additional, Fallibility::Infallible);
+        }
     }
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        if additional > self.table.inner.growth_left {
+            self.reserve_rehash(additional, Fallibility::Fallible)
+        } else {
+            Ok(())
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn reserve_rehash(
+        &mut self,
+        additional: usize,
+        fallibility: Fallibility,
+    ) -> Result<(), TryReserveError> {
         let hash_builder = &self.hash_builder;
-        self.table
-            .try_reserve(additional, &|key: &K| hash_builder.hash_one(key))
+        let hasher = |ctrl: *mut u8, index: usize| {
+            // SAFETY: the table calls this only for slots holding an entry.
+            hash_builder.hash_one(unsafe { &(*slot_at::<K, V>(ctrl, index)).0 })
+        };
+        self.table.reserve_rehash(additional, &hasher, fallibility)
     }
     /// Shrinks the table as far as its current entries allow.
     pub fn shrink_to_fit(&mut self) {
@@ -925,8 +1091,12 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     /// Shrinks the table while retaining space for at least `min_capacity` entries.
     pub fn shrink_to(&mut self, min_capacity: usize) {
         let hash_builder = &self.hash_builder;
-        self.table
-            .shrink_to(min_capacity, &|key: &K| hash_builder.hash_one(key));
+        let hasher = |ctrl: *mut u8, index: usize| {
+            // SAFETY: the table calls this only for slots holding an entry.
+            hash_builder.hash_one(unsafe { &(*slot_at::<K, V>(ctrl, index)).0 })
+        };
+        let slot = RawTable::<K, V>::slot_layout();
+        self.table.inner.shrink_to(slot, min_capacity, &hasher);
     }
 
     #[inline]
@@ -934,7 +1104,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     where
         K: Borrow<Q>,
     {
-        if self.table.items == 0 {
+        if self.table.len() == 0 {
             return None;
         }
         self.table.find(self.hash_builder.hash_one(key), key)
@@ -1015,7 +1185,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     /// The slot of `key`, or the vacant slot where it goes.
     #[inline]
     fn find_or_insert_slot(&mut self, hash: u64, key: &K) -> Result<usize, usize> {
-        if self.table.growth_left == 0 {
+        if self.table.inner.growth_left == 0 {
             self.reserve(1);
         }
         self.table.find_or_insert_slot(hash, key)
@@ -1059,7 +1229,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
     }
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         let hash = self.hash_builder.hash_one(&key);
-        if self.table.items != 0
+        if self.table.len() != 0
             && let Some(index) = self.table.find(hash, &key)
         {
             return Entry::Occupied(OccupiedEntry {
@@ -1068,7 +1238,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> HashMap<K, V, S> {
             });
         }
         self.reserve(1);
-        let index = self.table.find_insert_slot(hash);
+        let index = self.table.inner.find_insert_slot(hash);
         Entry::Vacant(VacantEntry {
             table: &mut self.table,
             index,
@@ -1505,8 +1675,8 @@ impl<K, V> Drop for Drain<'_, K, V> {
     fn drop(&mut self) {
         // If an entry's destructor unwinds, the entries after it are leaked
         // and the table is freed, leaving the map without one.
-        if self.table.items == 0 {
-            self.table.clear_no_drop();
+        if self.table.len() == 0 {
+            self.table.inner.clear_no_drop();
         } else {
             self.table.clear();
         }
