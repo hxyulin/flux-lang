@@ -2016,6 +2016,8 @@ memory operations at their source locations. It emulates supported foreign
 calls for I/O, allocation, arguments, environment and process exit. It runs
 one thread and supports single-threaded atomic operations. Threading, inline
 assembly and dynamic borrow checking are outside its current coverage.
+An ordinary panic can produce a diagnostic and exit with status 1, which
+the interpreter also uses for undefined behavior.
 
 `core::any::type_name` and its `std` reexport return static diagnostic type
 descriptions after generic substitution. Formatting is implementation-specific;
