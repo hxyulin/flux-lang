@@ -209,6 +209,7 @@ target/debug/fluxc run tests/run/fib.rs        # compile and run a program
 target/debug/fluxc build tests/run/fib.rs -O   # write an optimized executable
 target/debug/fluxc build tests/run/fib.rs --fast-build # shorter optimization pipeline
 target/debug/fluxc mir tests/run/fib.rs        # print its MIR
+target/debug/fluxc miri tests/run/fib.rs       # interpret MIR and check memory accesses
 target/debug/fluxc check examples/*.rs         # report syntax errors
 target/debug/flux build --manifest-path path/to/Cargo.toml
 ```

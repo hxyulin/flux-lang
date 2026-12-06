@@ -3701,6 +3701,35 @@ impl<'a> Evaluator<'a> {
                             .ok_or_else(|| error(range, "entering unreachable code".into()))?;
                         continue;
                     }
+                    if self.is_runtime()
+                        && self.items.functions[*func].intrinsic
+                            == Some(flux_hir::Intrinsic::DropInPlace)
+                    {
+                        let Value::DynPointer {
+                            pointer, concrete, ..
+                        } = self.operand(body, locals, generics, &args[0], range)?
+                        else {
+                            return Err(error(range, "invalid dynamic drop pointer".into()));
+                        };
+                        if let Some(instance) =
+                            crate::vtable::drop_entry(self.items, self.sigs, concrete)
+                        {
+                            let location = call_site();
+                            self.release_frame(locals);
+                            self.call(
+                                instance,
+                                vec![pointer.as_ref().clone()],
+                                depth,
+                                range,
+                                checked,
+                                location,
+                            )?;
+                        }
+                        self.frame_assign(body, locals, generics, dest, Value::unit(), range)?;
+                        block = target
+                            .ok_or_else(|| error(range, "entering unreachable code".into()))?;
+                        continue;
+                    }
                     if self.is_runtime() {
                         let function = &self.items.functions[*func];
                         let name = function.name.as_str();
@@ -3760,15 +3789,31 @@ impl<'a> Evaluator<'a> {
                     dest,
                     target,
                 } if self.is_runtime() => {
+                    let signature = body.operand_ty(callee, self.sigs).subst(generics);
                     let Value::Function(instance) =
                         self.operand(body, locals, generics, callee, range)?
                     else {
                         return Err(error(range, "invalid function pointer".into()));
                     };
-                    let values = args
+                    let mut values: Vec<_> = args
                         .iter()
                         .map(|arg| self.operand(body, locals, generics, arg, range))
                         .collect::<Result<_, _>>()?;
+                    if let (TyKind::FnPtr(signature), [receiver, tuple]) =
+                        (signature.kind(), instance.args)
+                        && let TyKind::Closure(_, closure_args) = receiver.kind()
+                        && flux_ty::ClosureArgs::split(closure_args)
+                            .upvar_types()
+                            .is_empty()
+                        && let TyKind::Tuple(fields) = tuple.kind()
+                        && signature.params() == fields
+                        && matches!(self.items.functions[instance.function].owner,
+                            Some(flux_hir::Owner::Trait(trait_))
+                            if flux_ty::fn_trait_kind(self.items, trait_) == Some(flux_ty::ClosureKind::FnOnce))
+                    {
+                        // The native ABI omits the captureless receiver and flattens Rust-call's tuple.
+                        values = vec![Value::unit(), Value::Aggregate(values.into())];
+                    }
                     let file = body
                         .owner
                         .map_or(FileId::UNKNOWN, |id| self.items.functions[id].loc.file);
@@ -4874,6 +4919,13 @@ impl<'a> Evaluator<'a> {
                     &[],
                     body.operand_ty(op, self.sigs).subst(generics),
                 );
+                if self.is_runtime()
+                    && (flux_ty::nonnull_pointee(self.items, to).is_some()
+                        || flux_solve::box_pointee(to)
+                            .is_some_and(|ty| self.sigs.metadata(ty) == flux_ty::Metadata::VTable))
+                {
+                    return self.runtime_unsize_owned(value, from, to, range);
+                }
                 if flux_ty::nonnull_pointee(self.items, to).is_some() {
                     return Err(error(
                         range,
@@ -5039,6 +5091,21 @@ impl<'a> Evaluator<'a> {
                 let from = body.operand_ty(op, self.sigs).subst(generics);
                 let target = to.subst(generics);
                 if self.is_runtime() {
+                    if let Value::DynPointer {
+                        pointer,
+                        concrete,
+                        mutable,
+                        ..
+                    } = &value
+                        && let TyKind::RawPtr(_, pointee) = target.kind()
+                        && !self.sigs.is_unsized(pointee)
+                    {
+                        return Ok(pointer_view(
+                            (**pointer).clone(),
+                            Ty::raw_ptr(*mutable, *concrete),
+                            target,
+                        ));
+                    }
                     if pointer_pointee(from).is_some_and(|pointee| self.interior_cell(pointee))
                         && matches!(target.kind(), TyKind::RawPtr(flux_ty::Mutability::Mut, _))
                         && let Some(pointer) =

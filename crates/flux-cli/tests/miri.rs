@@ -12,10 +12,11 @@ fn interpreted_output_matches_rustc() {
         &source,
         r#"
 fn apply(f: fn(u32) -> u32, value: u32) -> u32 { f(value) }
-fn twice(x: u32) -> u32 { x * 2 }
 fn main() {
-    let values = vec![7, apply(twice, 21)];
-    println!("{} {}", values[0], values[1]);
+    let values = vec![7, apply(|x| x * 2, 21)];
+    let offset = values[0];
+    let add: Box<dyn Fn(u32) -> u32> = Box::new(move |x| x + offset);
+    println!("{} {} {}", values[0], values[1], add(3));
     eprintln!("{}", std::env::args().nth(1).unwrap());
 }
 "#,

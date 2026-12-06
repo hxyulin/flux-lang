@@ -1969,15 +1969,16 @@ zero-sized payloads, which require no initialized bytes. Const
 `MaybeUninit::zeroed` fills the storage with zeros and checks validity when a
 typed read interprets the payload. Const `write` and
 `as_mut_ptr`, plus raw-pointer `read` and `write`, operate on live local storage.
-Const callees and pointer aliases observe the same allocation. Typed writes may
-initialize whole values, array elements or struct fields in any order; unwritten
-fields remain uninitialized when a `MaybeUninit` value is exported in metadata.
+Const callees and pointer aliases observe the same allocation. Typed writes and
+byte copies may initialize parts of an allocation in any order. Unwritten bytes
+remain uninitialized when a `MaybeUninit` value is exported in metadata. Byte
+copies through `MaybeUninit` preserve pointer provenance, including when copies
+reassemble the pointer from individual bytes.
 `assume_init` requires every nonzero-sized payload field to be initialized.
 Writes check allocation lifetime, bounds, alignment and mutable provenance.
 Shared reborrows conservatively freeze that allocation against further writes,
-even after the shared borrow's last use. Bytewise partial scalar writes, writes
-spanning multiple represented fields, and escaping local pointers remain
-unsupported. Raw pointer `add`, `sub` and
+even after the shared borrow's last use. Pointers into expired local storage
+are rejected. Raw pointer `add`, `sub` and
 `offset`, plus `NonNull::add`, support constant evaluation for represented
 allocations. Offsets preserve the original allocation and static relocation,
 including through promoted subslices. Nonzero byte displacements must fit
@@ -2008,6 +2009,12 @@ panic=abort`: arithmetic wraps, shift amounts are masked to the type's
 width, and division by zero or `MIN / -1` panics. Programs print with
 `println!` and its relatives and call C through `unsafe extern "C"`
 blocks.
+
+`fluxc miri file.rs -- args` interprets a single program's MIR and checks
+memory operations at their source locations. It emulates supported foreign
+calls for I/O, allocation, arguments, environment and process exit. It runs
+one thread and supports single-threaded atomic operations. Threading, inline
+assembly and dynamic borrow checking are outside its current coverage.
 
 `core::any::type_name` and its `std` reexport return static diagnostic type
 descriptions after generic substitution. Formatting is implementation-specific;

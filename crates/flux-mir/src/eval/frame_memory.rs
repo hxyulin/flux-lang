@@ -648,7 +648,13 @@ impl Evaluator<'_> {
         if self.maybe_uninit(ty) {
             return Ok(());
         }
-        if let Value::Memory { bytes, .. } = value {
+        if let Value::Memory { ty: stored, bytes } = value {
+            let ty = match (ty.kind(), stored.kind()) {
+                (TyKind::Slice(expected), TyKind::Array(element, _)) if expected == element => {
+                    *stored
+                }
+                _ => ty,
+            };
             self.decode_bytes(bytes, 0, ty, range, depth)?;
             return Ok(());
         }

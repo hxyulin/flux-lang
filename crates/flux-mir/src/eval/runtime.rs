@@ -7,7 +7,7 @@ use std::sync::Arc;
 use flux_hir::{Diagnostic, FunctionId, Hir};
 
 use flux_syntax::TextRange;
-use flux_ty::{GenericArgs, IntTy, Metadata, Signatures, Ty};
+use flux_ty::{GenericArgs, IntTy, Metadata, Signatures, Ty, TyKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
@@ -236,6 +236,56 @@ impl<'a> Evaluator<'a> {
             field.clone(),
             Ty::raw_ptr(flux_ty::Mutability::Mut, pointee),
         ))
+    }
+
+    pub(super) fn runtime_unsize_owned(
+        &mut self,
+        mut value: Value,
+        from: Ty,
+        to: Ty,
+        range: TextRange,
+    ) -> Result<Value, EvalError> {
+        if from == to {
+            return Ok(value);
+        }
+        if let (Some(concrete), TyKind::RawPtr(mutable, pointee)) =
+            (pointer_pointee(from), to.kind())
+        {
+            if self.sigs.metadata(pointee) == Metadata::VTable {
+                let (pointer, concrete) = match value {
+                    Value::DynPointer {
+                        pointer, concrete, ..
+                    } => (pointer, concrete),
+                    value => (Arc::new(value), concrete),
+                };
+                return Ok(Value::DynPointer {
+                    pointer,
+                    concrete,
+                    object: pointee,
+                    mutable,
+                });
+            }
+            if let Some(len) = concrete.array_len()
+                && matches!(pointee.kind(), TyKind::Slice(_))
+            {
+                return self.slice_from_pointer(value, from, len, to, range);
+            }
+        }
+        let (Some(source), Some(target)) = (
+            flux_solve::fields(self.sigs, from),
+            flux_solve::fields(self.sigs, to),
+        ) else {
+            return Err(error(range, "unsupported owned pointer unsizing".into()));
+        };
+        let Value::Aggregate(fields) = &mut value else {
+            return Err(error(range, "invalid owned pointer representation".into()));
+        };
+        for ((field, &from), &to) in Arc::make_mut(fields).iter_mut().zip(source).zip(target) {
+            if from != to {
+                *field = self.runtime_unsize_owned(field.clone(), from, to, range)?;
+            }
+        }
+        Ok(value)
     }
 
     pub(super) fn runtime_body(&self, instance: flux_ty::Instance) -> Option<&'a Body> {
@@ -521,6 +571,44 @@ impl<'a> Evaluator<'a> {
                     range,
                 )?;
                 Ok(integer(0, IntTy::I32))
+            }
+            ("getpid", []) => Ok(integer(u128::from(std::process::id()), IntTy::I32)),
+            ("abs", [value]) => {
+                let result = (bits(value, range)? as i32)
+                    .checked_abs()
+                    .ok_or_else(|| error(range, "arithmetic precondition violated".into()))?;
+                Ok(integer(result as u128, IntTy::I32))
+            }
+            ("strlen", [value]) => Ok(integer(
+                self.runtime_c_string(value, range)?.len() as u128,
+                IntTy::Usize,
+            )),
+            ("getcwd", [output, size]) => {
+                let mut directory = match std::env::current_dir() {
+                    Ok(directory) => directory.as_os_str().as_encoded_bytes().to_vec(),
+                    Err(error) => {
+                        self.io_error(error.raw_os_error().unwrap_or(5), range)?;
+                        return Ok(Value::RawAddr(0));
+                    }
+                };
+                directory.push(0);
+                let count = directory.len() as u64;
+                if u128::from(count) > bits(size, range)? {
+                    self.io_error(34, range)?;
+                    return Ok(Value::RawAddr(0));
+                }
+                let ty = Ty::array(Ty::int(IntTy::U8), count);
+                let value = Value::Memory {
+                    ty,
+                    bytes: Arc::new(Bytes::from_data(&directory)),
+                };
+                self.frame_store(
+                    output,
+                    Ty::raw_ptr(flux_ty::Mutability::Mut, ty),
+                    value,
+                    range,
+                )?;
+                Ok(output.clone())
             }
             ("isatty", [_]) => Ok(integer(0, IntTy::I32)),
             ("read", [fd, destination, count]) => {
