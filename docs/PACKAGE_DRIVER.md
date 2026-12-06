@@ -128,6 +128,9 @@ compared with rustc through both local host compilers.
 
 Local hosts run in a new process for each invocation, with the invocation
 environment overrides and current directory supplied by main's HIR interface.
+A crate whose macros a local host expanded is fresh, as with Cargo, until its
+sources, its dependencies or the host change. Flux's `proc_macro` has no
+`tracked` API, so files and variables the host reads go unnoticed.
 Protocol files are separate from stdout and stderr. Expansions have a
 60-second deadline, a 64 MiB response limit and token/depth limits. Hosts are
 not sandboxed. Host compilation in the default mode supplies the macro

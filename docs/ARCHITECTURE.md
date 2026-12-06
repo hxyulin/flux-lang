@@ -140,8 +140,10 @@ names, so linking both is an error.
 
 Compiled Flux build scripts and macro hosts have separate whole-graph freshness
 records, including generated-wrapper contents and original physical roots.
-Reusing their executable does not skip build-script execution or macro expansion.
-Unsupported or untracked host inputs decline reuse.
+Reusing their executable does not skip build-script execution. As with Cargo,
+a crate that invokes a macro is fresh until its sources, its dependencies or
+the host change. Files and variables a host reads on its own are not inputs,
+and inputs a rustc-built host tracks are checked.
 
 The Cargo compatibility path (`--cargo`) prepares host tools with Cargo, then
 compiles the source graph together. It does not use the native per-crate reuse

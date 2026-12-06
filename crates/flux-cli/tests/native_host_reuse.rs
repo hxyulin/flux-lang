@@ -1,4 +1,4 @@
-//! Compilation reuse must not skip the execution effects of host tools.
+//! Reuse of host tools: build scripts still run, and macro consumers follow Cargo's freshness.
 #![cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
@@ -244,7 +244,7 @@ fn main(){
 }
 
 #[test]
-fn macro_host_reuse_still_expands_and_tracks_generated_root_inputs() {
+fn macro_host_reuse_tracks_generated_root_inputs() {
     let f = Fixture::new();
     f.write(
         "Cargo.toml",
@@ -271,11 +271,24 @@ pub fn value(_:proc_macro::TokenStream)->proc_macro::TokenStream{
     f.write("macros/src/lib.rs", source);
     f.write("macros/src/helper.rs", "pub fn value()->u32{10}\n");
     f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['macros']\n[[package]]\nname='macros'\nversion='0.1.0'\n");
-    for (value, expected, fresh) in [("1", "11\n", false), ("2", "12\n", true)] {
+    // As with Cargo, a variable the host reads on its own is not an input:
+    // the consumer stays fresh until its source changes.
+    for (value, expected, fresh, edit) in [
+        ("1", "11\n", false, false),
+        ("2", "11\n", true, false),
+        ("2", "12\n", true, true),
+    ] {
+        if edit {
+            f.write(
+                "app/src/main.rs",
+                "fn main(){println!(\"{}\", macros::value!());}\n",
+            );
+        }
         let built = f.invoke("build", value, &[]);
         support::oracle::success(&built, "build with native macro");
         let stderr = String::from_utf8_lossy(&built.stderr);
         assert_eq!(stderr.contains("fresh flux host macros"), fresh, "{stderr}");
+        assert_eq!(stderr.contains("Fresh app"), fresh && !edit, "{stderr}");
         let output = Command::new(f.path().join("target/flux/debug/app"))
             .output()
             .unwrap();
@@ -310,7 +323,7 @@ pub fn value(_:proc_macro::TokenStream)->proc_macro::TokenStream{
 }
 
 #[test]
-fn unchanged_macro_tokens_reuse_target_after_effects_and_diagnostics() {
+fn macro_consumers_are_fresh_until_their_inputs_change() {
     let f = Fixture::new();
     f.write("Cargo.toml", "[workspace]\nmembers=['app','macros','helper','leaf']\ndefault-members=['app']\nresolver='3'\n");
     f.write("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmacros={path='../macros'}\nhelper={path='../helper'}\n");
@@ -356,29 +369,40 @@ pub fn value(_:proc_macro::TokenStream)->proc_macro::TokenStream {
     );
     f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper','macros']\n[[package]]\nname='helper'\nversion='0.1.0'\ndependencies=['leaf']\n[[package]]\nname='leaf'\nversion='0.1.0'\n[[package]]\nname='macros'\nversion='0.1.0'\n");
     f.write("macro-input.txt", "10");
+    // Like Cargo, the consumer of a host stays fresh until its own source or
+    // its dependencies change: what the host reads on its own goes unnoticed.
     let mut counter = 0;
-    for (step, value, expected, reused) in [
-        ("initial", "1", "11 101\n", false),
-        ("identical", "1", "11 101\n", true),
-        ("environment", "2", "12 101\n", false),
-        ("file", "2", "22 101\n", false),
-        ("identical_again", "2", "22 101\n", true),
-        ("transitive", "2", "22 201\n", false),
+    let mut edits = 0;
+    let mut edit = |f: &Fixture| {
+        edits += 1;
+        f.write(
+            "app/src/main.rs",
+            &format!(
+                "fn main(){{println!(\"{{}} {{}}\",macros::value!(),helper::value());}}\n{}",
+                "\n".repeat(edits)
+            ),
+        );
+    };
+    // A dependency's code change relinks the consumer without expanding it.
+    for (step, value, expected, fresh, expands) in [
+        ("initial", "1", "11 101\n", false, true),
+        ("identical", "1", "11 101\n", true, false),
+        ("environment", "2", "11 101\n", true, false),
+        ("file", "2", "11 101\n", true, false),
+        ("source", "2", "22 101\n", false, true),
+        ("identical_again", "2", "22 101\n", true, false),
+        ("transitive", "2", "22 201\n", false, false),
     ] {
-        if step == "file" {
-            f.write("macro-input.txt", "20");
-        }
-        if step == "transitive" {
-            f.write("leaf/src/lib.rs", "pub fn value()->u32{200}\n");
+        match step {
+            "file" => f.write("macro-input.txt", "20"),
+            "source" => edit(&f),
+            "transitive" => f.write("leaf/src/lib.rs", "pub fn value()->u32{200}\n"),
+            _ => {}
         }
         let built = f.invoke("build", value, &[]);
         support::oracle::success(&built, step);
         let stderr = String::from_utf8_lossy(&built.stderr);
-        assert_eq!(
-            stderr.contains("Reused app after expansion"),
-            reused,
-            "{step}: {stderr}"
-        );
+        assert_eq!(stderr.contains("Fresh app"), fresh, "{step}: {stderr}");
         if step != "initial" {
             assert!(
                 stderr.contains("fresh flux host macros"),
@@ -388,10 +412,11 @@ pub fn value(_:proc_macro::TokenStream)->proc_macro::TokenStream {
         let current = std::fs::read_to_string(f.path().join("macro-count.txt"))
             .unwrap()
             .len();
-        assert!(
-            current > counter,
-            "{step}: cached target skipped macro execution"
-        );
+        if expands {
+            assert!(current > counter, "{step}: skipped macro execution");
+        } else {
+            assert_eq!(current, counter, "{step}: ran the macro again");
+        }
         counter = current;
         let output = Command::new(f.path().join("target/flux/debug/app"))
             .output()
@@ -400,6 +425,7 @@ pub fn value(_:proc_macro::TokenStream)->proc_macro::TokenStream {
         assert_eq!(output.stdout, expected.as_bytes(), "{step}");
     }
     for value in ["diagnostic", "malformed"] {
+        edit(&f);
         let failed = f.invoke("build", value, &[]);
         assert!(
             !failed.status.success(),
@@ -422,7 +448,7 @@ pub fn value(_:proc_macro::TokenStream)->proc_macro::TokenStream {
 }
 
 #[test]
-fn unused_macro_reexports_are_fresh_but_empty_expansions_still_run() {
+fn macro_reexports_and_empty_expansions_are_fresh() {
     let f = Fixture::new();
     f.write(
         "Cargo.toml",
@@ -480,26 +506,34 @@ pub fn empty(_:proc_macro::TokenStream)->proc_macro::TokenStream{
     assert!(!f.path().join("macro-count.txt").exists());
     f.write(
         "adapter/src/lib.rs",
-        "pub use macros::{value,empty};pub fn value()->u32{macros::value!()}",
+        "pub use macros::{value,empty};mod inner;pub fn value()->u32{inner::value()}",
+    );
+    f.write(
+        "adapter/src/inner.rs",
+        "pub fn value()->u32{macros::value!()}",
     );
     success("1");
     let before = std::fs::read(f.path().join("macro-count.txt"))
         .unwrap()
         .len();
-    let same = f.invoke("build", "1", &["--timings"]);
+    // The host's variable is not an input, as with Cargo.
+    let same = f.invoke("build", "2", &["--timings"]);
     support::oracle::success(&same, "unchanged transitive expansion");
     let same = String::from_utf8_lossy(&same.stderr);
     assert!(
-        same.contains("Reused adapter after expansion") && same.contains("Fresh app"),
+        same.contains("Fresh adapter") && same.contains("Fresh app"),
         "{same}"
     );
-    let adapter = same.split_once("Compiling adapter\n").unwrap().1;
-    let adapter = adapter.split_once("Fresh app").unwrap().0;
-    assert!(!adapter.contains("hir body lowering"), "{adapter}");
     let same_count = std::fs::read(f.path().join("macro-count.txt"))
         .unwrap()
         .len();
-    assert_eq!(same_count, before + 1);
+    assert_eq!(same_count, before);
+    // Editing a module of the adapter expands its macro again. Its root and
+    // dependencies are unchanged, so it defers loading their IR.
+    f.write(
+        "adapter/src/inner.rs",
+        "pub fn value()->u32{macros::value!()}\n",
+    );
     let rebuilt = f.invoke("build", "2", &["--timings"]);
     support::oracle::success(&rebuilt, "changed transitive expansion");
     let changed = String::from_utf8_lossy(&rebuilt.stderr);
@@ -549,6 +583,10 @@ pub fn empty(_:proc_macro::TokenStream)->proc_macro::TokenStream{
         .clear();
     archive.metadata = metadata.encode().unwrap();
     std::fs::write(&wrapper, archive.encode().unwrap()).unwrap();
+    f.write(
+        "adapter/src/inner.rs",
+        "pub fn value()->u32{macros::value!()}\n\n",
+    );
     let malformed = f.invoke("build", "2", &["--timings"]);
     std::fs::write(&wrapper, saved).unwrap();
     let diagnostics = String::from_utf8_lossy(&malformed.stderr);
@@ -574,15 +612,12 @@ pub fn empty(_:proc_macro::TokenStream)->proc_macro::TokenStream{
         .unwrap()
         .len();
     let empty = success("2");
-    assert!(
-        empty.contains("Reused app after expansion") && !empty.contains("Fresh app"),
-        "{empty}"
-    );
-    assert!(
+    assert!(empty.contains("Fresh app"), "{empty}");
+    assert_eq!(
         std::fs::read(f.path().join("empty-count.txt"))
             .unwrap()
-            .len()
-            > before
+            .len(),
+        before
     );
     f.write(
         "macros/src/lib.rs",

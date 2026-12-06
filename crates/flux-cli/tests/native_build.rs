@@ -447,8 +447,9 @@ fn default_flux_macro_host_with_dependency_rebuilds_consumers() {
     f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['macros']\n[[package]]\nname='macros'\nversion='0.1.0'\ndependencies=['helper']\n[[package]]\nname='helper'\nversion='0.1.0'\n");
     f.success(&["-j", "2"], "first");
     f.run(b"42\n");
+    // As with Cargo, an unchanged consumer of a macro is fresh.
     let second = f.success(&["-j", "2"], "first");
-    assert!(second.contains("Compiling app"), "{second}");
+    assert!(second.contains("Fresh app"), "{second}");
     f.write("helper/src/lib.rs", "pub fn value()->u32{73}\n");
     f.success(&[], "first");
     f.run(b"73\n");

@@ -646,6 +646,20 @@ impl ProcMacroExpander for LocalHost {
         }
         output_tokens(output, &invocation)
     }
+
+    /// Flux's `proc_macro` has no `tracked` API, so a host reports no inputs.
+    /// As with Cargo, its consumers are fresh until their sources, their
+    /// dependencies or the host change; files and variables the host reads on
+    /// its own go unnoticed. A host without an identity cannot be checked.
+    fn expand_with_tracking(
+        &self,
+        input: ProcMacroInput,
+    ) -> Result<flux_hir::ProcMacroExpansion, String> {
+        Ok(flux_hir::ProcMacroExpansion {
+            no_tracked_inputs: self.identity.is_some(),
+            tokens: self.expand(input)?,
+        })
+    }
 }
 
 #[derive(Debug)]
