@@ -63,6 +63,8 @@ struct Request {
     debug_assertions: bool,
     panic_strategy: String,
     timings: bool,
+    #[serde(default)]
+    codegen_units: Option<std::num::NonZeroUsize>,
     native: crate::native_link::Request,
 }
 
@@ -159,6 +161,7 @@ impl Request {
             debug_assertions: options.debug_assertions(),
             panic_strategy: options.panic_strategy.as_str().into(),
             timings: options.timings,
+            codegen_units: options.codegen_units,
             native: Default::default(),
         })
     }
@@ -256,6 +259,7 @@ fn compile_request_pipelined(
         optimize_build_script: request.optimize_build_script,
         debug_assertions: Some(request.debug_assertions),
         timings: request.timings,
+        codegen_units: request.codegen_units,
     };
     options.validate()?;
     crate::builtins::select_for_strategy(options.panic_strategy)?;
@@ -522,9 +526,14 @@ fn run_in_directory(
     };
     enum Phase {
         Metadata(PathBuf),
-        Finished(bool, Option<Specializations>),
+        Finished(bool),
     }
-    let pipeline = library && jobs > 1 && !shared_outputs && needed.len() > 1;
+    // An executable's dependencies can start from each other's metadata. The
+    // executable itself links their objects, so it waits for them to finish.
+    let pipeline = (library || !crate::flib_build::whole_program_native(native))
+        && jobs > 1
+        && !shared_outputs
+        && needed.len() > 1;
     let scratch = pipeline
         .then(|| super::fetch::Temporary::with_prefix(directory, "pipeline"))
         .transpose()?;
@@ -585,7 +594,6 @@ fn run_in_directory(
             )
         })
     };
-    let mut prepared_specializations = None;
     let stage_path = |index| {
         scratch
             .as_ref()
@@ -598,15 +606,20 @@ fn run_in_directory(
     let mut reservations = BTreeMap::new();
     let mut failure = None;
     let mut diagnosed = false;
+    let _pool = crate::backend_workers::open_pool(jobs);
     std::thread::scope(|scope| -> Result<(), String> {
         loop {
             if failure.is_none() && !diagnosed {
                 let ready = |index: usize, started: &BTreeSet<usize>| {
                     !started.contains(&index)
-                        && sources[index]
-                            .dependencies
-                            .iter()
-                            .all(|(_, id)| done.contains(id) || early.contains_key(id))
+                        && if index == root && !library {
+                            done.len() + 1 == requests.len()
+                        } else {
+                            sources[index]
+                                .dependencies
+                                .iter()
+                                .all(|(_, id)| done.contains(id) || early.contains_key(id))
+                        }
                 };
                 for (&index, request) in &requests {
                     if running == jobs {
@@ -640,8 +653,20 @@ fn run_in_directory(
                         request.backend_jobs
                     };
                     running += workers;
+                    crate::backend_workers::reserve(workers);
                     reservations.insert(index, workers);
-                    let early_inputs = if let Some(dir) = &scratch {
+                    if index == root && !library {
+                        // Every producer succeeded, so their objects can be
+                        // published before the executable links them.
+                        for (index, path) in std::mem::take(&mut staged) {
+                            let output = &requests[&index].output;
+                            std::fs::rename(&path, output)
+                                .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
+                        }
+                    }
+                    let early_inputs = if let Some(dir) = &scratch
+                        && (index != root || library)
+                    {
                         let artifact = |id: usize| {
                             if done.contains(&id) {
                                 staged.get(&id).unwrap_or(&requests[&id].output).clone()
@@ -669,11 +694,6 @@ fn run_in_directory(
                     } else {
                         None
                     };
-                    let specializations = if index == root {
-                        prepared_specializations.take()
-                    } else {
-                        None
-                    };
                     let prepare_specializations = &prepare_specializations;
                     let finished = finished.clone();
                     // Compilation used to run on a process's main thread.
@@ -687,6 +707,16 @@ fn run_in_directory(
                                 index,
                                 result: None,
                             };
+                            // Every library is finished and published when the
+                            // executable starts, so their specializations can
+                            // be prepared from the final archives.
+                            let specializations = (index == root)
+                                .then(|| {
+                                    specialization_producer.and_then(|producer| {
+                                        prepare_specializations(producer, workers)
+                                    })
+                                })
+                                .flatten();
                             // Each job owns its source/dependency state and creates
                             // solver scopes on this thread. Only immutable builtins
                             // and the synchronized interners are shared across jobs.
@@ -738,12 +768,7 @@ fn run_in_directory(
                                         )
                                     })
                                 };
-                            completion.result = Some(result.map(|success| {
-                                let specializations = (success && producer)
-                                    .then(|| prepare_specializations(index, workers))
-                                    .flatten();
-                                Phase::Finished(success, specializations)
-                            }));
+                            completion.result = Some(result.map(Phase::Finished));
                         })
                         .map_err(|error| format!("cannot start compiler unit: {error}"))?;
                 }
@@ -759,18 +784,18 @@ fn run_in_directory(
                     .get_mut(&index)
                     .expect("publishing job has a reservation");
                 running -= *workers - 1;
+                crate::backend_workers::unreserve(*workers - 1);
                 *workers = 1;
                 early.insert(index, path);
                 continue;
             }
-            running -= reservations
+            let reserved = reservations
                 .remove(&index)
                 .expect("finished job has a reservation");
+            running -= reserved;
+            crate::backend_workers::unreserve(reserved);
             match result {
-                Ok(Phase::Finished(true, specializations)) => {
-                    if specializations.is_some() {
-                        prepared_specializations = specializations;
-                    }
+                Ok(Phase::Finished(true)) => {
                     if let Some(path) = stage_path(index)
                         && path.is_file()
                     {
@@ -778,7 +803,7 @@ fn run_in_directory(
                     }
                     done.insert(index);
                 }
-                Ok(Phase::Finished(false, _)) => {
+                Ok(Phase::Finished(false)) => {
                     eprintln!("compilation of {} failed", sources[index].name);
                     diagnosed = true;
                 }

@@ -152,8 +152,10 @@ enables Keel optimization. `cfg(debug_assertions)` follows the manifest's
 Cargo profile: `[profile.release] debug-assertions` with `-O` and
 `[profile.dev] debug-assertions` without, defaulting to off and on as Cargo
 does. `flux build` reads the same setting from the workspace manifest and also
-applies it to build scripts and their `CARGO_CFG_DEBUG_ASSERTIONS`. Other
-profile settings are not applied.
+applies it to build scripts and their `CARGO_CFG_DEBUG_ASSERTIONS`. The
+profile's `codegen-units` bounds how many backend units a crate splits into;
+`codegen-units = 1` compiles each crate as one module. Other profile settings
+are not applied.
 
 `flux build` also reads `[env]` and `rustflags` from Cargo configuration, and
 `RUSTFLAGS`. It applies `--cfg` flags, ignores flags for lints, linking and

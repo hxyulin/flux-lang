@@ -100,6 +100,7 @@ fn compile(probe: Probe) -> Result<(), String> {
         optimize_build_script: false,
         timings: false,
         debug_assertions: None,
+        codegen_units: None,
     };
     let name = probe
         .crate_name

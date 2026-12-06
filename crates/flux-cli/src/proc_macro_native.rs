@@ -75,6 +75,7 @@ pub(crate) fn build_host_graph(
                 optimize_build_script: false,
                 timings: false,
                 debug_assertions: None,
+                codegen_units: None,
             },
             sources: &sources,
             native,

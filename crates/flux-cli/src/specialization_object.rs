@@ -44,7 +44,7 @@ impl Cache {
             return None;
         }
         let mut hash = blake3::Hasher::new();
-        hash.update(b"flux-dependency-specializations-darwin-arm64-release-abort-v1");
+        hash.update(b"flux-dependency-specializations-darwin-arm64-release-abort-v2");
         hash.update(&flib::compiler_identity().ok()?);
         let builtins = crate::builtins::object_hash(true);
         hash.update(&[u8::from(builtins.is_some())]);
@@ -93,7 +93,7 @@ impl Cache {
         native: &HashSet<String>,
         roots: Option<&HashSet<String>>,
         compilation: Compilation<'_>,
-        policy: (Target, ObjectOptions),
+        policy: (Target, ObjectOptions, std::num::NonZeroUsize),
         timings: &mut Timings,
     ) -> Option<Specializations> {
         if let Some(object) = self.object {
@@ -141,11 +141,21 @@ impl Cache {
                 })
             })
         })?;
-        let bytes = timings
+        let objects = timings
             .time("dependency specialization backend", || {
-                flux_codegen::compile_lowered_object(&mut module, policy.0, policy.1, None)
+                crate::backend_units::compile_program(
+                    &mut module,
+                    policy.2,
+                    crate::backend_units::Program::Library,
+                    &crate::backend_units::salt(&self.key),
+                    policy.0,
+                    Path::new(""),
+                    policy.1,
+                    false,
+                )
             })
             .ok()?;
+        let bytes = flib::pack_objects(objects).ok()?;
         let mut entry = Vec::with_capacity(64 + bytes.len());
         entry.extend_from_slice(&self.key);
         entry.extend_from_slice(blake3::hash(&bytes).as_bytes());
@@ -162,22 +172,26 @@ pub(crate) struct Specializations {
 
 impl Specializations {
     fn new(entry: Vec<u8>, publish: bool) -> Option<Self> {
-        let object = object::File::parse(entry.get(64..)?).ok()?;
-        if object.format() != object::BinaryFormat::MachO
-            || object.architecture() != object::Architecture::Aarch64
-            || object.kind() != object::ObjectKind::Relocatable
-        {
-            return None;
+        let mut symbols = HashSet::new();
+        for bytes in flib::unpack_objects(entry.get(64..)?).ok()? {
+            let object = object::File::parse(bytes).ok()?;
+            if object.format() != object::BinaryFormat::MachO
+                || object.architecture() != object::Architecture::Aarch64
+                || object.kind() != object::ObjectKind::Relocatable
+            {
+                return None;
+            }
+            symbols.extend(
+                object
+                    .symbols()
+                    .filter(|symbol| {
+                        symbol.is_definition()
+                            && !symbol.is_local()
+                            && symbol.kind() == object::SymbolKind::Text
+                    })
+                    .filter_map(|symbol| symbol.name().ok()?.strip_prefix('_').map(str::to_owned)),
+            );
         }
-        let symbols: HashSet<_> = object
-            .symbols()
-            .filter(|symbol| {
-                symbol.is_definition()
-                    && !symbol.is_local()
-                    && symbol.kind() == object::SymbolKind::Text
-            })
-            .filter_map(|symbol| symbol.name().ok()?.strip_prefix('_').map(str::to_owned))
-            .collect();
         (!symbols.is_empty()).then_some(Self {
             entry,
             publish,

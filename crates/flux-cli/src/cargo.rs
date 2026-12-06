@@ -270,6 +270,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 optimize_build_script: false,
                 timings: false,
                 debug_assertions: None,
+                codegen_units: None,
             }),
         );
     }
@@ -303,6 +304,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 optimize_build_script: false,
                 timings: *timings,
                 debug_assertions: None,
+                codegen_units: None,
             }),
             _ => None,
         };
@@ -558,6 +560,10 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             optimize_build_script: false,
             timings: *timings,
             debug_assertions: Some(debug_assertions),
+            codegen_units: profile_codegen_units(
+                &metadata.workspace_root.join("Cargo.toml"),
+                *optimize || *fast_build,
+            )?,
         },
         native,
     })?;
@@ -962,29 +968,56 @@ pub(crate) fn edition(value: &str) -> Result<flux_syntax::Edition, String> {
         _ => Err(format!("unsupported edition {value}")),
     }
 }
-/// The `debug-assertions` setting of the Cargo profile a build uses: `release`
-/// with `-O` and `dev` without, from the workspace manifest's `[profile]`
-/// table, with Cargo's defaults (on for `dev`, off for `release`).
+/// A setting of the Cargo profile a build uses: `release` with `-O` and
+/// `dev` without, from the workspace manifest's `[profile]` table. Returns
+/// the profile's name for messages.
+fn profile_setting(
+    manifest: &std::path::Path,
+    optimize: bool,
+    key: &str,
+) -> Result<(&'static str, Option<toml::Value>), String> {
+    let name = if optimize { "release" } else { "dev" };
+    let text = std::fs::read_to_string(manifest)
+        .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+    let mut table: toml::Table = text
+        .parse()
+        .map_err(|e| format!("invalid TOML in {}: {e}", manifest.display()))?;
+    let setting = table
+        .remove("profile")
+        .and_then(|mut profiles| profiles.as_table_mut()?.remove(name))
+        .and_then(|mut profile| profile.as_table_mut()?.remove(key));
+    Ok((name, setting))
+}
+
+/// The `debug-assertions` setting of the Cargo profile a build uses, with
+/// Cargo's defaults (on for `dev`, off for `release`).
 pub(crate) fn profile_debug_assertions(
     manifest: &std::path::Path,
     optimize: bool,
 ) -> Result<bool, String> {
-    let name = if optimize { "release" } else { "dev" };
-    let text = std::fs::read_to_string(manifest)
-        .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
-    let table: toml::Table = text
-        .parse()
-        .map_err(|e| format!("invalid manifest {}: {e}", manifest.display()))?;
-    let setting = table
-        .get("profile")
-        .and_then(|profiles| profiles.get(name))
-        .and_then(|profile| profile.get("debug-assertions"));
-    match setting {
-        None => Ok(!optimize),
-        Some(value) => value
+    match profile_setting(manifest, optimize, "debug-assertions")? {
+        (_, None) => Ok(!optimize),
+        (name, Some(value)) => value
             .as_bool()
             .ok_or_else(|| format!("profile.{name}.debug-assertions must be a boolean")),
     }
+}
+
+/// The `codegen-units` setting of the Cargo profile a build uses, if any.
+pub(crate) fn profile_codegen_units(
+    manifest: &std::path::Path,
+    optimize: bool,
+) -> Result<Option<std::num::NonZeroUsize>, String> {
+    let (name, setting) = profile_setting(manifest, optimize, "codegen-units")?;
+    setting
+        .map(|value| {
+            value
+                .as_integer()
+                .and_then(|units| usize::try_from(units).ok())
+                .and_then(std::num::NonZeroUsize::new)
+                .ok_or_else(|| format!("profile.{name}.codegen-units must be a positive integer"))
+        })
+        .transpose()
 }
 
 pub(crate) fn parse_panic_strategy(value: &str) -> Result<flux_syntax::PanicStrategy, String> {
@@ -1002,19 +1035,9 @@ pub(crate) fn profile_panic_strategy(
     manifest: &std::path::Path,
     optimize: bool,
 ) -> Result<flux_syntax::PanicStrategy, String> {
-    let name = if optimize { "release" } else { "dev" };
-    let text = std::fs::read_to_string(manifest)
-        .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
-    let table: toml::Table = text
-        .parse()
-        .map_err(|e| format!("invalid TOML in {}: {e}", manifest.display()))?;
-    let setting = table
-        .get("profile")
-        .and_then(|profiles| profiles.get(name))
-        .and_then(|profile| profile.get("panic"));
-    match setting {
-        None => Ok(flux_syntax::PanicStrategy::Abort),
-        Some(value) => {
+    match profile_setting(manifest, optimize, "panic")? {
+        (_, None) => Ok(flux_syntax::PanicStrategy::Abort),
+        (name, Some(value)) => {
             let value = value
                 .as_str()
                 .ok_or_else(|| format!("profile.{name}.panic must be `abort` or `unwind`"))?;
@@ -1231,6 +1254,25 @@ mod tests {
         assert_eq!(check(profiles, true), Ok(Abort));
         assert!(check("[profile.dev]\npanic=true\n", false).is_err());
         assert!(check("[profile.release]\npanic='unknown'\n", true).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn profile_codegen_units_are_optional_positive_integers() {
+        let directory =
+            std::env::temp_dir().join(format!("flux-units-profile-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let manifest = directory.join("Cargo.toml");
+        let check = |text: &str, optimize: bool| {
+            std::fs::write(&manifest, text).unwrap();
+            super::profile_codegen_units(&manifest, optimize).map(|units| units.map(|u| u.get()))
+        };
+        assert_eq!(check("", true), Ok(None));
+        let profiles = "[profile.dev]\ncodegen-units=256\n[profile.release]\ncodegen-units=1\n";
+        assert_eq!(check(profiles, false), Ok(Some(256)));
+        assert_eq!(check(profiles, true), Ok(Some(1)));
+        assert!(check("[profile.release]\ncodegen-units=0\n", true).is_err());
+        assert!(check("[profile.release]\ncodegen-units='4'\n", true).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

@@ -154,6 +154,7 @@ impl BuildArgs {
             timings: self.timings,
             debug_assertions: None,
             panic_strategy: PanicStrategy::Abort,
+            codegen_units: None,
         };
         self.codegen.apply(&mut options);
         options
@@ -167,6 +168,9 @@ pub(crate) struct BuildOptions {
     pub(crate) timings: bool,
     pub(crate) debug_assertions: Option<bool>,
     pub(crate) panic_strategy: PanicStrategy,
+    /// The profile's `codegen-units`, which bounds how many backend units a
+    /// crate splits into. `None` keeps flux's default.
+    pub(crate) codegen_units: Option<std::num::NonZeroUsize>,
 }
 
 impl BuildOptions {
@@ -272,6 +276,7 @@ pub fn compiler_main() -> ExitCode {
             timings: false,
             debug_assertions: None,
             panic_strategy: PanicStrategy::Abort,
+            codegen_units: None,
         };
         codegen.apply(&mut options);
         let result = match kind {
@@ -410,6 +415,7 @@ fn run(command: Command) -> Result<bool, String> {
                 timings: false,
                 debug_assertions: None,
                 panic_strategy: PanicStrategy::Abort,
+                codegen_units: None,
             };
             codegen.apply(&mut options);
             let path = crate::builtins::stage_with_strategy(

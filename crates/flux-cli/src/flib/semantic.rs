@@ -1495,7 +1495,11 @@ impl DependencyState {
                 let object = view
                     .object()
                     .ok_or_else(|| context("dependency object was not read for linking".into()))?;
-                self.objects.push((artifact.path.clone(), object.to_vec()));
+                for object in crate::flib::unpack_objects(object)
+                    .map_err(|error| context(error.to_string()))?
+                {
+                    self.objects.push((artifact.path.clone(), object.to_vec()));
+                }
             }
         }
         self.dependencies.push(dependency);

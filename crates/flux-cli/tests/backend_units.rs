@@ -459,3 +459,126 @@ fn executable_units_keep_their_objects_across_edits_elsewhere() {
     let reused: usize = body.split('/').next().unwrap().parse().unwrap();
     assert!(reused >= 5, "{body}");
 }
+
+#[test]
+fn split_libraries_publish_metadata_early_and_link_every_unit() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-library-units"));
+    let root = scratch.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("helper/src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nhelper={path='helper'}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("helper/Cargo.toml"),
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
+         [[package]]\nname='helper'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("helper/src/lib.rs"),
+        "pub mod a { pub fn sum(v: &[u32]) -> u32 { v.iter().map(|x| x * 3).sum() } }\n\
+         pub mod b { pub fn above<T: PartialOrd>(v: &[T], t: T) -> usize { v.iter().filter(|x| **x > t).count() } }\n\
+         pub mod c {\n\
+             pub struct Names(pub Vec<String>);\n\
+             impl Drop for Names { fn drop(&mut self) { println!(\"dropped {}\", self.0.len()); } }\n\
+             pub fn names(n: usize) -> Names { Names((0..n).map(|i| format!(\"n{i}\")).collect()) }\n\
+         }\n\
+         pub mod d { pub trait Shape { fn area(&self) -> u32; } pub struct Sq(pub u32);\n\
+             impl Shape for Sq { fn area(&self) -> u32 { self.0 * self.0 } }\n\
+             pub fn total(shapes: &[Box<dyn Shape>]) -> u32 { shapes.iter().map(|s| s.area()).sum() } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        "use helper::d::Shape;\n\
+         fn main() {\n\
+             let v = vec![1, 2, 3, 4];\n\
+             let shapes: Vec<Box<dyn Shape>> = vec![Box::new(helper::d::Sq(3)), Box::new(helper::d::Sq(4))];\n\
+             let names = helper::c::names(3);\n\
+             println!(\"{} {} {} {}\", helper::a::sum(&v), helper::b::above(&v, 2), helper::d::total(&shapes), names.0.join(\",\"));\n\
+         }\n",
+    )
+    .unwrap();
+    let output = support::process::run(
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .args([
+                "build",
+                "--offline",
+                "--release",
+                "--timings",
+                "-j4",
+                "--manifest-path",
+            ])
+            .arg(root.join("Cargo.toml"))
+            .env("FLUX_BACKEND_UNITS", "4"),
+        root,
+        "build",
+        Duration::from_secs(120),
+    )
+    .completed();
+    support::oracle::success(&output, "library units");
+    // The executable's dependency starts its backend after publishing its
+    // metadata, as it would for a dependent library.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Metadata ready helper"), "{stderr}");
+    let actual = Command::new(root.join("target/flux/release/app"))
+        .output()
+        .unwrap();
+    support::oracle::success(&actual, "executable linked with library units");
+    assert_eq!(actual.stdout, b"30 2 25 n0,n1,n2\ndropped 3\n");
+    let library = std::fs::read_dir(root.join("target/flux/release/deps"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension().is_some_and(|e| e == "flib")
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("helper")
+        })
+        .expect("the library's archive");
+    let object = || {
+        let archive = flux_cli::flib::Archive::decode(&std::fs::read(&library).unwrap()).unwrap();
+        archive.object.unwrap()
+    };
+    assert!(
+        object().starts_with(b"!<arch>\n"),
+        "the library's units are packed as several objects"
+    );
+
+    // The profile's `codegen-units` reaches every crate of the graph and is
+    // part of its configuration.
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        format!("{manifest}[profile.release]\ncodegen-units=1\n"),
+    )
+    .unwrap();
+    let output = support::process::run(
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .args(["build", "--offline", "--release", "-j4", "--manifest-path"])
+            .arg(root.join("Cargo.toml")),
+        root,
+        "build",
+        Duration::from_secs(120),
+    )
+    .completed();
+    support::oracle::success(&output, "one module per crate");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Compiling helper"), "{stderr}");
+    assert!(!object().starts_with(b"!<arch>\n"));
+    let actual = Command::new(root.join("target/flux/release/app"))
+        .output()
+        .unwrap();
+    assert_eq!(actual.stdout, b"30 2 25 n0,n1,n2\ndropped 3\n");
+}

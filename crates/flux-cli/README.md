@@ -270,13 +270,19 @@ A program of at least 4096 functions then compiles as 64 units in parallel, and
 `<executable>.backend-units` keeps each unit's object for the next build. Units
 copy the small functions they call, so inlining still crosses crates.
 `FLUX_BACKEND_UNITS` sets the number of units for any program size; 1 restores a
-single backend module. Other builds retain their
-separate native dependency objects, and their executable's own object splits the
-same way once it has 1024 functions. The executable names its own symbols by its
-package identity, not its source, so an edit rebuilds only the units it reaches.
-Each unit copies the generic and `#[inline]` functions it uses, as rustc's codegen
-units do. On 25 arm64 benchmark kernels, an edit rebuilt in 1.0 s rather than
-2.5 s, and the program ran within 1% of one module with 8% more code.
+single backend module. Other builds retain their separate native dependency
+objects. A library or executable object of at least 1024 functions compiles as
+16 units, and so does the object of dependency instances an executable needs.
+A dependency starts once its dependencies have published their metadata, so
+their backends run alongside it; the executable waits for every object. The
+executable names its own symbols by its package identity, not its source, and
+caches its units, so an edit rebuilds only the units it reaches. A library's
+symbols follow its source, so its units are not cached. Each unit copies the
+generic and `#[inline]` functions it uses, as rustc's codegen units do. On 25
+arm64 benchmark kernels, a clean release build took 3.3 s rather than 5.8 s and
+an edit rebuilt in 0.4 s rather than 0.8 s; the kernels ran 4% slower with 7%
+more code. `codegen-units` in the Cargo profile bounds the number of units, and
+`codegen-units = 1` compiles each crate as one module.
 Executable freshness re-resolves native libraries and checks their contents,
 search precedence, symlink targets, platform runtime and dynamic interfaces.
 Records are accepted only when the linker consumed the tracked inputs. A

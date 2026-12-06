@@ -218,7 +218,7 @@ fn unsupported_declarations_fail_before_compilation() {
         ("[build-dependencies]\n", "build-dependencies"),
         ("[target.'cfg(unix)'.dependencies]\n", "target"),
         ("[features]\ndefault=[]\n", "features"),
-        ("[profile.dev]\ncodegen-units=2\n", "profile"),
+        ("[profile.dev]\nlto=true\n", "profile"),
         ("[workspace]\n", "workspace"),
         ("[lib]\nproc-macro=true\n", "lib"),
         ("[[test]]\nname='custom'\npath='src/main.rs'\n", "test"),

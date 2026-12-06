@@ -135,9 +135,11 @@ fn run_scoped<'scope>(
         crate::builtins::select_for_strategy(flux_syntax::PanicStrategy::Abort)?;
     }
     let _strategy = crate::builtins::strategy_scope(panic_strategy)?;
+    let codegen_units = crate::cargo::profile_codegen_units(&manifest, optimize)?;
     let build = build.map(|b| crate::BuildOptions {
         panic_strategy,
         debug_assertions: Some(debug_assertions),
+        codegen_units,
         ..b
     });
     let cfg = crate::target::cfg_with_panic(debug_assertions, panic_strategy)?
@@ -820,6 +822,7 @@ fn flux_unit(
         optimize_build_script: optimize_scripts,
         timings,
         debug_assertions: Some(debug_assertions),
+        codegen_units: None,
     };
     let compiled = if shared_dependencies && native == flux_codegen::NativeLink::default() {
         super::build::run_script(

@@ -347,6 +347,45 @@ impl ArchiveIndex {
     }
 }
 
+/// Packs a library's native code into its archive's object member: one
+/// object as it is, or the objects of its backend units as a nested ar
+/// archive, which no object format begins with.
+pub(crate) fn pack_objects(mut objects: Vec<Vec<u8>>) -> Result<Vec<u8>, Error> {
+    if objects.len() == 1 {
+        return Ok(objects.pop().expect("one object"));
+    }
+    let mut out = ARCHIVE_MAGIC.to_vec();
+    for object in &objects {
+        member(&mut out, "unit.o/", object)?;
+    }
+    Ok(out)
+}
+
+/// The objects in an object member written by [`pack_objects`].
+pub(crate) fn unpack_objects(payload: &[u8]) -> Result<Vec<&[u8]>, Error> {
+    let Some(mut rest) = payload.strip_prefix(ARCHIVE_MAGIC.as_slice()) else {
+        return Ok(vec![payload]);
+    };
+    let mut objects = Vec::new();
+    while !rest.is_empty() {
+        let header = rest.get(..60).ok_or(Error("truncated archive header"))?;
+        if &header[58..] != b"`\n" || header[..16].trim_ascii_end() != b"unit.o/" {
+            return Err(Error("invalid object archive member"));
+        }
+        let size: usize = std::str::from_utf8(&header[48..58])
+            .ok()
+            .and_then(|size| size.trim().parse().ok())
+            .ok_or(Error("invalid archive size"))?;
+        let padded = size + size % 2;
+        let body = rest
+            .get(60..60 + padded)
+            .ok_or(Error("truncated archive member"))?;
+        objects.push(&body[..size]);
+        rest = &rest[60 + padded..];
+    }
+    Ok(objects)
+}
+
 fn member(out: &mut Vec<u8>, name: &str, bytes: &[u8]) -> Result<(), Error> {
     if bytes.len() > 9_999_999_999 {
         return Err(Error("archive member is too large"));
@@ -449,6 +488,24 @@ pub mod freshness;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_objects_unpack_in_order() {
+        let one = vec![b"\xcf\xfa\xed\xfe one".to_vec()];
+        assert_eq!(super::pack_objects(one.clone()).unwrap(), one[0]);
+        assert_eq!(super::unpack_objects(&one[0]).unwrap(), vec![&one[0][..]]);
+        // Odd sizes are padded inside the archive and trimmed when unpacked.
+        let several = vec![b"odd".to_vec(), b"even".to_vec(), Vec::new()];
+        let packed = super::pack_objects(several.clone()).unwrap();
+        assert!(packed.starts_with(super::ARCHIVE_MAGIC));
+        let unpacked: Vec<Vec<u8>> = super::unpack_objects(&packed)
+            .unwrap()
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
+        assert_eq!(unpacked, several);
+        assert!(super::unpack_objects(&packed[..packed.len() - 5]).is_err());
+    }
+
     #[test]
     fn content_digests_match_hir_source_digests() {
         let bytes: Vec<_> = (0..=255).collect();

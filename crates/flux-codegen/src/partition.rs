@@ -34,6 +34,10 @@ pub struct Partition<'a> {
     units: Vec<Unit>,
     /// The definitions other units refer to.
     exported: Vec<bool>,
+    /// New names for the private definitions that other units refer to. They
+    /// become global, so each object gives them its own suffix: two crates
+    /// may hold private copies of the same function.
+    promoted: FxHashMap<&'a str, String>,
 }
 
 /// What one unit contains. Functions come first in the numbering of symbols,
@@ -47,11 +51,16 @@ struct Unit {
 
 impl<'a> Partition<'a> {
     /// Returns `None` for a module whose definitions must stay together.
+    ///
+    /// `salt` tells this object's units from those of the other objects of a
+    /// program; private definitions that other units refer to get it as a
+    /// suffix.
     pub fn new(
         module: &'a Module,
         hints: &CallHints,
         count: NonZeroUsize,
         copies: InlineCopies,
+        salt: &str,
     ) -> Option<Self> {
         if !module.assembly.is_empty()
             || !module.files.is_empty()
@@ -166,6 +175,16 @@ impl<'a> Partition<'a> {
                 exported[symbol] = true;
             }
         }
+        let promoted = (0..symbols)
+            .filter(|&symbol| {
+                exported[symbol]
+                    && match symbol.checked_sub(functions) {
+                        None => module.functions[symbol].local,
+                        Some(data) => module.data[data].local,
+                    }
+            })
+            .map(|symbol| (name(symbol), format!("{}.{salt}", name(symbol))))
+            .collect();
         let hashes = parallel(symbols, |symbol| match symbol.checked_sub(functions) {
             None => hash_function(&module.functions[symbol], hints),
             Some(data) => crate::digest::digest(module.data[data].to_string().as_bytes()),
@@ -174,6 +193,7 @@ impl<'a> Partition<'a> {
             .decls
             .iter()
             .map(|decl| format!("{}{}{}\n", decl.name, decl.sig, decl.attrs))
+            .chain([salt.to_owned()])
             .collect::<String>();
         Some(Self {
             module,
@@ -181,6 +201,7 @@ impl<'a> Partition<'a> {
             declarations: crate::digest::digest(declarations.as_bytes()),
             units,
             exported,
+            promoted,
         })
     }
 
@@ -288,8 +309,49 @@ impl<'a> Partition<'a> {
                 Some(data) => module.data.push(declare_data(&self.module.data[data])),
             }
         }
+        // A unit's copy of a promoted definition keeps the private name.
+        let names: FxHashSet<&str> = copied
+            .iter()
+            .map(|&symbol| match symbol.checked_sub(functions) {
+                None => self.module.functions[symbol].name.as_str(),
+                Some(data) => self.module.data[data].name.as_str(),
+            })
+            .collect();
+        rename(&mut module, |name| {
+            self.promoted
+                .get(name)
+                .filter(|_| !names.contains(name))
+                .cloned()
+        });
         module.sync_function_attrs();
         module
+    }
+}
+
+/// Renames definitions, declarations and the references to them.
+fn rename(module: &mut Module, new: impl Fn(&str) -> Option<String>) {
+    for decl in &mut module.decls {
+        if let Some(name) = new(&decl.name) {
+            decl.name = name;
+        }
+    }
+    for object in &mut module.data {
+        if let Some(name) = new(&object.name) {
+            object.name = name;
+        }
+        for item in object.init.iter_mut().flat_map(|init| &mut init.items) {
+            if let DataItem::Ptr { symbol, .. } | DataItem::RttiName { symbol } = item
+                && let Some(name) = new(symbol)
+            {
+                *symbol = name;
+            }
+        }
+    }
+    for function in &mut module.functions {
+        if let Some(name) = new(&function.name) {
+            function.name = name;
+        }
+        function.rename_symbols(&new);
     }
 }
 
@@ -536,14 +598,14 @@ mod tests {
     }
 
     fn keys(module: &Module) -> Vec<[u8; 32]> {
-        let program = Partition::new(module, &CallHints::default(), COUNT, COPIES).unwrap();
+        let program = Partition::new(module, &CallHints::default(), COUNT, COPIES, "0").unwrap();
         (0..program.len()).map(|unit| program.key(unit)).collect()
     }
 
     #[test]
     fn units_verify_and_define_each_shared_symbol_once() {
         let module = program(1, 2);
-        let program = Partition::new(&module, &CallHints::default(), COUNT, COPIES).unwrap();
+        let program = Partition::new(&module, &CallHints::default(), COUNT, COPIES, "0").unwrap();
         let mut shared = std::collections::BTreeMap::<String, usize>::new();
         for unit in 0..program.len() {
             let unit = program.module(unit);
@@ -558,6 +620,41 @@ mod tests {
         assert!(shared.values().all(|&count| count == 1), "{shared:?}");
         assert!(shared.contains_key("_ZN1c1z4mainE"));
         assert!(!shared.contains_key("__flux_str_a"), "literals are copied");
+    }
+
+    #[test]
+    fn promoted_private_definitions_take_the_salt_of_their_object() {
+        let module = program(9, 2);
+        let globals = |salt: &str| {
+            let program =
+                Partition::new(&module, &CallHints::default(), COUNT, COPIES, salt).unwrap();
+            let mut names = std::collections::BTreeSet::new();
+            for unit in 0..program.len() {
+                let unit = program.module(unit);
+                keel_ir::verify_module(&unit).unwrap();
+                names.extend(
+                    unit.functions
+                        .iter()
+                        .filter(|f| !f.local)
+                        .map(|f| f.name.clone()),
+                );
+                names.extend(
+                    unit.data
+                        .iter()
+                        .filter(|d| d.init.is_some() && !d.local)
+                        .map(|d| d.name.clone()),
+                );
+            }
+            names
+        };
+        // Two crates may each hold a private `big`; their objects link together.
+        let (a, b) = (globals("a"), globals("b"));
+        assert!(
+            a.contains("_ZN1b1y3bigE.a") && b.contains("_ZN1b1y3bigE.b"),
+            "{a:?}"
+        );
+        assert!(!a.contains("_ZN1b1y3bigE"));
+        assert_eq!(a.intersection(&b).collect::<Vec<_>>(), ["_ZN1c1z4mainE"]);
     }
 
     #[test]
@@ -583,7 +680,7 @@ mod tests {
         tiny.hidden = true;
         tiny.attrs.noninterposable = true;
         module.sync_function_attrs();
-        let program = Partition::new(&module, &CallHints::default(), COUNT, COPIES).unwrap();
+        let program = Partition::new(&module, &CallHints::default(), COUNT, COPIES, "0").unwrap();
         let mut definitions = 0;
         let mut copies = 0;
         for unit in 0..program.len() {
@@ -621,7 +718,8 @@ mod tests {
                 templates,
                 ..COPIES
             };
-            let program = Partition::new(&module, &CallHints::default(), COUNT, copies).unwrap();
+            let program =
+                Partition::new(&module, &CallHints::default(), COUNT, copies, "0").unwrap();
             let units: Vec<Module> = (0..program.len())
                 .map(|unit| program.module(unit))
                 .collect();

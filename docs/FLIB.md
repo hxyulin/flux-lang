@@ -19,10 +19,11 @@ no rustc metadata, Rust ABI or artifact interoperability.
 Use a regular `ar` archive, with short member names and deterministic headers
 (zero timestamps and owner IDs, fixed modes). Do not use thin archives or
 external member paths. Initially it contains only `flux.meta`. Separate code
-generation adds exactly one `flux.o`, a Keel-produced native object containing
+generation adds exactly one `flux.o`, holding Keel-produced native code for
 the crate's non-generic definitions and any instances needed by those definitions.
-The loader extracts object bytes explicitly; the archive needs no native symbol
-index. Reject duplicate members and unsupported member kinds.
+It is one object, or, for a library compiled as backend units, a nested `ar`
+archive of `unit.o` members, one per unit. The loader extracts object bytes
+explicitly; the archive needs no native symbol index. Reject duplicate members and unsupported member kinds.
 
 `flux.meta` begins with eight magic bytes `FLUXMETA`, a little-endian `u32`
 format version, and a length-prefixed compiler build identity. A section directory

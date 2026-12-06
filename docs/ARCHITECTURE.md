@@ -100,11 +100,17 @@ and debug context keep one module and decline this cache. Each unit retains only
 its latest cached object.
 
 A large whole program splits after lowering (`flux-codegen/src/partition.rs`),
-and so does the own object of a large executable linked with dependency objects.
+and so do large library objects, the own object of an executable linked with
+dependency objects, and that executable's object of dependency instances. A
+library's `.flib` then carries its units' objects as a nested archive. Library
+backends borrow job slots the crate graph leaves idle, since their dependents
+start from metadata before the objects exist.
 Ordinary functions group by source module, and a generic instance joins its
 callers when they share a unit. Each unit copies the literals, vtables and small
 functions it uses; a copy of a global function is private to its unit. Calls between units keep keel's `cc(fast)` through hidden
-symbols. A unit's key covers everything it contains, so unchanged units are
+symbols. A private definition that other units call becomes hidden too, with a
+suffix from its object's identity, since two crates may hold private copies of
+one function. A unit's key covers everything it contains, so unchanged units are
 found without building their modules. Symbol names and `TypeId`s come from
 package identities and definition paths, which survive source edits. Two builds
 of one package with the same version, root, edition and `cfg` would share those

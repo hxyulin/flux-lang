@@ -7,7 +7,6 @@ use std::sync::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 
 const VARIABLE: &str = "FLUX_BACKEND_UNITS";
-const PROGRAM_UNITS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 /// What [`compile_program`] compiles, which decides when it splits and what
 /// each unit copies.
 #[derive(Clone, Copy)]
@@ -16,6 +15,9 @@ pub(crate) enum Program {
     Whole,
     /// An executable's own object, linked with its dependencies' objects.
     Executable,
+    /// A library's object. Its symbols are named by the crate's source hash,
+    /// so an edit renames them all and its units are not cached.
+    Library,
 }
 
 impl Program {
@@ -25,8 +27,26 @@ impl Program {
     fn min_functions(self) -> usize {
         match self {
             Program::Whole => 4096,
-            Program::Executable => 1024,
+            Program::Executable | Program::Library => 1024,
         }
+    }
+
+    /// How many units it splits into once it is large enough. Like rustc's
+    /// 16 codegen units, this trades some speed for build time: on 25 arm64
+    /// benchmark kernels, units brought a clean build from 5.8 s to 3.3 s
+    /// and an edit rebuild from 0.8 s to 0.4 s, and the kernels ran 4%
+    /// slower with 7% more code. Each unit repeats the copies it needs, so
+    /// more units cost more backend time: an executable of 8,300 functions
+    /// compiled in 0.25 s as 16 units and in 0.5 s as 64. A profile's
+    /// `codegen-units` bounds the count, and `codegen-units = 1` compiles
+    /// each crate as one module.
+    pub(crate) fn units(self, profile: Option<NonZeroUsize>) -> Result<NonZeroUsize, String> {
+        let default = match self {
+            Program::Whole => 64,
+            Program::Executable | Program::Library => 16,
+        };
+        let default = NonZeroUsize::new(default).expect("nonzero");
+        Ok(requested()?.unwrap_or_else(|| profile.map_or(default, |units| units.min(default))))
     }
 
     /// Copies let units inline what a single module would. Faster builds
@@ -49,7 +69,7 @@ impl Program {
                 templates: false,
                 depth: 8,
             },
-            Program::Executable => flux_codegen::InlineCopies {
+            Program::Executable | Program::Library => flux_codegen::InlineCopies {
                 instructions: if full { 96 } else { 0 },
                 templates: full,
                 depth: 64,
@@ -62,11 +82,6 @@ impl Program {
 pub(crate) fn count(enabled: bool) -> Result<NonZeroUsize, String> {
     let requested = if enabled { requested()? } else { None };
     Ok(requested.unwrap_or(NonZeroUsize::MIN))
-}
-
-/// The units of a whole program, used once it is large enough.
-pub(crate) fn program_count() -> Result<NonZeroUsize, String> {
-    Ok(requested()?.unwrap_or(PROGRAM_UNITS))
 }
 
 fn requested() -> Result<Option<NonZeroUsize>, String> {
@@ -183,20 +198,31 @@ pub(crate) fn compile(
         .collect()
 }
 
+/// A [`compile_program`] salt for an object identified by `hash`.
+pub(crate) fn salt(hash: &[u8; 32]) -> String {
+    hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Whether [`compile_program`] splits `lowered` rather than compiling one module.
 pub(crate) fn splits(
     lowered: &flux_codegen::LoweredCrate,
     program: Program,
+    count: NonZeroUsize,
 ) -> Result<bool, String> {
-    Ok(lowered.module.functions.len() >= program.min_functions() || requested()?.is_some())
+    Ok(count.get() > 1
+        && (lowered.module.functions.len() >= program.min_functions() || requested()?.is_some()))
 }
 
 /// Compiles a program as `count` units once it is large enough, and reuses
 /// the objects of units that did not change since the last build of `output`.
+/// `salt` must differ between the objects linked into one program; see
+/// [`flux_codegen::Partition::new`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_program(
     lowered: &mut flux_codegen::LoweredCrate,
     count: NonZeroUsize,
     kind: Program,
+    salt: &str,
     target: flux_codegen::Target,
     output: &Path,
     options: flux_codegen::ObjectOptions,
@@ -209,9 +235,11 @@ pub(crate) fn compile_program(
     let copies = kind.copies(full);
     let start = std::time::Instant::now();
     let functions = lowered.module.functions.len();
-    let split = splits(lowered, kind)?;
+    let split = splits(lowered, kind, count)?;
     let Some(program) = split
-        .then(|| flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies))
+        .then(|| {
+            flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies, salt)
+        })
         .flatten()
     else {
         return flux_codegen::compile_lowered_object(lowered, target, options, None)
@@ -219,21 +247,28 @@ pub(crate) fn compile_program(
             .map_err(|e| e.to_string());
     };
     let directory = output.with_extension("backend-units");
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let cached = !matches!(kind, Program::Library);
+    if cached {
+        std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    }
     let compiler = crate::flib::compiler_identity()?;
-    let entries: Vec<Entry> = (0..program.len())
+    let entries: Vec<Option<Entry>> = (0..program.len())
         .map(|unit| {
+            if !cached {
+                return None;
+            }
             let mut hash = blake3::Hasher::new();
             hash.update(b"flux-program-unit-v1");
             hash.update(&compiler);
             hash.update(target.triple().as_bytes());
             hash.update(format!("{options:?}").as_bytes());
             hash.update(&program.key(unit));
-            Entry::at(&directory, unit, *hash.finalize().as_bytes())
+            Some(Entry::at(&directory, unit, *hash.finalize().as_bytes()))
         })
         .collect();
     let planned = start.elapsed();
-    let mut objects: Vec<Option<Vec<u8>>> = entries.iter().map(Entry::read).collect();
+    let mut objects: Vec<Option<Vec<u8>>> =
+        entries.iter().map(|entry| entry.as_ref()?.read()).collect();
     let mut missing: Vec<(usize, usize)> = (0..objects.len())
         .filter(|&unit| objects[unit].is_none())
         .map(|unit| (program.weight(unit), unit))
@@ -247,35 +282,54 @@ pub(crate) fn compile_program(
     let threads = Threads::new(workers);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(missing.len()));
+    let compile = |unit: usize| {
+        let mut module = program.module(unit);
+        let result = flux_codegen::compile_unit(&mut module, &lowered.call_hints, target, options);
+        if let (Ok(object), Some(entry)) = (&result, &entries[unit]) {
+            entry.record(object);
+        }
+        results
+            .lock()
+            .expect("backend results lock poisoned")
+            .push((unit, result));
+    };
+    let claim = || missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    // A library whose dependents are still compiling keeps one slot, but the
+    // crate graph may leave others idle. Helpers borrow those one unit at a
+    // time and return them as soon as the graph needs them.
+    let helpers = missing
+        .len()
+        .saturating_sub(jobs)
+        .min(crate::backend_workers::pool_capacity().saturating_sub(1));
     std::thread::scope(|scope| -> Result<(), String> {
         for _ in 0..jobs {
             let work = || {
-                while let Some(&(weight, unit)) =
-                    missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
+                while let Some(&(weight, unit)) = claim() {
                     let share = (weight * workers).div_ceil(total.max(1));
-                    let result = threads.run(share, || {
-                        let mut module = program.module(unit);
-                        flux_codegen::compile_unit(
-                            &mut module,
-                            &lowered.call_hints,
-                            target,
-                            options,
-                        )
-                    });
-                    if let Ok(object) = &result {
-                        entries[unit].record(object);
-                    }
-                    results
-                        .lock()
-                        .expect("backend results lock poisoned")
-                        .push((unit, result));
+                    threads.run(share, || compile(unit));
                 }
             };
             std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, work)
                 .map_err(|e| format!("cannot start backend worker: {e}"))?;
+        }
+        for _ in 0..helpers {
+            let help = || {
+                while next.load(std::sync::atomic::Ordering::Relaxed) < missing.len() {
+                    let Some(_slot) =
+                        crate::backend_workers::borrow(std::time::Duration::from_millis(20))
+                    else {
+                        continue;
+                    };
+                    let Some(&(_, unit)) = claim() else { break };
+                    crate::backend_workers::with_limit(1, || compile(unit));
+                }
+            };
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, help)
+                .map_err(|e| format!("cannot start backend helper: {e}"))?;
         }
         Ok(())
     })?;

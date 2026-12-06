@@ -94,6 +94,10 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 &options.manifest_path,
                 options.optimize || options.fast_build,
             )?),
+            codegen_units: crate::cargo::profile_codegen_units(
+                &options.manifest_path,
+                options.optimize || options.fast_build,
+            )?,
         };
         let compiled = compile_libraries(&plan, build_options)?;
         (plan, compiled)
@@ -640,7 +644,11 @@ fn validate_manifest(path: &Path, library: bool) -> Result<(), String> {
         allowed_keys(profiles, &["dev", "release"], "profile")?;
         for (name, profile) in profiles {
             let profile = profile.as_table().ok_or("expected a profile table")?;
-            allowed_keys(profile, &["panic", "debug-assertions"], "profile option")?;
+            allowed_keys(
+                profile,
+                &["panic", "debug-assertions", "codegen-units"],
+                "profile option",
+            )?;
             if let Some(value) = profile.get("panic") {
                 crate::cargo::parse_panic_strategy(
                     value.as_str().ok_or_else(|| {
@@ -652,6 +660,14 @@ fn validate_manifest(path: &Path, library: bool) -> Result<(), String> {
                 value
                     .as_bool()
                     .ok_or_else(|| format!("profile.{name}.debug-assertions must be a boolean"))?;
+            }
+            if let Some(value) = profile.get("codegen-units") {
+                value
+                    .as_integer()
+                    .filter(|&units| units > 0)
+                    .ok_or_else(|| {
+                        format!("profile.{name}.codegen-units must be a positive integer")
+                    })?;
             }
         }
     }

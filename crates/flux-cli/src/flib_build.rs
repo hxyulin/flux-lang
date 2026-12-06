@@ -620,7 +620,11 @@ pub(crate) fn compile_native_pipelined(
                     required_functions: &[],
                     required_instances: &[],
                 },
-                (target, options.object_options()),
+                (
+                    target,
+                    options.object_options(),
+                    library_units(options).ok()?,
+                ),
                 &mut timings,
             )?;
             Some((native, object))
@@ -704,8 +708,9 @@ pub(crate) fn compile_native_pipelined(
                     lower(None)
                 }
                 .ok()?;
-                let output_object =
-                    compile_object(&mut module, target, options, &mut timings).ok()?;
+                let objects =
+                    compile_executable_object(&mut module, target, output, options, &mut timings)
+                        .ok()?;
                 link_executable(
                     ExecutableLink {
                         output,
@@ -714,7 +719,7 @@ pub(crate) fn compile_native_pipelined(
                         options,
                         native: &effective_native,
                         dependencies: &state.objects,
-                        objects: &[output_object],
+                        objects: &objects,
                         specialization: Some(specializations.bytes()),
                     },
                     &mut timings,
@@ -856,6 +861,7 @@ pub(crate) fn compile_native_pipelined(
                         &mut lowered,
                         units,
                         crate::backend_units::Program::Whole,
+                        "0",
                         target,
                         output,
                         options.object_options(),
@@ -872,20 +878,21 @@ pub(crate) fn compile_native_pipelined(
                         options.panic_strategy,
                     )
                 })?
-            } else if kind == CrateType::Bin
-                && link_dependency_objects
+            } else if kind == CrateType::Bin && link_dependency_objects {
+                compile_executable_object(&mut lowered, target, output, options, &mut timings)?
+            } else if kind == CrateType::Lib
                 && crate::backend_units::splits(
                     &lowered,
-                    crate::backend_units::Program::Executable,
+                    crate::backend_units::Program::Library,
+                    library_units(options)?,
                 )?
             {
-                // Dependencies arrive as objects, so only this crate's code is
-                // compiled. Units let an edit rebuild only the units it reaches.
                 timings.time("backend units (parallel inclusive)", || {
                     crate::backend_units::compile_program(
                         &mut lowered,
-                        crate::backend_units::program_count()?,
-                        crate::backend_units::Program::Executable,
+                        library_units(options)?,
+                        crate::backend_units::Program::Library,
+                        &crate::backend_units::salt(&hash),
                         target,
                         output,
                         options.object_options(),
@@ -977,10 +984,10 @@ pub(crate) fn compile_native_pipelined(
                 krate: own,
                 hash,
                 dependencies: &state.dependencies,
-                object: object.map(|mut objects| {
-                    assert_eq!(objects.len(), 1, "library output has one object");
-                    objects.pop().expect("one library object")
-                }),
+                object: object
+                    .map(crate::flib::pack_objects)
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
                 required_instances: &object_requirements,
                 freshness: freshness.as_ref(),
             },
@@ -1128,7 +1135,11 @@ pub(crate) fn prepare_library_specializations(
                 required_functions: &[],
                 required_instances: &[],
             },
-            (flux_codegen::Target::host()?, options.object_options()),
+            (
+                flux_codegen::Target::host()?,
+                options.object_options(),
+                library_units(options).ok()?,
+            ),
             &mut timings,
         )?
     } else {
@@ -1137,6 +1148,39 @@ pub(crate) fn prepare_library_specializations(
     };
     object.publish(library, &mut timings);
     Some(object)
+}
+
+/// Compiles an executable's own object, linked with its dependencies'
+/// objects. A large one is split into units so an edit rebuilds only the
+/// units it reaches.
+fn compile_executable_object(
+    module: &mut flux_codegen::LoweredCrate,
+    target: flux_codegen::Target,
+    output: &Path,
+    options: BuildOptions,
+    timings: &mut crate::build::Timings,
+) -> Result<Vec<Vec<u8>>, String> {
+    let program = crate::backend_units::Program::Executable;
+    let units = program.units(options.codegen_units)?;
+    if !crate::backend_units::splits(module, program, units)? {
+        return Ok(vec![compile_object(module, target, options, timings)?]);
+    }
+    timings.time("backend units (parallel inclusive)", || {
+        crate::backend_units::compile_program(
+            module,
+            units,
+            program,
+            "0",
+            target,
+            output,
+            options.object_options(),
+            options.timings,
+        )
+    })
+}
+
+fn library_units(options: BuildOptions) -> Result<std::num::NonZeroUsize, String> {
+    crate::backend_units::Program::Library.units(options.codegen_units)
 }
 
 fn compile_object(
@@ -1235,12 +1279,8 @@ fn specialize_on_demand(
     // The first executable object exposes dependency calls and their native
     // reachability. Never publish or execute a probe image.
     let mut scout = timings.time("specialization probe lowering", || lower(&calls))?;
-    let scout = [compile_object(
-        &mut scout,
-        link.target,
-        link.options,
-        timings,
-    )?];
+    let scout =
+        compile_executable_object(&mut scout, link.target, link.output, link.options, timings)?;
     let probe_link = ExecutableLink {
         objects: &scout,
         ..link
@@ -1275,17 +1315,17 @@ fn specialize_on_demand(
                 required_functions: &[],
                 ..demand.compilation
             },
-            (link.target, link.options.object_options()),
+            (
+                link.target,
+                link.options.object_options(),
+                library_units(link.options)?,
+            ),
             timings,
         )
         .ok_or("cannot lower required dependency specializations")?;
     let mut module = timings.time("mono + keel lowering", || lower(&specialized.symbols))?;
-    let objects = [compile_object(
-        &mut module,
-        link.target,
-        link.options,
-        timings,
-    )?];
+    let objects =
+        compile_executable_object(&mut module, link.target, link.output, link.options, timings)?;
     let result = link_executable(
         ExecutableLink {
             objects: &objects,
@@ -1373,11 +1413,13 @@ fn with_executable_inputs<T>(
             .zip(&names)
             .map(|((_, bytes), name)| flux_codegen::ObjectInput { name, bytes }),
     );
-    if let Some(bytes) = link.specialization {
-        inputs.push(flux_codegen::ObjectInput {
+    if let Some(payload) = link.specialization {
+        // The payload was checked when its cache entry was opened.
+        let objects = crate::flib::unpack_objects(payload).unwrap_or_default();
+        inputs.extend(objects.into_iter().map(|bytes| flux_codegen::ObjectInput {
             name: "flux-dependency-specializations",
             bytes,
-        });
+        }));
     }
     f(&inputs)
 }
@@ -1520,7 +1562,7 @@ fn backend_units(
     whole_program: bool,
 ) -> Result<std::num::NonZeroUsize, String> {
     if whole_program {
-        crate::backend_units::program_count()
+        crate::backend_units::Program::Whole.units(options.codegen_units)
     } else {
         crate::backend_units::count(kind == CrateType::Bin && options.fast_build)
     }
@@ -1618,6 +1660,12 @@ fn configuration(
     )?;
     encode(options.debug_assertions().encode(&mut e))?;
     encode(options.panic_strategy.encode(&mut e))?;
+    encode(
+        options
+            .codegen_units
+            .map(|units| units.get() as u64)
+            .encode(&mut e),
+    )?;
     encode(
         match kind {
             CrateType::Bin => 0u8,
@@ -1774,6 +1822,7 @@ mod tests {
             timings: false,
             debug_assertions: None,
             panic_strategy: flux_syntax::PanicStrategy::Unwind,
+            codegen_units: None,
         };
         let native = flux_codegen::NativeLink::default();
         let explicit = options.native_link(&native);
