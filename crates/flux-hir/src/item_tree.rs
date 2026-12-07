@@ -1779,16 +1779,21 @@ impl ItemTree {
             Symbol::intern("proc_macro"),
             false,
         );
-        items.modules.freeze();
-        items.functions.freeze();
-        items.structs.freeze();
-        items.traits.freeze();
-        items.impls.freeze();
-        items.consts.freeze();
-        items.type_aliases.freeze();
-        items.macros.freeze();
-        items.macro_scopes.freeze();
+        items.freeze();
         items
+    }
+
+    /// Shares the collected item arenas with later copies of this tree.
+    pub fn freeze(&mut self) {
+        self.modules.freeze();
+        self.functions.freeze();
+        self.structs.freeze();
+        self.traits.freeze();
+        self.impls.freeze();
+        self.consts.freeze();
+        self.type_aliases.freeze();
+        self.macros.freeze();
+        self.macro_scopes.freeze();
     }
 
     /// Collects a crate after the ones already here, and resolves its

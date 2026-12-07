@@ -116,6 +116,22 @@ fn executable(root: &Path) -> PathBuf {
     root.join("target/flux/debug/app")
 }
 
+fn check(root: &Path, socket: &Path, local: bool) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+    command
+        .args(["check", "--offline", "-j2", "--timings"])
+        .current_dir(root)
+        .env("FLUX_DAEMON_SOCKET", socket);
+    if local {
+        command.env("FLUX_DAEMON", "0");
+    }
+    let output =
+        support::process::run(&mut command, root, "check", Duration::from_secs(120)).completed();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(!stderr.contains("not using the flux daemon"), "{stderr}");
+    (output.status.success(), stderr)
+}
+
 /// How many instances the build reused, and how many it lowered in all.
 fn reused(stderr: &str) -> (usize, usize) {
     let line = stderr
@@ -176,6 +192,113 @@ fn daemon_reuses_unchanged_instances() {
     let (_, output) = build(root, &socket, false);
     assert_eq!(output, "3 25 2\n");
     matches_local_build(root, &socket);
+}
+
+#[test]
+fn daemon_check_reuses_exact_dependency_metadata() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-check"));
+    let root = scratch.path();
+    package(root);
+    let socket = std::env::temp_dir().join(format!("fxc-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone(), false);
+    let dependency = |length, value| {
+        std::fs::write(
+            root.join("base/src/lib.rs"),
+            format!("pub const fn length() -> usize {{ {length} }}\npub fn value() -> u32 {{ {value} }}\n"),
+        )
+        .unwrap();
+    };
+    let source = |suffix: &str| {
+        std::fs::write(
+            root.join("src/main.rs"),
+            format!("fn main() {{ let _: [(); 2] = [(); base::length()]; {suffix} }}\n"),
+        )
+        .unwrap();
+    };
+    let check = |local| check(root, &socket, local);
+    let reuse = "reused check dependencies for app";
+
+    dependency(2, 0);
+    source("");
+    let (ok, stderr) = check(false);
+    assert!(ok && !stderr.contains(reuse), "{stderr}");
+    source("let _ = base::value();");
+    let (ok, stderr) = check(false);
+    assert!(ok && stderr.contains(reuse), "{stderr}");
+
+    let output = root.join("target/flux/debug/check-abort-app");
+    let cached = std::fs::read(&output).unwrap();
+    std::fs::remove_file(&output).unwrap();
+    let (ok, stderr) = check(true);
+    assert!(ok && stderr.contains("Checking app"), "{stderr}");
+    assert!(
+        cached == std::fs::read(&output).unwrap(),
+        "checked artifacts differ"
+    );
+
+    // Even an edit that preserves the published interface changes the
+    // artifact payload. Neither MIR nor its remapped IDs are reused.
+    dependency(2, 1);
+    source("let _ = base::value() + 1;");
+    let (ok, stderr) = check(false);
+    assert!(
+        ok && stderr.contains("Checking app") && !stderr.contains(reuse),
+        "{stderr}"
+    );
+
+    dependency(3, 1);
+    let (ok, stderr) = check(false);
+    assert!(
+        !ok && !stderr.contains(reuse) && stderr.contains("mismatched types"),
+        "{stderr}"
+    );
+    dependency(2, 1);
+    let (ok, stderr) = check(false);
+    assert!(ok, "{stderr}");
+}
+
+#[test]
+fn daemon_check_restores_macro_hosts_on_a_cache_hit() {
+    let scratch =
+        support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-check-macro"));
+    let root = scratch.path();
+    package(root);
+    std::fs::write(
+        root.join("base/Cargo.toml"),
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2024'\nbuild=false\n[lib]\nproc-macro=true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("base/src/lib.rs"),
+        r#"
+use proc_macro::TokenStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[proc_macro]
+pub fn length(_: TokenStream) -> TokenStream {
+    let text = if CALLS.fetch_add(1, Ordering::Relaxed) == 0 { "2" } else { "3" };
+    text.parse().unwrap()
+}
+"#,
+    )
+    .unwrap();
+    let socket = std::env::temp_dir().join(format!("fxm-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone(), false);
+    for value in [1, 2] {
+        std::fs::write(
+            root.join("src/main.rs"),
+            format!("const _: [(); 2] = [(); base::length!()]; fn main() {{ let _ = {value}; }}\n"),
+        )
+        .unwrap();
+        let (ok, stderr) = check(root, &socket, false);
+        assert!(ok, "{stderr}");
+        assert_eq!(
+            stderr.contains("reused check dependencies for app"),
+            value == 2,
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

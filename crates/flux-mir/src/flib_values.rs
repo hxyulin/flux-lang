@@ -76,10 +76,17 @@ struct ValueGroup {
     keys: Vec<ConstId>,
     ids: IdMap,
     budget: AllocationBudget,
+    validation: OnceLock<Arc<crate::imported::ValidationContext>>,
     values: OnceLock<Result<Vec<Value>, Error>>,
 }
 
 impl DeferredValues {
+    pub(crate) fn pin_validation(&mut self, context: &Arc<crate::imported::ValidationContext>) {
+        for group in &self.0 {
+            group.validation.get_or_init(|| context.clone());
+        }
+    }
+
     pub(crate) fn keys(&self) -> impl Iterator<Item = ConstId> + '_ {
         self.0.iter().flat_map(|group| group.keys.iter().copied())
     }
@@ -99,6 +106,10 @@ impl DeferredValues {
         for group in &self.0 {
             if let Ok(index) = group.keys.binary_search(&id) {
                 let values = group.values.get_or_init(|| {
+                    let (items, sigs) = group
+                        .validation
+                        .get()
+                        .map_or((items, sigs), |context| (&*context.items, &*context.sigs));
                     let mut d =
                         Decoder::with_ids(&group.bytes[group.payload.clone()], group.ids.clone())
                             .with_allocation_budget(group.budget.clone());
@@ -166,6 +177,7 @@ pub(super) fn decode(
             keys,
             ids: d.ids.clone(),
             budget,
+            validation: OnceLock::new(),
             values: OnceLock::new(),
         }));
     } else {
@@ -261,6 +273,17 @@ mod tests {
             .get_checked(id, &[], &hir.items, &typed.sigs)
             .unwrap();
         assert!(std::ptr::eq(loaded.unwrap(), shared.unwrap()));
+
+        let mut data = import(&valid, &typed.sigs);
+        data.deferred
+            .pin_validation(&Arc::new(crate::imported::ValidationContext {
+                items: Arc::new(hir.items.clone()),
+                sigs: Arc::new(typed.sigs.clone()),
+            }));
+        assert_eq!(
+            data.get_checked(id, &[], &ItemTree::default(), &Signatures::default()),
+            Ok(Some(&valid)),
+        );
 
         let invalid = table(IntTy::I16);
         let data = import(&invalid, &typed.sigs);

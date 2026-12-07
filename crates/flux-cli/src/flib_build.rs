@@ -8,8 +8,13 @@ use crate::flib::semantic::{
 };
 use crate::{BuildOptions, CrateType, report_all};
 use flux_hir::flib::{Encode, Encoder};
+use flux_mir::imported::ImportedMir;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
+
+#[path = "check_dependencies.rs"]
+mod check_dependencies;
 
 #[path = "specialization_object.rs"]
 pub(crate) mod specialization_object;
@@ -159,6 +164,25 @@ pub(crate) struct PipelinedLibrary<'a> {
     pub publish: Option<&'a PublishMetadata<'a>>,
 }
 
+enum DependencyMir {
+    Owned(Box<ImportedMir>),
+    Shared(Arc<ImportedMir>),
+}
+
+impl DependencyMir {
+    fn as_ref(&self) -> &ImportedMir {
+        match self {
+            Self::Owned(mir) => mir,
+            Self::Shared(mir) => mir,
+        }
+    }
+}
+
+enum CheckDependencies {
+    Cached(Arc<ImportedMir>),
+    Load(check_dependencies::Key),
+}
+
 pub(crate) fn compile_native_pipelined(
     input: &SourceInput,
     ArtifactOutput {
@@ -223,6 +247,7 @@ pub(crate) fn compile_native_pipelined(
         recheck,
         specialization_checksums,
         demand_inputs,
+        check_dependencies,
     ) = timings.time(dependency_phase, || {
         let load = |state: DependencyState, dependencies: semantic::DependencyInputs| {
             let all_linkable =
@@ -261,12 +286,27 @@ pub(crate) fn compile_native_pipelined(
             // Changed dependency metadata is loaded, and so validated, up
             // front, even when its interface leaves this crate's check valid.
             let defer_ir = recheck != Recheck::Full && exact;
-            let state = state.load_inputs(
-                &dependencies,
-                defer_ir,
-                defer_functions,
-                link_dependency_objects,
-            )?;
+            let key = (check && !defer_ir)
+                .then(|| check_dependencies::Key::for_daemon_check(&dependencies))
+                .flatten();
+            let (state, check_dependencies) = if let Some((state, mir)) =
+                key.as_ref().and_then(|key| key.reuse(&dependencies.roots))
+            {
+                if options.timings {
+                    eprintln!("reused check dependencies for {}", input.name);
+                }
+                (state, Some(CheckDependencies::Cached(mir)))
+            } else {
+                (
+                    state.load_inputs(
+                        &dependencies,
+                        defer_ir,
+                        defer_functions,
+                        link_dependency_objects,
+                    )?,
+                    key.map(CheckDependencies::Load),
+                )
+            };
             let (deferred, demand_inputs) = if defer_ir {
                 (Some(dependencies), None)
             } else {
@@ -282,6 +322,7 @@ pub(crate) fn compile_native_pipelined(
                 recheck,
                 specialization_checksums,
                 demand_inputs,
+                check_dependencies,
             ))
         };
         std::thread::scope(|scope| {
@@ -394,7 +435,21 @@ pub(crate) fn compile_native_pipelined(
     let semantic_inputs = if deferred.is_some() {
         None
     } else {
-        Some(prepare_semantics(&mut state)?)
+        let loaded = prepare_types(&mut state)?;
+        let imported = match check_dependencies {
+            Some(CheckDependencies::Cached(mir)) => DependencyMir::Shared(mir),
+            Some(CheckDependencies::Load(key)) => {
+                let imported = prepare_mir(&mut state)?;
+                DependencyMir::Shared(check_dependencies::retain(
+                    key,
+                    &mut state,
+                    loaded.signatures(),
+                    imported,
+                ))
+            }
+            _ => DependencyMir::Owned(Box::new(prepare_mir(&mut state)?)),
+        };
+        Some((loaded, imported))
     };
     let dependency_counts = state.items.counts();
     let root = if let Some(exports) = &input.host_macros {
@@ -555,9 +610,9 @@ pub(crate) fn compile_native_pipelined(
         {
             return Err("dependency mappings changed while loading deferred IR".into());
         }
-        let semantic_inputs = prepare_semantics(&mut checked)?;
+        let (loaded, imported) = prepare_semantics(&mut checked)?;
         state.objects = checked.objects;
-        semantic_inputs
+        (loaded, DependencyMir::Owned(Box::new(imported)))
     };
     let hashes: Vec<_> = state
         .dependencies
@@ -568,21 +623,26 @@ pub(crate) fn compile_native_pipelined(
     // Type identities survive source edits, in this crate and its consumers.
     let identities = crate_identities(&hir.items, &hashes)?;
     loaded.signatures().type_ids.set_crate_hashes(&identities);
-    let mut imported = if kind == CrateType::Lib
-        && defer_functions
-        && crate::builtins::active().is_some_and(|suite| suite.use_object(options.optimized()))
-    {
-        imported.share_builtin_templates()
-    } else {
-        imported
+    let mut imported = match imported {
+        DependencyMir::Owned(imported)
+            if kind == CrateType::Lib
+                && defer_functions
+                && crate::builtins::active()
+                    .is_some_and(|suite| suite.use_object(options.optimized())) =>
+        {
+            DependencyMir::Owned(Box::new(imported.share_builtin_templates()))
+        }
+        imported => imported,
     };
     let roots = timings.time("imported call targets", || {
-        imported.required_functions(&hir.items, loaded.signatures())
+        imported
+            .as_ref()
+            .required_functions(&hir.items, loaded.signatures())
     });
     let typed = timings.time("types (includes const evaluation)", || {
-        flux_mir::check_file_from(&hir, &loaded, &imported, &roots.functions)
+        flux_mir::check_file_from(&hir, &loaded, imported.as_ref(), &roots.functions)
     });
-    if let Some(error) = imported.mir().deferred_error() {
+    if let Some(error) = imported.as_ref().mir().deferred_error() {
         return Err(error.to_string());
     }
     let mut errors = state.db.syntax_errors();
@@ -607,7 +667,7 @@ pub(crate) fn compile_native_pipelined(
         let mut reported = errors.clone();
         report_all(&state.db, &mut reported);
         let mut more = timings.time("mir checks on clean bodies", || {
-            flux_mir::check_clean_bodies_from(&hir, &typed, &errors, &imported)
+            flux_mir::check_clean_bodies_from(&hir, &typed, &errors, imported.as_ref())
         });
         crate::driver::report_remaining(&state.db, &mut more, &reported);
         return Ok(false);
@@ -616,13 +676,14 @@ pub(crate) fn compile_native_pipelined(
         flux_mir::build_local_file_from_with_workers(
             &hir,
             &typed,
-            &imported,
+            imported.as_ref(),
             &roots.functions,
             options.panic_strategy,
             crate::backend_workers::limit().get(),
         )
     });
     if let Some(error) = imported
+        .as_ref()
         .mir()
         .deferred_error()
         .or_else(|| local_mir.deferred_error())
@@ -647,6 +708,9 @@ pub(crate) fn compile_native_pipelined(
         .filter(|_| demand_cache.is_none())
         .filter(|_| !roots.instances.is_empty())
         .and_then(|cache| {
+            let DependencyMir::Owned(imported) = &mut imported else {
+                return None;
+            };
             let native = timings
                 .time("native dependency symbols", || {
                     native_function_symbols(&state.objects)
@@ -654,7 +718,7 @@ pub(crate) fn compile_native_pipelined(
                 .ok()?;
             let dependency_hashes = &hashes[..hashes.len() - 1];
             let object = cache.prepare(
-                dependency_items.map(|items| (items, &loaded, &mut imported)),
+                dependency_items.map(|items| (items, &loaded, imported.as_mut())),
                 &native,
                 None,
                 flux_codegen::Compilation {
@@ -678,10 +742,20 @@ pub(crate) fn compile_native_pipelined(
             let object = demand_cache.as_mut()?.take_object()?;
             Some((native_function_symbols(&state.objects).ok()?, object))
         });
-    if let Some(error) = imported.mir().deferred_error() {
+    if let Some(error) = imported.as_ref().mir().deferred_error() {
         return Err(error.to_string());
     }
-    let mir = imported.finish(local_mir);
+    let (mir, shared_chunks) = match imported {
+        DependencyMir::Owned(imported) => (imported.finish(local_mir), None),
+        // A check writes only this crate's MIR. Imported templates stay in
+        // the snapshot and have already been used by the checker.
+        DependencyMir::Shared(imported) => (
+            local_mir,
+            options
+                .timings
+                .then(|| imported.mir().deferred_functions.chunk_counts()),
+        ),
+    };
     // Dependents built without optimization read only a library's interface,
     // so an edit that keeps it lets them be reused.
     let published = if kind == CrateType::Lib
@@ -1146,7 +1220,8 @@ pub(crate) fn compile_native_pipelined(
         save_warnings(output, &warnings);
     }
     if options.timings {
-        let (read, indexed) = mir.deferred_functions.chunk_counts();
+        let (read, indexed) =
+            shared_chunks.unwrap_or_else(|| mir.deferred_functions.chunk_counts());
         if indexed != 0 {
             eprintln!("dependency function chunks read {read}/{indexed}");
         }
@@ -1888,7 +1963,11 @@ fn link_executable(
 
 fn prepare_semantics(
     state: &mut DependencyState,
-) -> Result<(flux_ty::flib::LoadedTypes, flux_mir::imported::ImportedMir), String> {
+) -> Result<(flux_ty::flib::LoadedTypes, ImportedMir), String> {
+    Ok((prepare_types(state)?, prepare_mir(state)?))
+}
+
+fn prepare_types(state: &mut DependencyState) -> Result<flux_ty::flib::LoadedTypes, String> {
     let loaded_metadata: Vec<_> = state
         .dependencies
         .iter()
@@ -1903,27 +1982,29 @@ fn prepare_semantics(
             indices: &d.indices,
         })
         .collect();
-    let loaded = flux_ty::flib::LoadedTypes::from_metadata(
+    flux_ty::flib::LoadedTypes::from_metadata(
         &state.items,
         std::mem::take(&mut state.sigs),
         &loaded_metadata,
     )
-    .map_err(|e| e.to_string())?;
-    let imported = if let Some(suite) = crate::builtins::active() {
-        flux_mir::imported::ImportedMir::with_builtin_prefix(
+    .map_err(|e| e.to_string())
+}
+
+fn prepare_mir(state: &mut DependencyState) -> Result<ImportedMir, String> {
+    if let Some(suite) = crate::builtins::active() {
+        ImportedMir::with_builtin_prefix(
             &state.items,
             std::mem::take(&mut state.mir),
             suite.mir.clone(),
         )
     } else {
-        flux_mir::imported::ImportedMir::new(std::mem::take(&mut state.mir), state.items.counts())
+        ImportedMir::new(std::mem::take(&mut state.mir), state.items.counts())
     }
     .and_then(|provider| {
         provider.with_required_instances(std::mem::take(&mut state.required_instances))
     })
     .map(|provider| provider.with_function_summaries(std::mem::take(&mut state.function_summaries)))
-    .map_err(|e| e.to_string())?;
-    Ok((loaded, imported))
+    .map_err(|e| e.to_string())
 }
 
 // The trial and its separate-link control share the same library objects.

@@ -1233,7 +1233,7 @@ pub(crate) fn embedded_hashes() -> Result<Vec<[u8; 32]>, String> {
 /// Immutable, integrity-checked inputs retained across HIR and semantic loading.
 pub(crate) struct DependencyInputs {
     artifacts: Vec<Resolved>,
-    roots: Vec<[u8; 32]>,
+    pub(crate) roots: Vec<[u8; 32]>,
 }
 
 impl DependencyInputs {
@@ -1249,6 +1249,18 @@ impl DependencyInputs {
                 resolve_paths_with_roots(paths, known, dependency_files, cache, read)?;
             Ok(Self { artifacts, roots })
         })
+    }
+
+    /// Admits graphs by their encoded metadata size before retaining decoded tables.
+    pub(crate) fn metadata_fits(&self, limit: usize) -> bool {
+        !self.artifacts.is_empty()
+            && self
+                .artifacts
+                .iter()
+                .try_fold(limit, |left, artifact| {
+                    left.checked_sub(artifact.index.view(&artifact.bytes).metadata_bytes().len())
+                })
+                .is_some()
     }
 
     /// Each validated metadata checksum binds all sections, including the

@@ -954,7 +954,8 @@ impl SourceDb {
         self.metadata_proc_macros = true;
     }
 
-    pub(crate) fn has_proc_macros(&self) -> bool {
+    /// Whether the database contains procedural macro hosts owned by this compilation.
+    pub fn has_proc_macros(&self) -> bool {
         self.metadata_proc_macros || !self.proc_macros.is_empty()
     }
 

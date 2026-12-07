@@ -258,6 +258,14 @@ records. Each entry is
 reused only while the file's device, inode, size, and modification and change
 times stay the same.
 
+With staged built-in libraries, the daemon also retains one decoded dependency
+graph for checks, up to 256 MiB of encoded dependency metadata. Each check
+verifies the current artifacts and reuses the graph only when their exact
+checksums and load order match. Source crates extend their own item and
+signature tables while borrowing the checked dependency MIR. The graph retains
+procedural macro descriptors and verifies and restores the hosts for each
+compilation.
+
 Validate with `cargo test --offline -p flux-cli --test package`. The tests
 block Cargo and rustc with rejecting executables on `PATH`; arm64 macOS tests
 also compile and execute a path-library graph with a Flux-built proc macro.

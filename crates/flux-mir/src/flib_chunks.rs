@@ -49,6 +49,7 @@ pub struct DeferredFunctionSource<'a> {
 pub struct DeferredFunctions {
     archives: Vec<DeferredArchive>,
     locations: rustc_hash::FxHashMap<FunctionId, (usize, usize)>,
+    pub(crate) validation: Option<Arc<crate::imported::ValidationContext>>,
     pub(crate) builtin_prefix: Option<super::BuiltinPrefix>,
     /// This file's own functions, if it is a staged built-in suite.
     pub(crate) staged: Option<super::StagedFunctions>,
@@ -119,6 +120,10 @@ impl DeferredFunctions {
         let rows = chunk
             .result
             .get_or_init(|| {
+                let (items, sigs) = self
+                    .validation
+                    .as_ref()
+                    .map_or((items, sigs), |context| (&*context.items, &*context.sigs));
                 let mut ids = archive.ids.clone();
                 let mut rows = Vec::with_capacity(expected.len());
                 let cx = Context {
@@ -475,6 +480,17 @@ mod tests {
             .unwrap();
         assert!(std::ptr::eq(body, again));
         assert_eq!(deferred.deferred_functions.chunk_counts().0, 1);
+
+        let mut shared =
+            ImportedMir::new(load_deferred(bytes.clone()), hir.items.counts()).unwrap();
+        shared.pin_validation(Arc::new(hir.items.clone()), Arc::new(typed.sigs.clone()));
+        // A shared archive validates its first access using its own graph,
+        // independently of the tables supplied by a consumer.
+        let body = shared
+            .function(&ItemTree::default(), &Signatures::default(), last)
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.owner, Some(last));
 
         let mut damaged_payload = bytes.clone();
         let first = u32::from_le_bytes(bytes[index_offset..index_offset + 4].try_into().unwrap());

@@ -11,6 +11,13 @@ use crate::flib::BuiltinPrefix;
 use crate::mono::{ValueReference, visit_value_references};
 use crate::{Body, FileMir};
 
+/// Tables used when a shared import materializes a deferred archive record.
+#[derive(Debug)]
+pub(crate) struct ValidationContext {
+    pub items: Arc<ItemTree>,
+    pub sigs: Arc<flux_ty::Signatures>,
+}
+
 /// One provider contribution shared by source checking and code generation.
 #[derive(Debug, Default)]
 pub struct RequiredRoots {
@@ -319,6 +326,16 @@ impl ImportedMir {
     pub fn with_function_summaries(mut self, summaries: ImportedFunctionSummaries) -> Self {
         self.function_summaries = Some(summaries);
         self
+    }
+
+    /// Pins deferred validation to the loaded dependency tables before this
+    /// provider is shared by consumers that extend those tables differently.
+    ///
+    /// The tables must have the same item and type IDs as the imported MIR.
+    pub fn pin_validation(&mut self, items: Arc<ItemTree>, sigs: Arc<flux_ty::Signatures>) {
+        let context = Arc::new(ValidationContext { items, sigs });
+        self.mir.deferred_functions.validation = Some(context.clone());
+        self.mir.const_values.deferred.pin_validation(&context);
     }
 
     /// Keeps the checked builtin templates accessible to separate code
