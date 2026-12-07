@@ -1590,13 +1590,15 @@ impl FileMir {
     }
 
     /// Writes, for a hash, what other crates can instantiate: the bodies of
-    /// the functions `keep` selects, every closure and constant, and the
+    /// the functions `keep` selects, the closures of the functions
+    /// `keep_closures` selects, every constant with its closures, and the
     /// evaluated values. `positions` sets how a body's source positions are
     /// written, by the function or constant that owns it.
     pub fn encode_interface(
         &self,
         e: &mut Encoder,
         keep: impl Fn(FunctionId) -> bool,
+        keep_closures: impl Fn(FunctionId) -> bool,
         positions: impl Fn(flux_ty::ClosureOwner) -> flux_hir::flib::Positions,
     ) -> Result<(), Error> {
         use flux_ty::ClosureOwner;
@@ -1614,7 +1616,9 @@ impl FileMir {
             body.encode(e)?;
         }
         let owned = |e: &Encoder, owner: ClosureOwner| match owner {
-            ClosureOwner::Function(f) => e.ids.contains_owned(IdKind::Function, f.into_raw()),
+            ClosureOwner::Function(f) => {
+                e.ids.contains_owned(IdKind::Function, f.into_raw()) && keep_closures(f)
+            }
             ClosureOwner::Const(c) => e.ids.contains_owned(IdKind::Const, c.into_raw()),
         };
         let mut closures: Vec<_> = self

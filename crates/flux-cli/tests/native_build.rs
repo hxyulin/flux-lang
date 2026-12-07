@@ -1094,7 +1094,8 @@ fn check_reports_errors_without_generating_code_and_keeps_build_outputs() {
     );
     f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n[[package]]\nname='helper'\nversion='0.1.0'\n");
     // Build scripts still run: the library includes what this one writes.
-    f.write("helper/build.rs", "fn main(){let out=std::env::var(\"OUT_DIR\").unwrap();std::fs::write(format!(\"{out}/generated.rs\"),\"pub fn base()->u32{20}\").unwrap();}\n");
+    // Its link request reaches `app`'s binary, which a check never links.
+    f.write("helper/build.rs", "fn main(){println!(\"cargo:rustc-link-lib=m\");let out=std::env::var(\"OUT_DIR\").unwrap();std::fs::write(format!(\"{out}/generated.rs\"),\"pub fn base()->u32{20}\").unwrap();}\n");
     f.write("helper/src/lib.rs", "include!(concat!(env!(\"OUT_DIR\"),\"/generated.rs\"));\npub fn twice(x: u32) -> u32 { x * 2 + base() - 20 }\n");
     f.write(
         "src/lib.rs",
@@ -1122,7 +1123,9 @@ fn check_reports_errors_without_generating_code_and_keeps_build_outputs() {
     let (ok, log) = f.check(&[]);
     assert!(ok, "{log}");
     assert!(
-        log.contains("Checking helper") && log.contains("Fresh app"),
+        log.contains("Checking helper")
+            && log.contains("Fresh app")
+            && !log.contains("Checking app"),
         "{log}"
     );
 

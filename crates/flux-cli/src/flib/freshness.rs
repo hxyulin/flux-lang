@@ -8,6 +8,39 @@ use flux_hir::flib::{CrateIndices, Decode, Decoder, Encode, Encoder, Error};
 use crate::flib::digest;
 use flux_hir::{CrateId, ItemTree};
 
+/// Hashes a file's contents. A daemon checks the same unchanged sources on
+/// every request, so the hash of a settled file is kept for its stamp.
+fn file_digest(path: &Path) -> Option<[u8; 32]> {
+    use super::executable::Stamp;
+    use std::io::Read;
+    use std::sync::{Mutex, OnceLock};
+    type Digests = Mutex<BTreeMap<PathBuf, (Stamp, [u8; 32])>>;
+    static DIGESTS: OnceLock<Digests> = OnceLock::new();
+    let digests = DIGESTS.get_or_init(Default::default);
+    let mut file = std::fs::File::open(path).ok()?;
+    let before = Stamp::of(&file.metadata().ok()?);
+    let settled = before.settled();
+    if settled
+        && let Some(&(stamp, hash)) = digests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+        && stamp == before
+    {
+        return Some(hash);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let hash = digest(&bytes);
+    if settled && Stamp::of(&file.metadata().ok()?) == before {
+        digests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(path.to_owned(), (before, hash));
+    }
+    Some(hash)
+}
+
 const MAGIC: &[u8; 8] = b"FLUXFRSH";
 const VERSION: u32 = 1;
 
@@ -279,10 +312,7 @@ impl Snapshot {
                     if std::fs::canonicalize(&input.path).as_ref().ok() != Some(resolved) {
                         return Ok(false);
                     }
-                    let Ok(bytes) = std::fs::read(&input.path) else {
-                        return Ok(false);
-                    };
-                    if digest(&bytes) != *hash {
+                    if file_digest(&input.path) != Some(*hash) {
                         return Ok(false);
                     }
                 }

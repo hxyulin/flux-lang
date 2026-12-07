@@ -89,6 +89,7 @@ pub(crate) fn compile_native(
             path: output,
             pipeline: None,
             specializations: None,
+            check: false,
         },
         options,
         kind,
@@ -147,6 +148,7 @@ pub(crate) struct ArtifactOutput<'a> {
     pub path: &'a Path,
     pub pipeline: Option<PipelinedLibrary<'a>>,
     pub specializations: Option<specialization_object::Specializations>,
+    pub check: bool,
 }
 
 /// The build owns this staging directory and publishes its archives only
@@ -163,6 +165,7 @@ pub(crate) fn compile_native_pipelined(
         path: output,
         pipeline,
         specializations,
+        check,
     }: ArtifactOutput<'_>,
     options: BuildOptions,
     kind: CrateType,
@@ -699,9 +702,13 @@ pub(crate) fn compile_native_pipelined(
             freshness: None,
         };
         timings.time("interface hash", || {
-            semantic::interface_hash(&checked, &own_indices, &configuration, |function| {
-                instantiated(&hir.items, function)
-            })
+            semantic::interface_hash(
+                &checked,
+                &own_indices,
+                &configuration,
+                |function| instantiated(&hir.items, function),
+                check,
+            )
         })?
     } else {
         hash
@@ -2044,6 +2051,14 @@ fn configuration(
 ) -> Result<Vec<u8>, String> {
     let whole_program =
         kind == CrateType::Bin && capability == Capability::Object && whole_program_native(native);
+    // A checked crate links nothing, and its freshness check does not know
+    // the native link request.
+    let unlinked = flux_codegen::NativeLink::default();
+    let native = if capability == Capability::Metadata {
+        &unlinked
+    } else {
+        native
+    };
     let effective_native = options.native_link(native);
     let native = &effective_native;
     let mut e = Encoder::new();

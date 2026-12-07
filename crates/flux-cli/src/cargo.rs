@@ -88,6 +88,9 @@ pub(crate) enum Command {
         tests: bool,
         #[arg(short = 'r', long = "release", short_alias = 'O')]
         optimize: bool,
+        /// Print host preparation and checking timings.
+        #[arg(long)]
+        timings: bool,
     },
     /// Serve `flux build` and `flux check` from one process that keeps
     /// lowered code between builds. Clients whose environment matches the
@@ -355,6 +358,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
         options,
         tests,
         optimize,
+        timings,
     } = command
     {
         let mut options = options.clone();
@@ -374,7 +378,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 optimize: *optimize,
                 fast_build: false,
                 optimize_build_script: false,
-                timings: false,
+                timings: *timings,
                 debug_assertions: None,
                 codegen_units: None,
                 jit: false,

@@ -147,8 +147,13 @@ and the crate hash, which decides whether the library itself can be reused.
 The interface hash covers what such a dependent reads: the item and signature
 sections with source positions left out, the function summary, the MIR of
 generic, `#[inline]` and `const` functions and of every closure and constant,
-and the dependencies' published hashes. Those bodies record each position as a
-file, line and column, which is what a panic location shows. A `#[track_caller]`
+and the dependencies' published hashes. A built program compiles its
+dependencies' outstanding generic instances, closure bodies included, so every
+closure counts. A checked library (`flux check`) has dependents that generate
+no code, so its hash covers only the closures they can name: those of the
+functions above and of functions that return `impl Trait` or are `async`. Those
+bodies record each position as a file, line and column, which is what a panic
+location shows. A `#[track_caller]`
 function's definition is recorded the same way, since a call through a pointer
 reports it. An edit to any other function's body keeps the interface hash, so
 dependent libraries stay fresh. The library also names its symbols with its

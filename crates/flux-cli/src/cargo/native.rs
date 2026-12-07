@@ -1483,6 +1483,9 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
         .is_some_and(|b| b.timings)
         .then(std::time::Instant::now);
     let plan = make_plan(options)?;
+    if let Some(start) = start {
+        eprintln!("{:<38}  {:>10.2?}", "planning", start.elapsed());
+    }
     execute::run(plan, options, build, start)
 }
 
@@ -1592,20 +1595,48 @@ fn git_revisions(home: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
             {
                 continue;
             }
-            let head = super::output(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(&checkout)
-                    .args(["rev-parse", "HEAD"]),
-                "cached git revision",
-            )?;
-            revisions
-                .entry(head.trim().to_owned())
-                .or_default()
-                .push(checkout);
+            let head = match read_git_head(&checkout.join(".git")) {
+                Some(head) => head,
+                None => super::output(
+                    Command::new("git")
+                        .arg("-C")
+                        .arg(&checkout)
+                        .args(["rev-parse", "HEAD"]),
+                    "cached git revision",
+                )?
+                .trim()
+                .to_owned(),
+            };
+            revisions.entry(head).or_default().push(checkout);
         }
     }
     Ok(revisions)
+}
+
+/// Reads a checkout's `HEAD` commit from its `.git` directory without
+/// starting `git`: a detached hash, or a branch in `refs/` or
+/// `packed-refs`. Anything else is left to `git rev-parse`.
+fn read_git_head(git: &Path) -> Option<String> {
+    let is_hash =
+        |text: &str| matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit());
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    if is_hash(head) {
+        return Some(head.to_owned());
+    }
+    let name = head.strip_prefix("ref: ")?;
+    if !name.starts_with("refs/") || name.split('/').any(|part| part.is_empty() || part == "..") {
+        return None;
+    }
+    if let Ok(target) = std::fs::read_to_string(git.join(name)) {
+        let target = target.trim();
+        return is_hash(target).then(|| target.to_owned());
+    }
+    let packed = std::fs::read_to_string(git.join("packed-refs")).ok()?;
+    packed.lines().find_map(|line| {
+        let (hash, reference) = line.split_once(' ')?;
+        (reference == name && is_hash(hash)).then(|| hash.to_owned())
+    })
 }
 
 pub(super) fn fetch(options: &FetchOptions) -> Result<ExitCode> {
@@ -1645,6 +1676,42 @@ fn lock_source_matches(reference: &str, source: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::predicate;
+
+    #[test]
+    fn git_heads_match_git_rev_parse() {
+        let directory = std::env::temp_dir().join(format!("flux-git-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&directory)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let read = || super::read_git_head(&directory.join(".git"));
+        assert_eq!(read(), Some(git(&["rev-parse", "HEAD"])));
+        git(&["pack-refs", "--all"]);
+        assert!(!directory.join(".git/refs/heads/main").exists());
+        assert_eq!(read(), Some(git(&["rev-parse", "HEAD"])));
+        git(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        git(&["checkout", "-q", "--detach", "HEAD~1"]);
+        assert_eq!(read(), Some(git(&["rev-parse", "HEAD"])));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn target_features_follow_the_target_cfg() {

@@ -211,11 +211,14 @@ and dev-dependencies, as `flux test` builds them.
 
 Libraries are checked into metadata-only artifacts in `target/flux/<profile>/deps`.
 They sit beside a build's artifacts, so `flux check` and `flux build` don't
-replace each other's outputs. Whole programs already build their dependencies
-as metadata-only artifacts, so for them a check and a build share
-dependencies. A checked binary or test records its result in
+replace each other's outputs. Whole-program builds use their own metadata-only
+artifacts, which retain the closure bodies that their code generation reads.
+A checked binary or test records its result in
 `target/flux/<profile>/check-<panic strategy>-<target>`. A library whose
-interface is unchanged leaves its dependents fresh, as in builds.
+interface is unchanged leaves its dependents fresh, as in builds. A checked
+library's interface leaves out the closures of ordinary function bodies,
+because its dependents generate no code. `--timings` prints the planning and
+per-crate phases, as for `flux build`.
 
 ## Build daemon
 
@@ -248,6 +251,12 @@ The daemon reuses lowered code in unoptimized whole programs, which are
 executables with native link requests. After an edit to the body of a
 non-generic function in a dependency, only that crate's functions outside its
 interface are lowered again.
+
+Between requests the daemon also keeps what it read from files that have not
+changed for two seconds: source hashes, artifact identities and freshness
+records. Each entry is
+reused only while the file's device, inode, size, and modification and change
+times stay the same.
 
 Validate with `cargo test --offline -p flux-cli --test package`. The tests
 block Cargo and rustc with rejecting executables on `PATH`; arm64 macOS tests

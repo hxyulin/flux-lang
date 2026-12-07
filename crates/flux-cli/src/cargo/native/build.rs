@@ -92,6 +92,13 @@ impl Request {
             &self.panic_strategy,
         ))
         .map_err(|e| e.to_string())?;
+        // Whole-program builds also use metadata-only libraries, but they
+        // compile closures that a check leaves out of the published hash.
+        let identity = if self.check {
+            serde_json::to_vec(&("check", identity)).map_err(|e| e.to_string())?
+        } else {
+            identity
+        };
         // Script subgraphs may build concurrently into the same directory.
         // Include generated source and dependency paths in their identities.
         let identity = if let Some((output, root)) = shared {
@@ -338,6 +345,7 @@ fn compile_request_pipelined(
                 path: &request.output,
                 pipeline,
                 specializations,
+                check: request.check,
             },
             options,
             kind,

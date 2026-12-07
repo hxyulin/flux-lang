@@ -428,6 +428,12 @@ fn artifact_ids(
 /// locations, and its dependencies' own interface hashes. An edit to the
 /// body of any other function keeps the hash, so dependents are reused.
 ///
+/// A `checked` library's dependents generate no code, so they read only the
+/// closures they can name: those of functions they instantiate and of
+/// functions that return `impl Trait` or are `async`. A built program
+/// compiles every dependency's outstanding generic instances, closures
+/// included, so a built library hashes all of them.
+///
 /// Optimized dependents also copy small function bodies and query others,
 /// so they use the crate hash instead.
 pub(crate) fn interface_hash(
@@ -435,6 +441,7 @@ pub(crate) fn interface_hash(
     indices: &CrateIndices,
     configuration: &[u8],
     instantiated: impl Fn(flux_hir::FunctionId) -> bool,
+    checked_only: bool,
 ) -> Result<[u8; 32], String> {
     use flux_hir::flib::{Positions, SourceLines};
     let CheckedCrate {
@@ -471,7 +478,11 @@ pub(crate) fn interface_hash(
         summary.encode(&mut section).map_err(error)?;
     }
     let lines = std::sync::Arc::new(SourceLines::new(items, &indices.files));
-    mir.encode_interface(&mut section, instantiated, |owner| {
+    let named_closures = |function: flux_hir::FunctionId| {
+        let data = &items.functions[function];
+        !checked_only || data.is_async || !data.opaques.is_empty() || instantiated(function)
+    };
+    mir.encode_interface(&mut section, &instantiated, named_closures, |owner| {
         let file = match owner {
             flux_ty::ClosureOwner::Function(f) => items.functions[f].loc.file,
             flux_ty::ClosureOwner::Const(c) => items.consts[c].loc.file,
@@ -1684,11 +1695,21 @@ pub fn is_fresh(
 
 type OutputLock = std::sync::Arc<std::sync::Mutex<()>>;
 
+type StampedArtifacts =
+    std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, StampedArtifact>>;
+
+/// Artifacts read by any build in this process, by path. Each entry is
+/// checked against the file's settled stamp, so a daemon's later builds
+/// reuse it until the file changes.
+fn stamped_artifacts() -> &'static StampedArtifacts {
+    static ENTRIES: std::sync::OnceLock<StampedArtifacts> = std::sync::OnceLock::new();
+    ENTRIES.get_or_init(Default::default)
+}
+
 /// Validated metadata shared by the workers of one package build. The cache
 /// retains identities and freshness snapshots, and drops the archive bytes.
 #[derive(Default)]
 pub(crate) struct FreshArtifacts {
-    entries: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, StampedArtifact>>,
     indexes: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, StampedIndex>>,
     output_directory: Option<std::path::PathBuf>,
     output_locks: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, OutputLock>>,
@@ -1888,7 +1909,7 @@ impl FreshArtifacts {
         let mut file = std::fs::File::open(path).map_err(read_error)?;
         let before = Stamp::of(&file.metadata().map_err(read_error)?);
         let mut entries = before.settled().then(|| {
-            self.entries
+            stamped_artifacts()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
         });
