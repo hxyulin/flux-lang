@@ -621,19 +621,19 @@ fn unresolved_trait(items: &ItemTree) -> bool {
 /// literals: evaluating others needs MIR, which
 /// [`check_file_with`]'s caller provides.
 pub fn check_file(hir: &Hir) -> TypedFile {
-    check(hir, false, &literal_lens, None, &[])
+    check(hir, false, &literal_lens, None, &[], None)
 }
 
 /// Like [`check_file`], with every body of `core` too: for tests of
 /// `core` itself.
 pub fn check_file_all(hir: &Hir) -> TypedFile {
-    check(hir, true, &literal_lens, None, &[])
+    check(hir, true, &literal_lens, None, &[], None)
 }
 
 /// Like [`check_file`], with `eval` evaluating the constants array
 /// lengths name.
 pub fn check_file_with(hir: &Hir, eval: LenEvaluator<'_>) -> TypedFile {
-    check(hir, false, eval, None, &[])
+    check(hir, false, eval, None, &[], None)
 }
 
 /// Checks source bodies against loaded interfaces without inferring dependency bodies.
@@ -644,7 +644,49 @@ pub fn check_from(
     required_functions: &[FunctionId],
     eval: LenEvaluator<'_>,
 ) -> TypedFile {
-    check(hir, false, eval, Some(loaded), required_functions)
+    check(hir, false, eval, Some(loaded), required_functions, None)
+}
+
+/// Lets a driver reuse successful inference before body-driven type resolution.
+pub trait FunctionInference {
+    /// Captures the signatures after evaluating signature-level lengths.
+    fn prepare(&mut self, sigs: &Signatures);
+
+    /// Supplies an inference result for the current body and signature state.
+    fn infer(
+        &mut self,
+        id: FunctionId,
+        sigs: &Signatures,
+        fresh: &dyn Fn() -> InferenceResult,
+    ) -> InferenceResult;
+}
+
+impl InferenceResult {
+    /// Whether inference produced a successful result with no lint effects.
+    pub fn reusable(&self) -> bool {
+        self.diagnostics.is_empty()
+            && self.warnings.is_empty()
+            && self.deferred_auto_traits.is_empty()
+            && !self.used_lints
+    }
+}
+
+/// Checks a source crate using optional per-function inference from the driver.
+pub fn check_from_with_inference(
+    hir: &Hir,
+    loaded: &flib::LoadedTypes,
+    required_functions: &[FunctionId],
+    eval: LenEvaluator<'_>,
+    cache: &mut dyn FunctionInference,
+) -> TypedFile {
+    check(
+        hir,
+        false,
+        eval,
+        Some(loaded),
+        required_functions,
+        Some(cache),
+    )
 }
 
 /// The values of constants whose values are integer literals: what
@@ -882,6 +924,7 @@ fn check(
     eval: LenEvaluator<'_>,
     loaded: Option<&flib::LoadedTypes>,
     required_functions: &[FunctionId],
+    mut inference: Option<&mut dyn FunctionInference>,
 ) -> TypedFile {
     let (mut sigs, mut diagnostics) = lens_signatures_from(hir, all, eval, loaded);
     let mut bodies = ArenaMap::new();
@@ -896,6 +939,9 @@ fn check(
         };
     }
     let items = &hir.items;
+    if let Some(inference) = inference.as_deref_mut() {
+        inference.prepare(&sigs);
+    }
     let _aliases = alias_cache::reuse_aliases(items, &sigs.trait_defaults);
     let mut queue: Vec<FunctionId> = Vec::new();
     // The functions whose targets are queued already: a trait method
@@ -1062,7 +1108,14 @@ fn check(
                     let Some((body, source_map)) = hir.body(id) else {
                         continue;
                     };
-                    infer_body(items, &sigs, id, body, source_map)
+                    let fresh = || infer_body(items, &sigs, id, body, source_map);
+                    if let Some(inference) =
+                        inference.as_deref_mut().filter(|_| !resolve_body_lengths)
+                    {
+                        inference.infer(id, &sigs, &fresh)
+                    } else {
+                        fresh()
+                    }
                 }
             };
             let providers: Vec<_> = result

@@ -151,6 +151,7 @@ pub struct InferenceResult {
     pub opaques: Vec<Ty>,
     pub diagnostics: Vec<Diagnostic>,
     pub warnings: Vec<Diagnostic>,
+    pub(crate) used_lints: bool,
 }
 
 /// A dereference through `Deref::deref`, or `DerefMut::deref_mut` if
@@ -857,6 +858,7 @@ impl Ctx<'_> {
     /// Reports `message` at `range`, for `expr`, at the level of lint
     /// `name` there.
     fn lint(&mut self, expr: ExprId, name: &'static str, range: TextRange, message: String) {
+        self.lens.used_lints.set(true);
         let site = self.source_map.lint_node(expr).or_else(|| {
             let file = match self.closure_owner {
                 crate::ClosureOwner::Function(f) => self.items.functions[f].loc.file,

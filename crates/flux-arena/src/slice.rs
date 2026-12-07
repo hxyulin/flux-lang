@@ -42,7 +42,7 @@ impl<T> SliceId<T> {
     }
 }
 /// All lists of one element type, freed together. No references escape mutation.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SlicePool<T> {
     values: Vec<T>,
 }

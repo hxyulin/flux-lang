@@ -94,20 +94,31 @@ impl Diagnostic {
     }
 }
 
+/// Lowered bodies and their source maps by owning item.
+pub type Bodies<T> = ArenaMap<T, (Body, BodySourceMap)>;
+
 /// A whole program lowered: its item tree and the body of every function
 /// and constant of the program that has one. `core`'s come from [`Core`].
 #[derive(Debug)]
 pub struct Hir {
     pub items: ItemTree,
     /// The program's function bodies.
-    pub bodies: ArenaMap<Function, (Body, BodySourceMap)>,
+    pub bodies: Bodies<Function>,
     /// The value of every constant of the program that has one.
-    const_bodies: ArenaMap<Const, (Body, BodySourceMap)>,
+    const_bodies: Bodies<Const>,
     /// From the item tree and every body, by file and position.
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl Hir {
+    /// Moves source bodies out for comparison without retaining the item tree.
+    pub fn take_bodies(&mut self) -> (Bodies<Function>, Bodies<Const>) {
+        (
+            std::mem::take(&mut self.bodies),
+            std::mem::take(&mut self.const_bodies),
+        )
+    }
+
     /// Wraps checked dependency items for consumers of artifact bodies.
     pub fn from_checked_items(items: ItemTree) -> Self {
         Self {

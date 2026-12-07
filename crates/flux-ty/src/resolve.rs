@@ -83,6 +83,8 @@ pub struct ArrayLens<'a> {
     pub new_arg_tys: std::cell::RefCell<Vec<(ConstId, Ty)>>,
     /// Whether resolving a type used any of the above.
     used: std::cell::Cell<bool>,
+    /// Whether a body check consulted a lint, including scoped expectations.
+    pub(crate) used_lints: std::cell::Cell<bool>,
 }
 
 /// Evaluates the constants array lengths name, given the signatures
@@ -100,6 +102,7 @@ impl<'a> ArrayLens<'a> {
             arg_tys,
             new_arg_tys: Default::default(),
             used: Default::default(),
+            used_lints: Default::default(),
         }
     }
 
@@ -1143,6 +1146,7 @@ pub fn const_value(
     let literal_overflow = |errors: &mut Vec<(TextRange, String)>| {
         if let Some(lens) = scope.lens {
             lens.used.set(true);
+            lens.used_lints.set(true);
         }
         let file = scope.function.map_or(items.modules[module].file, |id| {
             items.functions[id].loc.file

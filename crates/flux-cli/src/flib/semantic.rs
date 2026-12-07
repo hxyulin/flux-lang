@@ -405,7 +405,7 @@ pub(crate) fn write_checked_with_indices(
         .encode()
         .map_err(|e| e.to_string())
 }
-fn artifact_ids(
+pub(crate) fn artifact_ids(
     indices: &CrateIndices,
     krate: CrateId,
     dependencies: &[Dependency],

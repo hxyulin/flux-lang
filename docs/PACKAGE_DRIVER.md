@@ -266,6 +266,12 @@ signature tables while borrowing the checked dependency MIR. The graph retains
 procedural macro descriptors and verifies and restores the hosts for each
 compilation.
 
+The daemon also retains function inference results from its last successful
+crate check. It reuses results for ordinary functions with unchanged lowered
+bodies and source positions when the crate's declarations, resolved signatures,
+and dependency checksums match. Each check still evaluates constants and runs
+the MIR and borrow checks. Pass `--timings` to see how many results it reused.
+
 Validate with `cargo test --offline -p flux-cli --test package`. The tests
 block Cargo and rustc with rejecting executables on `PATH`; arm64 macOS tests
 also compile and execute a path-library graph with a Flux-built proc macro.

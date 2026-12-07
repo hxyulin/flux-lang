@@ -25,7 +25,28 @@ pub fn check_file_from(
     imported: &ImportedMir,
     required_functions: &[FunctionId],
 ) -> TypedFile {
-    let mut typed = flux_ty::check_from(hir, loaded, required_functions, &|hir, sigs, wanted| {
+    check_file_from_inner(hir, loaded, imported, required_functions, None)
+}
+
+/// Checks source with a driver cache for initial function inference.
+pub fn check_file_from_with_inference(
+    hir: &Hir,
+    loaded: &LoadedTypes,
+    imported: &ImportedMir,
+    required_functions: &[FunctionId],
+    cache: &mut dyn flux_ty::FunctionInference,
+) -> TypedFile {
+    check_file_from_inner(hir, loaded, imported, required_functions, Some(cache))
+}
+
+fn check_file_from_inner(
+    hir: &Hir,
+    loaded: &LoadedTypes,
+    imported: &ImportedMir,
+    required_functions: &[FunctionId],
+    cache: Option<&mut dyn flux_ty::FunctionInference>,
+) -> TypedFile {
+    let eval = |hir: &Hir, sigs: &Signatures, wanted: &[ConstId]| {
         eval_lens_from(
             hir,
             sigs,
@@ -34,7 +55,13 @@ pub fn check_file_from(
             Some(imported),
             required_functions,
         )
-    });
+    };
+    let mut typed = match cache {
+        Some(cache) => {
+            flux_ty::check_from_with_inference(hir, loaded, required_functions, &eval, cache)
+        }
+        None => flux_ty::check_from(hir, loaded, required_functions, &eval),
+    };
     crate::auto_traits::fulfill(hir, &mut typed, Some(imported), required_functions);
     typed
 }

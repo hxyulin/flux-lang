@@ -13,7 +13,7 @@ pub type BindingId = Idx<Binding>;
 pub type TypeRefId = Idx<TypeRef>;
 
 /// One function's code.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Body {
     pub lists: BodyLists,
     pub exprs: Arena<Expr>,
@@ -49,7 +49,7 @@ pub struct Body {
 
 /// Where each node of a [`Body`] came from. Desugared nodes map to the
 /// construct they came from: the `loop` of a `while` maps to the `while`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct BodySourceMap {
     /// Syntax identities for scoped lint lookup, including macro expansions.
     pub lint_nodes: Vec<(ExprId, crate::FileId, flux_syntax::NodeId)>,
@@ -683,7 +683,7 @@ pub struct Binding {
 
 /// Flat storage shared by all child lists in one body. Each handle is eight bytes;
 /// growing a pool cannot invalidate handles already stored in expressions or patterns.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct BodyLists {
     exprs: SlicePool<ExprId>,
     pats: SlicePool<PatId>,
@@ -729,7 +729,7 @@ impl BodyLists {
 
 /// Sparse source-map entries backed by a single flat pool rather than one
 /// allocation for every expression or pattern with fields.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SourceListMap<K, T> {
     ranges: ArenaMap<K, SliceId<T>>,
     values: SlicePool<T>,

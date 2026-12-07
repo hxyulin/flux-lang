@@ -13,6 +13,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+#[path = "check_bodies.rs"]
+mod check_bodies;
+
 #[path = "check_dependencies.rs"]
 mod check_dependencies;
 
@@ -248,6 +251,7 @@ pub(crate) fn compile_native_pipelined(
         specialization_checksums,
         demand_inputs,
         check_dependencies,
+        body_checksums,
     ) = timings.time(dependency_phase, || {
         let load = |state: DependencyState, dependencies: semantic::DependencyInputs| {
             let all_linkable =
@@ -289,6 +293,17 @@ pub(crate) fn compile_native_pipelined(
             let key = (check && !defer_ir)
                 .then(|| check_dependencies::Key::for_daemon_check(&dependencies))
                 .flatten();
+            let body_checksums = (check && crate::daemon::serving())
+                .then(crate::builtins::payload_checksum)
+                .flatten()
+                .map(|builtins| {
+                    let checksums = dependencies.checksums();
+                    if checksums.is_empty() {
+                        builtins.to_vec()
+                    } else {
+                        checksums
+                    }
+                });
             let (state, check_dependencies) = if let Some((state, mir)) =
                 key.as_ref().and_then(|key| key.reuse(&dependencies.roots))
             {
@@ -323,6 +338,7 @@ pub(crate) fn compile_native_pipelined(
                 specialization_checksums,
                 demand_inputs,
                 check_dependencies,
+                body_checksums,
             ))
         };
         std::thread::scope(|scope| {
@@ -558,7 +574,7 @@ pub(crate) fn compile_native_pipelined(
     } else {
         None
     };
-    let hir = timings.time("hir body lowering", || collected.lower(&state.db));
+    let mut hir = timings.time("hir body lowering", || collected.lower(&state.db));
     let body_observed_inputs =
         hir.items.crates[own.0 as usize].observation_count() != observation_count;
     let hash = match pre_lower_hash {
@@ -639,9 +655,40 @@ pub(crate) fn compile_native_pipelined(
             .as_ref()
             .required_functions(&hir.items, loaded.signatures())
     });
-    let typed = timings.time("types (includes const evaluation)", || {
-        flux_mir::check_file_from(&hir, &loaded, imported.as_ref(), &roots.functions)
+    let mut body_cache = body_checksums.as_deref().and_then(|checksums| {
+        timings.time("function inference cache setup", || {
+            check_bodies::Cache::new(
+                &hir,
+                own,
+                &own_indices,
+                &state.dependencies,
+                checksums,
+                &configuration,
+            )
+        })
     });
+    let typed = timings.time(
+        "types (includes const evaluation)",
+        || match &mut body_cache {
+            Some(cache) => flux_mir::check_file_from_with_inference(
+                &hir,
+                &loaded,
+                imported.as_ref(),
+                &roots.functions,
+                cache,
+            ),
+            None => flux_mir::check_file_from(&hir, &loaded, imported.as_ref(), &roots.functions),
+        },
+    );
+    if options.timings
+        && let Some(cache) = &body_cache
+    {
+        eprintln!(
+            "reused {} function inference results for {}",
+            cache.reused(),
+            input.name
+        );
+    }
     if let Some(error) = imported.as_ref().mir().deferred_error() {
         return Err(error.to_string());
     }
@@ -1225,6 +1272,9 @@ pub(crate) fn compile_native_pipelined(
         if indexed != 0 {
             eprintln!("dependency function chunks read {read}/{indexed}");
         }
+    }
+    if let Some(cache) = body_cache {
+        cache.finish().save(&mut hir);
     }
     // Large dependency graphs leave independent HIR, MIR and type tables to
     // release. Use a reserved slot once the output no longer borrows them.

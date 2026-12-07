@@ -258,6 +258,116 @@ fn daemon_check_reuses_exact_dependency_metadata() {
 }
 
 #[test]
+fn daemon_check_reuses_unchanged_function_inference() {
+    let scratch =
+        support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-functions"));
+    let root = scratch.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    let socket = std::env::temp_dir().join(format!("fxf-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone(), false);
+    let source = |body: &str| {
+        std::fs::write(
+            root.join("src/main.rs"),
+            format!(
+                "mod helpers;\nfn main() {{ let _: u32 = helpers::value(); \
+                 let _: [(); 2] = [(); helpers::N]; {body} }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let helpers = |ty: &str, n: u32| {
+        std::fs::write(
+            root.join("src/helpers.rs"),
+            format!(
+                "pub const N: usize = {n};\npub fn value() -> {ty} {{ 1 }}\n\
+                 pub fn length() -> usize {{ include!(\"length.txt\") }}\n\
+                 #[expect(overflowing_literals)] pub fn lint() -> u8 {{ 256 }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let length = root.join("src/length.txt");
+    std::fs::write(&length, "2").unwrap();
+    helpers("u32", 2);
+    let check = |local| check(root, &socket, local);
+    let reused = |stderr: &str| {
+        let line = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("reused "))
+            .find_map(|line| line.strip_suffix(" function inference results for app"))
+            .unwrap_or_else(|| panic!("no function inference timing:\n{stderr}"));
+        line.parse::<usize>().unwrap()
+    };
+
+    source("");
+    let (ok, stderr) = check(false);
+    assert!(ok && reused(&stderr) == 0, "{stderr}");
+    source("let _ = helpers::length();");
+    let (ok, stderr) = check(false);
+    assert!(ok && reused(&stderr) >= 1, "{stderr}");
+    assert!(
+        !stderr.contains("this lint expectation is unfulfilled"),
+        "{stderr}"
+    );
+    let output = root.join("target/flux/debug/check-abort-app");
+    let cached = std::fs::read(&output).unwrap();
+    std::fs::remove_file(&output).unwrap();
+    let (ok, stderr) = check(true);
+    assert!(ok && stderr.contains("Checking app"), "{stderr}");
+    assert!(
+        cached == std::fs::read(&output).unwrap(),
+        "checked artifacts differ"
+    );
+
+    source("let _: u32 = false;");
+    let (ok, stderr) = check(false);
+    assert!(
+        !ok && reused(&stderr) >= 1 && stderr.contains("mismatched types"),
+        "{stderr}"
+    );
+    source("let mut x = 0; let r = &x; x = 1; let _ = *r;");
+    let (ok, stderr) = check(false);
+    assert!(
+        !ok && reused(&stderr) >= 1 && stderr.contains("because it is borrowed"),
+        "{stderr}"
+    );
+    source("let _ = helpers::length() + 1;");
+    let (ok, stderr) = check(false);
+    assert!(ok && reused(&stderr) >= 1, "{stderr}");
+
+    // Changing a signature can invalidate an otherwise unchanged caller.
+    helpers("u8", 2);
+    let (ok, stderr) = check(false);
+    assert!(
+        !ok && reused(&stderr) == 0 && stderr.contains("mismatched types"),
+        "{stderr}"
+    );
+    helpers("u32", 3);
+    let (ok, stderr) = check(false);
+    assert!(
+        !ok && reused(&stderr) == 0 && stderr.contains("mismatched types"),
+        "{stderr}"
+    );
+    helpers("u32", 2);
+    std::fs::write(&length, "false").unwrap();
+    let (ok, stderr) = check(false);
+    assert!(
+        !ok && reused(&stderr) == 0 && stderr.contains("mismatched types"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn daemon_check_restores_macro_hosts_on_a_cache_hit() {
     let scratch =
         support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-check-macro"));

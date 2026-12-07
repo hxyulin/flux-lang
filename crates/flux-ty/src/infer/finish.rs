@@ -297,6 +297,7 @@ impl Ctx<'_> {
             const_params: self.const_param_uses,
             diagnostics: self.diagnostics,
             warnings: self.warnings,
+            used_lints: self.lens.used_lints.get(),
         }
     }
 
