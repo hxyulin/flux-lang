@@ -3,6 +3,9 @@
 //! A unit's key covers everything the unit contains, so it can be computed
 //! without building the unit. Placement depends on symbol names and on who
 //! refers to whom, so a change in one function body leaves other units alone.
+//!
+//! Module assembly, the definitions it names, constructors, destructors and
+//! definitions with an explicit section stay together in one extra unit.
 
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -105,6 +108,7 @@ impl OwnedPartition {
             .filter(|&&symbol| symbol < self.function_count)
             .count();
         let mut module = Module {
+            assembly: std::mem::take(&mut references.assembly),
             decls: std::mem::take(&mut references.decls),
             functions: Vec::with_capacity(owned_functions + references.functions.len()),
             data: Vec::with_capacity(owned.len() - owned_functions + references.data.len()),
@@ -147,6 +151,9 @@ pub struct PartitionPlan {
     copies: InlineCopies,
     requested_units: NonZeroUsize,
     has_isolated_function: bool,
+    /// The unit that holds the module assembly and what must stay with it.
+    /// It follows the requested units and precedes an isolated function's.
+    pinned: Option<usize>,
     hashes: OnceLock<KeyHashes>,
     units: Vec<Unit>,
     /// The definitions other units refer to.
@@ -180,7 +187,8 @@ struct Unit {
 }
 
 impl<'a> Partition<'a> {
-    /// Returns `None` for a module whose definitions must stay together.
+    /// Returns `None` for a module whose definitions must stay together: one
+    /// with debug information, or with assembly that builds symbol names.
     ///
     /// `salt` tells this object's units from those of the other objects of a
     /// program; private definitions that other units refer to get it as a
@@ -257,9 +265,10 @@ impl<'a> Partition<'a> {
         isolated: Option<usize>,
         group_callees: bool,
     ) -> Option<Self> {
-        if !can_split_module(module) {
+        if has_debug_info(module) {
             return None;
         }
+        let assembly = AssemblyNames::scan(&module.assembly)?;
         let functions = module.functions.len();
         let symbols = functions + module.data.len();
         let name = |symbol: usize| match symbol.checked_sub(functions) {
@@ -281,10 +290,13 @@ impl<'a> Partition<'a> {
             references.dedup();
             references
         });
+        let pins = Pins::find(module, &assembly, &references);
+        let pinned_unit = pins.any.then_some(count.get());
         let copied_data = |symbol: usize| {
-            symbol
-                .checked_sub(functions)
-                .is_some_and(|data| has_no_identity(&module.data[data]))
+            !pins.pinned[symbol]
+                && symbol
+                    .checked_sub(functions)
+                    .is_some_and(|data| has_no_identity(&module.data[data]))
         };
         let groups: Vec<Option<usize>> = parallel(symbols, |symbol| {
             source_group(name(symbol)).map(|group| spread(group, count))
@@ -305,9 +317,10 @@ impl<'a> Partition<'a> {
                 }
             }
         }
-        let units = count.get() + usize::from(isolated.is_some());
+        let isolated_unit = count.get() + usize::from(pins.any);
+        let units = isolated_unit + usize::from(isolated.is_some());
         if let Some(function) = isolated {
-            home[function] = count.get();
+            home[function] = isolated_unit;
             // Keep the private instances of a checked edit with their sole
             // caller. The entry and library partitions keep their old owners.
             if group_callees && copies.instructions == 0 && !copies.templates {
@@ -318,22 +331,31 @@ impl<'a> Partition<'a> {
                         && callee.weak_odr
                         && is_small(callee, 64)
                     {
-                        home[target] = count.get();
+                        home[target] = isolated_unit;
                     }
                 }
             }
         }
         drop(users);
+        // Last, so that no placement rule moves a pinned definition.
+        if let Some(unit) = pinned_unit {
+            for (symbol, home) in home.iter_mut().enumerate() {
+                if pins.pinned[symbol] {
+                    *home = unit;
+                }
+            }
+        }
         let small: Vec<bool> = parallel(functions, |symbol| {
             let function = &module.functions[symbol];
             let template = groups[symbol].is_none() || function.attrs.inlinehint;
-            is_small(function, copies.instructions)
-                || (copies.templates
-                    && template
-                    && is_small(
-                        function,
-                        copies.instructions.max(MAX_TEMPLATE_COPY_INSTRUCTIONS),
-                    ))
+            !pins.pinned[symbol]
+                && (is_small(function, copies.instructions)
+                    || (copies.templates
+                        && template
+                        && is_small(
+                            function,
+                            copies.instructions.max(MAX_TEMPLATE_COPY_INSTRUCTIONS),
+                        )))
         });
         let mut owned: Vec<Vec<usize>> = (0..units).map(|_| Vec::new()).collect();
         for (symbol, &unit) in home.iter().enumerate() {
@@ -346,7 +368,11 @@ impl<'a> Partition<'a> {
         }
         let units: Vec<Unit> = parallel(units, |unit| {
             let mut owned = owned[unit].clone();
-            owned.sort_unstable_by_key(|&symbol| name(symbol));
+            // Pinned definitions keep the module's order, which decides the
+            // order of constructors and of the items of a section.
+            if pinned_unit != Some(unit) {
+                owned.sort_unstable_by_key(|&symbol| name(symbol));
+            }
             let mut present: FxHashSet<usize> = owned.iter().copied().collect();
             let mut copied = Vec::new();
             let mut declared = FxHashSet::default();
@@ -395,8 +421,14 @@ impl<'a> Partition<'a> {
             }
         });
         let mut exported = vec![false; symbols];
-        for unit in &units {
+        for (index, unit) in units.iter().enumerate() {
             for &symbol in &unit.declared {
+                // Assembly names a private symbol as written, so no other
+                // unit may need it under a promoted name. Pinning its users
+                // rules this out.
+                if pins.private[symbol] && pinned_unit != Some(index) {
+                    return None;
+                }
                 exported[symbol] = true;
             }
         }
@@ -418,6 +450,7 @@ impl<'a> Partition<'a> {
                 copies,
                 requested_units: count,
                 has_isolated_function: isolated.is_some(),
+                pinned: pinned_unit,
                 hashes: OnceLock::new(),
                 units,
                 exported,
@@ -553,6 +586,14 @@ impl<'a> Partition<'a> {
         let functions = self.module.functions.len();
         let mut hasher = ShaHasher::default();
         hasher.write_str(&self.plan.salt);
+        let assembly = match self.plan.pinned {
+            Some(pinned) if pinned == unit => self.module.assembly.as_slice(),
+            _ => &[],
+        };
+        (assembly.len() as u64).hash(&mut hasher);
+        for text in assembly {
+            hasher.write_str(text);
+        }
         (imports.len() as u64).hash(&mut hasher);
         for &import in imports {
             hasher.update(&hashes.declarations[import]);
@@ -571,9 +612,7 @@ impl<'a> Partition<'a> {
                 None => {
                     hasher.update(&[0]);
                     let function = &self.module.functions[symbol];
-                    let mut attrs = function.attrs.clone();
-                    attrs.retain = false;
-                    attrs.noninterposable |= function.local;
+                    let attrs = declared_attrs(function);
                     hasher.write_bool(self.plan.promoted.contains_key(function.name.as_str()));
                     hash_decl_parts(&mut hasher, &function.name, &function.sig, &attrs);
                 }
@@ -597,6 +636,9 @@ impl<'a> Partition<'a> {
     pub fn module(&self, unit: usize) -> Module {
         let functions = self.module.functions.len();
         let mut module = Module::default();
+        if self.plan.pinned == Some(unit) {
+            module.assembly.clone_from(&self.module.assembly);
+        }
         self.plan.add_owned(
             &mut module,
             unit,
@@ -623,6 +665,9 @@ impl PartitionPlan {
         let remaining = pending.len();
         let prepare = |unit| {
             let mut module = Module::default();
+            if self.pinned == Some(unit) {
+                module.assembly.clone_from(&source.assembly);
+            }
             self.add_references(&mut module, &source, unit);
             let private_copies = self
                 .private_copy_names(&source, unit)
@@ -901,18 +946,203 @@ fn has_no_identity(object: &DataObject) -> bool {
         && object.init.as_ref().is_some_and(|init| init.constant)
 }
 
-/// Whether `module` can be split across independent compilation units.
+/// Whether `module` can be split with every unit treated alike.
+/// [`Partition`] also splits a module with assembly, sections, constructors
+/// or destructors, and keeps those in one unit.
 pub(crate) fn can_split_module(module: &Module) -> bool {
     module.assembly.is_empty()
-        && module.files.is_empty()
-        && module.debug_types.is_empty()
-        && module.debug_globals.is_empty()
-        && module.debug_language.is_none()
+        && !has_debug_info(module)
         && !module.data.iter().any(|object| object.section.is_some())
         && !module
             .functions
             .iter()
             .any(|f| f.attrs.constructor || f.attrs.destructor || f.attrs.section.is_some())
+}
+
+fn has_debug_info(module: &Module) -> bool {
+    !module.files.is_empty()
+        || !module.debug_types.is_empty()
+        || !module.debug_globals.is_empty()
+        || module.debug_language.is_some()
+}
+
+/// The symbols that a module's assembly defines or makes global. Each name
+/// is kept as written and without Mach-O's leading underscore.
+struct AssemblyNames<'a> {
+    texts: &'a [String],
+    /// Every four bytes in a row of a text. Most names end in four bytes
+    /// that no text has, which saves searching for them.
+    windows: FxHashSet<[u8; 4]>,
+    /// Labels and assigned symbols.
+    defined: FxHashSet<&'a str>,
+    /// Operands of `.globl`, `.global` and `.weak`.
+    global: FxHashSet<&'a str>,
+}
+
+impl<'a> AssemblyNames<'a> {
+    /// Returns `None` for assembly that does not write its symbol names out:
+    /// macro arguments can build them, and an included file can hold them.
+    fn scan(texts: &'a [String]) -> Option<Self> {
+        let mut defined = FxHashSet::default();
+        let mut global = FxHashSet::default();
+        let insert = |names: &mut FxHashSet<&'a str>, name: &'a str| {
+            let name = name.trim().trim_matches('"');
+            names.insert(name);
+            names.extend(name.strip_prefix('_'));
+        };
+        for text in texts {
+            if text.contains('\\') || text.contains(".include") || text.contains(".altmacro") {
+                return None;
+            }
+            for mut statement in text.split(['\n', ';']) {
+                statement = statement.trim_start();
+                while let Some((label, rest)) = split_label(statement) {
+                    insert(&mut defined, label);
+                    statement = rest.trim_start();
+                }
+                let (directive, operands) = statement
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((statement, ""));
+                match directive {
+                    ".globl" | ".global" | ".weak" => {
+                        for name in operands.split(',') {
+                            insert(&mut global, name);
+                        }
+                    }
+                    ".set" | ".equ" | ".equiv" => {
+                        insert(&mut defined, operands.split(',').next().unwrap_or(""));
+                    }
+                    _ => {
+                        if let Some((name, _)) = statement.split_once('=') {
+                            insert(&mut defined, name);
+                        }
+                    }
+                }
+            }
+        }
+        let windows = texts
+            .iter()
+            .flat_map(|text| text.as_bytes().windows(4))
+            .map(|window| window.try_into().expect("four bytes"))
+            .collect();
+        Some(Self {
+            texts,
+            windows,
+            defined,
+            global,
+        })
+    }
+
+    /// Whether the text of the assembly contains `name`. Like keel's passes,
+    /// this takes any occurrence for a reference.
+    fn mentions(&self, name: &str) -> bool {
+        name.as_bytes()
+            .last_chunk()
+            .is_none_or(|end| self.windows.contains(end))
+            && self.texts.iter().any(|text| text.contains(name))
+    }
+
+    /// Whether the assembly defines `name` for its own object only.
+    fn keeps_private(&self, name: &str) -> bool {
+        self.defined.contains(name) && !self.global.contains(name)
+    }
+}
+
+/// Splits `name:` or `"name":` off the start of an assembly statement.
+fn split_label(statement: &str) -> Option<(&str, &str)> {
+    let end = match statement.strip_prefix('"') {
+        Some(quoted) => quoted.find('"')? + 2,
+        None => statement
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')))
+            .filter(|&end| end > 0)?,
+    };
+    let rest = statement[end..].strip_prefix(':')?;
+    Some((&statement[..end], rest))
+}
+
+/// What stays in the unit of the module's assembly.
+struct Pins {
+    /// Definitions placed in that unit, and never copied out of it.
+    pinned: Vec<bool>,
+    /// Symbols that only that unit can refer to: private definitions that
+    /// the assembly names, and data that the assembly keeps private.
+    private: Vec<bool>,
+    /// Whether the module needs the unit.
+    any: bool,
+}
+
+impl Pins {
+    fn find(module: &Module, assembly: &AssemblyNames<'_>, references: &[Vec<usize>]) -> Self {
+        let functions = module.functions.len();
+        let symbols = functions + module.data.len();
+        let sectioned = module.data.iter().any(|object| object.section.is_some())
+            || module
+                .functions
+                .iter()
+                .any(|f| f.attrs.constructor || f.attrs.destructor || f.attrs.section.is_some());
+        if assembly.texts.is_empty() && !sectioned {
+            return Self {
+                pinned: vec![false; symbols],
+                private: vec![false; symbols],
+                any: false,
+            };
+        }
+        let own: Vec<(bool, bool)> =
+            parallel(symbols, |symbol| match symbol.checked_sub(functions) {
+                None => {
+                    let function = &module.functions[symbol];
+                    let attrs = &function.attrs;
+                    let mentioned = assembly.mentions(&function.name);
+                    (
+                        mentioned
+                            || attrs.constructor
+                            || attrs.destructor
+                            || attrs.section.is_some(),
+                        mentioned && function.local,
+                    )
+                }
+                Some(data) => {
+                    let object = &module.data[data];
+                    if object.init.is_none() {
+                        // A declaration has no unit of its own.
+                        return (false, assembly.keeps_private(&object.name));
+                    }
+                    let mentioned = assembly.mentions(&object.name);
+                    (
+                        mentioned || object.section.is_some(),
+                        mentioned && object.local,
+                    )
+                }
+            });
+        let private_decls: FxHashSet<&str> = module
+            .decls
+            .iter()
+            .map(|decl| decl.name.as_str())
+            .filter(|name| assembly.keeps_private(name))
+            .collect();
+        let private: Vec<bool> = own.iter().map(|&(_, private)| private).collect();
+        // Whoever refers to a private symbol has to share its object.
+        let pinned = if private_decls.is_empty() && !private.contains(&true) {
+            own.iter().map(|&(pinned, _)| pinned).collect()
+        } else {
+            parallel(symbols, |symbol| {
+                own[symbol].0
+                    || references[symbol].iter().any(|&target| private[target])
+                    || (!private_decls.is_empty()
+                        && match symbol.checked_sub(functions) {
+                            None => function_references(&module.functions[symbol])
+                                .any(|name| private_decls.contains(name)),
+                            Some(data) => data_references(&module.data[data])
+                                .any(|name| private_decls.contains(name)),
+                        })
+            })
+        };
+        Self {
+            pinned,
+            private,
+            any: true,
+        }
+    }
 }
 
 pub(crate) fn promote_local_function(function: &mut Function) {
@@ -1002,14 +1232,24 @@ pub(crate) fn data_references(object: &DataObject) -> impl Iterator<Item = &str>
     })
 }
 
-fn declare(function: &Function) -> FuncDecl {
+/// The attributes of `function` that hold for a reference from another unit.
+/// Its section and its place in the program's start and exit belong to the
+/// definition.
+fn declared_attrs(function: &Function) -> FunctionAttrs {
     let mut attrs = function.attrs.clone();
     attrs.retain = false;
+    attrs.section = None;
+    attrs.constructor = false;
+    attrs.destructor = false;
     attrs.noninterposable |= function.local;
+    attrs
+}
+
+fn declare(function: &Function) -> FuncDecl {
     FuncDecl {
         name: function.name.clone(),
         sig: function.sig.clone(),
-        attrs,
+        attrs: declared_attrs(function),
     }
 }
 
@@ -1406,6 +1646,186 @@ mod tests {
         );
         assert!(!a.contains("_ZN1b1y3bigE"));
         assert_eq!(a.intersection(&b).collect::<Vec<_>>(), ["_ZN1c1z4mainE"]);
+    }
+
+    /// [`program`] with assembly that calls the private `tiny`.
+    fn program_with_assembly(text: &str) -> Module {
+        let mut module = program(1, 2);
+        module.assembly.push(text.to_owned());
+        module
+    }
+
+    const ASSEMBLY: &str = ".globl _asm_entry\n_asm_entry:\nbl __ZN1a1x4tinyE\nret";
+
+    fn defines(module: &Module, name: &str) -> bool {
+        module.functions.iter().any(|f| f.name == name)
+            || module
+                .data
+                .iter()
+                .any(|object| object.name == name && object.init.is_some())
+    }
+
+    #[test]
+    fn assembly_and_the_definitions_it_names_share_an_extra_unit() {
+        let module = program_with_assembly(ASSEMBLY);
+        let hints = CallHints::default();
+        let program = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
+        assert_eq!(program.len(), COUNT.get() + 1);
+        let pinned = COUNT.get();
+        for unit in 0..program.len() {
+            let unit_module = program.module(unit);
+            keel_ir::verify_module(&unit_module).unwrap();
+            if unit == pinned {
+                assert_eq!(unit_module.assembly, module.assembly);
+                // The assembly names `tiny` as written, so it stays private
+                // and unrenamed. Its caller `big` has to share the object.
+                let tiny = unit_module
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "_ZN1a1x4tinyE")
+                    .unwrap();
+                assert!(tiny.local);
+                assert!(defines(&unit_module, "_ZN1b1y3bigE.0"));
+            } else {
+                assert!(unit_module.assembly.is_empty());
+                // No other unit copies or declares `tiny`.
+                assert!(!unit_module.to_string().contains("_ZN1a1x4tinyE"));
+                assert!(!defines(&unit_module, "_ZN1b1y3bigE.0"));
+            }
+        }
+    }
+
+    #[test]
+    fn assembly_text_is_part_of_its_units_key_only() {
+        let before = keys(&program_with_assembly(ASSEMBLY));
+        let after = keys(&program_with_assembly(&format!("{ASSEMBLY}\nnop")));
+        let changed: Vec<_> = (0..before.len())
+            .filter(|&unit| before[unit] != after[unit])
+            .collect();
+        assert_eq!(changed, [COUNT.get()]);
+        // A function outside the assembly's unit leaves its key alone.
+        let mut edited = program_with_assembly(ASSEMBLY);
+        let main = edited
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "_ZN1c1z4mainE")
+            .unwrap();
+        *main = keel_ir::parse(
+            "decl @_ZN1b1y3bigE() -> i64 cc(fast)\n\
+             func @_ZN1c1z4mainE() -> i64 {\nblock0:\n v0 = call @_ZN1b1y3bigE()\n \
+             v1 = iadd v0, v0\n return v1\n}\n",
+        )
+        .unwrap()
+        .functions
+        .remove(0);
+        edited.sync_function_attrs();
+        let edited = keys(&edited);
+        assert_eq!(edited[COUNT.get()], before[COUNT.get()]);
+        assert_ne!(edited, before);
+    }
+
+    #[test]
+    fn moved_units_take_the_assembly_once() {
+        let module = program_with_assembly(ASSEMBLY);
+        let hints = CallHints::default();
+        let program = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
+        let expected: Vec<String> = (0..program.len())
+            .map(|unit| program.module(unit).to_string())
+            .collect();
+        let units = program.len();
+        let owned = program.into_plan().move_modules(module.clone(), 0..units);
+        for (unit, expected) in expected.iter().enumerate() {
+            assert_eq!(&owned.take_module(unit).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn sections_constructors_and_destructors_stay_together_in_module_order() {
+        let mut module = keel_ir::parse(
+            "data @_ZN1a5LATERE = local align 8 { i64 1 }\n\
+             data @_ZN1a7EARLIERE = local align 8 { i64 2 }\n\
+             data @_ZN1a5PLAINE = local align 8 { i64 3 }\n\
+             func @_ZN1b4initE() local {\nblock0:\n return\n}\n\
+             func @_ZN1a4doneE() local {\nblock0:\n return\n}\n\
+             func @_ZN1c4codeE() -> i64 cc(fast) local {\nblock0:\n v0 = iconst.i64 1\n return v0\n}\n\
+             func @_ZN1d4mainE() -> i64 {\nblock0:\n v0 = call @_ZN1c4codeE()\n \
+             v1 = symbol_addr @_ZN1a5PLAINE\n v2 = load.i64 v1\n v3 = iadd v0, v2\n return v3\n}\n",
+        )
+        .unwrap();
+        let section = keel_ir::section::SectionName::new("__DATA,__set").unwrap();
+        module.data[0].section = Some(section);
+        module.data[1].section = Some(section);
+        module.functions[0].attrs.constructor = true;
+        module.functions[1].attrs.destructor = true;
+        module.functions[2].attrs.section =
+            Some(keel_ir::section::SectionName::new("__TEXT,__code").unwrap());
+        module.sync_function_attrs();
+        let hints = CallHints::default();
+        let program = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
+        assert_eq!(program.len(), COUNT.get() + 1);
+        for unit in 0..program.len() {
+            let unit_module = program.module(unit);
+            keel_ir::verify_module(&unit_module).unwrap();
+            let functions: Vec<_> = unit_module.functions.iter().map(|f| &f.name).collect();
+            let data: Vec<_> = unit_module
+                .data
+                .iter()
+                .filter(|object| object.init.is_some())
+                .map(|object| &object.name)
+                .collect();
+            if unit == COUNT.get() {
+                // `code` is small enough to copy, but a copy would land in
+                // its section a second time.
+                assert_eq!(functions, ["_ZN1b4initE", "_ZN1a4doneE", "_ZN1c4codeE.0"]);
+                assert_eq!(data, ["_ZN1a5LATERE", "_ZN1a7EARLIERE"]);
+            } else {
+                assert!(functions.iter().all(|name| *name == "_ZN1d4mainE"));
+                assert!(data.iter().all(|name| *name == "_ZN1a5PLAINE"));
+            }
+        }
+    }
+
+    #[test]
+    fn users_of_a_label_private_to_the_assembly_join_its_unit() {
+        let source = "decl @helper() -> i64\n\
+             func @_ZN1a4userE() -> i64 cc(fast) local {\nblock0:\n v0 = call @helper()\n return v0\n}\n\
+             func @_ZN1b4mainE() -> i64 {\nblock0:\n v0 = call @_ZN1a4userE()\n return v0\n}\n";
+        // The units that hold `user` or a copy of it.
+        let user_units = |assembly: &str| {
+            let mut module = keel_ir::parse(source).unwrap();
+            module.assembly.push(assembly.to_owned());
+            module.sync_function_attrs();
+            let hints = CallHints::default();
+            let program = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
+            (0..program.len())
+                .filter(|&unit| {
+                    let unit = program.module(unit);
+                    keel_ir::verify_module(&unit).unwrap();
+                    unit.functions
+                        .iter()
+                        .any(|f| f.name.starts_with("_ZN1a4userE"))
+                })
+                .collect::<Vec<_>>()
+        };
+        // Only the assembly's object can resolve a label that is not global.
+        assert_eq!(user_units("_helper:\nmov x0, #7\nret"), [COUNT.get()]);
+        assert_eq!(user_units("helper: mov eax, 7; ret"), [COUNT.get()]);
+        assert_eq!(user_units(".set helper, other\nother:\nret"), [COUNT.get()]);
+        let global = user_units(".globl _helper\n_helper:\nmov x0, #7\nret");
+        assert!(!global.is_empty() && !global.contains(&COUNT.get()));
+    }
+
+    #[test]
+    fn assembly_that_builds_names_and_debug_information_are_not_split() {
+        let hints = CallHints::default();
+        let split = |module: &Module| Partition::new(module, &hints, COUNT, COPIES, "0").is_some();
+        assert!(split(&program_with_assembly(ASSEMBLY)));
+        let r#macro = ".macro call name\nbl __ZN1a1x4\\name\\()E\n.endm\ncall tiny";
+        assert!(!split(&program_with_assembly(r#macro)));
+        assert!(!split(&program_with_assembly(".include \"other.s\"")));
+        let mut debug = program(1, 2);
+        debug.files.push("source.rs".into());
+        assert!(!split(&debug));
     }
 
     #[test]

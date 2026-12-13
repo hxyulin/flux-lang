@@ -673,6 +673,10 @@ pub fn lower_native_entry(
     if !lowered.call_hints.last.is_empty() || !lowered.call_hints.unwrap.is_empty() {
         return None;
     }
+    // Assembly and its unit would stay behind with the other units.
+    if !crate::partition::can_split_module(&lowered.module) {
+        return None;
+    }
     // The C entry wrapper stays in its original object. Use the same
     // partition rules to copy literals and declare out-of-unit symbols.
     let partition = crate::Partition::with_separate_entry(

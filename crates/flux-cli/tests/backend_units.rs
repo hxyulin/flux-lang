@@ -407,6 +407,138 @@ fn optimized_whole_programs_split_and_match_rustc() {
     assert!((4..8).contains(&reused), "{stderr}");
 }
 
+/// Builds `text` as a package split into eight units, then applies each edit
+/// in turn. An edit names the text it replaces, the program's new output and
+/// whether it reaches the pinned unit alone. `whole` links the package as one
+/// program.
+fn pinned_unit_survives_edits(
+    name: &str,
+    text: &str,
+    expected: &str,
+    edits: &[(&str, &str, &str, bool)],
+    release: bool,
+    whole: bool,
+) {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join(format!(
+        "flux-pinned-unit-{name}-{}-{}",
+        if release { "release" } else { "debug" },
+        if whole { "whole" } else { "executable" }
+    )));
+    let root = scratch.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='pinned-unit'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='pinned-unit'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    if whole {
+        // A native link request selects whole-program lowering.
+        std::fs::write(
+            root.join("build.rs"),
+            "fn main(){println!(\"cargo:rustc-link-search=native={}\",std::env::var(\"CARGO_MANIFEST_DIR\").unwrap());}",
+        )
+        .unwrap();
+    }
+    let profile = if release { "release" } else { "debug" };
+    let executable = root.join("target/flux").join(profile).join("pinned-unit");
+    let build = |source: &str, expected: &str| {
+        std::fs::write(root.join("src/main.rs"), source).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command.args(["build", "--offline", "-j2"]);
+        if release {
+            command.arg("--release");
+        }
+        let output = support::process::run(
+            command
+                .arg("--manifest-path")
+                .arg(root.join("Cargo.toml"))
+                .env("FLUX_BACKEND_UNITS", "8"),
+            root,
+            "build",
+            Duration::from_secs(300),
+        )
+        .completed();
+        support::oracle::success(&output, "program with a pinned unit");
+        let actual = Command::new(&executable).output().unwrap();
+        support::oracle::success(&actual, "executable with a pinned unit");
+        assert_eq!(String::from_utf8_lossy(&actual.stdout), expected, "{name}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("backend units reused: "))
+            .map(|rest| rest[..rest.find(',').unwrap()].to_owned())
+    };
+    build(text, expected);
+    // Eight requested units and the pinned one, each an object and a record.
+    let units = std::fs::read_dir(executable.with_extension("backend-units")).unwrap();
+    assert_eq!(units.count(), 18, "{name}");
+    let mut source = text.to_owned();
+    for &(from, to, expected, pinned_only) in edits {
+        assert!(source.contains(from), "{from}");
+        source = source.replace(from, to);
+        let reused = build(&source, expected).unwrap_or_else(|| panic!("{name}: {from}"));
+        let (reused, total) = reused.split_once('/').unwrap();
+        assert_eq!(total, "9", "{name}: {from}");
+        let reused: usize = reused.parse().unwrap();
+        if pinned_only {
+            assert_eq!(reused, 8, "{name}: {from}");
+        } else {
+            assert!((5..9).contains(&reused), "{name}: {from}: {reused}");
+        }
+    }
+}
+
+/// `global_asm!` and the definitions that naked functions name keep one
+/// unit; an edit there rebuilds that unit, and an edit elsewhere reuses it.
+#[test]
+fn programs_with_assembly_split_and_rebuild_only_edited_units() {
+    let text = include_str!("../../../tests/run/backend_partition_assembly.rs");
+    let global = if cfg!(target_arch = "aarch64") {
+        ("\"mov x0, #7\"", "\"mov x0, #9\"")
+    } else {
+        ("\"mov eax, 7\"", "\"mov eax, 9\"")
+    };
+    let mut edits = vec![
+        ("**x > 2", "**x > 1", "7 82 60 3\n", false),
+        (global.0, global.1, "9 82 60 3\n", true),
+        // `double` is private and named by a naked function on arm64, so
+        // its callers share the assembly's unit. Elsewhere it is ordinary.
+        (
+            "value * 2",
+            "value * 3",
+            "9 123 70 3\n",
+            cfg!(target_arch = "aarch64"),
+        ),
+    ];
+    if cfg!(target_arch = "aarch64") {
+        edits.push(("add w0, w0, #1", "add w0, w0, #2", "9 126 70 3\n", true));
+    }
+    for (release, whole) in [(false, false), (true, false), (false, true), (true, true)] {
+        pinned_unit_survives_edits("assembly", text, "7 82 60 2\n", &edits, release, whole);
+    }
+}
+
+/// Definitions with an explicit section keep one unit and their order.
+#[test]
+fn programs_with_sections_split_and_rebuild_only_edited_units() {
+    let text = include_str!("../../../tests/run/backend_partition_sections.rs");
+    let edits = [
+        ("**x > 2", "**x > 1", "12 17 22 3\n", false),
+        ("value + 3", "value + 5", "12 17 30 3\n", true),
+        ("RECORD: u32 = 17", "RECORD: u32 = 19", "12 19 30 3\n", true),
+        // The initializers run in the order of the array.
+        ("[first, second]", "[second, first]", "3 19 30 3\n", false),
+    ];
+    for (release, whole) in [(false, false), (true, false), (false, true), (true, true)] {
+        pinned_unit_survives_edits("sections", text, "12 17 22 2\n", &edits, release, whole);
+    }
+}
+
 #[test]
 fn executable_units_keep_their_objects_across_edits_elsewhere() {
     let scratch =
