@@ -13,7 +13,7 @@ use flux_ty::flib::LoadedTypes;
 use crate::semantic::{Dependency, DependencyInputs, DependencyState};
 
 /// Retain one graph, with a ceiling on the encoded input it can pin in memory.
-const MAX_METADATA_BYTES: usize = 256 * 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 320 * 1024 * 1024;
 const MAX_NATIVE_METADATA_BYTES: usize = 320 * 1024 * 1024;
 
 type Slot = Mutex<Option<Arc<Snapshot>>>;

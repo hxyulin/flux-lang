@@ -590,7 +590,7 @@ freshness records. Each entry is reused only while the file's device, inode,
 size, and modification and change times stay the same.
 
 With staged built-in libraries, the daemon also retains one decoded dependency
-graph for checks, up to 256 MiB of encoded dependency metadata. Each check
+graph for checks, up to 320 MiB of encoded dependency metadata. Each check
 verifies the current artifacts and reuses the graph only when their exact
 checksums and load order match. Source crates extend their own item and
 signature tables while borrowing the checked dependency MIR. The graph retains
