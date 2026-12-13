@@ -551,11 +551,13 @@ per-crate phases, as for `flux build`.
 
 `flux daemon` starts a compiler process that runs `flux build`, `flux check`,
 `flux run` and `flux test` for other shells and keeps what it lowered between
-builds. It listens on a socket in the temporary directory, named after the
-`fluxc` executable, or on `FLUX_DAEMON_SOCKET`. These commands use a listening
-daemon, which runs the command with the client's standard streams, arguments
-and working directory. `flux check` connects directly to the daemon. If the
-daemon is unavailable or declines a request, the command runs locally.
+builds. By default it names the socket after the `fluxc` executable and puts it
+in a private directory under `XDG_RUNTIME_DIR` when that path is absolute.
+Otherwise it uses a private directory under the system temporary directory.
+Set `FLUX_DAEMON_SOCKET` to choose an explicit socket path.
+The client and daemon verify each other before the client sends its standard
+streams, arguments, environment and working directory. If the daemon is
+unavailable or declines a request, the command runs locally.
 `FLUX_DAEMON=0` skips the daemon. The daemon sends the binary that `flux run`
 starts and the harnesses that `flux test` starts back to the client, so a
 long-running program neither holds the daemon nor misses the client's signals.

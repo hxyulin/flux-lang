@@ -138,8 +138,9 @@ type Error = (TextRange, String);
 type Template = Box<[(SyntaxKind, Symbol, bool)]>;
 
 thread_local! {
-    /// The tokens of the code that built-in macros write, by its text.
-    static TEMPLATES: RefCell<FxHashMap<Box<str>, Template>> = RefCell::default();
+    /// The tokens of the static templates that built-in macros write, keyed by
+    /// template text so dynamic numbers never accumulate unboundedly.
+    static TEMPLATES: RefCell<FxHashMap<&'static str, Template>> = RefCell::default();
 }
 
 impl BuiltinCx<'_> {
@@ -152,25 +153,24 @@ impl BuiltinCx<'_> {
     }
 
     /// Generated `{core}` paths carry embedded core definition identity.
-    pub(super) fn quote(&self, source: &str, out: &mut Vec<Tok>) {
+    pub(super) fn quote(&self, source: &'static str, out: &mut Vec<Tok>) {
         self.quote_at(source, self.origin(), out);
     }
 
-    fn quote_at(&self, source: &str, origin: TokenOrigin, out: &mut Vec<Tok>) {
+    fn quote_at(&self, source: &'static str, origin: TokenOrigin, out: &mut Vec<Tok>) {
         TEMPLATES.with_borrow_mut(|templates| {
-            if !templates.contains_key(source) {
+            let template = templates.entry(source).or_insert_with(|| {
                 let code = source.replace("{core}", "crate");
                 let lexed = LexedStr::new(&code);
-                let template = (0..lexed.len())
+                (0..lexed.len())
                     .filter(|&i| !lexed.kind(i).is_trivia())
                     .map(|i| {
                         let joint = i + 1 < lexed.len() && !lexed.kind(i + 1).is_trivia();
                         (lexed.kind(i), Symbol::intern(lexed.token_text(i)), joint)
                     })
-                    .collect();
-                templates.insert(source.into(), template);
-            }
-            out.extend(templates[source].iter().map(|&(kind, text, joint)| {
+                    .collect()
+            });
+            out.extend(template.iter().map(|&(kind, text, joint)| {
                 let mut origin = origin;
                 if kind == T![crate] {
                     origin.ctxt = super::DEF_CRATE_CTXT | self.core.0;
@@ -184,6 +184,40 @@ impl BuiltinCx<'_> {
                 }
             }));
         });
+    }
+
+    /// Lexes a dynamically formatted snippet directly without caching it in `TEMPLATES`.
+    fn quote_dynamic(&self, source: &str, origin: TokenOrigin, out: &mut Vec<Tok>) {
+        let code = source.replace("{core}", "crate");
+        let lexed = LexedStr::new(&code);
+        for i in 0..lexed.len() {
+            let kind = lexed.kind(i);
+            if kind.is_trivia() {
+                continue;
+            }
+            let joint = i + 1 < lexed.len() && !lexed.kind(i + 1).is_trivia();
+            let mut token_origin = origin;
+            if kind == T![crate] {
+                token_origin.ctxt = super::DEF_CRATE_CTXT | self.core.0;
+            }
+            out.push(Tok {
+                edition: self.edition,
+                kind,
+                text: Symbol::intern(lexed.token_text(i)),
+                joint,
+                origin: token_origin,
+            });
+        }
+    }
+
+    fn int_literal(&self, text: &str, origin: TokenOrigin) -> Tok {
+        Tok {
+            edition: self.edition,
+            kind: SyntaxKind::INT_NUMBER,
+            text: Symbol::intern(text),
+            joint: false,
+            origin,
+        }
     }
 
     pub(super) fn string(&self, value: &str, origin: TokenOrigin) -> Tok {
@@ -492,7 +526,7 @@ pub(super) fn expand(
             } else {
                 column
             };
-            cx.quote(&format!("{n}u32"), &mut out);
+            out.push(cx.int_literal(&format!("{n}u32"), cx.origin()));
         }
         Builtin::File => {
             if !cx.toks.is_empty() {
@@ -678,8 +712,9 @@ fn panic(cx: &BuiltinCx<'_>, prefix: &str, out: &mut Vec<Tok>) -> Result<(), Err
         out.extend(checked);
     } else {
         let mut message = Vec::new();
-        cx.quote(
+        cx.quote_dynamic(
             &format!("{{core}}::format_args!(\"{prefix}: {{}}\", {{core}}::format_args!("),
+            cx.origin(),
             &mut message,
         );
         out.extend(message);
@@ -1480,7 +1515,7 @@ fn format_args(
             "count" => "from_usize".to_owned(),
             how => format!("new_{how}"),
         };
-        cx.quote_at(
+        cx.quote_dynamic(
             &format!("{{core}}::fmt::rt::Argument::{constructor}(args.{i}),"),
             origin,
             out,
@@ -1495,7 +1530,7 @@ fn format_args(
             _ => "{core}::fmt::rt::Count::Implied".to_owned(),
         };
         for (p, &(value, width, precision)) in format.placeholders.iter().zip(&resolved) {
-            cx.quote(
+            cx.quote_dynamic(
                 &format!(
                     "{{core}}::fmt::rt::Placeholder::new({}usize, {}u32, {}, {}),",
                     value.unwrap_or(0),
@@ -1503,6 +1538,7 @@ fn format_args(
                     count(&p.precision, precision),
                     count(&p.width, width),
                 ),
+                cx.origin(),
                 out,
             );
         }
@@ -1549,14 +1585,16 @@ fn concat(cx: &BuiltinCx<'_>, toks: &[Tok]) -> Result<String, Error> {
 }
 
 /// An integer literal's value, or a float literal's digits, without its
-/// suffix, as `concat!` writes them.
+/// suffix or numeric underscores, as `concat!` writes them.
 fn literal_value(text: &str) -> String {
     if let Ok(crate::Literal::Int { value, .. }) = crate::literal::parse_int(text) {
         return value.to_string();
     }
-    let end = text
-        .char_indices()
-        .find(|&(i, c)| c == 'f' && i > 0)
-        .map_or(text.len(), |(i, _)| i);
-    text[..end].to_owned()
+    let body = text
+        .strip_suffix("f32")
+        .or_else(|| text.strip_suffix("f64"))
+        .or_else(|| text.strip_suffix("f16"))
+        .or_else(|| text.strip_suffix("f128"))
+        .unwrap_or(text);
+    body.chars().filter(|&c| c != '_').collect()
 }

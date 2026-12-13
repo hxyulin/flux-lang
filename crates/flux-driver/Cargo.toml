@@ -1,0 +1,31 @@
+[package]
+name = "flux-driver"
+description = "Compilation session, semantic Fluxlib pipeline, build orchestration, and caching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+flux-codegen.workspace = true
+flux-hir.workspace = true
+flux-intern.workspace = true
+flux-metadata.workspace = true
+flux-mir.workspace = true
+flux-proc-macro.workspace = true
+flux-proc-macro-host.workspace = true
+flux-syntax.workspace = true
+flux-ty.workspace = true
+
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+memchr = "2"
+object = { version = "0.36", default-features = false, features = ["read", "std"] }
+rustix = { version = "1", features = ["fs", "stdio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[lints]
+workspace = true

@@ -417,12 +417,14 @@ impl<'a> Evaluator<'a> {
             mutable: true,
         };
         self.next_borrow += 1;
+        let version = self.bump_frame_epoch();
         self.frame_memory.insert(
             origin.token,
             FrameAllocation {
                 ty,
                 value,
                 align: Some(align),
+                version,
             },
         );
         if heap {
@@ -472,6 +474,9 @@ impl<'a> Evaluator<'a> {
         }
         let ty = Ty::raw_ptr(flux_ty::Mutability::Mut, Ty::int(IntTy::U8));
         let (base, _, offset) = self.pointer_origin(pointer.clone(), ty, range)?;
+        if matches!(base, Value::RawAddr(address) if address.wrapping_add(offset) == 0) {
+            return Ok(());
+        }
         let runtime = self.runtime.as_mut().expect("executing a program");
         if let Value::FramePointer { origin, .. } = base
             && offset == 0
@@ -899,17 +904,42 @@ impl<'a> Evaluator<'a> {
             }
             ("realloc", [pointer, size]) => {
                 let size = bits(size, range)? as u64;
+                let ty = Ty::int(IntTy::U8);
+                let pointer_ty = Ty::raw_ptr(flux_ty::Mutability::Not, ty);
+                let old_size = if matches!(pointer, Value::RawAddr(0)) {
+                    None
+                } else {
+                    let (base, source, offset) =
+                        self.pointer_origin(pointer.clone(), pointer_ty, range)?;
+                    if matches!(base, Value::RawAddr(address) if address.wrapping_add(offset) == 0)
+                    {
+                        None
+                    } else {
+                        let valid = matches!(
+                            base,
+                            Value::FramePointer { origin, .. }
+                                if offset == 0
+                                    && self
+                                        .runtime
+                                        .as_ref()
+                                        .expect("executing a program")
+                                        .heap
+                                        .contains(&origin.token)
+                                    && self.frame_memory.contains_key(&origin.token)
+                        );
+                        if !valid {
+                            return Err(error(range, "invalid realloc".into()));
+                        }
+                        let from = self.allocation_type(&base, source, range)?;
+                        Some(self.view_layout(from, range)?.size)
+                    }
+                };
                 let replacement = self.runtime_malloc(size, 16, false, range)?;
                 if matches!(replacement, Value::RawAddr(0)) {
                     return Ok(replacement);
                 }
-                if !matches!(pointer, Value::RawAddr(0)) {
-                    let ty = Ty::int(IntTy::U8);
-                    let pointer_ty = Ty::raw_ptr(flux_ty::Mutability::Not, ty);
-                    let (base, source, _) =
-                        self.pointer_origin(pointer.clone(), pointer_ty, range)?;
-                    let from = self.allocation_type(&base, source, range)?;
-                    let count = size.min(self.view_layout(from, range)?.size);
+                if let Some(old_size) = old_size {
+                    let count = size.min(old_size);
                     self.copy_storage(
                         pointer.clone(),
                         replacement.clone(),
@@ -1173,7 +1203,39 @@ impl<'a> Evaluator<'a> {
         let address = self.virtual_address(key, range)?;
         let runtime = self.runtime.as_mut().expect("executing a program");
         if expose || matches!(key, AddressKey::Frozen(_)) {
-            runtime.exposed.entry(address).or_insert((base, source));
+            match runtime.exposed.entry(address) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((base, source));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if let (
+                        Value::FramePointer {
+                            origin: existing_origin,
+                            writable: existing_writable,
+                            write_bounds: existing_bounds,
+                            ..
+                        },
+                        Value::FramePointer {
+                            origin: new_origin,
+                            writable: true,
+                            write_bounds: new_bounds,
+                            ..
+                        },
+                    ) = (&mut entry.get_mut().0, &base)
+                    {
+                        existing_origin.mutable |= new_origin.mutable;
+                        if !*existing_writable {
+                            *existing_writable = true;
+                            *existing_bounds = *new_bounds;
+                        } else {
+                            *existing_bounds = match (*existing_bounds, *new_bounds) {
+                                (None, _) | (_, None) => None,
+                                (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+                            };
+                        }
+                    }
+                }
+            }
         }
         Ok(address.wrapping_add(offset))
     }
@@ -1190,16 +1252,28 @@ impl<'a> Evaluator<'a> {
     pub(super) fn runtime_cell_cast(
         &mut self,
         value: &Value,
-        source: Ty,
+        from: Ty,
         target: Ty,
         range: TextRange,
     ) -> Result<Option<Value>, EvalError> {
-        let (base, source, offset) = self.pointer_origin(value.clone(), source, range)?;
+        let (base, source, offset) = self.pointer_origin(value.clone(), from, range)?;
         let Value::FramePointer { mut origin, ty, .. } = base else {
             return Ok(None);
         };
         let pointee = pointer_pointee(target).ok_or_else(|| unsupported_view(range))?;
         let size = self.view_layout(pointee, range)?.size;
+        if let Some(from_pointee) = pointer_pointee(from)
+            && !self.direct_interior_cell(from_pointee)
+            && !matches!(from_pointee.kind(), TyKind::Adt(adt, _) if flux_solve::is_lang_struct(self.items, adt.strukt, "ref_cell"))
+        {
+            let alloc_value = self
+                .frame_memory
+                .get(&origin.token)
+                .map(|a| a.value.clone());
+            if !self.within_interior_mutability(ty, alloc_value.as_ref(), offset, size, range)? {
+                return Ok(None);
+            }
+        }
         origin.mutable = true;
         let base = Value::FramePointer {
             origin,
@@ -1344,8 +1418,12 @@ impl<'a> Evaluator<'a> {
         let (left, _, left_offset) = self.pointer_origin(l.clone(), ty, range)?;
         let (right, _, right_offset) = self.pointer_origin(r.clone(), ty, range)?;
         let same = match (&left, &right) {
-            (Value::RawAddr(l), Value::RawAddr(r)) => l == r,
-            (Value::Static(l), Value::Static(r)) => l == r,
+            (Value::RawAddr(l), Value::RawAddr(r)) => {
+                return Ok(l.wrapping_add(left_offset) == r.wrapping_add(right_offset));
+            }
+            (Value::Static(l), Value::Static(r)) => {
+                self.runtime_linked_static(*l) == self.runtime_linked_static(*r)
+            }
             (Value::FramePointer { origin: l, .. }, Value::FramePointer { origin: r, .. }) => {
                 l.token == r.token
             }

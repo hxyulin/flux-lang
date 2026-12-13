@@ -142,7 +142,8 @@ impl Core {
 
     fn build() -> Core {
         let mut db = SourceDb::core_only();
-        let items = ItemTree::core(&mut db);
+        let mut items = ItemTree::core(&mut db);
+        items.uses.freeze();
         note_library(&items);
         let mut diagnostics = Vec::new();
         let const_bodies = crate::lower_consts(&db, &items, 0, &mut diagnostics);

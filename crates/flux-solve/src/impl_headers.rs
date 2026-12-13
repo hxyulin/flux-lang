@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::rc::Rc;
 
 use flux_hir::{ImplId, ItemTree};
 use rustc_hash::FxHashMap;
@@ -17,18 +18,36 @@ type HeaderMatches = FxHashMap<(ImplId, Predicate, bool), Option<Box<[Ty]>>>;
 struct Remembered {
     items: *const ItemTree,
     sigs: *const Signatures,
-    matches: HeaderMatches,
+    matches: RefCell<HeaderMatches>,
+}
+
+impl Remembered {
+    fn same(&self, items: &ItemTree, sigs: &Signatures) -> bool {
+        std::ptr::eq(self.items, items) && std::ptr::eq(self.sigs, sigs)
+    }
+}
+
+struct ScopeEntry {
+    id: usize,
+    cache: Rc<Remembered>,
+}
+
+#[derive(Default)]
+struct Scopes {
+    next: usize,
+    entries: Vec<ScopeEntry>,
 }
 
 thread_local! {
-    static REMEMBERED: RefCell<Option<Remembered>> = const { RefCell::new(None) };
+    static SCOPES: RefCell<Scopes> = RefCell::new(Scopes::default());
 }
 
 /// Keeps structural header matches on this thread while both inputs are
-/// borrowed. Dropping the scope restores the preceding cache, if any.
+/// borrowed. Scopes are thread-local and can be dropped in any order.
 pub struct ImplHeadersScope<'a> {
-    previous: Option<Option<Remembered>>,
-    _inputs: PhantomData<(&'a ItemTree, &'a Signatures)>,
+    id: usize,
+    // A guard must be dropped on the thread that owns its cache.
+    _inputs: PhantomData<(&'a ItemTree, &'a Signatures, *const ())>,
 }
 
 /// Reuses structural matching until the returned scope drops. Projection
@@ -37,30 +56,40 @@ pub fn remember_impl_headers<'a>(
     items: &'a ItemTree,
     sigs: &'a Signatures,
 ) -> ImplHeadersScope<'a> {
-    let previous = REMEMBERED.with_borrow_mut(|remembered| {
-        if remembered
-            .as_ref()
-            .is_some_and(|r| std::ptr::eq(r.items, items) && std::ptr::eq(r.sigs, sigs))
+    let id = SCOPES.with_borrow_mut(|scopes| {
+        scopes.next = scopes
+            .next
+            .checked_add(1)
+            .expect("impl header scope id overflow");
+        let id = scopes.next;
+        let cache = match scopes
+            .entries
+            .last()
+            .filter(|entry| entry.cache.same(items, sigs))
         {
-            return None;
-        }
-        Some(remembered.replace(Remembered {
-            items,
-            sigs,
-            matches: FxHashMap::default(),
-        }))
+            Some(entry) => Rc::clone(&entry.cache),
+            None => Rc::new(Remembered {
+                items,
+                sigs,
+                matches: RefCell::new(FxHashMap::default()),
+            }),
+        };
+        scopes.entries.push(ScopeEntry { id, cache });
+        id
     });
     ImplHeadersScope {
-        previous,
+        id,
         _inputs: PhantomData,
     }
 }
 
 impl Drop for ImplHeadersScope<'_> {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            REMEMBERED.with_borrow_mut(|remembered| *remembered = previous);
-        }
+        SCOPES.with_borrow_mut(|scopes| {
+            if let Some(index) = scopes.entries.iter().position(|entry| entry.id == self.id) {
+                scopes.entries.remove(index);
+            }
+        });
     }
 }
 
@@ -74,35 +103,33 @@ pub(crate) fn match_impl(
     sized: bool,
 ) -> Option<Vec<Ty>> {
     let key = (imp, goal, sized);
-    let known = REMEMBERED.with_borrow(|remembered| {
-        remembered
-            .as_ref()
-            .filter(|r| std::ptr::eq(r.items, items) && std::ptr::eq(r.sigs, sigs))
-            .map(|r| r.matches.get(&key).cloned())
+    let active = SCOPES.with_borrow(|scopes| {
+        scopes
+            .entries
+            .last()
+            .filter(|entry| entry.cache.same(items, sigs))
+            .map(|entry| (entry.id, Rc::clone(&entry.cache)))
     });
-    if let Some(Some(known)) = known {
-        return known.map(|args| args.into_vec());
+    if let Some((_, ref cache)) = active
+        && let Some(known) = cache.matches.borrow().get(&key)
+    {
+        return known.as_ref().map(|args| args.to_vec());
     }
     let computed = traits::match_impl_sized_uncached(items, sigs, imp, goal, sized);
-    if known.is_some()
+    if let Some((id, cache)) = active
         && sigs.impls.get(imp).is_none_or(|ty| !ty.has_aliases())
         && sigs
             .impl_traits
             .get(imp)
             .is_some_and(|t| !t.args.iter().any(|ty| ty.has_aliases()))
         && sigs.impl_projections.get(imp).is_none_or(|p| p.is_empty())
+        && SCOPES.with_borrow(|scopes| scopes.entries.last().is_some_and(|e| e.id == id))
     {
-        REMEMBERED.with_borrow_mut(|remembered| {
-            let Some(cache) = remembered.as_mut() else {
-                return;
-            };
-            if cache.matches.len() >= MAX_MATCHES {
-                cache.matches.clear();
-            }
-            cache
-                .matches
-                .insert(key, computed.as_deref().map(Box::from));
-        });
+        let mut matches = cache.matches.borrow_mut();
+        if matches.len() >= MAX_MATCHES {
+            matches.clear();
+        }
+        matches.insert(key, computed.as_deref().map(Box::from));
     }
     computed
 }
@@ -196,8 +223,17 @@ mod tests {
                 traits::match_impl_sized_uncached(&items, &sigs, imp, query, true)
             );
         }
-        REMEMBERED.with_borrow(|remembered| {
-            assert!(remembered.as_ref().unwrap().matches.is_empty());
+        SCOPES.with_borrow(|scopes| {
+            assert!(
+                scopes
+                    .entries
+                    .last()
+                    .unwrap()
+                    .cache
+                    .matches
+                    .borrow()
+                    .is_empty()
+            );
         });
     }
 
@@ -220,6 +256,23 @@ mod tests {
         }
         first.impls.insert(imp, Ty::CHAR);
         let _scope = remember_impl_headers(&items, &first);
+        assert!(match_impl(&items, &first, imp, query, true).is_none());
+    }
+
+    #[test]
+    fn non_lifo_drops_do_not_restore_expired_scope() {
+        let (items, mut first, imp) = context();
+        let mut second = first.clone();
+        second.impls.insert(imp, Ty::CHAR);
+        let query = goal(&first, imp, Ty::BOOL, Ty::BOOL, Ty::BOOL);
+        let outer = remember_impl_headers(&items, &first);
+        assert!(match_impl(&items, &first, imp, query, true).is_some());
+        let inner = remember_impl_headers(&items, &second);
+        assert!(match_impl(&items, &second, imp, query, true).is_none());
+        drop(outer);
+        first.impls.insert(imp, Ty::CHAR);
+        drop(inner);
+        // Dropping `inner` after `outer` must never restore `first`'s stale cache.
         assert!(match_impl(&items, &first, imp, query, true).is_none());
     }
 }

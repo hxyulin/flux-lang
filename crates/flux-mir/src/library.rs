@@ -31,6 +31,31 @@ pub(crate) struct LibraryMir {
     /// their opaque types, for building; it holds a function's inference
     /// only while it is built.
     typed: Mutex<TypedFile>,
+    /// Frozen copy of the libraries' signatures and constants (with no
+    /// function bodies) used for lock-free MIR checking and validation.
+    readonly: TypedFile,
+}
+
+/// Removes a temporarily inserted library body from `TypedFile` even on panic.
+struct BorrowedBody<'a> {
+    typed: std::sync::MutexGuard<'a, TypedFile>,
+    function: FunctionId,
+}
+
+impl Drop for BorrowedBody<'_> {
+    fn drop(&mut self) {
+        self.typed.bodies.remove(self.function);
+    }
+}
+
+fn strip_built(built: &mut Built) {
+    built.body.strip_borrowck_metadata();
+    for closure in &mut built.closures {
+        closure.body.strip_borrowck_metadata();
+        for (_, shim) in &mut closure.shims {
+            shim.strip_borrowck_metadata();
+        }
+    }
 }
 
 impl LibraryMir {
@@ -79,8 +104,16 @@ impl LibraryMir {
             let mut built = Built::konst(hir, &typed, id, strategy, None);
             built.check(hir, &typed, hir.items.consts[id].loc.file, true);
             built.validate(hir, &typed, ClosureOwner::Const(id));
+            strip_built(&mut built);
             consts.insert(id, built);
         }
+        let readonly = TypedFile {
+            warnings: Vec::new(),
+            sigs: typed.sigs.clone(),
+            bodies: ArenaMap::new(),
+            consts: typed.consts.clone(),
+            diagnostics: Vec::new(),
+        };
         let functions = (0..hir.items.functions.len())
             .map(|_| OnceLock::new())
             .collect();
@@ -89,6 +122,7 @@ impl LibraryMir {
             consts,
             functions,
             typed: Mutex::new(typed),
+            readonly,
         }
     }
 
@@ -107,20 +141,28 @@ impl LibraryMir {
             return Some(built);
         }
         let result = LibraryTypes::get().body(function)?;
-        // Every slot is filled with the lock held, so this waits for
-        // whoever is building it.
-        let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
         Some(slot.get_or_init(|| {
             let hir = Core::get().hir();
-            typed.bodies.insert(function, result.clone());
-            for (i, &ty) in result.opaques.iter().enumerate() {
-                typed.sigs.hidden.insert((function, i as u32), ty);
-            }
+            let mut built = {
+                let mut guard = BorrowedBody {
+                    typed: self.typed.lock().unwrap_or_else(PoisonError::into_inner),
+                    function,
+                };
+                guard.typed.bodies.insert(function, result.clone());
+                for (i, &ty) in result.opaques.iter().enumerate() {
+                    debug_assert_eq!(
+                        self.readonly.sigs.hidden.get(&(function, i as u32)),
+                        Some(&ty),
+                        "library opaque hidden type missing from readonly signatures"
+                    );
+                    guard.typed.sigs.hidden.insert((function, i as u32), ty);
+                }
+                Built::function(hir, &guard.typed, function, self.strategy, None)
+            };
             let data = &hir.items.functions[function];
-            let mut built = Built::function(hir, &typed, function, self.strategy, None);
-            built.check(hir, &typed, data.loc.file, data.is_const);
-            built.validate(hir, &typed, ClosureOwner::Function(function));
-            typed.bodies.remove(function);
+            built.check(hir, &self.readonly, data.loc.file, data.is_const);
+            built.validate(hir, &self.readonly, ClosureOwner::Function(function));
+            strip_built(&mut built);
             built
         }))
     }

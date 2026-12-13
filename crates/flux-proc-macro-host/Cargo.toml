@@ -1,0 +1,23 @@
+[package]
+name = "flux-proc-macro-host"
+description = "Procedural macro host execution, wire protocol, and archive export resolution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+flux-hir.workspace = true
+flux-intern.workspace = true
+flux-metadata.workspace = true
+flux-proc-macro.workspace = true
+flux-syntax.workspace = true
+
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+rustix = { version = "1", features = ["event", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

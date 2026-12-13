@@ -148,7 +148,11 @@ fn check_lexemes(tokens: &[Tok]) -> Result<(), Error> {
     for token in tokens {
         let text = token.text.as_str();
         let lexed = flux_syntax::LexedStr::with_edition(text, token.edition);
-        if !is_rule_token(token) || lexed.len() != 1 || !lexed.errors().is_empty() {
+        if !is_rule_token(token)
+            || lexed.len() != 1
+            || !lexed.errors().is_empty()
+            || lexed.kind(0) != token.kind
+        {
             return Err(Error("invalid exported macro tokens"));
         }
     }
@@ -671,6 +675,9 @@ mod tests {
             (SyntaxKind::IDENT, "a /* b"),
             (SyntaxKind::STRING, "\"a"),
             (SyntaxKind::PLUS, "-"),
+            (SyntaxKind::IDENT, "123"),
+            (SyntaxKind::TRUE_KW, "foo"),
+            (SyntaxKind::STRING, "x"),
         ] {
             assert!(check_lexemes(&[token(kind, text)]).is_err(), "{text}");
         }

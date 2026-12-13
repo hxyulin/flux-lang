@@ -347,17 +347,16 @@ fn compile_object_inner(
             ),
         ));
     }
-    let optimized_darwin = tier == OptimizationTier::Full
-        && target == Target::Aarch64AppleDarwin
-        && panic_strategy == flux_mir::PanicStrategy::Abort;
+    let full_abort =
+        tier == OptimizationTier::Full && panic_strategy == flux_mir::PanicStrategy::Abort;
     let dispatches = measured(timings.as_deref_mut().map(|t| &mut t.optimize), || {
-        let dispatches = if optimized_darwin && call_hints.is_some() {
+        let dispatches = if full_abort && call_hints.is_some() {
             wide_dispatch::keep_large_dispatch_arms_out_of_line(module)
         } else {
             Default::default()
         };
-        profile::optimize(module, tier, target, optimized_darwin)?;
-        if optimized_darwin {
+        profile::optimize(module, tier, target, full_abort)?;
+        if full_abort {
             profile::share_terminal_returns(module)?;
             if let Some(hints) = call_hints {
                 slice_last::fuse(module, hints);
@@ -416,7 +415,7 @@ fn compile_object_inner(
     let mut asm_labels = aarch64_asm::NumericLabels::default();
     let start = timed.then(std::time::Instant::now);
     let mut emission = keel_codegen::EmissionOptions::default();
-    if optimized_darwin {
+    if full_abort && target == Target::Aarch64AppleDarwin {
         emission.goal = keel_codegen::CodegenGoal::Size;
     }
     if panic_strategy == flux_mir::PanicStrategy::Unwind {
@@ -476,8 +475,9 @@ fn compile_object_inner(
         });
     }
     let jobs = workers::limit().get();
-    let parallel =
-        jobs > 1 && target == Target::Aarch64AppleDarwin && module.functions.len() >= 1024;
+    let parallel = jobs > 1
+        && matches!(target, Target::Aarch64AppleDarwin | Target::X86_64LinuxGnu)
+        && module.functions.len() >= 1024;
     let result = if parallel {
         // Keep one slot for the coordinator, which assembles chunks in order.
         let workers = std::num::NonZeroUsize::new(jobs - 1).unwrap();

@@ -11,35 +11,127 @@ use crate::{ClosureId, ClosureOwner, Ty, TyKind};
 /// Exact identities supplied by an artifact compilation graph.
 pub type CrateHashes = Vec<(CrateId, [u8; 32])>;
 
+#[derive(Debug, Default)]
+struct CachedKeys {
+    crates: FxHashMap<CrateId, Box<[u8]>>,
+    ordinals: [Vec<u32>; 4],
+    seen: [FxHashMap<(CrateId, String), u32>; 4],
+    keys: FxHashMap<(u8, u32), Box<[u8]>>,
+}
+
+impl CachedKeys {
+    fn clear(&mut self) {
+        self.crates.clear();
+        for o in &mut self.ordinals {
+            o.clear();
+        }
+        for s in &mut self.seen {
+            s.clear();
+        }
+        self.keys.clear();
+    }
+
+    fn key(
+        &mut self,
+        items: &ItemTree,
+        hashes: &[(CrateId, [u8; 32])],
+        kind: IdKind,
+        raw: u32,
+    ) -> Result<&[u8], &'static str> {
+        let slot = DefinitionKeys::slot(kind)?;
+        if !self.keys.contains_key(&(slot, raw)) {
+            let krate = definition_crate(items, kind, raw)?;
+            let ordinal = self.ordinal(items, kind, slot, raw)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.crates.entry(krate) {
+                let prefix = crate_identity(items, hashes, krate)?;
+                entry.insert(prefix.into());
+            }
+            let prefix = &self.crates[&krate];
+            let key = definition_key_after(items, prefix, kind, raw, ordinal as usize)?;
+            self.keys.insert((slot, raw), key.into());
+        }
+        Ok(&self.keys[&(slot, raw)])
+    }
+
+    fn ordinal(
+        &mut self,
+        items: &ItemTree,
+        kind: IdKind,
+        slot: u8,
+        raw: u32,
+    ) -> Result<u32, &'static str> {
+        let idx = usize::from(slot);
+        let target = raw as usize;
+        let len = match kind {
+            IdKind::Struct => items.structs.len(),
+            IdKind::Trait => items.traits.len(),
+            IdKind::Function => items.functions.len(),
+            IdKind::Const => items.consts.len(),
+            _ => return Err("unsupported type definition kind"),
+        };
+        if target >= len {
+            return Err("invalid type definition");
+        }
+        let ordinals = &mut self.ordinals[idx];
+        if target >= ordinals.len() {
+            let start = ordinals.len();
+            ordinals.resize(len, 0);
+            let seen = &mut self.seen[idx];
+            for (r, slot) in ordinals.iter_mut().enumerate().take(len).skip(start) {
+                let r_u32 = r as u32;
+                let krate = definition_crate(items, kind, r_u32)?;
+                let path = definition_path(items, kind, r_u32)?;
+                let count = seen.entry((krate, path)).or_default();
+                *slot = *count;
+                *count += 1;
+            }
+        }
+        Ok(ordinals[target])
+    }
+}
+
+#[derive(Debug, Default)]
+struct TypeIdCache {
+    by_ty: FxHashMap<Ty, u128>,
+    by_id: FxHashMap<u128, Ty>,
+    keys: CachedKeys,
+}
+
 /// Shared identity cache and the exact crate hashes of a compilation graph.
 #[derive(Debug, Clone, Default)]
-pub struct TypeIds(
-    pub Arc<Mutex<FxHashMap<Ty, u128>>>,
-    pub Arc<Mutex<CrateHashes>>,
-);
+pub struct TypeIds {
+    cache: Arc<Mutex<TypeIdCache>>,
+    hashes: Arc<Mutex<CrateHashes>>,
+}
 
 impl TypeIds {
     /// Creates an independent identity cache for another compilation graph.
     pub fn fork(&self) -> Self {
-        Self(
-            Arc::new(Mutex::new(FxHashMap::default())),
-            Arc::new(Mutex::new(
-                self.1.lock().expect("type identity lock poisoned").clone(),
+        Self {
+            cache: Arc::new(Mutex::new(TypeIdCache::default())),
+            hashes: Arc::new(Mutex::new(
+                self.hashes
+                    .lock()
+                    .expect("type identity lock poisoned")
+                    .clone(),
             )),
-        )
+        }
     }
 
     /// Installs crate identities before constant evaluation or code generation.
     pub fn set_crate_hashes(&self, hashes: &[(CrateId, [u8; 32])]) {
-        *self.1.lock().expect("type identity lock poisoned") = hashes.to_vec();
-        self.0.lock().expect("type identity lock poisoned").clear();
+        *self.hashes.lock().expect("type identity lock poisoned") = hashes.to_vec();
+        let mut cache = self.cache.lock().expect("type identity lock poisoned");
+        cache.by_ty.clear();
+        cache.by_id.clear();
+        cache.keys.clear();
     }
 
     /// Native closure names can use ordinals. A runtime TypeId can still
     /// observe the original expression number, even inside a generic type.
     pub fn observes_closure(&self, owner: ClosureOwner) -> bool {
-        let types = self.0.lock().expect("type identity lock poisoned");
-        types.keys().any(|&ty| {
+        let cache = self.cache.lock().expect("type identity lock poisoned");
+        cache.by_ty.keys().any(|&ty| {
             identity_postorder(ty).map_or(true, |parts| {
                 parts
                     .iter()
@@ -51,24 +143,28 @@ impl TypeIds {
     /// Assigns a deterministic ID to an already normalized type.
     /// A fingerprint collision is an internal error rather than an alias.
     pub fn of(&self, items: &ItemTree, canonical_ty: Ty) -> Result<u128, &'static str> {
-        if let Some(&id) = self
-            .0
-            .lock()
-            .expect("type identity lock poisoned")
-            .get(&canonical_ty)
-        {
+        let hashes = self.hashes.lock().expect("type identity lock poisoned");
+        let mut cache = self.cache.lock().expect("type identity lock poisoned");
+        if let Some(&id) = cache.by_ty.get(&canonical_ty) {
             return Ok(id);
         }
-        let hashes = self.1.lock().expect("type identity lock poisoned");
-        let fingerprint = stable_id(items, &hashes, canonical_ty)?;
-        let mut ids = self.0.lock().expect("type identity lock poisoned");
-        if ids
-            .iter()
-            .any(|(&key, &id)| id == fingerprint && key != canonical_ty)
+        let key = stable_key_with(canonical_ty, |kind, raw| {
+            cache
+                .keys
+                .key(items, &hashes, kind, raw)
+                .map(<[u8]>::to_vec)
+        })?;
+        let digest = flux_hir::flib::digest(&key);
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        let fingerprint = u128::from_le_bytes(bytes);
+        if let Some(&existing) = cache.by_id.get(&fingerprint)
+            && existing != canonical_ty
         {
             return Err("type identity fingerprint collision");
         }
-        ids.insert(canonical_ty, fingerprint);
+        cache.by_ty.insert(canonical_ty, fingerprint);
+        cache.by_id.insert(fingerprint, canonical_ty);
         Ok(fingerprint)
     }
 }
@@ -501,7 +597,9 @@ fn encode_key(
     closures: Option<&FxHashMap<ClosureId, u32>>,
 ) -> Result<Vec<u8>, &'static str> {
     let mut refs = std::collections::BTreeSet::new();
-    for ty in identity_postorder(canonical_ty)? {
+    let postorder = identity_postorder(canonical_ty)?;
+    let mut needs_auto_reorder = false;
+    for &ty in &postorder {
         if let Some(regions) = ty.fn_sig().and_then(|sig| sig.regions) {
             for projection in regions.projections {
                 refs.insert((IdKind::Trait, projection.alias.trait_.into_raw()));
@@ -513,8 +611,14 @@ fn encode_key(
             }
             TyKind::Dynamic(d) => {
                 refs.insert((IdKind::Trait, d.trait_.into_raw()));
+                if d.auto_traits.len() > 1 {
+                    needs_auto_reorder = true;
+                }
                 for auto in d.auto_traits {
                     refs.insert((IdKind::Trait, auto.trait_.into_raw()));
+                }
+                for &assoc_trait in d.assoc_traits {
+                    refs.insert((IdKind::Trait, assoc_trait.into_raw()));
                 }
             }
             TyKind::FnDef(f) => {
@@ -558,7 +662,9 @@ fn encode_key(
         }
         let original = ty;
         let ty = ty.map_children(|child| ordered(child, ids, memo));
-        if let TyKind::Dynamic(mut d) = ty.kind() {
+        if let TyKind::Dynamic(mut d) = ty.kind()
+            && d.auto_traits.len() > 1
+        {
             let mut autos = d.auto_traits.to_vec();
             autos.sort_unstable_by_key(|tr| {
                 ids.get(IdKind::Trait, tr.trait_.into_raw())
@@ -573,11 +679,20 @@ fn encode_key(
         ty
     }
     let mut e = Encoder::with_ids(ids);
-    let ordered = ordered(canonical_ty, &e.ids, &mut FxHashMap::default());
+    let ordered_postorder = if needs_auto_reorder {
+        let reordered = ordered(canonical_ty, &e.ids, &mut FxHashMap::default());
+        if reordered == canonical_ty {
+            postorder
+        } else {
+            identity_postorder(reordered)?
+        }
+    } else {
+        postorder
+    };
     // Encode definitions before their parents. Nested metadata wrappers then
     // contain only completed type references, so the wire nesting budget does
     // not impose a stricter limit than the semantic type-depth budget.
-    for ty in identity_postorder(ordered)? {
+    for ty in ordered_postorder {
         let ordinal = match ty.kind() {
             TyKind::Closure(id, _) => closures.and_then(|map| map.get(&id)).copied(),
             _ => None,
@@ -970,10 +1085,11 @@ mod tests {
         let items = ItemTree::default();
         let ids = TypeIds::default();
         let fingerprint = stable_id(&items, &[], Ty::BOOL).unwrap();
-        ids.0
-            .lock()
-            .unwrap()
-            .insert(Ty::int(IntTy::U8), fingerprint);
+        {
+            let mut cache = ids.cache.lock().unwrap();
+            cache.by_ty.insert(Ty::int(IntTy::U8), fingerprint);
+            cache.by_id.insert(fingerprint, Ty::int(IntTy::U8));
+        }
         assert_eq!(
             ids.of(&items, Ty::BOOL),
             Err("type identity fingerprint collision")
@@ -1124,14 +1240,17 @@ mod isolation_tests {
         let same_graph = source.clone();
         fork.set_crate_hashes(&[(CrateId(0), [2; 32])]);
         assert_eq!(
-            source.1.lock().unwrap().as_slice(),
+            source.hashes.lock().unwrap().as_slice(),
             &[(CrateId(0), [1; 32])]
         );
         same_graph.set_crate_hashes(&[(CrateId(0), [3; 32])]);
         assert_eq!(
-            source.1.lock().unwrap().as_slice(),
+            source.hashes.lock().unwrap().as_slice(),
             &[(CrateId(0), [3; 32])]
         );
-        assert_eq!(fork.1.lock().unwrap().as_slice(), &[(CrateId(0), [2; 32])]);
+        assert_eq!(
+            fork.hashes.lock().unwrap().as_slice(),
+            &[(CrateId(0), [2; 32])]
+        );
     }
 }

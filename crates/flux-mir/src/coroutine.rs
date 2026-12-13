@@ -37,8 +37,8 @@ fn assign(place: Place, value: Rvalue) -> Statement {
 fn number(value: u64) -> Operand {
     Operand::Const(Constant::int(value as i128, IntTy::Usize))
 }
-fn frame_place(pointer: Local, old: Local) -> Place {
-    Place::from(pointer).deref().field((old.index() as u32) + 1)
+fn frame_field_place(pointer: Local, field: u32) -> Place {
+    Place::from(pointer).deref().field(field)
 }
 fn state(pointer: Local) -> Place {
     Place::from(pointer).deref().field(0)
@@ -50,6 +50,10 @@ fn go(target: BasicBlock) -> TerminatorKind {
 struct Source {
     body: Body,
     frame: Ty,
+    /// For each source local, its field index in `frame` if it must live across
+    /// suspension points (or is borrowed / a parameter / return slot); `None`
+    /// keeps the local on the stack.
+    frame_fields: Vec<Option<u32>>,
     awaits: Vec<(BasicBlock, BasicBlock)>,
     panic_strategy: crate::PanicStrategy,
 }
@@ -61,9 +65,7 @@ fn source(hir: &Hir, sigs: &Signatures, mir: &FileMir, capture: Ty) -> Source {
         .closure_body(id, ClosureKind::FnOnce)
         .expect("coroutine capture has a body");
     let body = crate::mono::subst_body(hir, sigs, template, ClosureArgs::split(args).parent);
-    let mut fields = vec![Ty::int(IntTy::Usize)];
-    fields.extend(body.locals.values().map(|local| local.ty));
-    let awaits = body
+    let awaits: Vec<(BasicBlock, BasicBlock)> = body
         .blocks
         .iter()
         .filter_map(|(id, data)| {
@@ -90,10 +92,50 @@ fn source(hir: &Hir, sigs: &Signatures, mir: &FileMir, capture: Ty) -> Source {
             Some((id, targets[0].1))
         })
         .collect();
+    let mut in_frame = vec![false; body.locals.len()];
+    if !in_frame.is_empty() {
+        let end = body.param_count.min(in_frame.len() - 1);
+        in_frame[..=end].fill(true);
+    }
+    if !awaits.is_empty() {
+        for data in body.blocks.values() {
+            for statement in &data.statements {
+                if let StatementKind::Assign(_, Rvalue::Ref { place, .. }) = &statement.kind {
+                    in_frame[place.local.index()] = true;
+                }
+            }
+        }
+        let all_tracked = vec![true; body.locals.len()];
+        let live_out = crate::borrowck::liveness_where(&body, &all_tracked, true, None);
+        for &(await_block, _) in &awaits {
+            for &local in &live_out[await_block.index()] {
+                in_frame[local as usize] = true;
+            }
+            if let TerminatorKind::Call { args, .. } = &body.blocks[await_block].terminator.kind {
+                for op in args {
+                    if let Operand::Copy(place) | Operand::Move(place) = op {
+                        in_frame[place.local.index()] = true;
+                        for index in place.index_locals() {
+                            in_frame[index.index()] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut fields = vec![Ty::int(IntTy::Usize)];
+    let mut frame_fields = vec![None; body.locals.len()];
+    for (index, decl) in body.locals.values().enumerate() {
+        if in_frame[index] {
+            frame_fields[index] = Some(fields.len() as u32);
+            fields.push(decl.ty);
+        }
+    }
     Source {
         panic_strategy: mir.panic_strategy,
         body,
         frame: Ty::tuple(&fields),
+        frame_fields,
         awaits,
     }
 }
@@ -176,11 +218,17 @@ fn construct(
         ),
         assign(state(pointer), Rvalue::Use(number(0))),
         assign(
-            frame_place(pointer, Local::from_raw(1)),
+            frame_field_place(
+                pointer,
+                source.frame_fields[1].expect("capture param lives in frame"),
+            ),
             Rvalue::Use(Operand::Move(capture.into())),
         ),
         assign(
-            frame_place(pointer, Local::from_raw(2)),
+            frame_field_place(
+                pointer,
+                source.frame_fields[2].expect("unit arg lives in frame"),
+            ),
             Rvalue::Use(Operand::Const(Constant::Unit)),
         ),
         assign(
@@ -212,31 +260,37 @@ fn construct(
     body
 }
 
-/// Rebase every place into the stable allocation. Index projections still
-/// name MIR locals, so snapshot their frame fields immediately before use.
-struct Rebase {
+/// Rebase suspension-crossing places into the stable allocation while keeping
+/// non-crossing locals on the stack. Index projections still name MIR locals,
+/// so snapshot frame-backed index fields immediately before use.
+struct Rebase<'a> {
     pointer: Local,
+    frame_fields: &'a [Option<u32>],
     indices: Vec<Local>,
 }
-impl Rebase {
+impl Rebase<'_> {
     fn place(&self, place: &mut Place, statements: &mut Vec<Statement>) {
-        let mut projection = vec![
-            ProjectionElem::Deref,
-            ProjectionElem::Field((place.local.index() as u32) + 1),
-        ];
+        let mut projection = if let Some(field) = self.frame_fields[place.local.index()] {
+            place.local = self.pointer;
+            vec![ProjectionElem::Deref, ProjectionElem::Field(field)]
+        } else {
+            place.local = self.indices[place.local.index()];
+            Vec::with_capacity(place.projection.len())
+        };
         for &element in place.projection.iter() {
             projection.push(if let ProjectionElem::Index(index) = element {
                 let scratch = self.indices[index.index()];
-                statements.push(assign(
-                    scratch.into(),
-                    Rvalue::Use(Operand::Copy(frame_place(self.pointer, index))),
-                ));
+                if let Some(field) = self.frame_fields[index.index()] {
+                    statements.push(assign(
+                        scratch.into(),
+                        Rvalue::Use(Operand::Copy(frame_field_place(self.pointer, field))),
+                    ));
+                }
                 ProjectionElem::Index(scratch)
             } else {
                 element
             });
         }
-        place.local = self.pointer;
         place.projection = projection.into_iter().collect();
     }
     fn operand(&self, operand: &mut Operand, statements: &mut Vec<Statement>) {
@@ -368,7 +422,11 @@ fn resume(
         .values()
         .map(|decl| local(&mut body, decl.ty, LocalKind::Temp))
         .collect();
-    let rebase = Rebase { pointer, indices };
+    let rebase = Rebase {
+        pointer,
+        frame_fields: &source.frame_fields,
+        indices,
+    };
     let pointer_ty = body.locals[pointer].ty;
     block(
         &mut body,
@@ -454,7 +512,10 @@ fn resume(
             &mut body,
             vec![],
             TerminatorKind::Drop {
-                place: frame_place(pointer, Local::from_raw(1)),
+                place: frame_field_place(
+                    pointer,
+                    source.frame_fields[1].expect("capture param lives in frame"),
+                ),
                 target: free,
             },
         );
@@ -485,7 +546,13 @@ fn resume(
                     data.terminator.unwind = UnwindAction::Unreachable;
                 }
                 TerminatorKind::UnwindTerminate => {} // Abort paths do not return to their owner.
-                _ => {}
+                _ => {
+                    if let Some(free_unwind) = free_unwind
+                        && data.terminator.unwind == UnwindAction::Continue
+                    {
+                        data.terminator.unwind = UnwindAction::Cleanup(free_unwind);
+                    }
+                }
             }
         }
         body.blocks[Body::entry()].terminator.kind = TerminatorKind::SwitchInt {
@@ -514,7 +581,10 @@ fn resume(
                         Body::RETURN.into(),
                         Rvalue::Aggregate(
                             AggregateKind::Variant(poll.strukt, 0),
-                            vec![Operand::Move(frame_place(pointer, Body::RETURN))],
+                            vec![Operand::Move(frame_field_place(
+                                pointer,
+                                source.frame_fields[0].expect("return slot lives in frame"),
+                            ))],
                         ),
                     ),
                 ]);
@@ -637,8 +707,20 @@ fn resume(
                     body.blocks[current].terminator.unwind = UnwindAction::Cleanup(poison);
                 }
             }
-            let completed = invalid_poll(hir, &mut body, "`async fn` resumed after completion");
-            let poisoned = invalid_poll(hir, &mut body, "`async fn` resumed after panicking");
+        }
+        if hir.items.panic_fn.is_some() {
+            let completed = invalid_poll(
+                hir,
+                &mut body,
+                "`async fn` resumed after completion",
+                unwinding,
+            );
+            let poisoned = invalid_poll(
+                hir,
+                &mut body,
+                "`async fn` resumed after panicking",
+                unwinding,
+            );
             dispatch.push((u128::from(COMPLETE), completed));
             dispatch.push((u128::from(POISONED), poisoned));
         }
@@ -650,32 +732,15 @@ fn resume(
             variants: None,
         };
     }
-    // Drop dispatch enters only cancellation blocks. Clear unreachable code so
+    // Drop dispatch enters only cancellation blocks. Compact unreachable code so
     // collection cannot instantiate awaits from the original forward body.
-    if unwinding {
-        body.discard_unreachable();
-    } else {
-        let mut seen = vec![false; body.blocks.len()];
-        let mut work = vec![Body::entry()];
-        while let Some(block) = work.pop() {
-            if std::mem::replace(&mut seen[block.index()], true) {
-                continue;
-            }
-            work.extend(body.blocks[block].terminator.successors());
-        }
-        for (index, data) in body.blocks.values_mut().enumerate() {
-            if !seen[index] {
-                data.statements.clear();
-                data.terminator.kind = TerminatorKind::Unreachable;
-            }
-        }
-    }
+    crate::switches::compact_cfg(&mut body);
     body
 }
 
 /// An inactive frame cannot be polled again. Its panic must not re-enter old
 /// cleanup or change the completion state, even if the caller catches it.
-fn invalid_poll(hir: &Hir, body: &mut Body, message: &str) -> BasicBlock {
+fn invalid_poll(hir: &Hir, body: &mut Body, message: &str, unwinding: bool) -> BasicBlock {
     let index = body.promoted.len() as u32;
     body.promoted.push(crate::eval::Value::Aggregate(
         message
@@ -704,7 +769,11 @@ fn invalid_poll(hir: &Hir, body: &mut Body, message: &str) -> BasicBlock {
             target: None,
         },
     );
-    body.blocks[target].terminator.unwind = UnwindAction::Continue;
+    body.blocks[target].terminator.unwind = if unwinding {
+        UnwindAction::Continue
+    } else {
+        UnwindAction::Unreachable
+    };
     target
 }
 
@@ -802,8 +871,16 @@ pub(crate) fn check_recursive_layouts(
                 TyKind::Adt(adt, args)
                     if !flux_solve::is_lang_struct(&hir.items, adt.strukt, "owned_box") =>
                 {
-                    for &field in flux_solve::field_types(sigs, adt.strukt, args) {
-                        push(field);
+                    if let Some(variants) = flux_solve::variants(sigs, ty) {
+                        for fields in variants {
+                            for &field in fields {
+                                push(field);
+                            }
+                        }
+                    } else {
+                        for &field in flux_solve::field_types(sigs, adt.strukt, args) {
+                            push(field);
+                        }
                     }
                 }
                 TyKind::Closure(_, args) => {

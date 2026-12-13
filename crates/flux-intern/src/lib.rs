@@ -65,12 +65,19 @@ impl Symbol {
         let hash = rustc_hash::FxBuildHasher.hash_one(s);
         CACHE.with(|cache| {
             let slot = &cache[hash as usize % CACHE_SLOTS];
-            let (cached_hash, symbol) = slot.get();
-            if cached_hash == hash && symbol != EMPTY && INTERNER.strings.get(symbol.0) == s {
-                return symbol;
+            let entry = slot.get();
+            if entry.hash == hash
+                && let Some(text) = entry.text
+                && text == s
+            {
+                return entry.symbol;
             }
-            let symbol = INTERNER.intern(s, hash);
-            slot.set((hash, symbol));
+            let (symbol, text) = INTERNER.intern(s, hash);
+            slot.set(CacheEntry {
+                hash,
+                text: Some(text),
+                symbol,
+            });
             symbol
         })
     }
@@ -132,15 +139,31 @@ pub fn stats() -> Stats {
 
 const SHARDS: usize = 128;
 
-/// Entries in each thread's cache: 4096 × 16 bytes = 64 KiB per thread.
-const CACHE_SLOTS: usize = 4096;
-/// Marks an empty cache slot; never a real symbol (see `Interner::intern`).
-const EMPTY: Symbol = Symbol(u32::MAX);
+/// Entries in each thread's cache: 2048 × 32 bytes = 64 KiB per thread.
+const CACHE_SLOTS: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    hash: u64,
+    // `None` is represented as null (all zeros), so the empty table resides in
+    // `.tbss` rather than `.tdata`, and cache hits compare locally without
+    // touching global atomics.
+    text: Option<&'static str>,
+    symbol: Symbol,
+}
+
+impl CacheEntry {
+    const EMPTY: Self = Self {
+        hash: 0,
+        text: None,
+        symbol: Symbol(0),
+    };
+}
 
 thread_local! {
-    /// A direct-mapped cache of recently interned strings: `(hash, symbol)`.
-    static CACHE: [Cell<(u64, Symbol)>; CACHE_SLOTS] =
-        const { [const { Cell::new((0, EMPTY)) }; CACHE_SLOTS] };
+    /// A direct-mapped cache of recently interned strings.
+    static CACHE: [Cell<CacheEntry>; CACHE_SLOTS] =
+        const { [const { Cell::new(CacheEntry::EMPTY) }; CACHE_SLOTS] };
 }
 
 static INTERNER: LazyLock<Interner> = LazyLock::new(|| {
@@ -150,7 +173,7 @@ static INTERNER: LazyLock<Interner> = LazyLock::new(|| {
         next: AtomicU32::new(0),
     };
     for (index, s) in predefined::STRINGS.iter().enumerate() {
-        let symbol = interner.intern(s, rustc_hash::FxBuildHasher.hash_one(s));
+        let (symbol, _) = interner.intern(s, rustc_hash::FxBuildHasher.hash_one(s));
         assert_eq!(
             symbol.0 as usize, index,
             "predefined symbol {s:?} is listed twice"
@@ -181,25 +204,42 @@ struct Shard {
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
+fn alloc_symbol_index(next: &AtomicU32) -> u32 {
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < u32::MAX).then_some(n + 1)
+    })
+    .expect("more than u32::MAX symbols interned")
+}
+
 impl Interner {
-    /// Interns `s`, whose hash is `hash`.
-    fn intern(&self, s: &str, hash: u64) -> Symbol {
+    /// Interns `s`, whose hash is `hash`, returning its symbol and interned slice.
+    fn intern(&self, s: &str, hash: u64) -> (Symbol, &'static str) {
         // hashbrown uses the low bits of the hash for the bucket and the top
         // seven for its tag, so take the shard from the middle.
         let shard = &self.shards[(hash >> 40) as usize % SHARDS].0;
         let strings = &self.strings;
-        let eq = |&(h, symbol): &(u64, Symbol)| h == hash && strings.get(symbol.0) == s;
+        let mut found_text = None;
+        let mut eq = |&(h, symbol): &(u64, Symbol)| {
+            if h == hash {
+                let text = strings.get(symbol.0);
+                if text == s {
+                    found_text = Some(text);
+                    return true;
+                }
+            }
+            false
+        };
         // Most calls find the string, so look under a shared lock first.
         {
             let table = shard.table.read().unwrap_or_else(PoisonError::into_inner);
-            if let Some(&(_, symbol)) = table.find(hash, eq) {
-                return symbol;
+            if let Some(&(_, symbol)) = table.find(hash, &mut eq) {
+                return (symbol, found_text.expect("matched entry recorded text"));
             }
         }
         let mut table = shard.table.write().unwrap_or_else(PoisonError::into_inner);
         // Another thread may have interned it between the two locks.
-        if let Some(&(_, symbol)) = table.find(hash, eq) {
-            return symbol;
+        if let Some(&(_, symbol)) = table.find(hash, &mut eq) {
+            return (symbol, found_text.expect("matched entry recorded text"));
         }
 
         let arena = shard.arena.lock().unwrap_or_else(PoisonError::into_inner);
@@ -212,13 +252,13 @@ impl Interner {
         let slot: &&'static str = arena.alloc(stored);
         // SAFETY: As above, for the arena slot holding the string.
         let slot: &'static &'static str = unsafe { &*ptr::from_ref(slot) };
+        drop(arena);
 
-        let index = self.next.fetch_add(1, Ordering::Relaxed);
-        assert!(index < u32::MAX, "more than u32::MAX symbols interned");
+        let index = alloc_symbol_index(&self.next);
         self.strings.publish(index, slot);
         let symbol = Symbol(index);
         table.insert_unique(hash, (hash, symbol), |&(h, _)| h);
-        symbol
+        (symbol, stored)
     }
 }
 
@@ -373,5 +413,32 @@ mod tests {
         }
         let distinct: std::collections::HashSet<_> = seen.values().collect();
         assert_eq!(distinct.len(), seen.len(), "two strings share a symbol");
+    }
+
+    #[test]
+    fn symbol_counter_stops_before_u32_max_without_wrapping() {
+        let next = AtomicU32::new(u32::MAX - 1);
+        assert_eq!(alloc_symbol_index(&next), u32::MAX - 1);
+        assert_eq!(next.load(Ordering::Relaxed), u32::MAX);
+        let overflow = std::panic::catch_unwind(|| alloc_symbol_index(&next));
+        assert!(overflow.is_err());
+        // Counter must remain saturated at u32::MAX and never wrap to 0.
+        assert_eq!(next.load(Ordering::Relaxed), u32::MAX);
+    }
+
+    #[test]
+    fn tls_cache_empty_entry_is_all_zeros_and_sized_for_64kib() {
+        assert_eq!(
+            std::mem::size_of::<[Cell<CacheEntry>; CACHE_SLOTS]>(),
+            64 * 1024
+        );
+        assert_eq!(CacheEntry::EMPTY.hash, 0);
+        assert!(CacheEntry::EMPTY.text.is_none());
+        assert_eq!(CacheEntry::EMPTY.symbol.as_u32(), 0);
+        // Repeated interning hits the TLS cache and returns the same symbol.
+        let sym1 = Symbol::intern("flux_tls_cache_hit_test");
+        let sym2 = Symbol::intern("flux_tls_cache_hit_test");
+        assert_eq!(sym1, sym2);
+        assert_eq!(sym1.as_str(), "flux_tls_cache_hit_test");
     }
 }

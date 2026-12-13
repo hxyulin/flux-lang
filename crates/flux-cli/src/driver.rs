@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::{build, cargo, flib_build};
+use crate::{BuildOptions, CrateType, build, cargo, flib_build};
 
 use clap::{Parser, Subcommand};
-use flux_hir::{Diagnostic, Hir, SourceDb};
-use flux_syntax::{LexedStr, PanicStrategy, TextRange};
+use flux_hir::{Hir, SourceDb};
+use flux_metadata::diagnostics::{report, report_all, report_warnings};
+use flux_syntax::{LexedStr, PanicStrategy};
 
 #[derive(Parser)]
 #[command(name = "fluxc", version, about = "The flux compiler")]
@@ -124,12 +125,6 @@ enum PrintKind {
     Cfg,
 }
 
-#[derive(clap::ValueEnum, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CrateType {
-    Bin,
-    Lib,
-}
-
 #[derive(clap::Args, Clone)]
 struct CodegenArgs {
     /// Codegen options: debug-assertions[=yes|no] and panic=abort|unwind.
@@ -179,92 +174,6 @@ impl BuildArgs {
         };
         self.codegen.apply(&mut options);
         options
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BuildOptions {
-    pub(crate) optimize: bool,
-    pub(crate) fast_build: bool,
-    pub(crate) optimize_build_script: bool,
-    pub(crate) timings: bool,
-    pub(crate) debug_assertions: Option<bool>,
-    pub(crate) panic_strategy: PanicStrategy,
-    /// The profile's `codegen-units`, which bounds how many backend units a
-    /// crate splits into. `None` keeps flux's default.
-    pub(crate) codegen_units: Option<std::num::NonZeroUsize>,
-    /// Write executables as JIT images, which fluxc runs under keel's JIT,
-    /// instead of linking them.
-    pub(crate) jit: bool,
-}
-
-impl BuildOptions {
-    /// Whether `cfg(debug_assertions)` holds for the compiled crates.
-    pub(crate) fn debug_assertions(&self) -> bool {
-        self.debug_assertions.unwrap_or(!self.optimized())
-    }
-
-    pub(crate) fn optimized(&self) -> bool {
-        self.optimize || self.fast_build || self.optimize_build_script
-    }
-
-    pub(crate) fn tier(&self) -> flux_codegen::OptimizationTier {
-        if self.fast_build {
-            flux_codegen::OptimizationTier::Fast
-        } else if self.optimize {
-            flux_codegen::OptimizationTier::Full
-        } else {
-            flux_codegen::OptimizationTier::None
-        }
-    }
-
-    pub(crate) fn compact_debug(&self) -> bool {
-        !self.optimized() && std::env::var_os("FLUX_EXPERIMENT_COMPACT_DEBUG").is_some()
-    }
-
-    pub(crate) fn object_options(&self) -> flux_codegen::ObjectOptions {
-        flux_codegen::ObjectOptions {
-            optimization: if self.fast_build {
-                flux_codegen::ObjectOptimization::FastBuild
-            } else if self.optimize_build_script {
-                flux_codegen::ObjectOptimization::BuildScript
-            } else if self.compact_debug() {
-                flux_codegen::ObjectOptimization::CompactDebug
-            } else {
-                flux_codegen::ObjectOptimization::Tier(self.tier())
-            },
-            panic_strategy: self.panic_strategy,
-        }
-    }
-    pub(crate) fn native_link(
-        &self,
-        native: &flux_codegen::NativeLink,
-    ) -> flux_codegen::NativeLink {
-        let mut native = native.clone();
-        if self.panic_strategy == PanicStrategy::Unwind {
-            native.add_library(flux_hir::NativeLibrary {
-                name: flux_intern::Symbol::intern("c++"),
-                kind: flux_hir::NativeKind::Dylib,
-            });
-        }
-        native
-    }
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.panic_strategy == PanicStrategy::Unwind
-            && !cfg!(all(target_arch = "aarch64", target_os = "macos"))
-        {
-            return Err("panic=unwind is supported only for arm64 macOS".into());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn profile_name(&self) -> &'static str {
-        if self.fast_build {
-            "fast"
-        } else if self.optimize {
-            "release"
-        } else {
-            "debug"
-        }
     }
 }
 
@@ -691,59 +600,6 @@ fn load(file: &std::path::Path) -> Result<(SourceDb, Hir), String> {
     Ok((db, hir))
 }
 
-/// Warnings do not affect the compilation's success status.
-pub(crate) fn report_warnings(db: &SourceDb, warnings: &[Diagnostic]) {
-    eprint!("{}", render_warnings(db, warnings));
-}
-
-pub(crate) fn render_warnings(db: &SourceDb, warnings: &[Diagnostic]) -> String {
-    let mut text = String::new();
-    for warning in warnings {
-        let mut warning = warning.clone();
-        db.resolve_diagnostic(&mut warning);
-        let file = db.file(warning.file);
-        let (line, column) = line_column(file.text(), warning.range.start());
-        text += &format!(
-            "{}:{line}:{column}: warning: {}\n",
-            file.path.display(),
-            warning.message
-        );
-    }
-    text
-}
-
-/// Reports `diagnostics` in order of file and position; whether there
-/// were none.
-pub(crate) fn report_all(db: &SourceDb, diagnostics: &mut [Diagnostic]) -> bool {
-    report_remaining(db, diagnostics, &[]);
-    diagnostics.is_empty()
-}
-
-/// Reports diagnostics while suppressing any that were already printed.
-pub(crate) fn report_remaining(
-    db: &SourceDb,
-    diagnostics: &mut [Diagnostic],
-    already_reported: &[Diagnostic],
-) {
-    for d in diagnostics.iter_mut() {
-        db.resolve_diagnostic(d);
-    }
-    Diagnostic::sort(diagnostics);
-    // Each expansion of a macro reports what is wrong in its definition
-    // again, at the same place: once is enough.
-    let mut seen: std::collections::HashSet<_> = already_reported
-        .iter()
-        .map(|d| (d.file, d.range, &d.message))
-        .collect();
-    for d in diagnostics.iter() {
-        if !seen.insert((d.file, d.range, &d.message)) {
-            continue;
-        }
-        let f = db.file(d.file);
-        report(&f.path, f.text(), d.range, &d.message);
-    }
-}
-
 fn read(file: &PathBuf) -> Result<String, String> {
     let text = std::fs::read_to_string(file)
         .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
@@ -752,21 +608,6 @@ fn read(file: &PathBuf) -> Result<String, String> {
         Some(rest) => rest.to_owned(),
         None => text,
     })
-}
-
-/// Prints `file:line:column: error: message`.
-pub(crate) fn report(file: &std::path::Path, text: &str, range: TextRange, message: &str) {
-    let (line, column) = line_column(text, range.start());
-    eprintln!("{}:{line}:{column}: error: {message}", file.display());
-}
-
-/// One-based line and column (in characters) of `offset`.
-fn line_column(text: &str, offset: u32) -> (usize, usize) {
-    let before = &text[..offset as usize];
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    let line = before.matches('\n').count() + 1;
-    let column = before[line_start..].chars().count() + 1;
-    (line, column)
 }
 
 fn parse_extern(value: &str) -> Result<(String, PathBuf), String> {

@@ -652,6 +652,7 @@ mod tests {
             name: data.name,
             args,
             auto_traits: &[],
+            assoc_traits: &[],
             assoc_names: &[],
             assoc_tys: &[],
         };

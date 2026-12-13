@@ -222,7 +222,13 @@ def in_group(target: Target, group: str) -> bool:
         "names": {"flux-hir"},
         "inference": {"flux-ty-ir", "flux-solve", "flux-ty"},
         "borrowing": {"flux-mir"},
-        "codegen": {"flux-codegen", "flux-cli"},
+        "codegen": {
+            "flux-codegen",
+            "flux-metadata",
+            "flux-proc-macro-host",
+            "flux-driver",
+            "flux-cli",
+        },
         "library": {"flux-cli"},
     }
     return target.package in packages[group] and not graph(target)

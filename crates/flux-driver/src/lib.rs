@@ -1,0 +1,32 @@
+//! Compilation session, semantic Fluxlib pipeline, native build orchestration,
+//! and reusable compilation caches.
+
+pub mod artifact_cache;
+pub mod backend_units;
+pub mod build;
+pub mod flib_build;
+pub mod host_cache;
+pub mod native_link;
+pub mod options;
+pub mod probe;
+pub mod proc_macro_native;
+pub mod semantic;
+pub mod session;
+
+pub use options::{BuildOptions, CrateType};
+pub use session::{
+    DaemonServingGuard, DeferHook, DeferHookGuard, Session, SessionConfig, SessionStats,
+};
+
+use flux_codegen::workers as backend_workers;
+use flux_metadata::{builtins, identifiers};
+use flux_proc_macro_host as proc_macro;
+
+mod flib {
+    pub use crate::semantic;
+    pub use flux_metadata::flib::*;
+}
+
+#[cfg(test)]
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;

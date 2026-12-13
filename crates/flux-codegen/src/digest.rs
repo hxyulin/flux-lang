@@ -31,20 +31,48 @@ pub(crate) fn symbol_hash(digest: &[u8]) -> String {
     name
 }
 
-/// [`digest`] of text written in pieces, without collecting it first.
+/// [`digest`] of structured data written in pieces, without formatting text.
 #[derive(Default)]
-pub(crate) struct Writer(Sha256);
+pub(crate) struct ShaHasher(Sha256);
 
-impl Writer {
-    pub(crate) fn finish(self) -> [u8; 32] {
+impl ShaHasher {
+    #[inline]
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    #[inline]
+    pub(crate) fn write_str(&mut self, text: &str) {
+        self.write_bytes(text.as_bytes());
+    }
+
+    #[inline]
+    pub(crate) fn write_bool(&mut self, value: bool) {
+        self.0.update([u8::from(value)]);
+    }
+
+    #[inline]
+    pub(crate) fn finish_digest(self) -> [u8; 32] {
         self.0.finalize().into()
     }
 }
 
-impl std::fmt::Write for Writer {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        self.0.update(text.as_bytes());
-        Ok(())
+impl std::hash::Hasher for ShaHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let digest: [u8; 32] = self.0.clone().finalize().into();
+        u64::from_le_bytes(digest[..8].try_into().expect("eight bytes"))
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
     }
 }
 

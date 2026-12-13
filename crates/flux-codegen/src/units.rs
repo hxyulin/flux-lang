@@ -2,9 +2,13 @@
 
 use std::num::NonZeroUsize;
 
-use keel_ir::{CallConv, DataItem, DataObject, FuncDecl, FunctionAttrs, Module};
+use keel_ir::{CallConv, DataObject, FuncDecl, FunctionAttrs, Module};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::partition::{
+    can_split_module, data_references, declare_data, function_references, promote_local_data,
+    promote_local_function,
+};
 use crate::{Error, Stage};
 
 /// Splits reified functions into deterministic native compilation units.
@@ -27,19 +31,7 @@ use crate::{Error, Stage};
 /// lower through the reified ABI rather than changing the calling convention
 /// on already lowered functions.
 pub fn split_fast_module(module: Module, count: NonZeroUsize) -> Result<Vec<Module>, Error> {
-    if count.get() == 1
-        || !module.assembly.is_empty()
-        || !module.files.is_empty()
-        || !module.debug_types.is_empty()
-        || !module.debug_globals.is_empty()
-        || module.debug_language.is_some()
-        || module.functions.iter().any(|function| {
-            function.attrs.constructor
-                || function.attrs.destructor
-                || function.attrs.section.is_some()
-        })
-        || module.data.iter().any(|object| object.section.is_some())
-    {
+    if count.get() == 1 || !can_split_module(&module) {
         return Ok(vec![module]);
     }
     verify(&module)?;
@@ -71,7 +63,7 @@ pub fn split_fast_module(module: Module, count: NonZeroUsize) -> Result<Vec<Modu
         .iter()
         .zip(&data_owners)
         .filter(|(object, _)| object.init.is_some())
-        .map(|(object, &owner)| (owner, data_declaration(object)))
+        .map(|(object, &owner)| (owner, declare_data(object)))
         .collect();
     let external_data: Vec<_> = data
         .iter()
@@ -81,36 +73,19 @@ pub fn split_fast_module(module: Module, count: NonZeroUsize) -> Result<Vec<Modu
     let mut initializer_references: Vec<FxHashSet<&str>> =
         (0..count.get()).map(|_| FxHashSet::default()).collect();
     for (object, &owner) in data.iter().zip(&data_owners) {
-        if let Some(init) = &object.init {
-            initializer_references[owner].extend(init.items.iter().filter_map(|item| match item {
-                DataItem::Ptr { symbol, .. } | DataItem::RttiName { symbol } => {
-                    Some(symbol.as_str())
-                }
-                _ => None,
-            }));
-        }
+        initializer_references[owner].extend(data_references(object));
     }
     let mut units: Vec<_> = (0..count.get()).map(|_| Module::default()).collect();
     for mut function in functions {
         let owner = owner(&function.name, count);
-        if function.local {
-            function.local = false;
-            function.hidden = true;
-            function.attrs.noninterposable = true;
-        }
+        promote_local_function(&mut function);
         units[owner].functions.push(function);
     }
     for (index, unit) in units.iter_mut().enumerate() {
         let mut references: FxHashSet<_> = unit
             .functions
             .iter()
-            .flat_map(|function| {
-                function
-                    .callees()
-                    .map(|(_, callee)| callee.name.as_str())
-                    .chain(function.data_symbols().map(|(_, name)| name))
-                    .chain(function.personality.as_deref())
-            })
+            .flat_map(function_references)
             .collect();
         references.extend(initializer_references[index].iter().copied());
         // Keep producer-declared externals: local optimization may introduce
@@ -136,10 +111,7 @@ pub fn split_fast_module(module: Module, count: NonZeroUsize) -> Result<Vec<Modu
         .zip(data_owners)
         .filter(|(object, _)| object.init.is_some())
     {
-        if object.local {
-            object.local = false;
-            object.hidden = true;
-        }
+        promote_local_data(&mut object);
         units[owner].data.push(object);
     }
     for unit in &mut units {
@@ -186,13 +158,9 @@ fn data_owners(
     let mut offsets = vec![0];
     let mut edges = Vec::new();
     for object in data {
-        if let Some(init) = &object.init {
-            for item in &init.items {
-                if let DataItem::Ptr { symbol, .. } | DataItem::RttiName { symbol } = item
-                    && let Some(&index) = indices.get(symbol.as_str())
-                {
-                    edges.push(index);
-                }
+        for symbol in data_references(object) {
+            if let Some(&index) = indices.get(symbol) {
+                edges.push(index);
             }
         }
         offsets.push(edges.len());
@@ -266,15 +234,6 @@ fn declaration_attrs(mut attrs: FunctionAttrs) -> FunctionAttrs {
     attrs.retain = false;
     attrs.section = None;
     attrs
-}
-
-fn data_declaration(object: &DataObject) -> DataObject {
-    DataObject {
-        name: object.name.clone(),
-        thread_local: object.thread_local,
-        weak: object.weak,
-        ..DataObject::default()
-    }
 }
 
 fn verify(module: &Module) -> Result<(), Error> {

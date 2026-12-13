@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-const PAGE: usize = 4096;
+pub(super) const PAGE: usize = 4096;
 
 #[derive(Debug, Clone)]
 struct Page {
@@ -226,5 +226,35 @@ impl Paged {
             let at = at as usize;
             data[at..at + bytes.len()].copy_from_slice(bytes);
         });
+    }
+
+    pub(super) fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub(super) fn raw_pages(&self) -> impl Iterator<Item = (u64, &[u8], &[bool])> + '_ {
+        self.pages.iter().map(|(&index, page)| {
+            let len = self.page_len(index);
+            (index, &page.data[..len], &page.initialized[..len])
+        })
+    }
+
+    pub(super) fn from_raw_pages(
+        len: u64,
+        default: Option<u8>,
+        raw_pages: Vec<(u64, Vec<u8>, Vec<bool>)>,
+    ) -> Self {
+        let mut pages = BTreeMap::new();
+        for (index, data, initialized) in raw_pages {
+            let mut page = Page::new(default);
+            page.data[..data.len()].copy_from_slice(&data);
+            page.initialized[..initialized.len()].copy_from_slice(&initialized);
+            pages.insert(index, Arc::new(page));
+        }
+        Self {
+            len,
+            default,
+            pages,
+        }
     }
 }

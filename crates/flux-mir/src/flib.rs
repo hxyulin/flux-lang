@@ -977,16 +977,30 @@ impl Encode for Value {
                 bytes.as_ref().encode(e)
             }
             Self::Memory { ty, bytes } => {
-                18u8.encode(e)?;
-                ty.encode(e)?;
-                bytes.data().as_ref().encode(e)?;
-                bytes.initialized_bits().as_ref().encode(e)?;
-                bytes.relocations.len().encode(e)?;
                 if bytes.has_partial_pointers() {
                     return Err(Error::new(
                         "encountered partial pointer in final value of constant",
                     ));
                 }
+                if bytes.is_paged() {
+                    19u8.encode(e)?;
+                    ty.encode(e)?;
+                    bytes.byte_len().encode(e)?;
+                    bytes.paged_default().encode(e)?;
+                    bytes.paged_page_count().encode(e)?;
+                    bytes.visit_paged_pages(|index, data, initialized| {
+                        index.encode(e)?;
+                        data.encode(e)?;
+                        initialized.encode(e)?;
+                        Ok::<_, Error>(())
+                    })?;
+                } else {
+                    18u8.encode(e)?;
+                    ty.encode(e)?;
+                    bytes.data().as_ref().encode(e)?;
+                    bytes.initialized_bits().as_ref().encode(e)?;
+                }
+                bytes.relocations.len().encode(e)?;
                 for (&offset, pointer) in &bytes.relocations {
                     offset.encode(e)?;
                     pointer.ty.encode(e)?;
@@ -1209,6 +1223,71 @@ impl Decode for Value {
                         )),
                     })
                 }
+                19 => {
+                    let ty = Ty::decode(d)?;
+                    let byte_len = u64::decode(d)?;
+                    let default = Option::<u8>::decode(d)?;
+                    let page_count = d.length()?;
+                    let page_size = crate::eval::Bytes::PAGE_SIZE as u64;
+                    let max_pages = byte_len.div_ceil(page_size);
+                    if page_count as u64 > max_pages {
+                        return Err(Error::new("invalid constant memory page count"));
+                    }
+                    let mut pages = Vec::with_capacity(page_count);
+                    let mut previous: Option<u64> = None;
+                    for _ in 0..page_count {
+                        let index = u64::decode(d)?;
+                        if index >= max_pages || previous.is_some_and(|prev| index <= prev) {
+                            return Err(Error::new("invalid constant memory page index"));
+                        }
+                        let expected_len = (byte_len - index * page_size).min(page_size) as usize;
+                        let data = Vec::<u8>::decode(d)?;
+                        let initialized = Vec::<bool>::decode(d)?;
+                        if data.len() != expected_len || initialized.len() != expected_len {
+                            return Err(Error::new("invalid constant memory page size"));
+                        }
+                        pages.push((index, data, initialized));
+                        previous = Some(index);
+                    }
+                    let count = d.length()?;
+                    if count as u64 > byte_len {
+                        return Err(Error::new("invalid constant memory size"));
+                    }
+                    let mut relocations = std::collections::BTreeMap::new();
+                    let mut end = 0;
+                    for _ in 0..count {
+                        let offset = u64::decode(d)?;
+                        let ty = Ty::decode(d)?;
+                        let size = u64::decode(d)?;
+                        if offset < end || size == 0 {
+                            return Err(Error::new("invalid constant memory relocation"));
+                        }
+                        end = offset
+                            .checked_add(size)
+                            .filter(|&end| end <= byte_len)
+                            .ok_or_else(|| Error::new("invalid constant memory relocation"))?;
+                        let value = allocations::decode_value(d)?;
+                        relocations.insert(
+                            offset,
+                            crate::eval::bytes::Relocation {
+                                value,
+                                ty,
+                                size,
+                                part_start: 0,
+                                part_len: size,
+                            },
+                        );
+                    }
+                    Ok(Self::Memory {
+                        ty,
+                        bytes: Arc::new(crate::eval::Bytes::from_paged_parts(
+                            byte_len,
+                            default,
+                            pages,
+                            relocations,
+                        )),
+                    })
+                }
                 _ => Err(Error::new("invalid MIR metadata tag")),
             }?;
             allocations::decoded_height(&value, d)?;
@@ -1327,37 +1406,67 @@ fn decode_map_key<K: FlibItem>(d: &mut Decoder<'_>) -> Result<Idx<K>, Error> {
     Ok(key)
 }
 
+pub(super) fn encode_stripped_body(body: &Body, e: &mut Encoder) -> Result<(), Error> {
+    encode_body(body, e, true)
+}
+
+fn encode_body(body: &Body, e: &mut Encoder, strip_borrowck: bool) -> Result<(), Error> {
+    e.nested(|e| {
+        if !body.bugs.is_empty() || !body.init_errors.is_empty() {
+            return Err(Error::new("cannot serialize unchecked MIR"));
+        }
+        encode_arena(&body.locals, e)?;
+        if strip_borrowck {
+            0usize.encode(e)?;
+            0usize.encode(e)?;
+            0usize.encode(e)?;
+            0usize.encode(e)?;
+        } else {
+            body.region_annotations.encode(e)?;
+            body.region_relations.encode(e)?;
+            encode_map(&body.call_regions, e)?;
+            encode_map(&body.operand_type_args, e)?;
+        }
+        encode_arena(&body.blocks, e)?;
+        body.param_count.encode(e)?;
+        body.c_strings.encode(e)?;
+        body.in_core.encode(e)?;
+        body.inherits_overflow_checks.encode(e)?;
+        if strip_borrowck {
+            0usize.encode(e)?;
+        } else {
+            body.live_drops.encode(e)?;
+        }
+        body.upvars.encode(e)?;
+        if strip_borrowck {
+            0usize.encode(e)?;
+        } else {
+            body.capture_uses.encode(e)?;
+        }
+        body.owner.encode(e)?;
+        body.constant_owner.encode(e)?;
+        body.promoted.encode(e)?;
+        if strip_borrowck {
+            body.inline_constants.len().encode(e)?;
+            for inner in &body.inline_constants {
+                encode_body(inner, e, true)?;
+            }
+        } else {
+            body.inline_constants.encode(e)?;
+        }
+        let mut spans: Vec<_> = body
+            .fn_spans
+            .iter()
+            .map(|(&block, &offset)| (block, TextRange::empty(offset)))
+            .collect();
+        spans.sort_by_key(|(key, _)| key.into_raw());
+        spans.encode(e)
+    })
+}
+
 impl Encode for Body {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
-        e.nested(|e| {
-            if !self.bugs.is_empty() || !self.init_errors.is_empty() {
-                return Err(Error::new("cannot serialize unchecked MIR"));
-            }
-            encode_arena(&self.locals, e)?;
-            self.region_annotations.encode(e)?;
-            self.region_relations.encode(e)?;
-            encode_map(&self.call_regions, e)?;
-            encode_map(&self.operand_type_args, e)?;
-            encode_arena(&self.blocks, e)?;
-            self.param_count.encode(e)?;
-            self.c_strings.encode(e)?;
-            self.in_core.encode(e)?;
-            self.inherits_overflow_checks.encode(e)?;
-            self.live_drops.encode(e)?;
-            self.upvars.encode(e)?;
-            self.capture_uses.encode(e)?;
-            self.owner.encode(e)?;
-            self.constant_owner.encode(e)?;
-            self.promoted.encode(e)?;
-            self.inline_constants.encode(e)?;
-            let mut spans: Vec<_> = self
-                .fn_spans
-                .iter()
-                .map(|(&block, &offset)| (block, TextRange::empty(offset)))
-                .collect();
-            spans.sort_by_key(|(key, _)| key.into_raw());
-            spans.encode(e)
-        })
+        encode_body(self, e, false)
     }
 }
 impl Decode for Body {
@@ -1653,7 +1762,7 @@ impl FileMir {
         for (id, body) in bodies {
             e.positions = positions(ClosureOwner::Function(id), body);
             id.encode(e)?;
-            body.encode(e)?;
+            encode_stripped_body(body, e)?;
         }
         let owned = |e: &Encoder, owner: ClosureOwner| match owner {
             ClosureOwner::Function(f) => {
@@ -1680,14 +1789,14 @@ impl FileMir {
         for (key, body) in closures {
             e.positions = positions(key.0.owner, body);
             key.encode(e)?;
-            body.encode(e)?;
+            encode_stripped_body(body, e)?;
         }
         let consts = self.exported_initializers(e, library);
         consts.len().encode(e)?;
         for (id, body) in consts {
             e.positions = positions(ClosureOwner::Const(id), body);
             id.encode(e)?;
-            body.encode(e)?;
+            encode_stripped_body(body, e)?;
         }
         e.positions = flux_hir::flib::Positions::Omitted;
         let values: Vec<_> = self
@@ -1771,7 +1880,7 @@ impl FileMir {
         } else {
             for (id, body) in bodies {
                 id.encode(e)?;
-                body.encode(e)?;
+                encode_stripped_body(body, e)?;
             }
         }
         self.encode_after_functions(e, index_values, crate_context, recording)
@@ -1889,7 +1998,7 @@ impl FileMir {
             closures.len().encode(e)?;
             for (key, body) in closures {
                 key.encode(e)?;
-                body.encode(e)?;
+                encode_stripped_body(body, e)?;
             }
             encode_constants(e)
         };
@@ -1926,7 +2035,7 @@ impl FileMir {
         consts.len().encode(e)?;
         for (id, body) in consts {
             id.encode(e)?;
-            body.encode(e)?;
+            encode_stripped_body(body, e)?;
         }
         let mut values: Vec<_> = self
             .const_values
@@ -2104,21 +2213,13 @@ impl FileMir {
             count
         };
         let values = decode_map_entries::<flux_hir::Const, Value>(d, count)?;
+        let mut pending_values = Vec::new();
         for (id, value) in values.into_entries() {
-            boundary::value_for(
-                &value,
-                *sigs
-                    .consts
-                    .get(id)
-                    .ok_or_else(|| Error::new("missing constant signature"))?,
-                items,
-                sigs,
-                0,
-            )?;
             if self.const_values.contains_item(id) {
                 return Err(Error::new("duplicate imported constant value"));
             }
             self.const_values.items.insert(id, value);
+            pending_values.push(id);
         }
         if indexed_values {
             values::decode(&mut self.const_values, d, items, sigs, source)?;
@@ -2138,6 +2239,14 @@ impl FileMir {
                 return Err(Error::new("duplicate imported discriminants"));
             }
             self.discriminants.insert(id, values);
+        }
+        for id in pending_values {
+            let value = &self.const_values.items[id];
+            let ty = *sigs
+                .consts
+                .get(id)
+                .ok_or_else(|| Error::new("missing constant signature"))?;
+            boundary::value_for_with_discriminants(value, ty, items, sigs, &self.discriminants, 0)?;
         }
         self.validate_imported_closures(&d.ids, sigs)?;
         Ok(())

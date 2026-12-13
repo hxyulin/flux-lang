@@ -349,18 +349,66 @@ impl Temporary {
     }
 
     pub(super) fn with_prefix(parent: &Path, prefix: &str) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos();
-        let path = parent.join(format!(".flux-{prefix}-{}-{id}", std::process::id()));
-        std::fs::create_dir(&path).map_err(|e| e.to_string())?;
-        Ok(Self(path))
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".flux-{prefix}-{pid}-{id}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(format!(
+            "cannot allocate temporary directory under {}",
+            parent.display()
+        ))
     }
 }
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_with_prefix_handles_concurrency_and_existing_names() {
+        let root = Temporary::with_prefix(&std::env::temp_dir(), "fetch-test-root").unwrap();
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let parent = root.0.clone();
+                std::thread::spawn(move || Temporary::with_prefix(&parent, "race").unwrap())
+            })
+            .collect();
+        let dirs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let unique: BTreeSet<_> = dirs.iter().map(|d| d.0.clone()).collect();
+        assert_eq!(unique.len(), 16);
+
+        // Pre-create the next candidate directory name to ensure AlreadyExists retries.
+        let first = Temporary::with_prefix(&root.0, "collide").unwrap();
+        let seq: u64 = first
+            .0
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let collider = root
+            .0
+            .join(format!(".flux-collide-{}-{}", std::process::id(), seq + 1));
+        std::fs::create_dir(&collider).unwrap();
+        let second = Temporary::with_prefix(&root.0, "collide").unwrap();
+        assert_ne!(second.0, collider);
     }
 }

@@ -4,7 +4,7 @@
 //! record, and the facts that a compilation needs about all of them are stored
 //! beside the records.
 
-use super::decode_function_body;
+use super::{decode_function_body, encode_stripped_body};
 use crate::drop_parameters::{self, DropTable, FileDropParameters};
 use crate::{Body, FileMir, PanicStrategy};
 use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error, IdMap};
@@ -166,7 +166,7 @@ impl FileMir {
             let start = e.bytes_written();
             for (id, _) in items.functions.iter() {
                 if let Some(body) = self.bodies.get(id) {
-                    e.independent_records(|e| body.encode(e))?;
+                    e.independent_records(|e| encode_stripped_body(body, e))?;
                 }
                 index.push(offset(e.bytes_written() - start)?);
             }

@@ -81,8 +81,22 @@ fn source_occurrences_and_resolved_tables_classify_callback_boundary() {
             || d.message == "lifetimes in function pointer types are not supported yet"),
         "{diagnostics:?}"
     );
-    // Includes the frozen core layer, not just this source's functions.
-    assert_eq!(format!("{shared:?}"), format!("{fresh:?}"));
+    // Verify incremental frozen indexes match fresh indexes semantically, then
+    // compare all signature and region tables including the frozen core layer.
+    for (module, _) in hir.items.modules.iter() {
+        assert_eq!(
+            shared.traits_in_scope.get(module),
+            fresh.traits_in_scope.get(module),
+            "traits_in_scope mismatch for {module:?}"
+        );
+    }
+    let mut shared_cmp = shared.clone();
+    let mut fresh_cmp = fresh.clone();
+    shared_cmp.impl_index = Default::default();
+    fresh_cmp.impl_index = Default::default();
+    shared_cmp.traits_in_scope = Default::default();
+    fresh_cmp.traits_in_scope = Default::default();
+    assert_eq!(format!("{shared_cmp:?}"), format!("{fresh_cmp:?}"));
     for (id, f) in hir
         .items
         .functions

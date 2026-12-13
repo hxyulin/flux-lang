@@ -1,7 +1,7 @@
 //! Independently decodable groups of imported function records.
 
 use super::storage::{DeferredBytes, DeferredSpan};
-use super::{decode_function_body, decode_map_key};
+use super::{decode_function_body, decode_map_key, encode_stripped_body};
 use crate::{Body, FileMir};
 use flux_hir::flib::{Decode, Decoder, Encode, EncodedRecordGroup, Encoder, Error, IdMap};
 use flux_hir::{Function, FunctionId, ItemTree};
@@ -124,7 +124,7 @@ pub(super) fn encode(
         let encode = |record: &mut Encoder| {
             for &(id, body) in group {
                 id.encode(record)?;
-                body.encode(record)?;
+                encode_stripped_body(body, record)?;
             }
             Ok(())
         };

@@ -146,7 +146,7 @@ documents that extension point and Cargo's JSON build messages.
   `run FILE`, and restricted `package build/run --manifest-path PATH [--bin NAME]`;
   no compiler probes or `--extern`.
   `check` currently checks syntax only, so it cannot implement `cargo check`.
-- [Build pipeline](../crates/flux-cli/src/build.rs): loads a root/module
+- [Build pipeline](../crates/flux-driver/src/build.rs): loads a root/module
   tree, checks HIR/types/main/MIR, lowers the program, compiles one object
   and links one executable. A reusable `CompileRequest` accepts an explicit
   crate name; direct file builds use the file stem, package builds the target name.

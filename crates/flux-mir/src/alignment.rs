@@ -52,7 +52,8 @@ fn alignment(
                 Some(8)
             }
         }
-        TyKind::FnPtr(_) | TyKind::FnDef(_) => Some(8),
+        TyKind::FnPtr(_) => Some(8),
+        TyKind::FnDef(_) => Some(1),
         TyKind::Array(elem, _) | TyKind::Slice(elem) => {
             alignment(items, sigs, elem, active, parameters, bounds)
         }
@@ -68,7 +69,11 @@ fn alignment(
         _ => {
             active.push(ty);
             let fields = flux_solve::fields(sigs, ty)?;
-            let result = fields.iter().try_fold(1, |align, &field| {
+            let base = match ty.kind() {
+                TyKind::Adt(adt, _) => u64::from(items.structs[adt.strukt].repr_align).max(1),
+                _ => 1,
+            };
+            let result = fields.iter().try_fold(base, |align, &field| {
                 alignment(items, sigs, field, active, parameters, bounds)
                     .map(|field| align.max(field))
             });

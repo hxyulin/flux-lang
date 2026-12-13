@@ -187,9 +187,15 @@ pub(super) fn stmt(p: &mut Parser<'_>) {
         if has_attrs {
             p.error("expected a statement after attributes");
             m.complete(p, ERROR);
+        } else if captured && p.at(T![')']) {
+            m.abandon(p);
+            p.error("expected a statement");
         } else {
             m.abandon(p);
             p.err_and_bump("expected a statement");
+        }
+        if captured {
+            p.expect(T![')']);
         }
         return;
     }
@@ -198,6 +204,9 @@ pub(super) fn stmt(p: &mut Parser<'_>) {
             m.complete(p, ERROR);
         } else {
             m.abandon(p);
+        }
+        if captured {
+            p.expect(T![')']);
         }
         return;
     };
@@ -636,14 +645,12 @@ fn atom_expr(p: &mut Parser<'_>, r: Restrictions) -> Option<(CompletedMarker, Bl
             (loop_or_block(p, m), Block)
         }
         T![unsafe] | T![const] | T![async] => {
+            let is_async = p.at(T![async]);
             // An `async` block is a value, which as a statement needs `;`.
-            let blocklike = match p.current() {
-                T![async] => NotBlock,
-                _ => Block,
-            };
+            let blocklike = if is_async { NotBlock } else { Block };
             let m = p.start();
             p.bump_any();
-            if p.at(T![move]) && p.nth(1) == T!['{'] {
+            if is_async && p.at(T![move]) && p.nth(1) == T!['{'] {
                 p.bump(T![move]);
             }
             if p.at(T!['{']) {

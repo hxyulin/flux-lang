@@ -109,13 +109,13 @@ pub(crate) fn check_body(
     }
     // The `match`es `for` loops are, whose own pattern must cover
     // everything.
-    let for_matches: Vec<(flux_hir::ExprId, PatId)> = body
+    let for_matches: FxHashMap<ExprId, PatId> = body
         .exprs
         .iter()
         .filter_map(|(id, _)| body.for_loop_match(id))
         .collect();
     for (id, data) in body.exprs.iter() {
-        if let Some(&(_, pat)) = for_matches.iter().find(|(m, _)| *m == id) {
+        if let Some(&pat) = for_matches.get(&id) {
             if let Some(witnesses) = cx.refutable(pat, true) {
                 let message = format!(
                     "refutable pattern in `for` loop binding: {}",
@@ -624,9 +624,10 @@ impl Cx<'_> {
                     let ctor = Ctor::Slice(SliceKind::Fixed(bytes.len() as u32));
                     DPat::Ctor(Ctor::Single, vec![DPat::Ctor(ctor, fields)])
                 }
+                (Expr::Missing, _) | (_, TyKind::Error) => DPat::Wild,
                 (_, TyKind::Bool) => match self.literal(*expr) {
                     Some(value) => DPat::Ctor(Ctor::Bool(value != 0), Vec::new()),
-                    None => DPat::Wild,
+                    None => DPat::Or(Vec::new()),
                 },
                 (_, TyKind::Float(_)) => match self.range_endpoint(*expr, ty) {
                     Some(rank) => DPat::Ctor(Ctor::Range(rank, rank), Vec::new()),
@@ -637,9 +638,9 @@ impl Cx<'_> {
                         let at = IntDomain::of(ty).expect("a scalar").encode(value);
                         DPat::Ctor(Ctor::Range(at, at), Vec::new())
                     }
-                    None => DPat::Wild,
+                    None => DPat::Or(Vec::new()),
                 },
-                _ => DPat::Wild,
+                _ => DPat::Or(Vec::new()),
             },
             Pat::Range {
                 start,
@@ -804,23 +805,27 @@ impl Cx<'_> {
     /// one whose every variant has an uninhabited field, a struct, tuple or
     /// array with one. What this module cannot see may have values.
     fn uninhabited(&self, ty: Ty) -> bool {
+        let mut hit_limit = false;
+        self.uninhabited_in(ty, 0, &mut hit_limit)
+    }
+
+    fn uninhabited_in(&self, ty: Ty, depth: u32, hit_limit: &mut bool) -> bool {
         if let Some(&known) = self.uninhabited.borrow().get(&ty) {
             return known;
         }
-        let uninhabited = self.uninhabited_in(ty, 0);
-        self.uninhabited.borrow_mut().insert(ty, uninhabited);
-        uninhabited
-    }
-
-    fn uninhabited_in(&self, ty: Ty, depth: u32) -> bool {
         if depth > 16 {
+            *hit_limit = true;
             return false;
         }
-        match ty.kind() {
+        let mut child_limit = false;
+        let uninhabited = match ty.kind() {
             TyKind::Never => true,
-            TyKind::Tuple(elements) => elements.iter().any(|&e| self.uninhabited_in(e, depth + 1)),
+            TyKind::Tuple(elements) => elements
+                .iter()
+                .any(|&e| self.uninhabited_in(e, depth + 1, &mut child_limit)),
             TyKind::Array(elem, len) => {
-                len.as_usize().is_some_and(|len| len > 0) && self.uninhabited_in(elem, depth + 1)
+                len.as_usize().is_some_and(|len| len > 0)
+                    && self.uninhabited_in(elem, depth + 1, &mut child_limit)
             }
             TyKind::Adt(adt, _) => {
                 let data = &self.items.structs[adt.strukt];
@@ -829,14 +834,23 @@ impl Cx<'_> {
                         .items
                         .externally_non_exhaustive(adt.strukt, self.module)
                 {
-                    return false;
+                    false
+                } else {
+                    // An enum without variants has none that could be a value.
+                    let variants = data.variants.as_ref().map_or(1, |v| v.len()) as u32;
+                    (0..variants).all(|v| {
+                        self.variant_uninhabited(ty, adt.strukt, v, depth, &mut child_limit)
+                    })
                 }
-                // An enum without variants has none that could be a value.
-                let variants = data.variants.as_ref().map_or(1, |v| v.len()) as u32;
-                (0..variants).all(|v| self.variant_uninhabited(ty, adt.strukt, v, depth))
             }
             _ => false,
+        };
+        if child_limit {
+            *hit_limit = true;
+        } else {
+            self.uninhabited.borrow_mut().insert(ty, uninhabited);
         }
+        uninhabited
     }
 
     fn variant_uninhabited(
@@ -845,6 +859,7 @@ impl Cx<'_> {
         strukt: flux_hir::StructId,
         variant: u32,
         depth: u32,
+        hit_limit: &mut bool,
     ) -> bool {
         if self
             .items
@@ -854,7 +869,8 @@ impl Cx<'_> {
         }
         let fields = flux_solve::variant_fields(self.sigs, ty, variant).unwrap_or(&[]);
         fields.iter().enumerate().any(|(i, &field)| {
-            self.visible_field(strukt, variant, i) && self.uninhabited_in(field, depth + 1)
+            self.visible_field(strukt, variant, i)
+                && self.uninhabited_in(field, depth + 1, hit_limit)
         })
     }
 
@@ -983,7 +999,7 @@ impl Cx<'_> {
                         continue;
                     }
                     // A variant no value can have need not be matched.
-                    if valid && self.variant_uninhabited(ty, adt.strukt, v, 0) {
+                    if valid && self.variant_uninhabited(ty, adt.strukt, v, 0, &mut false) {
                         continue;
                     }
                     missing.push(ctor);
@@ -1095,6 +1111,20 @@ impl Cx<'_> {
         places: &[Place],
         at_scrutinee: bool,
     ) -> Vec<Vec<WPat>> {
+        const MAX_WITNESSES: usize = 64;
+        self.witnesses_capped(rows, places, at_scrutinee, MAX_WITNESSES)
+    }
+
+    fn witnesses_capped(
+        &self,
+        rows: Vec<Vec<DPat>>,
+        places: &[Place],
+        at_scrutinee: bool,
+        limit: usize,
+    ) -> Vec<Vec<WPat>> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let Some((&place, rest)) = places.split_first() else {
             return if rows.is_empty() {
                 vec![Vec::new()]
@@ -1135,6 +1165,10 @@ impl Cx<'_> {
         let mut out = Vec::new();
         if missing.is_empty() {
             for ctor in present {
+                let remaining = limit.saturating_sub(out.len());
+                if remaining == 0 {
+                    break;
+                }
                 let mut places = self.places(place, ctor);
                 let arity = places.len();
                 let specialized: Vec<Vec<DPat>> = rows
@@ -1142,11 +1176,14 @@ impl Cx<'_> {
                     .filter_map(|row| specialize(row, ctor, arity))
                     .collect();
                 places.extend_from_slice(rest);
-                for mut w in self.witnesses(specialized, &places, false) {
+                for mut w in self.witnesses_capped(specialized, &places, false, remaining) {
                     let rest = w.split_off(arity);
                     let mut applied = vec![WPat::Ctor(ty, ctor, w)];
                     applied.extend(rest);
                     out.push(applied);
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
             return out;
@@ -1160,18 +1197,29 @@ impl Cx<'_> {
             .collect();
         let is_int = matches!(ty.kind(), TyKind::Int(_));
         let individually = (at_scrutinee && !is_int) || !present.is_empty();
-        for w in self.witnesses(defaults, rest, false) {
+        let sub_limit = if individually && !missing.is_empty() {
+            limit.div_ceil(missing.len())
+        } else {
+            limit
+        };
+        for w in self.witnesses_capped(defaults, rest, false, sub_limit) {
             if individually {
                 for &ctor in &missing {
                     let fields = self.ctor_fields(ty, ctor).len();
                     let mut applied = vec![WPat::Ctor(ty, ctor, vec![WPat::Wild; fields])];
                     applied.extend(w.iter().cloned());
                     out.push(applied);
+                    if out.len() >= limit {
+                        return out;
+                    }
                 }
             } else {
                 let mut applied = vec![WPat::Wild];
                 applied.extend(w);
                 out.push(applied);
+                if out.len() >= limit {
+                    return out;
+                }
             }
         }
         out

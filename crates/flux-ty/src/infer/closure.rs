@@ -1451,7 +1451,43 @@ impl Ctx<'_> {
 
     pub(super) fn is_copy_ty(&mut self, ty: Ty) -> bool {
         let ty = self.known(ty);
-        flux_solve::traits::is_copy(self.items, self.sigs, &self.param_env, ty)
+        let ty = if ty.has_aliases() {
+            flux_solve::traits::normalize(self.items, self.sigs, &self.env_projections, ty)
+        } else {
+            ty
+        };
+        if flux_solve::traits::is_copy_in(
+            self.items,
+            self.sigs,
+            &self.param_env,
+            &self.unsized_params,
+            ty,
+        ) {
+            return true;
+        }
+        if ty.has_aliases()
+            && let Some(&copy) = self.items.lang_traits.get(&flux_intern::sym::copy)
+        {
+            return flux_solve::traits::RigidSolver::new(
+                self.items,
+                self.sigs,
+                &self.param_env,
+                &self.env_projections,
+                &self.unsized_params,
+            )
+            .holds(
+                Predicate {
+                    self_ty: ty,
+                    trait_ref: crate::TraitRef {
+                        trait_: copy,
+                        name: self.items.traits[copy].name,
+                        args: Ty::list(&[]),
+                    },
+                },
+                &mut Vec::new(),
+            );
+        }
+        false
     }
 
     /// A use of the place `expr` denotes, as `kind` finds it from the

@@ -506,7 +506,8 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             .map_err(|e| format!("cannot create plan directory: {e}"))?;
     }
     let json = serde_json::to_vec_pretty(&plan).map_err(|e| format!("cannot encode plan: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    crate::flib::write_atomic(&path, &json)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     eprintln!(
         "prepared {} source crates and {} host proc macros: {}",
         plan.sources.len(),
@@ -1031,54 +1032,18 @@ fn optional_dependency_enabled(package: &Package, features: &[String], name: &st
     })
 }
 /// Whether Cargo sets `name` itself for a package's compilation or build script.
-fn sets_variable(name: &str) -> bool {
-    ["CARGO_PKG_", "CARGO_FEATURE_", "CARGO_CFG_", "DEP_"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-        || matches!(
-            name,
-            "OUT_DIR"
-                | "CARGO_CRATE_NAME"
-                | "CARGO_BIN_NAME"
-                | "CARGO_MANIFEST_DIR"
-                | "CARGO_MANIFEST_PATH"
-                | "CARGO_MANIFEST_LINKS"
-                | "HOST"
-                | "TARGET"
-                | "PROFILE"
-                | "OPT_LEVEL"
-                | "DEBUG"
-                | "NUM_JOBS"
-        )
+pub(crate) fn sets_variable(name: &str) -> bool {
+    flux_metadata::env::sets_variable(name)
 }
 
 /// The caller's variables, which package sources can read with `env!`. `CARGO`
 /// is the `flux` installed beside the `fluxc` that runs this driver.
-pub(crate) fn inherited_environment() -> &'static std::sync::Arc<BTreeMap<String, String>> {
-    static ENVIRONMENT: std::sync::OnceLock<std::sync::Arc<BTreeMap<String, String>>> =
-        std::sync::OnceLock::new();
-    ENVIRONMENT.get_or_init(|| {
-        let variables = std::env::vars_os().filter_map(|(name, value)| {
-            Some((name.into_string().ok()?, value.into_string().ok()?))
-        });
-        let mut environment: BTreeMap<_, _> =
-            variables.filter(|(name, _)| !sets_variable(name)).collect();
-        if let Ok(driver) = std::env::current_exe() {
-            let driver = driver.with_file_name(format!("flux{}", std::env::consts::EXE_SUFFIX));
-            environment.insert("CARGO".into(), driver.to_string_lossy().into_owned());
-        }
-        std::sync::Arc::new(environment)
-    })
+pub(crate) fn inherited_environment() -> std::sync::Arc<BTreeMap<String, String>> {
+    flux_metadata::env::inherited_environment()
 }
 
 pub(crate) fn edition(value: &str) -> Result<flux_syntax::Edition, String> {
-    match value {
-        "2015" => Ok(flux_syntax::Edition::E2015),
-        "2018" => Ok(flux_syntax::Edition::E2018),
-        "2021" => Ok(flux_syntax::Edition::E2021),
-        "2024" => Ok(flux_syntax::Edition::E2024),
-        _ => Err(format!("unsupported edition {value}")),
-    }
+    flux_metadata::target::parse_edition(value)
 }
 /// The workspace's `release` profile for optimized builds or `dev` otherwise.
 pub(crate) struct Profile {
@@ -1159,24 +1124,7 @@ pub(crate) fn parse_panic_strategy(value: &str) -> Result<flux_syntax::PanicStra
 }
 
 pub(crate) fn cfg(cfgs: &[String], features: &[String]) -> Result<flux_hir::CrateCfg, String> {
-    use flux_intern::Symbol;
-    let mut cfg = flux_hir::CrateCfg::default();
-    cfg.values.extend(
-        features
-            .iter()
-            .map(|f| (Symbol::intern("feature"), Symbol::intern(f))),
-    );
-    for text in cfgs {
-        if let Some((key, value)) = text.split_once('=') {
-            let value: String = serde_json::from_str(value)
-                .map_err(|e| format!("invalid build cfg {text}: {e}"))?;
-            cfg.values
-                .push((Symbol::intern(key), Symbol::intern(&value)));
-        } else {
-            cfg.names.push(Symbol::intern(text));
-        }
-    }
-    Ok(cfg)
+    flux_metadata::target::parse_cfg(cfgs, features)
 }
 
 /// Adds a library request in rustc's `-l [KIND[:MODIFIERS]=]NAME` form, as

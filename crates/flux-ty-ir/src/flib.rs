@@ -115,7 +115,8 @@ record!(Builtins {
     fn_once,
     auto_traits,
     maybe_uninit,
-    va_list
+    va_list,
+    target_feature_fns
 });
 record!(LifetimeName { name, range });
 record!(FnRegions {
@@ -419,6 +420,7 @@ impl Encode for DynTy {
         self.trait_.encode(e)?;
         self.name.encode(e)?;
         self.args.encode(e)?;
+        self.assoc_traits.encode(e)?;
         self.assoc_names.encode(e)?;
         self.assoc_tys.encode(e)?;
         Ok(())
@@ -444,6 +446,7 @@ impl Decode for DynTy {
             trait_: Decode::decode(d)?,
             name: Decode::decode(d)?,
             args: Ty::list(&Vec::<Ty>::decode(d)?),
+            assoc_traits: crate::ty::trait_id_list(&Vec::decode(d)?),
             assoc_names: crate::ty::symbol_list(&Vec::decode(d)?),
             assoc_tys: Ty::list(&Vec::<Ty>::decode(d)?),
         };
@@ -502,7 +505,7 @@ impl Encode for FnSigTy {
             lifetime_count(r.free)?.encode(e)?;
             r.inputs_output.encode(e)?;
             r.types.encode(e)?;
-            (r.projections.len() as u32).encode(e)?;
+            r.projections.len().encode(e)?;
             for projection in r.projections {
                 projection.alias.encode(e)?;
                 projection.inputs.encode(e)?;
@@ -525,7 +528,7 @@ impl Decode for FnSigTy {
             let free = lifetime_count(u32::decode(d)?)?;
             let rows = Vec::<Vec<FnRegion>>::decode(d)?;
             let captures = Vec::<Ty>::decode(d)?;
-            let count = u32::decode(d)? as usize;
+            let count = d.length()?;
             let mut projections = Vec::new();
             let valid = |term: FnRegion, earlier: usize| match term {
                 FnRegion::Bound(i) => i < bound,
@@ -741,7 +744,7 @@ if let TyKind::Value(value)=kind {
  if !valid{return Err(Error::new("invalid scalar constant"));}
 }
 if let TyKind::Alias(alias)=kind && alias.args.is_empty(){return Err(Error::new("missing associated self type"));}
-if let TyKind::Dynamic(object)=kind && object.assoc_names.len()!=object.assoc_tys.len(){return Err(Error::new("invalid object associated types"));}
+if let TyKind::Dynamic(object)=kind && (object.assoc_traits.len()!=object.assoc_names.len() || object.assoc_names.len()!=object.assoc_tys.len()){return Err(Error::new("invalid object associated types"));}
 let ty=Ty::new(kind);
 let mut depth=1;
 for child in encoded_type_children(ty) {
@@ -871,9 +874,11 @@ impl DecodedSignatureRows {
         );
         sigs.sized_dispatch.extend(rows.sized_dispatch);
         sigs.hidden.extend(rows.hidden);
+        sigs.coroutine_witnesses.extend(rows.coroutine_witnesses);
         sigs.array_lens.extend(rows.array_lens);
         sigs.arg_tys.extend(rows.arg_tys);
         sigs.unions.extend(rows.unions);
+        sigs.projecting_structs = Default::default();
         sigs.append_flib_indexes(items);
     }
 }
@@ -994,6 +999,23 @@ impl Signatures {
             .collect();
         unions.sort_unstable();
         unions.encode(e)?;
+        let mut witnesses: Vec<_> = self
+            .coroutine_witnesses
+            .iter()
+            .filter(|(id, _)| closure_owner_owned(&e.ids, id.owner))
+            .collect();
+        witnesses.sort_unstable_by_key(|(id, _)| {
+            let (kind, raw) = match id.owner {
+                ClosureOwner::Function(f) => (0u8, f.into_raw()),
+                ClosureOwner::Const(c) => (1u8, c.into_raw()),
+            };
+            (kind, raw, id.expr.into_raw())
+        });
+        witnesses.len().encode(e)?;
+        for (id, value) in witnesses {
+            id.encode(e)?;
+            value.encode(e)?;
+        }
         Ok(())
     }
 
@@ -1137,7 +1159,30 @@ impl Signatures {
             }
             self.unions.insert(id);
         }
+        for _ in 0..d.length()? {
+            let id = ClosureId::decode(d)?;
+            if d.ids.is_strict() && !closure_owner_owned(&d.ids, id.owner) {
+                return Err(Error::new("coroutine witness belongs to another crate"));
+            }
+            let types = Vec::<Ty>::decode(d)?;
+            if self
+                .coroutine_witnesses
+                .insert(id, Ty::list(&types))
+                .is_some()
+            {
+                return Err(Error::new("duplicate coroutine witness"));
+            }
+        }
         Ok(())
+    }
+}
+
+fn closure_owner_owned(ids: &flux_hir::flib::IdMap, owner: ClosureOwner) -> bool {
+    match owner {
+        ClosureOwner::Function(f) => {
+            ids.contains_owned(flux_hir::flib::IdKind::Function, f.into_raw())
+        }
+        ClosureOwner::Const(c) => ids.contains_owned(flux_hir::flib::IdKind::Const, c.into_raw()),
     }
 }
 
@@ -1206,6 +1251,7 @@ mod tests {
                 trait_: flux_hir::TraitId::from_raw(3),
                 name: Symbol::intern("Lending"),
                 args: &[],
+                assoc_traits: crate::ty::trait_id_list(&[flux_hir::TraitId::from_raw(3)]),
                 assoc_names: crate::ty::symbol_list(&[Symbol::intern("Output")]),
                 assoc_tys: Ty::list(&[output]),
             }
@@ -1369,6 +1415,97 @@ mod tests {
     }
 
     #[test]
+    fn coroutine_witnesses_round_trip_and_append_resets_projecting_structs() {
+        let owner_src = FunctionId::from_raw(3);
+        let owner_dst = FunctionId::from_raw(11);
+        let expr = flux_hir::ExprId::from_raw(7);
+        let closure_src = ClosureId {
+            owner: ClosureOwner::Function(owner_src),
+            expr,
+        };
+        let closure_dst = ClosureId {
+            owner: ClosureOwner::Function(owner_dst),
+            expr,
+        };
+        let mut sigs = Signatures::default();
+        sigs.coroutine_witnesses
+            .insert(closure_src, Ty::list(&[Ty::BOOL, Ty::int(IntTy::U32)]));
+        let mut map = IdMap::strict();
+        map.insert(IdKind::Function, 3, 0);
+        map.mark_owned(IdKind::Function, 3);
+        let mut e = Encoder::with_ids(map);
+        sigs.encode_flib(&mut e).unwrap();
+        let bytes = e.into_bytes();
+
+        let mut map = IdMap::strict();
+        map.insert(IdKind::Function, 0, 11);
+        map.mark_owned(IdKind::Function, 11);
+        let mut decoded = Signatures::default();
+        let mut d = Decoder::with_ids(&bytes, map.clone());
+        decoded
+            .decode_flib_into(&mut d, &ItemTree::default())
+            .unwrap();
+        d.finish().unwrap();
+        assert_eq!(
+            decoded.coroutine_witnesses.get(&closure_dst).copied(),
+            Some(Ty::list(&[Ty::BOOL, Ty::int(IntTy::U32)]))
+        );
+
+        let mut staged = Signatures::default();
+        let _ = staged.projecting_structs.0.set(Default::default());
+        assert!(staged.projecting_structs.0.get().is_some());
+        let mut d = Decoder::with_ids(&bytes, map);
+        DecodedSignatureRows::decode(&mut d)
+            .unwrap()
+            .append(&mut staged, &ItemTree::default());
+        assert_eq!(
+            staged.coroutine_witnesses.get(&closure_dst).copied(),
+            Some(Ty::list(&[Ty::BOOL, Ty::int(IntTy::U32)]))
+        );
+        assert!(
+            staged.projecting_structs.0.get().is_none(),
+            "appending decoded rows must invalidate cached projecting_structs"
+        );
+    }
+
+    #[test]
+    fn fn_sig_excessive_projection_count_is_rejected() {
+        let sig = FnSigTy {
+            regions: Some(FnPtrRegions::intern(0, 0, &[vec![]], &[])),
+            ..FnSigTy::new(&[], Ty::UNIT, false)
+        };
+        let mut e = Encoder::new();
+        sig.encode(&mut e).unwrap();
+        let mut bytes = e.into_bytes();
+        // Last 4 bytes encode the projection count (`0u32`).
+        let len = bytes.len();
+        bytes[len - 4..len].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(FnSigTy::decode(&mut Decoder::new(&bytes)).is_err());
+    }
+
+    #[test]
+    fn dyn_ty_assoc_traits_round_trip_and_disambiguate() {
+        let sup1 = flux_hir::TraitId::from_raw(1);
+        let sup2 = flux_hir::TraitId::from_raw(2);
+        let item = Symbol::intern("Item");
+        let d = DynTy {
+            callable: None,
+            quantified: None,
+            auto_traits: &[],
+            trait_: sup1,
+            name: Symbol::intern("Combined"),
+            args: &[],
+            assoc_traits: crate::ty::trait_id_list(&[sup1, sup2]),
+            assoc_names: crate::ty::symbol_list(&[item, item]),
+            assoc_tys: Ty::list(&[Ty::int(IntTy::U8), Ty::BOOL]),
+        };
+        assert_eq!(d.assoc_for(sup1, item), Some(Ty::int(IntTy::U8)));
+        assert_eq!(d.assoc_for(sup2, item), Some(Ty::BOOL));
+        let ty = Ty::new(TyKind::Dynamic(d));
+        assert_eq!(round_trip(&ty), ty);
+    }
+
+    #[test]
     fn malformed_and_unchecked_types_fail() {
         assert!(Ty::decode(&mut Decoder::new(&[255])).is_err());
         assert!(Ty::decode(&mut Decoder::new(&[5, 255, 255, 255, 255])).is_err());
@@ -1414,6 +1551,16 @@ mod type_form_tests {
         assert_eq!(encode(5, true), encode(6, true));
         assert_ne!(encode(5, false), encode(6, false));
 
+        let (_, _, hir) = flux_hir::lower_text("main.rs", "fn closure_identity_owner() {}");
+        let function = hir
+            .items
+            .functions
+            .iter()
+            .find_map(|(id, function)| {
+                (function.name.as_str() == "closure_identity_owner").then_some(id)
+            })
+            .unwrap();
+        let owner = ClosureOwner::Function(function);
         let types = crate::type_identity::TypeIds::default();
         let id = ClosureId {
             owner,
@@ -1423,9 +1570,9 @@ mod type_form_tests {
             id,
             &[ClosureKind::Fn.as_ty(), Ty::UNIT, Ty::UNIT],
         )]);
-        types.0.lock().unwrap().insert(ty, 1);
+        types.of(&hir.items, ty).unwrap();
         assert!(types.observes_closure(owner));
-        assert!(!types.observes_closure(ClosureOwner::Function(FunctionId::from_raw(3))));
+        assert!(!types.observes_closure(ClosureOwner::Const(ConstId::from_raw(0))));
     }
 
     #[test]
@@ -1482,6 +1629,7 @@ mod type_form_tests {
                 trait_,
                 name,
                 args,
+                assoc_traits: crate::ty::trait_id_list(&[trait_]),
                 assoc_names: crate::ty::symbol_list(&[name]),
                 assoc_tys: args,
             })),

@@ -397,10 +397,163 @@ pub(crate) fn liveness_where(
     include_drops: bool,
     held: Option<&HeldLocals>,
 ) -> Vec<Vec<u32>> {
+    let block_count = body.blocks.len();
+    if block_count == 0 {
+        return Vec::new();
+    }
+    let mut local_to_bit = vec![u32::MAX; body.locals.len()];
+    let mut bit_to_local = Vec::new();
+    for (local, &is_tracked) in tracked.iter().enumerate() {
+        if is_tracked {
+            local_to_bit[local] = bit_to_local.len() as u32;
+            bit_to_local.push(local as u32);
+        }
+    }
+    let bit_count = bit_to_local.len();
+    if bit_count == 0 {
+        return vec![Vec::new(); block_count];
+    }
+    let words = bit_count.div_ceil(64);
+    let total_words = block_count.saturating_mul(words);
+    // Dense `blocks × locals` bitsets are fast on small/medium CFGs but become
+    // quadratic on huge straight-line bodies with thousands of short-lived
+    // temporaries; fall back to sparse sorted lists above the budget.
+    if total_words > 16_384 {
+        return liveness_where_sparse(body, tracked, include_drops, held);
+    }
+    let mut gen_bits = vec![0u64; total_words];
+    let mut kill_bits = vec![0u64; total_words];
+    let mut held_start = held.map(|_| vec![0u64; total_words]);
+    let mut held_end = held.map(|_| vec![0u64; total_words]);
+
+    // Precompute per-block gen/kill and optional held masks once so the
+    // fixpoint loop never re-walks statements.
+    for (block, data) in body.blocks.iter() {
+        let base = block.index() * words;
+        let g = &mut gen_bits[base..base + words];
+        let k = &mut kill_bits[base..base + words];
+        let mut set = |local: Local, value: bool| {
+            let bit = local_to_bit[local.index()];
+            if bit == u32::MAX {
+                return;
+            }
+            let w = (bit as usize) / 64;
+            let mask = 1u64 << ((bit as usize) % 64);
+            if value {
+                g[w] |= mask;
+                k[w] &= !mask;
+            } else {
+                g[w] &= !mask;
+                k[w] |= mask;
+            }
+        };
+        terminator_transfer_with_drops(&data.terminator.kind, &mut set, include_drops);
+        for statement in data.statements.iter().rev() {
+            statement_transfer(&statement.kind, &mut set);
+        }
+        if let Some(held) = held {
+            let hs = &mut held_start.as_mut().unwrap()[base..base + words];
+            let he = &mut held_end.as_mut().unwrap()[base..base + words];
+            for (bit, &local) in bit_to_local.iter().enumerate() {
+                let w = bit / 64;
+                let mask = 1u64 << (bit % 64);
+                if held.at_start(block, local) {
+                    hs[w] |= mask;
+                }
+                if held.at_end(block, local) {
+                    he[w] |= mask;
+                }
+            }
+        }
+    }
+
+    // DFS postorder gives fast backward convergence on reducible CFGs.
+    let mut order = Vec::with_capacity(block_count);
+    let mut visited = vec![false; block_count];
+    let mut stack: Vec<(usize, bool)> = vec![(Body::entry().index(), false)];
+    while let Some((b, expanded)) = stack.pop() {
+        if expanded {
+            order.push(b);
+            continue;
+        }
+        if std::mem::replace(&mut visited[b], true) {
+            continue;
+        }
+        stack.push((b, true));
+        for succ in body.blocks[BasicBlock::from_raw(b as u32)]
+            .terminator
+            .successors()
+        {
+            if !visited[succ.index()] {
+                stack.push((succ.index(), false));
+            }
+        }
+    }
+    for b in (0..block_count).rev() {
+        if !visited[b] {
+            order.push(b);
+        }
+    }
+
+    let mut live_in = vec![0u64; total_words];
+    let mut live_out = vec![0u64; total_words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            let base = b * words;
+            let data = &body.blocks[BasicBlock::from_raw(b as u32)];
+            for w in 0..words {
+                live_out[base + w] = 0;
+            }
+            for succ in data.terminator.successors() {
+                let sbase = succ.index() * words;
+                for w in 0..words {
+                    live_out[base + w] |= live_in[sbase + w];
+                }
+            }
+            if let Some(he) = &held_end {
+                for w in 0..words {
+                    live_out[base + w] &= he[base + w];
+                }
+            }
+            let hs = held_start.as_deref();
+            for w in 0..words {
+                let mut new_in = (live_out[base + w] & !kill_bits[base + w]) | gen_bits[base + w];
+                if let Some(hs) = hs {
+                    new_in &= hs[base + w];
+                }
+                if new_in != live_in[base + w] {
+                    live_in[base + w] = new_in;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut result = vec![Vec::new(); block_count];
+    for (b, out) in result.iter_mut().enumerate() {
+        let base = b * words;
+        for w in 0..words {
+            let mut word = live_out[base + w];
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                out.push(bit_to_local[w * 64 + tz]);
+                word &= word - 1;
+            }
+        }
+    }
+    result
+}
+
+fn liveness_where_sparse(
+    body: &Body,
+    tracked: &[bool],
+    include_drops: bool,
+    held: Option<&HeldLocals>,
+) -> Vec<Vec<u32>> {
     let mut live_in = vec![Vec::new(); body.blocks.len()];
     let mut live_out = vec![Vec::new(); body.blocks.len()];
-    // The locals live at a point, and a list of them that may also have
-    // those since found dead.
     let mut live = BitSet::new_empty(body.locals.len());
     let mut members: Vec<u32> = Vec::new();
     let mut changed = true;
@@ -436,8 +589,6 @@ pub(crate) fn liveness_where(
             for statement in data.statements.iter().rev() {
                 statement_transfer(&statement.kind, &mut set);
             }
-            // Every set bit has an entry in members. Consume those bits here
-            // to reset the scratch set and keep each live local only once.
             members.retain(|&local| {
                 live.set(local as usize, false)
                     && held.is_none_or(|held| held.at_start(block, local))
@@ -1026,7 +1177,8 @@ impl Checker<'_> {
         let is_param = self.body.is_param(local);
         // A closure's borrow of what it captures, which must outlive the
         // function: rustc's E0373, at the closure.
-        if self.regions.escapes[id].is_some_and(|(c, _)| c != regions::Category::ClosureBounds)
+        let escape = self.regions.escape(id);
+        if escape.is_some_and(|(c, _)| c != regions::Category::ClosureBounds)
             && self.body.upvars.is_none()
             && let Some(closure) = self.capturing_closure(id)
         {
@@ -1037,7 +1189,7 @@ impl Checker<'_> {
             self.error(closure, message);
             return;
         }
-        if let Some((regions::Category::Return, at)) = self.regions.escapes[id]
+        if let Some((regions::Category::Return, at)) = escape
             && self.body.owner.is_some()
         {
             let reference = if at == loan.range {

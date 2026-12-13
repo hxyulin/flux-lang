@@ -151,7 +151,10 @@ fn source_trait_scopes_and_impls_match_rebuilt_indexes() {
     let owner = CrateId(first.items.crates.len() as u32 - 1);
     let load =
         |sigs| flux_ty::flib::LoadedTypes::new(&first.items, sigs, &[(owner, [1; 32])]).unwrap();
-    let fresh = load(typed.sigs.fork_for_extension());
+    let mut rebuild = typed.sigs.fork_for_extension();
+    rebuild.impl_index = Default::default();
+    rebuild.traits_in_scope = Default::default();
+    let fresh = load(rebuild);
     let dependency = first.items.crates[owner.0 as usize].root;
     let loaded = load(typed.sigs);
     let dependency_scope = loaded.signatures().traits_in_scope.get(dependency);

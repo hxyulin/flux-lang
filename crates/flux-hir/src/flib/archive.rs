@@ -240,7 +240,13 @@ fn write_item_records(
         .map(|(&k, &v)| (k, v))
         .collect();
     constants.encode(e)?;
-    items.native_libraries.encode(e)?;
+    let native: Vec<crate::NativeLibrary> = items
+        .crate_native_libraries
+        .iter()
+        .filter(|(owner, _)| *owner == krate)
+        .map(|(_, library)| *library)
+        .collect();
+    native.encode(e)?;
     // A whole program lowers this crate again from its MIR, without the
     // object that holds its `global_asm!`.
     let assembly: Vec<&String> = items
@@ -621,14 +627,20 @@ impl DecodedItems {
         items
             .global_assembly
             .extend(assembly.into_iter().map(|text| (krate, text)));
-        // Archives include transitive link requirements, so the same library
+        // Archives include each crate's link requirements; the same library
         // can arrive through several dependencies. Keep the first link order.
         if !native.is_empty() {
             let mut seen: rustc_hash::FxHashSet<_> =
                 items.native_libraries.iter().copied().collect();
-            items
-                .native_libraries
-                .extend(native.into_iter().filter(|library| seen.insert(*library)));
+            for library in native {
+                let owned = (krate, library);
+                if !items.crate_native_libraries.contains(&owned) {
+                    items.crate_native_libraries.push(owned);
+                }
+                if seen.insert(library) {
+                    items.native_libraries.push(library);
+                }
+            }
         }
         for &index in &indices.traits {
             let id = Idx::from_raw(index);

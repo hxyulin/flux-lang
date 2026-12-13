@@ -31,7 +31,7 @@ use crate::item_tree::{
 use crate::{Diagnostic, FileId, FunctionId, MacroId, StructId};
 
 /// A namespace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ns {
     Types,
     Values,
@@ -124,10 +124,10 @@ pub struct DefMap {
     /// Names whose import failed, by module: uses of them are not
     /// reported again.
     pub failed_imports: FxHashSet<(ModuleId, Symbol)>,
-    /// How many unresolved imports could still bind each name, while
-    /// imports are being resolved: what the name means otherwise, through
+    /// How many unresolved imports could still bind each `(module, name, ns)`
+    /// while imports are being resolved: what the name means otherwise, through
     /// a glob or from outside the module, is not known yet.
-    undetermined: FxHashMap<(ModuleId, Symbol), u32>,
+    undetermined: FxHashMap<(ModuleId, Symbol, Ns), u32>,
 }
 
 impl DefMap {
@@ -143,12 +143,18 @@ impl DefMap {
         Arc::make_mut(&mut self.scopes[module.index()])
     }
 
-    /// Whether an unresolved import could bind `name` in `module` over
-    /// `binding`, what it means there now.
-    fn is_undetermined(&self, module: ModuleId, name: Symbol, binding: Option<&Binding>) -> bool {
+    /// Whether an unresolved import could bind `name` in `module`'s namespace
+    /// `ns` over `binding`, what it means there now.
+    fn is_undetermined(
+        &self,
+        module: ModuleId,
+        name: Symbol,
+        ns: Ns,
+        binding: Option<&Binding>,
+    ) -> bool {
         !self.undetermined.is_empty()
             && !binding.is_some_and(|b| matches!(b.kind, BindingKind::Item | BindingKind::Import))
-            && self.undetermined.contains_key(&(module, name))
+            && self.undetermined.contains_key(&(module, name, ns))
     }
 }
 
@@ -416,7 +422,8 @@ impl ItemTree {
                 }
                 // A failed import's name shadows the prelude's, as rustc's
                 // dummy binding does.
-                if self.failed_import(from, first) && self.scope_binding(from, first, ns).is_none()
+                if self.failed_import(from, first)
+                    && self.scope_binding(from, first, first_ns).is_none()
                 {
                     return Err(ResolveError::Reported);
                 }
@@ -467,7 +474,7 @@ impl ItemTree {
             let last = i + 1 == segments.len();
             let ns_here = if last { ns } else { Ns::Types };
             let binding = self.def_map.scopes[module.index()].ns(ns_here).get(&name);
-            if self.def_map.is_undetermined(module, name, binding) {
+            if self.def_map.is_undetermined(module, name, ns_here, binding) {
                 return Err(ResolveError::NotFound {
                     segment: i,
                     module: Some(module),
@@ -751,7 +758,7 @@ impl ItemTree {
 
     /// The binding of `name` in the scope of `module`, or for a block, of
     /// the innermost module around it with one.
-    fn scope_binding(&self, module: ModuleId, name: Symbol, ns: Ns) -> Option<Binding> {
+    pub(crate) fn scope_binding(&self, module: ModuleId, name: Symbol, ns: Ns) -> Option<Binding> {
         let mut module = module;
         loop {
             if let Some(&binding) = self.def_map.scopes[module.index()].ns(ns).get(&name) {
@@ -771,7 +778,7 @@ impl ItemTree {
         let mut module = module;
         while !self.def_map.undetermined.is_empty() {
             let binding = self.def_map.scopes[module.index()].ns(ns).get(&name);
-            if self.def_map.is_undetermined(module, name, binding) {
+            if self.def_map.is_undetermined(module, name, ns, binding) {
                 return true;
             }
             let data = &self.modules[module];
@@ -1179,10 +1186,12 @@ fn find_prelude(items: &ItemTree, krate: Symbol, edition: &str) -> Option<Module
 /// Resolves every `use` from `from` on, repeating until no import makes
 /// progress.
 fn resolve_imports(items: &mut ItemTree, from: usize) {
+    const ALL_NS: [Ns; 3] = [Ns::Types, Ns::Values, Ns::Macros];
+
     // Modern imports probe the extern prelude as well as lexical modules.
     // Rust loads that metadata even when a same-named local module wins;
     // explicit `self::`/`crate::` imports and 2015 imports do not probe it.
-    for u in &items.uses[from..] {
+    for u in items.uses.iter_from(from) {
         if items.edition(u.module) != flux_syntax::Edition::E2015
             && u.path.anchor == PathAnchor::Plain
             && let Some(&name) = u.path.segments.first()
@@ -1191,9 +1200,19 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
         }
     }
 
-    let mut pending: Vec<(usize, u8)> = (from..items.uses.len())
+    let mut pending: Vec<(usize, u8, u8)> = (from..items.uses.len())
         .filter(|&i| items.uses[i].kind != UseKind::Glob)
-        .map(|i| (i, 0b111))
+        .map(|i| {
+            let mask = if matches!(
+                items.uses[i].kind,
+                UseKind::Module(_) | UseKind::Anonymous { module_only: true }
+            ) {
+                0b001
+            } else {
+                0b111
+            };
+            (i, mask, mask)
+        })
         .collect();
     let mut globs: Vec<_> = (from..items.uses.len())
         .filter(|&i| items.uses[i].kind == UseKind::Glob)
@@ -1209,31 +1228,53 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
     };
     let mut private_imports = FxHashMap::default();
     let mut reexports = vec![(false, None); items.uses.len() - from];
-    for u in &items.uses[from..] {
-        if let UseKind::Named(name) | UseKind::Module(name) = u.kind {
-            let key = (u.module, name);
-            *items.def_map.undetermined.entry(key).or_default() += 1;
+    for u in items.uses.iter_from(from) {
+        match u.kind {
+            UseKind::Named(name) => {
+                for ns in ALL_NS {
+                    *items
+                        .def_map
+                        .undetermined
+                        .entry((u.module, name, ns))
+                        .or_default() += 1;
+                }
+            }
+            UseKind::Module(name) => {
+                *items
+                    .def_map
+                    .undetermined
+                    .entry((u.module, name, Ns::Types))
+                    .or_default() += 1;
+            }
+            _ => {}
         }
     }
     loop {
         let mut progress = false;
         let mut still = Vec::new();
-        for &(i, mut remaining) in &pending {
+        for &(i, mut remaining, initial) in &pending {
             // An import does not shadow the names of its own path.
             let binds = match items.uses[i].kind {
                 UseKind::Named(name) | UseKind::Module(name) => Some((items.uses[i].module, name)),
                 _ => None,
             };
-            let held = binds.is_some_and(|key| {
-                remaining == 0b111 && release_import(&mut items.def_map.undetermined, key)
-            });
+            let mut held_mask = 0u8;
+            if let Some((module, name)) = binds {
+                for (bit, ns) in ALL_NS.into_iter().enumerate() {
+                    if remaining & (1 << bit) != 0
+                        && release_import(&mut items.def_map.undetermined, (module, name, ns))
+                    {
+                        held_mask |= 1 << bit;
+                    }
+                }
+            }
             let u = &items.uses[i];
             let module_only = matches!(
                 u.kind,
                 UseKind::Module(_) | UseKind::Anonymous { module_only: true }
             );
             let mut found = [None; 3];
-            for (bit, ns) in [Ns::Types, Ns::Values, Ns::Macros].into_iter().enumerate() {
+            for (bit, ns) in ALL_NS.into_iter().enumerate() {
                 if remaining & (1 << bit) == 0 {
                     continue;
                 }
@@ -1279,11 +1320,26 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
                     remaining &= !(1 << bit);
                 }
             }
-            if found.iter().all(Option::is_none) {
-                if let Some(key) = binds.filter(|_| held) {
-                    *items.def_map.undetermined.entry(key).or_default() += 1;
+            let resolved_any = found.iter().any(Option::is_some);
+            // Imports rooted directly in an already-finished dependency crate
+            // cannot gain new namespaces in later passes of this crate.
+            if resolved_any && remaining != 0 && import_from_finished_crate(items, u) {
+                remaining = 0;
+            }
+            if let Some((module, name)) = binds {
+                let restore = remaining & held_mask;
+                for (bit, ns) in ALL_NS.into_iter().enumerate() {
+                    if restore & (1 << bit) != 0 {
+                        *items
+                            .def_map
+                            .undetermined
+                            .entry((module, name, ns))
+                            .or_default() += 1;
+                    }
                 }
-                still.push((i, remaining));
+            }
+            if !resolved_any {
+                still.push((i, remaining, initial));
                 continue;
             }
             progress = true;
@@ -1304,7 +1360,7 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
             // Finding a module does not finish an import's value or macro
             // namespace: a later reexport may provide either binding.
             if remaining != 0 {
-                still.push((i, remaining));
+                still.push((i, remaining, initial));
             }
         }
         pending = still;
@@ -1368,8 +1424,8 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
         };
         error(items, import.file, import.range, message);
     }
-    for (i, remaining) in pending {
-        if remaining != 0b111 {
+    for (i, remaining, initial) in pending {
+        if remaining != initial {
             continue;
         }
         if let Some((segment, message)) = private_imports.remove(&i) {
@@ -1399,11 +1455,43 @@ fn resolve_imports(items: &mut ItemTree, from: usize) {
     }
 }
 
+/// Whether `u` resolves directly into a completed dependency crate whose scopes
+/// are already frozen during this crate's import resolution.
+fn import_from_finished_crate(items: &ItemTree, u: &crate::item_tree::Use) -> bool {
+    let own = items.modules[u.module].krate;
+    match u.path.anchor {
+        PathAnchor::DefinitionCrate(krate) => krate != own,
+        PathAnchor::Global
+            if u.path.edition.unwrap_or_else(|| items.edition(u.module))
+                != flux_syntax::Edition::E2015 =>
+        {
+            u.path
+                .segments
+                .first()
+                .and_then(|&first| {
+                    items
+                        .extern_crate(first, u.module)
+                        .or_else(|| items.any_crate(first, u.module))
+                })
+                .is_some_and(|root| items.modules[root].krate != own)
+        }
+        PathAnchor::Plain if u.path.segments.len() >= 2 => {
+            let first = u.path.segments[0];
+            items.scope_binding(u.module, first, Ns::Types).is_none()
+                && !items.import_may_bind(u.module, first, Ns::Types)
+                && items
+                    .extern_crate(first, u.module)
+                    .is_some_and(|root| items.modules[root].krate != own)
+        }
+        _ => false,
+    }
+}
+
 /// Takes one import that binds `key` out of `undetermined`; whether there
 /// was one.
 fn release_import(
-    undetermined: &mut FxHashMap<(ModuleId, Symbol), u32>,
-    key: (ModuleId, Symbol),
+    undetermined: &mut FxHashMap<(ModuleId, Symbol, Ns), u32>,
+    key: (ModuleId, Symbol, Ns),
 ) -> bool {
     match undetermined.get_mut(&key) {
         None => false,
@@ -1718,7 +1806,7 @@ fn apply_glob(items: &mut ItemTree, index: usize, source: GlobSource) -> bool {
                 .iter()
                 .filter(|(name, b)| {
                     b.kind != BindingKind::AmbiguousGlob
-                        && !items.def_map.is_undetermined(source, **name, Some(b))
+                        && !items.def_map.is_undetermined(source, **name, ns, Some(b))
                         && items.is_visible(b.vis, module)
                         && (ns != Ns::Values || constructor_importable(items, b.def, module))
                 })
@@ -1799,9 +1887,23 @@ fn glob_provides(
                 Ok(Resolved::Def(Def::Module(source))) => items.def_map.scopes[source.index()]
                     .ns(ns)
                     .get(&name)
-                    .is_some_and(|binding| binding.def == def),
-                Ok(Resolved::Def(Def::Struct(e))) => {
-                    matches!(def, Def::Variant(of, _) if of == e)
+                    .is_some_and(|binding| {
+                        binding.def == def
+                            && binding.kind != BindingKind::AmbiguousGlob
+                            && items.is_visible(binding.vis, module)
+                            && (ns != Ns::Values
+                                || constructor_importable(items, binding.def, module))
+                    }),
+                Ok(Resolved::Def(Def::Struct(e))) if items.structs[e].is_enum() => {
+                    matches!(def, Def::Variant(of, v) if of == e && {
+                        let variant = items.structs[e].variant(v);
+                        variant.name == name
+                            && match ns {
+                                Ns::Types => true,
+                                Ns::Values => variant.kind != StructKind::Record,
+                                Ns::Macros => false,
+                            }
+                    })
                 }
                 _ => false,
             }
@@ -1810,6 +1912,9 @@ fn glob_provides(
 
 /// The variants of enum `e` in namespace `ns`, as bindings in its scope.
 fn enum_variants(items: &ItemTree, e: StructId, ns: Ns) -> Vec<(Symbol, Binding)> {
+    if ns == Ns::Macros {
+        return Vec::new();
+    }
     let data = &items.structs[e];
     data.variants
         .iter()
@@ -2048,18 +2153,14 @@ fn resolve_impls(items: &mut ItemTree, from: usize) {
     targets.sort_by_key(|(_, assoc)| assoc.first().map(|&a| item_info(items, a).2));
     for (target, mut assoc) in targets {
         assoc.sort_by_key(|&a| item_info(items, a).2);
-        let mut seen: Vec<AssocItem> = Vec::new();
+        let mut seen: FxHashMap<Symbol, AssocItem> = FxHashMap::default();
         for item in assoc {
             let (name, owner, _, file, range) = item_info(items, item);
             let Some(name) = name else {
                 continue;
             };
-            let first = seen
-                .iter()
-                .copied()
-                .find(|&s| item_info(items, s).0 == Some(name));
-            let Some(first) = first else {
-                seen.push(item);
+            let Some(&first) = seen.get(&name) else {
+                seen.insert(name, item);
                 continue;
             };
             // rustc reports the later definition when both are in one

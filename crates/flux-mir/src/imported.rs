@@ -637,7 +637,7 @@ impl ImportedMir {
         let mut vtables = FxHashSet::default();
         visit_value_references(
             values,
-            Some(&self.mir.const_values),
+            Some((&self.mir.const_values, items, sigs)),
             |reference| match reference {
                 ValueReference::Function(instance) => {
                     referenced.insert(instance.function);

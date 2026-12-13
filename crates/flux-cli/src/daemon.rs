@@ -28,12 +28,13 @@ use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::flib::executable::Stamp;
 
@@ -43,7 +44,9 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags,
 };
 
-const GREETING: &[u8; 8] = b"FLUXD-v1";
+const GREETING: &[u8; 8] = b"FLUXD-v2";
+const COOKIE_LEN: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The largest request a client may send.
 const MAX_REQUEST: u32 = 64 << 20;
 /// Shell, terminal and session bookkeeping, which differs between a
@@ -81,8 +84,6 @@ const WATCH_NOW: Timespec = Timespec {
     tv_nsec: 0,
 };
 
-static SERVING: AtomicBool = AtomicBool::new(false);
-
 /// The directories of the local packages the last build planned, and its
 /// lockfile.
 static PLANNED: Mutex<Option<(Vec<PathBuf>, PathBuf)>> = Mutex::new(None);
@@ -102,7 +103,7 @@ pub(crate) fn watch_packages<'a>(manifests: impl Iterator<Item = &'a Path>, lock
 
 /// Whether this process is a daemon, which keeps lowered code between builds.
 pub(crate) fn serving() -> bool {
-    SERVING.load(Ordering::Relaxed)
+    flux_driver::session::daemon_serving()
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -113,11 +114,233 @@ struct Request {
     environment: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
-/// The daemon's socket: `FLUX_DAEMON_SOCKET`, or one named after the
-/// compiler executable.
-fn socket_path(compiler: Option<&Path>) -> Result<PathBuf, String> {
+enum SocketTarget {
+    Explicit(PathBuf),
+    Default { dir: PathBuf, path: PathBuf },
+}
+
+impl SocketTarget {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Explicit(path) | Self::Default { path, .. } => path,
+        }
+    }
+}
+
+fn current_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn default_runtime_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("fluxd-{}", current_uid()))
+}
+
+fn verify_private_dir(dir: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("cannot inspect daemon directory {}: {e}", dir.display()))?;
+    if !metadata.file_type().is_dir() {
+        return Err(format!(
+            "refusing non-directory daemon runtime path {}",
+            dir.display()
+        ));
+    }
+    if metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(format!(
+            "refusing insecure daemon runtime directory {}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot create daemon runtime directory {}: {error}",
+                dir.display()
+            ));
+        }
+    }
+    verify_private_dir(dir)
+}
+
+fn verify_private_socket(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect daemon socket {}: {e}", path.display()))?;
+    if !metadata.file_type().is_socket() {
+        return Err(format!("not a daemon socket: {}", path.display()));
+    }
+    if metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(format!(
+            "refusing insecure daemon socket {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_private_file(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect daemon file {}: {e}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular daemon file {}",
+            path.display()
+        ));
+    }
+    if metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(format!("refusing insecure daemon file {}", path.display()));
+    }
+    Ok(())
+}
+
+fn verify_peer_uid(stream: &UnixStream) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let cred = rustix::net::sockopt::socket_peercred(stream)
+            .map_err(|e| format!("cannot verify daemon peer credentials: {e}"))?;
+        if cred.uid != rustix::process::geteuid() {
+            return Err("refusing daemon connection from another user".into());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+    Ok(())
+}
+
+fn companion_path(socket: &Path, suffix: &str) -> PathBuf {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+fn lock_path(socket: &Path) -> PathBuf {
+    companion_path(socket, ".lock")
+}
+
+fn cookie_path(socket: &Path) -> PathBuf {
+    companion_path(socket, ".cookie")
+}
+
+fn generate_cookie() -> [u8; COOKIE_LEN] {
+    let mut cookie = [0u8; COOKIE_LEN];
+    if let Ok(mut random) = std::fs::File::open("/dev/urandom")
+        && random.read_exact(&mut cookie).is_ok()
+    {
+        return cookie;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    if let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        hasher.update(&elapsed.as_nanos().to_le_bytes());
+    }
+    cookie.copy_from_slice(&hasher.finalize().as_bytes()[..COOKIE_LEN]);
+    cookie
+}
+
+fn server_proof(cookie: &[u8; COOKIE_LEN]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"flux-daemon-server-v2");
+    hasher.update(cookie);
+    *hasher.finalize().as_bytes()
+}
+
+fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0u8, |diff, (&a, &b)| diff | (a ^ b))
+            == 0
+}
+
+fn write_private_cookie(path: &Path, cookie: &[u8; COOKIE_LEN]) -> Result<(u64, u64), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (temporary, mut file) = loop {
+        let name = format!(
+            ".fluxd-cookie-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let temporary = parent.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create daemon cookie: {e}")),
+        }
+    };
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let cleanup = Cleanup(temporary);
+    file.write_all(cookie)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("cannot write daemon cookie: {e}"))?;
+    drop(file);
+    std::fs::rename(&cleanup.0, path).map_err(|e| format!("cannot install daemon cookie: {e}"))?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn read_private_cookie(path: &Path) -> Result<[u8; COOKIE_LEN], String> {
+    verify_private_file(path)?;
+    let mut bytes = Vec::with_capacity(COOKIE_LEN + 1);
+    std::fs::File::open(path)
+        .map_err(|e| format!("cannot open daemon cookie: {e}"))?
+        .take((COOKIE_LEN + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read daemon cookie: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| "invalid daemon cookie length".into())
+}
+
+fn acquire_socket_lock(socket: &Path) -> Result<std::fs::File, String> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path(socket))
+        .map_err(|e| format!("cannot open daemon lockfile: {e}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "a flux daemon for this compiler is already listening on {}",
+            socket.display()
+        )),
+        Err(error) => Err(format!("cannot lock daemon socket: {error}")),
+    }
+}
+
+/// The daemon's socket: `FLUX_DAEMON_SOCKET`, or one in a user-private
+/// `0o700` runtime directory named after the compiler executable.
+fn socket_target(compiler: Option<&Path>) -> Result<SocketTarget, String> {
     if let Some(path) = std::env::var_os("FLUX_DAEMON_SOCKET") {
-        return Ok(PathBuf::from(path));
+        return Ok(SocketTarget::Explicit(PathBuf::from(path)));
     }
     let executable = match compiler {
         Some(path) => path.to_path_buf(),
@@ -126,7 +349,9 @@ fn socket_path(compiler: Option<&Path>) -> Result<PathBuf, String> {
     let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
     let digest = crate::flib::digest(executable.as_os_str().as_bytes());
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    Ok(std::env::temp_dir().join(format!("flux-daemon-{key}.sock")))
+    let dir = default_runtime_dir();
+    let path = dir.join(format!("{key}.sock"));
+    Ok(SocketTarget::Default { dir, path })
 }
 
 /// A program that a request runs. The daemon sends it to the client.
@@ -212,7 +437,26 @@ pub(crate) fn forward(args: &[OsString], compiler: Option<&Path>) -> Option<Forw
     }) {
         return None;
     }
-    let mut stream = UnixStream::connect(socket_path(compiler).ok()?).ok()?;
+    let target = socket_target(compiler).ok()?;
+    if let SocketTarget::Default { dir, .. } = &target {
+        verify_private_dir(dir).ok()?;
+    }
+    let path = target.path();
+    verify_private_socket(path).ok()?;
+    let cookie = read_private_cookie(&cookie_path(path)).ok()?;
+    let mut stream = UnixStream::connect(path).ok()?;
+    verify_peer_uid(&stream).ok()?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).ok()?;
+    let mut hello = [0u8; GREETING.len() + COOKIE_LEN];
+    hello[..GREETING.len()].copy_from_slice(GREETING);
+    hello[GREETING.len()..].copy_from_slice(&cookie);
+    stream.write_all(&hello).ok()?;
+    let mut proof = [0u8; 32];
+    stream.read_exact(&mut proof).ok()?;
+    if !ct_eq(&proof, &server_proof(&cookie)) {
+        return None;
+    }
     let request = Request {
         args: args.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
         directory: std::env::current_dir().ok()?.into_os_string().into_vec(),
@@ -238,6 +482,8 @@ pub(crate) fn forward(args: &[OsString], compiler: Option<&Path>) -> Option<Forw
     for part in parts {
         stream.write_all(part).ok()?;
     }
+    stream.set_read_timeout(None).ok()?;
+    stream.set_write_timeout(None).ok()?;
     let mut answer = [0];
     stream.read_exact(&mut answer).ok()?;
     match answer[0] {
@@ -321,12 +567,13 @@ impl State {
     }
 
     /// The variables whose values differ, by name.
-    fn differences(&self, variables: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<String> {
-        let theirs = environment(
-            variables
-                .into_iter()
-                .map(|(name, value)| (OsString::from_vec(name), OsString::from_vec(value))),
-        );
+    fn differences(&self, request: &Request) -> Vec<String> {
+        let theirs = environment(request.environment.iter().map(|(name, value)| {
+            (
+                OsString::from_vec(name.clone()),
+                OsString::from_vec(value.clone()),
+            )
+        }));
         let mut names: Vec<_> = self
             .environment
             .iter()
@@ -448,37 +695,87 @@ impl Watch {
     }
 }
 
-/// Removes the socket when the daemon stops.
-struct Socket(PathBuf);
+/// Removes the socket and its cookie when the daemon stops, only if their
+/// device and inode still match the ones this daemon created.
+struct Socket {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    cookie_path: PathBuf,
+    cookie_dev: u64,
+    cookie_ino: u64,
+}
+
+fn remove_if_same_inode(path: &Path, dev: u64, ino: u64) {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.dev() == dev
+        && metadata.ino() == ino
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        remove_if_same_inode(&self.path, self.dev, self.ino);
+        remove_if_same_inode(&self.cookie_path, self.cookie_dev, self.cookie_ino);
+    }
+}
+
+/// Restores the daemon's own standard streams on early return or unwinding.
+struct RestoreStreams<'a>(&'a Streams);
+
+impl RestoreStreams<'_> {
+    fn restore(self) -> std::io::Result<()> {
+        let result = self.0.install();
+        std::mem::forget(self);
+        result
+    }
+}
+
+impl Drop for RestoreStreams<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.install();
     }
 }
 
 /// Serves builds until the compiler changes on disk. A watching daemon
 /// builds again in the background after the last build's sources change.
 pub(crate) fn serve(watching: bool) -> Result<ExitCode, String> {
-    let path = socket_path(None)?;
-    if UnixStream::connect(&path).is_ok() {
+    let target = socket_target(None)?;
+    if let SocketTarget::Default { dir, .. } = &target {
+        ensure_private_dir(dir)?;
+    }
+    let bind_path = target.path();
+    let path = std::path::absolute(bind_path).map_err(|e| e.to_string())?;
+    let _lock = acquire_socket_lock(&path)?;
+    if UnixStream::connect(bind_path).is_ok() {
         return Err(format!(
             "a flux daemon for this compiler is already listening on {}",
             path.display()
         ));
     }
     let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)
+    let cookie = generate_cookie();
+    let cookie_file = cookie_path(&path);
+    let (cookie_dev, cookie_ino) = write_private_cookie(&cookie_file, &cookie)?;
+    let listener = UnixListener::bind(bind_path)
         .map_err(|e| format!("cannot listen on {}: {e}", path.display()))?;
-    let _socket = Socket(path.clone());
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
-    }
+    let socket_meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    let _socket = Socket {
+        path: path.clone(),
+        dev: socket_meta.dev(),
+        ino: socket_meta.ino(),
+        cookie_path: cookie_file,
+        cookie_dev,
+        cookie_ino,
+    };
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
     let state = State::capture()?;
     let own = Streams::save().map_err(|e| format!("cannot keep the daemon's streams: {e}"))?;
-    SERVING.store(true, Ordering::Relaxed);
+    let _session = flux_driver::session::enter_daemon_serving();
+    let _defer_hook = flux_driver::session::install_defer_hook(defer);
     flux_codegen::enable_reuse();
     eprintln!("flux daemon: listening on {}", path.display());
     let mut readiness = [PollFd::new(&listener, PollFlags::IN)];
@@ -529,7 +826,13 @@ pub(crate) fn serve(watching: bool) -> Result<ExitCode, String> {
             }
             Err(error) => return Err(format!("cannot accept daemon request: {error}")),
         };
-        match handle(&state, &own, stream, watching.then_some(&mut watch)) {
+        match handle(
+            &state,
+            &own,
+            &cookie,
+            stream,
+            watching.then_some(&mut watch),
+        ) {
             Ok(true) => {}
             Ok(false) => break,
             Err(error) => eprintln!("flux daemon: {error}"),
@@ -537,6 +840,7 @@ pub(crate) fn serve(watching: bool) -> Result<ExitCode, String> {
         // Check for saves made during the request as soon as the queue is idle.
         timeout = watch.as_ref().map(|_| &WATCH_NOW);
     }
+    flux_driver::Session::clear_caches();
     eprintln!("flux daemon: stopped");
     Ok(ExitCode::SUCCESS)
 }
@@ -545,10 +849,11 @@ pub(crate) fn serve(watching: bool) -> Result<ExitCode, String> {
 fn handle(
     state: &State,
     own: &Streams,
+    cookie: &[u8; COOKIE_LEN],
     mut stream: UnixStream,
     watch: Option<&mut Option<Watch>>,
 ) -> Result<bool, String> {
-    let (streams, request) = receive(&stream)?;
+    let (streams, request) = receive(&mut stream, cookie)?;
     let refuse = |stream: &mut UnixStream, reason: &str| {
         let _ = stream.write_all(b"R");
         let _ = stream.write_all(reason.as_bytes());
@@ -560,7 +865,7 @@ fn handle(
         );
         return Ok(false);
     }
-    let differences = state.differences(request.environment);
+    let differences = state.differences(&request);
     if !differences.is_empty() {
         let shown = differences.iter().take(5).cloned().collect::<Vec<_>>();
         let more = differences.len().saturating_sub(shown.len());
@@ -580,13 +885,20 @@ fn handle(
         return Ok(true);
     }
     stream.write_all(b"A").map_err(|e| e.to_string())?;
+    let restore = RestoreStreams(own);
     streams.install().map_err(|e| e.to_string())?;
     drop(streams);
-    crate::flib_build::forget_shown_warnings();
+    let _request_env = flux_metadata::env::OverrideGuard::install(
+        request
+            .environment
+            .into_iter()
+            .map(|(name, value)| (OsString::from_vec(name), OsString::from_vec(value))),
+    );
+    flux_driver::Session::forget_shown_warnings();
     let args: Vec<_> = request.args.into_iter().map(OsString::from_vec).collect();
     let started = SystemTime::now();
     let (code, healthy, programs) = build(args.clone())?;
-    own.install().map_err(|e| e.to_string())?;
+    restore.restore().map_err(|e| e.to_string())?;
     let _ = stream.write_all(&[code]);
     if code == 0 {
         let programs = postcard::to_allocvec(&programs).map_err(|e| e.to_string())?;
@@ -614,13 +926,14 @@ fn rebuild(own: &Streams, watch: &mut Option<Watch>) -> Result<bool, String> {
         "flux daemon: sources changed; building {} again",
         current.directory.display()
     );
+    let restore = RestoreStreams(own);
     Streams::null()
         .and_then(|null| null.install())
         .map_err(|e| e.to_string())?;
-    crate::flib_build::forget_shown_warnings();
+    flux_driver::Session::forget_shown_warnings();
     let started = SystemTime::now();
     let result = build(current.args.clone());
-    own.install().map_err(|e| e.to_string())?;
+    restore.restore().map_err(|e| e.to_string())?;
     // A background build runs no programs.
     let (_, healthy, _) = result?;
     let (args, directory) = (current.args.clone(), current.directory.clone());
@@ -651,12 +964,41 @@ fn build(args: Vec<OsString>) -> Result<(u8, bool, Vec<Deferred>), String> {
     })
 }
 
-fn receive(stream: &UnixStream) -> Result<(Streams, Request), String> {
+fn receive(
+    stream: &mut UnixStream,
+    cookie: &[u8; COOKIE_LEN],
+) -> Result<(Streams, Request), String> {
+    receive_with_timeout(stream, cookie, HANDSHAKE_TIMEOUT)
+}
+
+fn receive_with_timeout(
+    stream: &mut UnixStream,
+    cookie: &[u8; COOKIE_LEN],
+    timeout: Duration,
+) -> Result<(Streams, Request), String> {
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    verify_peer_uid(stream)?;
+    let mut hello = [0u8; GREETING.len() + COOKIE_LEN];
+    stream.read_exact(&mut hello).map_err(|e| e.to_string())?;
+    if &hello[..GREETING.len()] != GREETING {
+        return Err("a client sent an unknown greeting".into());
+    }
+    if !ct_eq(&hello[GREETING.len()..], cookie) {
+        return Err("a client failed daemon authentication".into());
+    }
+    stream
+        .write_all(&server_proof(cookie))
+        .map_err(|e| e.to_string())?;
     let mut greeting = [0; GREETING.len()];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let received = rustix::net::recvmsg(
-        stream,
+        &*stream,
         &mut [IoSliceMut::new(&mut greeting)],
         &mut control,
         RecvFlags::empty(),
@@ -674,7 +1016,6 @@ fn receive(stream: &UnixStream) -> Result<(Streams, Request), String> {
     let [input, output, error]: [OwnedFd; 3] = fds
         .try_into()
         .map_err(|_| "a client sent no standard streams")?;
-    let mut stream = stream;
     stream
         .read_exact(&mut greeting[received.bytes..])
         .map_err(|e| e.to_string())?;
@@ -689,6 +1030,8 @@ fn receive(stream: &UnixStream) -> Result<(Streams, Request), String> {
     }
     let mut bytes = vec![0; length as usize];
     stream.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(None).map_err(|e| e.to_string())?;
     let request = postcard::from_bytes(&bytes).map_err(|e| e.to_string())?;
     Ok((
         Streams {
@@ -750,4 +1093,133 @@ fn exit_byte(code: ExitCode) -> u8 {
     (0..=u8::MAX)
         .find(|&value| ExitCode::from(value) == code)
         .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fxd-t-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn private_runtime_dir_enforces_mode_and_rejects_symlinks() {
+        let root = scratch_dir("dir");
+        let runtime = root.join("runtime");
+        ensure_private_dir(&runtime).unwrap();
+        let meta = std::fs::symlink_metadata(&runtime).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        assert_eq!(meta.uid(), current_uid());
+
+        // Group/world-accessible directory must be refused.
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify_private_dir(&runtime).is_err());
+
+        // Symlink to a 0o700 directory must also be refused.
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&runtime, &link).unwrap();
+        assert!(verify_private_dir(&link).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn socket_lock_prevents_concurrent_daemons_and_inode_drop_protects_replacement() {
+        let root = scratch_dir("lock");
+        let sock = root.join("d.sock");
+        let lock = acquire_socket_lock(&sock).unwrap();
+        assert!(acquire_socket_lock(&sock).is_err());
+        drop(lock);
+        let _relocked = acquire_socket_lock(&sock).unwrap();
+
+        let cookie = cookie_path(&sock);
+        let (cookie_dev, cookie_ino) = write_private_cookie(&cookie, &generate_cookie()).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let meta = std::fs::symlink_metadata(&sock).unwrap();
+        let guard = Socket {
+            path: sock.clone(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            cookie_path: cookie.clone(),
+            cookie_dev,
+            cookie_ino,
+        };
+        drop(listener);
+        // Simulate another process replacing both files with new inodes.
+        std::fs::remove_file(&sock).unwrap();
+        let replacement = UnixListener::bind(&sock).unwrap();
+        write_private_cookie(&cookie, &generate_cookie()).unwrap();
+        drop(guard);
+        assert!(sock.exists(), "drop removed a replaced socket inode");
+        assert!(cookie.exists(), "drop removed a replaced cookie inode");
+
+        // Matching inode is removed on drop.
+        let meta2 = std::fs::symlink_metadata(&sock).unwrap();
+        let cmeta2 = std::fs::symlink_metadata(&cookie).unwrap();
+        drop(replacement);
+        let guard2 = Socket {
+            path: sock.clone(),
+            dev: meta2.dev(),
+            ino: meta2.ino(),
+            cookie_path: cookie.clone(),
+            cookie_dev: cmeta2.dev(),
+            cookie_ino: cmeta2.ino(),
+        };
+        drop(guard2);
+        assert!(!sock.exists());
+        assert!(!cookie.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn receive_times_out_on_stalled_client_and_rejects_bad_cookie() {
+        let cookie = generate_cookie();
+        let (mut server, _stalled_client) = UnixStream::pair().unwrap();
+        let err = receive_with_timeout(&mut server, &cookie, Duration::from_millis(50))
+            .err()
+            .expect("stalled client must time out");
+        assert!(!err.is_empty());
+
+        let (mut server, mut bad_client) = UnixStream::pair().unwrap();
+        let mut wrong = [0u8; GREETING.len() + COOKIE_LEN];
+        wrong[..GREETING.len()].copy_from_slice(GREETING);
+        wrong[GREETING.len()..].copy_from_slice(&cookie);
+        wrong[GREETING.len()] ^= 0xff;
+        bad_client.write_all(&wrong).unwrap();
+        let err = receive_with_timeout(&mut server, &cookie, Duration::from_millis(200))
+            .err()
+            .expect("wrong cookie must be rejected");
+        assert!(err.contains("authentication"), "{err}");
+    }
+
+    #[test]
+    fn private_socket_and_cookie_reject_group_readable_modes() {
+        let root = scratch_dir("perm");
+        let sock = root.join("d.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(verify_private_socket(&sock).is_err());
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_private_socket(&sock).is_ok());
+
+        let cookie_file = cookie_path(&sock);
+        let cookie = generate_cookie();
+        write_private_cookie(&cookie_file, &cookie).unwrap();
+        assert_eq!(read_private_cookie(&cookie_file).unwrap(), cookie);
+        std::fs::set_permissions(&cookie_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_private_cookie(&cookie_file).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

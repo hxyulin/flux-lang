@@ -41,7 +41,10 @@ Use `FLUX_BUILTINS_SOURCE=1` to force source mode, or
 | `crates/flux-syntax/flux.ungram` | The shape of every node, from which the typed AST is generated |
 | `crates/flux-syntax/src/ast/` | Typed AST: `generated.rs` (do not edit) and hand-written `ext.rs` |
 | `crates/flux-sourcegen/` | AST generator; its tests check trees against the grammar |
-| `crates/flux-cli/` | `flux` command-line driver |
+| `crates/flux-cli/` | Compiler and package commands, package planning and daemon |
+| `crates/flux-driver/` | Compilation sessions, semantic archive loading and native builds |
+| `crates/flux-metadata/` | Fluxlib format, freshness checks, built-ins, targets and diagnostics |
+| `crates/flux-proc-macro-host/` | Host processes and archived procedural macro exports |
 | `crates/flux-syntax/tests/` | Snapshot, robustness, self-hosting and corpus tests |
 | `crates/flux-syntax/examples/bench.rs` | Per-phase throughput benchmark |
 | `crates/flux-hir/` | Item tree and HIR lowering: names resolved, `while` desugared |

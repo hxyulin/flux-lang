@@ -56,6 +56,8 @@ pub struct SourceFile {
     pub parse: Parse,
     /// The file whose coordinates a synthetic expansion uses.
     pub expansion_of: Option<FileId>,
+    /// Byte offsets where each line starts, computed lazily for `line!`/`column!`.
+    line_starts: OnceLock<Box<[u32]>>,
 }
 
 impl SourceFile {
@@ -92,6 +94,28 @@ impl SourceFile {
             .as_deref()
             .unwrap_or_else(|| self.parse.tree().text())
     }
+
+    /// One-based `(line, column)` for a file-space byte offset.
+    pub(crate) fn line_col(&self, offset: u32) -> (u32, u32) {
+        let text = self.text();
+        let offset = (offset.saturating_sub(self.range_base) as usize).min(text.len());
+        let starts = self.line_starts.get_or_init(|| {
+            let mut starts = vec![0u32];
+            for (i, b) in text.bytes().enumerate() {
+                if b == b'\n' {
+                    starts.push((i + 1) as u32);
+                }
+            }
+            starts.into_boxed_slice()
+        });
+        let line_idx = starts
+            .partition_point(|&start| (start as usize) <= offset)
+            .saturating_sub(1);
+        let line_start = starts[line_idx] as usize;
+        let line = line_idx as u32 + 1;
+        let column = text[line_start..offset].chars().count() as u32 + 1;
+        (line, column)
+    }
 }
 
 /// A daemon cache of physical source parses, before configuration or expansion.
@@ -108,6 +132,12 @@ struct ParsedSources {
 }
 
 impl SourceParseCache {
+    /// Forget all cached parses without invalidating source files held by active queries.
+    pub fn clear(&self) {
+        let old = std::mem::take(&mut *self.entries.lock().expect("source parse cache poisoned"));
+        drop(old);
+    }
+
     /// Also retains the body syntax index shared by configurations of a source.
     pub fn with_body_index() -> Self {
         Self {
@@ -874,28 +904,57 @@ pub(crate) fn core_files() -> &'static [Arc<SourceFile>] {
         let proc_macro = PROC_MACRO_FILES
             .iter()
             .map(|&(name, text)| (PROC_MACRO_ROOT, name, text));
-        std::thread::scope(|scope| {
-            let threads: Vec<_> = core
-                .chain(alloc)
-                .chain(std)
-                .chain(proc_macro)
-                .map(|(root, name, text)| {
-                    scope.spawn(move || SourceFile {
-                        diagnostic_text: None,
-                        body_syntax: None,
-                        path: Path::new(root).join(name),
-                        parse: flux_syntax::parse_source_file(text),
-                        edition: flux_syntax::Edition::E2024,
-                        expansion_of: None,
-                        range_base: 0,
+        let entries: Vec<_> = core.chain(alloc).chain(std).chain(proc_macro).collect();
+        let parse_one = |(root, name, text): (&str, &str, &str)| {
+            Arc::new(SourceFile {
+                diagnostic_text: None,
+                body_syntax: None,
+                path: Path::new(root).join(name),
+                parse: flux_syntax::parse_source_file(text),
+                edition: flux_syntax::Edition::E2024,
+                expansion_of: None,
+                range_base: 0,
+                line_starts: OnceLock::new(),
+            })
+        };
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(entries.len())
+            .max(1);
+        if workers == 1 {
+            return entries.into_iter().map(parse_one).collect();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let batches: Vec<Vec<(usize, Arc<SourceFile>)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&entry) = entries.get(idx) else {
+                                break;
+                            };
+                            local.push((idx, parse_one(entry)));
+                        }
+                        local
                     })
                 })
                 .collect();
-            threads
+            handles
                 .into_iter()
-                .map(|t| Arc::new(t.join().expect("parsing never panics")))
+                .map(|t| t.join().expect("parsing never panics"))
                 .collect()
-        })
+        });
+        let mut out: Vec<Option<Arc<SourceFile>>> = vec![None; entries.len()];
+        for batch in batches {
+            for (idx, file) in batch {
+                out[idx] = Some(file);
+            }
+        }
+        out.into_iter()
+            .map(|file| file.expect("every embedded file parsed"))
+            .collect()
     })
 }
 
@@ -945,6 +1004,7 @@ impl SourceDb {
         let source = Arc::make_mut(&mut db.files[file.0 as usize]);
         source.parse = parse.with_cfg_options(source.parse.tree().cfg_options().cloned());
         source.body_syntax = None;
+        source.line_starts = OnceLock::new();
         db
     }
 
@@ -1218,6 +1278,7 @@ impl SourceDb {
             edition: self.file(file).edition,
             expansion_of: Some(file),
             range_base: 0,
+            line_starts: OnceLock::new(),
         }));
         id
     }
@@ -1247,6 +1308,7 @@ impl SourceDb {
             edition,
             expansion_of: None,
             range_base,
+            line_starts: OnceLock::new(),
         }));
         Ok(id)
     }
@@ -1299,6 +1361,7 @@ impl SourceDb {
             edition,
             expansion_of: None,
             range_base: 0,
+            line_starts: OnceLock::new(),
         }));
         id
     }
@@ -1322,6 +1385,7 @@ impl SourceDb {
                 .get_or_init(|| flux_syntax::parse_source_file(""))
                 .clone(),
             expansion_of: None,
+            line_starts: OnceLock::new(),
         }));
         id
     }
@@ -1522,4 +1586,7 @@ fn parse_cache_charges_syntax_tables_and_releases_replaced_trees() {
     cache.insert(db.shared(second), size - 1);
     assert!(!cached(second));
     assert!(cached(last));
+    cache.clear();
+    assert!(!cached(last));
+    assert_eq!(cache.entries.lock().unwrap().tree_bytes, 0);
 }

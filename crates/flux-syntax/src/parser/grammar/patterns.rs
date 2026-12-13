@@ -206,7 +206,10 @@ fn path_pat(p: &mut Parser<'_>) {
 /// Whether the token `n` ahead can end a range pattern.
 fn at_range_end(p: &mut Parser<'_>, n: usize) -> bool {
     let kind = p.nth(n);
-    LITERAL_PAT_FIRST.contains(kind) || NAME_REF_FIRST.contains(kind) || kind == T![<]
+    LITERAL_PAT_FIRST.contains(kind)
+        || NAME_REF_FIRST.contains(kind)
+        || kind == T![<]
+        || p.nth_at(n, T![::])
 }
 
 fn range_end(p: &mut Parser<'_>) {

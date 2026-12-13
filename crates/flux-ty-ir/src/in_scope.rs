@@ -19,8 +19,8 @@ pub struct TraitsInScope {
 #[derive(Debug, Clone, Default)]
 struct ScopeRows {
     traits: Vec<TraitId>,
-    /// Where each module's traits start in `traits`, and where the last
-    /// module's end.
+    /// Where each delta module's traits start in `traits`, and where the last
+    /// delta module's end.
     starts: Vec<u32>,
 }
 
@@ -49,7 +49,7 @@ impl TraitsInScope {
     pub fn append(&mut self, items: &ItemTree) {
         let def_map = &items.def_map;
         let first = self.prefix.as_deref().map_or(0, ScopeRows::len) + self.local.len();
-        if first == def_map.scopes.len() {
+        if first >= def_map.scopes.len() {
             return;
         }
         let named = |module: ModuleId| {
@@ -91,7 +91,7 @@ impl TraitsInScope {
     }
 
     /// Shares the current rows with later forks.
-    pub(crate) fn freeze(&mut self) {
+    pub fn freeze(&mut self) {
         if self.local.starts.is_empty() {
             return;
         }

@@ -32,11 +32,17 @@
 //! and its length.
 
 mod abi;
+mod call;
+mod const_data;
 mod deferred_copy;
+mod entry;
 mod instances;
 mod library_collection;
 mod library_ir;
+mod mangle;
 mod reuse;
+mod simd;
+mod storage;
 pub use library_ir::{LibraryCode, LibraryEdit, closure_source_positions};
 pub use reuse::{COVERED, ProgramReuse, enable as enable_reuse};
 mod popped_payload;
@@ -46,8 +52,18 @@ mod shapes;
 mod string_membership;
 mod unwind;
 use abi::{
-    Argument, Convention, Return, attrs, c_signature, check_c_abi, ctx_signature, signature,
+    Argument, Convention, Return, attrs, c_signature, check_c_abi, default_target, is_aarch64,
+    is_apple, is_x86_64, signature,
 };
+use const_data::ReferencedStorage;
+use entry::build_entry_point;
+use mangle::{
+    Naming, QuerySymbols, Symbols, build_inline_copy, content_symbol, data_key, definition_symbol,
+    encode_type, generic_instance, inline_body_requested, instance_symbol, link_section, mangle,
+    owns_instance, owns_static, pointer_intrinsic_wrapper, redirect_small_import_calls,
+    runtime_fallback, small_import_body, used_inline_copies,
+};
+use storage::{MemoryStorage, Storage, forwarded_write_parameter, memory_storage};
 use unwind::Call;
 pub(crate) use unwind::PERSONALITY as UNWIND_PERSONALITY;
 
@@ -73,7 +89,7 @@ use keel_ir::ConvertOp;
 use keel_ir::{
     AbiParam, ArgExt, Block, BlockCall, CallConv, DataInit, DataItem, DataObject, FuncDecl,
     FuncRef, Function, FunctionAttrs, IntCC, Intrinsic, Layout, MemoryFlags, Module, Purpose,
-    Signature, Type, Value,
+    Signature, Target, Type, Value,
 };
 
 // Scalar values and fat pointers stay on the stack; large aggregates spill.
@@ -88,8 +104,7 @@ pub fn lower_module(
     typed: &TypedFile,
     mir: &FileMir,
 ) -> Result<Module, Vec<Diagnostic>> {
-    lower_inner(hir, typed, mir, None, None, LoweringPolicy::default())
-        .map(|lowered| lowered.module)
+    lower_inner(hir, typed, mir, LowerOptions::default()).map(|lowered| lowered.module)
 }
 
 /// Time spent in parts of lowering, for `--timings`. `substitute` and
@@ -144,9 +159,11 @@ pub fn lower_with_requirements_and_timings(
         hir,
         typed,
         mir,
-        compilation,
-        Some(timings),
-        LoweringPolicy::default(),
+        LowerOptions {
+            compilation,
+            timings: Some(timings),
+            ..LowerOptions::default()
+        },
     )
 }
 
@@ -290,9 +307,10 @@ pub fn lower_crate_with_requirements(
         hir,
         typed,
         mir,
-        Some(compilation),
-        None,
-        LoweringPolicy::default(),
+        LowerOptions {
+            compilation: Some(compilation),
+            ..LowerOptions::default()
+        },
     )
 }
 
@@ -322,12 +340,12 @@ pub fn lower_with_optimization(
         hir,
         typed,
         mir,
-        compilation,
-        timings,
-        LoweringPolicy {
+        LowerOptions {
+            compilation,
+            timings,
             inline_small_builtins,
             optimization: Some(optimization),
-            ..LoweringPolicy::default()
+            ..LowerOptions::default()
         },
     )
 }
@@ -363,16 +381,16 @@ pub fn lower_with_library_roots(
         hir,
         typed,
         mir,
-        Some(compilation),
-        timings,
-        LoweringPolicy {
+        LowerOptions {
+            compilation: Some(compilation),
+            timings,
             library_reachability: Some(inputs),
             native_ordinals: inputs.ordinals,
             library_edit: edit,
             optimization: Some(crate::ObjectOptimization::Tier(
                 crate::OptimizationTier::None,
             )),
-            ..LoweringPolicy::default()
+            ..LowerOptions::default()
         },
     )
 }
@@ -399,13 +417,12 @@ pub fn lower_program(
         hir,
         typed,
         mir,
-        None,
-        timings,
-        LoweringPolicy {
+        LowerOptions {
+            timings,
             program: Some(identities),
             optimization: Some(optimization),
             reuse,
-            ..LoweringPolicy::default()
+            ..LowerOptions::default()
         },
     )
 }
@@ -435,11 +452,11 @@ pub fn lower_partitioned_crate(
         hir,
         typed,
         mir,
-        Some(compilation),
-        timings,
-        LoweringPolicy {
+        LowerOptions {
+            compilation: Some(compilation),
+            timings,
             identity: SymbolIdentity::Query,
-            ..LoweringPolicy::default()
+            ..LowerOptions::default()
         },
     )?;
     if matches!(compilation.kind, OutputKind::Executable)
@@ -467,8 +484,10 @@ enum SymbolIdentity {
     Query,
 }
 
-#[derive(Default)]
-struct LoweringPolicy<'a> {
+struct LowerOptions<'a> {
+    compilation: Option<Compilation<'a>>,
+    timings: Option<&'a mut LoweringTimings>,
+    target: Target,
     identity: SymbolIdentity,
     /// Edit-stable crate identities that name a whole program's symbols.
     program: Option<&'a [(flux_hir::CrateId, [u8; 32])]>,
@@ -481,6 +500,27 @@ struct LoweringPolicy<'a> {
     reuse: Option<&'a ProgramReuse<'a>>,
     library_reachability: Option<&'a LibraryReachability<'a>>,
     library_edit: Option<LibraryEdit>,
+}
+
+impl Default for LowerOptions<'_> {
+    fn default() -> Self {
+        Self {
+            compilation: None,
+            timings: None,
+            target: default_target(),
+            identity: SymbolIdentity::default(),
+            program: None,
+            provided_symbols: None,
+            entry_only: None,
+            native_ordinals: None,
+            native_root_reuse: None,
+            inline_small_builtins: false,
+            optimization: None,
+            reuse: None,
+            library_reachability: None,
+            library_edit: None,
+        }
+    }
 }
 
 /// Lowers a separately linked executable. The symbol set must come from the
@@ -577,22 +617,23 @@ pub fn lower_native_object_with_ordinals(
     optimization: crate::ObjectOptimization,
     timings: Option<&mut LoweringTimings>,
 ) -> Result<LoweredCrate, Vec<Diagnostic>> {
-    let mut policy = LoweringPolicy {
+    let mut policy = LowerOptions {
+        compilation: Some(compilation),
+        timings,
         provided_symbols: Some(definitions),
         native_ordinals: prefix,
         optimization: Some(optimization),
         inline_small_builtins: matches!(
             optimization,
             crate::ObjectOptimization::Tier(crate::OptimizationTier::Full)
-        ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort
-            && cfg!(all(target_arch = "aarch64", target_os = "macos")),
-        ..LoweringPolicy::default()
+        ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort,
+        ..LowerOptions::default()
     };
     if let Some(mut reuse) = native_root_reuse {
         policy.library_edit = reuse.code.take();
         policy.native_root_reuse = Some(reuse);
     }
-    lower_inner(hir, typed, mir, Some(compilation), timings, policy)
+    lower_inner(hir, typed, mir, policy)
 }
 
 /// Rebuilds only the isolated Rust entry unit. The caller must supply all
@@ -616,7 +657,8 @@ pub fn lower_native_entry(
         return None;
     }
     let empty = std::collections::HashSet::new();
-    let policy = LoweringPolicy {
+    let policy = LowerOptions {
+        compilation: Some(compilation),
         entry_only: Some(entry),
         native_ordinals: prefix,
         provided_symbols: Some(NativeDefinitions {
@@ -625,9 +667,9 @@ pub fn lower_native_entry(
             specialization_roots: None,
         }),
         optimization: Some(optimization),
-        ..LoweringPolicy::default()
+        ..LowerOptions::default()
     };
-    let lowered = lower_inner(hir, typed, mir, Some(compilation), None, policy).ok()?;
+    let lowered = lower_inner(hir, typed, mir, policy).ok()?;
     if !lowered.call_hints.last.is_empty() || !lowered.call_hints.unwrap.is_empty() {
         return None;
     }
@@ -652,11 +694,12 @@ fn lower_inner(
     hir: &Hir,
     typed: &TypedFile,
     mir: &FileMir,
-    compilation: Option<Compilation<'_>>,
-    mut timings: Option<&mut LoweringTimings>,
-    policy: LoweringPolicy<'_>,
+    options: LowerOptions<'_>,
 ) -> Result<LoweredCrate, Vec<Diagnostic>> {
-    let LoweringPolicy {
+    let LowerOptions {
+        compilation,
+        mut timings,
+        target,
         identity,
         program,
         provided_symbols,
@@ -668,7 +711,7 @@ fn lower_inner(
         reuse,
         library_reachability,
         mut library_edit,
-    } = policy;
+    } = options;
     // Exceptional bodies cannot silently use abort-mode object emission.
     if mir.panic_strategy == flux_mir::PanicStrategy::Abort
         && let Some(body) = mir
@@ -793,7 +836,7 @@ fn lower_inner(
                     // the same archive chunk before the inline copies are built.
                     Ok(_) => mir
                         .instance_body(items, instance)
-                        .is_some_and(|(body, _)| small_import_body(function, body)),
+                        .is_some_and(|(body, _)| small_import_body(function, body, target)),
                     // Let instance collection report the decode error.
                     Err(_) => true,
                 }
@@ -1281,6 +1324,7 @@ fn lower_inner(
         mir,
         edited_instances.as_deref().unwrap_or(instances),
         &admitted,
+        target,
     );
     if let (Some(timings), Some(start)) = (timings.as_deref_mut(), native_abi_start) {
         timings.native_abi = start.elapsed();
@@ -1326,9 +1370,21 @@ fn lower_inner(
                 attrs: attrs(&typed.sigs[id], mir.panic_strategy, function.abi),
                 name: symbols.function(id).name.clone(),
                 sig: if function.abi.is_c() {
-                    c_signature(&typed.sigs, &layouts, &typed.sigs[id], function.is_variadic)
+                    c_signature(
+                        &typed.sigs,
+                        &layouts,
+                        &typed.sigs[id],
+                        function.is_variadic,
+                        target,
+                    )
                 } else {
-                    signature(&typed.sigs, &layouts, &typed.sigs[id], function.is_variadic)
+                    signature(
+                        &typed.sigs,
+                        &layouts,
+                        &typed.sigs[id],
+                        function.is_variadic,
+                        target,
+                    )
                 },
             });
         }
@@ -1386,16 +1442,14 @@ fn lower_inner(
         })
         .collect();
     let names = |id: flux_hir::ConstId| items.const_name(id);
-    let defer_inline_copies =
-        inline_small_builtins && cfg!(all(target_arch = "aarch64", target_os = "macos"));
-    let last_and_unwrap = if cfg!(all(target_arch = "aarch64", target_os = "macos"))
-        && mir.panic_strategy == flux_mir::PanicStrategy::Abort
-        && matches!(
-            optimization,
-            Some(crate::ObjectOptimization::Tier(
-                crate::OptimizationTier::Full
-            ))
-        ) {
+    let full_abort = matches!(
+        optimization,
+        Some(crate::ObjectOptimization::Tier(
+            crate::OptimizationTier::Full
+        ))
+    ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort;
+    let defer_inline_copies = inline_small_builtins;
+    let last_and_unwrap = if full_abort {
         items
             .lang_fns
             .get(&flux_intern::Symbol::intern("slice_last"))
@@ -1413,12 +1467,6 @@ fn lower_inner(
     } else {
         None
     };
-    let full_abort = matches!(
-        optimization,
-        Some(crate::ObjectOptimization::Tier(
-            crate::OptimizationTier::Full
-        ))
-    ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort;
     let lang_fn = |name| {
         let name = flux_intern::Symbol::intern(name);
         items.lang_fns.get(&name).copied()
@@ -1432,10 +1480,11 @@ fn lower_inner(
         hir,
         typed,
         mir,
+        target,
         compilation,
         last_and_unwrap,
         projected_pop: full_abort.then(|| lang_fn("vec_pop")).flatten(),
-        direct_push: (full_abort && cfg!(target_arch = "aarch64"))
+        direct_push: (full_abort && is_aarch64(target))
             .then(|| lang_fn("vec_push"))
             .flatten(),
         specialize_string_scans: inline_small_builtins,
@@ -1558,7 +1607,7 @@ fn lower_inner(
                 && (defer_inline_copies
                     || instance.args.is_empty()
                     || pointer_intrinsic_wrapper(items, body))
-                && small_import_body(&items.functions[instance.function], body)
+                && small_import_body(&items.functions[instance.function], body, target)
             {
                 if defer_inline_copies {
                     deferred_inline.push(instance);
@@ -1706,10 +1755,6 @@ fn lower_inner(
         ctx.data_errors.dedup();
         return Err(ctx.data_errors);
     }
-    // Workers may have made the same object; a definition replaces declarations.
-    ctx.data
-        .sort_by(|a, b| (&a.name, a.init.is_none()).cmp(&(&b.name, b.init.is_none())));
-    ctx.data.dedup_by(|a, b| a.name == b.name);
     let mut required_instances = requirements();
     if defer_imports {
         // The final collector follows calls inside the built-in templates.
@@ -1741,10 +1786,6 @@ fn lower_inner(
             }
         }
     }
-    if let Some(retained) = &mut library {
-        retained.location_ends = library_ir::take_location_ends(&mut ctx);
-    }
-    module.data = ctx.data;
     if ctx.uses_abort && !declared_abort {
         module.decls.push(FuncDecl {
             attrs: FunctionAttrs {
@@ -1756,97 +1797,21 @@ fn lower_inner(
             sig: Signature::new(&[], &[]),
         });
     }
-    let root = items.module_of(items.main_crate());
-    let main = items.functions.iter().find(|(id, f)| {
-        !items.uses_native_entry(items.main_crate())
-            && f.name.as_str() == items.entry_function_name(items.main_crate())
-            && f.loc.module == root
-            && !f.is_extern
-            && f.owner.is_none()
-            && mir.bodies.get(*id).is_some()
-    });
     let mut rust_entry = None;
-    if let Some((id, _)) =
-        main.filter(|_| compilation.is_none_or(|c| matches!(c.kind, OutputKind::Executable)))
-    {
-        let instance = Instance {
-            function: id,
-            args: &[],
-        };
-        let sig = &flux_solve::traits::instance_sig(items, &typed.sigs, id, &[]);
-        let main_sig = ctx_signature(
-            &typed.sigs,
-            &ctx.layouts,
-            sig,
-            compilation.is_some() || collected.reified.contains(&instance),
-        );
-        let flush = items
-            .lang_fns
-            .get(&flux_intern::Symbol::intern("flush_stdout"))
-            .filter(|&&f| mir.has_function_body(f))
-            .map(|&f| {
-                let instance = Instance {
-                    function: f,
-                    args: &[],
-                };
-                let flush_sig = ctx_signature(
-                    &typed.sigs,
-                    &ctx.layouts,
-                    &typed.sigs[f],
-                    compilation.is_some(),
-                );
-                (instance_symbol(hir, &symbols, instance), flush_sig)
-            });
-        let init = items
-            .lang_fns
-            .get(&flux_intern::Symbol::intern("args_init"))
-            .filter(|&&f| mir.has_function_body(f))
-            .map(|&f| {
-                let instance = Instance {
-                    function: f,
-                    args: &[],
-                };
-                (
-                    instance_symbol(hir, &symbols, instance),
-                    ctx_signature(
-                        &typed.sigs,
-                        &ctx.layouts,
-                        &typed.sigs[f],
-                        compilation.is_some(),
-                    ),
-                )
-            });
-        let runner = if sig.ret != Ty::UNIT && sig.ret != Ty::NEVER {
-            flux_ty::entry::main_runner(items, &typed.sigs).map(|function| {
-                let instance = Instance {
-                    function,
-                    args: Ty::list(&[flux_solve::traits::reveal(&typed.sigs, sig.ret)]),
-                };
-                let signature =
-                    flux_solve::traits::instance_sig(items, &typed.sigs, function, instance.args);
-                (
-                    instance_symbol(hir, &symbols, instance),
-                    ctx_signature(&typed.sigs, &ctx.layouts, &signature, compilation.is_some()),
-                )
-            })
-        } else {
-            None
-        };
+    if let Some((entry, id)) = build_entry_point(&mut ctx, &symbols, compilation) {
         if debug_optimization && provided_symbols.is_some() {
             rust_entry = Some(symbols.function(id).name.clone());
         }
-        let entry = entry_point(
-            &symbols.function(id).name,
-            &main_sig,
-            sig.ret == Ty::NEVER,
-            flush,
-            runner,
-            init,
-            (mir.panic_strategy == flux_mir::PanicStrategy::Unwind)
-                .then_some("__flux_panic_finish"),
-        );
         module.functions.push(entry);
     }
+    // Workers may have made the same object; a definition replaces declarations.
+    ctx.data
+        .sort_by(|a, b| (&a.name, a.init.is_none()).cmp(&(&b.name, b.init.is_none())));
+    ctx.data.dedup_by(|a, b| a.name == b.name);
+    if let Some(retained) = &mut library {
+        retained.location_ends = library_ir::take_location_ends(&mut ctx);
+    }
+    module.data = ctx.data;
     ctx.generated_functions.sort_by(|a, b| a.name.cmp(&b.name));
     ctx.generated_functions.dedup_by(|a, b| a.name == b.name);
     module.functions.append(&mut ctx.generated_functions);
@@ -1896,743 +1861,6 @@ fn sync_function_attrs(module: &mut Module) {
             function.set_callee_attrs(callee, attrs);
         }
     }
-}
-
-fn content_symbol(domain: &str, bytes: &[u8]) -> String {
-    let hash = crate::digest::symbol_hash(&crate::digest::digest(bytes));
-    format!("__flux_{domain}_{hash}")
-}
-
-fn data_key(items: &[DataItem], align: u32) -> Vec<u8> {
-    let mut key = align.to_le_bytes().to_vec();
-    for item in items {
-        match item {
-            DataItem::Bytes(bytes) => {
-                key.push(0);
-                key.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                key.extend_from_slice(bytes);
-            }
-            DataItem::Int { ty, value } => {
-                key.push(1);
-                let width: u32 = match ty {
-                    Type::I8 => 1,
-                    Type::I16 => 2,
-                    Type::I32 => 4,
-                    Type::I64 => 8,
-                    _ => unreachable!("integer data has an integer type"),
-                };
-                key.extend_from_slice(&width.to_le_bytes());
-                key.extend_from_slice(&value.to_le_bytes());
-            }
-            DataItem::Zero(len) => {
-                key.push(2);
-                key.extend_from_slice(&len.to_le_bytes());
-            }
-            DataItem::Ptr { symbol, addend } => {
-                key.push(3);
-                key.extend_from_slice(&(symbol.len() as u64).to_le_bytes());
-                key.extend_from_slice(symbol.as_bytes());
-                key.extend_from_slice(&addend.to_le_bytes());
-            }
-            DataItem::RttiName { symbol } => {
-                key.push(4);
-                key.extend_from_slice(&(symbol.len() as u64).to_le_bytes());
-                key.extend_from_slice(symbol.as_bytes());
-            }
-        }
-    }
-    key
-}
-
-struct QuerySymbols {
-    definitions: query_identity::DefinitionKeys,
-    sources: FxHashSet<flux_hir::CrateId>,
-}
-
-impl QuerySymbols {
-    fn new(items: &flux_hir::ItemTree, compilation: Compilation<'_>) -> Self {
-        use flux_hir::flib::{Encode, Encoder};
-        let mut sources = FxHashSet::default();
-        let namespaces: Vec<_> = items
-            .crates
-            .iter()
-            .enumerate()
-            .filter_map(|(index, data)| {
-                let krate = flux_hir::CrateId(index as u32);
-                let source = data.root.index() >= items.core.modules as usize
-                    && !compilation.imported.contains(&krate)
-                    && match compilation.kind {
-                        OutputKind::Library(owner) => krate == owner,
-                        OutputKind::Executable => true,
-                        OutputKind::BuiltinSuite | OutputKind::DependencySpecializations => false,
-                    };
-                let mut namespace = Encoder::new();
-                if source {
-                    "flux-unit-source-v1".encode(&mut namespace).ok()?;
-                    data.name.encode(&mut namespace).ok()?;
-                    let root = &items.modules[data.root];
-                    items
-                        .files
-                        .get(&root.file)?
-                        .path
-                        .encode(&mut namespace)
-                        .ok()?;
-                    format!("{:?}", data.edition).encode(&mut namespace).ok()?;
-                    sources.insert(krate);
-                } else {
-                    // Imported type references retain exact artifact ownership even
-                    // inside a source function's edit-stable instance identity.
-                    "flux-unit-artifact-reference-v1"
-                        .encode(&mut namespace)
-                        .ok()?;
-                    let (_, hash) = compilation
-                        .crate_hashes
-                        .iter()
-                        .find(|(id, _)| *id == krate)?;
-                    hash.as_slice().encode(&mut namespace).ok()?;
-                }
-                Some((krate, namespace.into_bytes()))
-            })
-            .collect();
-        let namespaces: Vec<_> = namespaces
-            .iter()
-            .map(|(id, key)| (*id, key.as_slice()))
-            .collect();
-        Self {
-            definitions: query_identity::DefinitionKeys::new(items, &namespaces),
-            sources,
-        }
-    }
-
-    fn definition(
-        &self,
-        items: &flux_hir::ItemTree,
-        kind: flux_hir::flib::IdKind,
-        raw: u32,
-    ) -> Option<&[u8]> {
-        let module = match kind {
-            flux_hir::flib::IdKind::Function if raw >= items.core.functions => {
-                items
-                    .functions
-                    .get(flux_arena::Idx::from_raw(raw))?
-                    .loc
-                    .module
-            }
-            flux_hir::flib::IdKind::Const if raw >= items.core.consts => {
-                items.consts.get(flux_arena::Idx::from_raw(raw))?.loc.module
-            }
-            _ => return None,
-        };
-        if self.sources.contains(&items.modules[module].krate) {
-            self.definitions.key(kind, raw)
-        } else {
-            None
-        }
-    }
-}
-
-struct FunctionSymbol {
-    name: String,
-    query_identity: bool,
-    /// The mangled source path before the definition's identity component.
-    instance_prefix: Option<usize>,
-}
-
-impl FunctionSymbol {
-    fn instance_path(&self) -> Option<&str> {
-        self.instance_prefix
-            .map(|end| &self.name[..end])
-            .or_else(|| self.name.strip_suffix('E'))
-    }
-}
-
-/// What decides the symbols of a module.
-#[derive(Clone, Copy)]
-struct Naming<'a> {
-    known_instances: Option<&'a FxHashMap<Instance, String>>,
-    closure_ordinals: &'a FxHashMap<flux_ty::ClosureId, u32>,
-    items: &'a flux_hir::ItemTree,
-    separate: bool,
-    /// No other object names these symbols, so short keys suffice.
-    program: bool,
-    queries: Option<&'a QuerySymbols>,
-    query_all_instances: bool,
-}
-
-struct Symbols<'a> {
-    naming: Naming<'a>,
-    functions: Vec<std::cell::OnceCell<FunctionSymbol>>,
-    /// The keys of definitions, under the compilation's crate identities.
-    definitions: std::cell::RefCell<DefinitionKeys<'a>>,
-    query_type_keys: std::cell::RefCell<FxHashMap<Ty, Vec<u8>>>,
-    type_keys: std::cell::RefCell<FxHashMap<Ty, [u8; 32]>>,
-    /// The symbol of each instance named so far.
-    instances: std::cell::RefCell<FxHashMap<Instance, String>>,
-}
-
-impl<'a> Symbols<'a> {
-    fn new(naming: Naming<'a>, definitions: DefinitionKeys<'a>) -> Self {
-        Symbols {
-            functions: (0..naming.items.functions.len())
-                .map(|_| std::cell::OnceCell::new())
-                .collect(),
-            definitions: std::cell::RefCell::new(definitions),
-            query_type_keys: std::cell::RefCell::default(),
-            type_keys: std::cell::RefCell::default(),
-            instances: std::cell::RefCell::default(),
-            naming,
-        }
-    }
-
-    fn function(&self, id: FunctionId) -> &FunctionSymbol {
-        self.functions[id.index()].get_or_init(|| self.make_function_symbol(id))
-    }
-
-    fn make_function_symbol(&self, id: FunctionId) -> FunctionSymbol {
-        let items = self.naming.items;
-        let f = &items.functions[id];
-        let mut query_identity = false;
-        let mut instance_prefix = None;
-        let name = if f.is_extern || f.link_name.is_some() {
-            f.link_name.unwrap_or(f.name).to_string()
-        } else {
-            // The function's path: its crate, its modules, and its
-            // type for an associated function, `krate::m::S::new`,
-            // where `S` is in `m` wherever the `impl` block is.
-            let target = items.impl_of(id).and_then(|i| items.impls[i].target);
-            let module = match target {
-                Some(ImplTarget::Struct(s)) => items.structs[s].loc.module,
-                _ => f.loc.module,
-            };
-            let mut path = Vec::new();
-            let mut m = Some(module);
-            while let Some(id) = m {
-                path.push(items.modules[id].name.as_str());
-                m = items.modules[id].parent;
-            }
-            path.reverse();
-            match (target, f.owner) {
-                (Some(ImplTarget::Struct(s)), _) => path.push(items.structs[s].name.as_str()),
-                (Some(ImplTarget::Primitive(name)), _) => path.push(name.as_str()),
-                (Some(ImplTarget::Object(t)), _) => path.push(items.traits[t].name.as_str()),
-                (None, Some(Owner::Trait(t))) => path.push(items.traits[t].name.as_str()),
-                (None, Some(Owner::Impl(imp))) => {
-                    if let Some(t) = items.impls[imp].trait_ {
-                        path.push(items.traits[t].name.as_str());
-                    }
-                }
-                (None, None) => {}
-            }
-            if let Some((strukt, _)) = f.ctor
-                && items.structs[strukt].is_enum()
-            {
-                path.push(items.structs[strukt].name.as_str());
-            }
-            path.push(f.name.as_str());
-            // An impl may live in a different crate from its target.
-            // Separate objects use the definition owner's crate identity;
-            // the whole-program path retains its process-local suffix.
-            let mut name = mangle(&path);
-            if self.naming.separate || id.index() >= items.core.functions as usize {
-                let identity = if self.naming.separate {
-                    instance_prefix = Some(name.len() - 1);
-                    if let Some(key) = self.naming.queries.and_then(|queries| {
-                        queries.definition(items, flux_hir::flib::IdKind::Function, id.into_raw())
-                    }) {
-                        query_identity = true;
-                        content_symbol("query_definition", key)
-                    } else {
-                        definition_symbol(
-                            &mut self.definitions.borrow_mut(),
-                            flux_hir::flib::IdKind::Function,
-                            id.into_raw(),
-                        )
-                    }
-                } else {
-                    format!("__flux_f{}", id.index())
-                };
-                name.pop();
-                push_mangled_segment(&mut name, &identity);
-                name.push('E');
-            }
-            name
-        };
-        FunctionSymbol {
-            name,
-            query_identity,
-            instance_prefix,
-        }
-    }
-}
-
-fn definition_symbol(
-    definitions: &mut DefinitionKeys<'_>,
-    kind: flux_hir::flib::IdKind,
-    raw: u32,
-) -> String {
-    let key = definitions
-        .key(kind, raw)
-        .expect("code generation uses valid definition identities");
-    content_symbol("definition", key)
-}
-
-fn generic_instance(items: &flux_hir::ItemTree, instance: Instance) -> bool {
-    let function = &items.functions[instance.function];
-    !instance.args.is_empty()
-        || !function.generics.is_empty()
-        || matches!(function.owner, Some(Owner::Trait(_)))
-        || items
-            .owner_generics(function.owner)
-            .is_some_and(|g| !g.is_empty())
-}
-
-fn inline_body_requested(items: &flux_hir::ItemTree, instance: Instance) -> bool {
-    let function = instance.function;
-    function.index() < items.core.functions as usize
-        || !instance.args.is_empty()
-        || matches!(
-            items.functions[function].inline,
-            Some(flux_hir::InlineHint::Hint | flux_hir::InlineHint::Always)
-        )
-}
-
-// An empty #[cold] function marks a branch without work to keep out of line.
-fn empty_cold_marker(info: &flux_hir::Function, body: &Body) -> bool {
-    info.inline == Some(flux_hir::InlineHint::Always)
-        && body.param_count == 0
-        && body.locals[Body::RETURN].ty == Ty::UNIT
-        && body.blocks.len() == 1
-        && body.blocks.values().all(|block| {
-            matches!(block.terminator.kind, TerminatorKind::Return)
-                && block.statements.iter().all(|statement| {
-                    matches!(
-                        &statement.kind,
-                        StatementKind::Assign(place, Rvalue::Use(Operand::Const(Constant::Unit)))
-                            if place.local == Body::RETURN && place.projection.is_empty()
-                    )
-                })
-        })
-}
-
-// The final executable can select a process-wide allocator or a core panic
-// handler, including one supplied by a dependency object.
-fn runtime_fallback(items: &flux_hir::ItemTree, function: &flux_hir::Function) -> bool {
-    function.link_name.is_some_and(|name| {
-        name.as_str() == "__flux_dispatch_panic" || name.as_str().starts_with("__flux_global_")
-    }) && function.name.as_str().starts_with("__default_")
-        && items.is_core(function.loc.module)
-}
-
-/// Limit imported bodies to small callable Rust functions with ordinary linkage.
-fn small_import_body(info: &flux_hir::Function, body: &Body) -> bool {
-    let requested = matches!(
-        info.inline,
-        Some(flux_hir::InlineHint::Hint | flux_hir::InlineHint::Always)
-    );
-    let (blocks, locals, statements) = if requested {
-        (64, 96, 192)
-    } else {
-        (16, 32, 64)
-    };
-    !info.is_extern
-        && !info.abi.is_c()
-        && info.intrinsic.is_none()
-        && info.link_name.is_none()
-        && info.link_section.is_none()
-        // NEON is a baseline feature for native AArch64 Darwin. Other
-        // feature-dependent bodies must keep their original call boundary.
-        && info.target_features.as_deref().is_none_or(|features| {
-            cfg!(all(target_arch = "aarch64", target_os = "macos"))
-                && features.iter().all(|feature| feature.as_str() == "neon")
-        })
-        && info.inline != Some(flux_hir::InlineHint::Never)
-        && (requested || body.locals[Body::RETURN].ty != Ty::NEVER)
-        && (!info.cold || empty_cold_marker(info, body))
-        // An empty block that only jumps, as `match` arms leave, costs nothing.
-        && body
-            .blocks
-            .values()
-            .filter(|block| {
-                !block.statements.is_empty() || !matches!(block.terminator.kind, TerminatorKind::Goto(_))
-            })
-            .count()
-            <= blocks
-        && body.locals.len() <= locals
-        && body
-            .blocks
-            .values()
-            .map(|block| block.statements.len())
-            .sum::<usize>()
-            <= statements
-        // Calls that only pass an unwind on to the caller need no landing
-        // pad, so `panic=unwind` builds copy them as abort builds do.
-        && body.blocks.values().all(|block| {
-            matches!(
-                block.terminator.unwind,
-                flux_mir::UnwindAction::Unreachable | flux_mir::UnwindAction::Continue
-            ) && !matches!(
-                block.terminator.kind,
-                TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate
-            )
-        })
-        && body.blocks.values().all(|block| {
-            block.statements.iter().all(|statement| {
-                !matches!(
-                    statement.kind,
-                    StatementKind::Assign(_, Rvalue::InlineAsm { .. })
-                )
-            }) && matches!(
-                block.terminator.kind,
-                TerminatorKind::Goto(_)
-                    | TerminatorKind::Return
-                    | TerminatorKind::SwitchInt { .. }
-                    | TerminatorKind::Call { .. }
-                    | TerminatorKind::CallIndirect { .. }
-                    | TerminatorKind::Assert { .. }
-                    | TerminatorKind::Unreachable
-            )
-        })
-}
-
-/// Admit generic built-ins before substitution when they just forward a
-/// pointer operation to an intrinsic. Full lowering still uses the actual
-/// instance's layout and ABI.
-fn pointer_intrinsic_wrapper(items: &flux_hir::ItemTree, body: &Body) -> bool {
-    use flux_hir::Intrinsic::{PtrAdd, RawSliceLen};
-
-    if body.blocks.len() > 4 || body.locals.len() > 10 {
-        return false;
-    }
-    let mut intrinsic = None;
-    for block in body.blocks.values() {
-        match block.terminator.kind {
-            TerminatorKind::Goto(_) | TerminatorKind::Return => {}
-            TerminatorKind::Call { func, .. }
-                if intrinsic.is_none()
-                    && matches!(items.functions[func].intrinsic, Some(PtrAdd | RawSliceLen)) =>
-            {
-                intrinsic = items.functions[func].intrinsic;
-            }
-            _ => return false,
-        }
-    }
-    intrinsic.is_some()
-}
-
-fn build_inline_copy(ctx: &mut Ctx<'_>, instance: Instance) -> (String, Function) {
-    let body = flux_mir::mono::body_of(ctx.hir, &ctx.typed.sigs, ctx.mir, instance);
-    let mut function = ctx.function(instance, &body, false);
-    let original = function.name.clone();
-    function.name = format!("__flux_small_body_copy_{original}");
-    function.local = true;
-    function.weak_odr = false;
-    function.hidden = false;
-    function.attrs.alwaysinline = true;
-    function.attrs.noinline = false;
-    (original, function)
-}
-
-// Start with direct calls from emitted bodies and follow the imported copies
-// they need. Most eligible instances are never called by this object.
-fn used_inline_copies(
-    ctx: &mut Ctx<'_>,
-    roots: &[Function],
-    candidates: &[Instance],
-) -> Vec<(String, Function)> {
-    let eligible: FxHashMap<_, _> = candidates
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, instance)| (instance, index))
-        .collect();
-    let mut scheduled = vec![false; candidates.len()];
-    let mut pending = Vec::new();
-
-    let discover =
-        |function: &Function, ctx: &Ctx<'_>, scheduled: &mut [bool], pending: &mut Vec<usize>| {
-            let refs = ctx
-                .inline_refs
-                .as_ref()
-                .expect("on-demand copies record call identities");
-            for (_, inst) in function.layout_insts() {
-                let keel_ir::InstData::Call { func, .. } = function.inst_data(inst) else {
-                    continue;
-                };
-                if let Some(instance) = refs.get(function.callee(*func).name.as_str())
-                    && let Some(&index) = eligible.get(instance)
-                    && !scheduled[index]
-                {
-                    scheduled[index] = true;
-                    pending.push(index);
-                }
-            }
-        };
-    for function in roots.iter().chain(&ctx.generated_functions) {
-        discover(function, ctx, &mut scheduled, &mut pending);
-    }
-    let mut next = 0;
-    let mut copies = Vec::new();
-    while next < pending.len() {
-        let index = pending[next];
-        next += 1;
-        let generated = ctx.generated_functions.len();
-        let copy = build_inline_copy(ctx, candidates[index]);
-        discover(&copy.1, ctx, &mut scheduled, &mut pending);
-        for function in &ctx.generated_functions[generated..] {
-            discover(function, ctx, &mut scheduled, &mut pending);
-        }
-        copies.push((index, copy));
-    }
-    copies.sort_unstable_by_key(|&(index, _)| index);
-    copies.into_iter().map(|(_, copy)| copy).collect()
-}
-
-fn redirect_small_import_calls(module: &mut Module, copies: Vec<(String, Function)>) {
-    let mut names = FxHashMap::default();
-    for (original, function) in copies {
-        names.insert(original, (function.name.clone(), function.sig.clone()));
-        module.functions.push(function);
-    }
-    // Only direct calls use the private copy. Taking the function's address
-    // still refers to the original definition.
-    for function in &mut module.functions {
-        let sites: Vec<_> = function
-            .layout_insts()
-            .filter_map(|(_, inst)| {
-                let keel_ir::InstData::Call { func, .. } = function.inst_data(inst) else {
-                    return None;
-                };
-                let decl = function.callee(*func);
-                let (name, sig) = names.get(&decl.name)?;
-                (&decl.sig == sig).then_some((inst, name, sig))
-            })
-            .collect();
-        for (inst, name, sig) in sites {
-            let callee = function.import_function(name, sig.clone());
-            if let keel_ir::InstData::Call { func, .. } = function.inst_data_mut(inst) {
-                *func = callee;
-            }
-        }
-    }
-}
-
-fn owns_instance(
-    items: &flux_hir::ItemTree,
-    instance: Instance,
-    compilation: Compilation<'_>,
-) -> bool {
-    let owner = items.modules[items.functions[instance.function].loc.module].krate;
-    match compilation.kind {
-        OutputKind::Library(krate) => {
-            instance.function.index() >= items.core.functions as usize
-                && (owner == krate || generic_instance(items, instance))
-        }
-        OutputKind::Executable | OutputKind::DependencySpecializations => {
-            generic_instance(items, instance)
-                || (!compilation.imported.contains(&owner)
-                    && (!compilation.builtin_object
-                        || instance.function.index() >= items.core.functions as usize))
-        }
-        OutputKind::BuiltinSuite => instance.function.index() < items.core.functions as usize,
-    }
-}
-
-fn link_section(
-    section: Option<flux_intern::Symbol>,
-) -> Result<Option<keel_ir::section::SectionName>, &'static str> {
-    section
-        .map(|section| {
-            let name = section.as_str();
-            let name = if name == "__DATA,__mod_init_func,mod_init_funcs" {
-                "__DATA,__mod_init_func"
-            } else {
-                name
-            };
-            keel_ir::section::SectionName::new(name)
-        })
-        .transpose()
-}
-
-fn owns_static(
-    items: &flux_hir::ItemTree,
-    id: flux_hir::ConstId,
-    compilation: Compilation<'_>,
-) -> bool {
-    let owner = items.modules[items.consts[id].loc.module].krate;
-    match compilation.kind {
-        OutputKind::Library(krate) => owner == krate,
-        OutputKind::Executable => {
-            !compilation.imported.contains(&owner)
-                && (!compilation.builtin_object || id.index() >= items.core.consts as usize)
-        }
-        OutputKind::BuiltinSuite => id.index() < items.core.consts as usize,
-        OutputKind::DependencySpecializations => false,
-    }
-}
-
-/// The symbol of `instance`, disambiguating generic arguments and impls.
-/// Separate objects hash stable identities. Private whole-program instances
-/// use an ordinal from this module's instance table.
-fn instance_symbol(hir: &Hir, symbols: &Symbols<'_>, instance: Instance) -> String {
-    if let Some(name) = symbols
-        .naming
-        .known_instances
-        .and_then(|names| names.get(&instance))
-    {
-        return name.clone();
-    }
-    if let Some(symbol) = symbols.instances.borrow().get(&instance) {
-        return symbol.clone();
-    }
-    let symbol = instance_symbol_uncached(hir, symbols, instance);
-    (symbols.instances.borrow_mut()).insert(instance, symbol.clone());
-    symbol
-}
-
-fn instance_symbol_uncached(hir: &Hir, symbols: &Symbols<'_>, instance: Instance) -> String {
-    let function_symbol = symbols.function(instance.function);
-    let base = &function_symbol.name;
-    let items = &hir.items;
-    // A trait's blocks for different types each have its methods.
-    let block = items.impl_of(instance.function).filter(|&owner| {
-        let imp = &items.impls[owner];
-        match imp.target {
-            Some(ImplTarget::Struct(s)) => !items.structs[s].generics.is_empty(),
-            Some(ImplTarget::Object(_)) => true,
-            _ => imp.trait_ref.is_some(),
-        }
-    });
-    if instance.args.is_empty() && block.is_none() {
-        return base.clone();
-    }
-    if !symbols.naming.separate {
-        // Private whole-program instances only need distinct names within this
-        // module. Avoid encoding and hashing their complete type identities.
-        let suffix = format!("__flux_instance{}", symbols.instances.borrow().len());
-        return format!("{}{}{suffix}E", &base[..base.len() - 1], suffix.len());
-    }
-    // The encoding uses stable item identities in separate objects.
-    let mut key = Vec::new();
-    let mut feed = |bytes: &[u8]| key.extend_from_slice(bytes);
-    feed(base.as_bytes());
-    for &arg in instance.args {
-        if symbols.naming.query_all_instances || function_symbol.query_identity {
-            encode_query_type(arg, symbols, &mut feed);
-        } else {
-            // Imported and built-in instances must retain exactly the names
-            // expected by their separately compiled objects.
-            encode_type(arg, symbols, &mut feed);
-        }
-    }
-    let digest = crate::digest::digest(&key);
-    let digest = &digest[..if symbols.naming.program { 16 } else { 32 }];
-    let hash = crate::digest::symbol_hash(digest);
-    // The instance hash already includes the definition's full identity.
-    let path = function_symbol
-        .instance_path()
-        .unwrap_or_else(|| &base[..base.len() - 1]);
-    format!("{path}{}h{hash}E", hash.len() + 1)
-}
-
-fn encode_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])) {
-    let mut keys = symbols.type_keys.borrow_mut();
-    if !keys.contains_key(&ty) {
-        cache_link_types(ty, symbols, &mut keys);
-    }
-    feed(&keys[&ty]);
-}
-
-/// Linker names only. Hash each shared subtree of nested generic arguments
-/// once. Each constructor has a distinct tag followed by its own fields and
-/// the fixed-width child digests in declaration order. Use an explicit stack
-/// since a type can be deep even when its outer signature is small.
-fn cache_link_types(root: Ty, symbols: &Symbols<'_>, keys: &mut FxHashMap<Ty, [u8; 32]>) {
-    let mut pending: Vec<(Ty, Option<Vec<u8>>)> = vec![(root, None)];
-    while let Some((ty, header)) = pending.pop() {
-        if let Some(mut bytes) = header {
-            for child in ty.children() {
-                bytes.extend_from_slice(&keys[&child]);
-            }
-            keys.insert(ty, crate::digest::digest(&bytes));
-            continue;
-        }
-        if keys.contains_key(&ty) {
-            continue;
-        }
-        let header = match ty.kind() {
-            TyKind::Adt(adt, _) => {
-                let mut definitions = symbols.definitions.borrow_mut();
-                let id = definitions
-                    .key(flux_hir::flib::IdKind::Struct, adt.strukt.into_raw())
-                    .expect("resolved ADT definition");
-                let name = adt.name.as_str().as_bytes();
-                let mut bytes = vec![1];
-                bytes.extend_from_slice(&crate::digest::digest(id));
-                bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
-                bytes.extend_from_slice(name);
-                bytes
-            }
-            TyKind::Tuple(_) => vec![2],
-            TyKind::Ref(m, _) => vec![3, m as u8],
-            TyKind::RawPtr(m, _) => vec![4, m as u8],
-            TyKind::Array(..) => vec![5],
-            TyKind::Slice(_) => vec![6],
-            _ => {
-                // The canonical encoding starts with "flux-type-id" and
-                // handles closure ordinals, function signatures, constants
-                // and the stable ordering of trait bounds.
-                let bytes = symbols
-                    .definitions
-                    .borrow_mut()
-                    .instance_key(ty, symbols.naming.closure_ordinals)
-                    .expect("code generation uses fully resolved types");
-                keys.insert(ty, crate::digest::digest(&bytes));
-                continue;
-            }
-        };
-        pending.push((ty, Some(header)));
-        pending.extend(ty.children().map(|child| (child, None)));
-    }
-}
-
-fn encode_query_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])) {
-    let mut keys = symbols.query_type_keys.borrow_mut();
-    let key = keys.entry(ty).or_insert_with(|| {
-        symbols
-            .naming
-            .queries
-            .as_ref()
-            .and_then(|queries| queries.definitions.type_key(ty))
-            .unwrap_or_else(|| {
-                let artifact = symbols
-                    .definitions
-                    .borrow_mut()
-                    .stable_key(ty)
-                    .expect("code generation uses fully resolved types");
-                let mut key = b"flux-unit-artifact-type-fallback-v1".to_vec();
-                key.extend_from_slice(&(artifact.len() as u64).to_le_bytes());
-                key.extend_from_slice(&artifact);
-                key
-            })
-    });
-    feed(key);
-}
-
-/// A legacy-style mangled name, `_ZN<len>crate<len>nameE` (with the
-/// type's name between for an associated function), which
-/// demanglers show as `crate::name`.
-fn mangle(path: &[&str]) -> String {
-    let mut symbol = "_ZN".to_owned();
-    for segment in path {
-        push_mangled_segment(&mut symbol, segment);
-    }
-    symbol.push('E');
-    symbol
-}
-
-fn push_mangled_segment(symbol: &mut String, segment: &str) {
-    use std::fmt::Write;
-    write!(symbol, "{}{segment}", segment.len()).expect("writing to a string succeeds");
 }
 
 /// The keel type of a scalar: an integer, `bool` or pointer.
@@ -2722,11 +1950,9 @@ const KEEL_COPY_EXPAND_BYTES: u64 = 32;
 /// Larger copies of values of memory types, up to this many bytes, are
 /// loads and stores here rather than calls of `memmove`.
 /// AArch64 can keep a 256-byte snapshot in sixteen vector registers.
-const COPY_EXPAND_BYTES: u64 = if cfg!(target_arch = "aarch64") {
-    256
-} else {
-    128
-};
+fn copy_expand_bytes(target: Target) -> u64 {
+    if is_aarch64(target) { 256 } else { 128 }
+}
 
 /// Whether `ty` is an enum of several variants with more than
 /// [`ENUM_MEMORY_LEAVES`] leaves, its discriminant included.
@@ -2903,89 +2129,13 @@ fn bits(ty: Ty) -> u32 {
     }
 }
 
-/// `int main(int argc, char **argv)`: calls the Rust `main`, then
-/// `flush`, which writes out what stdout holds, as std's runtime does,
-/// and returns 0.
-fn entry_point(
-    rust_main: &str,
-    main_sig: &Signature,
-    never: bool,
-    flush: Option<(String, Signature)>,
-    runner: Option<(String, Signature)>,
-    init: Option<(String, Signature)>,
-    unwind_finish: Option<&str>,
-) -> Function {
-    let mut function = Function::new(
-        "main",
-        Signature::new(&[Type::I32, Type::Ptr], &[Type::I32]),
-    );
-    if unwind_finish.is_some() {
-        function.personality = Some(unwind::PERSONALITY.into());
-        function.attrs.nounwind = true;
-    }
-    let mut b = FunctionBuilder::new(&mut function);
-    let entry = b.create_block();
-    let landing = unwind_finish.map(|_| b.create_block());
-    b.switch_to_block(entry);
-    let argc = b.append_block_param(entry, Type::I32);
-    let argv = b.append_block_param(entry, Type::Ptr);
-    if let Some((name, sig)) = init {
-        let init = b.import_function(&name, sig);
-        unwind::entry_call(&mut b, init, &[argc, argv], landing);
-    }
-    let callee = b.import_function(rust_main, main_sig.clone());
-    let status = if let Some((name, sig)) = runner {
-        let address = b.ins().symbol_addr(keel_ir::Symbol::Func(callee));
-        let runner = b.import_function(&name, sig);
-        let call = unwind::entry_call(&mut b, runner, &[address], landing);
-        Some(b.function().inst_results(call)[0])
-    } else {
-        unwind::entry_call(&mut b, callee, &[], landing);
-        None
-    };
-    if let Some((flush, flush_sig)) = flush.as_ref().filter(|_| !never) {
-        let flush = b.import_function(flush, flush_sig.clone());
-        unwind::entry_call(&mut b, flush, &[], landing);
-    }
-    if never {
-        b.ins().trap();
-    } else {
-        let code = status.unwrap_or_else(|| b.ins().iconst(Type::I32, 0));
-        b.ins().return_(&[code]);
-    }
-    if let Some((landing, finish)) = landing.zip(unwind_finish) {
-        b.switch_to_block(landing);
-        let pad = b.ins().build(keel_ir::InstData::LandingPad {
-            clauses: vec![keel_ir::Clause::Catch(None)],
-        });
-        let exception = b.function().inst_results(pad)[0];
-        let finish = b.import_function(finish, Signature::new(&[Type::Ptr], &[Type::I32]));
-        let status = b.ins().call(finish, &[exception]);
-        let status = b.function().inst_results(status)[0];
-        if let Some((name, sig)) = flush {
-            let flush = b.import_function(&name, sig);
-            b.ins().call(flush, &[]);
-        }
-        b.ins().return_(&[status]);
-    }
-    b.seal_all_blocks();
-    b.finalize();
-    function
-}
-
-struct ReferencedStorage {
-    // Keep the allocation alive while its address is a cache key.
-    _owner: Arc<flux_mir::eval::Value>,
-    symbol: String,
-    length: Option<u64>,
-}
-
 /// What lowering every instance reads.
 #[derive(Clone, Copy)]
 struct Inputs<'a> {
     hir: &'a Hir,
     typed: &'a TypedFile,
     mir: &'a FileMir,
+    target: Target,
     compilation: Option<Compilation<'a>>,
     last_and_unwrap: Option<(FunctionId, FunctionId)>,
     projected_pop: Option<FunctionId>,
@@ -3009,12 +2159,13 @@ struct Ctx<'a> {
     direct_push: Option<FunctionId>,
     push_layouts: FxHashMap<String, push_slots::VecLayout>,
     checked_pushes: FxHashSet<Instance>,
+    target: Target,
     panic_strategy: flux_mir::PanicStrategy,
     mir: &'a FileMir,
     specialize_string_scans: bool,
     defer_aggregate_copies: bool,
     coalesce_builtins: bool,
-    indirect_thunks: FxHashMap<Signature, String>,
+    indirect_thunks: FxHashMap<(Signature, Vec<Type>), String>,
     generated_functions: Vec<Function>,
     /// Reuse SSA construction tables across functions without retaining their state.
     builder_context: FunctionBuilderContext,
@@ -3086,6 +2237,7 @@ impl<'a> Ctx<'a> {
             direct_push: inputs.direct_push,
             push_layouts: FxHashMap::default(),
             checked_pushes: FxHashSet::default(),
+            target: inputs.target,
             panic_strategy: mir.panic_strategy,
             mir,
             specialize_string_scans: inputs.specialize_string_scans,
@@ -3143,142 +2295,6 @@ impl<'a> Ctx<'a> {
         self.promoted.clear();
         self.referenced_storage.clear();
         self.named_constants.clear();
-    }
-
-    fn naked_assembly(
-        &mut self,
-        instance: Instance,
-        body: &Body,
-    ) -> Result<String, Vec<Diagnostic>> {
-        use flux_hir::AsmTemplatePiece;
-        use std::fmt::Write;
-
-        let items = &self.hir.items;
-        let function = &items.functions[instance.function];
-        let diagnostic = |range, message| {
-            let mut error = Diagnostic::new(range, message);
-            error.file = function.loc.file;
-            vec![error]
-        };
-        let (template, inputs, range) = body
-            .blocks
-            .values()
-            .flat_map(|block| &block.statements)
-            .find_map(|statement| match &statement.kind {
-                StatementKind::Assign(
-                    _,
-                    Rvalue::InlineAsm {
-                        template,
-                        options,
-                        inputs,
-                        ..
-                    },
-                ) if options.naked => Some((template, inputs, statement.range)),
-                _ => None,
-            })
-            .expect("a checked naked function has an assembly body");
-        let name = instance_symbol(self.hir, self.symbols, instance);
-        let prefix = if cfg!(target_vendor = "apple") {
-            "_"
-        } else {
-            ""
-        };
-        let name = format!("{prefix}{name}");
-        let mut text = match link_section(function.link_section) {
-            Ok(Some(section)) => format!(".section {section}\n"),
-            Ok(None) => String::from(".text\n"),
-            Err(message) => return Err(diagnostic(function.name_range, message.to_owned())),
-        };
-        writeln!(text, ".globl {name}").unwrap();
-        if generic_instance(items, instance) {
-            let directive = if cfg!(target_vendor = "apple") {
-                ".weak_definition"
-            } else {
-                ".weak"
-            };
-            writeln!(text, "{directive} {name}").unwrap();
-        }
-        if cfg!(target_arch = "aarch64") {
-            text.push_str(".p2align 2\n");
-        }
-        writeln!(text, "{name}:").unwrap();
-        for piece in template.iter() {
-            match *piece {
-                AsmTemplatePiece::Text(literal) => text.push_str(literal.as_str()),
-                AsmTemplatePiece::Operand { index, .. } => match inputs[index as usize] {
-                    Operand::Const(Constant::Fn { function, args, .. }) => {
-                        let instance = self.resolve_instance(Instance { function, args });
-                        write!(text, "{prefix}{}", self.pointer_symbol(instance)).unwrap();
-                    }
-                    Operand::Const(Constant::Static { id, .. }) => {
-                        write!(text, "{prefix}{}", self.constant_storage(id)).unwrap();
-                    }
-                    ref operand => {
-                        let Some(value) = self.assembly_integer(body, operand) else {
-                            return Err(diagnostic(
-                                range,
-                                "could not evaluate naked assembly constant".to_owned(),
-                            ));
-                        };
-                        text.push_str(&value);
-                    }
-                },
-            }
-        }
-        // A custom section belongs only to this function.
-        text.push_str("\n.text\n");
-        Ok(text)
-    }
-
-    fn assembly_integer(&mut self, body: &Body, operand: &Operand) -> Option<String> {
-        use flux_mir::eval::{Value, sign_extend};
-
-        let value = match *operand {
-            Operand::Const(Constant::Int { bits, ty }) => Value::Int { bits, ty },
-            Operand::Const(Constant::Item { id, args, .. }) => {
-                self.constant_item_value(id, args)?
-            }
-            Operand::Const(Constant::Inline { index, .. }) => self
-                .evaluator
-                .eval_inline_constant(
-                    &body.inline_constants[index as usize],
-                    &[],
-                    Default::default(),
-                )
-                .ok()?,
-            _ => return None,
-        };
-        let Value::Int { bits, ty } = value else {
-            return None;
-        };
-        Some(if ty.is_signed() {
-            sign_extend(bits, ty).to_string()
-        } else {
-            bits.to_string()
-        })
-    }
-
-    fn constant_item_value(
-        &mut self,
-        id: flux_hir::ConstId,
-        args: flux_ty::GenericArgs,
-    ) -> Option<flux_mir::eval::Value> {
-        let instance = flux_solve::traits::resolve_const(
-            &self.hir.items,
-            &self.typed.sigs,
-            flux_ty::ConstInstance { konst: id, args },
-        );
-        if let Some(value) = self
-            .const_values
-            .get(instance.konst, instance.args)
-            .or_else(|| self.collected.const_values.get(&instance))
-            .or_else(|| self.instance_values.get(&instance))
-        {
-            return Some(value.clone());
-        }
-        let value = self.evaluator.eval_instance(instance).ok()?;
-        self.instance_values.insert(instance, value.clone());
-        Some(value)
     }
 
     fn resolve_instance(&mut self, instance: Instance) -> Instance {
@@ -3365,7 +2381,7 @@ impl<'a> Ctx<'a> {
             }
             function.attrs.cold = data.cold;
         }
-        if cfg!(target_arch = "x86_64") {
+        if is_x86_64(self.target) {
             let owner = body.owner.unwrap_or(instance.function);
             let data = &self.hir.items.functions[owner];
             let features = data.target_features.as_deref().unwrap_or(&[]);
@@ -3527,11 +2543,14 @@ impl<'a> Ctx<'a> {
             });
         }
         if self.has_pointer_wrapper(instance) {
-            declarations.push(FuncDecl {
-                name: self.pointer_symbol(instance),
-                sig: self.instance_signature(instance, &sig, true),
-                attrs: attrs(),
-            });
+            let pointer_name = self.pointer_symbol(instance);
+            if declared.insert(pointer_name.clone()) {
+                declarations.push(FuncDecl {
+                    name: pointer_name,
+                    sig: self.instance_signature(instance, &sig, true),
+                    attrs: attrs(),
+                });
+            }
         }
     }
 
@@ -3542,9 +2561,13 @@ impl<'a> Ctx<'a> {
         pointer_wrapper: bool,
     ) -> Signature {
         let variadic = self.hir.items.functions[instance.function].is_variadic;
-        let mut signature =
-            self.convention(instance)
-                .signature(&self.typed.sigs, &self.layouts, sig, variadic);
+        let mut signature = self.convention(instance).signature(
+            &self.typed.sigs,
+            &self.layouts,
+            sig,
+            variadic,
+            self.target,
+        );
         if !pointer_wrapper && self.takes_location(instance) {
             signature.params.push(AbiParam::new(Type::Ptr));
         }
@@ -3552,10 +2575,12 @@ impl<'a> Ctx<'a> {
     }
 
     /// Whether `instance` takes where it is called from, as a pointer
-    /// to a `Location` after its parameters: a `#[track_caller]`
-    /// function does. Pointers to it name its pointer wrapper instead.
+    /// to a `Location` after its parameters: a Rust `#[track_caller]`
+    /// function does. `extern "C"` functions never append a hidden location
+    /// parameter. Pointers to it name its pointer wrapper instead.
     fn takes_location(&self, instance: Instance) -> bool {
-        self.hir.items.functions[instance.function].track_caller
+        let function = &self.hir.items.functions[instance.function];
+        function.track_caller && !function.abi.is_c()
     }
 
     /// Whether a second copy of `instance` without a location parameter
@@ -3574,517 +2599,6 @@ impl<'a> Ctx<'a> {
         }
         symbol
     }
-
-    /// The data object of the `Location` of `offset` in `file`: its
-    /// path as the compiler was given it, and its one-based line and
-    /// column, in characters, as rustc counts them.
-    fn location(&mut self, file: flux_hir::FileId, offset: u32) -> String {
-        let items = &self.hir.items;
-        let (file, offset) = items.source_offset(file, offset);
-        if let Some(name) = self.locations.get(&(file, offset)) {
-            return name.clone();
-        }
-        let (path, line, column) = match items.files.get(&file) {
-            Some(source) => {
-                let text = source.text();
-                let mut at = (offset as usize).min(text.len());
-                while !text.is_char_boundary(at) {
-                    at -= 1;
-                }
-                let starts = self.line_starts.entry(file).or_insert_with(|| {
-                    let ends = text.match_indices('\n').map(|(i, _)| i as u32 + 1);
-                    std::iter::once(0).chain(ends).collect()
-                });
-                // The lines that start at or before `at`; the first starts at 0.
-                let line = starts.partition_point(|&start| start as usize <= at);
-                let line_start = starts[line - 1] as usize;
-                let column = text[line_start..at].chars().count() + 1;
-                (source.path.display().to_string(), line, column)
-            }
-            None => (String::new(), 1, 1),
-        };
-        let value = flux_mir::eval::Value::caller_location(&path, line, column);
-        let strukt = items.lang_enums[&flux_intern::Symbol::intern("Location")];
-        let ty = Ty::adt(strukt, items.structs[strukt].name, &[]);
-        let name = self.promoted(&value, ty);
-        self.locations.insert((file, offset), name.clone());
-        name
-    }
-
-    /// `value`, of type `ty`, laid out in memory: its bytes and
-    /// alignment.
-    fn value_bytes(&mut self, value: &flux_mir::eval::Value, ty: Ty) -> (Vec<DataItem>, u32) {
-        let ty = flux_solve::traits::normalize(&self.hir.items, &self.typed.sigs, &[], ty);
-        let layout = self.layouts.of(ty);
-        let mut bytes = vec![0u8; layout.size.max(1) as usize];
-        // The addresses, which the linker fills in, by offset.
-        let mut addresses: Vec<(usize, String, u32)> = Vec::new();
-        self.write_bytes(value, ty, 0, &mut bytes, &mut addresses);
-        let mut items = Vec::new();
-        let mut at = 0;
-        addresses.sort();
-        for (offset, symbol, addend) in addresses {
-            if offset > at {
-                items.push(DataItem::Bytes(bytes[at..offset].to_vec()));
-            }
-            items.push(DataItem::Ptr { symbol, addend });
-            at = offset + 8;
-        }
-        if at < bytes.len() {
-            items.push(DataItem::Bytes(bytes[at..].to_vec()));
-        }
-        (items, layout.align as u32)
-    }
-
-    /// Named constants borrowed by promotion share the static projection
-    /// representation, but their data is emitted only when referenced.
-    fn constant_storage(&mut self, id: flux_hir::ConstId) -> String {
-        if let Some(name) = self.statics.get(&id) {
-            let imported = self.hir.items.consts[id].extern_symbol.is_some()
-                || self
-                    .compilation
-                    .is_some_and(|c| !owns_static(&self.hir.items, id, c));
-            if !imported && self.retained_statics.insert(id) {
-                self.pending_statics.push(id);
-            }
-            if imported && !self.data.iter().any(|data| data.name == *name) {
-                self.data.push(DataObject {
-                    name: name.clone(),
-                    thread_local: false,
-                    local: false,
-                    literal: false,
-                    weak_odr: false,
-                    weak: false,
-                    section: None,
-                    retain: false,
-                    hidden: false,
-                    init: None,
-                });
-            }
-            return name.clone();
-        }
-        if let Some(name) = self.named_constants.get(&id) {
-            return name.clone();
-        }
-        let value = self
-            .evaluator
-            .eval_const(id)
-            .expect("promoted constant was evaluated");
-        let name = self.promoted(&value, self.typed.sigs.consts[id]);
-        self.named_constants.insert(id, name.clone());
-        name
-    }
-
-    fn static_part(
-        &self,
-        id: flux_hir::ConstId,
-        path: &[flux_mir::eval::StaticProjection],
-    ) -> (u64, Ty) {
-        use flux_mir::eval::StaticProjection as P;
-        let mut ty = self.typed.sigs.consts[id];
-        let mut variant = 0;
-        let mut offset = 0;
-        for p in path {
-            ty = flux_solve::traits::normalize(&self.hir.items, &self.typed.sigs, &[], ty);
-            match *p {
-                P::Downcast(v) => variant = v,
-                P::Field(i) => {
-                    offset += self.layouts.of(ty).field_offset(variant, i);
-                    ty = flux_solve::variant_fields(&self.typed.sigs, ty, variant).unwrap()
-                        [i as usize];
-                    variant = 0;
-                }
-                P::Index(i) => {
-                    ty = ty.sequence_elem().unwrap();
-                    offset += self.layouts.of(ty).size * i;
-                }
-                P::Subslice { from, len } => {
-                    let elem = ty.sequence_elem().unwrap();
-                    offset += self.layouts.of(elem).size * from;
-                    ty = Ty::array(elem, len);
-                }
-            }
-        }
-        (offset, ty)
-    }
-
-    /// Writes `value`, of type `ty`, into `bytes` at `at`, laid out as
-    /// in memory; the addresses it holds go in `addresses`.
-    fn write_bytes(
-        &mut self,
-        value: &flux_mir::eval::Value,
-        ty: Ty,
-        at: usize,
-        bytes: &mut [u8],
-        addresses: &mut Vec<(usize, String, u32)>,
-    ) {
-        use flux_mir::eval::Value as V;
-        let ty = flux_solve::traits::normalize(&self.hir.items, &self.typed.sigs, &[], ty);
-        let put = |bytes: &mut [u8], at: usize, bits: u128, width: usize| {
-            bytes[at..at + width].copy_from_slice(&bits.to_le_bytes()[..width]);
-        };
-        let layout = self.layouts.of(ty);
-        match value {
-            V::Uninit(_) => {}
-            V::ByteFill { byte, .. } => bytes[at..at + layout.size as usize].fill(*byte),
-            V::Float { bits, .. } => put(bytes, at, u128::from(*bits), layout.size as usize),
-            V::Int { bits, .. } => put(bytes, at, *bits, layout.size as usize),
-            V::RawAddr(address) => put(bytes, at, u128::from(*address), 8),
-            V::Bool(b) => bytes[at] = u8::from(*b),
-            V::Function(instance) => {
-                addresses.push((at, self.pointer_symbol(*instance), 0));
-            }
-            V::DynPointer {
-                pointer,
-                concrete,
-                object,
-                mutable,
-            } => {
-                self.write_bytes(
-                    pointer,
-                    Ty::new(TyKind::Ref(*mutable, *concrete)),
-                    at,
-                    bytes,
-                    addresses,
-                );
-                let vtable = self.vtable(*object, *concrete);
-                addresses.push((at + 8, vtable, 0));
-            }
-            V::Static(id) => {
-                addresses.push((at, self.constant_storage(*id), 0));
-                if let Some(len) =
-                    static_slice_metadata(&self.typed.sigs, ty, self.typed.sigs.consts[*id])
-                {
-                    put(bytes, at + 8, u128::from(len), 8);
-                }
-            }
-            V::StaticPart { id, path } => {
-                let (offset, stored) = self.static_part(*id, path);
-                let addend = u32::try_from(offset).unwrap_or_else(|_| {
-                    let loc = &self.hir.items.consts[*id];
-                    let mut d = Diagnostic::new(
-                        loc.def_range,
-                        "static pointer addends larger than u32 are not supported yet",
-                    );
-                    d.file = loc.loc.file;
-                    self.data_errors.push(d);
-                    0
-                });
-                addresses.push((at, self.constant_storage(*id), addend));
-                if let Some(len) = static_slice_metadata(&self.typed.sigs, ty, stored) {
-                    put(bytes, at + 8, u128::from(len), 8);
-                }
-            }
-            V::FramePointer { .. } | V::InteriorRef(_) => {
-                unreachable!("escaping transient borrows are rejected")
-            }
-            V::PointerOffset {
-                pointer,
-                source,
-                offset,
-                len,
-                ..
-            } => {
-                let mut original = vec![0; self.layouts.of(*source).size as usize];
-                let mut pointers = Vec::new();
-                self.write_bytes(pointer, *source, 0, &mut original, &mut pointers);
-                bytes[at..at + 8].copy_from_slice(&original[..8]);
-                for (_, symbol, addend) in pointers.into_iter().filter(|(at, _, _)| *at == 0) {
-                    let addend = u64::from(addend)
-                        .checked_add(*offset)
-                        .and_then(|n| u32::try_from(n).ok())
-                        .unwrap_or_else(|| {
-                            let mut diagnostic = Diagnostic::new(
-                                Default::default(),
-                                "constant pointer addends larger than u32 are not supported yet",
-                            );
-                            if let V::Static(id) = pointer.as_ref() {
-                                let declaration = &self.hir.items.consts[*id];
-                                diagnostic.file = declaration.loc.file;
-                                diagnostic.range = declaration.def_range;
-                            }
-                            self.data_errors.push(diagnostic);
-                            0
-                        });
-                    addresses.push((at, symbol, addend));
-                }
-                if layout.size > 8 {
-                    put(
-                        bytes,
-                        at + 8,
-                        u128::from(len.expect("wide offset pointer has metadata")),
-                        8,
-                    );
-                }
-            }
-            V::PointerView {
-                pointer, source, ..
-            } => {
-                let stored_size = self.layouts.of(*source).size as usize;
-                let size = layout.size as usize;
-                let mut storage = vec![0; stored_size];
-                let mut pointers = Vec::new();
-                self.write_bytes(pointer, *source, 0, &mut storage, &mut pointers);
-                // Pointer casts preserve the original allocation and may drop
-                // wide metadata, never grow a pointer without new metadata.
-                assert!(size <= stored_size);
-                bytes[at..at + size].copy_from_slice(&storage[..size]);
-                addresses.extend(
-                    pointers
-                        .into_iter()
-                        .filter(|(offset, _, _)| *offset < size)
-                        .map(|(offset, symbol, addend)| (at + offset, symbol, addend)),
-                );
-            }
-            V::Ref(pointee) => {
-                let (symbol, len) = self.referenced(pointee, ty);
-                addresses.push((at, symbol, 0));
-                if let Some(len) = len {
-                    put(bytes, at + 8, u128::from(len), 8);
-                }
-            }
-            V::Union { field, value } => {
-                let ty = flux_solve::fields(&self.typed.sigs, ty).unwrap()[*field as usize];
-                self.write_bytes(value, ty, at, bytes, addresses);
-            }
-            V::Memory { bytes: storage, .. } => {
-                storage.copy_data(&mut bytes[at..at + storage.byte_len() as usize]);
-                for (offset, ty, value) in storage.pointers() {
-                    self.write_bytes(value, ty, at + offset as usize, bytes, addresses);
-                }
-            }
-            V::UnionBytes(raw) => bytes[at..at + raw.len()].copy_from_slice(raw),
-            V::Aggregate(elements) if matches!(ty.kind(), TyKind::Array(..)) => {
-                let elem = ty.sequence_elem().unwrap_or(Ty::ERROR);
-                let stride = self.layouts.of(elem).size as usize;
-                for (i, element) in elements.iter().enumerate() {
-                    self.write_bytes(element, elem, at + i * stride, bytes, addresses);
-                }
-            }
-            V::Aggregate(fields) => {
-                let types = flux_solve::fields(&self.typed.sigs, ty).unwrap_or_default();
-                for (i, (field, &field_ty)) in fields.iter().zip(types).enumerate() {
-                    let offset = layout.field_offset(0, i as u32) as usize;
-                    self.write_bytes(field, field_ty, at + offset, bytes, addresses);
-                }
-            }
-            V::Variant {
-                strukt,
-                index,
-                fields,
-            } => {
-                let types =
-                    flux_solve::variant_fields(&self.typed.sigs, ty, *index).unwrap_or_default();
-                for (i, (field, &field_ty)) in fields.iter().zip(types).enumerate() {
-                    let offset = layout.field_offset(*index, i as u32) as usize;
-                    self.write_bytes(field, field_ty, at + offset, bytes, addresses);
-                }
-                if let Some((offset, width, bits)) = self.tag_store(ty, *strukt, *index) {
-                    put(bytes, at + offset as usize, bits, usize::from(width));
-                }
-            }
-        }
-    }
-
-    /// What a value of variant `variant` of `ty`, an enum of `strukt`,
-    /// has in its tag: its offset, width and bits; none where the tag
-    /// is the variant's own fields (a niche-filling enum's untagged
-    /// variant) or there is none.
-    fn tag_store(
-        &mut self,
-        ty: Ty,
-        strukt: flux_hir::StructId,
-        variant: u32,
-    ) -> Option<(u64, u8, u128)> {
-        let layout = self.layouts.of(ty);
-        let Shape::Enum { tag: Some(tag), .. } = &layout.shape else {
-            return None;
-        };
-        let mask = if tag.bytes >= 16 {
-            u128::MAX
-        } else {
-            (1u128 << (8 * u32::from(tag.bytes))) - 1
-        };
-        let bits = match tag.encoding {
-            TagEncoding::Direct => self.discriminant(strukt, variant),
-            TagEncoding::Niche { untagged, .. } if untagged == variant => return None,
-            TagEncoding::Niche { first, start, .. } => {
-                u128::from(variant.wrapping_sub(first)).wrapping_add(start)
-            }
-        };
-        Some((tag.offset, tag.bytes, bits & mask))
-    }
-
-    /// The name of the read-only data object holding `value`, of type
-    /// `ty`: a promoted constant, shared by identical ones.
-    fn promoted(&mut self, value: &flux_mir::eval::Value, ty: Ty) -> String {
-        let (items, align) = self.value_bytes(value, ty);
-        let key = (data_key(&items, align), align);
-        if let Some(name) = self.promoted.get(&key) {
-            return name.clone();
-        }
-        let name = content_symbol("promoted", &key.0);
-        self.promoted.insert(key, name.clone());
-        self.data.push(DataObject {
-            name: name.clone(),
-            thread_local: false,
-            local: true,
-            literal: false,
-            weak_odr: false,
-            weak: false,
-            section: None,
-            retain: false,
-            hidden: false,
-            init: Some(DataInit {
-                constant: true,
-                align,
-                items,
-            }),
-        });
-        name
-    }
-
-    /// The data object a reference of type `ty` to `pointee`, in a
-    /// constant, points to, and for a slice its length.
-    fn referenced(
-        &mut self,
-        pointee: &Arc<flux_mir::eval::Value>,
-        ty: Ty,
-    ) -> (String, Option<u64>) {
-        let key = (Arc::as_ptr(pointee) as usize, ty);
-        if let Some(stored) = self.referenced_storage.get(&key) {
-            return (stored.symbol.clone(), stored.length);
-        }
-        let target = match ty.kind() {
-            TyKind::Ref(_, t) | TyKind::RawPtr(_, t) => t,
-            _ => Ty::ERROR,
-        };
-        let (symbol, length) = match (target.kind(), pointee.as_ref()) {
-            (TyKind::Slice(elem), value) if let Some(len) = value.array_len() => {
-                let array = Ty::array(elem, len);
-                (self.promoted(pointee, array), Some(len))
-            }
-            // A `str` is its UTF-8 bytes.
-            (TyKind::Str | TyKind::CStr, flux_mir::eval::Value::Aggregate(bytes)) => {
-                let len = bytes.len() as u64;
-                let array = Ty::array(Ty::int(IntTy::U8), len);
-                (self.promoted(pointee, array), Some(len))
-            }
-            _ => (self.promoted(pointee, target), None),
-        };
-        self.referenced_storage.insert(
-            key,
-            ReferencedStorage {
-                _owner: Arc::clone(pointee),
-                symbol: symbol.clone(),
-                length,
-            },
-        );
-        (symbol, length)
-    }
-
-    /// The name of the read-only data object of `concrete`'s vtable as
-    /// trait object `object` ([`flux_mir::vtable`]): the function that
-    /// drops a value of the type in place (if it needs one and `core`
-    /// has `ptr::drop_in_place`), its size and alignment, then its
-    /// slots.
-    fn vtable(&mut self, object: Ty, concrete: Ty) -> String {
-        let (concrete, object) = flux_solve::object_unsize(&self.typed.sigs, concrete, object)
-            .unwrap_or((concrete, object));
-        if let Some(name) = self.vtables.get(&(object, concrete)) {
-            return name.clone();
-        }
-        let mut key = Vec::new();
-        encode_type(object, self.symbols, &mut |bytes| {
-            key.extend_from_slice(bytes)
-        });
-        encode_type(concrete, self.symbols, &mut |bytes| {
-            key.extend_from_slice(bytes)
-        });
-        let name = content_symbol("vtable", &key);
-        self.vtables.insert((object, concrete), name.clone());
-        let sigs = &self.typed.sigs;
-        let layout = self.layouts.of(concrete);
-        let word = |value: u64| DataItem::Int {
-            ty: Type::I64,
-            value: value as i64,
-        };
-        let drop = match flux_mir::vtable::drop_entry(&self.hir.items, sigs, concrete) {
-            Some(instance) => DataItem::Ptr {
-                symbol: self.pointer_symbol(instance),
-                addend: 0,
-            },
-            None => DataItem::Zero(8),
-        };
-        let mut items = vec![drop, word(layout.size), word(layout.align)];
-        let entries = flux_mir::vtable::entries(&self.hir.items, sigs, object, concrete);
-        for entry in entries {
-            items.push(match entry {
-                flux_mir::vtable::Entry::Null => DataItem::Zero(8),
-                flux_mir::vtable::Entry::Method(instance) => DataItem::Ptr {
-                    symbol: self.pointer_symbol(instance),
-                    addend: 0,
-                },
-                flux_mir::vtable::Entry::Super(sup) => DataItem::Ptr {
-                    symbol: self.vtable(sup, concrete),
-                    addend: 0,
-                },
-            });
-        }
-        self.data.push(DataObject {
-            name: name.clone(),
-            thread_local: false,
-            local: true,
-            literal: false,
-            weak_odr: false,
-            weak: false,
-            section: None,
-            retain: false,
-            hidden: false,
-            init: Some(DataInit {
-                constant: true,
-                align: 8,
-                items,
-            }),
-        });
-        name
-    }
-
-    /// The name of the read-only data object holding `bytes` and a
-    /// terminating NUL, shared by identical strings.
-    fn c_string(&mut self, bytes: &[u8]) -> String {
-        if let Some(name) = self.strings.get(bytes) {
-            return name.clone();
-        }
-        let name = content_symbol("str", bytes);
-        let mut contents = bytes.to_vec();
-        contents.push(0);
-        self.data.push(DataObject {
-            name: name.clone(),
-            thread_local: false,
-            local: true,
-            literal: false,
-            weak_odr: false,
-            weak: false,
-            section: None,
-            retain: false,
-            hidden: false,
-            init: Some(DataInit {
-                constant: true,
-                align: 1,
-                items: vec![DataItem::Bytes(contents)],
-            }),
-        });
-        self.strings.insert(bytes.into(), name.clone());
-        name
-    }
-}
-
-/// Runtime storage and convention for one call's result.
-struct CallResult {
-    ty: Ty,
-    sret: Option<(Value, Layout)>,
-    convention: Convention,
 }
 
 struct Lower<'a, 'c, 'f> {
@@ -4136,527 +2650,7 @@ const MIN_SHARED_CONSTANT_BYTES: u64 = 32;
 /// than stored element by element.
 const MIN_COPIED_CONSTANT_BYTES: u64 = 128;
 
-/// Where locals of memory types are stored, from [`memory_storage`].
-struct MemoryStorage {
-    acyclic: bool,
-    borrowed: Vec<bool>,
-    definitions: Vec<usize>,
-    uses: Vec<usize>,
-    table_constants: FxHashMap<Local, Constant>,
-    /// The local whose storage each local shares.
-    roots: Vec<usize>,
-    /// Locals stored inside the aggregate they are an operand of: the
-    /// local, the aggregate's local and the operand's index in it.
-    fields: Vec<(usize, usize, FieldOf)>,
-}
-
-/// Which field of an aggregate an operand becomes.
-#[derive(Clone, Copy)]
-enum FieldOf {
-    /// Field `field` of variant `variant` (0 for a struct, tuple or closure).
-    Field { variant: u32, field: u32 },
-    /// Element `index` of an array of `elem`s.
-    Element { elem: Ty, index: u64 },
-}
-
-/// Coalesce an aggregate temporary with its sole consumer only when neither
-/// storage address escapes and both locals have one definition. Cyclic bodies
-/// keep separate slots because a later iteration can overlap their lifetimes.
-/// The same holds for a temporary moved whole into an aggregate built in
-/// memory: it is stored where that field is, so it is built there.
-fn memory_storage(body: &Body, sigs: &Signatures) -> MemoryStorage {
-    let count = body.locals.len();
-    let mut borrowed = vec![false; count];
-    // Whether every borrow is a shared one of an array element.
-    let mut shared_only = vec![true; count];
-    let mut definitions = vec![0; count];
-    let mut uses = vec![0; count];
-    let mut copies = Vec::new();
-    let mut operands = Vec::new();
-    let mut table_constants = FxHashMap::default();
-    for param in body.params() {
-        definitions[param.index()] += 1;
-    }
-    let write = |place: &Place, definitions: &mut [usize], uses: &mut [usize]| {
-        if place.projection.is_empty() {
-            definitions[place.local.index()] += 1;
-        } else {
-            uses[place.local.index()] += 1;
-        }
-    };
-    let operand = |operand: &Operand, uses: &mut [usize]| {
-        if let Operand::Copy(place) | Operand::Move(place) = operand {
-            uses[place.local.index()] += 1;
-        }
-    };
-    let mut incoming = vec![0; body.blocks.len()];
-    for block in body.blocks.values() {
-        for next in block.terminator.successors() {
-            incoming[next.index()] += 1;
-        }
-        for statement in &block.statements {
-            if let StatementKind::Assign(dest, value) = &statement.kind {
-                write(dest, &mut definitions, &mut uses);
-                for op in value.operands() {
-                    operand(op, &mut uses);
-                }
-                match value {
-                    Rvalue::Use(Operand::Const(constant @ Constant::Item { ty, .. }))
-                        if dest.projection.is_empty()
-                            && dest.local != Body::RETURN
-                            && matches!(ty.kind(), TyKind::Array(..)) =>
-                    {
-                        table_constants.insert(dest.local, *constant);
-                    }
-                    Rvalue::Ref {
-                        place,
-                        raw,
-                        mutability,
-                        ..
-                    } => {
-                        uses[place.local.index()] += 1;
-                        if !place.has_deref() {
-                            borrowed[place.local.index()] = true;
-                            let element =
-                                !raw && *mutability == Mutability::Not && is_element(place);
-                            shared_only[place.local.index()] &= element;
-                        }
-                    }
-                    Rvalue::Discriminant(place)
-                    | Rvalue::DiscriminantForDrop(place)
-                    | Rvalue::Len { place, .. } => uses[place.local.index()] += 1,
-                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
-                        if dest.projection.is_empty()
-                            && src.projection.is_empty()
-                            && body.locals[dest.local].ty == body.locals[src.local].ty
-                            && is_memory(sigs, body.locals[src.local].ty) =>
-                    {
-                        copies.push((src.local.index(), dest.local.index()))
-                    }
-                    Rvalue::Aggregate(kind, ops)
-                        if dest.projection.is_empty()
-                            && is_memory(sigs, body.locals[dest.local].ty) =>
-                    {
-                        // Materialize wide elements of long lists as they
-                        // are produced. Delaying all their stores can keep
-                        // many SSA leaves live across each enum's tag switch.
-                        let long_array = matches!(kind, AggregateKind::Array(_)) && ops.len() >= 32;
-                        for (i, op) in ops.iter().enumerate() {
-                            let (Operand::Copy(src) | Operand::Move(src)) = op else {
-                                continue;
-                            };
-                            let ty = body.locals[src.local].ty;
-                            if !src.projection.is_empty()
-                                || src.local == dest.local
-                                || !(is_memory(sigs, ty) || long_array && leaf_count(sigs, ty) > 1)
-                            {
-                                continue;
-                            }
-                            let field = match *kind {
-                                AggregateKind::Union(..) => continue,
-                                AggregateKind::Array(elem) => FieldOf::Element {
-                                    elem,
-                                    index: i as u64,
-                                },
-                                AggregateKind::Variant(_, variant) => FieldOf::Field {
-                                    variant,
-                                    field: i as u32,
-                                },
-                                AggregateKind::Tuple
-                                | AggregateKind::Struct(_)
-                                | AggregateKind::Closure => FieldOf::Field {
-                                    variant: 0,
-                                    field: i as u32,
-                                },
-                            };
-                            operands.push((src.local.index(), dest.local.index(), field));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for op in block.terminator.kind.operands() {
-            operand(op, &mut uses);
-        }
-        match &block.terminator.kind {
-            TerminatorKind::Call { dest, .. } | TerminatorKind::CallIndirect { dest, .. } => {
-                write(dest, &mut definitions, &mut uses)
-            }
-            TerminatorKind::Drop { place, .. } => uses[place.local.index()] += 1,
-            TerminatorKind::Return => uses[Body::RETURN.index()] += 1,
-            _ => {}
-        }
-    }
-    table_constants
-        .retain(|local, _| definitions[local.index()] == 1 && shared_only[local.index()]);
-    if !table_constants.is_empty() {
-        // Array constants are values, so any write or whole-value use needs
-        // its own storage. Reads of their elements can use read-only data
-        // directly.
-        for block in body.blocks.values() {
-            for statement in &block.statements {
-                if let StatementKind::Assign(dest, value) = &statement.kind {
-                    if !dest.projection.is_empty() {
-                        table_constants.remove(&dest.local);
-                    }
-                    for operand in value.operands() {
-                        reject_table_address(operand, &mut table_constants);
-                    }
-                }
-            }
-            if let TerminatorKind::Call { dest, .. } | TerminatorKind::CallIndirect { dest, .. } =
-                &block.terminator.kind
-                && !dest.projection.is_empty()
-            {
-                table_constants.remove(&dest.local);
-            }
-            if let TerminatorKind::Drop { place, .. } = &block.terminator.kind {
-                table_constants.remove(&place.local);
-            }
-            for operand in block.terminator.kind.operands() {
-                reject_table_address(operand, &mut table_constants);
-            }
-        }
-    }
-    // A branch can construct a field in the return slot even when other
-    // branches also define the return value. A call whose sole continuation
-    // immediately constructs the return aggregate leaves no intervening
-    // access to that slot.
-    let mut return_call_results = FxHashSet::default();
-    if definitions[Body::RETURN.index()] > 1
-        && is_memory(sigs, body.locals[Body::RETURN].ty)
-        && !body.has_unwind()
-    {
-        for block in body.blocks.values() {
-            let TerminatorKind::Call {
-                dest,
-                target: Some(target),
-                ..
-            } = &block.terminator.kind
-            else {
-                continue;
-            };
-            if !dest.projection.is_empty() || incoming[target.index()] != 1 {
-                continue;
-            }
-            if let Some(statement) = body.blocks[*target].statements.first()
-                && let StatementKind::Assign(result, Rvalue::Aggregate(_, fields)) = &statement.kind
-                && result.local == Body::RETURN
-                && result.projection.is_empty()
-                && fields
-                    .iter()
-                    .any(|field| matches!(field, Operand::Move(place) if place == dest))
-                && !fields.iter().any(|field| {
-                    matches!(field, Operand::Move(place) | Operand::Copy(place)
-                        if place.local == Body::RETURN)
-                })
-            {
-                return_call_results.insert(dest.local.index());
-            }
-        }
-    }
-    // Kahn's algorithm also detects loops outside the entry component.
-    let mut queue: Vec<_> = incoming
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &n)| (n == 0).then_some(i))
-        .collect();
-    let mut next = 0;
-    while next < queue.len() {
-        let block = flux_mir::BasicBlock::from_raw(queue[next] as u32);
-        next += 1;
-        for successor in body.blocks[block].terminator.successors() {
-            incoming[successor.index()] -= 1;
-            if incoming[successor.index()] == 0 {
-                queue.push(successor.index());
-            }
-        }
-    }
-    let mut roots: Vec<_> = (0..count).collect();
-    fn root(mut local: usize, roots: &mut [usize]) -> usize {
-        let mut representative = local;
-        while roots[representative] != representative {
-            representative = roots[representative];
-        }
-        while roots[local] != local {
-            let next = roots[local];
-            roots[local] = representative;
-            local = next;
-        }
-        representative
-    }
-    let acyclic = queue.len() == body.blocks.len();
-    if acyclic {
-        for (src, dest) in copies {
-            if uses[src] == 1
-                && definitions[src] == 1
-                && definitions[dest] == 1
-                && !borrowed[src]
-                && !borrowed[dest]
-            {
-                let source = root(src, &mut roots);
-                let destination = root(dest, &mut roots);
-                if source != destination {
-                    roots[source] = destination;
-                }
-            }
-        }
-    }
-    for local in 0..count {
-        roots[local] = root(local, &mut roots);
-    }
-    // A temporary's only use builds the aggregate, after it is defined,
-    // and the aggregate's local is defined there alone, so their bytes
-    // are never live at once. Each is the last of its copy chain.
-    let mut fields = Vec::new();
-    if acyclic {
-        for (src, dest, field) in operands {
-            if uses[src] == 1
-                && definitions[src] == 1
-                && (definitions[dest] == 1
-                    || dest == Body::RETURN.index() && return_call_results.contains(&src))
-                && !borrowed[src]
-                && !borrowed[dest]
-                && src != Body::RETURN.index()
-                && roots[src] == src
-                && roots[dest] != src
-            {
-                fields.push((src, dest, field));
-            }
-        }
-    }
-    MemoryStorage {
-        acyclic,
-        borrowed,
-        definitions,
-        uses,
-        table_constants,
-        roots,
-        fields,
-    }
-}
-
-/// Whether `place` is an array's element, or part of one.
-fn is_element(place: &Place) -> bool {
-    matches!(
-        place.projection.first(),
-        Some(ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. })
-    )
-}
-
-fn reject_table_address(operand: &Operand, candidates: &mut FxHashMap<Local, Constant>) {
-    match operand {
-        Operand::Copy(place) if is_element(place) => {}
-        Operand::Copy(place) | Operand::Move(place) => {
-            candidates.remove(&place.local);
-        }
-        Operand::Const(_) => {}
-    }
-}
-
-/// A straight-line copy-out wrapper may read its incoming memory argument
-/// directly when its temporary aliases all share one slot and the only
-/// external effect is the final overlap-safe move.
-fn forwarded_write_parameter(body: &Body, sigs: &Signatures, roots: &[usize]) -> Option<Local> {
-    if body.param_count != 2 || body.locals[Body::RETURN].ty != Ty::UNIT || body.blocks.len() > 8 {
-        return None;
-    }
-    let mut origins: SmallVec<[Option<Local>; 8]> = body
-        .locals
-        .iter()
-        .map(|(local, _)| body.is_param(local).then_some(local))
-        .collect();
-    let mut result = None;
-    let mut block = flux_mir::BasicBlock::from_raw(0);
-    for _ in 0..body.blocks.len() {
-        let data = &body.blocks[block];
-        if data.terminator.unwind != flux_mir::UnwindAction::Unreachable {
-            return None;
-        }
-        for statement in &data.statements {
-            match &statement.kind {
-                StatementKind::StorageDead(local) => origins[local.index()] = None,
-                StatementKind::Assign(dest, Rvalue::Use(Operand::Const(Constant::Unit)))
-                    if dest.local == Body::RETURN && dest.projection.is_empty() => {}
-                StatementKind::Assign(
-                    dest,
-                    Rvalue::Use(Operand::Move(src) | Operand::Copy(src)),
-                ) if result.is_none() && src.projection.is_empty() => {
-                    let origin = origins[src.local.index()]?;
-                    let ty = body.locals[origin].ty;
-                    if dest.projection.is_empty() {
-                        if body.is_param(dest.local) || dest.local == Body::RETURN {
-                            return None;
-                        }
-                        if is_memory(sigs, ty) && roots[dest.local.index()] != roots[origin.index()]
-                        {
-                            return None;
-                        }
-                        origins[dest.local.index()] = Some(origin);
-                    } else {
-                        let pointer = origins[dest.local.index()]?;
-                        if pointer == origin
-                            || !matches!(body.locals[pointer].ty.kind(), TyKind::RawPtr(..))
-                            || dest.projection.len() != 1
-                            || dest.projection.first() != Some(&ProjectionElem::Deref)
-                            || !is_memory(sigs, ty)
-                        {
-                            return None;
-                        }
-                        result = Some(origin);
-                    }
-                }
-                _ => return None,
-            }
-        }
-        match data.terminator.kind {
-            TerminatorKind::Goto(next) => block = next,
-            TerminatorKind::Return => return result,
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// The storage of a body's locals, while [`Lower::body`] assigns it.
-struct Storage {
-    types: Vec<Ty>,
-    roots: Vec<usize>,
-    placed: Vec<Option<(usize, FieldOf)>>,
-    addresses: Vec<Option<Value>>,
-}
-
-/// Checks whether any path to a call took the address of its result
-/// temporary since the last end of that temporary's storage lifetime.
-fn result_slot_is_fresh(
-    body: &Body,
-    predecessors: &[Vec<flux_mir::BasicBlock>],
-    call: flux_mir::BasicBlock,
-    local: Local,
-    visited: &mut [Option<flux_mir::BasicBlock>],
-    budget: &mut usize,
-) -> bool {
-    let mut pending = vec![call];
-    while let Some(block) = pending.pop() {
-        // Each call block has its own mark, so searches can reuse this array.
-        if visited[block.index()].replace(call) == Some(call) {
-            continue;
-        }
-        let statements = &body.blocks[block].statements;
-        let incoming = &predecessors[block.index()];
-        let Some(remaining) = budget.checked_sub(1 + statements.len() + incoming.len()) else {
-            *budget = 0;
-            return false;
-        };
-        *budget = remaining;
-        let mut lifetime_ended = false;
-        for statement in statements.iter().rev() {
-            match &statement.kind {
-                StatementKind::StorageDead(dead) if *dead == local => {
-                    lifetime_ended = true;
-                    break;
-                }
-                StatementKind::Assign(_, Rvalue::Ref { place, .. })
-                    if place.local == local && !place.has_deref() =>
-                {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        if !lifetime_ended {
-            pending.extend_from_slice(incoming);
-        }
-    }
-    true
-}
-
 impl Lower<'_, '_, '_> {
-    /// Permits a Rust call to write into a result temporary that is borrowed
-    /// only after the call. The ordinary lowering checks its arguments before
-    /// passing the slot to the callee.
-    fn allow_fresh_return_slots(&mut self, borrowed: &[bool], definitions: &[usize]) {
-        if self.ctx.panic_strategy != flux_mir::PanicStrategy::Abort
-            || !borrowed.iter().any(|&borrowed| borrowed)
-        {
-            return;
-        }
-        let body = self.body;
-        let mut flow = None;
-        for (block, data) in body.blocks.iter() {
-            let TerminatorKind::Call {
-                func,
-                dest,
-                target: Some(_),
-                ..
-            } = &data.terminator.kind
-            else {
-                continue;
-            };
-            let index = dest.local.index();
-            if !dest.projection.is_empty()
-                || !borrowed[index]
-                || definitions[index] != 1
-                || body.locals[dest.local].kind != flux_mir::LocalKind::Temp
-                || self.ctx.hir.items.functions[*func].abi.is_c()
-                || !is_memory(self.sigs, body.locals[dest.local].ty)
-            {
-                continue;
-            }
-            let (predecessors, visited, budget) = flow.get_or_insert_with(|| {
-                let mut predecessors = vec![Vec::new(); body.blocks.len()];
-                let mut work = body.blocks.len();
-                for (block, data) in body.blocks.iter() {
-                    work += data.statements.len();
-                    for successor in data.terminator.successors() {
-                        predecessors[successor.index()].push(block);
-                        work += 1;
-                    }
-                }
-                // Bound the combined cost of all backward searches in a body.
-                let visited = vec![None; body.blocks.len()];
-                (predecessors, visited, work.saturating_mul(4))
-            });
-            if *budget == 0 {
-                break;
-            }
-            self.direct_sret[index] =
-                result_slot_is_fresh(body, predecessors, block, dest.local, visited, budget);
-        }
-    }
-
-    /// The address of the storage that local `root` and the locals
-    /// coalesced with it share: the caller's return memory, a field of
-    /// an aggregate's or a new stack slot.
-    fn storage(&mut self, root: usize, storage: &mut Storage) -> Value {
-        if let Some(address) = storage.addresses[root] {
-            return address;
-        }
-        let ty = storage.types[root];
-        let address = if let Some((dest, field)) = storage.placed[root] {
-            let base = self.storage(storage.roots[dest], storage);
-            let offset = match field {
-                FieldOf::Field { variant, field } => self
-                    .ctx
-                    .layouts
-                    .of(storage.types[dest])
-                    .field_offset(variant, field),
-                FieldOf::Element { elem, index } => self.ctx.layouts.of(elem).size * index,
-            };
-            self.offset(base, offset)
-        } else if root == Body::RETURN.index() && is_memory(self.sigs, ty) {
-            match &self.sret {
-                Some((pointer, _)) => *pointer,
-                None => self.new_slot(ty),
-            }
-        } else {
-            self.new_slot(ty)
-        };
-        storage.addresses[root] = Some(address);
-        address
-    }
-
     fn body(mut self) -> FunctionBuilderContext {
         let body = self.body;
         let sigs = self.sigs;
@@ -4696,10 +2690,12 @@ impl Lower<'_, '_, '_> {
         }
         // A memory return is built directly in the caller's return slot.
         // Its input operands still have their own by-value storage.
-        if let Return::Sret(layout) | Return::Memory(layout) =
-            self.convention
-                .result(sigs, &self.ctx.layouts, body.locals[Body::RETURN].ty)
-        {
+        if let Return::Sret(layout) | Return::Memory(layout) = self.convention.result(
+            sigs,
+            &self.ctx.layouts,
+            body.locals[Body::RETURN].ty,
+            self.ctx.target,
+        ) {
             let pointer = self.b.append_block_param(entry, Type::Ptr);
             self.sret = Some((pointer, layout));
         }
@@ -4770,7 +2766,10 @@ impl Lower<'_, '_, '_> {
                 deferred_source = Some((incoming, address));
                 continue;
             }
-            match self.convention.argument(sigs, &self.ctx.layouts, ty) {
+            match self
+                .convention
+                .argument(sigs, &self.ctx.layouts, ty, self.ctx.target)
+            {
                 Argument::Ignore => continue,
                 Argument::Indirect | Argument::ByVal(_) => {
                     let pointer = self.b.append_block_param(entry, Type::Ptr);
@@ -5072,7 +3071,7 @@ impl Lower<'_, '_, '_> {
         if size == 0 || to == from {
             return;
         }
-        if (KEEL_COPY_EXPAND_BYTES + 1..=COPY_EXPAND_BYTES).contains(&size) {
+        if (KEEL_COPY_EXPAND_BYTES + 1..=copy_expand_bytes(self.ctx.target)).contains(&size) {
             // Every chunk is loaded before any is stored, as `memmove`.
             let mut chunks = Vec::new();
             let mut offset = 0;
@@ -6440,7 +4439,7 @@ impl Lower<'_, '_, '_> {
         }
         // Keel expands GNU register operands with percent prefixes. Intel
         // prefix syntax preserves Rust's operand order while accepting them.
-        let mut text = if cfg!(target_arch = "x86_64") {
+        let mut text = if is_x86_64(self.ctx.target) {
             String::from(".intel_syntax prefix\n")
         } else {
             String::new()
@@ -6461,7 +4460,7 @@ impl Lower<'_, '_, '_> {
                         continue;
                     }
 
-                    let modifier = if cfg!(target_arch = "x86_64") {
+                    let modifier = if is_x86_64(self.ctx.target) {
                         match registers[*index as usize].class() {
                             AsmRegister::RegByte => 'b',
                             AsmRegister::XmmReg => 'x',
@@ -7559,6 +5558,7 @@ impl Lower<'_, '_, '_> {
                         &self.ctx.layouts,
                         &source,
                         items.functions[resolved.function].is_variadic,
+                        self.ctx.target,
                     );
                     if self.b.function().callee(callee).sig != signature {
                         let pointer = self.b.ins().symbol_addr(keel_ir::Symbol::Func(callee));
@@ -7589,9 +5589,15 @@ impl Lower<'_, '_, '_> {
                     ret: sig.ret(),
                 };
                 let signature = if is_c {
-                    c_signature(self.sigs, &self.ctx.layouts, &sig, is_variadic)
+                    c_signature(
+                        self.sigs,
+                        &self.ctx.layouts,
+                        &sig,
+                        is_variadic,
+                        self.ctx.target,
+                    )
                 } else {
-                    signature(self.sigs, &self.ctx.layouts, &sig, false)
+                    signature(self.sigs, &self.ctx.layouts, &sig, false, self.ctx.target)
                 };
                 let sig_ref = self.b.import_signature(signature);
                 let pointer = self.scalar(callee).expect("function pointers are scalars");
@@ -7720,1031 +5726,6 @@ impl Lower<'_, '_, '_> {
             ),
         }
     }
-
-    /// A call returning a `ret`, with arguments `args`, its result
-    /// stored in `dest`, continuing at `target`: `make` makes the call
-    /// instruction from the argument values, an `sret` pointer first.
-    fn call_abi(
-        &mut self,
-        convention: Convention,
-        ret: Ty,
-        args: &[flux_mir::Operand],
-        dest: &flux_mir::Place,
-        target: Option<flux_mir::BasicBlock>,
-        make: Call,
-    ) {
-        let can_use_result = dest.projection.is_empty()
-            && !args.iter().any(
-                |arg| matches!(arg, Operand::Copy(p) | Operand::Move(p) if p.local == dest.local),
-            );
-        let direct = can_use_result && self.direct_sret[dest.local.index()];
-        // Matching Rust conventions and result types use the same slot layout.
-        // The abort restriction excludes unwind continuations.
-        let forward = self.sret.is_some()
-            && (direct
-                || can_use_result && dest.local == Body::RETURN && self.return_slot_unborrowed)
-            && self.convention == convention
-            && !convention.is_c()
-            && self.ctx.panic_strategy == flux_mir::PanicStrategy::Abort
-            && self.body.locals[Body::RETURN].ty == ret
-            && matches!(make, Call::Direct { .. })
-            && target.is_some_and(|target| self.returns_call_result(target, dest.local));
-        let sret = if forward {
-            self.sret.clone()
-        } else {
-            self.sret_for(ret, direct.then_some(dest), convention)
-        };
-        let mut values: Values = sret.iter().map(|(pointer, _)| *pointer).collect();
-        for arg in args {
-            let ty = self.body.operand_ty(arg, self.sigs);
-            values.extend(self.argument(arg, ty, convention));
-        }
-        if forward {
-            self.emit_call(make, &values);
-            self.b.ins().return_(&[]);
-            return;
-        }
-        self.finish_call(
-            CallResult {
-                ty: ret,
-                sret,
-                convention,
-            },
-            values,
-            dest,
-            target,
-            make,
-        );
-    }
-
-    /// Follows an immediate return that only transfers the whole call result.
-    fn returns_call_result(
-        &self,
-        mut block: flux_mir::BasicBlock,
-        mut result: flux_mir::Local,
-    ) -> bool {
-        // Keep scanning bounded even if several calls share a continuation.
-        for _ in 0..8 {
-            let data = &self.body.blocks[block];
-            for statement in &data.statements {
-                match &statement.kind {
-                    StatementKind::StorageDead(local) if *local != result => {}
-                    StatementKind::Assign(
-                        to,
-                        Rvalue::Use(Operand::Copy(from) | Operand::Move(from)),
-                    ) if to.local == Body::RETURN
-                        && to.projection.is_empty()
-                        && from.local == result
-                        && from.projection.is_empty() =>
-                    {
-                        result = Body::RETURN;
-                    }
-                    _ => return false,
-                }
-            }
-            match data.terminator.kind {
-                TerminatorKind::Goto(target) => block = target,
-                TerminatorKind::Return => return result == Body::RETURN,
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    /// Marshal a Rust argument using a private temporary for an indirectly
-    /// passed scalar aggregate, so its bytes never alias another argument.
-    fn rust_argument(&mut self, arg: &Operand) -> Values {
-        let ty = self.body.operand_ty(arg, self.sigs);
-        self.argument(arg, ty, Convention::RustReified)
-    }
-
-    fn encode_c_scalar(&mut self, values: &[Value], ty: Ty, scalar: Ty) -> Value {
-        let pointer = self.new_slot(ty);
-        self.store(pointer, ty, values);
-        self.load(Location::Memory(pointer), scalar)[0]
-    }
-
-    fn decode_c_scalar(&mut self, value: Value, scalar: Ty, ty: Ty) -> Values {
-        let pointer = self.new_slot(ty);
-        self.store(pointer, scalar, &[value]);
-        self.load(Location::Memory(pointer), ty)
-    }
-
-    fn argument(&mut self, arg: &Operand, ty: Ty, convention: Convention) -> Values {
-        let mode = convention.argument(self.sigs, &self.ctx.layouts, ty);
-        if matches!(mode, Argument::Ignore) {
-            return Values::new();
-        }
-        let values = self.operand(arg);
-        match mode {
-            Argument::Scalar(scalar) => smallvec![self.encode_c_scalar(&values, ty, scalar)],
-            Argument::Indirect => {
-                let pointer = self.new_slot(ty);
-                self.store(pointer, ty, &values);
-                smallvec![pointer]
-            }
-            Argument::ByVal(_) if !is_memory(self.sigs, ty) => {
-                let pointer = self.new_slot(ty);
-                self.store(pointer, ty, &values);
-                smallvec![pointer]
-            }
-            _ => values,
-        }
-    }
-
-    /// Memory for a call's result of type `ret`, if it is returned
-    /// through memory.
-    fn sret_for(
-        &mut self,
-        ret: Ty,
-        dest: Option<&Place>,
-        convention: Convention,
-    ) -> Option<(Value, Layout)> {
-        let kind = convention.result(self.sigs, &self.ctx.layouts, ret);
-        match kind {
-            Return::Sret(layout) | Return::Memory(layout) => {
-                let align = layout.align().max(self.ctx.layouts.of(ret).align);
-                let address = if is_memory(self.sigs, ret)
-                    && let Some(dest) = dest
-                {
-                    let (Location::Memory(address), _) = self.locate(dest) else {
-                        unreachable!("memory return destination");
-                    };
-                    address
-                } else {
-                    self.aligned_slot(layout.size(), align)
-                };
-                Some((address, layout))
-            }
-            Return::Values(_) => None,
-        }
-    }
-
-    /// [`Self::call`] with the arguments' leaves given: `first`, then
-    /// `rest`.
-    fn call_values(
-        &mut self,
-        ret: Ty,
-        first: Value,
-        rest: Values,
-        dest: &flux_mir::Place,
-        target: Option<flux_mir::BasicBlock>,
-        make: Call,
-    ) {
-        let sret = self.sret_for(ret, None, Convention::RustReified);
-        let mut values: Values = sret.iter().map(|(pointer, _)| *pointer).collect();
-        values.push(first);
-        values.extend(rest);
-        self.finish_call(
-            CallResult {
-                ty: ret,
-                sret,
-                convention: Convention::RustReified,
-            },
-            values,
-            dest,
-            target,
-            make,
-        );
-    }
-
-    /// The call instruction `make` makes from `values`, its result
-    /// stored in `dest` (through `sret` if given), continuing at
-    /// `target`.
-    fn finish_call(
-        &mut self,
-        result: CallResult,
-        values: Values,
-        dest: &flux_mir::Place,
-        target: Option<flux_mir::BasicBlock>,
-        make: Call,
-    ) {
-        let CallResult {
-            ty: ret,
-            sret,
-            convention,
-        } = result;
-        let memory = is_memory(self.sigs, ret);
-        let call = self.emit_call(make, &values);
-        // A call that does not return stores nothing: its destination may
-        // be of any type (a `match` arm calling `panic`).
-        if target.is_some() {
-            let results = match &sret {
-                Some((pointer, _)) if convention.is_c() => {
-                    self.load(Location::Memory(*pointer), ret)
-                }
-                Some((pointer, _)) if memory => smallvec![*pointer],
-                Some((pointer, layout)) => self.load_leaves(*pointer, layout),
-                None if convention.is_c()
-                    && abi::c_scalar(self.sigs, &self.ctx.layouts, ret).is_some() =>
-                {
-                    let scalar = abi::c_scalar(self.sigs, &self.ctx.layouts, ret).unwrap();
-                    let value = self.b.function().inst_results(call)[0];
-                    self.decode_c_scalar(value, scalar, ret)
-                }
-                None => self
-                    .b
-                    .function()
-                    .inst_results(call)
-                    .iter()
-                    .copied()
-                    .collect(),
-            };
-            self.write(dest, &results);
-        }
-        match target {
-            Some(target) => {
-                self.b.ins().jump(self.blocks[target.index()], &[]);
-            }
-            None => {
-                self.b.ins().trap();
-            }
-        }
-    }
-
-    /// The leaves of a value laid out as `layout` at `pointer`.
-    fn load_leaves(&mut self, pointer: Value, layout: &Layout) -> Values {
-        layout
-            .leaves()
-            .into_iter()
-            .map(|(offset, ty)| {
-                let address = self.offset(pointer, offset);
-                self.b.ins().load_with_flags(
-                    ty,
-                    address,
-                    address_flags(&self.address_align, address, ty),
-                )
-            })
-            .collect()
-    }
-
-    fn offset(&mut self, pointer: Value, offset: u64) -> Value {
-        if offset == 0 {
-            return pointer;
-        }
-        let displacement = self.b.ins().iconst(Type::I64, offset as i64);
-        let result = self.b.ins().ptradd(pointer, displacement);
-        if let Some(&align) = self.address_align.get(&pointer) {
-            self.address_align
-                .insert(result, align.min(1u64 << offset.trailing_zeros()));
-        }
-        result
-    }
-
-    /// Where code at `offset` in the body's file is, for a
-    /// `#[track_caller]` callee: where the function was called from if
-    /// it takes that, as rustc passes it on.
-    fn location_here(&mut self, offset: u32) -> Value {
-        if let Some(location) = self.caller_location {
-            return location;
-        }
-        let name = self.ctx.location(self.file, offset);
-        let data = self.b.import_data(&name);
-        self.b.ins().symbol_addr(keel_ir::Symbol::Data(data))
-    }
-
-    fn pointer_callee(&mut self, function: FunctionId, args: GenericArgs) -> FuncRef {
-        let instance = self.ctx.resolve_instance(Instance { function, args });
-        if self.ctx.has_pointer_wrapper(instance) {
-            let sig = self.ctx.normalized_signature(instance);
-            let sig = ctx_signature(self.sigs, &self.ctx.layouts, &sig, true);
-            self.b
-                .import_function(&self.ctx.pointer_symbol(instance), sig)
-        } else {
-            self.callee(function, args)
-        }
-    }
-
-    fn callee(&mut self, func: FunctionId, generic_args: GenericArgs) -> FuncRef {
-        let instance = Instance {
-            function: func,
-            args: generic_args,
-        };
-        let instance = self.ctx.resolve_instance(instance);
-        if let Some(&callee) = self.callees.get(&instance) {
-            return callee;
-        }
-        let sig = self.ctx.normalized_signature(instance);
-        let stride = self.ctx.last_and_unwrap.and_then(|(last, _)| {
-            if instance.function != last {
-                return None;
-            }
-            let [param] = &*sig.params else { return None };
-            let TyKind::Ref(_, slice) = param.kind() else {
-                return None;
-            };
-            let TyKind::Slice(element) = slice.kind() else {
-                return None;
-            };
-            let layout = self.ctx.layouts.of(element);
-            layout.exact.then_some(layout.size)
-        });
-        let function = &self.ctx.hir.items.functions[instance.function];
-        let mut sig = self.ctx.convention(instance).signature(
-            self.sigs,
-            &self.ctx.layouts,
-            &sig,
-            function.is_variadic,
-        );
-        if self.ctx.takes_location(instance) {
-            sig.params.push(AbiParam::new(Type::Ptr));
-        }
-        let symbol = instance_symbol(self.ctx.hir, self.ctx.symbols, instance);
-        if function.is_extern
-            && function.abi.is_c()
-            && let Some(canonical) = self.ctx.external_signatures.get(&symbol)
-        {
-            sig = canonical.clone();
-        }
-        if inline_body_requested(&self.ctx.hir.items, instance)
-            && let Some(refs) = &mut self.ctx.inline_refs
-        {
-            refs.entry(symbol.clone()).or_insert(instance);
-        }
-        if let Some(stride) = stride {
-            self.ctx.call_hints.last.insert(symbol.clone(), stride);
-        } else if self
-            .ctx
-            .last_and_unwrap
-            .is_some_and(|(_, unwrap)| instance.function == unwrap)
-            && sig.returns.as_slice() == [AbiParam::new(Type::Ptr)]
-        {
-            self.ctx.call_hints.unwrap.insert(symbol.clone());
-        }
-        let callee = self.b.import_function(&symbol, sig);
-        self.callees.insert(instance, callee);
-        callee
-    }
-
-    /// A call of trait method `func` on a trait object: the method is
-    /// the vtable's, called through a pointer with C's convention. The
-    /// receiver (`&self`, `Box<Self>`, `Rc<Self>`, `Pin<&mut Self>`...)
-    /// ends with the object's vtable; its other leaves are what the
-    /// method's receiver for the type behind it has.
-    fn virtual_call(
-        &mut self,
-        func: FunctionId,
-        generic_args: GenericArgs,
-        args: &[flux_mir::Operand],
-        dest: &flux_mir::Place,
-        target: Option<flux_mir::BasicBlock>,
-    ) {
-        let items = &self.ctx.hir.items;
-        let sigs = &self.ctx.typed.sigs;
-        let index = flux_mir::vtable::method_index(items, sigs, func, generic_args)
-            .expect("a trait object's method has a slot");
-        let sig = flux_solve::traits::instance_sig(items, sigs, func, generic_args);
-        let receiver = self.operand(&args[0]);
-        let (&vtable, thin_receiver) = receiver.split_last().expect("an object receiver");
-        // The receiver's leaves but the vtable, as addresses.
-        let mut params = sig.params.to_vec();
-        params[0] = Ty::tuple(&vec![address_leaf(); thin_receiver.len()]);
-        let thin = FnSig {
-            params: params.into(),
-            ret: sig.ret,
-        };
-        let sig_ref =
-            self.b
-                .import_signature(signature(self.sigs, &self.ctx.layouts, &thin, false));
-        let address = self.offset(vtable, 8 * index as u64);
-        let pointer = self.b.ins().load_with_flags(
-            Type::Ptr,
-            address,
-            address_flags(&self.address_align, address, Type::Ptr),
-        );
-        let mut leaves: Values = thin_receiver.iter().copied().collect();
-        for arg in &args[1..] {
-            leaves.extend(self.rust_argument(arg));
-        }
-        let (&first, rest) = leaves.split_first().expect("a receiver address");
-        let rest: Values = rest.iter().copied().collect();
-        self.call_values(
-            sig.ret,
-            first,
-            rest,
-            dest,
-            target,
-            Call::Indirect {
-                sig: sig_ref,
-                pointer,
-            },
-        );
-    }
-
-    /// Packed values exist only inside the operation; Rust calls retain the
-    /// ordinary memory aggregate convention used by the embedded vector types.
-    fn x86_intrinsic(
-        &mut self,
-        func: FunctionId,
-        generic_args: &[Ty],
-        args: &[Operand],
-        dest: &Place,
-        target: Option<flux_mir::BasicBlock>,
-    ) {
-        use keel_ir::{BinaryOp, Intrinsic, VectorBinaryOp, VectorType};
-        let name = self.ctx.hir.items.functions[func].name;
-        let first = self.operand(&args[0])[0];
-        if name.as_str() == "__x86_mm_prefetch" {
-            let TyKind::Value(strategy) = generic_args[0].kind() else {
-                unreachable!("validated prefetch strategy")
-            };
-            // Baseline x86-64 uses the same locality hints for read and write prefetches.
-            let id = match strategy.bits() & 3 {
-                0 => Intrinsic::X86Prefetchnta,
-                1 => Intrinsic::X86Prefetcht2,
-                2 => Intrinsic::X86Prefetcht1,
-                3 => Intrinsic::X86Prefetcht0,
-                _ => unreachable!("validated prefetch strategy"),
-            };
-            self.b.ins().intrinsic(id, &[first]);
-            match target {
-                Some(target) => {
-                    self.b.ins().jump(self.blocks[target.index()], &[]);
-                }
-                None => {
-                    self.b.ins().trap();
-                }
-            }
-            return;
-        }
-        let value = match name.as_str() {
-            name if !matches!(
-                name,
-                "__x86_mm_shuffle_epi32"
-                    | "__x86_mm_alignr_epi8"
-                    | "__x86_mm256_alignr_epi8"
-                    | "__x86_mm_blend_epi16"
-                    | "__x86_mm_extract_epi32"
-            ) && name.starts_with("__x86_mm") =>
-            {
-                enum Operation {
-                    Load,
-                    Binary(VectorBinaryOp),
-                    Compare(IntCC),
-                    Native(Intrinsic),
-                    Native3(Intrinsic),
-                    Immediate(Intrinsic),
-                    Shift(Intrinsic),
-                    Mask(Intrinsic),
-                    Shift32(Intrinsic),
-                }
-                use Operation::*;
-                let (shape, operation) = match name {
-                    "__x86_mm512_xor_si512" => (VectorType::I64x8, Binary(VectorBinaryOp::Xor)),
-                    "__x86_mm512_loadu_si512" => (VectorType::I64x8, Load),
-                    "__x86_mm_clmulepi64_si128" => {
-                        (VectorType::I64x2, Immediate(Intrinsic::X86Pclmulqdq128))
-                    }
-                    "__x86_mm256_clmulepi64_epi128" => {
-                        (VectorType::I64x4, Immediate(Intrinsic::X86Vpclmulqdq256))
-                    }
-                    "__x86_mm512_clmulepi64_epi128" => {
-                        (VectorType::I64x8, Immediate(Intrinsic::X86Vpclmulqdq512))
-                    }
-                    "__x86_mm_sha256msg1_epu32" => {
-                        (VectorType::I32x4, Native(Intrinsic::X86Sha256msg1))
-                    }
-                    "__x86_mm_sha256msg2_epu32" => {
-                        (VectorType::I32x4, Native(Intrinsic::X86Sha256msg2))
-                    }
-                    "__x86_mm_sha256rnds2_epu32" => {
-                        (VectorType::I32x4, Native3(Intrinsic::X86Sha256rnds2))
-                    }
-                    "__x86_mm_and_si128" => (VectorType::I8x16, Binary(VectorBinaryOp::And)),
-                    "__x86_mm_or_si128" => (VectorType::I8x16, Binary(VectorBinaryOp::Or)),
-                    "__x86_mm_xor_si128" => (VectorType::I8x16, Binary(VectorBinaryOp::Xor)),
-                    "__x86_mm_add_epi32" => (VectorType::I32x4, Binary(VectorBinaryOp::Iadd)),
-                    "__x86_mm_add_epi64" => (VectorType::I64x2, Binary(VectorBinaryOp::Iadd)),
-                    "__x86_mm_sub_epi16" => (VectorType::I16x8, Binary(VectorBinaryOp::Isub)),
-                    "__x86_mm_mullo_epi16" => (VectorType::I16x8, Binary(VectorBinaryOp::Imul)),
-                    "__x86_mm_cmpeq_epi8" => (VectorType::I8x16, Compare(IntCC::Eq)),
-                    "__x86_mm_cmpgt_epi8" => (VectorType::I8x16, Compare(IntCC::Sgt)),
-                    "__x86_mm_loadu_si128" => (VectorType::I8x16, Load),
-                    "__x86_mm_load_si128" => (VectorType::I8x16, Load),
-                    "__x86_mm_movemask_epi8" => {
-                        (VectorType::I8x16, Mask(Intrinsic::X86SsePmovmskb128))
-                    }
-                    "__x86_mm_shuffle_epi8" => {
-                        (VectorType::I8x16, Native(Intrinsic::X86Ssse3Pshufb128))
-                    }
-                    "__x86_mm_slli_epi16" => (VectorType::I16x8, Shift(Intrinsic::X86Sse2Psllw128)),
-                    "__x86_mm_srli_epi16" => (VectorType::I16x8, Shift(Intrinsic::X86Sse2Psrlw128)),
-                    "__x86_mm_slli_epi32" => (VectorType::I32x4, Shift(Intrinsic::X86Sse2Pslld128)),
-                    "__x86_mm_srli_epi32" => (VectorType::I32x4, Shift(Intrinsic::X86Sse2Psrld128)),
-                    "__x86_mm_slli_epi64" => (VectorType::I64x2, Shift(Intrinsic::X86Sse2Psllq128)),
-                    "__x86_mm_srli_epi64" => (VectorType::I64x2, Shift(Intrinsic::X86Sse2Psrlq128)),
-                    "__x86_mm256_and_si256" => (VectorType::I8x32, Binary(VectorBinaryOp::And)),
-                    "__x86_mm256_or_si256" => (VectorType::I8x32, Binary(VectorBinaryOp::Or)),
-                    "__x86_mm256_xor_si256" => (VectorType::I8x32, Binary(VectorBinaryOp::Xor)),
-                    "__x86_mm256_add_epi32" => (VectorType::I32x8, Binary(VectorBinaryOp::Iadd)),
-                    "__x86_mm256_add_epi64" => (VectorType::I64x4, Binary(VectorBinaryOp::Iadd)),
-                    "__x86_mm256_sub_epi16" => (VectorType::I16x16, Binary(VectorBinaryOp::Isub)),
-                    "__x86_mm256_mullo_epi16" => (VectorType::I16x16, Binary(VectorBinaryOp::Imul)),
-                    "__x86_mm256_cmpeq_epi8" => (VectorType::I8x32, Compare(IntCC::Eq)),
-                    "__x86_mm256_cmpgt_epi8" => (VectorType::I8x32, Compare(IntCC::Sgt)),
-                    "__x86_mm256_loadu_si256" => (VectorType::I8x32, Load),
-                    "__x86_mm256_load_si256" => (VectorType::I8x32, Load),
-                    "__x86_mm256_movemask_epi8" => {
-                        (VectorType::I8x32, Mask(Intrinsic::X86Avx2Vpmovmskb256))
-                    }
-                    "__x86_mm256_shuffle_epi8" => {
-                        (VectorType::I8x32, Native(Intrinsic::X86Avx2Vpshufb256))
-                    }
-                    "__x86_mm256_slli_epi16" => {
-                        (VectorType::I16x16, Shift(Intrinsic::X86Avx2Vpsllw256))
-                    }
-                    "__x86_mm256_srli_epi16" => {
-                        (VectorType::I16x16, Shift(Intrinsic::X86Avx2Vpsrlw256))
-                    }
-                    "__x86_mm256_slli_epi32" => {
-                        (VectorType::I32x8, Shift(Intrinsic::X86Avx2Vpslld256))
-                    }
-                    "__x86_mm256_srli_epi32" => {
-                        (VectorType::I32x8, Shift(Intrinsic::X86Avx2Vpsrld256))
-                    }
-                    "__x86_mm256_slli_epi64" => {
-                        (VectorType::I64x4, Shift(Intrinsic::X86Avx2Vpsllq256))
-                    }
-                    "__x86_mm256_srli_epi64" => {
-                        (VectorType::I64x4, Shift(Intrinsic::X86Avx2Vpsrlq256))
-                    }
-                    "__x86_mm_mulhi_epu16" => {
-                        (VectorType::I16x8, Native(Intrinsic::X86Sse2Pmulhuw128))
-                    }
-                    "__x86_mm_mul_epu32" => {
-                        (VectorType::I32x4, Native(Intrinsic::X86Sse2Pmuludq128))
-                    }
-                    "__x86_mm_add_epi8" => (VectorType::I8x16, Binary(VectorBinaryOp::Iadd)),
-                    "__x86_mm_cmpeq_epi16" => (VectorType::I16x8, Compare(IntCC::Eq)),
-                    "__x86_mm_cmpeq_epi32" => (VectorType::I32x4, Compare(IntCC::Eq)),
-                    "__x86_mm_cmpgt_epi16" => (VectorType::I16x8, Compare(IntCC::Sgt)),
-                    "__x86_mm_cmpgt_epi32" => (VectorType::I32x4, Compare(IntCC::Sgt)),
-                    "__x86_mm_packs_epi16" => {
-                        (VectorType::I16x8, Native(Intrinsic::X86Sse2Packsswb128))
-                    }
-                    "__x86_mm_packs_epi32" => {
-                        (VectorType::I32x4, Native(Intrinsic::X86Sse2Packssdw128))
-                    }
-                    "__x86_mm_srli_si128" => {
-                        (VectorType::I8x16, Shift32(Intrinsic::X86Sse2Psrldq128))
-                    }
-                    _ => unreachable!("registered vector operation"),
-                };
-                let ty = Type::Vector(shape);
-                let a = self.b.ins().load(ty, first);
-                match operation {
-                    Load => a,
-                    Mask(id) => {
-                        let inst = self.b.ins().intrinsic(id, &[a]);
-                        self.b.function().inst_results(inst)[0]
-                    }
-                    Shift(id) | Shift32(id) => {
-                        let TyKind::Value(count) = generic_args[0].kind() else {
-                            unreachable!("validated immediate")
-                        };
-                        let ty = if matches!(operation, Shift32(_)) {
-                            Type::I32
-                        } else {
-                            Type::I64
-                        };
-                        let count = self.b.ins().iconst(ty, count.bits() as i64);
-                        let inst = self.b.ins().intrinsic(id, &[a, count]);
-                        self.b.function().inst_results(inst)[0]
-                    }
-                    Binary(_) | Compare(_) | Native(_) | Native3(_) | Immediate(_) => {
-                        let second = self.operand(&args[1])[0];
-                        let b = self.b.ins().load(ty, second);
-                        match operation {
-                            Binary(op) => self.b.ins().vector_binary(op, a, b),
-                            Compare(cc) => self.b.ins().vicmp(cc, a, b),
-                            Native(id) => {
-                                let inst = self.b.ins().intrinsic(id, &[a, b]);
-                                self.b.function().inst_results(inst)[0]
-                            }
-                            Native3(id) => {
-                                let third = self.operand(&args[2])[0];
-                                let c = self.b.ins().load(ty, third);
-                                let inst = self.b.ins().intrinsic(id, &[a, b, c]);
-                                self.b.function().inst_results(inst)[0]
-                            }
-                            Immediate(id) => {
-                                let TyKind::Value(immediate) = generic_args[0].kind() else {
-                                    unreachable!("validated immediate")
-                                };
-                                let immediate =
-                                    self.b.ins().iconst(Type::I32, immediate.bits() as i64);
-                                let inst = self.b.ins().intrinsic(id, &[a, b, immediate]);
-                                self.b.function().inst_results(inst)[0]
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-                }
-            }
-            "__x86_mm_shuffle_epi32" => {
-                let ty = Type::Vector(VectorType::I8x16);
-                let a = self.b.ins().load(ty, first);
-                let TyKind::Value(immediate) = generic_args[0].kind() else {
-                    unreachable!("validated immediate")
-                };
-                let immediate = immediate.bits() as usize;
-                let lanes = (0..16)
-                    .map(|i| (((immediate >> (2 * (i / 4))) & 3) * 4 + i % 4) as u8)
-                    .collect();
-                self.b.ins().vshuffle(a, a, lanes)
-            }
-            "__x86_mm_alignr_epi8" => {
-                let ty = Type::Vector(VectorType::I8x16);
-                let a = self.b.ins().load(ty, first);
-                let TyKind::Value(immediate) = generic_args[0].kind() else {
-                    unreachable!("validated immediate")
-                };
-                let immediate = immediate.bits() as usize;
-                let second = self.operand(&args[1])[0];
-                let b = self.b.ins().load(ty, second);
-                let zero = self.b.ins().iconst(Type::I8, 0);
-                let mut result = self.b.ins().vsplat(ty, zero);
-                for i in 0..16 {
-                    let source = i % 16 + immediate;
-                    if source < 32 {
-                        let lane = self.b.ins().vextract(
-                            if source < 16 { b } else { a },
-                            (i / 16 * 16 + source % 16) as u8,
-                        );
-                        result = self.b.ins().vinsert(result, lane, i as u8);
-                    }
-                }
-                result
-            }
-            "__x86_mm256_alignr_epi8" => {
-                let ty = Type::Vector(VectorType::I8x32);
-                let a = self.b.ins().load(ty, first);
-                let TyKind::Value(immediate) = generic_args[0].kind() else {
-                    unreachable!("validated immediate")
-                };
-                let immediate = immediate.bits() as usize;
-                let second = self.operand(&args[1])[0];
-                let b = self.b.ins().load(ty, second);
-                let zero = self.b.ins().iconst(Type::I8, 0);
-                let mut result = self.b.ins().vsplat(ty, zero);
-                for i in 0..32 {
-                    let source = i % 16 + immediate;
-                    if source < 32 {
-                        let lane = self.b.ins().vextract(
-                            if source < 16 { b } else { a },
-                            (i / 16 * 16 + source % 16) as u8,
-                        );
-                        result = self.b.ins().vinsert(result, lane, i as u8);
-                    }
-                }
-                result
-            }
-            "__x86_mm_blend_epi16" => {
-                let ty = Type::Vector(VectorType::I8x16);
-                let a = self.b.ins().load(ty, first);
-                let TyKind::Value(immediate) = generic_args[0].kind() else {
-                    unreachable!("validated immediate")
-                };
-                let immediate = immediate.bits() as usize;
-                let second = self.operand(&args[1])[0];
-                let b = self.b.ins().load(ty, second);
-                let lanes = (0..16)
-                    .map(|i| {
-                        (i + if immediate & (1 << (i / 2)) != 0 {
-                            16
-                        } else {
-                            0
-                        }) as u8
-                    })
-                    .collect();
-                self.b.ins().vshuffle(a, b, lanes)
-            }
-            "__x86_mm_extract_epi32" => {
-                let TyKind::Value(lane) = generic_args[0].kind() else {
-                    unreachable!("validated lane")
-                };
-                let vector = self.b.ins().load(Type::Vector(VectorType::I32x4), first);
-                self.b.ins().vextract(vector, lane.bits() as u8)
-            }
-            "__x86_cpuid" => {
-                let leaf = first;
-                let subleaf = self.operand(&args[1])[0];
-                let register = self.operand(&args[2])[0];
-                let inst = self
-                    .b
-                    .ins()
-                    .intrinsic(Intrinsic::X86Cpuid, &[leaf, subleaf]);
-                let result = self.b.function().inst_results(inst)[0];
-                let register = self.b.ins().convert(ConvertOp::Uext, Type::I128, register);
-                let bits = self.b.ins().iconst(Type::I128, 32);
-                let shift = self.b.ins().binary(BinaryOp::Imul, register, bits);
-                let result = self.b.ins().binary(BinaryOp::Ushr, result, shift);
-                self.b.ins().convert(ConvertOp::Trunc, Type::I32, result)
-            }
-            "__x86_xgetbv" => {
-                let inst = self.b.ins().intrinsic(Intrinsic::X86CpuXcr0, &[]);
-                self.b.function().inst_results(inst)[0]
-            }
-            _ => unreachable!("registered x86 intrinsic"),
-        };
-        if name.as_str().contains("movemask")
-            || matches!(
-                name.as_str(),
-                "__x86_cpuid" | "__x86_xgetbv" | "__x86_mm_extract_epi32"
-            )
-        {
-            self.write(dest, &[value]);
-        } else {
-            let (Location::Memory(address), _) = self.locate(dest) else {
-                unreachable!("x86 vector aggregates live in memory")
-            };
-            self.b.ins().store(value, address);
-        }
-        match target {
-            Some(target) => {
-                self.b.ins().jump(self.blocks[target.index()], &[]);
-            }
-            None => {
-                self.b.ins().trap();
-            }
-        }
-    }
-
-    /// NEON values use the ordinary indirect array aggregate convention at
-    /// Rust calls; only the operation itself introduces packed Keel values.
-    fn neon_intrinsic(
-        &mut self,
-        func: FunctionId,
-        generic_args: &[Ty],
-        args: &[Operand],
-        dest: &Place,
-        target: Option<flux_mir::BasicBlock>,
-    ) {
-        use keel_ir::{NeonIntrinsic, VectorBinaryOp, VectorType};
-        let symbol = self.ctx.hir.items.functions[func].name;
-        let name = symbol
-            .as_str()
-            .strip_prefix("__neon_")
-            .expect("NEON intrinsic");
-        let first = self.operand(&args[0])[0];
-        let bytes = Type::Vector(VectorType::I8x16);
-        let words = Type::Vector(VectorType::I64x2);
-        let narrow = matches!(
-            name,
-            "vdup_n_u8" | "vceq_u8" | "vorr_u8" | "vcltz_s8" | "vcgez_s8"
-        );
-        // Keel's generic lane operations use native NEON on 128-bit vectors.
-        // Duplicate an eight-byte input and keep only the low half of the
-        // result. Each lane is independent, and memory accesses stay 8 bytes.
-        let load_bytes = |builder: &mut FunctionBuilder<'_>, address| {
-            if narrow {
-                let word = builder.ins().load(Type::I64, address);
-                let pair = builder.ins().vsplat(words, word);
-                builder.ins().convert(ConvertOp::Bitcast, bytes, pair)
-            } else {
-                builder.ins().load(bytes, address)
-            }
-        };
-        let value = match name {
-            "vshrn_n_u16" => {
-                let TyKind::Value(shift) = generic_args[0].kind() else {
-                    unreachable!("validated constant shift")
-                };
-                let input = self.b.ins().load(Type::Vector(VectorType::I16x8), first);
-                let shift = self.b.ins().iconst(Type::I32, shift.bits() as i64);
-                // A D-vector result keeps the store at exactly eight bytes.
-                self.b.ins().neon(
-                    NeonIntrinsic::Shrn,
-                    Type::Vector(VectorType::I8x8),
-                    &[input, shift],
-                )
-            }
-            "vpmaxq_u8" => {
-                let second = self.operand(&args[1])[0];
-                let a = load_bytes(&mut self.b, first);
-                let b = load_bytes(&mut self.b, second);
-                self.b.ins().vector_binary(VectorBinaryOp::Pumax, a, b)
-            }
-            "vdup_n_u8" | "vdupq_n_u8" => self.b.ins().vsplat(bytes, first),
-            "vcltz_s8" | "vcgez_s8" => {
-                let a = load_bytes(&mut self.b, first);
-                let zero = self.b.ins().iconst(Type::I8, 0);
-                let zero = self.b.ins().vsplat(bytes, zero);
-                self.b.ins().vicmp(
-                    if name == "vcltz_s8" {
-                        IntCC::Slt
-                    } else {
-                        IntCC::Sge
-                    },
-                    a,
-                    zero,
-                )
-            }
-            "vld1_u8" => self.b.ins().load(Type::I64, first),
-            "vst1_u8" => {
-                let second = self.operand(&args[1])[0];
-                let vector = self.b.ins().load(Type::I64, second);
-                self.b.ins().store(vector, first);
-                vector
-            }
-            "vget_lane_u64" => self.b.ins().load(Type::I64, first),
-            "vgetq_lane_u64" => {
-                let TyKind::Value(lane) = generic_args[0].kind() else {
-                    unreachable!("validated constant lane")
-                };
-                let vector = self.b.ins().load(Type::Vector(VectorType::I64x2), first);
-                self.b.ins().vextract(vector, lane.bits() as u8)
-            }
-            _ => {
-                // The load intrinsic explicitly promises no alignment. Using
-                // the same conservative flags for aggregate inputs is valid.
-                let a = load_bytes(&mut self.b, first);
-                if name == "vld1q_u8" {
-                    a
-                } else {
-                    let second = self.operand(&args[1])[0];
-                    let b = load_bytes(&mut self.b, second);
-                    match name {
-                        "vceq_u8" | "vceqq_u8" => self.b.ins().vicmp(IntCC::Eq, a, b),
-                        "vandq_u8" => self.b.ins().vector_binary(VectorBinaryOp::And, a, b),
-                        "vorr_u8" | "vorrq_u8" => {
-                            self.b.ins().vector_binary(VectorBinaryOp::Or, a, b)
-                        }
-                        _ => unreachable!("bounded NEON intrinsic"),
-                    }
-                }
-            }
-        };
-        if matches!(name, "vgetq_lane_u64" | "vget_lane_u64") {
-            self.write(dest, &[value]);
-        } else if name != "vst1_u8" {
-            let (Location::Memory(address), _) = self.locate(dest) else {
-                unreachable!("NEON aggregates live in memory")
-            };
-            let value = if narrow {
-                let pair = self.b.ins().convert(ConvertOp::Bitcast, words, value);
-                self.b.ins().vextract(pair, 0)
-            } else {
-                value
-            };
-            self.b.ins().store(value, address);
-        }
-        match target {
-            Some(target) => {
-                self.b.ins().jump(self.blocks[target.index()], &[]);
-            }
-            None => {
-                self.b.ins().trap();
-            }
-        }
-    }
-
-    fn align_up_dynamic(&mut self, size: Value, align: Value) -> Value {
-        let one = self.b.ins().iconst(Type::I64, 1);
-        let mask = self.b.ins().isub(align, one);
-        let padded = self.b.ins().iadd(size, mask);
-        let inverse = self.b.ins().bnot(mask);
-        self.b.ins().and(padded, inverse)
-    }
-
-    fn effective_tail_align(&mut self, align: Value, pack: Option<u64>) -> Value {
-        if let Some(pack) = pack {
-            let cap = self.b.ins().iconst(Type::I64, pack as i64);
-            let above = self.b.ins().icmp(IntCC::Ugt, align, cap);
-            self.b.ins().select(above, cap, align)
-        } else {
-            align
-        }
-    }
-
-    /// Vtables describe the terminal concrete type; enclosing DST prefixes
-    /// contribute their own padding and alignment without moving the base.
-    fn vtable_layout_values(
-        &mut self,
-        vtable: Value,
-        layers: &[flux_mir::layout::VTableLayer],
-    ) -> (Value, Value) {
-        let size_at = self.offset(vtable, 8);
-        let mut size = self
-            .b
-            .ins()
-            .load_with_flags(Type::I64, size_at, aligned(Type::I64));
-        let align_at = self.offset(vtable, 16);
-        let mut align = self
-            .b
-            .ins()
-            .load_with_flags(Type::I64, align_at, aligned(Type::I64));
-        for layer in layers.iter().rev() {
-            let tail_align = self.effective_tail_align(align, layer.pack);
-            let prefix = self.b.ins().iconst(Type::I64, layer.prefix_size as i64);
-            let offset = self.align_up_dynamic(prefix, tail_align);
-            let prefix_align = self.b.ins().iconst(Type::I64, layer.prefix_align as i64);
-            let larger = self.b.ins().icmp(IntCC::Ugt, tail_align, prefix_align);
-            align = self.b.ins().select(larger, tail_align, prefix_align);
-            let end = self.b.ins().iadd(offset, size);
-            size = self.align_up_dynamic(end, align);
-        }
-        (size, align)
-    }
-
-    fn vtable_field_offset(&mut self, ty: Ty, field: u32, vtable: Value) -> Option<Value> {
-        let layout = self.ctx.layouts.vtable_layout(ty)?;
-        let layer = layout.layers.first()?;
-        if layer.tail_field != field {
-            return None;
-        }
-        let (_, align) = self.vtable_layout_values(vtable, &layout.layers[1..]);
-        let align = self.effective_tail_align(align, layer.pack);
-        let prefix = self.b.ins().iconst(Type::I64, layer.prefix_size as i64);
-        Some(self.align_up_dynamic(prefix, align))
-    }
-
-    /// `size_of_val`, `align_of_val` or `drop_in_place` of a trait
-    /// object, which `mono` leaves to code generation: the vtable's
-    /// size or alignment word, or a call of its drop function, if it has
-    /// one, with the data pointer.
-    fn dyn_intrinsic(
-        &mut self,
-        func: FunctionId,
-        args: &[Operand],
-        dest: &flux_mir::Place,
-        target: Option<flux_mir::BasicBlock>,
-    ) {
-        let name = self.ctx.hir.items.functions[func].name;
-        let leaves = self.operand(&args[0]);
-        let (data, vtable) = (leaves[0], leaves[1]);
-        let word = |this: &mut Self, index: u64, ty: Type| {
-            let at = this.offset(vtable, 8 * index);
-            this.b.ins().load_with_flags(ty, at, aligned(ty))
-        };
-        match name.as_str() {
-            "size_of_val" => {
-                let pointee = pointee_of(self.body.operand_ty(&args[0], self.sigs))
-                    .expect("size_of_val pointer");
-                let layers = self
-                    .ctx
-                    .layouts
-                    .vtable_layout(pointee)
-                    .expect("validated dynamic layout");
-                let (size, _) = self.vtable_layout_values(vtable, &layers.layers);
-                self.write(dest, &[size]);
-            }
-            "align_of_val" => {
-                let pointee = pointee_of(self.body.operand_ty(&args[0], self.sigs))
-                    .expect("align_of_val pointer");
-                let layers = self
-                    .ctx
-                    .layouts
-                    .vtable_layout(pointee)
-                    .expect("validated dynamic layout");
-                let (_, align) = self.vtable_layout_values(vtable, &layers.layers);
-                self.write(dest, &[align]);
-            }
-            _ => {
-                // A null slot: nothing to drop.
-                let drop = word(self, 0, Type::Ptr);
-                let address = self
-                    .b
-                    .ins()
-                    .convert(keel_ir::ConvertOp::PtrToInt, Type::I64, drop);
-                let zero = self.b.ins().iconst(Type::I64, 0);
-                let null = self.b.ins().icmp(IntCC::Eq, address, zero);
-                let call = self.b.create_block();
-                let done = self.b.create_block();
-                self.b.ins().brif(null, done, &[], call, &[]);
-                self.b.switch_to_block(call);
-                let sig = Signature::new(&[Type::Ptr], &[]);
-                let sig_ref = self.b.import_signature(sig);
-                self.emit_call(
-                    Call::Indirect {
-                        sig: sig_ref,
-                        pointer: drop,
-                    },
-                    &[data],
-                );
-                self.b.ins().jump(done, &[]);
-                self.b.switch_to_block(done);
-            }
-        }
-        match target {
-            Some(target) => {
-                self.b.ins().jump(self.blocks[target.index()], &[]);
-            }
-            None => {
-                self.b.ins().trap();
-            }
-        }
-    }
-
-    fn panic_block(&mut self) -> Block {
-        if let Some(block) = self.panic_block {
-            return block;
-        }
-        self.ctx.uses_abort = true;
-        let block = self.b.create_block();
-        self.panic_block = Some(block);
-        block
-    }
 }
 
 /// Flags for an access to a `ty` in memory laid out by a [`Layout`],
@@ -8797,6 +5778,8 @@ mod partition_identity_tests {
 
     #[test]
     fn nested_link_types_share_subtrees_and_keep_distinct_names() {
+        use super::mangle::cache_link_types;
+
         let hir = graph("fn main() {}");
         let hashes = [(hir.items.main_crate(), [7; 32])];
         let closure_ordinals = FxHashMap::default();
@@ -9295,5 +6278,431 @@ mod partition_identity_tests {
                 .any(|f| f.weak_odr)
         );
         keel_ir::verify_module(&partitioned).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    fn compile_hir(
+        source: &str,
+        panic_strategy: flux_mir::PanicStrategy,
+    ) -> (Hir, TypedFile, FileMir) {
+        let mut db = flux_hir::SourceDb::new();
+        let root = db.add("/regression/main.rs", source);
+        let hir = flux_hir::lower_sources(
+            &mut db,
+            &[flux_hir::SourceCrate {
+                root,
+                name: flux_intern::Symbol::intern("regtest"),
+                dependencies: Vec::new(),
+            }],
+        );
+        assert!(
+            hir.diagnostics.is_empty(),
+            "HIR errors: {:?}",
+            hir.diagnostics
+        );
+        let typed = flux_mir::check_file(&hir);
+        assert!(
+            typed.diagnostics.is_empty(),
+            "type errors: {:?}",
+            typed.diagnostics
+        );
+        let mir = flux_mir::build_file_with_panic_strategy(&hir, &typed, panic_strategy);
+        assert!(
+            mir.diagnostics.is_empty(),
+            "MIR errors: {:?}",
+            mir.diagnostics
+        );
+        (hir, typed, mir)
+    }
+
+    #[test]
+    fn virtual_call_with_custom_non_zst_allocator_preserves_abi() {
+        let source = r#"
+            use std::alloc::{AllocError, Allocator, Global, Layout};
+            use std::ptr::NonNull;
+
+            #[derive(Clone, Copy)]
+            struct TagAlloc {
+                tag: i32,
+                bias: u8,
+            }
+
+            unsafe impl Allocator for TagAlloc {
+                fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                    Global.allocate(layout)
+                }
+                unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                    unsafe { Global.deallocate(ptr, layout) }
+                }
+            }
+
+            trait Reader {
+                fn read(&self, extra: i64) -> i64;
+            }
+
+            struct Item(i64);
+
+            impl Reader for Item {
+                fn read(&self, extra: i64) -> i64 {
+                    self.0 + extra
+                }
+            }
+
+            fn inspect_custom_alloc_dyn_box(
+                dyn_box: Box<dyn Reader, TagAlloc>,
+                concrete_box: Box<Item, TagAlloc>,
+            ) -> i64 {
+                let _ = concrete_box;
+                dyn_box.read(5)
+            }
+
+            fn main() {
+                let a = Box::new_in(Item(10), TagAlloc { tag: 20, bias: 3 });
+                let b = Box::new_in(Item(11), TagAlloc { tag: 21, bias: 4 });
+                let dyn_box: Box<dyn Reader, TagAlloc> = a;
+                let _ = inspect_custom_alloc_dyn_box(dyn_box, b);
+            }
+        "#;
+        let (hir, typed, mir) = compile_hir(source, flux_mir::PanicStrategy::Abort);
+        let module = lower_module(&hir, &typed, &mir).expect("lowering succeeds");
+        keel_ir::verify_module(&module).expect("verified Keel IR");
+
+        let inspect_id = hir
+            .items
+            .functions
+            .iter()
+            .find_map(|(id, f)| (f.name.as_str() == "inspect_custom_alloc_dyn_box").then_some(id))
+            .expect("inspect_custom_alloc_dyn_box function");
+        let inspect_sig = &typed.sigs[inspect_id];
+        let dyn_box_ty = inspect_sig.params[0];
+        let concrete_box_ty = inspect_sig.params[1];
+
+        // `Box<dyn Reader, TagAlloc>` has leaves `[Ptr, vtable, I32, U8]`:
+        // vtable MUST be extracted from index 1, NOT `split_last()`, and the
+        // remaining leaves MUST preserve `TagAlloc`'s scalar types (`i32`, `u8`).
+        let (vtable_index, thin_types) =
+            call::split_vtable_receiver(&typed.sigs, dyn_box_ty).expect("vtable leaf found");
+        assert_eq!(vtable_index, 1);
+        assert_eq!(thin_types.len(), 3);
+
+        let layouts = Layouts::new(&hir.items, &typed.sigs, &mir.discriminants);
+        let target = default_target();
+        let virtual_sig = signature(
+            &typed.sigs,
+            &layouts,
+            &FnSig {
+                params: vec![Ty::tuple(&thin_types), Ty::int(IntTy::I64)].into(),
+                ret: Ty::int(IntTy::I64),
+            },
+            false,
+            target,
+        );
+        let concrete_sig = signature(
+            &typed.sigs,
+            &layouts,
+            &FnSig {
+                params: vec![concrete_box_ty, Ty::int(IntTy::I64)].into(),
+                ret: Ty::int(IntTy::I64),
+            },
+            false,
+            target,
+        );
+        assert_eq!(virtual_sig, concrete_sig);
+        assert_eq!(
+            virtual_sig.params,
+            vec![
+                AbiParam::new(Type::Ptr),
+                AbiParam::new(Type::I32),
+                AbiParam {
+                    ext: ArgExt::Uext,
+                    ..AbiParam::new(Type::I8)
+                },
+                AbiParam::new(Type::I64),
+            ]
+        );
+    }
+
+    #[test]
+    fn track_caller_extern_c_omits_location_and_track_caller_main_verifies() {
+        let source = r#"
+            #[unsafe(no_mangle)]
+            pub extern "C" fn c_hook(x: i32) -> i32 {
+                x + 1
+            }
+
+            #[track_caller]
+            fn main() {
+                let loc = core::panic::Location::caller();
+                let f: extern "C" fn(i32) -> i32 = c_hook;
+                let _ = c_hook(loc.line() as i32) + f(2);
+            }
+        "#;
+        let (mut hir, typed, mir) = compile_hir(source, flux_mir::PanicStrategy::Abort);
+        // Defensively force `track_caller = true` on `extern "C" fn c_hook` to
+        // verify codegen never appends a hidden `Type::Ptr` to C symbols.
+        let c_hook_id = hir
+            .items
+            .functions
+            .iter()
+            .find_map(|(id, f)| (f.name.as_str() == "c_hook").then_some(id))
+            .expect("c_hook in HIR");
+        hir.items.functions[c_hook_id].track_caller = true;
+        let module = lower_module(&hir, &typed, &mir).expect("lowering succeeds");
+        keel_ir::verify_module(&module).expect("verified Keel IR");
+
+        let c_hook = module
+            .functions
+            .iter()
+            .find(|f| f.name == "c_hook")
+            .expect("c_hook present");
+        assert_eq!(
+            c_hook.sig.params,
+            vec![AbiParam::new(Type::I32)],
+            "extern \"C\" #[track_caller] must not append a hidden location pointer"
+        );
+        // No duplicate reify wrapper should be emitted for extern "C".
+        assert!(
+            !module
+                .functions
+                .iter()
+                .any(|f| f.name.starts_with("c_hook.")),
+            "extern \"C\" must not emit a reify wrapper"
+        );
+        // Entry point `main` must pass a location pointer to `#[track_caller] fn main`.
+        let entry = module
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("C entry point present");
+        let rust_main = entry
+            .callees()
+            .find(|(_, decl)| decl.name.contains("regtest") && decl.name.contains("main"))
+            .expect("entry point calls Rust main");
+        assert_eq!(rust_main.1.sig.params, vec![AbiParam::new(Type::Ptr)]);
+    }
+
+    #[test]
+    fn track_caller_main_with_result_uses_pointer_wrapper() {
+        let source = r#"
+            #[track_caller]
+            fn main() -> Result<(), i32> {
+                let _ = core::panic::Location::caller().line();
+                Ok(())
+            }
+        "#;
+        let (hir, typed, mir) = compile_hir(source, flux_mir::PanicStrategy::Abort);
+        let module = lower_module(&hir, &typed, &mir).expect("lowering succeeds");
+        keel_ir::verify_module(&module).expect("verified Keel IR");
+
+        let entry = module
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("C entry point present");
+        assert!(
+            entry
+                .callees()
+                .any(|(_, decl)| decl.name.ends_with(".__flux_reify")),
+            "main_runner must receive the pointer wrapper of #[track_caller] main"
+        );
+    }
+
+    #[test]
+    fn variadic_indirect_c_call_rejects_aggregates_and_lowers_under_unwind() {
+        let aggregate_source = r#"
+            #[repr(C)]
+            struct Pair {
+                a: i32,
+                b: i32,
+            }
+
+            fn call_it(f: unsafe extern "C" fn(i32, ...) -> i32, p: Pair) -> i32 {
+                let _ = p;
+                unsafe { f(1, 2i32) }
+            }
+
+            fn main() {
+                let f: fn(unsafe extern "C" fn(i32, ...) -> i32, Pair) -> i32 = call_it;
+                let _ = f;
+            }
+        "#;
+        let (hir, typed, mut mir) = compile_hir(aggregate_source, flux_mir::PanicStrategy::Abort);
+        let call_it_id = hir
+            .items
+            .functions
+            .iter()
+            .find_map(|(id, f)| (f.name.as_str() == "call_it").then_some(id))
+            .expect("call_it function");
+        // Rewrite the MIR `CallIndirect` variadic arg to pass `p: Pair` to
+        // verify `check_c_abi` catches variadic aggregates on indirect calls.
+        let body = mir.bodies.get_mut(call_it_id).expect("call_it MIR body");
+        let pair_local = Local::from_raw(2);
+        for block in body.blocks.values_mut() {
+            if let TerminatorKind::CallIndirect { args, .. } = &mut block.terminator.kind {
+                args[1] = Operand::Move(pair_local.into());
+            }
+        }
+        let errors = lower_module(&hir, &typed, &mir).expect_err("must reject variadic aggregate");
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.message.contains("C ABI is not supported yet")),
+            "{errors:?}"
+        );
+
+        let unwind_source = r#"
+            struct Guard(i32);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    let _ = self.0;
+                }
+            }
+
+            fn call_varargs(f: unsafe extern "C-unwind" fn(i32, ...) -> i32) -> i32 {
+                let _guard = Guard(1);
+                unsafe { f(1, 2i32, 3i64) }
+            }
+
+            fn main() {
+                let f: fn(unsafe extern "C-unwind" fn(i32, ...) -> i32) -> i32 = call_varargs;
+                let _ = f;
+            }
+        "#;
+        let (hir, typed, mir) = compile_hir(unwind_source, flux_mir::PanicStrategy::Unwind);
+        let module = lower_module(&hir, &typed, &mir)
+            .expect("variadic indirect call under unwind must not ICE");
+        keel_ir::verify_module(&module).expect("verified unwind IR with variadic indirect thunk");
+        let expected_params = vec![
+            AbiParam::new(Type::I32),
+            AbiParam::new(Type::I32),
+            AbiParam::new(Type::I64),
+            AbiParam::new(Type::Ptr),
+        ];
+        let thunk = module
+            .functions
+            .iter()
+            .find(|f| {
+                f.name.starts_with("__flux_unwind_indirect_") && f.sig.params == expected_params
+            })
+            .expect("variadic unwind indirect thunk emitted");
+        assert!(!thunk.sig.variadic, "thunk signature must be non-variadic");
+    }
+
+    #[test]
+    fn target_controls_c_abi_classification_independently_of_host() {
+        let source = r#"
+            #[repr(C)]
+            union Word {
+                i: i32,
+                f: f32,
+            }
+
+            unsafe extern "C" {
+                fn inspect_word(w: Word) -> i32;
+            }
+
+            fn main() {
+                let _ = unsafe { inspect_word(Word { i: 7 }) };
+            }
+        "#;
+        let (hir, typed, mir) = compile_hir(source, flux_mir::PanicStrategy::Abort);
+        let arm64 = lower_inner(
+            &hir,
+            &typed,
+            &mir,
+            LowerOptions {
+                target: Target::Aarch64AppleDarwin,
+                ..LowerOptions::default()
+            },
+        );
+        assert!(
+            arm64.is_ok(),
+            "AArch64 admits #[repr(C)] union: {:?}",
+            arm64.err()
+        );
+        keel_ir::verify_module(&arm64.unwrap().module).unwrap();
+
+        let x86 = lower_inner(
+            &hir,
+            &typed,
+            &mir,
+            LowerOptions {
+                target: Target::X86_64LinuxGnu,
+                ..LowerOptions::default()
+            },
+        );
+        assert!(
+            x86.is_err(),
+            "x86-64 rejects #[repr(C)] union regardless of host architecture"
+        );
+    }
+
+    #[test]
+    fn declare_instance_does_not_duplicate_pointer_wrapper_decl() {
+        let mut db = flux_hir::SourceDb::new();
+        let dep = db.add(
+            "/decl-dedup/dep.rs",
+            "#[track_caller] pub fn tracked() -> u32 { core::panic::Location::caller().line() }",
+        );
+        let root = db.add(
+            "/decl-dedup/main.rs",
+            "fn main() { let f: fn() -> u32 = dep::tracked; let _ = dep::tracked() + f(); }",
+        );
+        let hir = flux_hir::lower_sources(
+            &mut db,
+            &[
+                flux_hir::SourceCrate {
+                    root: dep,
+                    name: flux_intern::Symbol::intern("dep"),
+                    dependencies: Vec::new(),
+                },
+                flux_hir::SourceCrate {
+                    root,
+                    name: flux_intern::Symbol::intern("app"),
+                    dependencies: vec![(flux_intern::Symbol::intern("dep"), 0)],
+                },
+            ],
+        );
+        assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+        let typed = flux_mir::check_file(&hir);
+        assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+        let mir = flux_mir::build_file(&hir, &typed);
+        assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+        let hashes: Vec<_> = hir
+            .items
+            .crates
+            .iter()
+            .enumerate()
+            .map(|(index, _)| (flux_hir::CrateId(index as u32), [index as u8; 32]))
+            .collect();
+        let dep_crate = flux_hir::CrateId(
+            hir.items
+                .crates
+                .iter()
+                .position(|c| c.name.as_str() == "dep")
+                .unwrap() as u32,
+        );
+        let compilation = Compilation {
+            kind: OutputKind::Executable,
+            crate_hashes: &hashes,
+            imported: &[dep_crate],
+            builtin_object: false,
+            required_functions: &[],
+            required_instances: &[],
+        };
+        let module = lower_crate(&hir, &typed, &mir, compilation).expect("lowering succeeds");
+        keel_ir::verify_module(&module).expect("verified module");
+        let mut seen = FxHashSet::default();
+        for decl in &module.decls {
+            assert!(
+                seen.insert(decl.name.as_str()),
+                "duplicate FuncDecl emitted for {}",
+                decl.name
+            );
+        }
     }
 }

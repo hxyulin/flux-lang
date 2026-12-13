@@ -12,6 +12,7 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
     let Some(drop) = drop_fn(items) else {
         return;
     };
+    let unwinding = body.has_unwind();
     let unit = body.locals.alloc(LocalDecl {
         ty: Ty::UNIT,
         kind: LocalKind::Temp,
@@ -31,9 +32,10 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
                 args,
                 dest,
                 target: Some(target),
-            } if items.functions[func]
-                .intrinsic
-                .is_some_and(|intrinsic| intrinsic.name() == "drop_in_place")
+            } if unwinding
+                && items.functions[func]
+                    .intrinsic
+                    .is_some_and(|intrinsic| intrinsic.name() == "drop_in_place")
                 && generic_args.first().is_some_and(|ty| !ty.is_dyn()) =>
             {
                 let pointer = body.locals.alloc(LocalDecl {
@@ -68,7 +70,7 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
             }
             _ => continue,
         };
-        if ty.is_dyn() {
+        if unwinding && ty.is_dyn() {
             let intrinsic = *dynamic_drop.get_or_insert_with(|| {
                 items
                     .functions
@@ -105,7 +107,11 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
             body.fn_spans.remove(&block);
             continue;
         }
-        let glue = drop_place_glue::<true>(items, sigs, body, place, ty);
+        let glue = if unwinding {
+            drop_place_glue::<true>(items, sigs, body, place, ty)
+        } else {
+            drop_place_glue::<false>(items, sigs, body, place, ty)
+        };
         let entry = Expand {
             items,
             sigs,
@@ -113,13 +119,16 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
             drop,
             unit,
             range: term.range,
+            unwinding,
         }
         .value(&glue, target, term.unwind);
         let terminator = &mut body.blocks[block].terminator;
         terminator.kind = TerminatorKind::Goto(entry);
         terminator.unwind = UnwindAction::Unreachable;
     }
-    body.discard_unreachable();
+    if unwinding {
+        body.discard_unreachable();
+    }
 }
 
 struct Expand<'a> {
@@ -129,6 +138,7 @@ struct Expand<'a> {
     drop: FunctionId,
     unit: Local,
     range: TextRange,
+    unwinding: bool,
 }
 
 impl Expand<'_> {
@@ -241,10 +251,14 @@ impl Expand<'_> {
                     unwind,
                 )
             }
-            Glue::Unaligned(place, ty, _) => {
+            Glue::Unaligned(place, ty) => {
                 let local = self.local(*ty);
                 let mut glue = Vec::new();
-                drop_glue_inner::<true>(self.items, self.sigs, local.into(), *ty, &mut glue);
+                if self.unwinding {
+                    drop_glue_inner::<true>(self.items, self.sigs, local.into(), *ty, &mut glue);
+                } else {
+                    drop_glue_inner::<false>(self.items, self.sigs, local.into(), *ty, &mut glue);
+                }
                 let entry = self.value(&glue, target, unwind);
                 let moved = self.assign(local, Rvalue::Use(Operand::Move(place.clone())));
                 self.push(

@@ -259,10 +259,13 @@ dependencies = [
  "blake3",
  "clap",
  "flux-codegen",
+ "flux-driver",
  "flux-hir",
  "flux-intern",
+ "flux-metadata",
  "flux-mir",
  "flux-proc-macro",
+ "flux-proc-macro-host",
  "flux-syntax",
  "flux-ty",
  "memchr",
@@ -317,6 +320,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-driver"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "flux-codegen",
+ "flux-hir",
+ "flux-intern",
+ "flux-metadata",
+ "flux-mir",
+ "flux-proc-macro",
+ "flux-proc-macro-host",
+ "flux-syntax",
+ "flux-ty",
+ "memchr",
+ "object",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "flux-hir"
 version = "0.1.0"
 dependencies = [
@@ -333,6 +359,24 @@ dependencies = [
  "flux-arena",
  "hashbrown 0.17.1",
  "rustc-hash",
+]
+
+[[package]]
+name = "flux-metadata"
+version = "0.1.0"
+dependencies = [
+ "flux-codegen",
+ "flux-hir",
+ "flux-intern",
+ "flux-mir",
+ "flux-proc-macro",
+ "flux-syntax",
+ "flux-ty",
+ "object",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -355,6 +399,21 @@ version = "0.1.0"
 dependencies = [
  "unicode-ident",
  "unicode-normalization",
+]
+
+[[package]]
+name = "flux-proc-macro-host"
+version = "0.1.0"
+dependencies = [
+ "flux-hir",
+ "flux-intern",
+ "flux-metadata",
+ "flux-proc-macro",
+ "flux-syntax",
+ "postcard",
+ "rustix",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

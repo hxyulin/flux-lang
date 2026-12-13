@@ -202,24 +202,17 @@ pub(crate) fn resolve_dyn(
         }
     }
     let assoc = flux_solve::objects::dyn_assoc(items, t);
+    let mut owners = Vec::new();
     let mut names = Vec::new();
     let mut tys = Vec::new();
     let mut missing = Vec::new();
     for (owner, name) in assoc {
-        if names.contains(&name) {
-            return fail(
-                errors,
-                d.range,
-                "trait objects of traits with two associated types of one name are not supported yet"
-                    .into(),
-            );
-        }
         let given = projections
             .iter()
-            .find(|p| p.alias.name == name && p.alias.trait_ == owner)
-            .or_else(|| projections.iter().find(|p| p.alias.name == name));
+            .find(|p| p.alias.name == name && p.alias.trait_ == owner);
         match given {
             Some(p) => {
+                owners.push(owner);
                 names.push(name);
                 tys.push(p.ty);
             }
@@ -377,6 +370,7 @@ pub(crate) fn resolve_dyn(
         trait_: t,
         name: data.name,
         args: trait_ref.args,
+        assoc_traits: crate::ty::trait_id_list(&owners),
         assoc_names: symbol_list(&names),
         assoc_tys: Ty::list(&tys),
     };
@@ -436,7 +430,12 @@ fn mentions_object(ty: Ty) -> bool {
 /// Object metadata can be reused when only auto-trait bounds are erased.
 pub fn same_principal(a: Ty, b: Ty) -> bool {
     matches!((a.kind(), b.kind()), (TyKind::Dynamic(x), TyKind::Dynamic(y))
-        if x.trait_ == y.trait_ && x.args == y.args && x.assoc_names == y.assoc_names && x.assoc_tys == y.assoc_tys && x.quantified == y.quantified)
+        if x.trait_ == y.trait_
+            && x.args == y.args
+            && x.assoc_traits == y.assoc_traits
+            && x.assoc_names == y.assoc_names
+            && x.assoc_tys == y.assoc_tys
+            && x.quantified == y.quantified)
 }
 
 /// Explicit and inherited marker bounds survive an object upcast.

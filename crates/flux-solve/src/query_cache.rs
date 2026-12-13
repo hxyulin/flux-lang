@@ -12,8 +12,43 @@ use crate::{Signatures, Ty, traits};
 // Bound retained answers independently of the number of instantiated goals.
 const MAX_QUERIES: usize = 65_536;
 
+/// Canonical, compact representation of `unsized_params` (`&[bool]`) with
+/// trailing `false` entries trimmed so all-`Sized` generic functions share the
+/// same zero-allocation key (`Bits(0)`) as monomorphic functions.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum UnsizedKey {
+    Bits(u64),
+    Large(Box<[u64]>),
+}
+
+impl UnsizedKey {
+    pub(crate) fn from_slice(params: &[bool]) -> Self {
+        let Some(last_true) = params.iter().rposition(|&u| u) else {
+            return Self::Bits(0);
+        };
+        if last_true < 64 {
+            let mut bits = 0u64;
+            for (i, &u) in params[..=last_true].iter().enumerate() {
+                if u {
+                    bits |= 1u64 << i;
+                }
+            }
+            return Self::Bits(bits);
+        }
+        let words = (last_true / 64) + 1;
+        let mut out = vec![0u64; words];
+        for (i, &u) in params[..=last_true].iter().enumerate() {
+            if u {
+                out[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        Self::Large(out.into_boxed_slice())
+    }
+}
+
 type Selected = Option<traits::SelectedImpl>;
-type Evaluated = FxHashMap<Box<[Predicate]>, FxHashMap<Predicate, traits::Evaluation>>;
+type Evaluated =
+    FxHashMap<Box<[Predicate]>, FxHashMap<(UnsizedKey, Predicate), traits::Evaluation>>;
 type Normalized = FxHashMap<Box<[Projection]>, FxHashMap<Ty, Ty>>;
 
 struct Cache {
@@ -141,12 +176,17 @@ pub(crate) fn evaluate(
     items: &ItemTree,
     sigs: &Signatures,
     env: &[Predicate],
+    unsized_params: &[bool],
     goal: Predicate,
     compute: impl FnOnce() -> traits::Evaluation,
 ) -> traits::Evaluation {
+    let unsized_key = UnsizedKey::from_slice(unsized_params);
     let cached = SCOPES.with_borrow(|scopes| {
         let cache = scopes.caches.last().filter(|c| c.same(items, sigs))?;
-        let known = cache.evaluated.get(env).and_then(|goals| goals.get(&goal));
+        let known = cache
+            .evaluated
+            .get(env)
+            .and_then(|goals| goals.get(&(unsized_key.clone(), goal)));
         Some((cache.id, known.copied()))
     });
     if let Some((_, Some(known))) = cached {
@@ -158,9 +198,9 @@ pub(crate) fn evaluate(
             if let Some(cache) = scopes.caches.last_mut().filter(|cache| cache.id == id) {
                 cache.room();
                 if let Some(goals) = cache.evaluated.get_mut(env) {
-                    goals.insert(goal, computed);
+                    goals.insert((unsized_key, goal), computed);
                 } else {
-                    let goals = FxHashMap::from_iter([(goal, computed)]);
+                    let goals = FxHashMap::from_iter([((unsized_key, goal), computed)]);
                     cache.evaluated.insert(env.into(), goals);
                 }
             }

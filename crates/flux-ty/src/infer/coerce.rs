@@ -730,11 +730,15 @@ impl Ctx<'_> {
             for (&a, &b) in found.trait_ref.args.iter().zip(principal.trait_ref.args) {
                 ok &= self.unify(a, b);
             }
-            // Its associated types are the source's.
-            for (&name, &ty) in d.assoc_names.iter().zip(d.assoc_tys) {
-                let given = flux_solve::traits::dyn_projections(self.items, self.sigs, source, s)
-                    .into_iter()
-                    .find(|p| p.alias.name == name)
+            // Its associated types are the source's, matched by `(owner, name)`
+            // so distinct supertraits with the same associated type name never collide.
+            let source_projections =
+                flux_solve::traits::dyn_projections(self.items, self.sigs, source, s);
+            for ((&owner, &name), &ty) in d.assoc_traits.iter().zip(d.assoc_names).zip(d.assoc_tys)
+            {
+                let given = source_projections
+                    .iter()
+                    .find(|p| p.alias.trait_ == owner && p.alias.name == name)
                     .map(|p| p.ty);
                 ok &= given.is_some_and(|g| self.unify(g, ty));
             }
@@ -759,7 +763,7 @@ impl Ctx<'_> {
             );
         }
         for p in flux_solve::traits::dyn_projections(self.items, self.sigs, target, d) {
-            if p.alias.args[0] == target && d.assoc_names.contains(&p.alias.name) {
+            if p.alias.args[0] == target && d.assoc_for(p.alias.trait_, p.alias.name).is_some() {
                 let alias = flux_solve::traits::alias_of(
                     self.items,
                     crate::TraitRef {
@@ -1038,6 +1042,51 @@ impl Ctx<'_> {
         }
     }
 
+    /// Collects equalities for all prefix fields and all generic arguments that
+    /// cannot change during structural unsizing (const parameters and type
+    /// parameters not referenced by the unsized tail field).
+    fn collect_struct_unsize_equalities(
+        &mut self,
+        strukt: flux_hir::StructId,
+        args_a: crate::GenericArgs,
+        args_b: crate::GenericArgs,
+        from: Ty,
+        to: Ty,
+        equalities: &mut TypeEqualities,
+    ) -> Option<(Ty, Ty)> {
+        let def = &self.items.structs[strukt];
+        if def.is_enum() || def.is_union || args_a.len() != args_b.len() {
+            return None;
+        }
+        let (source, target) = (
+            flux_solve::fields(self.sigs, from)?,
+            flux_solve::fields(self.sigs, to)?,
+        );
+        let last = source.len().checked_sub(1)?;
+        let raw_tail = *self.sigs.structs[strukt].get(last)?;
+        if source.len() != target.len() {
+            return None;
+        }
+        let start = equalities.len();
+        equalities.extend(
+            source[..last]
+                .iter()
+                .copied()
+                .zip(target[..last].iter().copied()),
+        );
+        let params = &def.generics.params;
+        for (i, (&arg_a, &arg_b)) in args_a.iter().zip(args_b).enumerate() {
+            let is_const = params.get(i).is_some_and(|p| p.is_const());
+            if is_const || !crate::uses_param(raw_tail, i as u32) {
+                equalities.push((arg_a, arg_b));
+            }
+        }
+        if !self.probe(|cx| equalities[start..].iter().all(|&(a, b)| cx.unify(a, b))) {
+            return None;
+        }
+        Some((source[last], target[last]))
+    }
+
     /// Probe prefixes without committing inference, then let the coercion
     /// commit the equalities only when the terminal object coercion succeeds.
     fn object_unsize(&mut self, mut from: Ty, mut to: Ty) -> Option<(Ty, Ty, TypeEqualities)> {
@@ -1046,31 +1095,23 @@ impl Ctx<'_> {
             from = self.shallow(from);
             to = self.shallow(to);
             if to.is_dyn() {
+                if !self.probe(|cx| equalities.iter().all(|&(a, b)| cx.unify(a, b))) {
+                    return None;
+                }
                 return Some((from, to, equalities));
             }
             match (from.kind(), to.kind()) {
-                (TyKind::Adt(a, _), TyKind::Adt(b, _)) if a == b => {
-                    let (source, target) = (
-                        flux_solve::fields(self.sigs, from)?,
-                        flux_solve::fields(self.sigs, to)?,
-                    );
-                    let last = source.len().checked_sub(1)?;
-                    if source.len() != target.len()
-                        || !source[..last]
-                            .iter()
-                            .zip(&target[..last])
-                            .all(|(&a, &b)| self.can_unify(a, b))
-                    {
-                        return None;
-                    }
-                    equalities.extend(
-                        source[..last]
-                            .iter()
-                            .copied()
-                            .zip(target[..last].iter().copied()),
-                    );
-                    from = source[last];
-                    to = target[last];
+                (TyKind::Adt(a, args_a), TyKind::Adt(b, args_b)) if a == b => {
+                    let (next_from, next_to) = self.collect_struct_unsize_equalities(
+                        a.strukt,
+                        args_a,
+                        args_b,
+                        from,
+                        to,
+                        &mut equalities,
+                    )?;
+                    from = next_from;
+                    to = next_to;
                 }
                 _ => return None,
             }
@@ -1088,25 +1129,22 @@ impl Ctx<'_> {
             match (from.kind(), to.kind()) {
                 (TyKind::Array(a, _), TyKind::Slice(b)) => {
                     equalities.push((a, b));
-                    return Some(equalities);
-                }
-                (TyKind::Adt(a, _), TyKind::Adt(b, _)) if a == b => {
-                    let (a, b) = (
-                        flux_solve::fields(self.sigs, from)?,
-                        flux_solve::fields(self.sigs, to)?,
-                    );
-                    let last = a.len().checked_sub(1)?;
-                    if a.len() != b.len()
-                        || !a[..last]
-                            .iter()
-                            .zip(&b[..last])
-                            .all(|(&a, &b)| self.can_unify(a, b))
-                    {
+                    if !self.probe(|cx| equalities.iter().all(|&(x, y)| cx.unify(x, y))) {
                         return None;
                     }
-                    equalities.extend(a[..last].iter().copied().zip(b[..last].iter().copied()));
-                    from = a[last];
-                    to = b[last];
+                    return Some(equalities);
+                }
+                (TyKind::Adt(a, args_a), TyKind::Adt(b, args_b)) if a == b => {
+                    let (next_from, next_to) = self.collect_struct_unsize_equalities(
+                        a.strukt,
+                        args_a,
+                        args_b,
+                        from,
+                        to,
+                        &mut equalities,
+                    )?;
+                    from = next_from;
+                    to = next_to;
                 }
                 _ => return None,
             }

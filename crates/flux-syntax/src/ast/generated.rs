@@ -3611,7 +3611,7 @@ impl<'t> AstNode<'t> for SourceFile<'t> {
 
 /// ```text
 /// Static =
-///   Attr* Visibility? 'safe'? 'static' 'mut'? Name ':' Type ('=' body:Expr)? ';'
+///   Attr* Visibility? 'safe'? 'unsafe'? 'static' 'mut'? Name ':' Type ('=' body:Expr)? ';'
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Static<'t> {
@@ -3627,6 +3627,9 @@ impl<'t> Static<'t> {
     }
     pub fn safe_token(self) -> Option<SyntaxToken<'t>> {
         support::token(self.syntax, SAFE_KW)
+    }
+    pub fn unsafe_token(self) -> Option<SyntaxToken<'t>> {
+        support::token(self.syntax, UNSAFE_KW)
     }
     pub fn static_token(self) -> Option<SyntaxToken<'t>> {
         support::token(self.syntax, STATIC_KW)

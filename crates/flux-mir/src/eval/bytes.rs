@@ -147,6 +147,46 @@ impl Bytes {
             .map_or(self.data.len() as u64, |bytes| bytes.len)
     }
 
+    pub(crate) const PAGE_SIZE: usize = paged::PAGE;
+
+    pub(crate) fn is_paged(&self) -> bool {
+        self.paged.is_some()
+    }
+
+    pub(crate) fn paged_default(&self) -> Option<u8> {
+        self.paged.as_ref().and_then(|paged| paged.default)
+    }
+
+    pub(crate) fn paged_page_count(&self) -> usize {
+        self.paged.as_ref().map_or(0, |paged| paged.page_count())
+    }
+
+    pub(crate) fn visit_paged_pages<E>(
+        &self,
+        mut visit: impl FnMut(u64, &[u8], &[bool]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(paged) = &self.paged {
+            for (index, data, initialized) in paged.raw_pages() {
+                visit(index, data, initialized)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_paged_parts(
+        len: u64,
+        default: Option<u8>,
+        pages: Vec<(u64, Vec<u8>, Vec<bool>)>,
+        relocations: BTreeMap<u64, Relocation>,
+    ) -> Self {
+        Self {
+            data: SmallVec::new(),
+            initialized: SmallVec::new(),
+            relocations,
+            paged: Some(Box::new(Paged::from_raw_pages(len, default, pages))),
+        }
+    }
+
     pub(crate) fn from_parts(
         data: SmallVec<[u8; 16]>,
         initialized: SmallVec<[bool; 16]>,
@@ -631,6 +671,7 @@ impl Evaluator<'_> {
                 self.encode_fields(bytes, offset, ty, *index, fields, range, depth)?;
             }
             value if ty.is_pointer() || matches!(ty.kind(), TyKind::FnPtr(_)) => {
+                bytes.fill(offset, layout.size, Some(0));
                 bytes.relocations.insert(
                     offset,
                     Relocation {
@@ -733,7 +774,7 @@ impl Evaluator<'_> {
             if let Some(pointer) = bytes
                 .relocations
                 .get(&offset)
-                .filter(|p| p.part_len == layout.size && p.size == layout.size)
+                .filter(|p| p.part_start == 0 && p.part_len == layout.size && p.size == layout.size)
             {
                 if pointer.ty == ty
                     || matches!(
@@ -746,6 +787,31 @@ impl Evaluator<'_> {
                 if pointer.ty.is_pointer() && ty.is_pointer() {
                     return self.memory_value(&pointer.value, pointer.ty, 0, ty, range, depth + 1);
                 }
+            }
+            // Reading an 8-byte thin pointer from the data word of a 16-byte wide-pointer relocation.
+            if layout.size == 8
+                && ty.is_pointer()
+                && let Some(pointer) = bytes.relocations.get(&offset).filter(|p| {
+                    p.part_start == 0 && p.part_len >= 8 && p.size == 16 && p.ty.is_pointer()
+                })
+            {
+                if let Value::DynPointer {
+                    pointer: data_ptr,
+                    concrete,
+                    mutable,
+                    ..
+                } = pointer.value.as_ref()
+                {
+                    return self.memory_value(
+                        data_ptr,
+                        Ty::raw_ptr(*mutable, *concrete),
+                        0,
+                        ty,
+                        range,
+                        depth + 1,
+                    );
+                }
+                return self.memory_value(&pointer.value, pointer.ty, 0, ty, range, depth + 1);
             }
             if matches!(ty.kind(), TyKind::RawPtr(..)) && layout.size == 8 {
                 return Ok(Value::RawAddr(read_bits()? as u64));

@@ -7,7 +7,7 @@ use flux_mir::{
 };
 use flux_ty::{Instance, Ty, TyKind};
 
-use super::{Argument, COPY_EXPAND_BYTES, Ctx, Lower, MemoryStorage, forwarded_write_parameter};
+use super::{Argument, Ctx, Lower, MemoryStorage, copy_expand_bytes, forwarded_write_parameter};
 use super::{is_memory, memory_storage};
 
 /// The single copy-out use and the block where a potentially mutating call
@@ -41,10 +41,13 @@ pub(super) fn plan(lower: &mut Lower<'_, '_, '_>, storage: &MemoryStorage) -> Op
         let ty = body.locals[argument].ty;
         if !is_memory(lower.sigs, ty)
             || !matches!(
-                lower.convention.argument(lower.sigs, &lower.ctx.layouts, ty),
+                lower
+                    .convention
+                    .argument(lower.sigs, &lower.ctx.layouts, ty, lower.ctx.target),
                 Argument::Direct
             )
-            || !(MIN_COPY_BYTES..=COPY_EXPAND_BYTES).contains(&lower.ctx.layouts.of(ty).size)
+            || !(MIN_COPY_BYTES..=copy_expand_bytes(lower.ctx.target))
+                .contains(&lower.ctx.layouts.of(ty).size)
         {
             return None;
         }

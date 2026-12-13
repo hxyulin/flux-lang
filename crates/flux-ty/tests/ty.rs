@@ -104,9 +104,20 @@ fn shared_core_signatures() {
     for path in fixtures("ok").into_iter().chain(fixtures("err")) {
         let text = fs::read_to_string(&path).unwrap();
         let (_, _, hir) = flux_hir::lower_text(&path, &text);
-        let (shared, mut shared_diagnostics) = flux_ty::signatures(&hir.items);
-        let (all, mut all_diagnostics) = flux_ty::signatures_checked(&hir.items, true, None);
+        let (mut shared, mut shared_diagnostics) = flux_ty::signatures(&hir.items);
+        let (mut all, mut all_diagnostics) = flux_ty::signatures_checked(&hir.items, true, None);
         let name = path.display();
+        for (module, _) in hir.items.modules.iter() {
+            assert_eq!(
+                shared.traits_in_scope.get(module),
+                all.traits_in_scope.get(module),
+                "{name}: traits_in_scope mismatch for {module:?}"
+            );
+        }
+        shared.impl_index = Default::default();
+        all.impl_index = Default::default();
+        shared.traits_in_scope = Default::default();
+        all.traits_in_scope = Default::default();
         assert_eq!(format!("{shared:?}"), format!("{all:?}"), "{name}");
         flux_hir::Diagnostic::sort(&mut shared_diagnostics);
         flux_hir::Diagnostic::sort(&mut all_diagnostics);

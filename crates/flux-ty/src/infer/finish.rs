@@ -858,10 +858,9 @@ impl Ctx<'_> {
                 .into_iter()
                 .map(|p| self.resolve_auto_trait_predicate(p, reported))
                 .collect();
-            let caller_projections: Box<[_]> = self
-                .caller_projections
-                .clone()
-                .into_iter()
+            let caller_projections = self.caller_projections.clone();
+            let caller_projections: Box<[_]> = caller_projections
+                .iter()
                 .map(|p| crate::Projection {
                     alias: p.alias.map_args(|ty| self.resolve(ty, reported)),
                     ty: self.resolve(p.ty, reported),

@@ -6,10 +6,10 @@ use super::{
     ItemTree, LenValues, Mutability, OnceLock, Owner, Predicate, Signatures, Symbol, TextRange,
     TraitSig, Ty, TyKind, TypeRef, TypeScope, alias_cache, check_alias, check_const_params,
     check_type_defaults, constrains_param, contains, core_lens_values, discriminant_ty,
-    duplicate_assoc_items, generic_consts, generic_names, impl_index, impl_type, in_scope, kw,
-    not_sync, opaque_sigs, param_const_ty, params_of, regions, resolve_generic_arg,
-    resolve_or_report, resolve_predicates, resolve_type, self_ty, supported_union_member, traits,
-    unsized_argument, unsized_error, uses_param,
+    duplicate_assoc_items, generic_consts, generic_names, impl_type, kw, not_sync, opaque_sigs,
+    param_const_ty, params_of, regions, resolve_generic_arg, resolve_or_report, resolve_predicates,
+    resolve_type, self_ty, supported_union_member, traits, unsized_argument, unsized_error,
+    uses_param,
 };
 use flux_hir::FileId;
 use flux_solve::{is_lang_struct, maybe_unsized, unsized_params};
@@ -67,7 +67,7 @@ pub fn signatures_checked(
 
 /// Resolves signatures only for source items appended after checked dependencies.
 /// `from` is the item count before source collection. Existing hidden types and
-/// region rows remain in `seed`; all lookup indexes are rebuilt for the graph.
+/// region rows remain in `seed`. The lookup indexes are extended for the graph.
 pub fn signatures_from(
     items: &ItemTree,
     seed: Signatures,
@@ -137,16 +137,49 @@ pub(super) fn extend_signatures(
     extend_signatures_with_indexes(items, sigs, from, checked_impls, lens, true)
 }
 
-pub(super) fn extend_signatures_with_indexes(
+fn extend_signatures_with_indexes(
     items: &ItemTree,
     mut sigs: Signatures,
     from: ItemCounts,
     checked_impls: u32,
     lens: Option<&ArrayLens<'_>>,
-    refresh_indexes: bool,
+    refresh_builtins: bool,
 ) -> (Signatures, Vec<Diagnostic>) {
-    if refresh_indexes {
-        sigs.traits_in_scope = in_scope::TraitsInScope::new(items);
+    let mut reported = Vec::new();
+    let mut diagnostics = Vec::new();
+    init_signature_types(
+        items,
+        &mut sigs,
+        from,
+        lens,
+        &mut reported,
+        refresh_builtins,
+    );
+    let _aliases = alias_cache::reuse_aliases(items, &sigs.trait_defaults);
+    resolve_signature_types(items, &mut sigs, from, lens, &mut reported);
+    validate_signatures(
+        items,
+        &mut sigs,
+        from,
+        checked_impls,
+        lens,
+        &mut diagnostics,
+        &mut reported,
+    );
+    (sigs, diagnostics)
+}
+
+/// Prepares incremental indexes and trait defaults before alias caching starts.
+pub(super) fn init_signature_types(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    lens: Option<&ArrayLens<'_>>,
+    reported: &mut Vec<Diagnostic>,
+    refresh_builtins: bool,
+) {
+    sigs.traits_in_scope.append(items);
+    if refresh_builtins {
         sigs.builtins = Builtins::of(items);
     }
     if let Some(lens) = lens {
@@ -157,62 +190,83 @@ pub(super) fn extend_signatures_with_indexes(
         sigs.arg_tys
             .extend(lens.arg_tys.iter().map(|(&id, &ty)| (id, ty)));
     }
-    let mut diagnostics = Vec::new();
-    let mut reported = Vec::new();
     // Traits' defaults first: bounds anywhere may leave them out.
-    trait_defaults(items, &mut sigs, from, lens, &mut reported);
-    let _aliases = alias_cache::reuse_aliases(items, &sigs.trait_defaults);
+    trait_defaults(items, sigs, from, lens, reported);
+}
+
+/// Phase A of signature resolution: resolves type aliases, trait/impl headers,
+/// struct fields, constants and function signatures (everything needed to
+/// discover and evaluate const array lengths).
+pub(super) fn resolve_signature_types(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    lens: Option<&ArrayLens<'_>>,
+    reported: &mut Vec<Diagnostic>,
+) {
     alias_cache::expand_aliases(
         items,
         from.type_aliases as usize,
         lens,
         &sigs.trait_defaults,
     );
-    trait_headers(items, &mut sigs, from, lens, &mut reported);
+    trait_headers(items, sigs, from, lens, reported);
     // Impl self types may name outputs inherited from traits declared in
     // this source graph, so resolve them after the trait headers exist.
     for (id, imp) in items.impls.iter().skip(from.impls as usize) {
-        let ty = impl_type(items, &sigs, imp, lens, &mut reported);
+        let ty = impl_type(items, sigs, imp, lens, reported);
         sigs.impls.insert(id, ty);
     }
-    if refresh_indexes {
-        sigs.impl_index = impl_index::ImplIndex::new(items, &sigs);
+    if (from.impls as usize) < items.impls.len() || sigs.impl_index.is_empty() {
+        sigs.impl_index.append(items, &sigs.impls);
     }
-    struct_fields(items, &mut sigs, from, lens, &mut reported);
-    impl_headers(items, &mut sigs, from, lens, &mut reported);
-    check_struct_layouts(items, &sigs, from, &mut reported);
-    const_types(items, &mut sigs, from, lens, &mut reported);
-    fn_signatures(items, &mut sigs, from, lens, &mut reported);
-    for (id, i, message) in unused_params(items, &sigs, from) {
+    struct_fields(items, sigs, from, lens, reported);
+    impl_headers(items, sigs, from, lens, reported);
+    const_types(items, sigs, from, lens, reported);
+    fn_signatures(items, sigs, from, lens, reported);
+}
+
+/// Phase B of signature resolution: runs layout, alias, region, well-formedness,
+/// coherence, union, cycle, size and ABI validation once array lengths converge.
+pub(super) fn validate_signatures(
+    items: &ItemTree,
+    sigs: &mut Signatures,
+    from: ItemCounts,
+    checked_impls: u32,
+    lens: Option<&ArrayLens<'_>>,
+    diagnostics: &mut Vec<Diagnostic>,
+    reported: &mut Vec<Diagnostic>,
+) {
+    check_struct_layouts(items, sigs, from, reported);
+    for (id, i, message) in unused_params(items, sigs, from) {
         let s = &items.structs[id];
         error(
-            &mut diagnostics,
+            diagnostics,
             s.loc.file,
             s.generics.params[i].range,
             &message,
         );
     }
     for (id, alias) in items.type_aliases.iter().skip(from.type_aliases as usize) {
-        check_alias(items, id, alias, lens, &sigs, &mut reported);
+        check_alias(items, id, alias, lens, sigs, reported);
     }
-    regions::resolve_regions(items, &mut sigs, from, &mut reported);
-    traits::check_well_formed(items, &sigs, from, &mut reported);
-    duplicate_assoc_items(items, &sigs, &mut reported, from.impls as usize);
-    let deferred = traits::check_impls(items, &sigs, &mut reported, checked_impls);
+    regions::resolve_regions(items, sigs, from, reported);
+    traits::check_well_formed(items, sigs, from, reported);
+    duplicate_assoc_items(items, sigs, reported, from.impls as usize);
+    let deferred = traits::check_impls(items, sigs, reported, checked_impls);
     sigs.pending_impl_return_auto_traits.extend(deferred);
     sigs.pending_auto_trait_proofs |= !sigs.pending_impl_return_auto_traits.is_empty();
     // Union fields are checked after all signatures and impl predicates exist:
     // a concrete generic struct's Copy impl may depend on its arguments.
-    check_unions(items, &sigs, from, &mut reported);
-    sigs.cyclic |= traits::check_supertrait_cycles(items, &sigs, &mut reported, from);
-    traits::check_trivial_bounds(items, &sigs, &mut reported, from);
-    check_impl_params(items, &sigs, from, &mut diagnostics);
-    check_sizes(items, &mut sigs, from, &mut diagnostics);
-    check_c_abi(items, &sigs, from, &mut diagnostics);
-    diagnostics.extend(reported);
-    regions::check_trait_admission(items, &sigs, from, &mut diagnostics);
-    crate::sized_dispatch::validate(items, &mut sigs, &mut diagnostics);
-    (sigs, diagnostics)
+    check_unions(items, sigs, from, reported);
+    sigs.cyclic |= traits::check_supertrait_cycles(items, sigs, reported, from);
+    traits::check_trivial_bounds(items, sigs, reported, from);
+    check_impl_params(items, sigs, from, diagnostics);
+    check_sizes(items, sigs, from, diagnostics);
+    check_c_abi(items, sigs, from, diagnostics);
+    diagnostics.append(reported);
+    regions::check_trait_admission(items, sigs, from, diagnostics);
+    crate::sized_dispatch::validate(items, sigs, diagnostics);
 }
 
 fn error(diagnostics: &mut Vec<Diagnostic>, file: FileId, range: TextRange, message: &str) {
@@ -597,7 +651,6 @@ fn struct_fields(
         }
         starts.push(fields.len() as u32);
         sigs.structs.insert(id, Ty::list(&fields));
-        sigs.projecting_structs = Default::default();
         if s.is_enum() {
             sigs.variant_starts.insert(id, starts.into());
             sigs.discriminants.insert(id, discriminant_ty(items, id));
@@ -609,6 +662,7 @@ fn struct_fields(
             sigs.struct_projections.insert(id, own.projections.into());
         }
     }
+    sigs.projecting_structs = Default::default();
 }
 
 /// The traits, bounds and associated types of `impl` blocks.
@@ -1239,7 +1293,13 @@ fn check_impl_params(
             let mut progress = false;
             for p in sigs.impl_projections.get(id).into_iter().flatten() {
                 let inputs = (0..count as u32)
-                    .filter(|&i| p.alias.args.iter().any(|&a| constrains_param(a, i)))
+                    .filter(|&i| {
+                        p.alias
+                            .args
+                            .iter()
+                            .chain(p.alias.family_args)
+                            .any(|&a| constrains_param(a, i))
+                    })
                     .all(|i| constrained[i as usize]);
                 if !inputs {
                     continue;
@@ -1281,7 +1341,7 @@ fn check_sizes(
 ) {
     for (id, s) in items.structs.iter().skip(from.structs as usize) {
         let ty = Ty::adt(id, s.name, &params_of(&s.generics, 0));
-        if contains(sigs, ty, id, &mut Vec::new()) {
+        if contains(sigs, ty, id) {
             sigs.infinite = true;
             error(
                 diagnostics,

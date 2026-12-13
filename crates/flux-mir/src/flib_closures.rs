@@ -1,7 +1,7 @@
 //! Independently decoded closure MIR groups for large crate archives.
 
 use super::storage::{DeferredBytes, DeferredSpan};
-use super::{ClosureRow, DeferredFunctionSource, validate_closure_body};
+use super::{ClosureRow, DeferredFunctionSource, encode_stripped_body, validate_closure_body};
 use crate::imported::ValidationContext;
 use crate::mono::{ValueReference, visit_value_references};
 use crate::{Body, FileMir};
@@ -77,7 +77,7 @@ pub(super) fn encode(
                 if !indexed {
                     key.encode(record)?;
                 }
-                body.encode(record)?;
+                encode_stripped_body(body, record)?;
             }
             Ok(())
         };

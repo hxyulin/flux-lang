@@ -90,11 +90,13 @@ impl Evaluator<'_> {
         if offset != 0 || bytes != storage.size {
             self.charge_view(count, range)?;
         }
+        let version = self.bump_frame_epoch();
         let allocation = self
             .frame_memory
             .get_mut(&origin.token)
             .expect("validated allocation");
         Self::fill_bytes(&mut allocation.value, offset, bytes, byte);
+        allocation.version = version;
         Ok(())
     }
 
@@ -196,6 +198,7 @@ impl Evaluator<'_> {
             *ty,
             range,
         );
+        allocation.version = self.bump_frame_epoch();
         self.frame_memory.insert(origin.token, allocation);
         result
     }

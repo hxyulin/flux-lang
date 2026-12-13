@@ -70,10 +70,15 @@ pub fn as_dyn(object: Ty) -> Option<DynTy> {
 /// it and its supertraits that `object` gives.
 pub fn super_object(items: &ItemTree, sigs: &Signatures, object: Ty, d: DynTy, p: Predicate) -> Ty {
     let given = flux_solve::traits::dyn_projections(items, sigs, object, d);
+    let mut owners = Vec::new();
     let mut names = Vec::new();
     let mut tys = Vec::new();
-    for (_, name) in flux_solve::objects::dyn_assoc(items, p.trait_ref.trait_) {
-        if let Some(q) = given.iter().find(|q| q.alias.name == name) {
+    for (owner, name) in flux_solve::objects::dyn_assoc(items, p.trait_ref.trait_) {
+        if let Some(q) = given
+            .iter()
+            .find(|q| q.alias.trait_ == owner && q.alias.name == name)
+        {
+            owners.push(owner);
             names.push(name);
             tys.push(q.ty);
         }
@@ -90,6 +95,7 @@ pub fn super_object(items: &ItemTree, sigs: &Signatures, object: Ty, d: DynTy, p
         trait_: p.trait_ref.trait_,
         name: p.trait_ref.name,
         args: p.trait_ref.args,
+        assoc_traits: flux_ty::trait_id_list(&owners),
         assoc_names: flux_ty::symbol_list(&names),
         assoc_tys: Ty::list(&tys),
     }))
@@ -116,7 +122,7 @@ pub fn entries(items: &ItemTree, sigs: &Signatures, object: Ty, concrete: Ty) ->
                         args: Ty::list(&[p.trait_ref.args[0], concrete]),
                     });
                 }
-                if !flux_solve::objects::is_dispatchable(items, f)
+                if !flux_solve::objects::is_dispatchable_for(items, sigs, f, concrete)
                     || flux_solve::traits::self_by_value(items, f)
                 {
                     return Entry::Null;

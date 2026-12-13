@@ -1,0 +1,164 @@
+//! Select a lowering strategy once the linker has ruled out complete reuse.
+use super::*;
+
+pub(super) struct NativeCodegenContext<'a> {
+    pub mode: &'a CompileMode,
+    pub output: &'a Path,
+    pub hir: &'a flux_hir::Hir,
+    pub typed: &'a flux_ty::TypedFile,
+    pub mir: &'a flux_mir::FileMir,
+    pub own: flux_hir::CrateId,
+    pub own_indices: &'a flux_hir::flib::CrateIndices,
+    pub objects: &'a [(PathBuf, semantic::ObjectBytes)],
+    pub dependencies: &'a [semantic::Dependency],
+    pub configuration: &'a [u8],
+    pub identities: &'a [(flux_hir::CrateId, [u8; 32])],
+    pub partitioned_program: bool,
+}
+
+pub(super) struct NativeCodegenOutput {
+    pub lowered: Result<flux_codegen::LoweredCrate, Vec<flux_hir::Diagnostic>>,
+    pub symbols: Option<[u8; 32]>,
+}
+
+/// Keep backend diagnostics separate from driver errors so the caller
+/// can retry unavailable archived MIR with a fresh source compilation.
+pub(super) fn lower_native(
+    context: NativeCodegenContext<'_>,
+    compilation: Option<flux_codegen::Compilation<'_>>,
+    library_reachability: Option<&flux_codegen::LibraryReachability<'_>>,
+    library_edit: Option<flux_codegen::LibraryEdit>,
+    timings: &mut crate::build::Timings,
+) -> Result<NativeCodegenOutput, String> {
+    let NativeCodegenContext {
+        mode,
+        output,
+        hir,
+        typed,
+        mir,
+        own,
+        own_indices,
+        objects,
+        dependencies,
+        configuration,
+        identities,
+        partitioned_program,
+    } = context;
+    let CompileMode {
+        link_dependency_objects,
+        units,
+        options,
+        ..
+    } = *mode;
+    let mut imported_symbols = None;
+    let lowered = if units.get() == 1
+        && link_dependency_objects
+        && !objects.is_empty()
+        && native_cutoff_enabled()
+    {
+        let mut defined = std::collections::HashSet::new();
+        let symbols = timings.time("native dependency symbols", || {
+            dependency_symbols(objects, Some(&mut defined))
+        })?;
+        imported_symbols = Some(symbols);
+        let compilation = compilation.expect("separate executable has native requirements");
+        let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
+            flux_codegen::lower_native_object(
+                hir,
+                typed,
+                mir,
+                compilation,
+                flux_codegen::NativeDefinitions {
+                    dependencies: &defined,
+                    specializations: None,
+                    specialization_roots: None,
+                },
+                options.object_options().optimization,
+                parts,
+            )
+        };
+        if options.timings {
+            timings.time_lowering(|parts| lower(Some(parts)))
+        } else {
+            lower(None)
+        }
+    } else if let Some(compilation) = compilation
+        && units.get() > 1
+    {
+        if options.timings {
+            timings.time_lowering(|parts| {
+                flux_codegen::lower_partitioned_crate(hir, typed, mir, compilation, Some(parts))
+            })
+        } else {
+            flux_codegen::lower_partitioned_crate(hir, typed, mir, compilation, None)
+        }
+    } else {
+        let optimization = options.object_options().optimization;
+        let reuse = if partitioned_program && crate::session::daemon_serving() {
+            Some(program_reuse(
+                &hir.items,
+                output,
+                own,
+                own_indices,
+                dependencies,
+                configuration,
+                identities,
+            )?)
+        } else {
+            None
+        };
+        let body = |function| {
+            reuse
+                .as_ref()
+                .and_then(|(_, _, bodies): &ProgramBodies| bodies(function))
+        };
+        let reuse = reuse
+            .as_ref()
+            .map(|&(program, environment, _)| flux_codegen::ProgramReuse {
+                program,
+                environment,
+                body: &body,
+            });
+        let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
+            if partitioned_program {
+                flux_codegen::lower_program(
+                    hir,
+                    typed,
+                    mir,
+                    identities,
+                    optimization,
+                    parts,
+                    reuse.as_ref(),
+                )
+            } else if let Some(inputs) = library_reachability {
+                flux_codegen::lower_with_library_roots(
+                    hir,
+                    typed,
+                    mir,
+                    compilation.expect("a separate library has a compilation"),
+                    inputs,
+                    library_edit,
+                    parts,
+                )
+            } else {
+                flux_codegen::lower_with_optimization(
+                    hir,
+                    typed,
+                    mir,
+                    compilation,
+                    optimization,
+                    parts,
+                )
+            }
+        };
+        if options.timings {
+            timings.time_lowering(|parts| lower(Some(parts)))
+        } else {
+            timings.time("mono + keel lowering", || lower(None))
+        }
+    };
+    Ok(NativeCodegenOutput {
+        lowered,
+        symbols: imported_symbols,
+    })
+}

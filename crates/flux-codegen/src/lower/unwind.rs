@@ -86,18 +86,22 @@ pub(super) fn entry_call(
 }
 
 impl Ctx<'_> {
-    fn indirect_thunk(&mut self, original: &Signature) -> (String, Signature) {
+    fn indirect_thunk(&mut self, original: &Signature, extra_args: &[Type]) -> (String, Signature) {
         let mut signature = original.clone();
+        signature.variadic = false;
+        for &ty in extra_args {
+            signature.params.push(AbiParam::new(ty));
+        }
         // Preserve the position and purpose of an existing sret parameter.
         signature.params.push(AbiParam::new(Type::Ptr));
-        if let Some(name) = self.indirect_thunks.get(original) {
+        let key = (original.clone(), extra_args.to_vec());
+        if let Some(name) = self.indirect_thunks.get(&key) {
             return (name.clone(), signature);
         }
-        assert!(
-            !original.variadic,
-            "variadic indirect invoke needs a concrete call signature"
+        let name = content_symbol(
+            "unwind_indirect",
+            format!("{original:?}:{extra_args:?}").as_bytes(),
         );
-        let name = content_symbol("unwind_indirect", format!("{original:?}").as_bytes());
         let mut function = Function::new(&name, signature.clone());
         function.local = true;
         // Inlining an indirect call into an invoke would need indirect-invoke
@@ -106,11 +110,14 @@ impl Ctx<'_> {
         let mut b = FunctionBuilder::new(&mut function);
         let entry = b.create_block();
         b.switch_to_block(entry);
-        let args: Vec<_> = original
+        let mut args: Vec<_> = original
             .params
             .iter()
             .map(|p| b.append_block_param(entry, p.ty))
             .collect();
+        for &ty in extra_args {
+            args.push(b.append_block_param(entry, ty));
+        }
         let pointer = b.append_block_param(entry, Type::Ptr);
         let sig = b.import_signature(original.clone());
         let call = b.ins().call_indirect(sig, pointer, &args);
@@ -119,7 +126,7 @@ impl Ctx<'_> {
         b.seal_all_blocks();
         b.finalize();
         self.generated_functions.push(function);
-        self.indirect_thunks.insert(original.clone(), name.clone());
+        self.indirect_thunks.insert(key, name.clone());
         (name, signature)
     }
 }
@@ -144,7 +151,9 @@ impl Lower<'_, '_, '_> {
             self.write(dest, &[null]);
         } else {
             self.b.function_mut().personality = Some(PERSONALITY.into());
-            let (name, signature) = self.ctx.indirect_thunk(&Signature::new(&[Type::Ptr], &[]));
+            let (name, signature) = self
+                .ctx
+                .indirect_thunk(&Signature::new(&[Type::Ptr], &[]), &[]);
             let callee = self.b.import_function(&name, signature);
             let normal = self.b.create_block();
             let handler = self.b.create_block();
@@ -218,7 +227,15 @@ impl Lower<'_, '_, '_> {
             }
             Call::Indirect { sig, pointer } => {
                 let original = self.b.function().signature(sig).clone();
-                let (name, signature) = self.ctx.indirect_thunk(&original);
+                let extra_args: Vec<Type> = if original.variadic {
+                    values[original.params.len()..]
+                        .iter()
+                        .map(|&v| self.b.function().value_type(v))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let (name, signature) = self.ctx.indirect_thunk(&original, &extra_args);
                 arguments.push(pointer);
                 self.b.import_function(&name, signature)
             }

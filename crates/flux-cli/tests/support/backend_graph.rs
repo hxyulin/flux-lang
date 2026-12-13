@@ -388,7 +388,10 @@ fn audit(root: &Path, suite: Suite) {
                 originals.push((file.clone(), std::fs::read(file).unwrap()));
             }
         }
-        collect(&repo.join("crates/flux-cli/src/proc_macro"), &mut originals);
+        collect(
+            &repo.join("crates/flux-proc-macro-host/src"),
+            &mut originals,
+        );
         save(root, "host-macros.json", &host_macros);
         let version = run(
             Command::new("rustc").arg("-vV"),

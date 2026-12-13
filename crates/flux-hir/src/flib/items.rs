@@ -15,7 +15,11 @@ use crate::item_tree::{
 // The index is derived from the original import sequence, never serialized.
 impl Encode for Uses {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
-        self[..].encode(e)
+        self.len().encode(e)?;
+        for import in self.iter() {
+            import.encode(e)?;
+        }
+        Ok(())
     }
 }
 

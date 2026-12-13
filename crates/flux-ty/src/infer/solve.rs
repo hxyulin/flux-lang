@@ -664,7 +664,7 @@ impl Ctx<'_> {
             // Known, without an `impl` block or a bound that says what
             // it is: an associated type of a generic parameter, rigid.
             let found = self
-                .try_normalize(alias)
+                .try_normalize(alias, p.range)
                 .or_else(|| {
                     self.keeps_family_projection(alias)
                         .then_some(Ty::alias(alias))
@@ -734,6 +734,16 @@ impl Ctx<'_> {
             ))
     }
 
+    /// Normalizes a signature type at body entry without re-registering impl
+    /// predicates already checked by `traits::check_well_formed`.
+    pub(super) fn normalize_signature(&mut self, ty: Ty, origin: TextRange) -> Ty {
+        let prev = self.register_normalize_predicates;
+        self.register_normalize_predicates = false;
+        let out = self.normalize(ty, origin);
+        self.register_normalize_predicates = prev;
+        out
+    }
+
     /// `ty` with each associated type in it replaced by what it is, where
     /// that is known: from the bounds in scope or the `impl` block for its
     /// types. One whose `Self` is not known yet becomes a variable;
@@ -766,7 +776,7 @@ impl Ctx<'_> {
                     }
                     return Ty::ERROR;
                 }
-                if let Some(ty) = self.try_normalize(alias) {
+                if let Some(ty) = self.try_normalize(alias, origin) {
                     self.normalizing.push(alias);
                     let normalized = self.normalize(ty, origin);
                     self.normalizing.pop();
@@ -820,9 +830,15 @@ impl Ctx<'_> {
                 let list = crate::ty::map_list(list, |t| self.normalize(t, origin));
                 Ty::new(TyKind::Closure(id, list))
             }
+            TyKind::Opaque(opaque) => {
+                let args = crate::ty::map_list(opaque.args, |t| self.normalize(t, origin));
+                Ty::opaque(crate::OpaqueTy { args, ..opaque })
+            }
             TyKind::Ref(m, t) => Ty::new(TyKind::Ref(m, self.normalize(t, origin))),
             TyKind::RawPtr(m, t) => Ty::raw_ptr(m, self.normalize(t, origin)),
-            TyKind::Array(t, len) => Ty::array_of(self.normalize(t, origin), len),
+            TyKind::Array(t, len) => {
+                Ty::array_of(self.normalize(t, origin), self.normalize(len, origin))
+            }
             TyKind::Slice(t) => Ty::slice(self.normalize(t, origin)),
             TyKind::FnDef(_) | TyKind::FnPtr(_) => ty.map_fn(|t| self.normalize(t, origin)),
             TyKind::Dynamic(d) => Ty::new(TyKind::Dynamic(d.map(|t| self.normalize(t, origin)))),
@@ -840,7 +856,7 @@ impl Ctx<'_> {
     }
 
     /// What `alias` is, if a bound in scope or one `impl` block says.
-    fn try_normalize(&mut self, alias: AliasTy) -> Option<Ty> {
+    fn try_normalize(&mut self, alias: AliasTy, origin: TextRange) -> Option<Ty> {
         // A `Self` not known yet is ambiguous: a bound in scope must not
         // decide what it is.
         if let TyKind::Infer(var) = self.shallow(alias.args[0]).kind()
@@ -1031,7 +1047,13 @@ impl Ctx<'_> {
                 .into_iter()
                 .any(|p| self.probe(|cx| cx.unify_predicates(p, pred)))
             && (matches!(self_ty.kind(), TyKind::Opaque(_))
-                || flux_solve::traits::select_definite_impl(self.items, self.sigs, pred).is_none())
+                || flux_solve::traits::select_definite_impl_in(
+                    self.items,
+                    self.sigs,
+                    pred,
+                    &self.unsized_params,
+                )
+                .is_none())
         {
             return None;
         }
@@ -1049,6 +1071,26 @@ impl Ctx<'_> {
         };
         let args = self.unify_impl(*imp, pred)?;
         self.register_impl_projections(*imp, &args);
+        if self.undo_floor.is_none()
+            && self.register_normalize_predicates
+            && let Some(nested) = self.sigs.impl_predicates.get(*imp)
+        {
+            let key = (
+                *imp,
+                Predicate {
+                    self_ty: self.shallow(pred.self_ty),
+                    trait_ref: TraitRef {
+                        args: crate::ty::map_list(pred.trait_ref.args, |t| self.shallow(t)),
+                        ..pred.trait_ref
+                    },
+                },
+            );
+            if self.registered_impl_predicates.insert(key) {
+                for p in nested.iter() {
+                    self.register(p.subst(&args), origin, ObligationKind::Bound);
+                }
+            }
+        }
         flux_solve::traits::instantiate_impl_type(self.sigs, *imp, alias, &args)
     }
 
@@ -1401,6 +1443,9 @@ impl Ctx<'_> {
         name: Option<Symbol>,
         normalize_rhs: bool,
     ) -> bool {
+        if self.caller_projections.is_empty() {
+            return true;
+        }
         let projections = self.caller_projections.clone();
         // Compare only the key components, using caller equalities. Do not
         // normalize the constrained projection itself or import declaration
@@ -1410,7 +1455,7 @@ impl Ctx<'_> {
             self.caller_proof_key(&projections, ty)
         });
         let mut seen: Vec<(crate::Projection, bool)> = Vec::new();
-        for &p in &projections {
+        for &p in &*projections {
             if name.is_some_and(|name| name != p.alias.name)
                 || p.alias.trait_ != pred.trait_ref.trait_
                 || self.caller_proof_key(&projections, p.alias.args[0]) != self_ty
@@ -1533,7 +1578,7 @@ impl Ctx<'_> {
             let key = alias.map_args(|ty| self.caller_proof_key(&caller, ty));
             let mut found = false;
             for projections in [&caller, &env] {
-                for p in projections {
+                for p in projections.iter() {
                     if p.alias.trait_ == key.trait_
                         && p.alias.name == key.name
                         && p.alias.map_args(|ty| self.caller_proof_key(&caller, ty)) == key
@@ -1601,11 +1646,20 @@ impl Ctx<'_> {
     /// Whether one bound or impl is for `pred`, unifying with it and with
     /// those its own bounds select; call it in a probe.
     pub(super) fn selects(&mut self, pred: Predicate) -> bool {
-        let Selection::Met(nested) = self.select_predicate(pred, None) else {
+        let Selection::Met(mut pending) = self.select_predicate(pred, None) else {
             return false;
         };
-        for bound in nested {
-            self.select_predicate(bound, None);
+        let mut steps = 0;
+        while let Some(bound) = pending.pop() {
+            if steps >= 64 {
+                break;
+            }
+            steps += 1;
+            match self.select_predicate(bound, None) {
+                Selection::Met(more) => pending.extend(more),
+                Selection::Ambiguous => {}
+                Selection::Unmet => return false,
+            }
         }
         true
     }
@@ -1636,6 +1690,13 @@ impl Ctx<'_> {
         // `?Sized` parameters, unless a bound says they are.
         let lang = self.items.traits[t].lang;
         if lang == Some(flux_intern::sym::sized) {
+            let tail = self.structural_tail(self_ty);
+            if let TyKind::Infer(var) = tail.kind()
+                && !self.unknown(var).0
+                && !self.float_var(var)
+            {
+                return Selection::Ambiguous;
+            }
             return if self.is_unsized(self_ty) {
                 Selection::Unmet
             } else {
@@ -1760,6 +1821,19 @@ impl Ctx<'_> {
             &[imp] => {
                 let args = self.unify_impl(imp, pred).expect("probed");
                 self.register_impl_projections(imp, &args);
+                if self.undo_floor.is_none() {
+                    let key = (
+                        imp,
+                        Predicate {
+                            self_ty,
+                            trait_ref: TraitRef {
+                                args: crate::ty::map_list(pred.trait_ref.args, |t| self.shallow(t)),
+                                ..pred.trait_ref
+                            },
+                        },
+                    );
+                    self.registered_impl_predicates.insert(key);
+                }
                 let nested = self.sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
                 Selection::Met(nested.iter().map(|p| p.subst(&args)).collect())
             }
@@ -2231,7 +2305,15 @@ impl Ctx<'_> {
     /// Whether `ty: t` (with `args`, if given) may hold, unifying as it
     /// goes; call it in a probe.
     pub(super) fn may_hold(&mut self, ty: Ty, t: TraitId, args: Option<&[Ty]>, depth: u32) -> bool {
-        self.may_hold_cached(ty, t, args, depth, &mut FxHashSet::default())
+        self.may_hold_cached(
+            ty,
+            t,
+            args,
+            depth,
+            &mut FxHashSet::default(),
+            &mut Vec::new(),
+            &mut false,
+        )
     }
 
     /// A closed goal can still depend on unification with an open bound.
@@ -2252,6 +2334,7 @@ impl Ctx<'_> {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn may_hold_cached(
         &mut self,
         ty: Ty,
@@ -2259,6 +2342,8 @@ impl Ctx<'_> {
         args: Option<&[Ty]>,
         depth: u32,
         proven: &mut FxHashSet<ProbeGoal>,
+        auto_active: &mut Vec<(Ty, TraitId)>,
+        hit_auto_cycle: &mut bool,
     ) -> bool {
         // Inspect only roots before eligibility: `known` recursively walks
         // shared unresolved DAGs even though their flags already rule them out.
@@ -2271,16 +2356,21 @@ impl Ctx<'_> {
         if stable && proven.contains(&key) {
             return true;
         }
-        let holds = self.may_hold_uncached(ty, t, args, depth, proven);
-        // No failures, unresolved inputs, or answers from another probe are
-        // reused. Include the budget so the depth cutoff cannot prove a
-        // shallower goal. A cached closed goal has no unification to replay.
-        if holds && stable {
+        let mut child_cycle = false;
+        let holds =
+            self.may_hold_uncached(ty, t, args, depth, proven, auto_active, &mut child_cycle);
+        if child_cycle {
+            *hit_auto_cycle = true;
+        } else if holds && stable {
+            // No failures, unresolved inputs, cycle assumptions, or answers
+            // from another probe are reused. Include the budget so the depth
+            // cutoff cannot prove a shallower goal.
             proven.insert(key);
         }
         holds
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn may_hold_uncached(
         &mut self,
         ty: Ty,
@@ -2288,6 +2378,8 @@ impl Ctx<'_> {
         args: Option<&[Ty]>,
         depth: u32,
         proven: &mut FxHashSet<ProbeGoal>,
+        auto_active: &mut Vec<(Ty, TraitId)>,
+        hit_auto_cycle: &mut bool,
     ) -> bool {
         #[cfg(test)]
         tests::step();
@@ -2352,24 +2444,20 @@ impl Ctx<'_> {
             }
         }
         let alias_bounds = self.alias_bounds(ty);
-        let known = self.known(ty);
         let candidates: Vec<Predicate> = self
             .param_env
             .iter()
             .chain(&alias_bounds)
-            .filter(|p| {
-                p.trait_ref.trait_ == t
-                    && (p.self_ty == ty || self.caller_receiver(p.self_ty, known) == known)
-            })
+            .filter(|p| p.trait_ref.trait_ == t)
             .copied()
             .collect();
-        // A bound whose arguments unify with those wanted (`C: Index<usize>`
-        // for `c[0]`, whose index is an integer variable).
+        // A bound whose receiver and arguments unify with those wanted
+        // (`Vec<T>: Tr` for `Vec<?0>`, or `C: Index<usize>` for `c[0]`).
         let in_env = candidates.iter().any(|p| {
-            args.is_none_or(|a| {
-                a.len() == p.trait_ref.args.len()
-                    && self.probe(|cx| {
-                        cx.unify_caller_predicate(
+            self.probe(|cx| match args {
+                Some(a) => {
+                    a.len() == p.trait_ref.args.len()
+                        && cx.unify_caller_predicate(
                             *p,
                             Predicate {
                                 self_ty: ty,
@@ -2379,7 +2467,12 @@ impl Ctx<'_> {
                                 },
                             },
                         )
-                    })
+                }
+                None => {
+                    let known = cx.known(ty);
+                    let receiver = cx.caller_receiver(p.self_ty, known);
+                    cx.unify(receiver, ty)
+                }
             })
         });
         if in_env {
@@ -2395,17 +2488,29 @@ impl Ctx<'_> {
             },
         };
         if let Some(nested) = flux_solve::traits::auto_trait_requirements(items, sigs, goal) {
-            return !check_bounds
-                || nested.into_iter().all(|p| {
-                    let p = self.normalize_predicate(p, TextRange::default());
-                    self.may_hold_cached(
-                        p.self_ty,
-                        p.trait_ref.trait_,
-                        Some(p.trait_ref.args),
-                        depth + 1,
-                        proven,
-                    )
-                });
+            if !check_bounds {
+                return true;
+            }
+            let auto_key = (self.known(ty), t);
+            if auto_active.contains(&auto_key) {
+                *hit_auto_cycle = true;
+                return true;
+            }
+            auto_active.push(auto_key);
+            let holds = nested.into_iter().all(|p| {
+                let p = self.normalize_predicate(p, TextRange::default());
+                self.may_hold_cached(
+                    p.self_ty,
+                    p.trait_ref.trait_,
+                    Some(p.trait_ref.args),
+                    depth + 1,
+                    proven,
+                    auto_active,
+                    hit_auto_cycle,
+                )
+            });
+            auto_active.pop();
+            return holds;
         }
         self.candidate_impls(t, ty).any(|imp| {
             self.probe(|cx| {
@@ -2429,6 +2534,8 @@ impl Ctx<'_> {
                             Some(&args),
                             depth + 1,
                             proven,
+                            auto_active,
+                            hit_auto_cycle,
                         )
                     })
                     && cx.impl_projection_bounds_possible(imp, &vars)
@@ -3384,7 +3491,8 @@ pub(super) mod tests {
         };
         let mut cx = Ctx::new(&hir.items, &sigs, owner, body, source_map);
         let range = TextRange::default();
-        let mut dag = cx.new_var(false, range);
+        let leaf = cx.new_var(false, range);
+        let mut dag = leaf;
         for _ in 0..40 {
             dag = Ty::tuple(&[dag, dag]);
         }
@@ -3407,7 +3515,19 @@ pub(super) mod tests {
             work, 0,
             "Sized cache preparation must not deep-resolve the DAG"
         );
-        assert!(cx.obligations.is_empty());
+        // While the structural tail is an unresolved inference variable,
+        // `Sized` must wait rather than discharging prematurely.
+        assert!(cx.has_pending_obligations());
+        assert!(cx.diagnostics.is_empty());
+        assert!(cx.unify(leaf, Ty::int(crate::IntTy::I32)));
+        RESOLUTION_WORK.with(|work| work.set(Some(0)));
+        cx.select_obligations();
+        let work = RESOLUTION_WORK.with(|work| work.replace(None).unwrap());
+        assert_eq!(
+            work, 0,
+            "Sized resolution after binding the tail must not deep-resolve the DAG"
+        );
+        assert!(!cx.has_pending_obligations());
         assert!(cx.diagnostics.is_empty());
     }
 
@@ -3643,5 +3763,42 @@ pub(super) mod tests {
         assert_eq!(cx.shallow(b), root);
         assert!(cx.unify(c, Ty::int(IntTy::I32)));
         assert_eq!(cx.shallow(a), root);
+    }
+
+    #[test]
+    fn opaque_occurs_check_inside_probe_fails_without_binding_error() {
+        use super::Ctx;
+        use crate::ty::Ty;
+        use flux_syntax::TextRange;
+
+        let (_, _, hir) = flux_hir::lower_text("main.rs", "fn main() {}");
+        let (sigs, diagnostics) = crate::signatures(&hir.items);
+        assert!(diagnostics.is_empty());
+        let (function, (body, source_map)) = hir.bodies.iter().next().unwrap();
+        let owner = super::super::Owner {
+            function: Some(function),
+            closure_owner: crate::ClosureOwner::Function(function),
+            module: hir.items.functions[function].loc.module,
+            self_ty: None,
+            generics: Vec::new(),
+            consts: Vec::new(),
+            is_unsafe: false,
+            const_context: None,
+            ret: Ty::UNIT,
+            param_env: Vec::new(),
+            unsized_params: Vec::new(),
+            env_projections: Vec::new(),
+            caller_projections: Vec::new(),
+            self_trait: None,
+        };
+        let mut cx = Ctx::new(&hir.items, &sigs, owner, body, source_map);
+        let range = TextRange::default();
+        let opaque_var = cx.new_var(false, range);
+        cx.own_opaques.push(opaque_var);
+
+        let cyclic = Ty::tuple(&[opaque_var]);
+        assert!(!cx.probe(|cx| cx.unify(opaque_var, cyclic)));
+        assert!(cx.diagnostics.is_empty());
+        assert_eq!(cx.shallow(opaque_var), opaque_var);
     }
 }

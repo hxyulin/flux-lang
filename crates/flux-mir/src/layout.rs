@@ -345,6 +345,16 @@ impl<'a> Layouts<'a> {
                     layout.align,
                 ))
             }
+            TyKind::Tuple(elems) if self.sigs.is_unsized(ty) => {
+                let last = elems.len().checked_sub(1)?;
+                let (prefix, stride, _) = self.length_layout(elems[last])?;
+                let layout = self.of(ty);
+                Some((
+                    layout.field_offset(0, last as u32) + prefix,
+                    stride,
+                    layout.align,
+                ))
+            }
             _ => None,
         }
     }
@@ -363,13 +373,19 @@ impl<'a> Layouts<'a> {
                 return None;
             }
             seen.push(ty);
-            let TyKind::Adt(adt, _) = ty.kind() else {
-                return None;
+            let (fields, pack) = match ty.kind() {
+                TyKind::Adt(adt, _) => {
+                    if self.sigs.is_enum(adt.strukt) || self.sigs.unions.contains(&adt.strukt) {
+                        return None;
+                    }
+                    (
+                        flux_solve::fields(self.sigs, ty)?,
+                        self.items.structs[adt.strukt].repr_pack.map(u64::from),
+                    )
+                }
+                TyKind::Tuple(elems) => (elems, None),
+                _ => return None,
             };
-            if self.sigs.is_enum(adt.strukt) || self.sigs.unions.contains(&adt.strukt) {
-                return None;
-            }
-            let fields = flux_solve::fields(self.sigs, ty)?;
             let last = fields.len().checked_sub(1)?;
             if fields[..last]
                 .iter()
@@ -378,12 +394,11 @@ impl<'a> Layouts<'a> {
                 return None;
             }
             let layout = self.of(ty);
-            let data = &self.items.structs[adt.strukt];
             layers.push(VTableLayer {
                 tail_field: u32::try_from(last).ok()?,
                 prefix_size: layout.field_offset(0, last as u32),
                 prefix_align: layout.align,
-                pack: data.repr_pack.map(u64::from),
+                pack,
             });
             ty = fields[last];
         }
@@ -482,12 +497,25 @@ impl<'a> Layouts<'a> {
                 },
                 ..Layout::zst(false)
             },
+            TyKind::Opaque(_) => {
+                let revealed = flux_solve::traits::reveal(self.sigs, ty);
+                if revealed != ty {
+                    self.compute(revealed)
+                } else {
+                    Layout {
+                        exact: false,
+                        ..Layout::zst(false)
+                    }
+                }
+            }
             TyKind::Param(_)
             | TyKind::Alias(_)
-            | TyKind::Opaque(_)
             | TyKind::Infer(_)
             | TyKind::Value(_)
-            | TyKind::Error => Layout::zst(false),
+            | TyKind::Error => Layout {
+                exact: false,
+                ..Layout::zst(false)
+            },
         }
     }
 
@@ -588,21 +616,8 @@ impl<'a> Layouts<'a> {
                         layout
                     })
                     .collect();
-                let mut order: Vec<_> = (0..layouts.len()).collect();
-                if !data.repr_c {
-                    let end = if kind == Kind::MaybeUnsized {
-                        order.len().saturating_sub(1)
-                    } else {
-                        order.len()
-                    };
-                    order[..end].sort_by_key(|&i| std::cmp::Reverse(layouts[i].align));
-                }
-                let refs: Vec<_> = order.iter().map(|&i| &layouts[i]).collect();
-                let mut u = univariant(&refs, false, kind, 1);
-                let offsets = u.offsets.clone();
-                for (sorted, &original) in order.iter().enumerate() {
-                    u.offsets[original] = offsets[sorted];
-                }
+                let refs: Vec<_> = layouts.iter().collect();
+                let u = univariant_packed(&refs, !data.repr_c, kind, 1, Some(u64::from(pack)));
                 Layout {
                     size: u.size,
                     align: u.align,
@@ -815,7 +830,7 @@ impl<'a> Layouts<'a> {
         }
         let mut align = repr_align;
         let mut size = 0;
-        let mut start_align = 256;
+        let mut start_align: Option<u64> = None;
         let mut variants: Vec<Univariant> = Vec::new();
         for v in 0..layouts.len() {
             let fields = refs_of(v);
@@ -830,7 +845,8 @@ impl<'a> Layouts<'a> {
             let mut by_offset: Vec<usize> = (0..fields.len()).collect();
             by_offset.sort_by_key(|&i| u.offsets[i]);
             if let Some(&i) = by_offset.iter().find(|&&i| !fields[i].is_1zst()) {
-                start_align = start_align.min(fields[i].align);
+                let field_align = fields[i].align;
+                start_align = Some(start_align.map_or(field_align, |a| a.min(field_align)));
             }
             size = size.max(u.size);
             align = align.max(u.align);
@@ -839,11 +855,13 @@ impl<'a> Layouts<'a> {
         size = align_to(size, align);
         let mut tag_bytes = if inhibit {
             min_bytes
-        } else {
+        } else if let Some(start_align) = start_align {
             match start_align {
                 1 | 2 | 4 | 8 | 16 => start_align as u8,
                 _ => min_bytes,
             }
+        } else {
+            min_bytes
         };
         if tag_bytes <= min_bytes {
             tag_bytes = min_bytes;
@@ -976,7 +994,17 @@ fn smallest_range_containing(values: &[u128], bytes: u8) -> Option<(u128, u128)>
 /// rustc's `univariant`: the layout biased to put the largest niche at
 /// the start, unless putting it at the end leaves more room before it.
 fn univariant(fields: &[&Layout], reorder: bool, kind: Kind, align: u64) -> Univariant {
-    let layout = univariant_biased(fields, reorder, kind, Bias::Start, align);
+    univariant_packed(fields, reorder, kind, align, None)
+}
+
+fn univariant_packed(
+    fields: &[&Layout],
+    reorder: bool,
+    kind: Kind,
+    align: u64,
+    pack: Option<u64>,
+) -> Univariant {
+    let layout = univariant_biased(fields, reorder, kind, Bias::Start, align, pack);
     if kind != Kind::MaybeUnsized
         && let Some(niche) = layout.niche
     {
@@ -984,7 +1012,7 @@ fn univariant(fields: &[&Layout], reorder: bool, kind: Kind, align: u64) -> Univ
         let len = u64::from(niche.bytes);
         let tail = layout.size - head - len;
         if fields.len() > 1 && head != 0 && tail > 0 {
-            let alt = univariant_biased(fields, reorder, kind, Bias::End, align);
+            let alt = univariant_biased(fields, reorder, kind, Bias::End, align, pack);
             if let Some(alt_niche) = alt.niche {
                 let alt_head = alt_niche.offset;
                 if alt_head > head && alt_head > tail {
@@ -1003,6 +1031,7 @@ fn univariant_biased(
     kind: Kind,
     bias: Bias,
     min_align: u64,
+    pack: Option<u64>,
 ) -> Univariant {
     if fields.iter().map(|f| u128::from(f.size)).sum::<u128>() >= u128::from(TOO_BIG) {
         return Univariant {
@@ -1030,7 +1059,10 @@ fn univariant_biased(
             .unwrap_or(0);
         let group = |f: &Layout| -> u64 {
             let niche_size = f.niche.map_or(0, |n| n.available());
-            let size_as_align = f.align.max(f.size).trailing_zeros();
+            let size_as_align = match pack {
+                Some(pack) => f.align.min(pack).trailing_zeros(),
+                None => f.align.max(f.size).trailing_zeros(),
+            };
             let key = if largest_niche_size > 0 {
                 match bias {
                     Bias::Start => max_field_align.trailing_zeros().min(size_as_align),

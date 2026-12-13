@@ -408,6 +408,8 @@ pub(crate) struct CallSite<'a> {
     pub krate: CrateId,
     pub module: ModuleId,
     pub scope: Option<MacroScopeId>,
+    /// Textual `macro_rules!` definitions local to the body being lowered.
+    pub local: &'a [(Symbol, crate::lower::LocalMacro)],
     /// The file the call is written in, not an expansion's.
     pub real_file: FileId,
     /// The call in `real_file` that led to this one, which `expand` finds.
@@ -481,6 +483,29 @@ pub(crate) fn resolve<'a, L>(
         .iter()
         .position(|c| c.is_core && c.name == sym::alloc)
         .map(|i| CrateId(i as u32));
+    let std_crate = items
+        .crates
+        .iter()
+        .position(|c| c.name == sym::std)
+        .map(|i| CrateId(i as u32));
+    let shadowed = |first: Symbol, expected: Option<CrateId>| {
+        if global {
+            return false;
+        }
+        if items.def_map.scopes.len() >= items.modules.len() {
+            if let Some(binding) = items.scope_binding(module, first, crate::def_map::Ns::Types) {
+                return expected.is_none_or(|c| {
+                    binding.def != crate::def_map::Def::Module(items.module_of(c))
+                });
+            }
+        } else if items
+            .module_children
+            .contains(&(items.named_module(module), first))
+        {
+            return true;
+        }
+        false
+    };
     if own.no_std
         && segments.first() == Some(&sym::std)
         && !own.externs.contains(&sym::std)
@@ -493,7 +518,7 @@ pub(crate) fn resolve<'a, L>(
         return Err(not_found());
     }
     if segments.len() > 1
-        && !(segments.first() == Some(&sym::core) && std_macro)
+        && !(segments.first() == Some(&sym::core) && std_macro && !shadowed(sym::core, core_crate))
         && let Some(id) = by_path()
     {
         return Ok(Resolved::Def(id));
@@ -542,23 +567,34 @@ pub(crate) fn resolve<'a, L>(
             }
             exported(krate).map(Resolved::Def).ok_or_else(not_found)
         }
-        (_, [first, _]) if *first == sym::core && std_macro => Err(Diagnostic::new(
-            range,
-            format!("could not find `{name}` in `core`"),
-        )),
-        (_, [first, _]) if *first == sym::core => core_crate
+        (_, [first, _]) if *first == sym::core && std_macro && !shadowed(sym::core, core_crate) => {
+            Err(Diagnostic::new(
+                range,
+                format!("could not find `{name}` in `core`"),
+            ))
+        }
+        (_, [first, _]) if *first == sym::core && !shadowed(sym::core, core_crate) => core_crate
             .and_then(exported)
             .map(Resolved::Def)
             .ok_or_else(not_found),
-        (_, [first, _]) if *first == sym::std && std_macro => core_crate
-            .and_then(exported)
-            .or_else(|| items.macro_prelude.get(&name).copied())
-            .map(Resolved::Def)
-            .ok_or_else(not_found),
-        (_, [first, _]) if *first == sym::alloc => alloc_crate
-            .and_then(exported)
-            .map(Resolved::Def)
-            .ok_or_else(not_found),
+        (_, [first, _]) if *first == sym::std && std_macro && !shadowed(sym::std, std_crate) => {
+            core_crate
+                .and_then(exported)
+                .or_else(|| items.macro_prelude.get(&name).copied())
+                .map(Resolved::Def)
+                .ok_or_else(not_found)
+        }
+        (_, [first, _])
+            if *first == sym::alloc
+                && !shadowed(sym::alloc, alloc_crate)
+                && (items.extern_crate(sym::alloc, module).is_some()
+                    || alloc_crate == Some(krate)) =>
+        {
+            alloc_crate
+                .and_then(exported)
+                .map(Resolved::Def)
+                .ok_or_else(not_found)
+        }
         _ => Err(not_found()),
     }
 }
@@ -1011,6 +1047,7 @@ fn expand_at_depth(
                         | Builtin::IncludeBytes
                         | Builtin::Env
                         | Builtin::OptionEnv
+                        | Builtin::CompileError
                 )
             {
                 let mode = if format_first {
@@ -1038,10 +1075,7 @@ fn expand_at_depth(
                     site.items.crates[site.krate.0 as usize]
                         .observe_source_position(site.real_file, offset as u32);
                 }
-                let before = &text[..offset];
-                let line = before.matches('\n').count() as u32 + 1;
-                let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-                let column = before[line_start..].chars().count() as u32 + 1;
+                let (line, column) = file.line_col(outermost_call.start());
                 (line, column, file.path.display().to_string())
             };
             let module_path = || {
@@ -1363,9 +1397,9 @@ fn eager_arguments(
         };
         if let Some(node) = node.filter(|node| node.kind() == SyntaxKind::MACRO_EXPR) {
             let path = node.children().find_map(ast::Path::cast)?;
-            let def = match resolve::<()>(site.items, path, &[], site.scope, site.module) {
+            let def = match resolve(site.items, path, site.local, site.scope, site.module) {
                 Ok(Resolved::Def(id)) => &site.items.macros[id],
-                Ok(Resolved::Local(_)) => unreachable!(),
+                Ok(Resolved::Local(local)) => &local.def,
                 Err(error) => {
                     diagnostics.push(error);
                     return None;

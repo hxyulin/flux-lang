@@ -1,9 +1,31 @@
 //! Rust and native C call signature classification and admission.
+use keel_ir::Target;
+
 use super::{
     AbiParam, ArgExt, CallConv, Diagnostic, FileMir, FnSig, FunctionAttrs, Hir, Instance, Layout,
     Layouts, Purpose, Signature, Signatures, TerminatorKind, Ty, TyKind, Type, TypedFile,
     bytes_layout, is_fat, is_memory, keel_type, leaf_count, leaves_of,
 };
+
+pub(super) fn default_target() -> Target {
+    Target::host().unwrap_or(Target::Aarch64AppleDarwin)
+}
+
+pub(super) fn is_aarch64(target: Target) -> bool {
+    matches!(target, Target::Aarch64AppleDarwin | Target::Aarch64LinuxGnu)
+}
+
+pub(super) fn is_x86_64(target: Target) -> bool {
+    matches!(target, Target::X86_64LinuxGnu)
+}
+
+pub(super) fn is_apple(target: Target) -> bool {
+    matches!(target, Target::Aarch64AppleDarwin)
+}
+
+pub(super) fn is_sysv_x86_64(target: Target) -> bool {
+    matches!(target, Target::X86_64LinuxGnu)
+}
 
 /// How a value of `ty` crosses a call: narrow integers are extended by
 /// their signedness, as Apple's arm64 ABI requires of C callers.
@@ -24,8 +46,9 @@ pub(super) fn signature(
     layouts: &Layouts,
     sig: &FnSig,
     variadic: bool,
+    target: Target,
 ) -> Signature {
-    Convention::RustReified.signature(sigs, layouts, sig, variadic)
+    Convention::RustReified.signature(sigs, layouts, sig, variadic, target)
 }
 
 /// A source convention, separate from Keel's final machine call convention.
@@ -50,15 +73,21 @@ impl Convention {
     }
 
     /// The same classification drives declaration, caller and callee lowering.
-    pub fn argument(self, sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Argument {
+    pub fn argument(
+        self,
+        sigs: &Signatures,
+        layouts: &Layouts,
+        ty: Ty,
+        target: Target,
+    ) -> Argument {
         if self.is_c()
             && let Some(scalar) = c_scalar(sigs, layouts, ty)
         {
             Argument::Scalar(scalar)
-        } else if self.is_c() && sysv_va_list(sigs, ty) {
+        } else if self.is_c() && sysv_va_list(sigs, ty, target) {
             Argument::Indirect
         } else if self.is_c() && c_aggregate(ty) {
-            let layout = c_value_layout(sigs, layouts, ty)
+            let layout = c_value_layout(sigs, layouts, ty, target)
                 .expect("C ABI preflight checked the parameter layout");
             if layout.size() == 0 {
                 Argument::Ignore
@@ -72,9 +101,9 @@ impl Convention {
         }
     }
 
-    pub fn result(self, sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Return {
+    pub fn result(self, sigs: &Signatures, layouts: &Layouts, ty: Ty, target: Target) -> Return {
         if self.is_c() {
-            c_return_kind(sigs, layouts, ty)
+            c_return_kind(sigs, layouts, ty, target)
         } else {
             return_kind(sigs, layouts, ty, self == Self::RustFast)
         }
@@ -86,9 +115,10 @@ impl Convention {
         layouts: &Layouts,
         sig: &FnSig,
         variadic: bool,
+        target: Target,
     ) -> Signature {
         let mut signature = Signature::new(&[], &[]);
-        match self.result(sigs, layouts, sig.ret) {
+        match self.result(sigs, layouts, sig.ret, target) {
             Return::Values(returns) => signature.returns = returns,
             Return::Sret(layout) | Return::Memory(layout) => signature.params.push(AbiParam {
                 purpose: Purpose::Sret(layout),
@@ -96,7 +126,7 @@ impl Convention {
             }),
         }
         for &ty in &sig.params {
-            match self.argument(sigs, layouts, ty) {
+            match self.argument(sigs, layouts, ty, target) {
                 Argument::Ignore => {}
                 Argument::Scalar(ty) => signature.params.push(abi_param(ty).unwrap()),
                 Argument::Direct => signature
@@ -172,8 +202,8 @@ fn c_layout(sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Option<Layout> {
 
 /// Use a natural byte carrier when the native ABI classifies the whole
 /// aggregate by size and alignment alone.
-fn c_value_layout(sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Option<Layout> {
-    if sysv_va_list(sigs, ty) {
+fn c_value_layout(sigs: &Signatures, layouts: &Layouts, ty: Ty, target: Target) -> Option<Layout> {
+    if sysv_va_list(sigs, ty, target) {
         let actual = layouts.of(ty);
         return Some(bytes_layout(actual.size, actual.align));
     }
@@ -184,7 +214,7 @@ fn c_value_layout(sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Option<Layout
         // any size. Vectors are excluded by C ABI admission, and four f64
         // members are the largest admitted homogeneous aggregate.
         let byte_class = actual.size > 64
-            || (cfg!(target_arch = "aarch64")
+            || (is_aarch64(target)
                 && (actual.size > 32 || c_has_non_float_member(sigs, layouts, ty)));
         (c_aggregate(ty)
             && !is_fat(sigs, ty)
@@ -197,10 +227,10 @@ fn c_value_layout(sigs: &Signatures, layouts: &Layouts, ty: Ty) -> Option<Layout
     })
 }
 
-fn sysv_va_list(sigs: &Signatures, ty: Ty) -> bool {
+fn sysv_va_list(sigs: &Signatures, ty: Ty, target: Target) -> bool {
     // C's one-element va_list array decays to a pointer on x86-64 SysV.
     // Rust arguments continue to use the ordinary value representation.
-    cfg!(all(target_arch = "x86_64", target_os = "linux"))
+    is_sysv_x86_64(target)
         && matches!(ty.kind(), TyKind::Adt(adt, _) if sigs.builtins.va_list == Some(adt.strukt))
 }
 
@@ -317,12 +347,12 @@ fn c_aggregate(ty: Ty) -> bool {
         )
 }
 
-fn c_return_kind(sigs: &Signatures, layouts: &Layouts, ret: Ty) -> Return {
+fn c_return_kind(sigs: &Signatures, layouts: &Layouts, ret: Ty, target: Target) -> Return {
     if let Some(scalar) = c_scalar(sigs, layouts, ret) {
         Return::Values(vec![abi_param(scalar).unwrap()])
     } else if c_aggregate(ret) {
-        let layout =
-            c_value_layout(sigs, layouts, ret).expect("C ABI preflight checked the return layout");
+        let layout = c_value_layout(sigs, layouts, ret, target)
+            .expect("C ABI preflight checked the return layout");
         if layout.size() == 0 {
             Return::Values(Vec::new())
         } else {
@@ -338,16 +368,23 @@ pub(super) fn c_signature(
     layouts: &Layouts,
     sig: &FnSig,
     variadic: bool,
+    target: Target,
 ) -> Signature {
-    Convention::C.signature(sigs, layouts, sig, variadic)
+    Convention::C.signature(sigs, layouts, sig, variadic, target)
 }
 
-fn c_admitted(items: &flux_hir::ItemTree, sigs: &Signatures, layouts: &Layouts, ty: Ty) -> bool {
-    if sysv_va_list(sigs, ty) {
+fn c_admitted(
+    items: &flux_hir::ItemTree,
+    sigs: &Signatures,
+    layouts: &Layouts,
+    ty: Ty,
+    target: Target,
+) -> bool {
+    if sysv_va_list(sigs, ty, target) {
         return true;
     }
     if let Some(payload) = maybe_uninit_payload(sigs, ty) {
-        return c_admitted(items, sigs, layouts, payload);
+        return c_admitted(items, sigs, layouts, payload, target);
     }
     match ty.kind() {
         TyKind::Adt(adt, _) => {
@@ -370,19 +407,19 @@ fn c_admitted(items: &flux_hir::ItemTree, sigs: &Signatures, layouts: &Layouts, 
                     && c_scalar(sigs, layouts, ty).is_some()
                     && layouts
                         .transparent_field(ty)
-                        .is_some_and(|payload| c_admitted(items, sigs, layouts, payload));
+                        .is_some_and(|payload| c_admitted(items, sigs, layouts, payload, target));
             }
             data.repr_c
                 && !vector
-                && (cfg!(target_arch = "aarch64") || !sigs.unions.contains(&adt.strukt))
+                && (is_aarch64(target) || !sigs.unions.contains(&adt.strukt))
                 && flux_solve::variants(sigs, ty).is_none()
                 && flux_solve::fields(sigs, ty).is_some_and(|fields| {
                     fields
                         .iter()
-                        .all(|&ty| c_admitted(items, sigs, layouts, ty))
+                        .all(|&ty| c_admitted(items, sigs, layouts, ty, target))
                 })
         }
-        TyKind::Array(elem, _) => c_admitted(items, sigs, layouts, elem),
+        TyKind::Array(elem, _) => c_admitted(items, sigs, layouts, elem, target),
         TyKind::Tuple(fields) => fields.is_empty(),
         _ => true,
     }
@@ -394,12 +431,13 @@ pub(super) fn check_c_abi(
     mir: &FileMir,
     instances: &[Instance],
     native: &rustc_hash::FxHashSet<Instance>,
+    target: Target,
 ) -> Vec<Diagnostic> {
     let layouts = Layouts::new(&hir.items, &typed.sigs, &mir.discriminants);
     let supported = |sig: &FnSig| {
         sig.params.iter().copied().chain([sig.ret]).all(|ty| {
-            c_admitted(&hir.items, &typed.sigs, &layouts, ty)
-                && c_value_layout(&typed.sigs, &layouts, ty).is_some()
+            c_admitted(&hir.items, &typed.sigs, &layouts, ty, target)
+                && c_value_layout(&typed.sigs, &layouts, ty, target).is_some()
         })
     };
     let mut errors = Vec::new();
@@ -454,15 +492,22 @@ pub(super) fn check_c_abi(
             .file;
         for block in body.blocks.values() {
             match &block.terminator.kind {
-                TerminatorKind::CallIndirect { callee, .. } => {
+                TerminatorKind::CallIndirect { callee, args, .. } => {
                     if let Some(sig) = body.operand_ty(callee, &typed.sigs).fn_sig()
                         && sig.abi.is_c()
-                        && !supported(&FnSig {
+                    {
+                        let unsupported_sig = !supported(&FnSig {
                             params: sig.params().into(),
                             ret: sig.ret(),
-                        })
-                    {
-                        add(file, block.terminator.range);
+                        });
+                        let unsupported_variadic = sig.is_variadic
+                            && args
+                                .iter()
+                                .skip(sig.params().len())
+                                .any(|arg| c_aggregate(body.operand_ty(arg, &typed.sigs)));
+                        if unsupported_sig || unsupported_variadic {
+                            add(file, block.terminator.range);
+                        }
                     }
                 }
                 TerminatorKind::Call { func, args, .. }
@@ -497,24 +542,6 @@ pub(super) fn attrs(
         nounwind: strategy == flux_mir::PanicStrategy::Abort || !abi.can_unwind(),
         ..FunctionAttrs::default()
     }
-}
-
-/// The signature of a function flux defines: keel's private convention
-/// unless its address is taken (`reified`), when it must be called
-/// through a pointer, which `cc(fast)` does not allow. Reification uses the
-/// C machine convention while keeping Rust's aggregate representation.
-pub(super) fn ctx_signature(
-    sigs: &Signatures,
-    layouts: &Layouts,
-    sig: &FnSig,
-    reified: bool,
-) -> Signature {
-    let convention = if reified {
-        Convention::RustReified
-    } else {
-        Convention::RustFast
-    };
-    convention.signature(sigs, layouts, sig, false)
 }
 
 /// How a function returning `ret` returns it: nothing, one value, or

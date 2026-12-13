@@ -4,7 +4,11 @@ flux is a Cargo workspace:
 
 | Crate | Role |
 | --- | --- |
-| [`flux-cli`](../crates/flux-cli/src/lib.rs) | Shared driver library, `fluxc` compiler and `flux` package manager |
+| [`flux-cli`](../crates/flux-cli/src/lib.rs) | `fluxc` and `flux` commands, package planning and daemon transport |
+| [`flux-driver`](../crates/flux-driver/src/lib.rs) | Compilation sessions, dependency loading, semantic archives and native build orchestration |
+| [`flux-metadata`](../crates/flux-metadata/src/lib.rs) | Fluxlib format, freshness checks, target configuration, diagnostics and built-in libraries |
+| [`flux-proc-macro-host`](../crates/flux-proc-macro-host/src/lib.rs) | Loads and runs procedural macros and resolves their archived exports |
+| [`flux-proc-macro`](../crates/flux-proc-macro/src/lib.rs) | Token trees and the runtime used by procedural macro crates |
 | [`flux-syntax`](../crates/flux-syntax/src/lib.rs) | Source text to lossless syntax trees, and the typed AST over them |
 | [`flux-sourcegen`](../crates/flux-sourcegen/src/lib.rs) | Generates the typed AST from [`flux.ungram`](../crates/flux-syntax/flux.ungram) |
 | [`flux-hir`](../crates/flux-hir/src/lib.rs) | Item tree and HIR: function bodies with names resolved |
@@ -18,7 +22,19 @@ flux is a Cargo workspace:
 
 Each semantic stage consumes the preceding stage's data. Source loading goes
 through `SourceDb`; backend object emission and executable linking are exposed by
-`flux-codegen`. The CLI owns arguments, diagnostic output and execution.
+`flux-codegen`. The CLI parses arguments, plans package jobs and runs programs.
+[`Session`](../crates/flux-driver/src/session.rs) coordinates the process-wide
+compiler caches and daemon hooks. A daemon request installs its environment
+for all workers until the request finishes. The CLI calls
+`Session::clear_caches` on shutdown. The built-in libraries stay available
+for the lifetime of the compiler process.
+
+`flux-metadata` validates the archive format and tracks input freshness.
+`flux-driver` maps the validated sections into HIR, types and MIR. Its
+[dependency loader](../crates/flux-driver/src/flib_build/dependencies.rs)
+selects the import mode and checks whether a saved graph matches the
+current request. A native build can reuse checked imports after it validates
+their correspondence with the linked libraries and attaches current objects.
 
 Within HIR, `item_tree` owns the data model. Its `collect`, `attributes` and
 `generics` modules handle collection policy, attribute admission and generic

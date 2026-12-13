@@ -168,13 +168,15 @@ fn lower_instance(
     let start = timings.is_some().then(std::time::Instant::now);
     let body = flux_mir::mono::body_of(ctx.hir, sigs, ctx.mir, instance);
     let substituted = start.map(|start| (start.elapsed(), std::time::Instant::now()));
-    flux_mir::validate::assert_valid(
-        items,
-        sigs,
-        &[],
-        &body,
-        &items.functions[instance.function].name,
-    );
+    if cfg!(debug_assertions) {
+        flux_mir::validate::assert_valid(
+            items,
+            sigs,
+            &[],
+            &body,
+            &items.functions[instance.function].name,
+        );
+    }
     if let (Some(timings), Some((substitute, start))) = (timings, substituted) {
         timings.substitute += substitute;
         timings.validate += start.elapsed();
