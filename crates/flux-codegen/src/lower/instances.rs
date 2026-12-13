@@ -181,9 +181,15 @@ fn lower_instance(
         timings.substitute += substitute;
         timings.validate += start.elapsed();
     }
-    functions.push(ctx.function(instance, &body, false));
+    // A program holds every lowered function until its units compile, and
+    // the builder's arenas grow by doubling: trim what they did not fill.
+    let mut function = ctx.function(instance, &body, false);
+    function.shrink_to_fit();
+    functions.push(function);
     if ctx.has_pointer_wrapper(instance) {
-        functions.push(ctx.function(instance, &body, true));
+        let mut function = ctx.function(instance, &body, true);
+        function.shrink_to_fit();
+        functions.push(function);
     }
 }
 
