@@ -540,6 +540,7 @@ fn compile_object_inner(
             .and_then(|mut assembly| {
                 darwin_sections.restore_assembly(&mut assembly);
                 darwin_symbols.restore_assembly(&mut assembly);
+                darwin_names::hide_constant_names(&mut assembly);
                 assembly.to_macho()
             })
             .map_err(Error::assemble),

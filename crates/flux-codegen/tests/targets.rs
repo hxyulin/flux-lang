@@ -521,6 +521,38 @@ fn batch_program(
     .unwrap()
 }
 
+/// flux gives a local constant that is named by its contents a linker-private
+/// name, which a linked image leaves out of its symbol table.
+fn hide_constant_names(assembly: &mut keel_asm::Assembly) {
+    let content_named = |name: &str| {
+        ["___flux_promoted_", "___flux_vtable_", "___flux_str_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    };
+    let mut hidden = std::collections::HashSet::new();
+    for symbol in &mut assembly.symbols {
+        if symbol.offset.is_some()
+            && !symbol.global
+            && !symbol.no_dead_strip
+            && content_named(&symbol.name)
+        {
+            hidden.insert(symbol.name.clone());
+            symbol.name.insert(0, 'l');
+        }
+    }
+    let rename = |name: &mut String| {
+        if hidden.contains(name.as_str()) {
+            name.insert(0, 'l');
+        }
+    };
+    for relocation in &mut assembly.relocations {
+        rename(&mut relocation.symbol);
+        if let Some(symbol) = &mut relocation.subtract_symbol {
+            rename(symbol);
+        }
+    }
+}
+
 /// Keep the batch API as an independent reference for chunk layout and metadata.
 fn batch_object(module: &keel_ir::Module, target: Target, tier: OptimizationTier) -> Vec<u8> {
     let selector = if tier == OptimizationTier::Full {
@@ -536,7 +568,9 @@ fn batch_object(module: &keel_ir::Module, target: Target, tier: OptimizationTier
     let program = batch_program(module, target, selector, goal);
     match target {
         Target::Aarch64AppleDarwin => {
-            keel_asm::assemble_program_object(&program, Default::default()).unwrap()
+            let mut assembly = keel_asm::assemble_program(&program, Default::default()).unwrap();
+            hide_constant_names(&mut assembly);
+            assembly.to_macho().unwrap()
         }
         Target::X86_64LinuxGnu => {
             let features =

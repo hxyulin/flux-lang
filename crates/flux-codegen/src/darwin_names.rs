@@ -191,6 +191,47 @@ impl Symbols {
     }
 }
 
+/// Gives the object's own promoted constants, vtables and string literals
+/// linker-private names. They are named by their contents so that equal ones
+/// share a definition; nothing looks them up by name afterwards. A linked
+/// image leaves a local name that starts with `l` out of its symbol table,
+/// and a program has tens of thousands of these.
+pub(crate) fn hide_constant_names(assembly: &mut keel_asm::Assembly) {
+    let mut hidden = FxHashSet::default();
+    for symbol in &mut assembly.symbols {
+        if symbol.offset.is_none() || symbol.global || symbol.no_dead_strip {
+            continue;
+        }
+        let Some(private) = linker_private(&symbol.name) else {
+            continue;
+        };
+        hidden.insert(std::mem::replace(&mut symbol.name, private));
+    }
+    if hidden.is_empty() {
+        return;
+    }
+    let rename = |name: &mut String| {
+        if hidden.contains(name.as_str()) {
+            *name = linker_private(name).expect("renamed above");
+        }
+    };
+    for relocation in &mut assembly.relocations {
+        rename(&mut relocation.symbol);
+        if let Some(symbol) = &mut relocation.subtract_symbol {
+            rename(symbol);
+        }
+    }
+}
+
+/// The linker-private spelling of a content-named constant's Mach-O symbol.
+fn linker_private(name: &str) -> Option<String> {
+    let content = name.strip_prefix("___flux_")?;
+    ["promoted_", "vtable_", "str_"]
+        .iter()
+        .any(|domain| content.starts_with(domain))
+        .then(|| format!("l{name}"))
+}
+
 fn module_symbols(module: &Module) -> impl Iterator<Item = &str> {
     module
         .decls
@@ -215,4 +256,90 @@ fn module_symbols(module: &Module) -> impl Iterator<Item = &str> {
                 .chain(function.data_symbols().map(|(_, name)| name))
                 .chain(function.personality.as_deref())
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use keel_asm::{Assembly, BuildVersion, Relocation, RelocationKind, Symbol};
+
+    fn symbol(name: &str, offset: Option<u64>, global: bool) -> Symbol {
+        Symbol {
+            name: name.into(),
+            offset,
+            section: offset.map(|_| 1),
+            global,
+            private_extern: false,
+            weak_definition: false,
+            no_dead_strip: false,
+            weak_reference: false,
+            weak_can_be_hidden: false,
+            common: None,
+        }
+    }
+
+    fn relocation(symbol: &str, subtract: Option<&str>) -> Relocation {
+        Relocation {
+            section: 0,
+            size: 4,
+            subtract_symbol: subtract.map(str::to_owned),
+            offset: 0,
+            symbol: symbol.into(),
+            kind: RelocationKind::Page21,
+            addend: 0,
+        }
+    }
+
+    #[test]
+    fn only_local_content_named_constants_become_linker_private() {
+        let mut assembly = Assembly {
+            build_version: BuildVersion::default(),
+            linker_optimization_hints: Vec::new(),
+            subsections_via_symbols: true,
+            text: Vec::new(),
+            text_alignment: 2,
+            symbols: vec![
+                symbol("___flux_promoted_aa", Some(0), false),
+                symbol("___flux_vtable_bb", Some(8), false),
+                symbol("___flux_str_cc", Some(16), false),
+                // Another unit owns this one, or exports it to the others.
+                symbol("___flux_promoted_dd", None, true),
+                symbol("___flux_promoted_ee", Some(24), true),
+                symbol("___flux_global_alloc", Some(32), false),
+                symbol("__ZN1a5STATEE", Some(40), false),
+            ],
+            relocations: vec![
+                relocation("___flux_promoted_aa", None),
+                relocation("___flux_promoted_dd", Some("___flux_vtable_bb")),
+                relocation("__ZN1a5STATEE", None),
+            ],
+            sections: Vec::new(),
+        };
+        super::hide_constant_names(&mut assembly);
+        let names: Vec<_> = assembly.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "l___flux_promoted_aa",
+                "l___flux_vtable_bb",
+                "l___flux_str_cc",
+                "___flux_promoted_dd",
+                "___flux_promoted_ee",
+                "___flux_global_alloc",
+                "__ZN1a5STATEE",
+            ]
+        );
+        let references: Vec<_> = assembly
+            .relocations
+            .iter()
+            .map(|r| (r.symbol.as_str(), r.subtract_symbol.as_deref()))
+            .collect();
+        assert_eq!(
+            references,
+            [
+                ("l___flux_promoted_aa", None),
+                ("___flux_promoted_dd", Some("l___flux_vtable_bb")),
+                ("__ZN1a5STATEE", None),
+            ]
+        );
+    }
 }
