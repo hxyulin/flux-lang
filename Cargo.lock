@@ -258,6 +258,7 @@ dependencies = [
  "bitflags",
  "blake3",
  "clap",
+ "crc32fast",
  "flux-codegen",
  "flux-driver",
  "flux-hir",
@@ -357,7 +358,7 @@ name = "flux-intern"
 version = "0.1.0"
 dependencies = [
  "flux-arena",
- "hashbrown 0.17.1",
+ "hashbrown",
  "rustc-hash",
 ]
 
@@ -465,23 +466,8 @@ dependencies = [
  "flux-hir",
  "flux-intern",
  "flux-syntax",
- "hashbrown 0.17.1",
+ "hashbrown",
  "rustc-hash",
-]
-
-[[package]]
-name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
-
-[[package]]
-name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "foldhash",
 ]
 
 [[package]]
@@ -512,7 +498,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown",
 ]
 
 [[package]]
@@ -530,7 +516,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "keel-asm"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
  "bumpalo",
  "keel-asm-ir",
@@ -544,15 +530,17 @@ dependencies = [
 [[package]]
 name = "keel-asm-ir"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
+ "keel-util",
+ "memchr",
  "smallvec",
 ]
 
 [[package]]
 name = "keel-codegen"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
  "keel-asm",
  "keel-asm-ir",
@@ -564,7 +552,7 @@ dependencies = [
 [[package]]
 name = "keel-frontend"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
  "keel-ir",
  "smallvec",
@@ -573,7 +561,7 @@ dependencies = [
 [[package]]
 name = "keel-ir"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
  "keel-asm-ir",
  "keel-util",
@@ -582,7 +570,7 @@ dependencies = [
 [[package]]
 name = "keel-jit"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
  "keel-asm",
  "keel-asm-ir",
@@ -596,9 +584,8 @@ dependencies = [
 [[package]]
 name = "keel-link"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
- "keel-asm-ir",
  "keel-object",
  "keel-util",
  "object",
@@ -609,7 +596,7 @@ dependencies = [
 [[package]]
 name = "keel-object"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
  "zerocopy",
 ]
@@ -617,16 +604,17 @@ dependencies = [
 [[package]]
 name = "keel-opt"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 dependencies = [
  "keel-ir",
+ "keel-util",
  "profiling",
 ]
 
 [[package]]
 name = "keel-util"
 version = "0.1.0"
-source = "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+source = "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
 
 [[package]]
 name = "libc"
@@ -652,9 +640,6 @@ version = "0.36.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
 dependencies = [
- "crc32fast",
- "hashbrown 0.15.5",
- "indexmap",
  "memchr",
 ]
 

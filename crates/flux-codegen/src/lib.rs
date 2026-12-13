@@ -275,7 +275,7 @@ fn measured<T>(slot: Option<&mut Option<std::time::Duration>>, f: impl FnOnce() 
 }
 
 enum Assembler {
-    Darwin(keel_asm::ProgramAssembler),
+    Darwin(Box<keel_asm::ProgramAssembler>),
     Elf(Box<keel_asm::ObjectAssembler>),
 }
 
@@ -390,18 +390,20 @@ fn compile_object_inner(
         allocator,
     };
     let mut assembler = match target {
-        Target::Aarch64AppleDarwin => Some(Assembler::Darwin(keel_asm::ProgramAssembler::new(
-            // Permit explicit assembly in functions whose callers
-            // establish the CPU feature preconditions.
-            keel_asm::TargetFeatures::default()
-                .with_fp16()
-                .with_pmull()
-                .with_aes()
-                .with_rdm()
-                .with_jscvt()
-                .with_fhm()
-                .with_dotprod()
-                .with_crc32(),
+        Target::Aarch64AppleDarwin => Some(Assembler::Darwin(Box::new(
+            keel_asm::ProgramAssembler::new(
+                // Permit explicit assembly in functions whose callers
+                // establish the CPU feature preconditions.
+                keel_asm::TargetFeatures::default()
+                    .with_fp16()
+                    .with_pmull()
+                    .with_aes()
+                    .with_rdm()
+                    .with_jscvt()
+                    .with_fhm()
+                    .with_dotprod()
+                    .with_crc32(),
+            ),
         ))),
         Target::X86_64LinuxGnu => {
             let features = keel_codegen::x86_features::module_features(module, Default::default())

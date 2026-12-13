@@ -46,4 +46,6 @@ workspace = true
 object = { version = "0.36", default-features = false, features = ["read", "std"] }
 # Fetch the pinned registry fixture before its offline Cargo integration test.
 bitflags = { version = "=2.13.2", features = ["std"] }
+# The same for `crc32fast_readiness`. keel no longer depends on crc32fast.
+crc32fast = { version = "=1.5.3", default-features = false, features = ["std"] }
 sha2 = "0.11"

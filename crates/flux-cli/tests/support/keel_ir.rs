@@ -1,17 +1,19 @@
 //! The pinned IR source closure, shared by IR and float-folder comparisons.
-use flux_hir::{SourceCrate, SourceDb};
+use flux_hir::{CrateCfg, SourceCrate, SourceDb};
 use flux_intern::Symbol;
 use flux_syntax::Edition;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Each package and the indices of its dependencies, which come before it.
-const PACKAGES: [(&str, &[usize]); 4] = [
-    ("smallvec", &[]),
-    ("keel-asm-ir", &[0]),
-    ("keel-util", &[]),
-    ("keel-ir", &[1, 2]),
+/// Each package, its enabled features and the indices of its dependencies,
+/// which come before it, in the order Cargo lists them.
+const PACKAGES: [(&str, &[&str], &[usize]); 5] = [
+    ("smallvec", &[], &[]),
+    ("memchr", &["alloc", "default", "std"], &[]),
+    ("keel-util", &[], &[]),
+    ("keel-asm-ir", &[], &[2, 1, 0]),
+    ("keel-ir", &[], &[3, 2]),
 ];
 /// The index of `keel-ir` in [`sources`].
 pub const KEEL_IR: usize = PACKAGES.len() - 1;
@@ -23,7 +25,7 @@ fn crate_name(index: usize) -> String {
 pub fn packages(metadata: &Value) -> Vec<&Value> {
     let packages: Vec<_> = PACKAGES
         .iter()
-        .map(|(name, _)| {
+        .map(|(name, ..)| {
             metadata["packages"]
                 .as_array()
                 .unwrap()
@@ -39,7 +41,8 @@ pub fn packages(metadata: &Value) -> Vec<&Value> {
             .iter()
             .find(|n| n["id"] == package["id"])
             .unwrap();
-        assert!(node["features"].as_array().unwrap().is_empty());
+        let (name, features, dependencies) = PACKAGES[index];
+        assert_eq!(node["features"], serde_json::json!(features), "{name}");
         let actual: Vec<_> = node["deps"]
             .as_array()
             .unwrap()
@@ -53,7 +56,6 @@ pub fn packages(metadata: &Value) -> Vec<&Value> {
             })
             .map(|d| &d["pkg"])
             .collect();
-        let (name, dependencies) = PACKAGES[index];
         let expected: Vec<_> = dependencies.iter().map(|&i| &packages[i]["id"]).collect();
         assert_eq!(actual, expected, "IR closure for {name}");
     }
@@ -88,7 +90,10 @@ pub fn compile_reference(metadata: &Value, root: &Path) -> PathBuf {
             .arg(source(package))
             .arg("-o")
             .arg(root.join(format!("lib{name}.rlib")));
-        for &dependency in PACKAGES[index].1 {
+        for feature in PACKAGES[index].1 {
+            command.arg("--cfg").arg(format!("feature=\"{feature}\""));
+        }
+        for &dependency in PACKAGES[index].2 {
             let dependency = crate_name(dependency);
             command.arg("--extern").arg(format!(
                 "{dependency}={}",
@@ -114,14 +119,29 @@ pub fn sources(db: &mut SourceDb, metadata: &Value) -> Vec<SourceCrate> {
         .map(|(index, package)| {
             let edition = match package["edition"].as_str().unwrap() {
                 "2018" => Edition::E2018,
+                "2021" => Edition::E2021,
                 "2024" => Edition::E2024,
                 _ => panic!("unexpected IR dependency edition"),
             };
+            let root = db.load_with_edition(&source(package), edition).unwrap();
+            let values = PACKAGES[index]
+                .1
+                .iter()
+                .map(|feature| (Symbol::intern("feature"), Symbol::intern(feature)))
+                .collect();
+            db.set_crate_cfg(
+                root,
+                CrateCfg {
+                    names: vec![],
+                    values,
+                },
+            )
+            .unwrap();
             SourceCrate {
-                root: db.load_with_edition(&source(package), edition).unwrap(),
+                root,
                 name: Symbol::intern(&crate_name(index)),
                 dependencies: PACKAGES[index]
-                    .1
+                    .2
                     .iter()
                     .map(|&i| (Symbol::intern(&crate_name(i)), i))
                     .collect(),

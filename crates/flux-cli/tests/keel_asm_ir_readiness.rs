@@ -90,15 +90,16 @@ fn keel_asm_ir_worker() {
     success(&metadata, &root, "metadata");
     std::fs::write(root.join("metadata.json"), &metadata.stdout).unwrap();
     let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
-    let names = ["smallvec", "keel_asm_ir", "consumer"];
-    let versions = ["1.16.3", "0.1.0"];
-    let dependencies: [&[usize]; 3] = [&[], &[0], &[1]];
+    let names = ["smallvec", "memchr", "keel_util", "keel_asm_ir", "consumer"];
+    let versions = ["1.16.3", "2.8.3", "0.1.0", "0.1.0"];
+    let dependencies: [&[usize]; 5] = [&[], &[], &[], &[0, 1, 2], &[3]];
+    let libraries = names.len() - 1;
     let mut roots = Vec::new();
     let mut editions = Vec::new();
     let mut features: Vec<Vec<String>> = Vec::new();
     let mut config = Vec::new();
     let mut originals = Vec::new();
-    for index in 0..2 {
+    for index in 0..libraries {
         let package = metadata["packages"]
             .as_array()
             .unwrap()
@@ -183,10 +184,10 @@ fn keel_asm_ir_worker() {
                 "normal edge package identity changed"
             );
         }
-        if index == 1 {
+        if index >= 2 {
             assert_eq!(
                 package["source"],
-                "git+https://github.com/hxyulin/keel?rev=ae630b54602066503223a1cdc48ae08b0650a5d1#ae630b54602066503223a1cdc48ae08b0650a5d1"
+                "git+https://github.com/hxyulin/keel?rev=1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb"
             );
             let workspace = manifest.ancestors().nth(3).unwrap().join("Cargo.toml");
             originals.push((workspace.clone(), std::fs::read(workspace).unwrap()));
@@ -194,11 +195,17 @@ fn keel_asm_ir_worker() {
         config.push(serde_json::json!({"name": names[index], "version": versions[index], "root": roots[index], "manifest": manifest, "edition": package["edition"], "features": features[index], "dependencies": expected}));
         inventory(roots[index].parent().unwrap(), &mut originals);
     }
-    assert_eq!(editions, [Edition::E2018, Edition::E2024]);
-    assert!(
-        features.iter().all(Vec::is_empty),
-        "review newly enabled features"
+    assert_eq!(
+        editions,
+        [
+            Edition::E2018,
+            Edition::E2021,
+            Edition::E2024,
+            Edition::E2024
+        ]
     );
+    let enabled: [&[&str]; 4] = [&[], &["alloc", "default", "std"], &[], &[]];
+    assert_eq!(features, enabled, "review newly enabled features");
     originals.push((
         repo.join("Cargo.toml"),
         std::fs::read(repo.join("Cargo.toml")).unwrap(),
@@ -245,9 +252,10 @@ fn keel_asm_ir_worker() {
         features.push(vec![]);
         let oracle = root.join("oracle");
         std::fs::create_dir_all(&oracle).unwrap();
+        let consumer = libraries;
         let mut libraries: Vec<PathBuf> = Vec::new();
-        for index in 0..3 {
-            let output = if index < 2 {
+        for index in 0..=consumer {
+            let output = if index < consumer {
                 oracle.join(format!("lib{}.rlib", names[index]))
             } else {
                 oracle.join("reference")
@@ -273,7 +281,7 @@ fn keel_asm_ir_worker() {
                 .arg(&oracle)
                 .arg("-o")
                 .arg(&output);
-            if index < 2 {
+            if index < consumer {
                 command.arg("--crate-type=rlib");
             }
             for feature in &features[index] {
@@ -288,7 +296,12 @@ fn keel_asm_ir_worker() {
             success(&bounded(&mut command, &root, &label, 60), &root, &label);
             libraries.push(output);
         }
-        let expected = bounded(&mut Command::new(&libraries[2]), &root, "run-reference", 60);
+        let expected = bounded(
+            &mut Command::new(&libraries[consumer]),
+            &root,
+            "run-reference",
+            60,
+        );
         success(&expected, &root, "run-reference");
         let mut db = SourceDb::new();
         let sources: Vec<_> = roots

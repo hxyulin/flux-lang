@@ -241,7 +241,10 @@ fn parse(image: &[u8]) -> Option<Program<'_>> {
 pub fn run_image(path: &Path, args: &[String]) -> Result<i32, String> {
     // Mapped, not read: the loader reads each object once. `write_image`
     // replaces images by renaming, so a running image's mapping stays valid.
-    let image = keel_jit::MappedFile::open(path)
+    // SAFETY: flux never writes into an image file. `write_image` builds a
+    // new file and renames it over the old one, and the mapping keeps the old
+    // file, so the mapped bytes do not change while `image` is alive.
+    let image = unsafe { keel_jit::MappedFile::open(path) }
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let program =
         parse(image.bytes()).ok_or_else(|| format!("{} is not a JIT image", path.display()))?;
@@ -300,7 +303,11 @@ impl NativeSplitLinker {
         native: &NativeLink,
         root_exports: Option<Vec<String>>,
     ) -> Result<Self, String> {
-        let mapped = keel_jit::MappedFile::open(library).map_err(|error| error.to_string())?;
+        // SAFETY: the caller finished writing `library` before this call and
+        // replaces it only by renaming, and `mapped` is dropped when this
+        // function returns: `Dylib::from_macho` copies what it keeps.
+        let mapped =
+            unsafe { keel_jit::MappedFile::open(library) }.map_err(|error| error.to_string())?;
         let stable = keel_link::Dylib::from_macho(&library.to_string_lossy(), mapped.bytes())
             .map_err(|error| error.to_string())?;
         let mut resolved =

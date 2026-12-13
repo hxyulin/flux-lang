@@ -106,7 +106,7 @@ edition = "2024"
 
 [dependencies]
 keel-asm = {{ git = "https://github.com/hxyulin/keel", rev = "{rev}" }}
-object = {{ version = "=0.36.7", default-features = false, features = ["read", "std", "write"] }}
+object = {{ version = "=0.36.7", default-features = false, features = ["read", "std"] }}
 "#
         ),
     )

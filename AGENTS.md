@@ -69,8 +69,10 @@ flux is an experimental compiler for a subset of Rust (edition 2024). Use
 - Performance is a design goal: prefer flat arrays, 32-bit indices and
   interned symbols to pointers and owned strings, and measure claims with
   `just bench` (run it more than once; it varies by a few percent).
-- `unsafe` lives in `flux-arena` and `flux-intern` only. Each block needs a
-  `// SAFETY:` comment; changes there must pass `just miri`.
+- `unsafe` lives in `flux-arena` and `flux-intern` only, apart from the two
+  `keel_jit::MappedFile::open` calls in `flux-codegen/src/jit.rs`. Each block
+  needs a `// SAFETY:` comment; changes in the two crates must pass
+  `just miri`.
 - Keep error messages short and lowercase, naming what was expected:
   "expected a type", "expected `;`".
 - Syntax outside the supported subset must be reported ("X are not
