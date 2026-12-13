@@ -347,7 +347,7 @@ impl<'a> Partition<'a> {
             !pins.pinned[symbol]
                 && symbol
                     .checked_sub(functions)
-                    .is_some_and(|data| has_no_identity(&module.data[data]))
+                    .is_some_and(|data| is_copied_constant(&module.data[data]))
         };
         let groups: Vec<Option<usize>> = parallel(symbols, |symbol| {
             source_group(name(symbol)).map(|group| spread(group, count))
@@ -1058,6 +1058,22 @@ fn has_no_identity(object: &DataObject) -> bool {
         && object.init.as_ref().is_some_and(|init| init.constant)
 }
 
+/// From this size, a constant without pointers has one owner.
+const SHARED_CONSTANT_BYTES: u64 = 1024;
+
+/// Whether every unit that uses `object` gets a copy of it. Optimization
+/// reads constants, so units copy them. A large one without pointers is text
+/// or a table that code indexes at run time, and the copies of those were a
+/// third of fluxc's constant data: one unit owns it and the others refer to
+/// it, like a static.
+fn is_copied_constant(object: &DataObject) -> bool {
+    has_no_identity(object)
+        && object
+            .init
+            .as_ref()
+            .is_some_and(|init| init.has_relocations() || init.size() < SHARED_CONSTANT_BYTES)
+}
+
 /// Whether `module` can be split with every unit treated alike.
 /// [`Partition`] also splits a module with assembly, sections, constructors
 /// or destructors, and keeps those in one unit.
@@ -1723,6 +1739,56 @@ mod tests {
         assert!(shared.contains_key("_ZN1c1z4mainE"));
         assert!(!shared.contains_key("__flux_str_a"), "literals are copied");
         assert!(program.plan.hashes.get().is_none());
+    }
+
+    #[test]
+    fn a_large_constant_without_pointers_has_one_owner() {
+        let mut module = keel_ir::parse(
+            "data @__flux_promoted_text = local const align 1 { i64 7 }\n\
+             data @__flux_promoted_small = local const align 8 { i64 7 }\n\
+             func @_ZN1a1x4tinyE() -> i64 cc(fast) local {\nblock0:\n \
+             v0 = symbol_addr @__flux_promoted_text\n v1 = load.i64 v0\n \
+             v2 = symbol_addr @__flux_promoted_small\n v3 = load.i64 v2\n v4 = iadd v1, v3\n \
+             v5 = iadd v4, v3\n v6 = iadd v5, v1\n return v6\n}\n\
+             func @_ZN1b1y3bigE() -> i64 cc(fast) local {\nblock0:\n v0 = call @_ZN1a1x4tinyE()\n \
+             v1 = symbol_addr @__flux_promoted_text\n v2 = load.i64 v1\n \
+             v3 = symbol_addr @__flux_promoted_small\n v4 = load.i64 v3\n v5 = iadd v0, v2\n \
+             v6 = iadd v5, v4\n return v6\n}\n\
+             func @_ZN1c1z4mainE() -> i64 {\nblock0:\n v0 = call @_ZN1b1y3bigE()\n return v0\n}\n",
+        )
+        .unwrap();
+        let text = module
+            .data
+            .iter_mut()
+            .find(|object| object.name == "__flux_promoted_text")
+            .unwrap();
+        text.init.as_mut().unwrap().items =
+            vec![DataItem::Bytes(vec![1; SHARED_CONSTANT_BYTES as usize])];
+        module.sync_function_attrs();
+        let hints = CallHints::default();
+        let program = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
+        let (mut owners, mut users, mut small) = (0, 0, 0);
+        for unit in 0..program.len() {
+            let unit = program.module(unit);
+            keel_ir::verify_module(&unit).unwrap();
+            for object in &unit.data {
+                if object.name.starts_with("__flux_promoted_text") {
+                    users += 1;
+                    if object.init.is_some() {
+                        owners += 1;
+                        assert!(!object.local && object.hidden, "its users link to it");
+                    }
+                } else if object.name == "__flux_promoted_small" {
+                    small += 1;
+                    assert!(
+                        object.local && object.init.is_some(),
+                        "small ones are copied"
+                    );
+                }
+            }
+        }
+        assert_eq!(owners, 1);
+        assert_eq!((users, small), (2, 2), "two units use both constants");
     }
 
     #[test]
