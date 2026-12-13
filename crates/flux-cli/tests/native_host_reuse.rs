@@ -577,6 +577,65 @@ pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 }
 
 #[test]
+fn build_scripts_probe_the_compiler_like_autocfg() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+    );
+    // autocfg asks for the verbose version, then pipes each probe to a
+    // compilation that emits LLVM IR.
+    f.write(
+        "build.rs",
+        r#"use std::io::Write;
+use std::process::{Command, Stdio};
+fn main() {
+    let rustc = std::env::var_os("RUSTC").unwrap();
+    let version = Command::new(&rustc).args(["--version", "--verbose"]).output().unwrap();
+    assert!(version.status.success(), "could not execute rustc");
+    assert!(String::from_utf8(version.stdout).unwrap().lines().any(|line| line.starts_with("release: ")));
+    let out = std::env::var_os("OUT_DIR").unwrap();
+    let probe = |code: &str| {
+        let mut child = Command::new(&rustc)
+            .args(["--crate-name", "probe", "--crate-type=lib", "--out-dir"])
+            .arg(&out)
+            .args(["--emit=llvm-ir", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(code.as_bytes()).unwrap();
+        child.wait().unwrap().success()
+    };
+    println!("cargo:rustc-check-cfg=cfg(has_total_cmp)");
+    println!("cargo:rustc-check-cfg=cfg(has_missing)");
+    if probe("pub fn probe() { let _ = 1f64.total_cmp(&2f64); }") {
+        println!("cargo:rustc-cfg=has_total_cmp");
+    }
+    if probe("pub fn probe() { let _ = 1f64.no_such_method(); }") {
+        println!("cargo:rustc-cfg=has_missing");
+    }
+}
+"#,
+    );
+    f.write(
+        "src/main.rs",
+        "fn main() { println!(\"{} {}\", cfg!(has_total_cmp), cfg!(has_missing)); }\n",
+    );
+    let built = f.invoke("build", "", &[]);
+    support::oracle::success(&built, "build with compiler probes");
+    let output = Command::new(f.path().join("target/flux/debug/app"))
+        .output()
+        .unwrap();
+    support::oracle::success(&output, "probed configuration");
+    assert_eq!(output.stdout, b"true false\n");
+}
+
+#[test]
 fn macro_host_reuse_tracks_generated_root_inputs() {
     let f = Fixture::new();
     f.write(

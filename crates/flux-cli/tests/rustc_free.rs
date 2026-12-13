@@ -240,6 +240,13 @@ fn compiler_probes_check_flux_capabilities_without_a_toolchain() {
     let verbose = invoke(&["-vV"]);
     support::oracle::success(&verbose, "verbose Flux probe version");
     assert!(verbose.stdout.starts_with(&version.stdout));
+    // autocfg spells the query out; rustc accepts either order.
+    for flags in [["--version", "--verbose"], ["-v", "-V"]] {
+        let spelled = invoke(&flags);
+        support::oracle::success(&spelled, "spelled-out Flux probe version");
+        assert_eq!(spelled.stdout, verbose.stdout);
+    }
+    assert!(!invoke(&["--verbose"]).status.success());
     let verbose = String::from_utf8(verbose.stdout).unwrap();
     assert!(verbose.lines().any(|line| line.starts_with("host: ")));
     assert!(verbose.lines().any(|line| line == "release: 1.85.0"));
@@ -276,5 +283,42 @@ fn compiler_probes_check_flux_capabilities_without_a_toolchain() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // autocfg pipes each probe to `rustc --emit=llvm-ir -`.
+    for (source, succeeds) in [
+        ("pub fn probe() { let _ = 1f64.total_cmp(&2f64); }", true),
+        ("pub fn probe() { let _ = 1f64.no_such_method(); }", false),
+    ] {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fluxc"))
+            .current_dir(root)
+            .args(["--crate-name", "piped", "--crate-type=lib", "--out-dir"])
+            .args(["output", "--emit=llvm-ir", "-"])
+            .env("FLUX_COMPILER_PROBE", "1")
+            .env("PATH", root.join("no-tools"))
+            .env("RUSTC", root.join("no-rustc"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(source.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            succeeds,
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(
+        !invoke(&["--emit=obj", "--out-dir", "output", "valid.rs"])
+            .status
+            .success()
+    );
     assert!(!invoke(&["--unsupported"]).status.success());
 }

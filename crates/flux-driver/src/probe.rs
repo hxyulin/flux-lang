@@ -27,13 +27,20 @@ struct Probe {
 
 pub fn run() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [flag] = args.as_slice() {
-        if flag == "-vV" || flag == "-Vv" {
-            return finish(print_version(true));
-        }
-        if flag == "--version" || flag == "-V" {
-            return finish(print_version(false));
-        }
+    // rustc accepts the version and verbose flags in any order and spelling:
+    // Cargo passes `-vV`, autocfg `--version --verbose`.
+    let version = |flag: &std::ffi::OsString| flag == "--version" || flag == "-V";
+    let verbose = |flag: &std::ffi::OsString| flag == "--verbose" || flag == "-v";
+    let both = |flag: &std::ffi::OsString| flag == "-vV" || flag == "-Vv";
+    if !args.is_empty()
+        && args
+            .iter()
+            .all(|flag| version(flag) || verbose(flag) || both(flag))
+        && args.iter().any(|flag| version(flag) || both(flag))
+    {
+        return finish(print_version(
+            args.iter().any(|flag| verbose(flag) || both(flag)),
+        ));
     }
     if args.len() == 2 && args[0] == "--print" && args[1] == "cfg" {
         return finish(flux_metadata::target::cfg(true).map(|cfg| {
@@ -67,12 +74,17 @@ fn finish(result: Result<(), String>) -> ExitCode {
 }
 
 fn compile(probe: Probe) -> Result<(), String> {
-    if !probe.emit.split(',').any(|kind| kind == "metadata")
+    // autocfg asks for LLVM IR to avoid a link and reads only the exit
+    // status. Such a probe is checked like a metadata probe and writes no IR.
+    if !probe
+        .emit
+        .split(',')
+        .any(|kind| matches!(kind, "metadata" | "llvm-ir"))
         || probe.crate_type != "lib"
         || probe
             .emit
             .split(',')
-            .any(|kind| !matches!(kind, "metadata" | "dep-info"))
+            .any(|kind| !matches!(kind, "metadata" | "dep-info" | "llvm-ir"))
     {
         return Err("only library metadata compiler probes are supported".into());
     }
@@ -103,13 +115,29 @@ fn compile(probe: Probe) -> Result<(), String> {
         codegen_units: None,
         jit: false,
     };
-    let name = probe
-        .crate_name
-        .unwrap_or_else(|| crate::build::crate_name(&probe.source));
+    // Like rustc, `-` reads the crate from standard input.
+    let stdin = probe.source.as_os_str() == "-";
+    let name = probe.crate_name.unwrap_or_else(|| {
+        if stdin {
+            "rust_out".into()
+        } else {
+            crate::build::crate_name(&probe.source)
+        }
+    });
+    let file = if stdin {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|e| format!("cannot read the probe source: {e}"))?;
+        let file = directory.join(format!("{name}.probe.rs"));
+        std::fs::write(&file, text).map_err(|e| e.to_string())?;
+        file
+    } else {
+        probe.source
+    };
     let source = crate::build::SourceInput {
         edition: flux_metadata::target::parse_edition(&probe.edition)?,
         cfg: flux_metadata::target::parse_cfg(&probe.cfgs, &[])?,
-        ..crate::build::SourceInput::standalone(&probe.source, &name)
+        ..crate::build::SourceInput::standalone(&file, &name)
     };
     if !crate::flib_build::compile(
         &source,
