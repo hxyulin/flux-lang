@@ -1,12 +1,12 @@
 //! Stable runtime type identities shared by evaluation and monomorphization.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use flux_hir::flib::{Encode, Encoder, IdKind, IdMap};
 use flux_hir::{CrateId, ItemTree};
 use rustc_hash::FxHashMap;
 
-use crate::{ClosureOwner, Ty, TyKind};
+use crate::{ClosureId, ClosureOwner, Ty, TyKind};
 
 /// Exact identities supplied by an artifact compilation graph.
 pub type CrateHashes = Vec<(CrateId, [u8; 32])>;
@@ -33,6 +33,19 @@ impl TypeIds {
     pub fn set_crate_hashes(&self, hashes: &[(CrateId, [u8; 32])]) {
         *self.1.lock().expect("type identity lock poisoned") = hashes.to_vec();
         self.0.lock().expect("type identity lock poisoned").clear();
+    }
+
+    /// Native closure names can use ordinals. A runtime TypeId can still
+    /// observe the original expression number, even inside a generic type.
+    pub fn observes_closure(&self, owner: ClosureOwner) -> bool {
+        let types = self.0.lock().expect("type identity lock poisoned");
+        types.keys().any(|&ty| {
+            identity_postorder(ty).map_or(true, |parts| {
+                parts
+                    .iter()
+                    .any(|part| matches!(part.kind(), TyKind::Closure(id, _) if id.owner == owner))
+            })
+        })
     }
 
     /// Assigns a deterministic ID to an already normalized type.
@@ -276,10 +289,42 @@ pub struct DefinitionKeys<'a> {
     hashes: &'a [(CrateId, [u8; 32])],
     /// Each crate's identity, by crate index, once a key needs it.
     crates: Vec<Option<Box<[u8]>>>,
-    /// Crate-local ordinals by raw index, per kind (structs, traits,
-    /// functions, constants), once a key of that kind needs them.
-    ordinals: [Option<Box<[u32]>>; 4],
+    ordinals: DefinitionOrdinals,
+    prefix: Option<&'a DefinitionOrdinalPrefix>,
     keys: FxHashMap<(u8, u32), Box<[u8]>>,
+}
+
+/// Crate-local path ordinals by raw index. The four tables are initialized on
+/// demand and can be shared by workers using the same item tables.
+#[derive(Clone, Default)]
+pub struct DefinitionOrdinals(Arc<[OnceLock<Arc<[u32]>>; 4]>);
+
+/// Path ordinals of the immutable item tables of loaded dependencies.
+pub struct DefinitionOrdinalPrefix {
+    items: Arc<ItemTree>,
+    ordinals: DefinitionOrdinals,
+}
+
+impl DefinitionOrdinalPrefix {
+    pub fn new(items: Arc<ItemTree>) -> Self {
+        Self {
+            items,
+            ordinals: DefinitionOrdinals::default(),
+        }
+    }
+
+    fn shared_by(&self, items: &ItemTree) -> bool {
+        items.modules.shares_frozen_prefix(&self.items.modules)
+            && items.functions.shares_frozen_prefix(&self.items.functions)
+            && items.structs.shares_frozen_prefix(&self.items.structs)
+            && items.traits.shares_frozen_prefix(&self.items.traits)
+            && items.impls.shares_frozen_prefix(&self.items.impls)
+            && items.consts.shares_frozen_prefix(&self.items.consts)
+    }
+
+    fn ordinals(&self, kind: IdKind, slot: usize) -> &[u32] {
+        self.ordinals.0[slot].get_or_init(|| compute_ordinals(&self.items, kind, &[]))
+    }
 }
 
 impl<'a> DefinitionKeys<'a> {
@@ -289,7 +334,50 @@ impl<'a> DefinitionKeys<'a> {
             hashes,
             crates: vec![None; items.crates.len()],
             ordinals: Default::default(),
+            prefix: None,
             keys: FxHashMap::default(),
+        }
+    }
+
+    /// Uses cached ordinals when the definition tables share this prefix.
+    pub fn with_prefix(mut self, prefix: &'a DefinitionOrdinalPrefix) -> Self {
+        if prefix.shared_by(self.items) {
+            self.prefix = Some(prefix);
+        }
+        self
+    }
+
+    /// Creates a worker's cache. Path ordinals belong to the item tree, while
+    /// encoded keys and crate prefixes stay local to each worker.
+    pub fn fork(&self) -> Self {
+        DefinitionKeys {
+            items: self.items,
+            hashes: self.hashes,
+            crates: vec![None; self.crates.len()],
+            ordinals: self.ordinals.clone(),
+            prefix: self.prefix,
+            keys: FxHashMap::default(),
+        }
+    }
+
+    /// Moves populated ordinal tables out when they fit the caller's budget.
+    pub fn take_ordinals(&mut self, max_bytes: usize) -> Option<DefinitionOrdinals> {
+        let bytes = self
+            .ordinals
+            .0
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|table| std::mem::size_of_val(table.as_ref()))
+            .sum::<usize>();
+        (bytes != 0 && bytes <= max_bytes).then(|| std::mem::take(&mut self.ordinals))
+    }
+
+    /// Restores tables from a graph whose item IDs and definition paths match.
+    pub fn reuse_ordinals(&mut self, previous: DefinitionOrdinals) {
+        for (current, previous) in self.ordinals.0.iter().zip(previous.0.iter()) {
+            if let Some(previous) = previous.get() {
+                current.get_or_init(|| Arc::clone(previous));
+            }
         }
     }
 
@@ -317,34 +405,37 @@ impl<'a> DefinitionKeys<'a> {
         })
     }
 
+    /// A linker name for a concrete type, with executable-local closures
+    /// numbered in expression order within their enclosing function.
+    /// Runtime type IDs and serialized metadata keep the original expression IDs.
+    pub fn instance_key(
+        &mut self,
+        canonical_ty: Ty,
+        closures: &FxHashMap<ClosureId, u32>,
+    ) -> Result<Vec<u8>, &'static str> {
+        encode_key(
+            canonical_ty,
+            |kind, raw| self.key(kind, raw).map(<[u8]>::to_vec),
+            Some(closures),
+        )
+    }
+
     /// How many earlier definitions of its crate share each definition's path,
     /// by raw index.
-    pub fn ordinals(&mut self, kind: IdKind) -> Result<&[u32], &'static str> {
+    pub fn ordinals(&self, kind: IdKind) -> Result<&[u32], &'static str> {
         let items = self.items;
-        let slot = &mut self.ordinals[usize::from(Self::slot(kind)?)];
-        Ok(slot.get_or_insert_with(|| {
-            let definitions: Vec<u32> = match kind {
-                IdKind::Struct => items.structs.iter().map(|(id, _)| id.into_raw()).collect(),
-                IdKind::Trait => items.traits.iter().map(|(id, _)| id.into_raw()).collect(),
-                IdKind::Function => items
-                    .functions
-                    .iter()
-                    .map(|(id, _)| id.into_raw())
-                    .collect(),
-                IdKind::Const => items.consts.iter().map(|(id, _)| id.into_raw()).collect(),
-                _ => unreachable!("slot accepts these kinds only"),
-            };
-            let len = definitions.last().map_or(0, |&raw| raw as usize + 1);
-            let mut ordinals = vec![0; len];
-            let mut seen: FxHashMap<(CrateId, String), u32> = FxHashMap::default();
-            for raw in definitions {
-                let krate = definition_crate(items, kind, raw).expect("an existing definition");
-                let path = definition_path(items, kind, raw).expect("slot accepts this kind");
-                let count = seen.entry((krate, path)).or_default();
-                ordinals[raw as usize] = *count;
-                *count += 1;
-            }
-            ordinals.into()
+        let slot = usize::from(Self::slot(kind)?);
+        Ok(self.ordinals.0[slot].get_or_init(|| {
+            let prefix = self.prefix.filter(|prefix| {
+                // A source suffix from another crate cannot share any name
+                // counted in the prefix. Fall back for mixed ownership.
+                (definition_count(&prefix.items, kind)..definition_count(items, kind)).all(|raw| {
+                    definition_crate(items, kind, raw)
+                        .is_ok_and(|krate| krate.0 as usize >= prefix.items.crates.len())
+                })
+            });
+            let prefix = prefix.map_or(&[][..], |prefix| prefix.ordinals(kind, slot));
+            compute_ordinals(items, kind, prefix)
         }))
     }
 
@@ -357,6 +448,32 @@ impl<'a> DefinitionKeys<'a> {
             _ => Err("unsupported type definition kind"),
         }
     }
+}
+
+fn definition_count(items: &ItemTree, kind: IdKind) -> u32 {
+    let len = match kind {
+        IdKind::Struct => items.structs.len(),
+        IdKind::Trait => items.traits.len(),
+        IdKind::Function => items.functions.len(),
+        IdKind::Const => items.consts.len(),
+        _ => unreachable!("slot accepts these kinds only"),
+    };
+    u32::try_from(len).expect("definition table length fits a raw ID")
+}
+
+fn compute_ordinals(items: &ItemTree, kind: IdKind, prefix: &[u32]) -> Arc<[u32]> {
+    let len = definition_count(items, kind);
+    let mut ordinals = Vec::with_capacity(len as usize);
+    ordinals.extend_from_slice(prefix);
+    let mut seen: FxHashMap<(CrateId, String), u32> = FxHashMap::default();
+    for raw in prefix.len() as u32..len {
+        let krate = definition_crate(items, kind, raw).expect("an existing definition");
+        let path = definition_path(items, kind, raw).expect("slot accepts this kind");
+        let count = seen.entry((krate, path)).or_default();
+        ordinals.push(*count);
+        *count += 1;
+    }
+    ordinals.into()
 }
 
 /// Encodes a fully normalized type with process-independent references.
@@ -373,7 +490,15 @@ pub fn stable_key(
 
 pub(crate) fn stable_key_with(
     canonical_ty: Ty,
+    definition_key: impl FnMut(IdKind, u32) -> Result<Vec<u8>, &'static str>,
+) -> Result<Vec<u8>, &'static str> {
+    encode_key(canonical_ty, definition_key, None)
+}
+
+fn encode_key(
+    canonical_ty: Ty,
     mut definition_key: impl FnMut(IdKind, u32) -> Result<Vec<u8>, &'static str>,
+    closures: Option<&FxHashMap<ClosureId, u32>>,
 ) -> Result<Vec<u8>, &'static str> {
     let mut refs = std::collections::BTreeSet::new();
     for ty in identity_postorder(canonical_ty)? {
@@ -453,7 +578,12 @@ pub(crate) fn stable_key_with(
     // contain only completed type references, so the wire nesting budget does
     // not impose a stricter limit than the semantic type-depth budget.
     for ty in identity_postorder(ordered)? {
-        ty.encode(&mut e).map_err(|error| error.0)?;
+        let ordinal = match ty.kind() {
+            TyKind::Closure(id, _) => closures.and_then(|map| map.get(&id)).copied(),
+            _ => None,
+        };
+        ty.encode_with_closure_ordinal(&mut e, ordinal)
+            .map_err(|error| error.0)?;
     }
     prefix.write(&e.into_bytes());
     Ok(prefix.into_bytes())
@@ -698,6 +828,64 @@ mod tests {
     }
 
     #[test]
+    fn shared_prefix_ordinals_match_fresh_numbering() {
+        let mut db = flux_hir::SourceDb::new();
+        let root = db.add("/dep/lib.rs", "pub struct Data; pub fn work() {}");
+        let mut dependency = flux_hir::collect_sources(
+            &mut db,
+            &[flux_hir::SourceCrate {
+                root,
+                name: Symbol::intern("dep"),
+                dependencies: Vec::new(),
+            }],
+        )
+        .items;
+        dependency.freeze();
+        let work = dependency
+            .functions
+            .values()
+            .find(|function| function.name == Symbol::intern("work"))
+            .unwrap()
+            .clone();
+        let dependency = Arc::new(dependency);
+        let prefix = DefinitionOrdinalPrefix::new(dependency.clone());
+        let root = db.add("/bin/main.rs", "fn work() {} fn main() { work(); }");
+        let mut items = flux_hir::collect_source_on(
+            &mut db,
+            (*dependency).clone(),
+            root,
+            Symbol::intern("bin"),
+            Vec::new(),
+        )
+        .items;
+        let compare = |items: &ItemTree| {
+            let reused = DefinitionKeys::new(items, &[]).with_prefix(&prefix);
+            assert!(reused.prefix.is_some());
+            let fresh = DefinitionKeys::new(items, &[]);
+            for kind in [
+                IdKind::Function,
+                IdKind::Struct,
+                IdKind::Const,
+                IdKind::Trait,
+            ] {
+                assert_eq!(reused.ordinals(kind), fresh.ordinals(kind));
+            }
+        };
+        compare(&items);
+        assert!(prefix.ordinals.0.iter().all(|table| table.get().is_some()));
+
+        // A suffix item owned by the dependency can collide with its prefix.
+        let duplicate = items.functions.alloc(work);
+        compare(&items);
+        assert_eq!(
+            DefinitionKeys::new(&items, &[])
+                .ordinals(IdKind::Function)
+                .unwrap()[duplicate.index()],
+            1
+        );
+    }
+
+    #[test]
     fn cached_definition_keys_match_uncached() {
         let mut db = flux_hir::SourceDb::new();
         let mut sources = Vec::new();
@@ -726,6 +914,7 @@ mod tests {
         let hashed = [(CrateId(1), [3; 32])];
         for hashes in [&[][..], &hashed[..]] {
             let mut keys = DefinitionKeys::new(items, hashes);
+            let worker = keys.fork();
             let mut definitions = Vec::new();
             definitions.extend(
                 items
@@ -754,6 +943,17 @@ mod tests {
                     definition_key(items, hashes, *kind, *raw).unwrap(),
                     "{kind:?} {raw}"
                 );
+            }
+            for kind in [
+                IdKind::Struct,
+                IdKind::Trait,
+                IdKind::Function,
+                IdKind::Const,
+            ] {
+                assert!(std::ptr::eq(
+                    keys.ordinals(kind).unwrap(),
+                    worker.ordinals(kind).unwrap()
+                ));
             }
             for (id, s) in items.structs.iter() {
                 let ty = Ty::tuple(&[Ty::adt(id, s.name, &[]), Ty::BOOL]);

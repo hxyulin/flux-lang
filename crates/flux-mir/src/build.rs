@@ -14,8 +14,8 @@ use flux_ty::{
 use crate::imported::ImportedMir;
 use crate::{
     AggregateKind, AssertMessage, BasicBlock, BasicBlockData, BinOp, Body, CaptureUse, Constant,
-    FileMir, Local, LocalDecl, LocalKind, Operand, Place, PlaceTy, ProjectionElem, Rvalue,
-    Statement, StatementKind, Terminator, TerminatorKind, UnOp,
+    FileMir, FunctionBodies, Local, LocalDecl, LocalKind, Operand, Place, PlaceTy, ProjectionElem,
+    Rvalue, Statement, StatementKind, Terminator, TerminatorKind, UnOp,
 };
 
 const MIN_BODY_CHECKS_PER_WORKER: usize = 64;
@@ -107,7 +107,7 @@ fn const_value_is_dropless(
 /// The embedded libraries' bodies are built and checked once per
 /// process (`crate::library`); a compilation copies those it reaches.
 pub fn build_file(hir: &Hir, typed: &TypedFile) -> FileMir {
-    build_file_inner(hir, typed, None, &[], crate::PanicStrategy::Abort, 1)
+    build_file_inner(hir, typed, None, &[], crate::PanicStrategy::Abort, 1, None)
 }
 
 /// Builds source and embedded-library MIR consistently for one panic strategy.
@@ -118,7 +118,7 @@ pub fn build_file_with_panic_strategy(
     typed: &TypedFile,
     strategy: crate::PanicStrategy,
 ) -> FileMir {
-    build_file_inner(hir, typed, None, &[], strategy, 1)
+    build_file_inner(hir, typed, None, &[], strategy, 1, None)
 }
 
 /// Builds and checks additional function roots, including otherwise unused library code.
@@ -133,7 +133,7 @@ pub fn build_file_with_roots_and_panic_strategy(
     roots: &[FunctionId],
     strategy: crate::PanicStrategy,
 ) -> FileMir {
-    build_file_inner(hir, typed, None, roots, strategy, 1)
+    build_file_inner(hir, typed, None, roots, strategy, 1, None)
 }
 
 /// Builds source MIR using already checked dependency templates and values.
@@ -160,7 +160,15 @@ pub fn build_file_from_with_panic_strategy(
     required_functions: &[FunctionId],
     strategy: crate::PanicStrategy,
 ) -> FileMir {
-    let mut mir = build_file_inner(hir, typed, Some(imported), required_functions, strategy, 1);
+    let mut mir = build_file_inner(
+        hir,
+        typed,
+        Some(imported),
+        required_functions,
+        strategy,
+        1,
+        None,
+    );
     if imported.mir().panic_strategy == strategy {
         imported.copy_bodies_into(&mut mir);
     }
@@ -227,6 +235,29 @@ pub fn build_local_file_from_with_workers(
     strategy: crate::PanicStrategy,
     workers: usize,
 ) -> FileMir {
+    build_local_file_reusing(
+        hir,
+        typed,
+        imported,
+        required_functions,
+        strategy,
+        workers,
+        None,
+    )
+}
+
+/// Builds local MIR with previously checked source functions supplied by the driver.
+/// Each supplied function must have the same lowered source, inferred types,
+/// and compilation inputs.
+pub fn build_local_file_reusing(
+    hir: &Hir,
+    typed: &TypedFile,
+    imported: &crate::imported::ImportedMir,
+    required_functions: &[FunctionId],
+    strategy: crate::PanicStrategy,
+    workers: usize,
+    checked_body: Option<&dyn Fn(FunctionId) -> Option<CheckedFunction>>,
+) -> FileMir {
     build_file_inner(
         hir,
         typed,
@@ -234,6 +265,7 @@ pub fn build_local_file_from_with_workers(
         required_functions,
         strategy,
         workers,
+        checked_body,
     )
 }
 
@@ -244,9 +276,18 @@ fn build_file_inner(
     required_functions: &[FunctionId],
     strategy: crate::PanicStrategy,
     workers: usize,
+    checked_body: Option<&dyn Fn(FunctionId) -> Option<CheckedFunction>>,
 ) -> FileMir {
     flux_ty::regions::with_projection_outlives_cache(&hir.items, &typed.sigs, || {
-        build_and_check_file(hir, typed, imported, required_functions, strategy, workers)
+        build_and_check_file(
+            hir,
+            typed,
+            imported,
+            required_functions,
+            strategy,
+            workers,
+            checked_body,
+        )
     })
 }
 
@@ -257,6 +298,7 @@ fn build_and_check_file(
     required_functions: &[FunctionId],
     strategy: crate::PanicStrategy,
     workers: usize,
+    checked_body: Option<&dyn Fn(FunctionId) -> Option<CheckedFunction>>,
 ) -> FileMir {
     if imported.is_some_and(|imported| imported.mir().panic_strategy != strategy) {
         return FileMir {
@@ -370,10 +412,11 @@ fn build_and_check_file(
             .map(|(id, _)| id)
             .filter(|&id| hir.is_program(id)),
     );
-    let mut bodies = ArenaMap::new();
+    let mut bodies = FunctionBodies::default();
     // The callees whose targets are queued already.
     let mut expanded = rustc_hash::FxHashSet::default();
     let mut lent = rustc_hash::FxHashSet::default();
+    let mut reused = rustc_hash::FxHashSet::default();
     while let Some(id) = queue.pop() {
         // Their callees were collected by required_functions before source checking.
         if imported.is_some_and(|i| i.mir().has_function_body(id)) {
@@ -400,27 +443,35 @@ fn build_and_check_file(
             continue;
         }
         // Checked below, after the patterns, unless it is shared.
-        let built = match provider {
-            Some(provider) => {
-                let Some(built) =
-                    provider.built(&hir.items, &typed.sigs, ClosureOwner::Function(id))
-                else {
-                    continue;
-                };
-                built
-            }
-            None => Built::function(hir, typed, id, strategy, imported),
+        let (body, built_closures) = if provider.is_none()
+            && let Some(checked) = checked_body.and_then(|reuse| reuse(id))
+        {
+            reused.insert(id);
+            (checked.body, checked.closures)
+        } else {
+            let built = match provider {
+                Some(provider) => {
+                    let Some(built) =
+                        provider.built(&hir.items, &typed.sigs, ClosureOwner::Function(id))
+                    else {
+                        continue;
+                    };
+                    built
+                }
+                None => Built::function(hir, typed, id, strategy, imported),
+            };
+            (built.body, built.closures)
         };
-        let mut callees = built.body.callees();
-        callees.extend(built.body.object_methods(&hir.items));
+        let mut callees = body.callees();
+        callees.extend(body.object_methods(&hir.items));
         for callee in callees {
             if expanded.insert(callee) {
                 queue.extend(flux_ty::call_targets(&hir.items, callee));
             }
         }
         // Its closures, innermost first, and what they call.
-        add_closures(built.closures, &mut queue);
-        bodies.insert(id, built.body);
+        add_closures(built_closures, &mut queue);
+        bodies.insert(id, body);
     }
     // Code that type checking should have ruled out, in a program
     // without errors: a bug in flux, which must not compile to a trap.
@@ -514,16 +565,17 @@ fn build_and_check_file(
         diagnostics
     };
     let parallel_threshold = 2 * MIN_BODY_CHECKS_PER_WORKER;
-    if workers > 1 && bodies.iter().take(parallel_threshold).count() == parallel_threshold {
+    let pending = || bodies.iter().filter(|(id, _)| !reused.contains(id));
+    if workers > 1 && pending().take(parallel_threshold).count() == parallel_threshold {
         diagnostics.extend(check_functions_in_parallel(
             hir,
             typed,
-            &bodies,
+            pending(),
             workers,
             check_function,
         ));
     } else {
-        for (id, body) in bodies.iter() {
+        for (id, body) in pending() {
             diagnostics.extend(check_function(id, body));
         }
     }
@@ -643,16 +695,16 @@ fn build_and_check_file(
 }
 
 /// Checks functions in parallel and returns their diagnostics in arena order.
-fn check_functions_in_parallel(
+fn check_functions_in_parallel<'a>(
     hir: &Hir,
     typed: &TypedFile,
-    bodies: &ArenaMap<flux_hir::Function, Body>,
+    bodies: impl Iterator<Item = (FunctionId, &'a Body)>,
     workers: usize,
     check: impl Fn(FunctionId, &Body) -> Vec<flux_hir::Diagnostic> + Sync,
 ) -> Vec<flux_hir::Diagnostic> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let mut queue: Vec<_> = bodies.iter().collect();
+    let mut queue: Vec<_> = bodies.collect();
     let workers = workers.min(queue.len() / MIN_BODY_CHECKS_PER_WORKER);
     // Start large bodies early so one worker does not inherit them all near
     // the end. Merge diagnostics independently of the work queue order.
@@ -726,6 +778,7 @@ fn parallel_body_checks_preserve_closure_diagnostics() {
             &[],
             crate::PanicStrategy::Abort,
             workers,
+            None,
         )
     };
     let serial = check(1);
@@ -738,7 +791,7 @@ fn parallel_body_checks_preserve_closure_diagnostics() {
 /// errors.
 fn bugs(
     hir: &Hir,
-    bodies: &ArenaMap<flux_hir::Function, Body>,
+    bodies: &FunctionBodies,
     closures: &rustc_hash::FxHashMap<(flux_ty::ClosureId, flux_ty::ClosureKind), Body>,
     consts: &ArenaMap<flux_hir::Const, Body>,
 ) -> Vec<flux_hir::Diagnostic> {
@@ -870,7 +923,9 @@ fn check_clean_patterns(
     if !has_deferred_patterns(typed) {
         return Default::default();
     }
-    let clean = |result: Option<&InferenceResult>| result.is_some_and(|r| r.diagnostics.is_empty());
+    let clean = |result: Option<&std::sync::Arc<InferenceResult>>| {
+        result.is_some_and(|r| r.diagnostics.is_empty())
+    };
     let shared = |owner| crate::imported::SharedMir::of(hir, imported, owner);
     let mut queue = Vec::new();
     let mut consts = ArenaMap::new();
@@ -889,7 +944,7 @@ fn check_clean_patterns(
             consts.insert(id, body);
         }
     }
-    let mut bodies = ArenaMap::new();
+    let mut bodies = FunctionBodies::default();
     // The callees whose targets are queued already.
     let mut expanded = rustc_hash::FxHashSet::default();
     while let Some(id) = queue.pop() {
@@ -928,6 +983,94 @@ fn has_deferred_patterns(typed: &TypedFile) -> bool {
         .any(|r| r.deferred_pats)
 }
 
+/// Checks one ordinary function using the previous check's constant tables.
+/// The caller must establish that its declaration and other inputs are still
+/// valid. A failed check or a body requiring cross-body work returns false.
+pub fn check_isolated_function(
+    hir: &Hir,
+    typed: &TypedFile,
+    function: FunctionId,
+    imported: &ImportedMir,
+    baseline: &FileMir,
+) -> bool {
+    checked_isolated_function(hir, typed, function, imported, baseline).is_some()
+}
+
+/// Returns the checked MIR of an ordinary function whose other inputs match.
+pub fn checked_isolated_function(
+    hir: &Hir,
+    typed: &TypedFile,
+    function: FunctionId,
+    imported: &ImportedMir,
+    baseline: &FileMir,
+) -> Option<CheckedFunction> {
+    let _queries = flux_solve::remember_solver_queries(&hir.items, &typed.sigs);
+    let _fields = flux_solve::remember_field_types(&typed.sigs);
+    let _headers = flux_solve::remember_impl_headers(&hir.items, &typed.sigs);
+    let owner = ClosureOwner::Function(function);
+    let result = &typed.bodies[function];
+    if !result.reusable()
+        || result.deferred_pats
+        || !result.opaques.is_empty()
+        || !result.missing_lens.is_empty()
+        || !result.new_arg_tys.is_empty()
+    {
+        return None;
+    }
+    flux_ty::regions::with_projection_outlives_cache(&hir.items, &typed.sigs, || {
+        let mut built = Built::function(
+            hir,
+            typed,
+            function,
+            baseline.panic_strategy,
+            Some(imported),
+        );
+        let bodies = || {
+            std::iter::once(&built.body).chain(built.closures.iter().map(|closure| &closure.body))
+        };
+        for body in bodies() {
+            if !body.bugs.is_empty()
+                || !body.promoted.is_empty()
+                || !body.inline_constants.is_empty()
+                || crate::auto_traits::constructs_coroutine(&hir.items, body)
+                || body.const_items().into_iter().any(|constant| {
+                    baseline
+                        .const_values
+                        .get(constant.konst, constant.args)
+                        .is_none()
+                })
+            {
+                return None;
+            }
+            let mut linted = false;
+            crate::lint::check(body, &typed.sigs, &baseline.const_values, |_, _| {
+                linted = true
+            });
+            if linted
+                || !crate::transmute::check(
+                    &hir.items,
+                    &typed.sigs,
+                    body,
+                    &closure_unsized_parameters(hir, owner),
+                    &baseline.discriminants,
+                )
+                .is_empty()
+            {
+                return None;
+            }
+        }
+        built.check(hir, typed, hir.items.functions[function].loc.file, false);
+        built.validate(hir, typed, owner);
+        (built.errors.is_empty()
+            && built.closure_errors.is_empty()
+            && imported.mir().deferred_error().is_none())
+        .then_some(CheckedFunction {
+            body: built.body,
+            closures: built.closures,
+        })
+    })
+}
+
 /// The checks of the patterns that name constants, with the values of
 /// the constants, evaluated from `bodies` and `consts` but those in
 /// `skip`; and the functions they fail in. With `report`, constants
@@ -935,7 +1078,7 @@ fn has_deferred_patterns(typed: &TypedFile) -> bool {
 fn check_patterns(
     hir: &Hir,
     typed: &TypedFile,
-    bodies: &ArenaMap<flux_hir::Function, Body>,
+    bodies: &FunctionBodies,
     consts: &ArenaMap<flux_hir::Const, Body>,
     skip: &[ConstId],
     report: bool,
@@ -1147,6 +1290,138 @@ pub(crate) struct BuiltClosure {
     pub(crate) shims: Vec<(flux_ty::ClosureKind, Body)>,
 }
 
+/// One successfully checked function and the MIR of its closures.
+#[derive(Clone)]
+pub struct CheckedFunction {
+    body: Body,
+    closures: Vec<BuiltClosure>,
+}
+
+impl CheckedFunction {
+    /// Checks whether the function's closures still have the same encoded MIR.
+    pub fn unchanged_closures(&self, mir: &FileMir, function: FunctionId) -> bool {
+        use flux_hir::flib::{Encode, Encoder};
+
+        let encode = |body: &Body| {
+            let mut encoder = Encoder::new();
+            body.encode(&mut encoder).ok()?;
+            Some(encoder.into_bytes())
+        };
+        self.closures_match(mir, function, |old, new| {
+            encode(old)
+                .zip(encode(new))
+                .is_some_and(|(old, new)| old == new)
+        })
+    }
+
+    fn closures_match(
+        &self,
+        mir: &FileMir,
+        function: FunctionId,
+        matches: impl Fn(&Body, &Body) -> bool,
+    ) -> bool {
+        let old_count = mir
+            .closures
+            .keys()
+            .filter(|(id, _)| id.owner == ClosureOwner::Function(function))
+            .count();
+        let new_count = self
+            .closures
+            .iter()
+            .map(|closure| 1 + closure.shims.len())
+            .sum();
+        old_count == new_count
+            && self.closures.iter().all(|closure| {
+                mir.closures
+                    .get(&(closure.id, closure.kind))
+                    .is_some_and(|body| matches(body, &closure.body))
+                    && closure.shims.iter().all(|(mode, shim)| {
+                        mir.closures
+                            .get(&(closure.id, *mode))
+                            .is_some_and(|body| matches(body, shim))
+                    })
+            })
+    }
+
+    /// Replaces an ordinary function and returns its previous body. The set
+    /// of constants evaluated by the full crate check stays the same.
+    pub fn replace(
+        self,
+        items: &flux_hir::ItemTree,
+        mir: &mut FileMir,
+        function: FunctionId,
+    ) -> Option<Body> {
+        let previous = mir.bodies.get(function)?;
+        let restricted = mir.restricted_builtin_functions().is_some();
+        let same_inputs = |before: &Body, after: &Body| {
+            !crate::auto_traits::constructs_coroutine(items, before)
+                && before.promoted.is_empty()
+                && before.inline_constants.is_empty()
+                && before.const_items() == after.const_items()
+                && (!restricted
+                    || (before.callees() == after.callees()
+                        && before.object_methods(items) == after.object_methods(items)))
+        };
+        if !same_inputs(previous, &self.body) {
+            return None;
+        }
+        // Restricted built-in providers contain only the bodies reached by
+        // the full crate check. Keep that reachability proof for closures too.
+        if !self.closures_match(mir, function, same_inputs) {
+            return None;
+        }
+        let previous = mir.bodies.insert(function, self.body);
+        mir.closures
+            .retain(|(id, _), _| id.owner != ClosureOwner::Function(function));
+        for closure in self.closures {
+            mir.closures
+                .insert((closure.id, closure.kind), closure.body);
+            for (mode, body) in closure.shims {
+                mir.closures.insert((closure.id, mode), body);
+            }
+        }
+        previous
+    }
+
+    /// Retains MIR that can be reused without replaying constant promotion.
+    pub fn retain(mir: &FileMir, function: FunctionId, types: &InferenceResult) -> Option<Self> {
+        let retain = |body: &Body| {
+            (body.promoted.is_empty() && body.inline_constants.is_empty()).then(|| body.clone())
+        };
+        let body = retain(mir.bodies.get(function)?)?;
+        let closures = types
+            .closures
+            .iter()
+            .map(|(expr, info)| {
+                use crate::ClosureKind;
+
+                let id = flux_ty::ClosureId {
+                    owner: ClosureOwner::Function(function),
+                    expr,
+                };
+                let kind = info.kind;
+                let body = retain(mir.closures.get(&(id, kind))?)?;
+                let shims = [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce]
+                    .into_iter()
+                    .filter(|&mode| mode != kind)
+                    .filter_map(|mode| {
+                        mir.closures
+                            .get(&(id, mode))
+                            .map(|body| (mode, body.clone()))
+                    })
+                    .collect();
+                Some(BuiltClosure {
+                    id,
+                    kind,
+                    body,
+                    shims,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Self { body, closures })
+    }
+}
+
 impl Built {
     /// Constant `konst`'s value and its closures, unchecked.
     pub(crate) fn konst(
@@ -1279,7 +1554,7 @@ impl Built {
 fn evaluate_consts(
     hir: &Hir,
     typed: &TypedFile,
-    bodies: &ArenaMap<flux_hir::Function, Body>,
+    bodies: &FunctionBodies,
     consts: &ArenaMap<flux_hir::Const, Body>,
     values: &mut crate::eval::ConstValues,
     discriminants: &mut crate::Discriminants,

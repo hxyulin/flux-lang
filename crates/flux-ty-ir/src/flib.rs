@@ -65,6 +65,15 @@ record!(ParamTy { index, name });
 impl Encode for ClosureId {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
         self.owner.encode(e)?;
+        if !matches!(e.positions, flux_hir::flib::Positions::Exact)
+            && let Some((function, closures)) = &e.closure_ordinals
+            && self.owner == ClosureOwner::Function(*function)
+        {
+            let ordinal = closures
+                .binary_search(&self.expr)
+                .map_err(|_| Error::new("missing closure ordinal"))?;
+            return (ordinal as u32).encode(e);
+        }
         self.expr.into_raw().encode(e)
     }
 }
@@ -564,6 +573,18 @@ impl Decode for FnSigTy {
 }
 impl Encode for Ty {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
+        self.encode_with_closure_ordinal(e, None)
+    }
+}
+
+impl Ty {
+    /// An executable symbol may number a closure within its owner. Keep
+    /// the real type as the interning key, including in nested signatures.
+    pub(crate) fn encode_with_closure_ordinal(
+        &self,
+        e: &mut Encoder,
+        ordinal: Option<u32>,
+    ) -> Result<(), Error> {
         e.nested(|e| {
             let raw = self.flib_cache_key();
             if let Some((wire, _)) = e.type_reference(raw)? {
@@ -656,7 +677,11 @@ impl Encode for Ty {
                 }
                 TyKind::Closure(a0, a1) => {
                     19u8.encode(e)?;
-                    a0.encode(e)?;
+                    let mut id = a0;
+                    if let Some(ordinal) = ordinal {
+                        id.expr = flux_hir::ExprId::from_raw(ordinal);
+                    }
+                    id.encode(e)?;
                     a1.encode(e)?;
                     Ok(())
                 }
@@ -800,6 +825,13 @@ impl DecodedSignatureRows {
         rows.decode_flib_rows(d)?;
         d.finish()?;
         Ok(Self(rows))
+    }
+
+    /// Builds the indexes for a complete item tree once its HIR is available.
+    pub fn finish(self, items: &ItemTree) -> Signatures {
+        let mut signatures = *self.0;
+        signatures.rebuild_flib_indexes(items);
+        signatures
     }
 
     /// Publishes records in dependency order, after their HIR is available.
@@ -969,10 +1001,16 @@ impl Signatures {
     /// The caller publishes this snapshot only after every section validates.
     pub fn decode_flib_into(&mut self, d: &mut Decoder<'_>, items: &ItemTree) -> Result<(), Error> {
         self.decode_flib_rows(d)?;
+        self.rebuild_flib_indexes(items);
+        Ok(())
+    }
+
+    /// Restore lookup tables when a dependency snapshot forked for source
+    /// extension goes straight to code generation without a source crate.
+    pub fn rebuild_flib_indexes(&mut self, items: &ItemTree) {
         self.impl_index = crate::impl_index::ImplIndex::new(items, self);
         self.traits_in_scope = crate::in_scope::TraitsInScope::new(items);
         self.builtins = Builtins::of(items);
-        Ok(())
     }
 
     /// Decodes the signatures of an appended HIR archive. The existing item
@@ -1358,6 +1396,37 @@ mod tests {
 mod type_form_tests {
     use super::*;
     use flux_intern::Symbol;
+
+    #[test]
+    fn closure_ordinals_only_affect_native_hashes() {
+        let entry = FunctionId::from_raw(4);
+        let owner = ClosureOwner::Function(entry);
+        let encode = |raw, hashing| {
+            let expr = flux_hir::ExprId::from_raw(raw);
+            let mut encoder = Encoder::new();
+            encoder.closure_ordinals = Some((entry, vec![expr]));
+            if hashing {
+                encoder.positions = flux_hir::flib::Positions::Omitted;
+            }
+            ClosureId { owner, expr }.encode(&mut encoder).unwrap();
+            encoder.into_bytes()
+        };
+        assert_eq!(encode(5, true), encode(6, true));
+        assert_ne!(encode(5, false), encode(6, false));
+
+        let types = crate::type_identity::TypeIds::default();
+        let id = ClosureId {
+            owner,
+            expr: flux_hir::ExprId::from_raw(5),
+        };
+        let ty = Ty::tuple(&[Ty::closure(
+            id,
+            &[ClosureKind::Fn.as_ty(), Ty::UNIT, Ty::UNIT],
+        )]);
+        types.0.lock().unwrap().insert(ty, 1);
+        assert!(types.observes_closure(owner));
+        assert!(!types.observes_closure(ClosureOwner::Function(FunctionId::from_raw(3))));
+    }
 
     #[test]
     fn every_checked_type_constructor_round_trips() {

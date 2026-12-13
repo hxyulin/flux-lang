@@ -63,6 +63,8 @@ pub use projection::Projection;
 pub mod validate;
 pub mod vtable;
 
+use std::sync::Arc;
+
 use flux_arena::{Arena, ArenaMap, Idx};
 use flux_hir::{FunctionId, StructId};
 use flux_intern::Symbol;
@@ -102,11 +104,13 @@ pub fn discriminant_bits(
 }
 
 pub use build::{
-    build, build_closure_with_panic_strategy, build_file, build_file_from, build_file_from_owned,
-    build_file_from_owned_with_panic_strategy, build_file_from_owned_with_workers,
-    build_file_from_with_panic_strategy, build_file_with_panic_strategy, build_file_with_roots,
+    CheckedFunction, build, build_closure_with_panic_strategy, build_file, build_file_from,
+    build_file_from_owned, build_file_from_owned_with_panic_strategy,
+    build_file_from_owned_with_workers, build_file_from_with_panic_strategy,
+    build_file_with_panic_strategy, build_file_with_roots,
     build_file_with_roots_and_panic_strategy, build_local_file_from_with_workers,
-    build_with_panic_strategy, check_clean_bodies, check_clean_bodies_from,
+    build_local_file_reusing, build_with_panic_strategy, check_clean_bodies,
+    check_clean_bodies_from, check_isolated_function, checked_isolated_function,
     closure_shims_with_panic_strategy,
 };
 pub use lens::{check_file, check_file_from, check_file_from_with_inference};
@@ -184,6 +188,42 @@ pub struct Body {
 }
 
 impl Body {
+    /// Moves the spans of a checked body to a new revision of its file.
+    /// The caller can discard the body on failure after a partial move.
+    pub fn relocate_source_ranges(
+        &mut self,
+        relocate: &dyn Fn(TextRange) -> Option<TextRange>,
+    ) -> Option<()> {
+        if !self.init_errors.is_empty() || !self.bugs.is_empty() {
+            return None;
+        }
+        for (_, _, range) in &mut self.region_annotations {
+            *range = relocate(*range)?;
+        }
+        for (_, _, _, range) in &mut self.region_relations {
+            *range = relocate(*range)?;
+        }
+        for block in self.blocks.values_mut() {
+            block.terminator.range = relocate(block.terminator.range)?;
+            for statement in &mut block.statements {
+                statement.range = relocate(statement.range)?;
+            }
+        }
+        for (range, _) in &mut self.live_drops {
+            *range = relocate(*range)?;
+        }
+        for capture in &mut self.capture_uses {
+            capture.range = relocate(capture.range)?;
+        }
+        for span in self.fn_spans.values_mut() {
+            *span = relocate(TextRange::empty(*span))?.start();
+        }
+        for body in &mut self.inline_constants {
+            body.relocate_source_ranges(relocate)?;
+        }
+        Some(())
+    }
+
     /// Whether this body requires exceptional control-flow lowering.
     pub fn has_unwind(&self) -> bool {
         self.blocks.values().any(|block| {
@@ -1059,12 +1099,86 @@ impl TerminatorKind {
     }
 }
 
+/// Eager function bodies. Indexed inputs leave gaps in this table, and
+/// checked graph forks can share the bodies that are present.
+#[derive(Debug, Clone, Default)]
+pub struct FunctionBodies(ArenaMap<flux_hir::Function, Arc<Body>>);
+
+impl FunctionBodies {
+    pub fn insert(&mut self, id: FunctionId, body: Body) -> Option<Body> {
+        self.0.insert(id, Arc::new(body)).map(Arc::unwrap_or_clone)
+    }
+
+    pub fn remove(&mut self, id: FunctionId) -> Option<Body> {
+        self.0.remove(id).map(Arc::unwrap_or_clone)
+    }
+
+    pub fn get(&self, id: FunctionId) -> Option<&Body> {
+        self.0.get(id).map(Arc::as_ref)
+    }
+
+    pub fn get_mut(&mut self, id: FunctionId) -> Option<&mut Body> {
+        self.0.get_mut(id).map(Arc::make_mut)
+    }
+
+    pub fn contains(&self, id: FunctionId) -> bool {
+        self.0.contains(id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (FunctionId, &Body)> {
+        self.0.iter().map(|(id, body)| (id, body.as_ref()))
+    }
+
+    fn append(&mut self, source: Self) {
+        for (id, body) in source.0.into_entries() {
+            self.0.insert(id, body);
+        }
+    }
+
+    fn copy_into(&self, target: &mut Self) {
+        for (id, body) in self.0.iter() {
+            target.0.insert(id, body.clone());
+        }
+    }
+}
+
+impl std::ops::Index<FunctionId> for FunctionBodies {
+    type Output = Body;
+
+    fn index(&self, id: FunctionId) -> &Body {
+        &self.0[id]
+    }
+}
+
+#[test]
+fn cloned_function_bodies_keep_mutations_private() {
+    let first = FunctionId::from_raw(1);
+    let last = FunctionId::from_raw(4096);
+    let mut original = FunctionBodies::default();
+    original.insert(first, Body::empty(Some(first)));
+    original.insert(last, Body::empty(Some(last)));
+
+    let mut fork = original.clone();
+    assert!(std::ptr::eq(&original[first], &fork[first]));
+    fork.get_mut(first)
+        .unwrap()
+        .c_strings
+        .push(Box::from(&b"fork"[..]));
+    assert!(original[first].c_strings.is_empty());
+    assert_eq!(fork[first].c_strings[0].as_ref(), b"fork");
+    assert!(std::ptr::eq(&original[last], &fork[last]));
+    assert_eq!(
+        fork.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        [first, last]
+    );
+}
+
 /// The MIR of a file: one body per function with a body.
 #[derive(Debug, Default)]
 pub struct FileMir {
     /// Semantic build mode, including generated bodies that have no source calls.
     pub panic_strategy: PanicStrategy,
-    pub bodies: flux_arena::ArenaMap<flux_hir::Function, Body>,
+    pub bodies: FunctionBodies,
     /// Indexed templates from already built dependency objects.
     pub deferred_functions: flib::DeferredFunctions,
     /// Each closure's body, as the method of each `Fn`-family trait it
@@ -1090,9 +1204,41 @@ pub struct FileMir {
 }
 
 impl FileMir {
+    /// Forks loaded import records before binding them to a source crate.
+    /// Rows already validated during loading keep their IDs. Unread rows
+    /// use the extended graph's own validation context and decoding budget.
+    pub fn fork_imports(&self) -> Self {
+        let mut budget = flux_hir::flib::AllocationBudget::forked_copies();
+        let mut mir = self.copy_imports(self.deferred_functions.fork_imports(&mut budget));
+        mir.const_values.deferred = self.const_values.deferred.fork_imports(&mut budget);
+        mir
+    }
+
+    fn copy_imports(&self, deferred_functions: flib::DeferredFunctions) -> Self {
+        Self {
+            panic_strategy: self.panic_strategy,
+            bodies: self.bodies.clone(),
+            deferred_functions,
+            closures: self.closures.clone(),
+            consts: self.consts.clone(),
+            const_values: self.const_values.clone(),
+            discriminants: self.discriminants.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Templates borrowed from a separately compiled built-in suite.
     pub fn shared_builtin_mir(&self) -> Option<&FileMir> {
         Some(&self.deferred_functions.builtin_prefix.as_ref()?.suite)
+    }
+
+    /// The selected built-in templates when a compilation borrows a subset.
+    pub fn restricted_builtin_functions(&self) -> Option<&rustc_hash::FxHashSet<FunctionId>> {
+        self.deferred_functions
+            .builtin_prefix
+            .as_ref()?
+            .reached
+            .as_ref()
     }
 
     /// The borrowed suite's functions, if it decodes them on first use.
@@ -1102,7 +1248,7 @@ impl FileMir {
 
     /// The functions of a built-in suite that decodes them on first use.
     pub fn staged_functions(&self) -> Option<&flib::StagedFunctions> {
-        self.deferred_functions.staged.as_ref()
+        self.deferred_functions.staged.as_deref()
     }
 
     pub fn has_function_body(&self, id: FunctionId) -> bool {
@@ -1149,16 +1295,35 @@ impl FileMir {
         }
     }
 
+    /// The number of decoded and indexed closure groups.
+    pub fn deferred_closure_group_counts(&self) -> (usize, usize) {
+        self.deferred_functions.closures.counts()
+    }
+
+    /// Keys of eager and indexed closure bodies in this crate's MIR table.
+    pub fn closure_keys(&self) -> impl Iterator<Item = (ClosureId, ClosureKind)> + '_ {
+        self.closures
+            .keys()
+            .copied()
+            .chain(self.deferred_functions.closures.keys())
+    }
+
+    pub(crate) fn has_closure(&self, key: &(ClosureId, ClosureKind)) -> bool {
+        self.closures.contains_key(key) || self.deferred_functions.closures.contains(key)
+    }
+
     pub fn closure_body(&self, id: ClosureId, kind: ClosureKind) -> Option<&Body> {
         let key = (id, kind);
         self.closures
             .get(&key)
+            .or_else(|| self.deferred_functions.closures.get(self, &key))
             .or_else(|| self.shared_builtin_mir()?.closures.get(&key))
     }
 
     pub fn deferred_error(&self) -> Option<&flux_hir::flib::Error> {
         self.deferred_functions
             .error()
+            .or_else(|| self.deferred_functions.closures.error())
             .or_else(|| self.const_values.deferred.error())
             .or_else(|| self.shared_staged_functions()?.error())
     }

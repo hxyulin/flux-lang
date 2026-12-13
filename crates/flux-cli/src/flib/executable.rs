@@ -8,7 +8,7 @@ use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error};
 use crate::flib::digest;
 
 /// The stat fields that change whenever a file's content is replaced or written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Stamp {
     device: u64,
     inode: u64,
@@ -20,6 +20,20 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
+    pub(crate) fn file_len(self) -> u64 {
+        self.size
+    }
+
+    pub(crate) fn settled_file(path: &Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        let stamp = Self::of(&metadata);
+        (metadata.is_file() && stamp.settled()).then_some(stamp)
+    }
+
+    pub(crate) fn same_file(self, other: Self) -> bool {
+        cfg!(unix) && self.device == other.device && self.inode == other.inode
+    }
+
     #[cfg(unix)]
     pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;

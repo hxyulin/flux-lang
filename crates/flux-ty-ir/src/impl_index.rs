@@ -3,6 +3,8 @@
 //! for overlap, need only look at the blocks for types with its
 //! constructor, and at those that may be for any type.
 
+use std::sync::Arc;
+
 use flux_hir::{FunctionId, ImplId, ItemTree, StructId, TraitId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -56,7 +58,10 @@ pub fn head(ty: Ty) -> Option<Head> {
 /// The `impl` blocks of each trait, as positions in its
 /// [`ItemTree::trait_impls`] entry, by the constructor of their type.
 #[derive(Debug, Clone, Default)]
-pub struct ImplIndex {
+pub struct ImplIndex(Arc<ImplRows>);
+
+#[derive(Debug, Clone, Default)]
+struct ImplRows {
     /// The blocks for types with each constructor, in source order.
     by_head: FxHashMap<(TraitId, Head), Vec<u32>>,
     /// The blocks that may be for any type (`impl<T> Tr for T`), or whose
@@ -70,6 +75,11 @@ pub struct ImplIndex {
 }
 
 impl ImplIndex {
+    /// A fork for extension can discard the index even when the graph has impls.
+    pub fn is_empty(&self) -> bool {
+        self.0.impls.is_empty()
+    }
+
     /// Indexes the `impl` blocks of every trait in `items` by the types
     /// `sigs` has for them.
     pub fn new(items: &ItemTree, sigs: &Signatures) -> ImplIndex {
@@ -84,18 +94,19 @@ impl ImplIndex {
         items: &ItemTree,
         self_types: &flux_arena::LayeredArenaMap<flux_hir::Impl, Ty>,
     ) {
+        let rows = Arc::make_mut(&mut self.0);
         for (&t, impls) in &items.trait_impls {
-            let indexed = self.impls.entry(t).or_default();
+            let indexed = rows.impls.entry(t).or_default();
             let start = indexed.len();
             for (offset, &imp) in impls[start..].iter().enumerate() {
                 let list = match self_types.get(imp).copied().and_then(head) {
-                    Some(head) => self.by_head.entry((t, head)).or_default(),
-                    None => self.blanket.entry(t).or_default(),
+                    Some(head) => rows.by_head.entry((t, head)).or_default(),
+                    None => rows.blanket.entry(t).or_default(),
                 };
                 list.push((start + offset) as u32);
                 let params = items.impls[imp].generics.params.iter().zip(0..);
                 let unsized_params = params.filter(|(param, _)| param.maybe_unsized);
-                self.maybe_unsized
+                rows.maybe_unsized
                     .extend(unsized_params.map(|(_, index)| (imp, index)));
             }
             indexed.extend_from_slice(&impls[start..]);
@@ -115,7 +126,7 @@ impl ImplIndex {
 
     /// [`ImplIndex::matching`], from the items this was made from.
     pub fn matching_of(&self, t: TraitId, ty: Ty) -> ImplsFor<'_> {
-        let impls = self.impls.get(&t).map_or(&[][..], Vec::as_slice);
+        let impls = self.0.impls.get(&t).map_or(&[][..], Vec::as_slice);
         self.matching_in(impls, t, ty)
     }
 
@@ -125,7 +136,7 @@ impl ImplIndex {
             None if ty != Ty::ERROR => ImplsFor {
                 impls,
                 some: Some(&[]),
-                blanket: self.blanket.get(&t).map_or(&[][..], |v| v),
+                blanket: self.0.blanket.get(&t).map_or(&[][..], |v| v),
                 next: 0,
             },
             None => ImplsFor {
@@ -145,12 +156,12 @@ impl ImplIndex {
 
     /// Whether parameter `index` of `imp`, a trait's block, is `?Sized`.
     pub fn maybe_unsized(&self, imp: ImplId, index: u32) -> bool {
-        self.maybe_unsized.contains(&(imp, index))
+        self.0.maybe_unsized.contains(&(imp, index))
     }
 
     /// Whether an impl names this ADT as its outermost self type.
     pub fn has_nominal_impl(&self, trait_: TraitId, strukt: StructId) -> bool {
-        self.by_head.contains_key(&(trait_, Head::Adt(strukt)))
+        self.0.by_head.contains_key(&(trait_, Head::Adt(strukt)))
     }
 
     /// The `impl` blocks of `t` that may be for a type with constructor
@@ -211,8 +222,8 @@ impl ImplIndex {
         };
         ImplsFor {
             impls,
-            some: Some(self.by_head.get(&(t, head)).map_or(&[][..], before)),
-            blanket: self.blanket.get(&t).map_or(&[][..], before),
+            some: Some(self.0.by_head.get(&(t, head)).map_or(&[][..], before)),
+            blanket: self.0.blanket.get(&t).map_or(&[][..], before),
             next: 0,
         }
     }

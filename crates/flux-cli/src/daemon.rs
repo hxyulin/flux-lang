@@ -16,9 +16,9 @@
 //! signals. Doctest examples still run in the daemon.
 //!
 //! Between requests, a watching daemon polls the sources of the local
-//! packages its last build planned. Once they have changed and then stayed
-//! unchanged for one poll, it runs that build or check again with its
-//! output discarded, so the next one finds its crates fresh. That build
+//! packages its last build planned. Once they have changed and stayed
+//! unchanged through a short follow-up poll, it runs that build or check again
+//! with its output discarded, so the next one finds its crates fresh. That build
 //! still runs in full and prints the result, so output never comes from the
 //! background build.
 
@@ -33,8 +33,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
+use crate::flib::executable::Stamp;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags,
@@ -62,7 +65,21 @@ const IGNORED_VARIABLES: [&str; 13] = [
 ];
 
 /// How often an idle watching daemon looks at its sources.
-const POLL: Duration = Duration::from_millis(150);
+const WATCH_INTERVAL: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 150_000_000,
+};
+
+/// Confirm a save has settled without waiting for another full idle interval.
+const WATCH_DEBOUNCE: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 30_000_000,
+};
+
+const WATCH_NOW: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 0,
+};
 
 static SERVING: AtomicBool = AtomicBool::new(false);
 
@@ -98,11 +115,14 @@ struct Request {
 
 /// The daemon's socket: `FLUX_DAEMON_SOCKET`, or one named after the
 /// compiler executable.
-fn socket_path() -> Result<PathBuf, String> {
+fn socket_path(compiler: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("FLUX_DAEMON_SOCKET") {
         return Ok(PathBuf::from(path));
     }
-    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let executable = match compiler {
+        Some(path) => path.to_path_buf(),
+        None => std::env::current_exe().map_err(|e| e.to_string())?,
+    };
     let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
     let digest = crate::flib::digest(executable.as_os_str().as_bytes());
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -176,13 +196,23 @@ fn run_deferred(programs: Vec<Deferred>) -> ExitCode {
     code
 }
 
-/// Runs `args` in a daemon if one is listening, and returns its exit code.
-/// `None` means the caller builds itself.
-pub(crate) fn forward(args: &[OsString]) -> Option<ExitCode> {
+pub(crate) enum Forwarded {
+    Finished(ExitCode),
+    Declined,
+}
+
+/// Asks the compiler's daemon to run a request. The launcher supplies the
+/// sibling compiler's path when it connects directly.
+pub(crate) fn forward(args: &[OsString], compiler: Option<&Path>) -> Option<Forwarded> {
     if std::env::var_os("FLUX_DAEMON").is_some_and(|value| value == "0") {
         return None;
     }
-    let mut stream = UnixStream::connect(socket_path().ok()?).ok()?;
+    if compiler.is_some_and(|path| {
+        !path.is_file() || rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_err()
+    }) {
+        return None;
+    }
+    let mut stream = UnixStream::connect(socket_path(compiler).ok()?).ok()?;
     let request = Request {
         args: args.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
         directory: std::env::current_dir().ok()?.into_os_string().into_vec(),
@@ -191,55 +221,57 @@ pub(crate) fn forward(args: &[OsString]) -> Option<ExitCode> {
             .collect(),
     };
     let request = postcard::to_allocvec(&request).ok()?;
+    let length = u32::try_from(request.len()).ok()?.to_le_bytes();
     let (input, output, error) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
     let streams = [input.as_fd(), output.as_fd(), error.as_fd()];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     control.push(SendAncillaryMessage::ScmRights(&streams));
-    rustix::net::sendmsg(
-        &stream,
-        &[IoSlice::new(GREETING)],
-        &mut control,
-        SendFlags::empty(),
-    )
-    .ok()?;
-    stream
-        .write_all(&(request.len() as u32).to_le_bytes())
-        .ok()?;
-    stream.write_all(&request).ok()?;
+    let mut packet = [
+        IoSlice::new(GREETING),
+        IoSlice::new(&length),
+        IoSlice::new(&request),
+    ];
+    let sent = rustix::net::sendmsg(&stream, &packet, &mut control, SendFlags::empty()).ok()?;
+    let mut parts = packet.as_mut_slice();
+    IoSlice::advance_slices(&mut parts, sent);
+    for part in parts {
+        stream.write_all(part).ok()?;
+    }
     let mut answer = [0];
     stream.read_exact(&mut answer).ok()?;
     match answer[0] {
         b'A' => {
             // The build has the streams now. Wait for its exit code.
             let mut code = [0];
-            match stream.read_exact(&mut code) {
+            let code = match stream.read_exact(&mut code) {
                 Ok(()) if code[0] == 0 => {
                     let mut programs = Vec::new();
                     if stream.read_to_end(&mut programs).is_err() {
                         eprintln!("error: the flux daemon stopped during the build");
-                        return Some(ExitCode::from(2));
+                        return Some(Forwarded::Finished(ExitCode::from(2)));
                     }
-                    Some(match postcard::from_bytes(&programs) {
+                    match postcard::from_bytes(&programs) {
                         Ok(programs) => run_deferred(programs),
                         Err(error) => {
                             eprintln!("error: the flux daemon sent a bad answer: {error}");
                             ExitCode::from(2)
                         }
-                    })
+                    }
                 }
-                Ok(()) => Some(ExitCode::from(code[0])),
+                Ok(()) => ExitCode::from(code[0]),
                 Err(_) => {
                     eprintln!("error: the flux daemon stopped during the build");
-                    Some(ExitCode::from(2))
+                    ExitCode::from(2)
                 }
-            }
+            };
+            Some(Forwarded::Finished(code))
         }
         _ => {
             let mut reason = String::new();
             let _ = stream.read_to_string(&mut reason);
             eprintln!("note: not using the flux daemon: {reason}");
-            None
+            Some(Forwarded::Declined)
         }
     }
 }
@@ -251,11 +283,9 @@ struct State {
     files: Vec<(PathBuf, Option<Stamp>)>,
 }
 
-type Stamp = (u64, std::time::SystemTime);
-
 fn stamp(path: &Path) -> Option<Stamp> {
     let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
+    Some(Stamp::of(&metadata))
 }
 
 fn environment(
@@ -291,13 +321,12 @@ impl State {
     }
 
     /// The variables whose values differ, by name.
-    fn differences(&self, request: &Request) -> Vec<String> {
-        let theirs = environment(request.environment.iter().map(|(name, value)| {
-            (
-                OsString::from_vec(name.clone()),
-                OsString::from_vec(value.clone()),
-            )
-        }));
+    fn differences(&self, variables: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<String> {
+        let theirs = environment(
+            variables
+                .into_iter()
+                .map(|(name, value)| (OsString::from_vec(name), OsString::from_vec(value))),
+        );
         let mut names: Vec<_> = self
             .environment
             .iter()
@@ -386,11 +415,12 @@ impl Watch {
                 (previous.packages, previous.lockfile)
             }
         };
-        // A file saved while the build ran may not be in it.
+        // A file saved while the build ran may not be in it. Change time
+        // catches atomic replacements that preserve modification time.
         let built = sources(&packages, &lockfile)
             .into_iter()
             .map(|(path, stamp)| {
-                let stamp = stamp.filter(|&(_, modified)| modified < started);
+                let stamp = stamp.filter(|stamp| stamp.changed_before(started));
                 (path, stamp)
             })
             .collect();
@@ -430,7 +460,7 @@ impl Drop for Socket {
 /// Serves builds until the compiler changes on disk. A watching daemon
 /// builds again in the background after the last build's sources change.
 pub(crate) fn serve(watching: bool) -> Result<ExitCode, String> {
-    let path = socket_path()?;
+    let path = socket_path(None)?;
     if UnixStream::connect(&path).is_ok() {
         return Err(format!(
             "a flux daemon for this compiler is already listening on {}",
@@ -451,43 +481,61 @@ pub(crate) fn serve(watching: bool) -> Result<ExitCode, String> {
     SERVING.store(true, Ordering::Relaxed);
     flux_codegen::enable_reuse();
     eprintln!("flux daemon: listening on {}", path.display());
-    listener
-        .set_nonblocking(watching)
-        .map_err(|e| e.to_string())?;
-    let mut watch = None;
+    let mut readiness = [PollFd::new(&listener, PollFlags::IN)];
+    let mut watch: Option<Watch> = None;
+    let mut timeout = None;
     loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if !watch.as_mut().is_some_and(Watch::settled) {
-                    std::thread::sleep(POLL);
+        match poll(&mut readiness, timeout) {
+            Ok(0) => {
+                let Some(current) = watch.as_mut() else {
+                    timeout = None;
+                    continue;
+                };
+                if !current.settled() {
+                    timeout = Some(if current.seen.is_some() {
+                        &WATCH_DEBOUNCE
+                    } else {
+                        &WATCH_INTERVAL
+                    });
                     continue;
                 }
                 if state.compiler_changed() {
                     break;
                 }
                 match rebuild(&own, &mut watch) {
-                    Ok(true) => continue,
+                    Ok(true) => {}
                     Ok(false) => break,
                     Err(error) => {
                         eprintln!("flux daemon: {error}");
                         watch = None;
-                        continue;
                     }
                 }
+                timeout = watch.as_ref().map(|_| &WATCH_NOW);
+                continue;
             }
-            Err(_) => continue,
-        };
-        // Accepted sockets inherit the listener's non-blocking mode.
-        if let Err(error) = stream.set_nonblocking(false) {
-            eprintln!("flux daemon: {error}");
-            continue;
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(format!("cannot wait for daemon requests: {error}")),
         }
+        let (stream, _) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(format!("cannot accept daemon request: {error}")),
+        };
         match handle(&state, &own, stream, watching.then_some(&mut watch)) {
             Ok(true) => {}
             Ok(false) => break,
             Err(error) => eprintln!("flux daemon: {error}"),
         }
+        // Check for saves made during the request as soon as the queue is idle.
+        timeout = watch.as_ref().map(|_| &WATCH_NOW);
     }
     eprintln!("flux daemon: stopped");
     Ok(ExitCode::SUCCESS)
@@ -512,7 +560,7 @@ fn handle(
         );
         return Ok(false);
     }
-    let differences = state.differences(&request);
+    let differences = state.differences(request.environment);
     if !differences.is_empty() {
         let shown = differences.iter().take(5).cloned().collect::<Vec<_>>();
         let more = differences.len().saturating_sub(shown.len());
@@ -544,6 +592,8 @@ fn handle(
         let programs = postcard::to_allocvec(&programs).map_err(|e| e.to_string())?;
         let _ = stream.write_all(&programs);
     }
+    // The client reads to EOF before it can exit or start a deferred program.
+    drop(stream);
     if let Some(watch) = watch {
         *watch = Watch::after(watch.take(), args, directory, started);
     }
@@ -618,13 +668,19 @@ fn receive(stream: &UnixStream) -> Result<(Streams, Request), String> {
             fds.extend(rights);
         }
     }
-    if received.bytes != GREETING.len() || greeting != *GREETING {
+    if received.bytes == 0 || greeting[..received.bytes] != GREETING[..received.bytes] {
         return Err("a client sent an unknown greeting".into());
     }
     let [input, output, error]: [OwnedFd; 3] = fds
         .try_into()
         .map_err(|_| "a client sent no standard streams")?;
     let mut stream = stream;
+    stream
+        .read_exact(&mut greeting[received.bytes..])
+        .map_err(|e| e.to_string())?;
+    if greeting != *GREETING {
+        return Err("a client sent an unknown greeting".into());
+    }
     let mut length = [0; 4];
     stream.read_exact(&mut length).map_err(|e| e.to_string())?;
     let length = u32::from_le_bytes(length);

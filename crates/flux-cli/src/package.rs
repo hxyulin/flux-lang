@@ -46,7 +46,7 @@ pub(crate) struct Options {
     macro_host_compiler: MacroHostCompiler,
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum MacroHostCompiler {
     Rustc,
     Flux,
@@ -69,10 +69,11 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
     // CLI parsing, final driver error formatting and process teardown are outside.
     let (plan, compiled) = {
         let mut timings = build::Timings::new(options.timings, "package compile scoped elapsed");
-        let panic_strategy = crate::cargo::profile_panic_strategy(
+        let profile = crate::cargo::Profile::read(
             &options.manifest_path,
             options.optimize || options.fast_build,
         )?;
+        let panic_strategy = profile.panic_strategy()?;
         crate::builtins::initialize_for_strategy(panic_strategy)?;
         let _strategy = crate::builtins::strategy_scope(panic_strategy)?;
         let plan = plan(options, &mut timings)?;
@@ -90,14 +91,8 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             fast_build: options.fast_build,
             optimize_build_script: false,
             timings: options.timings,
-            debug_assertions: Some(crate::cargo::profile_debug_assertions(
-                &options.manifest_path,
-                options.optimize || options.fast_build,
-            )?),
-            codegen_units: crate::cargo::profile_codegen_units(
-                &options.manifest_path,
-                options.optimize || options.fast_build,
-            )?,
+            debug_assertions: Some(profile.debug_assertions()?),
+            codegen_units: profile.codegen_units()?,
             jit: false,
         };
         let compiled = compile_libraries(&plan, build_options)?;

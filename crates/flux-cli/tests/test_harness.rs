@@ -312,6 +312,40 @@ pub fn debug_only_documentation(){}
     );
     success(&ran);
     assert!(String::from_utf8_lossy(&ran.stdout).ends_with("binary\n"));
+    let build_jit = || {
+        run(
+            root,
+            "build-jit-again",
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .args([
+                    "build",
+                    "--offline",
+                    "--jit",
+                    "--timings",
+                    "--manifest-path",
+                ])
+                .arg(root.join("Cargo.toml")),
+        )
+    };
+    let verify_image = || {
+        let output = run(root, "jit-image", &mut Command::new(&binary));
+        success(&output);
+        assert_eq!(output.stdout, b"binary\n");
+    };
+    let fresh = build_jit();
+    success(&fresh);
+    let stderr = String::from_utf8_lossy(&fresh.stderr);
+    assert!(
+        stderr.contains("Fresh harness_probe") && !stderr.contains("Compiling harness_probe"),
+        "{stderr}"
+    );
+    verify_image();
+    std::fs::write(&binary, b"invalid image").unwrap();
+    let rebuilt = build_jit();
+    success(&rebuilt);
+    let stderr = String::from_utf8_lossy(&rebuilt.stderr);
+    assert!(stderr.contains("jit image"), "{stderr}");
+    verify_image();
     let docs = run(
         root,
         "docs-only",

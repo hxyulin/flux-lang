@@ -20,6 +20,8 @@ enum Command {
     BuildUnit { request: PathBuf },
     #[command(hide = true)]
     PackageDriver {
+        #[arg(long, hide = true)]
+        no_daemon: bool,
         #[command(subcommand)]
         command: cargo::Command,
     },
@@ -179,7 +181,7 @@ impl BuildArgs {
         options
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BuildOptions {
     pub(crate) optimize: bool,
     pub(crate) fast_build: bool,
@@ -215,12 +217,18 @@ impl BuildOptions {
         }
     }
 
+    pub(crate) fn compact_debug(&self) -> bool {
+        !self.optimized() && std::env::var_os("FLUX_EXPERIMENT_COMPACT_DEBUG").is_some()
+    }
+
     pub(crate) fn object_options(&self) -> flux_codegen::ObjectOptions {
         flux_codegen::ObjectOptions {
             optimization: if self.fast_build {
                 flux_codegen::ObjectOptimization::FastBuild
             } else if self.optimize_build_script {
                 flux_codegen::ObjectOptimization::BuildScript
+            } else if self.compact_debug() {
+                flux_codegen::ObjectOptimization::CompactDebug
             } else {
                 flux_codegen::ObjectOptimization::Tier(self.tier())
             },
@@ -380,16 +388,20 @@ pub fn compiler_main() -> ExitCode {
             }
         };
     }
-    if let Command::PackageDriver { command } = &cli.command {
-        if matches!(
-            command,
-            cargo::Command::Build { .. }
-                | cargo::Command::Check { .. }
-                | cargo::Command::Run { .. }
-                | cargo::Command::Test { .. }
-        ) {
+    if let Command::PackageDriver { no_daemon, command } = &cli.command {
+        if !no_daemon
+            && matches!(
+                command,
+                cargo::Command::Build { .. }
+                    | cargo::Command::Check { .. }
+                    | cargo::Command::Run { .. }
+                    | cargo::Command::Test { .. }
+            )
+        {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
-            if let Some(code) = crate::daemon::forward(&args) {
+            if let Some(crate::daemon::Forwarded::Finished(code)) =
+                crate::daemon::forward(&args, None)
+            {
                 return code;
             }
         }
@@ -672,7 +684,7 @@ fn load(file: &std::path::Path) -> Result<(SourceDb, Hir), String> {
     let root = db.load(file)?;
     let name = flux_intern::Symbol::intern(&build::crate_name(file));
     let hir = if let Some(suite) = suite {
-        flux_hir::lower_source_on(&mut db, suite.items.clone(), root, name, Vec::new())
+        flux_hir::lower_source_on(&mut db, (*suite.items).clone(), root, name, Vec::new())
     } else {
         flux_hir::lower(&mut db, root, name)
     };
@@ -782,7 +794,7 @@ struct PackageCli {
 
 /// Run the package manager CLI.
 pub fn package_main() -> ExitCode {
-    let _cli = PackageCli::parse();
+    let cli = PackageCli::parse();
     let compiler = match std::env::current_exe() {
         Ok(path) => path.with_file_name("fluxc"),
         Err(error) => {
@@ -790,11 +802,26 @@ pub fn package_main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match std::process::Command::new(&compiler)
-        .arg("package-driver")
-        .args(std::env::args_os().skip(1))
-        .status()
-    {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut driver = std::process::Command::new(&compiler);
+    driver.arg("package-driver");
+    let direct = match cli.command {
+        cargo::Command::Check { .. } => true,
+        cargo::Command::Build { .. } => {
+            std::env::var_os("FLUX_EXPERIMENT_DIRECT_BUILD_CLIENT").is_some()
+        }
+        _ => false,
+    };
+    if direct && std::env::var_os("FLUX_COMPILER_PROBE").is_none() {
+        match crate::daemon::forward(&args, Some(&compiler)) {
+            Some(crate::daemon::Forwarded::Finished(code)) => return code,
+            Some(crate::daemon::Forwarded::Declined) => {
+                driver.arg("--no-daemon");
+            }
+            None => {}
+        }
+    }
+    match driver.args(args).status() {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(error) => {
             eprintln!(
@@ -814,7 +841,7 @@ pub(crate) fn run_package_args(args: Vec<std::ffi::OsString>) -> ExitCode {
         .chain(args);
     match Cli::try_parse_from(args) {
         Ok(Cli {
-            command: Command::PackageDriver { command },
+            command: Command::PackageDriver { command, .. },
         }) if !matches!(command, cargo::Command::Daemon { .. }) => execute_package(&command),
         Ok(_) => {
             eprintln!("error: the flux daemon runs package commands only");

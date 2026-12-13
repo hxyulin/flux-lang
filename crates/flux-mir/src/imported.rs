@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error, IdKind};
 use flux_hir::{ConstId, FunctionId, ItemCounts, ItemTree};
-use flux_ty::{ClosureId, ClosureKind, ClosureOwner};
+use flux_ty::{ClosureId, ClosureKind, ClosureOwner, Ty};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::flib::BuiltinPrefix;
@@ -22,11 +22,17 @@ pub(crate) struct ValidationContext {
 #[derive(Debug, Default)]
 pub struct RequiredRoots {
     pub functions: Vec<FunctionId>,
-    pub instances: Vec<flux_ty::Instance>,
+    pub instances: Arc<[flux_ty::Instance]>,
+}
+
+#[derive(Debug)]
+struct RequiredReferences {
+    functions: Box<[FunctionId]>,
+    vtables: Box<[(Ty, Ty)]>,
 }
 
 /// Body facts that do not depend on the consuming crate's trait impls.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionSummary {
     callees: Vec<FunctionId>,
     promotions: Vec<FunctionId>,
@@ -129,7 +135,7 @@ impl FunctionSummary {
 }
 
 /// Summaries and the functions that still need to be inspected in legacy archives.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ImportedFunctionSummaries {
     summarized: FunctionSummary,
     legacy: Vec<FunctionId>,
@@ -156,8 +162,9 @@ pub struct ImportedMir {
     builtins: Option<Arc<FileMir>>,
     closure_keys: OnceLock<FxHashMap<ClosureOwner, Vec<(ClosureId, ClosureKind)>>>,
     source_counts: ItemCounts,
-    required_instances: Vec<flux_ty::Instance>,
+    required_instances: Arc<[flux_ty::Instance]>,
     function_summaries: Option<ImportedFunctionSummaries>,
+    required_references: OnceLock<RequiredReferences>,
 }
 
 impl ImportedMir {
@@ -179,7 +186,7 @@ impl ImportedMir {
                 .deferred
                 .keys()
                 .any(|id| id.into_raw() >= source_counts.consts)
-            || mir.closures.keys().any(|(id, _)| match id.owner {
+            || mir.closure_keys().any(|(id, _)| match id.owner {
                 ClosureOwner::Function(f) => f.into_raw() >= source_counts.functions,
                 ClosureOwner::Const(c) => c.into_raw() >= source_counts.consts,
             })
@@ -191,8 +198,9 @@ impl ImportedMir {
             builtins: None,
             closure_keys: OnceLock::new(),
             source_counts,
-            required_instances: Vec::new(),
+            required_instances: Default::default(),
             function_summaries: None,
+            required_references: OnceLock::new(),
         })
     }
 
@@ -262,7 +270,7 @@ impl ImportedMir {
                 .consts
                 .iter()
                 .any(|(id, _)| id.into_raw() < items.core.consts)
-            || imported.mir.closures.keys().any(|(id, _)| match id.owner {
+            || imported.mir.closure_keys().any(|(id, _)| match id.owner {
                 ClosureOwner::Function(f) => f.into_raw() < items.core.functions,
                 ClosureOwner::Const(c) => c.into_raw() < items.core.consts,
             })
@@ -304,6 +312,40 @@ impl ImportedMir {
         Ok(imported)
     }
 
+    /// The native artifacts have identical semantic sections and numbering
+    /// to this checked graph. Only their object requirements can differ.
+    pub fn fork_for_link(&self, instances: Vec<flux_ty::Instance>) -> Result<Self, Error> {
+        let mir = self
+            .mir
+            .copy_imports(self.mir.deferred_functions.share_checked());
+        self.with_link_mir(mir).with_required_instances(instances)
+    }
+
+    /// Specialization can read most of a graph's function bodies. Keep its
+    /// new decodes out of the daemon's snapshot and preserve the validation
+    /// tables and requirements of these exact native archives.
+    pub fn fork_for_specialization(
+        &self,
+        items: Arc<ItemTree>,
+        sigs: Arc<flux_ty::Signatures>,
+    ) -> Self {
+        let mut fork = self.with_link_mir(self.mir.fork_imports());
+        fork.pin_validation(items, sigs);
+        fork
+    }
+
+    fn with_link_mir(&self, mir: FileMir) -> Self {
+        Self {
+            mir,
+            builtins: self.builtins.clone(),
+            closure_keys: OnceLock::new(),
+            source_counts: self.source_counts,
+            required_instances: self.required_instances.clone(),
+            function_summaries: self.function_summaries.clone(),
+            required_references: OnceLock::new(),
+        }
+    }
+
     /// Adds concrete dependencies recorded by the producing object's collector.
     pub fn with_required_instances(
         mut self,
@@ -318,13 +360,15 @@ impl ImportedMir {
         }) {
             return Err(Error::new("invalid imported object instance"));
         }
-        self.required_instances = instances;
+        self.required_instances = instances.into();
+        self.required_references.take();
         Ok(self)
     }
 
     /// Uses the per-archive summaries when collecting dependency roots.
     pub fn with_function_summaries(mut self, summaries: ImportedFunctionSummaries) -> Self {
         self.function_summaries = Some(summaries);
+        self.required_references.take();
         self
     }
 
@@ -333,9 +377,18 @@ impl ImportedMir {
     ///
     /// The tables must have the same item and type IDs as the imported MIR.
     pub fn pin_validation(&mut self, items: Arc<ItemTree>, sigs: Arc<flux_ty::Signatures>) {
+        self.required_references.take();
         let context = Arc::new(ValidationContext { items, sigs });
         self.mir.deferred_functions.validation = Some(context.clone());
         self.mir.const_values.deferred.pin_validation(&context);
+        self.mir
+            .deferred_functions
+            .closures
+            .pin_validation(&context);
+    }
+
+    pub fn needs_closure_validation(&self) -> bool {
+        !self.mir.deferred_functions.closures.is_empty()
     }
 
     /// Keeps the checked builtin templates accessible to separate code
@@ -436,19 +489,17 @@ impl ImportedMir {
                 .iter()
                 .flat_map(|suite| suite.closures.keys())
                 .filter(|(id, _)| matches!(id.owner, ClosureOwner::Function(_)));
-            for &key in self.mir.closures.keys().chain(builtin_functions) {
+            for key in self.mir.closure_keys().chain(builtin_functions.copied()) {
                 by_owner.entry(key.0.owner).or_default().push(key);
             }
             by_owner
         });
-        keys.get(&owner).into_iter().flatten().map(|&key| {
+        keys.get(&owner).into_iter().flatten().filter_map(|&key| {
             let body = self
                 .mir
-                .closures
-                .get(&key)
-                .or_else(|| self.builtins.as_ref()?.closures.get(&key))
-                .expect("indexed closure body exists");
-            (key, body)
+                .closure_body(key.0, key.1)
+                .or_else(|| self.builtins.as_ref()?.closures.get(&key))?;
+            Some((key, body))
         })
     }
 
@@ -458,6 +509,7 @@ impl ImportedMir {
         items: &flux_hir::ItemTree,
     ) -> rustc_hash::FxHashSet<ClosureOwner> {
         let mut owners = rustc_hash::FxHashSet::default();
+        owners.extend(self.mir.deferred_functions.closures.coroutines());
         if let Some(summaries) = &self.function_summaries {
             owners.extend(
                 summaries
@@ -519,12 +571,49 @@ impl ImportedMir {
         items: &flux_hir::ItemTree,
         sigs: &flux_ty::Signatures,
     ) -> RequiredRoots {
+        let collected;
+        let references = if let Some(context) = &self.mir.deferred_functions.validation {
+            self.required_references
+                .get_or_init(|| self.collect_required_references(&context.items, &context.sigs))
+        } else {
+            collected = self.collect_required_references(items, sigs);
+            &collected
+        };
+        // A source edit can add implementations. Resolve the targets of the
+        // same imported calls and vtables in the current crate's item tree.
+        let mut instances = Vec::new();
+        for &(concrete, object) in &references.vtables {
+            crate::mono::vtable_functions(items, sigs, concrete, object, &mut instances);
+        }
+        let mut roots = FxHashSet::default();
+        for function in references
+            .functions
+            .iter()
+            .copied()
+            .chain(instances.into_iter().map(|instance| instance.function))
+        {
+            roots.extend(flux_ty::call_targets(items, function));
+        }
+        let mut functions: Vec<_> = roots.into_iter().collect();
+        functions.sort_unstable();
+        RequiredRoots {
+            functions,
+            instances: self.required_instances.clone(),
+        }
+    }
+
+    fn collect_required_references(
+        &self,
+        items: &ItemTree,
+        sigs: &flux_ty::Signatures,
+    ) -> RequiredReferences {
         let mut referenced: FxHashSet<_> = self
             .required_instances
             .iter()
             .map(|instance| instance.function)
             .collect();
         let mut values = Vec::new();
+        referenced.extend(self.mir.deferred_functions.closures.callees());
         if let Some(summaries) = &self.function_summaries {
             referenced.extend(summaries.summarized.callees.iter().copied());
             for &id in &summaries.summarized.promotions {
@@ -545,28 +634,22 @@ impl ImportedMir {
         }
         values.extend(self.mir.const_values.items.iter().map(|(_, value)| value));
         values.extend(self.mir.const_values.instances.values());
-        let mut instances = Vec::new();
-        for value in values {
-            crate::mono::value_functions(
-                value,
-                &self.mir.const_values,
-                items,
-                sigs,
-                &mut instances,
-            );
-            referenced.extend(instances.drain(..).map(|instance| instance.function));
-        }
-        // Every occurrence of a callee expands to the same possible targets
-        // in this compilation, including the same set of trait impls.
-        let mut roots = FxHashSet::default();
-        for function in referenced {
-            roots.extend(flux_ty::call_targets(items, function));
-        }
-        let mut functions: Vec<_> = roots.into_iter().collect();
-        functions.sort_unstable();
-        RequiredRoots {
-            functions,
-            instances: self.required_instances.clone(),
+        let mut vtables = FxHashSet::default();
+        visit_value_references(
+            values,
+            Some(&self.mir.const_values),
+            |reference| match reference {
+                ValueReference::Function(instance) => {
+                    referenced.insert(instance.function);
+                }
+                ValueReference::Vtable(concrete, object) => {
+                    vtables.insert((concrete, object));
+                }
+            },
+        );
+        RequiredReferences {
+            functions: referenced.into_iter().collect(),
+            vtables: vtables.into_iter().collect(),
         }
     }
 
@@ -579,21 +662,41 @@ impl ImportedMir {
         if let Some(prefix) = &self.mir.deferred_functions.builtin_prefix {
             target.deferred_functions.builtin_prefix = Some(prefix.clone());
         }
-        for (id, body) in self.mir.bodies.iter() {
-            target.bodies.insert(id, body.clone());
-        }
+        self.mir.bodies.copy_into(&mut target.bodies);
         for (id, body) in self.mir.consts.iter() {
             target.consts.insert(id, body.clone());
         }
         for (&key, body) in &self.mir.closures {
             target.closures.insert(key, body.clone());
         }
+        target
+            .deferred_functions
+            .closures
+            .extend(&self.mir.deferred_functions.closures);
     }
 
     /// Code generation needs the full graph; moving it here avoids copies while checking.
     pub fn finish(self, source: FileMir) -> FileMir {
+        Self::combine(self.mir, source)
+    }
+
+    /// Joins local MIR with a retained dependency graph, sharing its indexed bodies.
+    pub fn finish_retained(&self, mut source: FileMir, share_builtin_templates: bool) -> FileMir {
+        let mut mir = self
+            .mir
+            .copy_imports(self.mir.deferred_functions.share_checked());
+        if share_builtin_templates {
+            // Separate library codegen can reach additional built-in bodies
+            // after local checking has selected the checked bodies it needs.
+            source.deferred_functions.builtin_prefix = None;
+            mir.deferred_functions.builtin_prefix = self.builtin_prefix(None);
+        }
+        Self::combine(mir, source)
+    }
+
+    fn combine(mut mir: FileMir, source: FileMir) -> FileMir {
         assert_eq!(
-            self.mir.panic_strategy, source.panic_strategy,
+            mir.panic_strategy, source.panic_strategy,
             "checked dependency strategy"
         );
         fn append<T, V>(base: &mut flux_arena::ArenaMap<T, V>, source: flux_arena::ArenaMap<T, V>) {
@@ -601,13 +704,15 @@ impl ImportedMir {
                 base.insert(id, value);
             }
         }
-        let mut mir = self.mir;
         if let Some(prefix) = source.deferred_functions.builtin_prefix {
             mir.deferred_functions.builtin_prefix = Some(prefix);
         }
-        append(&mut mir.bodies, source.bodies);
+        mir.bodies.append(source.bodies);
         append(&mut mir.consts, source.consts);
         mir.closures.extend(source.closures);
+        mir.deferred_functions
+            .closures
+            .extend(&source.deferred_functions.closures);
         append(&mut mir.const_values.items, source.const_values.items);
         mir.const_values
             .instances
@@ -637,11 +742,7 @@ impl ImportedMir {
                 .consts
                 .iter()
                 .any(|(id, _)| target.consts.get(id).is_some())
-            || self
-                .mir
-                .closures
-                .keys()
-                .any(|key| target.closures.contains_key(key))
+            || self.mir.closure_keys().any(|key| target.has_closure(&key))
             || self
                 .mir
                 .const_values
@@ -664,15 +765,17 @@ impl ImportedMir {
         {
             return Err(Error::new("duplicate checked dependency MIR"));
         }
-        for (id, body) in self.mir.bodies.iter() {
-            target.bodies.insert(id, body.clone());
-        }
+        self.mir.bodies.copy_into(&mut target.bodies);
         for (id, body) in self.mir.consts.iter() {
             target.consts.insert(id, body.clone());
         }
         for (&key, body) in &self.mir.closures {
             target.closures.insert(key, body.clone());
         }
+        target
+            .deferred_functions
+            .closures
+            .extend(&self.mir.deferred_functions.closures);
         for (id, value) in self.mir.const_values.items.iter() {
             target.const_values.items.insert(id, value.clone());
         }

@@ -1,31 +1,153 @@
 //! Independently decodable groups of imported function records.
 
+use super::storage::{DeferredBytes, DeferredSpan};
 use super::{decode_function_body, decode_map_key};
 use crate::{Body, FileMir};
-use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error, IdMap};
+use flux_hir::flib::{Decode, Decoder, Encode, EncodedRecordGroup, Encoder, Error, IdMap};
 use flux_hir::{Function, FunctionId, ItemTree};
 use flux_ty::{Signatures, Ty};
 use rustc_hash::FxHashSet;
-use std::ops::Range;
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
-pub(super) const HEADER: u32 = u32::MAX - 1;
-const GROUP_SIZE: usize = 64;
 const MIN_ROWS_PER_WORKER: usize = 512;
 // Managed consumers benefit from skipping groups even when eager decoding
 // would be too small to split across workers.
-pub(crate) const MIN_INDEXED_FUNCTIONS: usize = GROUP_SIZE;
+pub(crate) const MIN_INDEXED_FUNCTIONS: usize = 64;
 
-pub(super) fn encode(bodies: &[(FunctionId, &Body)], e: &mut Encoder) -> Result<(), Error> {
-    for group in bodies.chunks(GROUP_SIZE) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroupSize {
+    Standard,
+    Small,
+}
+
+impl GroupSize {
+    pub(super) fn for_encoding() -> Self {
+        if std::env::var_os("FLUX_EXPERIMENT_SMALL_MIR_CHUNKS").is_some() {
+            Self::Small
+        } else {
+            Self::Standard
+        }
+    }
+
+    fn rows(self) -> usize {
+        match self {
+            Self::Standard => 64,
+            Self::Small => 16,
+        }
+    }
+
+    pub(super) fn header(self) -> u32 {
+        match self {
+            Self::Standard => u32::MAX - 1,
+            Self::Small => u32::MAX - 2,
+        }
+    }
+
+    pub(super) fn from_header(header: u32) -> Option<Self> {
+        [Self::Standard, Self::Small]
+            .into_iter()
+            .find(|size| size.header() == header)
+    }
+}
+
+/// Positions of the function groups in a successfully encoded MIR section.
+pub struct EncodedFunctionGroups {
+    size: GroupSize,
+    functions: Vec<FunctionId>,
+    groups: Vec<EncodedRecordGroup>,
+    reused: usize,
+    pub(super) tail: Option<EncodedTail>,
+    pub(super) reused_tail: bool,
+}
+
+pub(super) enum EncodedTail {
+    Serial(EncodedRecordGroup),
+    Indexed {
+        closures: super::closures::EncodedGroups,
+        constants: EncodedRecordGroup,
+    },
+}
+
+impl EncodedFunctionGroups {
+    pub fn group_counts(&self) -> (usize, usize) {
+        (self.reused, self.groups.len())
+    }
+
+    /// Whether constant records were copied from the previous MIR section.
+    pub fn reused_tail(&self) -> bool {
+        self.reused_tail
+    }
+
+    /// Reports the reused and total number of independently encoded closure groups.
+    pub fn closure_group_counts(&self) -> Option<(usize, usize)> {
+        match self.tail.as_ref()? {
+            EncodedTail::Indexed { closures, .. } => Some(closures.counts()),
+            EncodedTail::Serial(_) => None,
+        }
+    }
+}
+
+/// A prior encoding with the same item mappings and MIR bodies, except for
+/// the listed functions. Functions whose source ranges moved must be listed.
+pub struct FunctionGroupReuse<'a> {
+    pub bytes: &'a [u8],
+    pub groups: &'a EncodedFunctionGroups,
+    pub changed: &'a BTreeSet<FunctionId>,
+    /// If present, the constants and discriminants match. Only closures
+    /// owned by these functions can have changed.
+    pub changed_closures: Option<&'a BTreeSet<FunctionId>>,
+}
+
+pub(super) struct GroupRecording<'a> {
+    pub previous: Option<FunctionGroupReuse<'a>>,
+    pub encoded: Option<EncodedFunctionGroups>,
+}
+
+pub(super) fn encode(
+    bodies: &[(FunctionId, &Body)],
+    size: GroupSize,
+    e: &mut Encoder,
+    recording: Option<&mut GroupRecording<'_>>,
+) -> Result<(), Error> {
+    let ids = || bodies.iter().map(|&(id, _)| id);
+    let previous = recording
+        .as_ref()
+        .and_then(|recording| recording.previous.as_ref())
+        .filter(|previous| {
+            previous.groups.size == size && ids().eq(previous.groups.functions.iter().copied())
+        });
+    let mut groups = Vec::new();
+    let mut reused = 0;
+    for (index, group) in bodies.chunks(size.rows()).enumerate() {
         group[0].0.encode(e)?;
-        e.independent_records(|record| {
+        let encode = |record: &mut Encoder| {
             for &(id, body) in group {
                 id.encode(record)?;
                 body.encode(record)?;
             }
             Ok(())
-        })?;
+        };
+        if let Some(previous) =
+            previous.filter(|previous| group.iter().all(|(id, _)| !previous.changed.contains(id)))
+        {
+            groups.push(e.copy_record_group(previous.bytes, &previous.groups.groups[index])?);
+            reused += 1;
+        } else if recording.is_some() {
+            groups.push(e.record_group(encode)?);
+        } else {
+            e.independent_records(encode)?;
+        }
+    }
+    if let Some(recording) = recording {
+        recording.encoded = Some(EncodedFunctionGroups {
+            size,
+            functions: ids().collect(),
+            groups,
+            reused,
+            tail: None,
+            reused_tail: false,
+        });
     }
     Ok(())
 }
@@ -40,37 +162,77 @@ type FunctionRows = Vec<(FunctionId, Body)>;
 
 /// The checked bytes and item order of a package-managed dependency.
 pub struct DeferredFunctionSource<'a> {
-    pub bytes: Arc<Vec<u8>>,
+    pub bytes: DeferredBytes,
     pub section_end: usize,
     pub functions: &'a [u32],
+    pub defer_closures: bool,
 }
 
 #[derive(Default, Debug)]
 pub struct DeferredFunctions {
-    archives: Vec<DeferredArchive>,
+    archives: Vec<Arc<DeferredArchive>>,
     locations: rustc_hash::FxHashMap<FunctionId, (usize, usize)>,
+    pub(crate) closures: super::closures::DeferredClosures,
     pub(crate) validation: Option<Arc<crate::imported::ValidationContext>>,
     pub(crate) builtin_prefix: Option<super::BuiltinPrefix>,
     /// This file's own functions, if it is a staged built-in suite.
-    pub(crate) staged: Option<super::StagedFunctions>,
+    pub(crate) staged: Option<Arc<super::StagedFunctions>>,
 }
 
 #[derive(Debug)]
 struct DeferredArchive {
-    bytes: Arc<Vec<u8>>,
+    bytes: DeferredBytes,
     ids: IdMap,
     budget: flux_hir::flib::AllocationBudget,
+    group_size: usize,
     functions: Vec<FunctionId>,
     chunks: Vec<DeferredChunk>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct DeferredChunk {
-    payload: Range<usize>,
+    payload: DeferredSpan,
     result: OnceLock<Result<FunctionRows, Error>>,
 }
 
 impl DeferredFunctions {
+    pub(crate) fn fork_imports(
+        &self,
+        budget: &mut impl FnMut(&flux_hir::flib::AllocationBudget) -> flux_hir::flib::AllocationBudget,
+    ) -> Self {
+        Self {
+            archives: self
+                .archives
+                .iter()
+                .map(|archive| {
+                    Arc::new(DeferredArchive {
+                        bytes: archive.bytes.clone(),
+                        ids: archive.ids.clone(),
+                        budget: budget(&archive.budget),
+                        group_size: archive.group_size,
+                        functions: archive.functions.clone(),
+                        chunks: archive.chunks.clone(),
+                    })
+                })
+                .collect(),
+            locations: self.locations.clone(),
+            closures: self.closures.fork_imports(budget),
+            ..Self::default()
+        }
+    }
+
+    /// Shares lazy bodies with another consumer of the same imported IDs.
+    pub(crate) fn share_checked(&self) -> Self {
+        Self {
+            archives: self.archives.clone(),
+            locations: self.locations.clone(),
+            closures: self.closures.clone(),
+            validation: self.validation.clone(),
+            builtin_prefix: self.builtin_prefix.clone(),
+            staged: self.staged.clone(),
+        }
+    }
+
     /// The number of decoded and indexed chunks in this compilation.
     pub fn chunk_counts(&self) -> (usize, usize) {
         self.archives
@@ -82,6 +244,43 @@ impl DeferredFunctions {
                     total + 1,
                 )
             })
+    }
+
+    /// Whether a single imported crate's function table stayed entirely lazy.
+    /// Decoding indexes the whole table or eagerly loads it. Declarations
+    /// without a body have no location, so use the first indexed definition.
+    pub fn archive_unread(&self, functions: &[u32]) -> bool {
+        let Some(&(archive, _)) = functions
+            .iter()
+            .find_map(|&id| self.locations.get(&FunctionId::from_raw(id)))
+        else {
+            return false;
+        };
+        self.archives[archive]
+            .chunks
+            .iter()
+            .all(|chunk| chunk.result.get().is_none())
+    }
+
+    /// Selects one function from each unmaterialized group in a caller's
+    /// work queue. Decoding the representative also prepares its neighbors.
+    pub fn queued_groups(
+        &self,
+        functions: impl Iterator<Item = FunctionId>,
+        limit: usize,
+    ) -> Vec<FunctionId> {
+        let mut seen = FxHashSet::default();
+        functions
+            .filter(|id| {
+                let Some(&(archive, ordinal)) = self.locations.get(id) else {
+                    return false;
+                };
+                let records = &self.archives[archive];
+                let group = ordinal / records.group_size;
+                records.chunks[group].result.get().is_none() && seen.insert((archive, group))
+            })
+            .take(limit)
+            .collect()
     }
 
     pub(crate) fn contains(&self, id: FunctionId) -> bool {
@@ -97,9 +296,10 @@ impl DeferredFunctions {
 
     pub(crate) fn cached(&self, id: FunctionId) -> Option<&Body> {
         let &(archive, ordinal) = self.locations.get(&id)?;
-        let chunk = &self.archives[archive].chunks[ordinal / GROUP_SIZE];
+        let archive = &self.archives[archive];
+        let chunk = &archive.chunks[ordinal / archive.group_size];
         let rows = chunk.result.get()?.as_ref().ok()?;
-        Some(&rows[ordinal % GROUP_SIZE].1)
+        Some(&rows[ordinal % archive.group_size].1)
     }
 
     pub(crate) fn get<'a>(
@@ -113,10 +313,11 @@ impl DeferredFunctions {
             return Ok(None);
         };
         let archive = &self.archives[archive];
-        let group = ordinal / GROUP_SIZE;
+        let size = archive.group_size;
+        let group = ordinal / size;
         let chunk = &archive.chunks[group];
-        let start = group * GROUP_SIZE;
-        let expected = &archive.functions[start..(start + GROUP_SIZE).min(archive.functions.len())];
+        let start = group * size;
+        let expected = &archive.functions[start..(start + size).min(archive.functions.len())];
         let rows = chunk
             .result
             .get_or_init(|| {
@@ -135,11 +336,12 @@ impl DeferredFunctions {
                 let _fields = flux_solve::remember_field_types(sigs);
                 let _queries = flux_solve::remember_solver_queries(items, sigs);
                 let mut closure_types = Vec::new();
+                let bytes = archive.bytes.read(&chunk.payload)?;
                 cx.decode(
                     &[Chunk {
                         first: expected[0],
                         count: expected.len(),
-                        bytes: &archive.bytes[chunk.payload.clone()],
+                        bytes: &bytes,
                     }],
                     &mut ids,
                     &mut FxHashSet::default(),
@@ -160,7 +362,7 @@ impl DeferredFunctions {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok(Some(&rows[ordinal % GROUP_SIZE].1))
+        Ok(Some(&rows[ordinal % size].1))
     }
 }
 
@@ -215,33 +417,37 @@ pub(super) fn decode_into(
     items: &ItemTree,
     sigs: &Signatures,
     count: usize,
+    size: GroupSize,
     workers: usize,
     validated_types: &mut FxHashSet<(Ty, u32)>,
     source: Option<&DeferredFunctionSource<'_>>,
 ) -> Result<(), Error> {
-    let mut chunks: Vec<Chunk<'_>> = Vec::with_capacity(count.div_ceil(GROUP_SIZE));
+    let group_size = size.rows();
+    let mut chunks: Vec<Chunk<'_>> = Vec::with_capacity(count.div_ceil(group_size));
     let mut spans = Vec::new();
-    for start in (0..count).step_by(GROUP_SIZE) {
+    for start in (0..count).step_by(group_size) {
         let first = decode_map_key::<Function>(d)?;
         if chunks.last().is_some_and(|chunk| chunk.first >= first) {
             return Err(Error::new("invalid MIR chunk index order"));
         }
         let size = u32::decode(d)? as usize;
+        let remaining = d.remaining();
+        let bytes = d.read(size)?;
         if let Some(source) = source {
             let start = source
                 .section_end
-                .checked_sub(d.remaining())
+                .checked_sub(remaining)
                 .ok_or(Error::new("invalid MIR section bounds"))?;
             let end = start
                 .checked_add(size)
                 .filter(|&end| end <= source.bytes.len())
                 .ok_or(Error::new("invalid MIR chunk bounds"))?;
-            spans.push(start..end);
+            spans.push(source.bytes.span(start..end, bytes));
         }
         chunks.push(Chunk {
             first,
-            count: (count - start).min(GROUP_SIZE),
-            bytes: d.read(size)?,
+            count: (count - start).min(group_size),
+            bytes,
         });
     }
     let cx = Context {
@@ -261,7 +467,7 @@ pub(super) fn decode_into(
         if functions.len() == count
             && chunks
                 .iter()
-                .zip(functions.chunks(GROUP_SIZE))
+                .zip(functions.chunks(group_size))
                 .all(|(chunk, expected)| chunk.first == expected[0])
         {
             let archive = mir.deferred_functions.archives.len();
@@ -276,19 +482,22 @@ pub(super) fn decode_into(
                     return Err(Error::new("duplicate imported MIR body"));
                 }
             }
-            mir.deferred_functions.archives.push(DeferredArchive {
-                bytes: source.bytes.clone(),
-                ids: d.ids.clone(),
-                budget: cx.budget,
-                functions,
-                chunks: spans
-                    .into_iter()
-                    .map(|payload| DeferredChunk {
-                        payload,
-                        result: OnceLock::new(),
-                    })
-                    .collect(),
-            });
+            mir.deferred_functions
+                .archives
+                .push(Arc::new(DeferredArchive {
+                    bytes: source.bytes.clone(),
+                    ids: d.ids.clone(),
+                    budget: cx.budget,
+                    group_size,
+                    functions,
+                    chunks: spans
+                        .into_iter()
+                        .map(|payload| DeferredChunk {
+                            payload,
+                            result: OnceLock::new(),
+                        })
+                        .collect(),
+                }));
             return Ok(());
         }
     }
@@ -344,15 +553,119 @@ mod tests {
 
     #[test]
     fn indexed_function_rows_match_serial_metadata() {
-        check_indexed_function_rows(2 * MIN_ROWS_PER_WORKER + 1);
+        check_indexed_function_rows(2 * MIN_ROWS_PER_WORKER + 1, GroupSize::Standard);
     }
 
     #[test]
     fn indexed_function_rows_support_archives_below_parallel_cutoff() {
-        check_indexed_function_rows(MIN_INDEXED_FUNCTIONS);
+        check_indexed_function_rows(MIN_INDEXED_FUNCTIONS, GroupSize::Standard);
     }
 
-    fn check_indexed_function_rows(generated: usize) {
+    #[test]
+    fn small_function_groups_match_serial_metadata() {
+        check_indexed_function_rows(MIN_INDEXED_FUNCTIONS, GroupSize::Small);
+    }
+
+    #[test]
+    fn reused_function_groups_match_a_full_encoding_after_moving_spans() {
+        let rows = GroupSize::for_encoding().rows();
+        let mut source = String::from(
+            "fn main() { let multiplier = 2; let scale = |x: u32| x * multiplier; let _ = scale(3); }",
+        );
+        for index in 0..(2 * rows).max(MIN_INDEXED_FUNCTIONS) {
+            writeln!(&mut source, "fn f_{index}(x: u32) -> u32 {{ x + {index} }}").unwrap();
+        }
+        let (_, _, hir) = flux_hir::lower_text("group-edit.rs", &source);
+        let typed = crate::check_file(&hir);
+        let mut mir = crate::build_file(&hir, &typed);
+        let mut ids = IdMap::default();
+        let functions: Vec<_> = mir
+            .bodies
+            .iter()
+            .filter(|(id, _)| hir.is_program(*id))
+            .map(|(id, _)| {
+                ids.mark_owned(flux_hir::flib::IdKind::Function, id.into_raw());
+                id
+            })
+            .collect();
+        let mut old = Encoder::with_ids(ids.clone());
+        let groups = mir
+            .encode_crate_flib_reusing(&mut old, &hir.items, &typed.sigs, None)
+            .unwrap()
+            .unwrap();
+        let total = functions.len().div_ceil(rows);
+        assert_eq!(groups.group_counts(), (0, total));
+        let old = old.into_bytes();
+
+        let changed = BTreeSet::from([functions[rows]]);
+        for function in &changed {
+            mir.bodies
+                .get_mut(*function)
+                .unwrap()
+                .relocate_source_ranges(&|range| {
+                    Some(flux_syntax::TextRange::new(
+                        range.start() + 1,
+                        range.end() + 1,
+                    ))
+                })
+                .unwrap();
+        }
+        let mut fresh = Encoder::with_ids(ids.clone());
+        mir.encode_crate_flib(&mut fresh, true, &hir.items, &typed.sigs)
+            .unwrap();
+        let mut reused = Encoder::with_ids(ids.clone());
+        let previous = |changed_closures| FunctionGroupReuse {
+            bytes: &old,
+            groups: &groups,
+            changed: &changed,
+            changed_closures,
+        };
+        let unchanged_closures = BTreeSet::new();
+        let reused_groups = mir
+            .encode_crate_flib_reusing(
+                &mut reused,
+                &hir.items,
+                &typed.sigs,
+                Some(previous(Some(&unchanged_closures))),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused_groups.group_counts(), (total - 1, total));
+        assert!(reused_groups.reused_tail());
+        let fresh = fresh.into_bytes();
+        assert_ne!(fresh, old);
+        assert_eq!(reused.into_bytes(), fresh);
+
+        let (_, closure) = mir
+            .closures
+            .iter_mut()
+            .find(|((id, _), _)| {
+                matches!(id.owner, flux_ty::ClosureOwner::Function(id) if hir.is_program(id))
+            })
+            .expect("the fixture has an owned closure");
+        closure
+            .relocate_source_ranges(&|range| {
+                Some(flux_syntax::TextRange::new(
+                    range.start() + 1,
+                    range.end() + 1,
+                ))
+            })
+            .unwrap();
+        let mut encoded = Encoder::with_ids(ids.clone());
+        mir.encode_crate_flib(&mut encoded, true, &hir.items, &typed.sigs)
+            .unwrap();
+        let encoded = encoded.into_bytes();
+        assert_ne!(encoded, fresh);
+        let mut reused = Encoder::with_ids(ids);
+        let groups = mir
+            .encode_crate_flib_reusing(&mut reused, &hir.items, &typed.sigs, Some(previous(None)))
+            .unwrap()
+            .unwrap();
+        assert!(!groups.reused_tail());
+        assert_eq!(reused.into_bytes(), encoded);
+    }
+
+    fn check_indexed_function_rows(generated: usize, size: GroupSize) {
         let mut source = String::from(
             "fn main() {} fn leaf(x: u32) -> u32 { x } fn promoted() {} async fn future() -> u32 { 3 }",
         );
@@ -401,10 +714,11 @@ mod tests {
         mir.encode_flib(&mut plain).unwrap();
         let expected = plain.into_bytes();
         let mut indexed = Encoder::with_ids(ids.clone());
-        mir.encode_indexed_flib(&mut indexed).unwrap();
+        mir.encode_flib_records(&mut indexed, Some(size), None, None)
+            .unwrap();
         let bytes = indexed.into_bytes();
         let mut header = Decoder::new(&bytes);
-        assert_eq!(u32::decode(&mut header), Ok(HEADER));
+        assert_eq!(u32::decode(&mut header), Ok(size.header()));
         let _ = crate::PanicStrategy::decode(&mut header).unwrap();
         let count = header.length().unwrap();
         assert_eq!(count, functions.len());
@@ -433,7 +747,8 @@ mod tests {
             assert!(roots.contains(&owned("promoted")));
             let coroutines = eager.coroutine_owners(&hir.items);
             assert!(coroutines.contains(&flux_ty::ClosureOwner::Function(owned("future"))));
-            let indexed = eager.with_function_summaries(summaries);
+            let mut indexed = eager.with_function_summaries(summaries);
+            indexed.pin_validation(Arc::new(hir.items.clone()), Arc::new(typed.sigs.clone()));
             assert_eq!(
                 indexed
                     .required_functions(&hir.items, &typed.sigs)
@@ -453,8 +768,9 @@ mod tests {
                 &typed.sigs,
                 4,
                 Some(DeferredFunctionSource {
-                    bytes: bytes.clone(),
+                    bytes: bytes.clone().into(),
                     section_end: bytes.len(),
+                    defer_closures: false,
                     functions: &functions,
                 }),
             )
@@ -463,17 +779,41 @@ mod tests {
             mir
         };
         let deferred = load_deferred(bytes.clone());
+        assert!(!mir.deferred_functions.archive_unread(&functions));
+        assert!(!deferred.deferred_functions.archive_unread(&[]));
+        assert!(deferred.deferred_functions.archive_unread(&functions));
         assert_eq!(
             deferred.deferred_functions.chunk_counts(),
-            (0, count.div_ceil(GROUP_SIZE))
+            (0, count.div_ceil(size.rows()))
         );
         let last = FunctionId::from_raw(*functions.last().unwrap());
+        let first = FunctionId::from_raw(functions[0]);
+        let queued = [last, last, first];
+        assert_eq!(
+            deferred
+                .deferred_functions
+                .queued_groups(queued.into_iter(), 1),
+            [last]
+        );
+        assert_eq!(
+            deferred
+                .deferred_functions
+                .queued_groups(queued.into_iter(), 2),
+            [last, first]
+        );
         let body = deferred
             .function_body(&hir.items, &typed.sigs, last)
             .unwrap()
             .unwrap();
         assert_eq!(body.owner, Some(last));
         assert_eq!(deferred.deferred_functions.chunk_counts().0, 1);
+        assert!(!deferred.deferred_functions.archive_unread(&functions));
+        assert_eq!(
+            deferred
+                .deferred_functions
+                .queued_groups(queued.into_iter(), 2),
+            [first]
+        );
         let again = deferred
             .function_body(&hir.items, &typed.sigs, last)
             .unwrap()

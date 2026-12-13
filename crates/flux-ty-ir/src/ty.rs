@@ -817,6 +817,8 @@ const HAS_ALIAS: u8 = 4;
 const HAS_OPAQUE: u8 = 8;
 /// The type contains [`Ty::ERROR`].
 const HAS_ERROR: u8 = 16;
+/// The type contains a function item.
+const HAS_FN_DEF: u8 = 32;
 
 /// Interned in this order, so the constants below are their indices.
 const PREDEFINED: [TyKind; 6] = [
@@ -868,6 +870,7 @@ impl Interner {
             TyKind::Alias(_) => HAS_ALIAS,
             TyKind::Opaque(_) => HAS_OPAQUE,
             TyKind::Error => HAS_ERROR,
+            TyKind::FnDef(_) => HAS_FN_DEF,
             _ => 0,
         };
         let flags = kind.children().fold(own, |flags, ty| flags | of(ty));
@@ -1054,6 +1057,12 @@ impl Ty {
     #[inline]
     pub fn has_error(self) -> bool {
         self.flags() & HAS_ERROR != 0
+    }
+
+    /// Whether the type is or contains a function item.
+    #[inline]
+    pub fn has_function_items(self) -> bool {
+        self.flags() & HAS_FN_DEF != 0
     }
 
     pub fn opaque(opaque: OpaqueTy) -> Ty {
@@ -1823,6 +1832,9 @@ mod tests {
             early_lifetimes: 0,
             sig,
         }));
+        assert!(def.has_function_items());
+        assert!(Ty::tuple(&[Ty::BOOL, def]).has_function_items());
+        assert!(!Ty::new(TyKind::FnPtr(sig)).has_function_items());
         assert_eq!(
             def.children().collect::<Vec<_>>(),
             [Ty::BOOL, Ty::CHAR, Ty::STR, Ty::UNIT]

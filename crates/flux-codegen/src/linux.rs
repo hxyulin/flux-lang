@@ -42,7 +42,6 @@ mod native {
     use crate::native::{Found, find};
     use flux_hir::NativeKind;
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     // Ask the installed C driver for its runtime files, rather than guessing a
@@ -92,7 +91,7 @@ mod native {
             let found = if native.search_paths.is_empty() && library.kind == NativeKind::Dylib {
                 None
             } else {
-                match find(*library, native, &[], &[], &["so", "a"]) {
+                match find(*library, native, &[], &[], &["so", "a"], Path::is_file) {
                     Ok(Found::Archive(path, _) | Found::Shared(path) | Found::Interface(path)) => {
                         Some(path)
                     }
@@ -217,43 +216,9 @@ mod native {
             },
         )
         .map_err(|e| Error::message(Stage::Link, e))?;
-        install(&executable.bytes, output)?;
+        crate::native::install_executable(output, |file| file.write_all(&executable.bytes))
+            .map_err(|error| Error::io(Stage::Write, "cannot install executable", error))?;
         Ok((executable.warnings, consumed))
-    }
-
-    // Replace only a complete executable, preserving the old destination on
-    // failure and allowing a running compiler to rebuild its own path.
-    fn install(bytes: &[u8], output: &Path) -> Result<(), Error> {
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        for n in 0..100 {
-            let temp = parent.join(format!(".flux-link-{}-{n}", std::process::id()));
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(Error::io(Stage::Write, "cannot create executable", e)),
-            };
-            let result = (|| {
-                file.write_all(bytes)?;
-                file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-                drop(file);
-                std::fs::rename(&temp, output)
-            })();
-            if result.is_err() {
-                let _ = std::fs::remove_file(&temp);
-            }
-            return result.map_err(|e| Error::io(Stage::Write, "cannot install executable", e));
-        }
-        Err(Error::message(
-            Stage::Write,
-            "cannot allocate executable temporary file",
-        ))
     }
 
     #[cfg(test)]

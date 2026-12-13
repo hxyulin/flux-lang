@@ -18,7 +18,9 @@ pub struct TrackedInputs {
 
 #[derive(Debug, Default)]
 pub(crate) struct InputTrace {
-    inputs: Mutex<TrackedInputs>,
+    // Tree forks share imported macro outputs until they record a new input.
+    inputs: Mutex<Arc<TrackedInputs>>,
+    source_positions: Mutex<BTreeMap<crate::FileId, u32>>,
     observations: AtomicU64,
     macro_invocations: AtomicU32,
     macro_needs_expansion: AtomicBool,
@@ -38,7 +40,8 @@ impl InputTrace {
         let needs_expansion = !inputs.macro_outputs.is_empty();
         let macro_invocations = inputs.macro_outputs.len() as u32;
         Self {
-            inputs: Mutex::new(inputs),
+            inputs: Mutex::new(Arc::new(inputs)),
+            source_positions: Mutex::default(),
             observations: AtomicU64::default(),
             macro_invocations: AtomicU32::new(macro_invocations),
             macro_needs_expansion: AtomicBool::new(needs_expansion),
@@ -51,6 +54,12 @@ impl Clone for InputTrace {
         let inputs = self.inputs.lock().expect("input trace lock poisoned");
         Self {
             inputs: Mutex::new(inputs.clone()),
+            source_positions: Mutex::new(
+                self.source_positions
+                    .lock()
+                    .expect("source position trace poisoned")
+                    .clone(),
+            ),
             observations: AtomicU64::new(self.observations.load(Ordering::Relaxed)),
             macro_invocations: AtomicU32::new(self.macro_invocations.load(Ordering::Relaxed)),
             macro_needs_expansion: AtomicBool::new(
@@ -62,6 +71,27 @@ impl Clone for InputTrace {
 }
 
 impl crate::CrateData {
+    pub(crate) fn observe_source_position(&self, file: crate::FileId, offset: u32) {
+        let mut positions = self
+            .input_trace
+            .source_positions
+            .lock()
+            .expect("source position trace poisoned");
+        let last = positions.entry(file).or_insert(offset);
+        *last = (*last).max(offset);
+    }
+
+    /// The last byte position in this file used by a location-sensitive macro.
+    /// Only source lowering in this process supplies these observations.
+    pub fn last_observed_source_position(&self, file: crate::FileId) -> Option<u32> {
+        self.input_trace
+            .source_positions
+            .lock()
+            .expect("source position trace poisoned")
+            .get(&file)
+            .copied()
+    }
+
     pub(crate) fn environment_variable(&self, name: &str) -> Result<String, std::env::VarError> {
         let Some(environment) = &self.environment else {
             return std::env::var(name);
@@ -140,7 +170,9 @@ impl crate::CrateData {
                 .macro_needs_expansion
                 .store(true, Ordering::Relaxed);
         }
-        trace.macro_outputs.push(tokens.to_vec());
+        Arc::make_mut(&mut trace)
+            .macro_outputs
+            .push(tokens.to_vec());
     }
 
     pub(crate) fn record_file_input(&self, path: PathBuf, bytes: &[u8]) -> Result<(), String> {
@@ -150,17 +182,17 @@ impl crate::CrateData {
             .inputs
             .lock()
             .expect("input trace lock poisoned");
-        if trace
-            .files
-            .get(&path)
-            .is_some_and(|previous| *previous != digest)
-        {
-            return Err(format!(
-                "input changed during compilation: {}",
-                path.display()
-            ));
+        if let Some(previous) = trace.files.get(&path) {
+            return if *previous == digest {
+                Ok(())
+            } else {
+                Err(format!(
+                    "input changed during compilation: {}",
+                    path.display()
+                ))
+            };
         }
-        trace.files.insert(path, digest);
+        Arc::make_mut(&mut trace).files.insert(path, digest);
         Ok(())
     }
 
@@ -169,22 +201,23 @@ impl crate::CrateData {
         name: &str,
         value: Option<&str>,
     ) -> Result<(), String> {
-        let value = value.map(str::to_owned);
         let mut trace = self
             .input_trace
             .inputs
             .lock()
             .expect("input trace lock poisoned");
-        if trace
-            .environment
-            .get(name)
-            .is_some_and(|previous| *previous != value)
-        {
-            return Err(format!(
-                "environment variable changed during compilation: {name}"
-            ));
+        if let Some(previous) = trace.environment.get(name) {
+            return if previous.as_deref() == value {
+                Ok(())
+            } else {
+                Err(format!(
+                    "environment variable changed during compilation: {name}"
+                ))
+            };
         }
-        trace.environment.insert(name.to_owned(), value);
+        Arc::make_mut(&mut trace)
+            .environment
+            .insert(name.to_owned(), value.map(str::to_owned));
         Ok(())
     }
 }
@@ -206,7 +239,9 @@ mod tests {
         crate_data
             .record_environment_input("NAME", Some("first"))
             .unwrap();
+        crate_data.record_macro_output(&[], true);
         let snapshot = crate_data.clone();
+        crate_data.record_macro_output(&[], false);
         crate_data
             .record_file_input(PathBuf::from("other"), b"second")
             .unwrap();
@@ -222,5 +257,9 @@ mod tests {
                 .is_err()
         );
         assert!(crate_data.record_environment_input("NAME", None).is_err());
+        assert_eq!(snapshot.tracked_inputs().macro_outputs.len(), 1);
+        assert_eq!(crate_data.tracked_inputs().macro_outputs.len(), 2);
+        assert!(!snapshot.macro_inputs_require_expansion());
+        assert!(crate_data.macro_inputs_require_expansion());
     }
 }

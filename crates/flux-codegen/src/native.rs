@@ -3,7 +3,44 @@
 
 use crate::{Error, Stage};
 use flux_hir::{NativeKind, NativeLibrary};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Publishes a complete executable without overwriting an image being read.
+pub(crate) fn install_executable(
+    output: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = output.parent().unwrap_or(Path::new("."));
+    for index in 0..100 {
+        let temporary = parent.join(format!(".flux-link-{}-{index}", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = (|| {
+            write(&mut file)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            drop(file);
+            std::fs::rename(&temporary, output)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        return result;
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "cannot allocate executable temporary file",
+    ))
+}
 
 /// The native libraries and search directories of one executable link.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,6 +62,8 @@ pub struct NativeLink {
 pub struct NativeLinkInputs {
     /// Files in the link's input order, including platform runtime files.
     pub files: Vec<PathBuf>,
+    /// Earlier candidates that were absent or were not regular files.
+    pub missing_candidates: Vec<PathBuf>,
     /// Canonical platform and dynamic-library interface data used by the linker.
     pub context: Vec<u8>,
 }
@@ -108,6 +147,7 @@ pub(crate) struct DarwinLibraries {
     pub dylibs: Vec<keel_link::Dylib>,
     pub archives: Vec<(PathBuf, Vec<u8>)>,
     pub files: Vec<PathBuf>,
+    pub missing_candidates: Vec<PathBuf>,
 }
 
 impl DarwinLibraries {
@@ -119,6 +159,7 @@ impl DarwinLibraries {
             .context
             .extend_from_slice(&self.sdk_version.to_le_bytes());
         inputs.files = self.files.clone();
+        inputs.missing_candidates = self.missing_candidates.clone();
         for dylib in &self.dylibs {
             inputs.dylib(dylib);
         }
@@ -135,6 +176,24 @@ impl DarwinLibraries {
         self,
         objects: &[crate::ObjectInput<'_>],
     ) -> Result<keel_link::Executable, Error> {
+        self.link_with(objects, keel_link::link)
+    }
+
+    pub(crate) fn link_signed(
+        self,
+        objects: &[crate::ObjectInput<'_>],
+        output: &Path,
+    ) -> Result<Vec<String>, Error> {
+        self.link_with(objects, |inputs, options| {
+            keel_link::link_signed(inputs, options, output)
+        })
+    }
+
+    fn link_with<T>(
+        self,
+        objects: &[crate::ObjectInput<'_>],
+        link: impl FnOnce(&[keel_link::Input<'_>], keel_link::Options) -> keel_link::Result<T>,
+    ) -> Result<T, Error> {
         let archive_names: Vec<_> = self
             .archives
             .iter()
@@ -153,7 +212,7 @@ impl DarwinLibraries {
                     .map(|((_, bytes), name)| keel_link::Input { name, bytes }),
             )
             .collect();
-        keel_link::link(
+        link(
             &inputs,
             keel_link::Options {
                 dylibs: self.dylibs,
@@ -175,6 +234,7 @@ pub(crate) fn darwin_at(native: &NativeLink, sdk: PathBuf) -> Result<DarwinLibra
     let system = keel_link::Dylib::from_tbd(&sdk.join("usr/lib/libSystem.tbd"), &sdk)
         .map_err(|message| Error::message(Stage::Sdk, message))?;
     let mut files = vec![sdk.join("usr/lib/libSystem.tbd")];
+    let mut missing_candidates = Vec::new();
     let mut dylibs = vec![system];
     let mut archives = Vec::new();
     let libraries = [sdk.join("usr/lib")];
@@ -194,6 +254,13 @@ pub(crate) fn darwin_at(native: &NativeLink, sdk: PathBuf) -> Result<DarwinLibra
             &libraries,
             &frameworks,
             &["tbd", "dylib", "so", "a"],
+            |path| {
+                let found = path.is_file();
+                if !found {
+                    missing_candidates.push(path.to_owned());
+                }
+                found
+            },
         )?;
         let path = match found {
             Found::Archive(path, bytes) => {
@@ -235,6 +302,7 @@ pub(crate) fn darwin_at(native: &NativeLink, sdk: PathBuf) -> Result<DarwinLibra
         dylibs,
         archives,
         files,
+        missing_candidates,
     })
 }
 
@@ -259,6 +327,7 @@ pub(crate) fn find(
     system: &[PathBuf],
     frameworks: &[PathBuf],
     extensions: &[&str],
+    mut is_file: impl FnMut(&Path) -> bool,
 ) -> Result<Found, Error> {
     let name = library.name.as_str();
     let not_found = |message: String| Err(Error::message(Stage::Link, message));
@@ -266,7 +335,7 @@ pub(crate) fn find(
         NativeKind::Static => {
             for directory in &link.search_paths {
                 let path = directory.join(format!("lib{name}.a"));
-                if path.is_file() {
+                if is_file(&path) {
                     return archive(path);
                 }
             }
@@ -278,7 +347,7 @@ pub(crate) fn find(
             for directory in link.search_paths.iter().chain(system) {
                 for extension in extensions {
                     let path = directory.join(format!("lib{name}.{extension}"));
-                    if !path.is_file() {
+                    if !is_file(&path) {
                         continue;
                     }
                     return match *extension {
@@ -294,11 +363,11 @@ pub(crate) fn find(
             for directory in link.framework_paths.iter().chain(frameworks) {
                 let bundle = directory.join(format!("{name}.framework"));
                 let interface = bundle.join(format!("{name}.tbd"));
-                if interface.is_file() {
+                if is_file(&interface) {
                     return Ok(Found::Interface(interface));
                 }
                 let binary = bundle.join(name);
-                if binary.is_file() {
+                if is_file(&binary) {
                     return Ok(Found::Shared(binary));
                 }
             }
@@ -361,9 +430,17 @@ mod tests {
             &[],
             &[],
             &["tbd", "dylib", "a"],
+            Path::is_file,
         );
         assert!(matches!(found, Ok(Found::Archive(path, _)) if path == first.join("libz.a")));
-        let missing = find(library("q", NativeKind::Static), &link, &[], &[], &[]);
+        let missing = find(
+            library("q", NativeKind::Static),
+            &link,
+            &[],
+            &[],
+            &[],
+            Path::is_file,
+        );
         assert!(missing.is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -436,9 +513,14 @@ mod input_tests {
         };
         let before = darwin_at(&link, root.clone()).unwrap();
         assert_eq!(before.archives[0].0, second.join("libprobe.a"));
+        assert_eq!(
+            before.inputs().missing_candidates,
+            [first.join("libprobe.a")]
+        );
         std::fs::write(first.join("libprobe.a"), b"!<arch>\n").unwrap();
         let after = darwin_at(&link, root.clone()).unwrap();
         assert_eq!(after.archives[0].0, first.join("libprobe.a"));
+        assert!(after.inputs().missing_candidates.is_empty());
         assert_ne!(before.files, after.files);
         std::fs::remove_dir_all(root).unwrap();
     }

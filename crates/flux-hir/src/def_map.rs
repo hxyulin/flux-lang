@@ -17,6 +17,8 @@
 //! importing module, below explicit items and imports; a name two globs
 //! disagree on is ambiguous, an error only where it is used.
 
+use std::sync::Arc;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use flux_intern::{Symbol, kw, sym};
@@ -108,8 +110,8 @@ impl Scope {
 
 #[derive(Debug, Clone, Default)]
 pub struct DefMap {
-    /// Each module's scope, by module index.
-    pub scopes: Vec<Scope>,
+    /// Each module's scope, by module index. Forks share the resolved scopes.
+    pub scopes: Vec<Arc<Scope>>,
     /// `core::prelude::rust_2024`, used by 2024 `core` and `no_std` modules.
     pub prelude: Option<ModuleId>,
     /// `alloc::prelude::rust_2024`, `core`'s and `alloc`'s names (`Vec`,
@@ -129,6 +131,18 @@ pub struct DefMap {
 }
 
 impl DefMap {
+    pub(crate) fn resize_scopes(&mut self, modules: usize) {
+        if modules > self.scopes.len() {
+            self.scopes.resize(modules, Arc::default());
+        } else {
+            self.scopes.truncate(modules);
+        }
+    }
+
+    fn scope_mut(&mut self, module: ModuleId) -> &mut Scope {
+        Arc::make_mut(&mut self.scopes[module.index()])
+    }
+
     /// Whether an unresolved import could bind `name` in `module` over
     /// `binding`, what it means there now.
     fn is_undetermined(&self, module: ModuleId, name: Symbol, binding: Option<&Binding>) -> bool {
@@ -999,10 +1013,7 @@ impl ItemTree {
 /// Resolves the item/import namespaces independently of impl registration.
 /// Body macros may need this view before all generated block items exist.
 pub(crate) fn resolve_namespaces(items: &mut ItemTree, from: ItemCounts) {
-    items
-        .def_map
-        .scopes
-        .resize(items.modules.len(), Scope::default());
+    items.def_map.resize_scopes(items.modules.len());
     define_items(items, from);
     items.def_map.prelude = find_prelude(items, sym::core, "rust_2024");
     items.def_map.std_prelude = find_prelude(items, sym::alloc, "rust_2024");
@@ -1032,7 +1043,7 @@ pub(crate) fn resolve(items: &mut ItemTree, from: ItemCounts) {
 }
 
 fn define(items: &mut ItemTree, module: ModuleId, name: Symbol, ns: Ns, binding: Binding) -> bool {
-    let scope = items.def_map.scopes[module.index()].ns_mut(ns);
+    let scope = items.def_map.scope_mut(module).ns_mut(ns);
     match scope.get(&name) {
         Some(existing)
             if existing.kind == BindingKind::Item || existing.kind == BindingKind::Import =>
@@ -1048,7 +1059,7 @@ fn define(items: &mut ItemTree, module: ModuleId, name: Symbol, ns: Ns, binding:
 
 /// Puts each item from `from` on in its module's scope, reporting names
 /// defined twice.
-fn define_items(items: &mut ItemTree, from: ItemCounts) {
+pub(crate) fn define_items(items: &mut ItemTree, from: ItemCounts) {
     // Module, name, namespaces and binding of each item.
     let mut defined: Vec<(ModuleId, Symbol, &[Ns], Binding)> = Vec::new();
     let item = |def, vis, file, range| Binding {
@@ -1464,7 +1475,7 @@ fn bind_import(items: &mut ItemTree, index: usize, ns: Ns, def: Def, vis: Visibi
     let vis = non_exhaustive_ctor_vis(items, ns, def, vis);
     if anonymous {
         if ns == Ns::Types && matches!(def, Def::Trait(_)) {
-            let traits = &mut items.def_map.scopes[module.index()].anonymous_traits;
+            let traits = &mut items.def_map.scope_mut(module).anonymous_traits;
             if !traits
                 .iter()
                 .any(|binding| binding.def == def && binding.vis == vis)
@@ -1480,7 +1491,7 @@ fn bind_import(items: &mut ItemTree, index: usize, ns: Ns, def: Def, vis: Visibi
         }
         return;
     }
-    let scope = items.def_map.scopes[module.index()].ns_mut(ns);
+    let scope = items.def_map.scope_mut(module).ns_mut(ns);
     match scope.get(&name).copied() {
         Some(existing) if matches!(existing.kind, BindingKind::Item | BindingKind::Import) => {
             // rustc reports whichever comes later.
@@ -1683,7 +1694,7 @@ fn apply_glob(items: &mut ItemTree, index: usize, source: GlobSource) -> bool {
                 (binding, vis)
             })
             .collect();
-        let target = &mut items.def_map.scopes[module.index()].anonymous_traits;
+        let target = &mut items.def_map.scope_mut(module).anonymous_traits;
         for (binding, vis) in anonymous {
             if !target
                 .iter()
@@ -1761,7 +1772,9 @@ fn apply_glob(items: &mut ItemTree, index: usize, source: GlobSource) -> bool {
                 }
                 Some(_) => continue,
             };
-            items.def_map.scopes[module.index()]
+            items
+                .def_map
+                .scope_mut(module)
                 .ns_mut(ns)
                 .insert(name, bound);
             changed = true;

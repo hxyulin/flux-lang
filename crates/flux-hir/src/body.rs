@@ -4,6 +4,7 @@ use flux_arena::{Arena, ArenaMap, Idx, SliceId, SlicePool};
 use flux_intern::Symbol;
 use flux_syntax::TextRange;
 use flux_syntax::ast::{BinaryOp, UnaryOp};
+use std::sync::Arc;
 
 use crate::{ConstId, FunctionId, StructId, TraitId, TypeRef};
 
@@ -11,6 +12,52 @@ pub type ExprId = Idx<Expr>;
 pub type PatId = Idx<Pat>;
 pub type BindingId = Idx<Binding>;
 pub type TypeRefId = Idx<TypeRef>;
+
+/// Immutable function bodies shared with a retained checked snapshot.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FunctionBodies(ArenaMap<crate::Function, Arc<(Body, BodySourceMap)>>);
+
+impl FunctionBodies {
+    pub fn insert(
+        &mut self,
+        id: FunctionId,
+        body: impl Into<Arc<(Body, BodySourceMap)>>,
+    ) -> Option<Arc<(Body, BodySourceMap)>> {
+        self.0.insert(id, body.into())
+    }
+
+    pub fn remove(&mut self, id: FunctionId) -> Option<Arc<(Body, BodySourceMap)>> {
+        self.0.remove(id)
+    }
+
+    pub fn get(&self, id: FunctionId) -> Option<&(Body, BodySourceMap)> {
+        self.0.get(id).map(Arc::as_ref)
+    }
+
+    /// Tests allocation identity without comparing the body's full contents.
+    pub fn shares(&self, id: FunctionId, other: &Self) -> bool {
+        self.0
+            .get(id)
+            .zip(other.0.get(id))
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    pub(crate) fn shared(&self, id: FunctionId) -> Option<Arc<(Body, BodySourceMap)>> {
+        self.0.get(id).cloned()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (FunctionId, &(Body, BodySourceMap))> {
+        self.0.iter().map(|(id, body)| (id, body.as_ref()))
+    }
+}
+
+impl std::ops::Index<FunctionId> for FunctionBodies {
+    type Output = (Body, BodySourceMap);
+
+    fn index(&self, id: FunctionId) -> &Self::Output {
+        &self.0[id]
+    }
+}
 
 /// One function's code.
 #[derive(Debug, PartialEq, Eq)]

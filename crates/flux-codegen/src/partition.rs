@@ -6,6 +6,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use keel_ir::{DataItem, DataObject, FuncDecl, Function, Module};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -13,7 +14,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::CallHints;
 
 /// How far a unit copies the functions it calls, so that they can be inlined.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InlineCopies {
     /// The largest function copied, in instructions. One marked `#[inline]`
     /// may be four times as large.
@@ -29,15 +30,135 @@ pub struct InlineCopies {
 /// A program and the units it compiles as.
 pub struct Partition<'a> {
     module: &'a Module,
-    hashes: Vec<[u8; 32]>,
-    declarations: [u8; 32],
+    hints: &'a CallHints,
+    plan: PartitionPlan,
+}
+
+/// Pending units of a module that will not be used after code generation.
+pub struct OwnedPartition {
+    plan: PartitionPlan,
+    function_count: usize,
+    definitions: Mutex<Option<Definitions>>,
+    units: Vec<Mutex<Option<UnitModule>>>,
+}
+
+struct Definitions {
+    functions: DefinitionSlots<Function>,
+    data: DefinitionSlots<DataObject>,
+    remaining: usize,
+}
+
+/// Keeps the original definition allocation and tracks the position of each
+/// definition as its owner removes it.
+struct DefinitionSlots<T> {
+    values: Vec<T>,
+    originals: Vec<usize>,
+    positions: Vec<usize>,
+}
+
+impl<T> DefinitionSlots<T> {
+    fn new(values: Vec<T>) -> Self {
+        let count = values.len();
+        Self {
+            values,
+            originals: (0..count).collect(),
+            positions: (0..count).collect(),
+        }
+    }
+
+    fn take(&mut self, original: usize) -> T {
+        let position = std::mem::replace(&mut self.positions[original], usize::MAX);
+        self.originals.swap_remove(position);
+        if let Some(&moved) = self.originals.get(position) {
+            self.positions[moved] = position;
+        }
+        self.values.swap_remove(position)
+    }
+}
+
+struct UnitModule {
+    module: Module,
+    private_copies: FxHashSet<String>,
+}
+
+impl OwnedPartition {
+    /// Takes a pending unit once so its worker can prepare and compile it.
+    pub fn take_module(&self, unit: usize) -> Module {
+        let UnitModule {
+            module: mut references,
+            private_copies,
+        } = self.units[unit]
+            .lock()
+            .expect("backend unit lock poisoned")
+            .take()
+            .expect("backend unit requested twice or already cached");
+        let owned = &self.plan.units[unit].owned;
+        let owned_functions = owned
+            .iter()
+            .filter(|&&symbol| symbol < self.function_count)
+            .count();
+        let mut module = Module {
+            decls: std::mem::take(&mut references.decls),
+            functions: Vec::with_capacity(owned_functions + references.functions.len()),
+            data: Vec::with_capacity(owned.len() - owned_functions + references.data.len()),
+            ..Module::default()
+        };
+        let mut definitions = self
+            .definitions
+            .lock()
+            .expect("backend definitions lock poisoned");
+        let slots = definitions
+            .as_mut()
+            .expect("pending units still have definitions");
+        self.plan.add_owned(
+            &mut module,
+            unit,
+            self.function_count,
+            |index| slots.functions.take(index),
+            |index| slots.data.take(index),
+        );
+        slots.remaining -= 1;
+        let unused = if slots.remaining == 0 {
+            definitions.take()
+        } else {
+            None
+        };
+        // Other units can transfer definitions while this worker renames
+        // symbols and compiles. Cached units' original bodies are disposable.
+        drop(definitions);
+        drop(unused);
+        module.functions.append(&mut references.functions);
+        module.data.append(&mut references.data);
+        self.plan
+            .finish_module(module, |name| private_copies.contains(name))
+    }
+}
+
+/// Placement and hashes for a lowered library whose symbol graph is unchanged.
+pub struct PartitionPlan {
+    salt: String,
+    copies: InlineCopies,
+    requested_units: NonZeroUsize,
+    has_isolated_function: bool,
+    hashes: OnceLock<KeyHashes>,
     units: Vec<Unit>,
     /// The definitions other units refer to.
     exported: Vec<bool>,
     /// New names for the private definitions that other units refer to. They
     /// become global, so each object gives them its own suffix: two crates
     /// may hold private copies of the same function.
-    promoted: FxHashMap<&'a str, String>,
+    promoted: FxHashMap<String, String>,
+}
+
+/// A plan for a library with one replaced function at the same index.
+pub struct PartitionEdit {
+    plan: PartitionPlan,
+    function: usize,
+}
+
+struct KeyHashes {
+    symbols: Vec<[u8; 32]>,
+    declarations: Vec<[u8; 32]>,
 }
 
 /// What one unit contains. Functions come first in the numbering of symbols,
@@ -47,6 +168,8 @@ struct Unit {
     owned: Vec<usize>,
     copied: Vec<usize>,
     declared: Vec<usize>,
+    /// Function declarations imported from outside the original module.
+    imports: Vec<usize>,
 }
 
 impl<'a> Partition<'a> {
@@ -57,10 +180,75 @@ impl<'a> Partition<'a> {
     /// suffix.
     pub fn new(
         module: &'a Module,
-        hints: &CallHints,
+        hints: &'a CallHints,
         count: NonZeroUsize,
         copies: InlineCopies,
         salt: &str,
+    ) -> Option<Self> {
+        Self::with_isolated(module, hints, count, copies, salt, None, false)
+    }
+
+    /// Keep the Rust entry function out of the units holding the generic
+    /// instances it calls. Reserve one of the requested units for it.
+    pub fn with_separate_entry(
+        lowered: &'a crate::LoweredCrate,
+        count: NonZeroUsize,
+        copies: InlineCopies,
+        salt: &str,
+    ) -> Option<Self> {
+        let entry = lowered
+            .rust_entry
+            .as_deref()
+            .filter(|_| count.get() > 1)
+            .and_then(|name| lowered.module.functions.iter().position(|f| f.name == name));
+        Self::with_separate_function(lowered, count, copies, salt, entry)
+    }
+
+    /// Reserve the final unit for the function edited since the last check.
+    pub fn with_separate_edit(
+        lowered: &'a crate::LoweredCrate,
+        count: NonZeroUsize,
+        copies: InlineCopies,
+        salt: &str,
+    ) -> Option<Self> {
+        let name = lowered.edited_symbol.as_deref()?;
+        let edited = lowered
+            .module
+            .functions
+            .iter()
+            .position(|f| f.name == name)?;
+        Self::with_separate_function(lowered, count, copies, salt, Some(edited))
+    }
+
+    fn with_separate_function(
+        lowered: &'a crate::LoweredCrate,
+        count: NonZeroUsize,
+        copies: InlineCopies,
+        salt: &str,
+        isolated: Option<usize>,
+    ) -> Option<Self> {
+        let shared = NonZeroUsize::new(count.get() - usize::from(isolated.is_some()))?;
+        let mut partition = Self::with_isolated(
+            &lowered.module,
+            &lowered.call_hints,
+            shared,
+            copies,
+            salt,
+            isolated,
+            lowered.edited_symbol.is_some() && lowered.edited_symbol != lowered.rust_entry,
+        )?;
+        partition.plan.requested_units = count;
+        Some(partition)
+    }
+
+    fn with_isolated(
+        module: &'a Module,
+        hints: &'a CallHints,
+        count: NonZeroUsize,
+        copies: InlineCopies,
+        salt: &str,
+        isolated: Option<usize>,
+        group_callees: bool,
     ) -> Option<Self> {
         if !module.assembly.is_empty()
             || !module.files.is_empty()
@@ -104,14 +292,48 @@ impl<'a> Partition<'a> {
         let groups: Vec<Option<usize>> = parallel(symbols, |symbol| {
             source_group(name(symbol)).map(|group| spread(group, count))
         });
-        let home = place(&references, &groups, count, name, copied_data);
+        let (mut home, users) = place(&references, &groups, count, name, copied_data);
+        if copies.instructions == 0 && !copies.templates {
+            // One entry point can pull thousands of generic instances into
+            // the same unit. Keep balanced groups together: scattering their
+            // callees duplicates symbol strings and relocations across units.
+            let mut load = vec![0; count.get()];
+            for &unit in &home[..functions] {
+                load[unit] += 1;
+            }
+            let limit = 2 * functions.div_ceil(count.get());
+            for (symbol, unit) in home[..functions].iter_mut().enumerate() {
+                if load[*unit] > limit && groups[symbol].is_none() {
+                    *unit = spread(name(symbol), count);
+                }
+            }
+        }
+        let units = count.get() + usize::from(isolated.is_some());
+        if let Some(function) = isolated {
+            home[function] = count.get();
+            // Keep the private instances of a checked edit with their sole
+            // caller. The entry and library partitions keep their old owners.
+            if group_callees && copies.instructions == 0 && !copies.templates {
+                for &target in &references[function] {
+                    if users[target] == (1, function)
+                        && let Some(callee) = module.functions.get(target)
+                        && callee.hidden
+                        && callee.weak_odr
+                        && is_small(callee, 64)
+                    {
+                        home[target] = count.get();
+                    }
+                }
+            }
+        }
+        drop(users);
         let small: Vec<bool> = parallel(functions, |symbol| {
             let function = &module.functions[symbol];
             let template = groups[symbol].is_none() || function.attrs.inlinehint;
             is_small(function, copies.instructions)
                 || (copies.templates && template && is_small(function, usize::MAX / 4))
         });
-        let mut owned: Vec<Vec<usize>> = (0..count.get()).map(|_| Vec::new()).collect();
+        let mut owned: Vec<Vec<usize>> = (0..units).map(|_| Vec::new()).collect();
         for (symbol, &unit) in home.iter().enumerate() {
             let external = symbol
                 .checked_sub(functions)
@@ -120,7 +342,7 @@ impl<'a> Partition<'a> {
                 owned[unit].push(symbol);
             }
         }
-        let units: Vec<Unit> = parallel(count.get(), |unit| {
+        let units: Vec<Unit> = parallel(units, |unit| {
             let mut owned = owned[unit].clone();
             owned.sort_unstable_by_key(|&symbol| name(symbol));
             let mut present: FxHashSet<usize> = owned.iter().copied().collect();
@@ -162,10 +384,12 @@ impl<'a> Partition<'a> {
                 .collect();
             copied.sort_unstable_by_key(|&symbol| name(symbol));
             declared.sort_unstable_by_key(|&symbol| name(symbol));
+            let imports = unit_imports(module, owned.iter().chain(&copied).copied());
             Unit {
                 owned,
                 copied,
                 declared,
+                imports,
             }
         });
         let mut exported = vec![false; symbols];
@@ -182,39 +406,96 @@ impl<'a> Partition<'a> {
                         Some(data) => module.data[data].local,
                     }
             })
-            .map(|symbol| (name(symbol), format!("{}.{salt}", name(symbol))))
+            .map(|symbol| (name(symbol).to_owned(), format!("{}.{salt}", name(symbol))))
             .collect();
-        let hashes = parallel(symbols, |symbol| match symbol.checked_sub(functions) {
-            None => hash_function(&module.functions[symbol], hints),
-            Some(data) => crate::digest::digest(module.data[data].to_string().as_bytes()),
-        });
-        let declarations = module
-            .decls
-            .iter()
-            .map(|decl| format!("{}{}{}\n", decl.name, decl.sig, decl.attrs))
-            .chain([salt.to_owned()])
-            .collect::<String>();
         Some(Self {
             module,
-            hashes,
-            declarations: crate::digest::digest(declarations.as_bytes()),
-            units,
-            exported,
-            promoted,
+            hints,
+            plan: PartitionPlan {
+                salt: salt.to_owned(),
+                copies,
+                requested_units: count,
+                has_isolated_function: isolated.is_some(),
+                hashes: OnceLock::new(),
+                units,
+                exported,
+                promoted,
+            },
         })
     }
 
+    /// Reuses placement when lowering proved the edited function has the same
+    /// symbol, linkage and references. Rehashes just that definition.
+    /// When requested, moves a function out of a unit with at least
+    /// `isolate_at` definitions for later edits.
+    pub fn after_edit(
+        module: &'a Module,
+        hints: &'a CallHints,
+        count: NonZeroUsize,
+        copies: InlineCopies,
+        salt: &str,
+        edit: PartitionEdit,
+        isolate_at: Option<usize>,
+    ) -> Option<Self> {
+        let PartitionEdit { mut plan, function } = edit;
+        if plan.requested_units != count || plan.copies != copies || plan.salt != salt {
+            return None;
+        }
+        if let Some(hashes) = plan.hashes.get_mut() {
+            hashes.symbols[function] = hash_function(&module.functions[function], hints);
+        }
+        if let Some(minimum) = isolate_at
+            && !plan.has_isolated_function
+            && !is_small(&module.functions[function], 0)
+            && plan
+                .units
+                .iter()
+                .any(|unit| unit.owned.len() >= minimum && unit.owned.contains(&function))
+        {
+            let mut partition =
+                Self::with_isolated(module, hints, count, copies, salt, Some(function), false)?;
+            partition.plan.hashes = plan.hashes;
+            return Some(partition);
+        }
+        Some(Self {
+            module,
+            hints,
+            plan,
+        })
+    }
+
+    /// No other unit contains a copy of the last unit's entry function.
+    pub fn isolates_entry_of(&self, lowered: &crate::LoweredCrate) -> bool {
+        if !self.plan.has_isolated_function {
+            return false;
+        }
+        let Some((last, rest)) = self.plan.units.split_last() else {
+            return false;
+        };
+        let [entry] = last.owned.as_slice() else {
+            return false;
+        };
+        *entry < self.module.functions.len()
+            && Some(&self.module.functions[*entry].name) == lowered.rust_entry.as_ref()
+            && !self.module.functions[*entry].local
+            && rest.iter().all(|unit| !unit.copied.contains(entry))
+    }
+
+    pub fn into_plan(self) -> PartitionPlan {
+        self.plan
+    }
+
     pub fn len(&self) -> usize {
-        self.units.len()
+        self.plan.units.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.units.is_empty()
+        self.plan.units.is_empty()
     }
 
     /// The size of `unit`, which its compile time roughly follows.
     pub fn weight(&self, unit: usize) -> usize {
-        let Unit { owned, copied, .. } = &self.units[unit];
+        let Unit { owned, copied, .. } = &self.plan.units[unit];
         let symbols = owned.iter().chain(copied);
         symbols
             .filter_map(|&symbol| self.module.functions.get(symbol))
@@ -224,35 +505,79 @@ impl<'a> Partition<'a> {
 
     /// [`Partition::key`] of every unit.
     pub fn keys(&self) -> Vec<[u8; 32]> {
-        parallel(self.units.len(), |unit| self.key(unit))
+        let hashes = self.key_hashes();
+        parallel(self.plan.units.len(), |unit| self.unit_key(unit, hashes))
     }
 
     /// Identifies everything that [`Partition::module`] puts in `unit`.
     pub fn key(&self, unit: usize) -> [u8; 32] {
+        self.unit_key(unit, self.key_hashes())
+    }
+
+    fn key_hashes(&self) -> &KeyHashes {
+        // Some library builds split the module without an object cache.
+        self.plan.hashes.get_or_init(|| {
+            let module = self.module;
+            let functions = module.functions.len();
+            let symbols = parallel(functions + module.data.len(), |symbol| {
+                match symbol.checked_sub(functions) {
+                    None => hash_function(&module.functions[symbol], self.hints),
+                    Some(data) => crate::digest::digest(module.data[data].to_string().as_bytes()),
+                }
+            });
+            let declarations = module
+                .decls
+                .iter()
+                .map(|decl| {
+                    let text = format!("{}{}{}", decl.name, decl.sig, decl.attrs);
+                    crate::digest::digest(text.as_bytes())
+                })
+                .collect();
+            KeyHashes {
+                symbols,
+                declarations,
+            }
+        })
+    }
+
+    fn unit_key(&self, unit: usize, hashes: &KeyHashes) -> [u8; 32] {
         let Unit {
             owned,
             copied,
             declared,
-        } = &self.units[unit];
+            imports,
+        } = &self.plan.units[unit];
         let functions = self.module.functions.len();
-        let mut key = self.declarations.to_vec();
+        let mut key = crate::digest::digest(self.plan.salt.as_bytes()).to_vec();
+        key.extend_from_slice(&imports.len().to_le_bytes());
+        for &import in imports {
+            key.extend_from_slice(&hashes.declarations[import]);
+        }
         for &symbol in owned {
-            key.push(u8::from(self.exported[symbol]));
-            key.extend_from_slice(&self.hashes[symbol]);
+            key.push(u8::from(self.plan.exported[symbol]));
+            key.extend_from_slice(&hashes.symbols[symbol]);
         }
         key.push(2);
         for &symbol in copied {
-            key.extend_from_slice(&self.hashes[symbol]);
+            key.extend_from_slice(&hashes.symbols[symbol]);
         }
         key.push(3);
         for &symbol in declared {
-            let text = match symbol.checked_sub(functions) {
+            let (name, text) = match symbol.checked_sub(functions) {
                 None => {
                     let decl = declare(&self.module.functions[symbol]);
-                    format!("{}{}{}", decl.name, decl.sig, decl.attrs)
+                    let text = format!("{}{}{}", decl.name, decl.sig, decl.attrs);
+                    (decl.name, text)
                 }
-                Some(data) => declare_data(&self.module.data[data]).to_string(),
+                Some(data) => {
+                    let decl = declare_data(&self.module.data[data]);
+                    let text = decl.to_string();
+                    (decl.name, text)
+                }
             };
+            // The caller's relocation changes when a private definition gets
+            // the unit group's salt, even if its declaration is identical.
+            key.push(u8::from(self.plan.promoted.contains_key(name.as_str())));
             key.extend_from_slice(text.as_bytes());
             key.push(0);
         }
@@ -262,20 +587,79 @@ impl<'a> Partition<'a> {
     /// Builds `unit` as a module of its own.
     pub fn module(&self, unit: usize) -> Module {
         let functions = self.module.functions.len();
-        let mut module = Module {
-            decls: self.module.decls.clone(),
-            ..Module::default()
+        let mut module = Module::default();
+        self.plan.add_owned(
+            &mut module,
+            unit,
+            functions,
+            |index| self.module.functions[index].clone(),
+            |index| self.module.data[index].clone(),
+        );
+        self.plan.add_references(&mut module, self.module, unit);
+        let names: FxHashSet<_> = self.plan.private_copy_names(self.module, unit).collect();
+        self.plan.finish_module(module, |name| names.contains(name))
+    }
+}
+
+impl PartitionPlan {
+    /// Prepares pending units from the module used to build this plan.
+    /// Captures declarations and inlining copies before workers take ownership
+    /// of the definitions they compile.
+    pub fn move_modules(
+        self,
+        source: Module,
+        pending: impl Iterator<Item = usize>,
+    ) -> OwnedPartition {
+        let pending: Vec<_> = pending.collect();
+        let remaining = pending.len();
+        let prepare = |unit| {
+            let mut module = Module::default();
+            self.add_references(&mut module, &source, unit);
+            let private_copies = self
+                .private_copy_names(&source, unit)
+                .map(str::to_owned)
+                .collect();
+            UnitModule {
+                module,
+                private_copies,
+            }
         };
-        let Unit {
-            owned,
-            copied,
-            declared,
-        } = &self.units[unit];
-        for &symbol in owned {
+        let prepared = if remaining > 1 {
+            parallel(remaining, |index| prepare(pending[index]))
+        } else {
+            pending.iter().copied().map(prepare).collect()
+        };
+        let mut units: Vec<_> = (0..self.units.len()).map(|_| None).collect();
+        for (unit, contents) in pending.into_iter().zip(prepared) {
+            units[unit] = Some(contents);
+        }
+        let function_count = source.functions.len();
+        let definitions = (remaining != 0).then(|| Definitions {
+            functions: DefinitionSlots::new(source.functions),
+            data: DefinitionSlots::new(source.data),
+            remaining,
+        });
+        OwnedPartition {
+            plan: self,
+            function_count,
+            definitions: Mutex::new(definitions),
+            units: units.into_iter().map(Mutex::new).collect(),
+        }
+    }
+
+    fn add_owned(
+        &self,
+        module: &mut Module,
+        unit: usize,
+        functions: usize,
+        mut own_function: impl FnMut(usize) -> Function,
+        mut own_data: impl FnMut(usize) -> DataObject,
+    ) {
+        for &symbol in &self.units[unit].owned {
             let exported = self.exported[symbol];
             match symbol.checked_sub(functions) {
                 None => {
-                    let mut function = self.module.functions[symbol].clone();
+                    let mut function = own_function(symbol);
                     if exported && function.local {
                         function.local = false;
                         function.hidden = true;
@@ -284,7 +668,7 @@ impl<'a> Partition<'a> {
                     module.functions.push(function);
                 }
                 Some(data) => {
-                    let mut object = self.module.data[data].clone();
+                    let mut object = own_data(data);
                     if exported && object.local {
                         object.local = false;
                         object.hidden = true;
@@ -293,42 +677,82 @@ impl<'a> Partition<'a> {
                 }
             }
         }
+    }
+
+    fn add_references(&self, module: &mut Module, source: &Module, unit: usize) {
+        let functions = source.functions.len();
+        let Unit {
+            copied,
+            declared,
+            imports,
+            ..
+        } = &self.units[unit];
+        module
+            .decls
+            .extend(imports.iter().map(|&i| source.decls[i].clone()));
         for &symbol in copied {
             match symbol.checked_sub(functions) {
                 // A copy is private to its unit, even of a function that other
                 // objects call: Rust gives functions no unique address.
                 None => {
-                    let mut function = self.module.functions[symbol].clone();
+                    let mut function = source.functions[symbol].clone();
                     function.local = true;
                     function.hidden = false;
                     function.weak_odr = false;
                     module.functions.push(function);
                 }
-                Some(data) => module.data.push(self.module.data[data].clone()),
+                Some(data) => module.data.push(source.data[data].clone()),
             }
         }
         for &symbol in declared {
             match symbol.checked_sub(functions) {
-                None => module.decls.push(declare(&self.module.functions[symbol])),
-                Some(data) => module.data.push(declare_data(&self.module.data[data])),
+                None => module.decls.push(declare(&source.functions[symbol])),
+                Some(data) => module.data.push(declare_data(&source.data[data])),
             }
         }
-        // A unit's copy of a promoted definition keeps the private name.
-        let names: FxHashSet<&str> = copied
+    }
+
+    // A unit's copy of a promoted definition keeps the private name.
+    fn private_copy_names<'a>(
+        &'a self,
+        source: &'a Module,
+        unit: usize,
+    ) -> impl Iterator<Item = &'a str> {
+        self.units[unit]
+            .copied
             .iter()
-            .map(|&symbol| match symbol.checked_sub(functions) {
-                None => self.module.functions[symbol].name.as_str(),
-                Some(data) => self.module.data[data].name.as_str(),
+            .map(|&symbol| match symbol.checked_sub(source.functions.len()) {
+                None => source.functions[symbol].name.as_str(),
+                Some(data) => source.data[data].name.as_str(),
             })
-            .collect();
+            .filter(|name| self.promoted.contains_key(*name))
+    }
+
+    fn finish_module(&self, mut module: Module, private_copy: impl Fn(&str) -> bool) -> Module {
         rename(&mut module, |name| {
             self.promoted
                 .get(name)
-                .filter(|_| !names.contains(name))
+                .filter(|_| !private_copy(name))
                 .cloned()
         });
         module.sync_function_attrs();
         module
+    }
+
+    pub(crate) fn edit(
+        self,
+        function: usize,
+        before: &Function,
+        after: &Function,
+    ) -> Option<PartitionEdit> {
+        let copies = self.copies;
+        // The debug planner copies data and always-inline definitions. For
+        // other policies an edit can move a body across the copy threshold.
+        (copies.instructions == 0 && !copies.templates && is_small(before, 0) == is_small(after, 0))
+            .then_some(PartitionEdit {
+                plan: self,
+                function,
+            })
     }
 }
 
@@ -370,7 +794,7 @@ fn place<'n>(
     count: NonZeroUsize,
     name: impl Fn(usize) -> &'n str + Sync,
     copied: impl Fn(usize) -> bool + Sync,
-) -> Vec<usize> {
+) -> (Vec<usize>, Vec<(usize, usize)>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Users {
         None,
@@ -406,7 +830,7 @@ fn place<'n>(
             }
         }
     }
-    parallel(references.len(), |start| {
+    let home = parallel(references.len(), |start| {
         let mut symbol = start;
         for _ in 0..64 {
             if let Some(unit) = groups[symbol] {
@@ -419,7 +843,8 @@ fn place<'n>(
             }
         }
         spread(name(symbol), count)
-    })
+    });
+    (home, user)
 }
 
 /// The crate and top module of an ordinary function's symbol. Generic
@@ -433,7 +858,7 @@ fn source_group(symbol: &str) -> Option<&str> {
         let length: usize = rest[..digits].parse().ok()?;
         let segment = rest.get(digits..digits + length)?;
         rest = &rest[digits + length..];
-        if is_instance_hash(segment) {
+        if rest.starts_with('E') && is_instance_hash(segment) {
             return None;
         }
         segments += 1;
@@ -444,11 +869,14 @@ fn source_group(symbol: &str) -> Option<&str> {
     (end > 0).then(|| &symbol[..end])
 }
 
-/// `h` and the hex digits of a 128-bit hash (whole programs) or a 256-bit
-/// one (executables linked with dependency objects).
+/// `h` and the lowercase base32 digits of a 128-bit hash (whole programs)
+/// or a 256-bit one (executables linked with dependency objects).
 fn is_instance_hash(segment: &str) -> bool {
-    segment.strip_prefix('h').is_some_and(|hex| {
-        matches!(hex.len(), 32 | 64) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    segment.strip_prefix('h').is_some_and(|hash| {
+        matches!(hash.len(), 26 | 52)
+            && hash
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
     })
 }
 
@@ -479,6 +907,35 @@ fn is_small(function: &Function, limit: usize) -> bool {
         && !attrs.used
         && !function.sig.variadic
         && (attrs.alwaysinline || function.layout_insts().take(limit + 1).count() <= limit)
+}
+
+/// Rust imports are explicit in the IR. Keep other declarations in every
+/// unit because the backend can introduce calls to runtime helpers.
+fn unit_imports(module: &Module, definitions: impl Iterator<Item = usize>) -> Vec<usize> {
+    if module.decls.is_empty() {
+        return Vec::new();
+    }
+    let mut referenced = FxHashSet::default();
+    for symbol in definitions {
+        if let Some(function) = module.functions.get(symbol) {
+            referenced.extend(function_references(function));
+        } else {
+            referenced.extend(data_references(
+                &module.data[symbol - module.functions.len()],
+            ));
+        }
+    }
+    let mut imports: Vec<_> = module
+        .decls
+        .iter()
+        .enumerate()
+        .filter(|(_, decl)| {
+            !decl.name.starts_with("_ZN") || referenced.contains(decl.name.as_str())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    imports.sort_unstable_by_key(|&index| &module.decls[index].name);
+    imports
 }
 
 fn function_references(function: &Function) -> impl Iterator<Item = &str> {
@@ -526,6 +983,10 @@ fn hash_function(function: &Function, hints: &CallHints) -> [u8; 32] {
         writeln!(text, "{signature:?}").expect("hashing text succeeds");
     }
     for (_, callee) in function.callees() {
+        // The instruction prints the target name. A stable name can stay the
+        // same when the ABI or contracts of that target change.
+        writeln!(text, "callee {}{}{}", callee.name, callee.sig, callee.attrs)
+            .expect("hashing text succeeds");
         if let Some(stride) = hints.last.get(&callee.name) {
             writeln!(text, "last {} {stride}", callee.name).expect("hashing text succeeds");
         }
@@ -599,14 +1060,16 @@ mod tests {
     }
 
     fn keys(module: &Module) -> Vec<[u8; 32]> {
-        let program = Partition::new(module, &CallHints::default(), COUNT, COPIES, "0").unwrap();
+        let hints = CallHints::default();
+        let program = Partition::new(module, &hints, COUNT, COPIES, "0").unwrap();
         (0..program.len()).map(|unit| program.key(unit)).collect()
     }
 
     #[test]
     fn units_verify_and_define_each_shared_symbol_once() {
         let module = program(1, 2);
-        let program = Partition::new(&module, &CallHints::default(), COUNT, COPIES, "0").unwrap();
+        let hints = CallHints::default();
+        let program = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
         let mut shared = std::collections::BTreeMap::<String, usize>::new();
         for unit in 0..program.len() {
             let unit = program.module(unit);
@@ -621,14 +1084,15 @@ mod tests {
         assert!(shared.values().all(|&count| count == 1), "{shared:?}");
         assert!(shared.contains_key("_ZN1c1z4mainE"));
         assert!(!shared.contains_key("__flux_str_a"), "literals are copied");
+        assert!(program.plan.hashes.get().is_none());
     }
 
     #[test]
     fn promoted_private_definitions_take_the_salt_of_their_object() {
         let module = program(9, 2);
         let globals = |salt: &str| {
-            let program =
-                Partition::new(&module, &CallHints::default(), COUNT, COPIES, salt).unwrap();
+            let hints = CallHints::default();
+            let program = Partition::new(&module, &hints, COUNT, COPIES, salt).unwrap();
             let mut names = std::collections::BTreeSet::new();
             for unit in 0..program.len() {
                 let unit = program.module(unit);
@@ -670,6 +1134,105 @@ mod tests {
     }
 
     #[test]
+    fn updating_one_definition_preserves_the_fresh_unit_keys() {
+        let before = program(1, 2);
+        let after = program(9, 2);
+        let hints = CallHints::default();
+        let copies = InlineCopies {
+            instructions: 0,
+            ..COPIES
+        };
+        let old = Partition::new(&before, &hints, COUNT, copies, "0").unwrap();
+        let previous = old.keys();
+        let edit = old
+            .into_plan()
+            .edit(1, &before.functions[1], &after.functions[1])
+            .unwrap();
+        let retained =
+            Partition::after_edit(&after, &hints, COUNT, copies, "0", edit, None).unwrap();
+        let fresh = Partition::new(&after, &hints, COUNT, copies, "0").unwrap();
+        let keys = retained.keys();
+        assert_eq!(keys, fresh.keys());
+        assert_eq!(
+            previous
+                .iter()
+                .zip(keys)
+                .filter(|(before, after)| **before != *after)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn updating_an_isolated_function_changes_only_its_extra_unit() {
+        let initial = program(0, 2);
+        let before = program(1, 2);
+        let after = program(9, 2);
+        let hints = CallHints::default();
+        let copies = InlineCopies {
+            instructions: 0,
+            ..COPIES
+        };
+        // Start with a small shared unit. Its first edit should isolate the
+        // definition even though there are fewer than 128 definitions.
+        let count = NonZeroUsize::MIN;
+        let edit = Partition::new(&initial, &hints, count, copies, "0")
+            .unwrap()
+            .into_plan()
+            .edit(1, &initial.functions[1], &before.functions[1])
+            .unwrap();
+        let isolated =
+            Partition::after_edit(&before, &hints, count, copies, "0", edit, Some(2)).unwrap();
+        assert_eq!(isolated.len(), 2);
+        let previous = isolated.keys();
+        let edit = isolated
+            .into_plan()
+            .edit(1, &before.functions[1], &after.functions[1])
+            .unwrap();
+        let updated =
+            Partition::after_edit(&after, &hints, count, copies, "0", edit, Some(2)).unwrap();
+        let extra = count.get();
+        let keys = updated.keys();
+        assert_eq!(&keys[..extra], &previous[..extra]);
+        assert_ne!(keys[extra], previous[extra]);
+        assert_eq!(updated.module(extra).functions.len(), 1);
+        for unit in 0..updated.len() {
+            keel_ir::verify_module(&updated.module(unit)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_linkage_name_invalidates_the_callers_unit() {
+        let mut module = program(1, 2);
+        module.functions[1].attrs.noninterposable = true;
+        module.sync_function_attrs();
+        let caller = |module: &Module| {
+            let hints = CallHints::default();
+            let partition = Partition::new(module, &hints, COUNT, COPIES, "0").unwrap();
+            let unit = (0..partition.len())
+                .find(|&unit| {
+                    partition
+                        .module(unit)
+                        .functions
+                        .iter()
+                        .any(|f| f.name == "_ZN1c1z4mainE")
+                })
+                .unwrap();
+            let decl = partition.module(unit).decls[0].name.clone();
+            (partition.key(unit), decl)
+        };
+        let (before, decl) = caller(&module);
+        assert_eq!(decl, "_ZN1b1y3bigE.0");
+
+        module.functions[1].local = false;
+        module.functions[1].hidden = true;
+        module.sync_function_attrs();
+        let (after, decl) = caller(&module);
+        assert_eq!(decl, "_ZN1b1y3bigE");
+        assert_ne!(before, after);
+    }
+
+    #[test]
     fn global_functions_are_copied_as_private_definitions() {
         let mut module = program(1, 2);
         let tiny = module
@@ -681,7 +1244,8 @@ mod tests {
         tiny.hidden = true;
         tiny.attrs.noninterposable = true;
         module.sync_function_attrs();
-        let program = Partition::new(&module, &CallHints::default(), COUNT, COPIES, "0").unwrap();
+        let hints = CallHints::default();
+        let program = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
         let mut definitions = 0;
         let mut copies = 0;
         for unit in 0..program.len() {
@@ -700,10 +1264,110 @@ mod tests {
     }
 
     #[test]
+    fn moving_units_preserves_copies_declarations_and_linkage() {
+        let hints = CallHints::default();
+        for skip_cached_owner in [false, true] {
+            let module = program(1, 2);
+            let partition = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
+            let pending: Vec<_> = (0..partition.len())
+                .filter(|&unit| {
+                    !skip_cached_owner || !partition.plan.units[unit].owned.contains(&0)
+                })
+                .collect();
+            let expected: Vec<_> = pending.iter().map(|&unit| partition.module(unit)).collect();
+            let moved = partition
+                .into_plan()
+                .move_modules(module, pending.iter().copied());
+            for (unit, expected) in pending.into_iter().zip(expected) {
+                let actual = moved.take_module(unit);
+                keel_ir::verify_module(&actual).unwrap();
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn rust_imports_invalidate_only_units_that_use_them() {
+        let mut module = keel_ir::parse(
+            "decl @_ZN3dep4readE() -> i64\n\
+             decl @abort()\n\
+             data @table = align 8 { ptr @_ZN3dep4readE }\n\
+             func @_ZN1a1x4tinyE() -> i64 local {\nblock0:\n v0 = call @_ZN3dep4readE()\n return v0\n}\n\
+             func @_ZN1b1y3bigE() -> i64 {\nblock0:\n v0 = call @_ZN1a1x4tinyE()\n return v0\n}\n"
+        ).unwrap();
+        let before = keys(&module);
+        module.decls[0].attrs.cold = true;
+        module.sync_function_attrs();
+        let hints = CallHints::default();
+        let partition = Partition::new(&module, &hints, COUNT, COPIES, "0").unwrap();
+        let mut changes = 0;
+        for (index, old) in before.into_iter().enumerate() {
+            let unit = partition.module(index);
+            keel_ir::verify_module(&unit).unwrap();
+            let referenced = unit.functions.iter().any(|f| f.name == "_ZN1a1x4tinyE")
+                || unit.data.iter().any(|d| d.name == "table");
+            assert!(unit.decls.iter().any(|d| d.name == "abort"));
+            assert_eq!(
+                unit.decls.iter().any(|d| d.name == "_ZN3dep4readE"),
+                referenced
+            );
+            assert_eq!(old != partition.key(index), referenced);
+            changes += usize::from(referenced);
+        }
+        assert!((2..COUNT.get()).contains(&changes));
+    }
+
+    #[test]
+    fn a_callee_contract_changes_the_body_key_with_the_same_symbol() {
+        let mut module = program(1, 2);
+        let function = &mut module.functions[1];
+        let before = function.to_string();
+        let hints = CallHints::default();
+        let key = hash_function(function, &hints);
+        let (callee, declaration) = function.callees().next().unwrap();
+        let mut attrs = declaration.attrs.clone();
+        attrs.cold = !attrs.cold;
+        function.set_callee_attrs(callee, attrs);
+        assert_eq!(before, function.to_string());
+        assert_ne!(key, hash_function(function, &hints));
+    }
+
+    #[test]
+    fn debug_units_split_only_overloaded_generic_callers() {
+        let occupied = |instances: u8| {
+            let mut ir = String::new();
+            let mut calls = String::new();
+            for id in 0..instances {
+                let hash = crate::digest::symbol_hash(&[id; 32]);
+                let name = format!("_ZN1g4work53h{hash}E");
+                ir.push_str(&format!(
+                    "func @{name}() -> i64 local {{\nblock0:\n v0 = iconst.i64 3\n return v0\n}}\n"
+                ));
+                calls.push_str(&format!(" v{id} = call @{name}()\n"));
+            }
+            ir.push_str(&format!(
+                "func @_ZN1a1x3oneE() -> i64 {{\nblock0:\n{calls} return v0\n}}\n"
+            ));
+            let module = keel_ir::parse(&ir).unwrap();
+            let hints = CallHints::default();
+            let copies = InlineCopies {
+                instructions: 0,
+                ..COPIES
+            };
+            let program = Partition::new(&module, &hints, COUNT, copies, "0").unwrap();
+            (0..program.len())
+                .filter(|&unit| !program.module(unit).functions.is_empty())
+                .count()
+        };
+        assert_eq!(occupied(1), 1);
+        assert!(occupied(64) > 1);
+    }
+
+    #[test]
     fn templates_are_copied_whatever_their_size() {
         // A generic instance too large to copy by size, called from two source
         // modules in different units.
-        let generic = format!("_ZN1g4work65h{}E", "c".repeat(64));
+        let generic = format!("_ZN1g4work53h{}E", crate::digest::symbol_hash(&[7; 32]));
         let body: String = (0..8)
             .map(|i| format!(" v{} = iadd v{i}, v0\n", i + 1))
             .collect();
@@ -719,8 +1383,8 @@ mod tests {
                 templates,
                 ..COPIES
             };
-            let program =
-                Partition::new(&module, &CallHints::default(), COUNT, copies, "0").unwrap();
+            let hints = CallHints::default();
+            let program = Partition::new(&module, &hints, COUNT, copies, "0").unwrap();
             let units: Vec<Module> = (0..program.len())
                 .map(|unit| program.module(unit))
                 .collect();
@@ -747,10 +1411,23 @@ mod tests {
 
     #[test]
     fn instances_have_no_source_group_whatever_their_hash_width() {
-        let short = format!("_ZN4core4iter3map33h{}E", "a".repeat(32));
-        let long = format!("_ZN4core4iter3map65h{}E", "b".repeat(64));
+        let short = format!(
+            "_ZN4core4iter3map27h{}E",
+            crate::digest::symbol_hash(&[7; 16])
+        );
+        let long = format!(
+            "_ZN4core4iter3map53h{}E",
+            crate::digest::symbol_hash(&[7; 32])
+        );
         assert_eq!(source_group(&short), None);
         assert_eq!(source_group(&long), None);
+        assert_eq!(source_group(&format!("{long}.__flux_reify")), None);
         assert_eq!(source_group("_ZN4core4iter3mapE"), Some("_ZN4core4iter"));
+
+        let module = format!("_ZN4core27h{}", "a".repeat(26));
+        assert_eq!(
+            source_group(&format!("{module}3mapE")),
+            Some(module.as_str())
+        );
     }
 }

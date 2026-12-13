@@ -778,6 +778,9 @@ pub fn check_impls(
     diagnostics: &mut Vec<Diagnostic>,
     checked: u32,
 ) -> Vec<(FunctionId, DeferredAutoTrait)> {
+    if checked as usize >= items.impls.len() {
+        return Vec::new();
+    }
     let mut deferred = Vec::new();
     // An `impl` that breaks the orphan rule is left out of the overlap
     // check, which would only name a conflict with the crate that may

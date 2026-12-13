@@ -1,7 +1,7 @@
 //! Builds isolated macro hosts with Flux's token API, using rustc as a bootstrap compiler.
 
 mod session;
-pub(super) use session::Catalog;
+pub(super) use session::{Catalog, SessionProtocol};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -176,7 +176,7 @@ enum ExportKind {
     Function,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Export {
     pub name: String,
     pub function: String,
@@ -576,7 +576,7 @@ pub fn descriptors(executable: &Path, exports: Vec<Export>) -> Vec<ProcMacro> {
         || executable.to_owned(),
         |identity| identity.local_path().to_owned(),
     );
-    let catalog = Arc::new(Catalog::default());
+    let catalog = Arc::new(Catalog::new(SessionProtocol::Pipe));
     exports
         .into_iter()
         .map(|export| ProcMacro {
@@ -1230,9 +1230,13 @@ use proc_macro::TokenStream;
             .insert("PID_FILE".into(), pid_file.to_str().unwrap().into());
         // The shell needs time to start and write the PID we check below.
         let timeout = std::time::Duration::from_secs(2);
-        for persistent in [false, true] {
-            let error = if persistent {
-                let mut host = session::Session::start(&script, &invocation).unwrap();
+        for protocol in [
+            None,
+            Some(SessionProtocol::Marker),
+            Some(SessionProtocol::Pipe),
+        ] {
+            let error = if let Some(protocol) = protocol {
+                let mut host = session::Session::start(&script, &invocation, protocol).unwrap();
                 host.expand(
                     "hang",
                     &TokenStream::new(),

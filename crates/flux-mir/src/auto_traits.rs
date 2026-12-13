@@ -1,5 +1,7 @@
 //! MIR-backed Send/Sync facts for the storage owned by source coroutines.
 
+use std::sync::Arc;
+
 use crate::imported::{ImportedMir, SharedMir};
 use crate::{Body, TerminatorKind};
 use flux_hir::{Diagnostic, FunctionId, Hir, Intrinsic, ItemTree};
@@ -91,10 +93,13 @@ pub(crate) fn fulfill(
     let functions: Vec<_> = typed.bodies.iter().map(|(id, _)| id).collect();
     for id in functions {
         let result = typed.bodies.get_mut(id).expect("collected function result");
+        if result.deferred_auto_traits.is_empty() {
+            continue;
+        }
         discharge(
             hir,
             sigs,
-            &mut result.deferred_auto_traits,
+            &mut Arc::make_mut(result).deferred_auto_traits,
             hir.items.functions[id].loc.file,
             &mut diagnostics,
         );
@@ -102,10 +107,13 @@ pub(crate) fn fulfill(
     let constants: Vec<_> = typed.consts.iter().map(|(id, _)| id).collect();
     for id in constants {
         let result = typed.consts.get_mut(id).expect("collected constant result");
+        if result.deferred_auto_traits.is_empty() {
+            continue;
+        }
         discharge(
             hir,
             sigs,
-            &mut result.deferred_auto_traits,
+            &mut Arc::make_mut(result).deferred_auto_traits,
             hir.items.consts[id].loc.file,
             &mut diagnostics,
         );

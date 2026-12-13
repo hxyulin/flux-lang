@@ -461,6 +461,74 @@ fn executable_units_keep_their_objects_across_edits_elsewhere() {
 }
 
 #[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn small_debug_jit_executables_use_four_units_and_respect_the_profile() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-small-jit"));
+    let root = scratch.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let source = root.join("src/main.rs");
+    std::fs::write(
+        &source,
+        include_str!("../../../examples/programs/round2/hashing.rs"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='small-jit'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    let reference = root.join("reference");
+    let built = Command::new("rustc")
+        .args(["--edition=2024", "-C", "panic=abort", "-o"])
+        .arg(&reference)
+        .arg(&source)
+        .output()
+        .unwrap();
+    support::oracle::success(&built, "rustc");
+    let reference = Command::new(reference).output().unwrap();
+    support::oracle::success(&reference, "reference");
+
+    for (profile, split) in [("", true), ("codegen-units=1\n", false)] {
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname='small-jit'\nversion='0.1.0'\nedition='2024'\n[profile.dev]\npanic='abort'\n{profile}"),
+        )
+        .unwrap();
+        let output = support::process::run(
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .args(["build", "--offline", "--jit", "--timings", "-j4"])
+                .current_dir(root)
+                .env_remove("FLUX_BACKEND_UNITS")
+                .env("FLUX_DAEMON", "0")
+                .env("FLUX_EXPERIMENT_PARALLEL_LINKED_MONO", "1")
+                .env("FLUX_EXPERIMENT_SMALL_EXECUTABLE_UNITS", "1"),
+            root,
+            "build-small-jit",
+            Duration::from_secs(120),
+        )
+        .completed();
+        support::oracle::success(&output, "small JIT build");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Compiling "), "{stderr}");
+        assert!(stderr.contains("  mono collection"), "{stderr}");
+        assert!(
+            stderr.contains("linked monomorphization worker budget: 4"),
+            "{stderr}"
+        );
+        assert_eq!(stderr.contains("backend units reused"), split, "{stderr}");
+        if split {
+            assert!(stderr.contains("backend units reused: 0/4"), "{stderr}");
+        }
+        let actual = Command::new(root.join("target/flux/debug/small-jit"))
+            .output()
+            .unwrap();
+        assert_eq!(actual.status.code(), reference.status.code());
+        assert_eq!(actual.stdout, reference.stdout);
+        assert_eq!(actual.stderr, reference.stderr);
+    }
+}
+
+#[test]
 fn split_libraries_publish_metadata_early_and_link_every_unit() {
     let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-library-units"));
     let root = scratch.path();
@@ -485,7 +553,10 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
     .unwrap();
     std::fs::write(
         root.join("helper/src/lib.rs"),
-        "pub mod a { pub fn sum(v: &[u32]) -> u32 { v.iter().map(|x| x * 3).sum() } }\n\
+        "pub mod a {\n\
+             pub fn sum(v: &[u32]) -> u32 { bias(v.iter().map(|x| x * 3).sum()) }\n\
+             fn bias(n: u32) -> u32 { n + 0 }\n\
+         }\n\
          pub mod b { pub fn above<T: PartialOrd>(v: &[T], t: T) -> usize { v.iter().filter(|x| **x > t).count() } }\n\
          pub mod c {\n\
              pub struct Names(pub Vec<String>);\n\
@@ -581,4 +652,61 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
         .output()
         .unwrap();
     assert_eq!(actual.stdout, b"30 2 25 n0,n1,n2\ndropped 3\n");
+
+    let debug = |stable_symbols: bool, expected: &[u8]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command
+            .args(["build", "--offline", "--timings", "-j4", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .env("FLUX_BACKEND_UNITS", "4")
+            .env("FLUX_EXPERIMENT_LIBRARY_UNITS", "1");
+        if stable_symbols {
+            command.env("FLUX_EXPERIMENT_STABLE_LIBRARY_SYMBOLS", "1");
+        } else {
+            command.env_remove("FLUX_EXPERIMENT_STABLE_LIBRARY_SYMBOLS");
+        }
+        let output = support::process::run(
+            &mut command,
+            root,
+            "debug library units",
+            Duration::from_secs(120),
+        )
+        .completed();
+        support::oracle::success(&output, "debug library units");
+        let executable = Command::new(root.join("target/flux/debug/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&executable, "debug library executable");
+        assert_eq!(executable.stdout, expected);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let (helper, reuse) = stderr
+            .split_once("Compiling helper")
+            .and_then(|(_, log)| log.split_once("backend units reused: "))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        assert!(
+            helper.contains("backend unit ownership transfer:"),
+            "{stderr}"
+        );
+        reuse
+            .split_once('/')
+            .map(|(reused, _)| reused.parse::<usize>().unwrap())
+            .unwrap_or_else(|| panic!("{stderr}"))
+    };
+    assert_eq!(debug(false, b"30 2 25 n0,n1,n2\ndropped 3\n"), 0);
+    let library_source = root.join("helper/src/lib.rs");
+    let source = std::fs::read_to_string(&library_source).unwrap();
+    let source = source.replace("n + 0", "n + 2");
+    std::fs::write(&library_source, &source).unwrap();
+    let expected = b"32 2 25 n0,n1,n2\ndropped 3\n";
+    assert!((1..4).contains(&debug(false, expected)));
+
+    // Changing naming policies must rebuild the producer and consumer.
+    assert_eq!(debug(true, expected), 0);
+    std::fs::write(
+        &library_source,
+        format!("{source}\npub fn added() -> u32 {{ 93 }}\n"),
+    )
+    .unwrap();
+    assert!((1..4).contains(&debug(true, expected)));
+    assert_eq!(debug(false, expected), 0);
 }

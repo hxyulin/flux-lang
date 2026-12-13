@@ -134,3 +134,87 @@ fn loaded_type_provider_checks_identities_and_source_ownership() {
         assert!(sigs.fns.get(id).is_some());
     }
 }
+
+#[test]
+fn source_trait_scopes_and_impls_match_rebuilt_indexes() {
+    let mut db = SourceDb::new();
+    let dep = db.add(
+        "dep.rs",
+        r#"
+        pub trait Read { fn read(self) -> u32; }
+        impl Read for u32 { fn read(self) -> u32 { self } }
+    "#,
+    );
+    let first = flux_hir::lower(&mut db, dep, Symbol::intern("dep"));
+    let typed = flux_ty::check_file(&first);
+    assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+    let owner = CrateId(first.items.crates.len() as u32 - 1);
+    let load =
+        |sigs| flux_ty::flib::LoadedTypes::new(&first.items, sigs, &[(owner, [1; 32])]).unwrap();
+    let fresh = load(typed.sigs.fork_for_extension());
+    let dependency = first.items.crates[owner.0 as usize].root;
+    let loaded = load(typed.sigs);
+    let dependency_scope = loaded.signatures().traits_in_scope.get(dependency);
+    assert!(!dependency_scope.is_empty());
+    let cached = loaded.fork_for_source();
+    assert!(std::ptr::eq(
+        dependency_scope,
+        cached.signatures().traits_in_scope.get(dependency)
+    ));
+    for (index, (source, valid)) in [
+        ("pub fn get() -> u32 { use dep::Read; 7u32.read() }", true),
+        ("pub fn get() -> u32 { 7u32.read() }", false),
+        (
+            "use dep::Read; struct Local; impl Read for Local { fn read(self) -> u32 { 8 } }
+          pub fn get() -> u32 { Local.read() }",
+            true,
+        ),
+        ("pub fn get<T: dep::Missing>() -> u32 { 7 }", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = db.add(format!("consumer{index}.rs"), source);
+        let consumer = flux_hir::lower_source_on(
+            &mut db,
+            first.items.clone(),
+            root,
+            Symbol::intern("consumer"),
+            vec![(Symbol::intern("dep"), owner)],
+        );
+        let check =
+            |provider| flux_ty::check_from(&consumer, provider, &[], &|_, _, _| unreachable!());
+        let expected = check(&fresh);
+        let actual = check(&cached);
+        for (module, _) in consumer.items.modules.iter() {
+            assert_eq!(
+                actual.sigs.traits_in_scope.get(module),
+                expected.sigs.traits_in_scope.get(module),
+                "{source}"
+            );
+        }
+        if consumer.items.impls.len() == cached.source_counts().impls as usize {
+            assert!(std::ptr::eq(
+                dependency_scope,
+                actual.sigs.traits_in_scope.get(dependency)
+            ));
+            let mut extended = actual.sigs.clone();
+            extended.freeze();
+            let fork = extended.clone();
+            for (module, _) in consumer.items.modules.iter() {
+                let expected = actual.sigs.traits_in_scope.get(module);
+                let frozen = extended.traits_in_scope.get(module);
+                assert_eq!(frozen, expected, "{source}");
+                assert!(std::ptr::eq(frozen, fork.traits_in_scope.get(module)));
+            }
+        }
+        assert_eq!(actual.diagnostics, expected.diagnostics, "{source}");
+        assert_eq!(
+            actual.diagnostics.is_empty(),
+            valid,
+            "{source}: {:?}",
+            actual.diagnostics
+        );
+        assert_eq!(actual.bodies.iter().count(), expected.bodies.iter().count());
+    }
+}

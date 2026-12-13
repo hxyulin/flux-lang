@@ -1,4 +1,5 @@
 //! Manifest and target discovery for the standalone, path-only package driver.
+use crate::cargo::native::plan_inputs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -418,7 +419,7 @@ pub(crate) fn target_sources(
             _ => "benches",
         },
     )?;
-    if kind == "bin" && root.join("src/main.rs").is_file() {
+    if kind == "bin" && plan_inputs::is_file(&root.join("src/main.rs")) {
         inferred.push((package.to_owned(), "src/main.rs".to_owned()));
     }
     let mut declared: Vec<TargetSource> = Vec::new();
@@ -502,16 +503,17 @@ fn legacy_source(
     if edition != "2015" || kind != "bin" {
         return None;
     }
-    let library = table.contains_key("lib") || root.join("src/lib.rs").is_file();
+    let library = table.contains_key("lib") || plan_inputs::is_file(&root.join("src/lib.rs"));
     let named = (!library).then(|| format!("src/{name}.rs"));
     named
         .into_iter()
         .chain(["src/main.rs".to_owned(), "src/bin/main.rs".to_owned()])
-        .find(|path| root.join(path).is_file())
+        .find(|path| plan_inputs::is_file(&root.join(path)))
 }
 
 fn discover_directory(root: &Path, directory: &str) -> Result<Vec<(String, String)>, String> {
     let directory_path = root.join(directory);
+    plan_inputs::file_contents(&directory_path);
     let entries = match std::fs::read_dir(&directory_path) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -529,14 +531,15 @@ fn discover_directory(root: &Path, directory: &str) -> Result<Vec<(String, Strin
         {
             continue;
         }
-        let (name, source) =
-            if path.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
-                (path.file_stem(), path.clone())
-            } else if path.is_dir() && path.join("main.rs").is_file() {
-                (path.file_name(), path.join("main.rs"))
-            } else {
-                continue;
-            };
+        let (name, source) = if plan_inputs::is_file(&path)
+            && path.extension().is_some_and(|extension| extension == "rs")
+        {
+            (path.file_stem(), path.clone())
+        } else if plan_inputs::is_dir(&path) && plan_inputs::is_file(&path.join("main.rs")) {
+            (path.file_name(), path.join("main.rs"))
+        } else {
+            continue;
+        };
         let name = name
             .and_then(|name| name.to_str())
             .ok_or("expected a UTF-8 target name")?;

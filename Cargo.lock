@@ -265,6 +265,7 @@ dependencies = [
  "flux-proc-macro",
  "flux-syntax",
  "flux-ty",
+ "memchr",
  "object",
  "postcard",
  "pulldown-cmark",

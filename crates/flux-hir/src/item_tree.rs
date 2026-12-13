@@ -1900,6 +1900,21 @@ impl ItemTree {
         }
     }
 
+    /// Counts observed external-crate edges. Each edge is added at most once.
+    pub fn loaded_extern_count(&self) -> usize {
+        self.crates
+            .iter()
+            .map(|krate| {
+                krate
+                    .loaded_externs
+                    .0
+                    .lock()
+                    .expect("loaded crates lock poisoned")
+                    .len()
+            })
+            .sum()
+    }
+
     /// Std's primitive methods are visible when this crate loads the trusted
     /// std root, directly or through metadata of a loaded dependency. Merely
     /// declaring an available dependency does not load it.
@@ -2111,7 +2126,7 @@ impl ItemTree {
 }
 
 /// Whether a node of `kind` is an item.
-fn is_item_kind(kind: SyntaxKind) -> bool {
+pub(crate) fn is_item_kind(kind: SyntaxKind) -> bool {
     use SyntaxKind as K;
     matches!(
         kind,

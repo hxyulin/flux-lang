@@ -14,12 +14,17 @@ mod chunks;
 mod closures;
 #[path = "flib_integers.rs"]
 mod integers;
+#[path = "flib_storage.rs"]
+mod storage;
 #[path = "flib_suite.rs"]
 mod suite;
 #[path = "flib_values.rs"]
 mod values;
 pub(crate) use chunks::MIN_INDEXED_FUNCTIONS;
-pub use chunks::{DeferredFunctionSource, DeferredFunctions};
+pub use chunks::{
+    DeferredFunctionSource, DeferredFunctions, EncodedFunctionGroups, FunctionGroupReuse,
+};
+pub use storage::{DeferredBytes, DeferredMirFile};
 pub(crate) use suite::BuiltinPrefix;
 pub use suite::StagedFunctions;
 pub(crate) use values::DeferredValues;
@@ -1570,12 +1575,12 @@ fn validate_body_indices(body: &Body) -> Result<(), Error> {
 impl FileMir {
     /// Stores checked bodies and constants owned by the artifact's crate.
     pub fn encode_flib(&self, e: &mut Encoder) -> Result<(), Error> {
-        self.encode_flib_records(e, false, None)
+        self.encode_flib_records(e, None, None, None)
     }
 
     /// Stores large function tables in independently decodable chunks.
     pub fn encode_indexed_flib(&self, e: &mut Encoder) -> Result<(), Error> {
-        self.encode_flib_records(e, true, None)
+        self.encode_flib_records(e, Some(chunks::GroupSize::for_encoding()), None, None)
     }
 
     /// Stores crate MIR, using values in place of evaluated data initializers.
@@ -1586,20 +1591,55 @@ impl FileMir {
         items: &flux_hir::ItemTree,
         sigs: &Signatures,
     ) -> Result<(), Error> {
-        self.encode_flib_records(e, indexed, Some((items, sigs)))
+        self.encode_flib_records(
+            e,
+            indexed.then(chunks::GroupSize::for_encoding),
+            Some((items, sigs)),
+            None,
+        )
+    }
+
+    /// Encodes crate MIR and captures the independently decodable groups.
+    pub fn encode_crate_flib_reusing(
+        &self,
+        e: &mut Encoder,
+        items: &flux_hir::ItemTree,
+        sigs: &Signatures,
+        previous: Option<FunctionGroupReuse<'_>>,
+    ) -> Result<Option<EncodedFunctionGroups>, Error> {
+        if let Some(previous) = &previous
+            && previous.changed_closures.is_some()
+        {
+            // Reserve the previous section size plus room for small edits.
+            e.reserve_bytes(previous.bytes.len().saturating_add(4096));
+        }
+        let mut recording = chunks::GroupRecording {
+            previous,
+            encoded: None,
+        };
+        self.encode_flib_records(
+            e,
+            Some(chunks::GroupSize::for_encoding()),
+            Some((items, sigs)),
+            Some(&mut recording),
+        )?;
+        Ok(recording.encoded)
     }
 
     /// Writes, for a hash, what other crates can instantiate: the bodies of
     /// the functions `keep` selects, the closures of the functions
-    /// `keep_closures` selects, every constant with its closures, and the
-    /// evaluated values. `positions` sets how a body's source positions are
-    /// written, by the function or constant that owns it.
+    /// `keep_closures` selects, and constant initializers. With a library
+    /// context, only hash the initializers retained in its archive.
+    /// Always include constant closures and evaluated values.
+    /// `positions` sets how a body's source positions are
+    /// written, given the body and the function or constant that owns it.
     pub fn encode_interface(
         &self,
         e: &mut Encoder,
         keep: impl Fn(FunctionId) -> bool,
         keep_closures: impl Fn(FunctionId) -> bool,
-        positions: impl Fn(flux_ty::ClosureOwner) -> flux_hir::flib::Positions,
+        library: Option<(&flux_hir::ItemTree, &Signatures)>,
+        positions: impl Fn(flux_ty::ClosureOwner, &Body) -> flux_hir::flib::Positions,
     ) -> Result<(), Error> {
         use flux_ty::ClosureOwner;
         self.check_encodable()?;
@@ -1611,7 +1651,7 @@ impl FileMir {
             .collect();
         bodies.len().encode(e)?;
         for (id, body) in bodies {
-            e.positions = positions(ClosureOwner::Function(id));
+            e.positions = positions(ClosureOwner::Function(id), body);
             id.encode(e)?;
             body.encode(e)?;
         }
@@ -1638,18 +1678,14 @@ impl FileMir {
         });
         closures.len().encode(e)?;
         for (key, body) in closures {
-            e.positions = positions(key.0.owner);
+            e.positions = positions(key.0.owner, body);
             key.encode(e)?;
             body.encode(e)?;
         }
-        let consts: Vec<_> = self
-            .consts
-            .iter()
-            .filter(|(id, _)| e.ids.contains_owned(IdKind::Const, id.into_raw()))
-            .collect();
+        let consts = self.exported_initializers(e, library);
         consts.len().encode(e)?;
         for (id, body) in consts {
-            e.positions = positions(ClosureOwner::Const(id));
+            e.positions = positions(ClosureOwner::Const(id), body);
             id.encode(e)?;
             body.encode(e)?;
         }
@@ -1660,11 +1696,7 @@ impl FileMir {
             .iter()
             .filter(|(id, _)| e.ids.contains_owned(IdKind::Const, id.into_raw()))
             .collect();
-        values.len().encode(e)?;
-        for (id, value) in values {
-            id.encode(e)?;
-            value.encode(e)?;
-        }
+        values::encode_interface(values, library.map(|(items, _)| items), e)?;
         let discriminants: Vec<_> = self
             .discriminants
             .iter()
@@ -1712,8 +1744,9 @@ impl FileMir {
     fn encode_flib_records(
         &self,
         e: &mut Encoder,
-        indexed: bool,
+        group_size: Option<chunks::GroupSize>,
         crate_context: Option<(&flux_hir::ItemTree, &Signatures)>,
+        mut recording: Option<&mut chunks::GroupRecording<'_>>,
     ) -> Result<(), Error> {
         self.check_encodable()?;
         let bodies: Vec<_> = self
@@ -1721,10 +1754,10 @@ impl FileMir {
             .iter()
             .filter(|(id, _)| e.ids.contains_owned(IdKind::Function, id.into_raw()))
             .collect();
-        let index_values = indexed && crate_context.is_some();
-        let indexed = indexed && bodies.len() >= chunks::MIN_INDEXED_FUNCTIONS;
-        if indexed {
-            chunks::HEADER.encode(e)?;
+        let index_values = group_size.is_some() && crate_context.is_some();
+        let group_size = group_size.filter(|_| bodies.len() >= chunks::MIN_INDEXED_FUNCTIONS);
+        if let Some(size) = group_size {
+            size.header().encode(e)?;
             self.panic_strategy.encode(e)?;
         } else if self.panic_strategy == PanicStrategy::Unwind {
             // A reserved count introduces strategy-tagged MIR. Abort keeps its
@@ -1733,15 +1766,15 @@ impl FileMir {
             self.panic_strategy.encode(e)?;
         }
         bodies.len().encode(e)?;
-        if indexed {
-            chunks::encode(&bodies, e)?;
+        if let Some(size) = group_size {
+            chunks::encode(&bodies, size, e, recording.as_deref_mut())?;
         } else {
             for (id, body) in bodies {
                 id.encode(e)?;
                 body.encode(e)?;
             }
         }
-        self.encode_after_functions(e, index_values, crate_context)
+        self.encode_after_functions(e, index_values, crate_context, recording)
     }
 
     fn check_encodable(&self) -> Result<(), Error> {
@@ -1757,7 +1790,30 @@ impl FileMir {
         e: &mut Encoder,
         index_values: bool,
         crate_context: Option<(&flux_hir::ItemTree, &Signatures)>,
+        recording: Option<&mut chunks::GroupRecording<'_>>,
     ) -> Result<(), Error> {
+        use chunks::EncodedTail;
+
+        let (previous, mut groups) = recording.map_or((None, None), |recording| {
+            (recording.previous.as_ref(), recording.encoded.as_mut())
+        });
+        // Independent function groups leave the parent's reference tables
+        // untouched. The final records can start with the same empty tables.
+        let prior = previous.and_then(|previous| {
+            Some((
+                previous.bytes,
+                previous.groups.tail.as_ref()?,
+                previous.changed_closures?,
+            ))
+        });
+        if let (Some(groups), Some((bytes, EncodedTail::Serial(tail), changed))) =
+            (groups.as_mut(), prior)
+            && changed.is_empty()
+        {
+            groups.tail = Some(EncodedTail::Serial(e.copy_record_group(bytes, tail)?));
+            groups.reused_tail = true;
+            return Ok(());
+        }
         let mut closures: Vec<_> = self
             .closures
             .iter()
@@ -1784,24 +1840,89 @@ impl FileMir {
                 },
             )
         });
+        let encode_constants =
+            |e: &mut Encoder| self.encode_constants(e, index_values, crate_context);
         if index_values && closures.len() >= closures::MIN_INDEXED_CLOSURES {
-            closures::encode(e, &closures)?;
-        } else {
+            let Some(groups) = groups else {
+                closures::encode(e, &closures, None, crate_context.map(|(items, _)| items))?;
+                return encode_constants(e);
+            };
+            let mut recording = closures::Recording::default();
+            let old_constants = match prior {
+                Some((
+                    bytes,
+                    EncodedTail::Indexed {
+                        closures,
+                        constants,
+                    },
+                    changed,
+                )) => {
+                    recording.previous = Some(closures::Reuse {
+                        bytes,
+                        encoded: closures,
+                        changed,
+                    });
+                    Some((bytes, constants))
+                }
+                _ => None,
+            };
+            closures::encode(
+                e,
+                &closures,
+                Some(&mut recording),
+                crate_context.map(|(items, _)| items),
+            )?;
+            // Indexed closures also leave the parent's reference tables
+            // untouched. Their contents cannot affect the constant records.
+            let constants = match old_constants {
+                Some((bytes, constants)) => e.copy_record_group(bytes, constants)?,
+                None => e.record_tail(encode_constants)?,
+            };
+            groups.reused_tail = old_constants.is_some();
+            groups.tail = recording.encoded.map(|closures| EncodedTail::Indexed {
+                closures,
+                constants,
+            });
+            return Ok(());
+        }
+        let serial = |e: &mut Encoder| {
             closures.len().encode(e)?;
             for (key, body) in closures {
                 key.encode(e)?;
                 body.encode(e)?;
             }
+            encode_constants(e)
+        };
+        if let Some(groups) = groups {
+            groups.tail = Some(EncodedTail::Serial(e.record_tail(serial)?));
+            Ok(())
+        } else {
+            serial(e)
         }
-        let consts: Vec<_> = self
-            .consts
+    }
+
+    fn exported_initializers(
+        &self,
+        e: &Encoder,
+        crate_context: Option<(&flux_hir::ItemTree, &Signatures)>,
+    ) -> Vec<(flux_hir::ConstId, &Body)> {
+        self.consts
             .iter()
             .filter(|(id, _)| {
                 e.ids.contains_owned(IdKind::Const, id.into_raw())
                     && !crate_context
                         .is_some_and(|(items, sigs)| self.has_exported_data_value(items, sigs, *id))
             })
-            .collect();
+            .collect()
+    }
+
+    fn encode_constants(
+        &self,
+        e: &mut Encoder,
+        index_values: bool,
+        crate_context: Option<(&flux_hir::ItemTree, &Signatures)>,
+    ) -> Result<(), Error> {
+        let consts = self.exported_initializers(e, crate_context);
         consts.len().encode(e)?;
         for (id, body) in consts {
             id.encode(e)?;
@@ -1814,7 +1935,7 @@ impl FileMir {
             .filter(|(id, _)| e.ids.contains_owned(IdKind::Const, id.into_raw()))
             .collect();
         let tables = if let Some((items, _)) = crate_context.filter(|_| index_values) {
-            values::partition(&mut values, items)
+            values::partition(&mut values, items, values::defer_large_tables())
         } else {
             Vec::new()
         };
@@ -1875,8 +1996,8 @@ impl FileMir {
     ) -> Result<(), Error> {
         let check_types = !d.mir_typing_staged();
         let prefix = u32::decode(d)?;
-        let indexed = prefix == chunks::HEADER;
-        let (strategy, count) = if indexed {
+        let group_size = chunks::GroupSize::from_header(prefix);
+        let (strategy, count) = if group_size.is_some() {
             (PanicStrategy::decode(d)?, d.length()?)
         } else if prefix == u32::MAX {
             let strategy = PanicStrategy::decode(d)?;
@@ -1901,13 +2022,14 @@ impl FileMir {
         // Local and operand types can repeat across all bodies in this
         // section. Successful type checks only depend on items and sigs.
         let mut validated_types = rustc_hash::FxHashSet::default();
-        if indexed {
+        if let Some(size) = group_size {
             chunks::decode_into(
                 self,
                 d,
                 items,
                 sigs,
                 count,
+                size,
                 workers,
                 &mut validated_types,
                 source.as_ref(),
@@ -1938,7 +2060,9 @@ impl FileMir {
     ) -> Result<(), Error> {
         let check_types = !d.mir_typing_staged();
         let prefix = u32::decode(d)?;
-        if prefix == closures::HEADER {
+        if prefix == closures::INDEXED_HEADER {
+            closures::decode_indexed(self, d, items, sigs, workers, source.as_ref())?;
+        } else if prefix == closures::HEADER {
             closures::decode(self, d, items, sigs, workers)?;
         } else {
             let n = prefix as usize;
@@ -2153,7 +2277,7 @@ impl FileMir {
                         ClosureKind::FnMut => mode != ClosureKind::Fn,
                         ClosureKind::FnOnce => mode == ClosureKind::FnOnce,
                     };
-                    if required && !self.closures.contains_key(&(id, mode)) {
+                    if required && !self.has_closure(&(id, mode)) {
                         return Err(Error::new("missing imported closure body or shim"));
                     }
                 }

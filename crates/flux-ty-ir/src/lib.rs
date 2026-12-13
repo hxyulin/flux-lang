@@ -345,6 +345,7 @@ impl Signatures {
         self.impl_families.freeze();
         self.opaques.freeze();
         self.trait_defaults.freeze();
+        self.traits_in_scope.freeze();
         self.regions.traits.freeze();
         self.regions.fns.freeze();
         self.regions.structs.freeze();

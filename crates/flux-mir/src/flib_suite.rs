@@ -11,6 +11,7 @@ use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error, IdMap};
 use flux_hir::{FunctionId, ItemTree};
 use flux_ty::{ClosureOwner, Signatures, Ty};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 /// Rows of every built-in function, in one flat array.
@@ -41,7 +42,8 @@ impl Rows {
 /// The function bodies of a staged suite.
 #[derive(Debug)]
 pub struct StagedFunctions {
-    records: Vec<u8>,
+    archive: Arc<Vec<u8>>,
+    records: Range<usize>,
     index: Rows,
     ids: IdMap,
     bodies: Vec<OnceLock<Result<Box<Body>, Error>>>,
@@ -64,7 +66,8 @@ impl StagedFunctions {
         }
         // Staging checked these exact bytes, so only their structure is read here.
         let body = self.bodies[id.index()].get_or_init(|| {
-            let mut d = Decoder::with_ids(&self.records[range], self.ids.clone());
+            let record = &self.archive[self.records.clone()][range];
+            let mut d = Decoder::with_ids(record, self.ids.clone());
             let _length = u32::decode(&mut d)?;
             let body = Body::decode(&mut d)?;
             d.finish()?;
@@ -202,7 +205,7 @@ impl FileMir {
         index.iter().try_for_each(|end| end.encode(e))?;
         coroutines.encode(e)?;
         e.independent_records(|e| FileDropParameters::collect(items, sigs, self).encode(e))?;
-        self.encode_after_functions(e, false, None)
+        self.encode_after_functions(e, false, None, None)
     }
 
     /// Reads a built-in suite. With `staged`, the bytes were checked when this
@@ -213,6 +216,7 @@ impl FileMir {
         items: &ItemTree,
         sigs: &Signatures,
         staged: bool,
+        archive: Option<&Arc<Vec<u8>>>,
     ) -> Result<(), Error> {
         if PanicStrategy::decode(d)? != self.panic_strategy {
             return Err(Error::new("panic strategy mismatch in MIR metadata"));
@@ -235,8 +239,21 @@ impl FileMir {
         let _queries = flux_solve::remember_solver_queries(items, sigs);
         let mut validated_types = FxHashSet::<(Ty, u32)>::default();
         if staged {
-            self.deferred_functions.staged = Some(StagedFunctions {
-                records: records.to_vec(),
+            let shared = archive.and_then(|archive| {
+                // Retain the allocation only when it owns the slice we just decoded.
+                let start = records
+                    .as_ptr()
+                    .addr()
+                    .checked_sub(archive.as_ptr().addr())?;
+                let end = start.checked_add(records.len())?;
+                std::ptr::eq(records, archive.get(start..end)?)
+                    .then(|| (archive.clone(), start..end))
+            });
+            let (archive, records) =
+                shared.unwrap_or_else(|| (Arc::new(records.to_vec()), 0..records.len()));
+            self.deferred_functions.staged = Some(Arc::new(StagedFunctions {
+                archive,
+                records,
                 index,
                 ids: d.ids.clone(),
                 bodies: (0..functions).map(|_| OnceLock::new()).collect(),
@@ -245,7 +262,7 @@ impl FileMir {
                 coroutines,
                 drops: drops.to_vec(),
                 drop_table: OnceLock::new(),
-            });
+            }));
         } else {
             super::boundary::variant_layouts(items, sigs)?;
             let check_types = !d.mir_typing_staged();

@@ -49,7 +49,7 @@ pub fn __flux_serve(
     let mut signal = [0];
     while input.read(&mut signal).map_err(|error| error.to_string())? != 0 {
         serve_request(&directory, &expand)?;
-        std::fs::write(directory.join("ready"), b"").map_err(|error| error.to_string())?;
+        std::fs::write(directory.join("ready"), b"r").map_err(|error| error.to_string())?;
     }
     Ok(())
 }

@@ -57,6 +57,7 @@ fn round_trip(fixture: &str) {
                 krate,
                 hash: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                 content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
+                native_namespace: None,
                 indices: CrateIndices::collect(&hir.items, krate),
             }
         })

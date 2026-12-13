@@ -35,9 +35,14 @@ pub(crate) struct TreeParts {
 impl TreeParts {
     /// The tree, given the text it was built from.
     pub(crate) fn into_tree(self, text: Box<str>) -> SyntaxTree {
-        let mut tree = SyntaxTree::new(text, self.kinds, self.starts, self.nodes, self.edition);
-        tree.set_remapped_tokens(self.remapped);
-        tree
+        SyntaxTree::new(
+            text,
+            self.kinds,
+            self.starts,
+            self.nodes,
+            self.remapped,
+            self.edition,
+        )
     }
 }
 

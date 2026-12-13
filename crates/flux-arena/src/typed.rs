@@ -210,6 +210,7 @@ impl<T: fmt::Debug> fmt::Debug for Arena<T> {
 #[derive(Clone)]
 pub struct LayeredArena<T> {
     frozen: Arc<[T]>,
+    frozen_tail: Option<Arc<[T]>>,
     data: Vec<T>,
 }
 
@@ -217,6 +218,7 @@ impl<T> Default for LayeredArena<T> {
     fn default() -> LayeredArena<T> {
         LayeredArena {
             frozen: Arc::new([]),
+            frozen_tail: None,
             data: Vec::new(),
         }
     }
@@ -247,25 +249,47 @@ impl<T> LayeredArena<T> {
         if self.data.is_empty() {
             return;
         }
-        self.frozen = if self.frozen.is_empty() {
-            std::mem::take(&mut self.data).into()
+        let data = std::mem::take(&mut self.data);
+        if self.frozen.is_empty() {
+            self.frozen = data.into();
         } else {
-            self.frozen
-                .iter()
-                .cloned()
-                .chain(self.data.drain(..))
-                .collect()
-        };
+            // Preserve the shared built-in prefix when freezing dependencies.
+            self.frozen_tail = Some(match &self.frozen_tail {
+                Some(tail) => tail.iter().cloned().chain(data).collect(),
+                None => data.into(),
+            });
+        }
+    }
+
+    #[inline]
+    fn frozen_tail(&self) -> &[T] {
+        self.frozen_tail.as_deref().unwrap_or_default()
+    }
+
+    fn frozen_len(&self) -> usize {
+        self.frozen.len() + self.frozen_tail().len()
+    }
+
+    /// Whether these values start with the same immutable storage as a
+    /// fully frozen arena.
+    pub fn shares_frozen_prefix(&self, prefix: &Self) -> bool {
+        prefix.data.is_empty()
+            && Arc::ptr_eq(&self.frozen, &prefix.frozen)
+            && prefix.frozen_tail.as_ref().is_none_or(|tail| {
+                self.frozen_tail
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, tail))
+            })
     }
 
     pub fn len(&self) -> usize {
-        self.frozen.len() + self.data.len()
+        self.frozen_len() + self.data.len()
     }
 
     /// Discards a suffix of unfrozen entries, preserving the prefix's indices.
     pub fn truncate(&mut self, len: usize) {
         let own = len
-            .checked_sub(self.frozen.len())
+            .checked_sub(self.frozen_len())
             .expect("frozen values cannot be removed");
         self.data.truncate(own);
     }
@@ -279,7 +303,13 @@ impl<T> LayeredArena<T> {
         let i = idx.index();
         match i.checked_sub(self.frozen.len()) {
             None => Some(&self.frozen[i]),
-            Some(own) => self.data.get(own),
+            Some(i) => {
+                let tail = self.frozen_tail();
+                match i.checked_sub(tail.len()) {
+                    None => Some(&tail[i]),
+                    Some(own) => self.data.get(own),
+                }
+            }
         }
     }
 
@@ -293,6 +323,7 @@ impl<T> LayeredArena<T> {
     pub fn values(&self) -> impl ExactSizeIterator<Item = &T> + DoubleEndedIterator {
         Values {
             frozen: self.frozen.iter(),
+            tail: self.frozen_tail().iter(),
             data: self.data.iter(),
         }
     }
@@ -301,6 +332,7 @@ impl<T> LayeredArena<T> {
 /// The values of a [`LayeredArena`]: `Chain`, but with an exact size.
 struct Values<'a, T> {
     frozen: std::slice::Iter<'a, T>,
+    tail: std::slice::Iter<'a, T>,
     data: std::slice::Iter<'a, T>,
 }
 
@@ -309,24 +341,34 @@ impl<'a, T> Iterator for Values<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a T> {
-        self.frozen.next().or_else(|| self.data.next())
+        self.frozen
+            .next()
+            .or_else(|| self.tail.next())
+            .or_else(|| self.data.next())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.frozen.len() + self.data.len();
+        let n = self.frozen.len() + self.tail.len() + self.data.len();
         (n, Some(n))
     }
 
     fn nth(&mut self, n: usize) -> Option<&'a T> {
-        let skip = n.min(self.frozen.len());
-        self.frozen.nth(skip).or_else(|| self.data.nth(n - skip))
+        let base = n.min(self.frozen.len());
+        let tail = (n - base).min(self.tail.len());
+        self.frozen
+            .nth(base)
+            .or_else(|| self.tail.nth(tail))
+            .or_else(|| self.data.nth(n - base - tail))
     }
 }
 
 impl<T> DoubleEndedIterator for Values<'_, T> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.data.next_back().or_else(|| self.frozen.next_back())
+        self.data
+            .next_back()
+            .or_else(|| self.tail.next_back())
+            .or_else(|| self.frozen.next_back())
     }
 }
 
@@ -337,11 +379,7 @@ impl<T> Index<Idx<T>> for LayeredArena<T> {
 
     #[inline]
     fn index(&self, idx: Idx<T>) -> &T {
-        let i = idx.index();
-        match i.checked_sub(self.frozen.len()) {
-            None => &self.frozen[i],
-            Some(own) => &self.data[own],
-        }
+        self.get(idx).expect("arena index out of bounds")
     }
 }
 
@@ -353,7 +391,7 @@ impl<T> IndexMut<Idx<T>> for LayeredArena<T> {
     fn index_mut(&mut self, idx: Idx<T>) -> &mut T {
         let own = idx
             .index()
-            .checked_sub(self.frozen.len())
+            .checked_sub(self.frozen_len())
             .expect("frozen values cannot be changed");
         &mut self.data[own]
     }
@@ -566,6 +604,7 @@ mod tests {
         let b = copy.alloc(String::from("b"));
         copy[b].push('!');
         copy.freeze();
+        assert!(std::ptr::eq(&copy[a], &base[a]));
         let c = copy.alloc(String::from("c"));
         let all: Vec<_> = copy.iter().map(|(i, s)| (i.index(), s.as_str())).collect();
         assert_eq!(all, [(0, "a"), (1, "b!"), (2, "c")]);
@@ -577,7 +616,10 @@ mod tests {
             (Some(&base[a]), None)
         );
         assert_eq!((base.len(), copy[c].as_str()), (1, "c"));
-        let frozen = std::panic::catch_unwind(move || copy[a].push('?'));
+        copy.freeze();
+        assert!(std::ptr::eq(&copy[a], &base[a]));
+        assert_eq!((copy[b].as_str(), copy[c].as_str()), ("b!", "c"));
+        let frozen = std::panic::catch_unwind(move || copy[c].push('?'));
         assert!(frozen.is_err());
     }
 
@@ -692,8 +734,17 @@ impl<T: Clone, V: Clone> LayeredArenaMap<T, V> {
         }
         if self.base.data.is_empty() {
             self.base = Arc::new(std::mem::take(&mut self.own));
-        } else if self.frozen_tail.is_none() && self.overrides.is_empty() {
-            self.frozen_tail = Some(Arc::new(std::mem::take(&mut self.own)));
+        } else if self.overrides.is_empty() {
+            // Extending a dependency prefix does not change any built-in rows.
+            let own = std::mem::take(&mut self.own);
+            if let Some(tail) = &mut self.frozen_tail {
+                let tail = Arc::make_mut(tail);
+                for (idx, value) in own.into_entries() {
+                    tail.insert(idx, value);
+                }
+            } else {
+                self.frozen_tail = Some(Arc::new(own));
+            }
         } else {
             let mut merged = (*self.base).clone();
             if let Some(tail) = self.frozen_tail.take() {
@@ -831,6 +882,18 @@ mod layered_map_tests {
             copy.iter()
                 .map(|(id, _)| id.into_raw())
                 .eq([50, 60, 100, 200])
+        );
+
+        let mut extended = copy.clone();
+        extended.insert(index(202), "dependent".to_owned());
+        extended.freeze();
+        assert!(std::ptr::eq(&base[index(50)], &extended[index(50)]));
+        assert!(copy.get(index(202)).is_none());
+        assert!(
+            extended
+                .iter()
+                .map(|(id, _)| id.into_raw())
+                .eq([50, 60, 100, 200, 202])
         );
 
         let mut edited = copy.clone();

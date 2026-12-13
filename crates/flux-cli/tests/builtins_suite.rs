@@ -411,7 +411,7 @@ fn staged_metadata_native_object_and_mir_match_source_compilation() {
     let root = db.add("validate.rs", "");
     let hir = flux_hir::lower_source_on(
         &mut db,
-        suite.items.clone(),
+        (*suite.items).clone(),
         root,
         Symbol::intern("validation"),
         Vec::new(),
@@ -463,6 +463,8 @@ fn main() { fail(); }
                 command.arg("build").arg(&file).arg("-o").arg(&executable);
                 if source {
                     command.env("FLUX_BUILTINS_SOURCE", "1");
+                } else {
+                    command.env("FLUX_EXPERIMENT_PARALLEL_BUILTIN_PREFIX", "1");
                 }
                 if mir_only {
                     command.env("FLUX_BUILTINS_MIR_ONLY", "1");

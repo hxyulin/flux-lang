@@ -189,12 +189,339 @@ main thread. The link is skipped. Native libraries are opened the way the
 linker would find them. Libraries are built the same with and without
 `--jit`, so switching rebuilds only binaries.
 
+Package builds reuse an unchanged JIT image when its compiler, inputs, and
+interpreter path match. The image resolves its native library requests when
+it runs.
+
 `std::env::current_exe()` names the image, so a program can start itself
 again. `fluxc build --jit FILE` writes one file's image. `fluxc run --jit FILE`
 compiles one file and runs it in the compiler's process without writing an
 image; there `current_exe()` names fluxc.
 `--compiler-output FILE` sends the compiler's diagnostics to a file so that
 stderr holds only the program's.
+
+## Debug build experiments
+
+- `FLUX_EXPERIMENT_SMALL_EXECUTABLE_UNITS=1` uses four backend units when
+  an unoptimized, separately linked JIT executable has 512 to 2,047 lowered
+  functions. An explicit `codegen-units` or `FLUX_BACKEND_UNITS` takes precedence.
+- `FLUX_EXPERIMENT_BUILTIN_OWNERSHIP=1` lets the daemon reuse the crate ownership
+  tables of its authenticated built-in suite when preparing a package check or build.
+- `FLUX_EXPERIMENT_LIBRARY_UNITS=1` reuses unchanged object files from a
+  split debug library while its published interface stays the same.
+- With library units enabled, `FLUX_EXPERIMENT_STABLE_LIBRARY_SYMBOLS=1`
+  lets debug package libraries keep their native symbol namespace across
+  interface edits. Consumers read the namespace from the Fluxlib. The build
+  still checks the exact interface and each unit's lowered code before reuse.
+- `FLUX_EXPERIMENT_LIBRARY_MONO=1` uses up to four available build workers
+  to collect the concrete instances needed by a library with many roots.
+- `FLUX_EXPERIMENT_LIBRARY_ROOTS=1` reuses native roots when the library's
+  checked interface, dependency archives and local reachability inputs match.
+  For a library with only built-in dependencies, the staged suite's payload
+  checksum identifies the imported MIR.
+- With that root cache enabled, `FLUX_EXPERIMENT_LIBRARY_COLLECTION=1` reuses
+  the concrete instances when their collection inputs also match. It keeps one
+  collection within an 8 MiB budget and recomputes collections that evaluate
+  additional constant instances.
+- With collection and checked-build reuse enabled,
+  `FLUX_EXPERIMENT_LIBRARY_IR_REUSE=1` retains the lowered library so a
+  body edit can replace one function when its calls and data references
+  still match. A single-unit build compiles a copy because the backend
+  changes its input in place. Flux skips retention above 8,192 functions
+  or 1,000,000 IR values. When a split debug library does not retain its
+  IR, each backend worker takes ownership of its unit's definitions.
+  Units served from the cache need no copies of their definitions.
+- With lowered library reuse enabled, `FLUX_EXPERIMENT_REUSE_LIBRARY_ANALYSIS=1`
+  retains the reachability and instance fingerprints from a successful build.
+  When the checker proves one body changed, Flux compares that body's inputs
+  and checks the surrounding context before using those fingerprints.
+- `FLUX_EXPERIMENT_BUILD_DEPENDENCIES=1` retains the decoded dependencies
+  of one library between daemon rebuilds. This trades memory for less
+  dependency loading and decoding.
+- `FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS=1` checks library freshness
+  in parallel before scheduling a warm package request. A library can skip
+  the scheduler when its own archive and the archives and sources of all
+  its dependencies are current. The daemon keeps the proof for one request
+  and revalidates its files on later builds of the same graph.
+- With build dependency reuse enabled, `FLUX_EXPERIMENT_CHECKED_DECLARATIONS=1`
+  reuses a debug library's resolved source signatures.
+  Its declarations, constant inputs, and retained dependency graph must match.
+- With build dependency reuse enabled, `FLUX_EXPERIMENT_CHECKED_BUILD=1`
+  retains a checked library for edits confined to one private function body.
+- `FLUX_EXPERIMENT_PARALLEL_ARTIFACT_IO=1` uses up to four available build
+  workers to verify cached executable objects and hash large outputs on Unix.
+- `FLUX_EXPERIMENT_RELINK_SYMBOLS=1` reuses the last relink's symbol checks
+  for unchanged dependency archives in the daemon. If a dependency's
+  defined or required symbols change, Flux checks the whole graph before
+  reusing the executable's objects.
+- `FLUX_EXPERIMENT_RELINK_OBJECT_RANGES=1` reads the archive framing and
+  native objects directly during a relink, skipping the metadata members.
+- `FLUX_EXPERIMENT_RELINK_OBJECT_DIGESTS=1` lets the daemon reuse the digest of
+  an executable's own object if its file stamp still matches after reading.
+- With parallel artifact I/O enabled, `FLUX_EXPERIMENT_JIT_PARALLEL_DIGEST=1`
+  hashes a large package JIT image in parallel with writing it. The resulting
+  digest is saved in the executable freshness record.
+- With parallel JIT hashing enabled on arm64 macOS,
+  `FLUX_EXPERIMENT_JIT_CLONE_IMAGE=1` retains a private copy-on-write clone
+  of the last large JIT image in the daemon. It pads object payloads to
+  4 KiB so small size changes can keep later objects at the same offsets.
+  On relink, Flux reuses hashes for ranges whose bytes and offsets match
+  and writes changed ranges to a clone. An unchanged build can republish
+  a clone after validating its input snapshot and image digest. Each
+  published executable contains its objects and can run after the daemon
+  exits.
+- On arm64 macOS, `FLUX_EXPERIMENT_NATIVE_DEBUG_SPLIT=1` allows daemon
+  `--jit` debug rebuilds to prepare a native library for the unchanged
+  objects after detecting one isolated function edit. Later edits to that
+  function can relink a small native executable against the same library.
+  The library must stay beside the executable in the build directory.
+  The daemon checks the retained objects, native libraries, and library
+  search results before reuse. With projected addition relinking enabled,
+  Flux can also reuse the library after adding an unused public function
+  when the isolated object is the only native object that changes.
+  Unsupported layouts use the JIT image path.
+- On arm64 macOS, `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=1` lets separately
+  linked native debug executables with `panic = "abort"` cache compiled
+  dependency specializations. The first build prepares the cache, which can
+  take longer and use more memory. For large graphs Flux can discover which
+  instances a link needs. It excludes libraries used only by the executable
+  from this pass if they supply native code and have no outstanding instances.
+  The executable still checks their interfaces and links their current code.
+  When the remaining graph, compiler, built-ins and code generation options
+  match, Flux can link a changed caller against the verified cached object.
+  Split debug builds keep the objects in one archive. Each unit has a
+  separate compiler and IR key and a digest of its archive member. A change
+  to the graph can reuse a member only if both checks pass.
+  If the link fails, Flux discovers the required instances again and rebuilds
+  the object. Executable-local closure names use the closure's position among
+  closures in its function, so adding an earlier argument does not rename
+  generic instances that use the closure.
+- For daemon debug libraries using `FLUX_EXPERIMENT_LIBRARY_ROOTS=1`,
+  `FLUX_EXPERIMENT_DIRECT_BUILTIN_ROOTS=1` records concrete generic
+  built-ins referenced by the library's own code and data. The final
+  collector follows nested calls through the checked built-in bodies.
+  Explicit link names, instances without type arguments and requirements
+  outside the built-in suite keep their existing records.
+- With deferred native closures, `FLUX_EXPERIMENT_REUSE_SPECIALIZATION_GRAPH=1`
+  lets the daemon start specialization from its retained native graph.
+  All ordered metadata checksums, including native object digests, must
+  match the graph used for lowering. Flux rebuilds the trait lookup tables
+  and decodes additional bodies in a temporary copy. If specialization
+  omits a library, the full graph cannot serve that request.
+- With native debug specializations enabled,
+  `FLUX_EXPERIMENT_UNREAD_SPECIALIZATIONS=1` can reuse the compiled instances
+  even when every library contributes to the specialization graph. The last
+  library must be used only by the executable. Flux records whether the
+  compiler read any of its indexed function bodies while generating the
+  instances. If all stayed unread, a body edit can reuse the instances when
+  the interface, requested instances, native symbols, relocations and earlier
+  archives still match. The linker uses the edited library's current object.
+  A callback that makes the compiler read a body prevents this reuse.
+- With native debug specializations enabled,
+  `FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES=1` lets package builds read indexed
+  dependency closure MIR when checking or code generation reaches it.
+- `FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES=1` lets a daemon retain one
+  validated dependency graph for separate native builds that have a matching
+  demand specialization cache entry. It needs deferred native closures and
+  `FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES=1`. The graph can contain up to 320 MiB
+  of encoded metadata. Each build verifies the current native archives
+  before linking. The daemon can reuse a verified specialization entry of
+  up to 96 MiB while its file stamp and graph key match.
+  `FLUX_EXPERIMENT_FILE_BACKED_MIR=1` can keep large deferred MIR
+  sections in their archives and check their digests when read. A native
+  build can use the cached index of a managed archive while the settled
+  file stamp matches. Flux verifies the object bytes it uses. Even small
+  archives can skip metadata reads on a cache hit. If the compiler later
+  needs that metadata, it checks the bytes against the original digest.
+  For a checked graph, Flux can read just the encoded instance requirements
+  from each deferred archive. The open file's stamp must match the settled
+  stamp before and after the read. Flux checks those bytes against a digest
+  recorded during metadata validation and resolves the instances in the
+  current graph. Any mismatch requires full metadata verification.
+- With native build dependency reuse enabled,
+  `FLUX_EXPERIMENT_NATIVE_ORDINALS=1` reuses definition path ordinals from
+  the shared dependency tables. A debug library or isolated entry rebuild
+  can reuse the built-in suite's numbering when an imported crate changes.
+  Flux checks that the immutable tables share storage, computes the remaining
+  ordinals and resolves native call targets on each build.
+- `FLUX_EXPERIMENT_NATIVE_OBJECT_CACHE=1` lets the daemon retain up to
+  128 MiB of verified native object bytes from managed dependency archives
+  while their file stamps and expected checksums match.
+- With native build dependency reuse enabled,
+  `FLUX_EXPERIMENT_CHECKED_EXECUTABLE=1` lets the daemon recheck an edited
+  private executable function against the previous debug build's declarations
+  and MIR. If the edit preserves the inputs to native reachability and
+  monomorphization, Flux can also reuse the lowered executable and backend
+  unit placement while the dependency and specialization objects match.
+  When the native dependency graph matches, Flux tries the in-memory build
+  before reading check archives. A miss still validates the checked artifact
+  and its dependencies before using it.
+  For a same-width edit to a decimal literal in a runtime argument, Flux can
+  replace the call operand or one operand of a checked arithmetic expression
+  in the previous MIR. The new HIR must differ at just that literal.
+  A build that reads the daemon's warning-free check archive can retain
+  that MIR for the next argument edit when it also retains the native roots.
+  The archive lacks the initial signatures and per-body inference results
+  needed for a general body edit. Those edits still run the source checker.
+  Flux retains split executable code for up to
+  16,384 functions and one million IR values.
+- `FLUX_EXPERIMENT_ISOLATE_NATIVE_EDIT=1` lets a debug executable give
+  an edited function a separate unit. For a large executable, Flux can
+  reserve one of the requested units for the Rust entry function. Changing
+  a call in `main` then leaves the units containing its generic callees
+  available for reuse. A retained placement records the requested count so
+  that a subsequent edit can reuse that split. When native root splitting
+  is enabled and no function already has a dedicated unit, Flux can move
+  the edited function out of even a small shared unit. This keeps unrelated
+  imports out of the link between that unit and the stable library.
+- On arm64 macOS, `FLUX_EXPERIMENT_NATIVE_ROOT_SPLIT=1` lets a daemon build
+  with native debug specializations reuse a library when one root codegen
+  unit changes and the other objects stay the same. If the daemon retains
+  the executable's native roots, it can split even a small executable so a
+  local edit avoids relinking large dependencies. A single requested codegen
+  unit still disables splitting. The edited unit must
+  contain private Rust text definitions and retain its link interface. Flux
+  normally falls back to a full link when the layout changes or native
+  inputs fail validation. Keep the library beside the executable.
+- With native root splitting and edit isolation enabled,
+  `FLUX_EXPERIMENT_EARLY_ROOT_SPLIT=1` lets the daemon use the last checked
+  edit to place the function in its own unit on the first rebuild. Flux
+  still checks and compiles changed code. It can prepare a new library
+  from the current objects when the previous link's public exports remain
+  valid, the root definitions are private apart from the entry point, and
+  all other objects match. It never reuses a library across layouts.
+  For a checked body edit, Flux can place small private generic instances
+  with their sole caller. If the bridge symbol, native signature and
+  dependency revisions still match, a new direct call can also use up to
+  eight unique private specializations from the verified archive. Flux
+  follows branch relocations and checks the linked image before publication.
+  Data references, competing definitions and incomplete proofs require a
+  fresh library or a full link. When only the checked function changes,
+  Flux also remembers one previous library for the same bridge. It checks
+  the library and all its inputs again before switching back to it.
+  A later library build can skip one discovery
+  link if every settled input and missing search candidate still matches
+  before and after linking.
+  With native dependency reuse enabled, the first link can also retain
+  the checked graph after matching its metadata and native requirements.
+  Flux can keep up to 96 MiB of specialization data from that link. Until
+  it verifies a settled file stamp, each hit requires an exact byte match
+  against the open file.
+- On arm64 macOS, `FLUX_EXPERIMENT_STREAM_NATIVE_LINK=1` links and signs
+  native executables in a temporary file. Flux publishes the executable
+  atomically after the link succeeds.
+- With isolated addition checking enabled, `FLUX_EXPERIMENT_ADDITION_RELINK=1`
+  can reuse a debug executable after a check proves that a new function in
+  its root module is unreachable. The build verifies the executable's prior
+  sources, dependency artifacts, and native inputs before updating its
+  freshness record. Later additions can reuse the dependency proof while the
+  requests, library sources, and artifacts still match. The daemon releases
+  the proof when it replaces the checked graph. Later isolated checks can
+  reuse the checked declarations while their text and source positions match
+  and edited code leaves their names unused.
+- `FLUX_EXPERIMENT_PIPELINE_ENCODING=1` carries encoded HIR, signatures
+  and MIR from a pipelined library's metadata-only archive into its final
+  linkable archive. It writes the final members directly to the temporary
+  output file before publishing the archive.
+- `FLUX_EXPERIMENT_PROMOTE_CHECKED_LIBRARIES=1` lets a daemon debug build
+  reuse signatures and MIR from a prior check when the library has no native
+  archive. Adding `FLUX_EXPERIMENT_PROMOTE_EDITED_LIBRARIES=1` lets the same
+  checks apply when a native archive exists for an older revision of the
+  library. With debug specializations enabled, Flux can also reuse a checked
+  executable, including after the library freshness check finds all
+  dependencies current. A warm native dependency graph can supply the
+  link inputs while the check supplies local signatures and MIR. Flux
+  verifies the source inputs, configuration, dependency slots, semantic records and lowered
+  declarations. Missing or stale check records trigger compilation from
+  source. With native build dependency reuse enabled, Flux can fork the
+  checked dependency graph and read the current native objects and their
+  required instances without decoding the dependency MIR again.
+- With pipeline encoding and interface reuse enabled,
+  `FLUX_EXPERIMENT_OVERLAP_STABLE_METADATA=1` can encode final metadata on
+  one reserved worker while the backend emits one or more objects. It publishes
+  one linkable archive once both are ready. An interface change uses early
+  metadata publication.
+- With pipeline encoding enabled, `FLUX_EXPERIMENT_STREAM_LIBRARY_ARCHIVE=1`
+  writes the metadata sections and native objects straight from their
+  existing buffers. It preserves the archive bytes and atomic publication.
+- With pipelined metadata and checked-build reuse enabled,
+  `FLUX_EXPERIMENT_MIR_GROUPS=1` keeps up to 8 MiB of encoded MIR for
+  the last checked library. An isolated edit can copy groups whose
+  functions and source ranges still match.
+- `FLUX_EXPERIMENT_SMALL_MIR_CHUNKS=1` writes indexed MIR in groups of 16
+  functions. Lazy imports can read fewer neighboring bodies with each
+  lookup. The reader supports both 16- and 64-function groups.
+- `FLUX_EXPERIMENT_MONO_DROP_CACHE=1` lets each monomorphization worker
+  retain a bounded list of destructor calls for concrete types it visits.
+- `FLUX_EXPERIMENT_PARALLEL_LINKED_MONO=1` lets separately linked debug
+  executables, including partitioned JIT builds, scan instances with up
+  to four reserved workers. The collector checks any native symbols and
+  merges results in queue order.
+- `FLUX_EXPERIMENT_MOVE_EXECUTABLE_UNITS=1` moves lowered definitions into
+  the native-linked debug executable units that need compilation. Units
+  keep the same symbols, cache keys, and copies for inlining.
+- With checked-build reuse and pipeline encoding enabled,
+  `FLUX_EXPERIMENT_OBJECT_REQUIREMENTS=1` keeps up to 8 MiB of native object
+  requirements for one library. Reuse requires the same item mapping and
+  the same ordered list of concrete instances.
+- With checked-build reuse enabled, `FLUX_EXPERIMENT_LIBRARY_INTERFACE_REUSE=1`
+  keeps the published interface hash after a private body edit if the body is
+  absent from the interface and its closure MIR, function summary, and source
+  locations still match.
+- With interface reuse enabled, `FLUX_EXPERIMENT_RELOCATED_INTERFACE=1`
+  tracks the source positions in the interface hash. A private edit can keep
+  the hash when it moves only positions the interface never encoded.
+- With lowered library reuse enabled, `FLUX_EXPERIMENT_LIBRARY_NATIVE_REUSE=1`
+  rechecks C ABI call sites in the edited function when the collected instances
+  still match. It shares symbol lookups during lowering and retains up to 1 MiB
+  of definition ordinals for the next edit.
+- With lowered library and backend unit reuse enabled,
+  `FLUX_EXPERIMENT_ISOLATE_EDITED_FUNCTION=1` can move one edited function
+  out of a large unit. This first edit changes the original unit and adds
+  a unit for the function. Later edits to that function can rebuild its
+  unit alone.
+
+### Measuring edits
+
+On arm64 macOS, the offline suite needs Rayon 1.12.0, futures-util 0.3.34
+and their dependencies in the local Cargo cache.
+
+```sh
+cargo build --release -p flux-cli --bins
+target/release/fluxc build-builtins
+python3 scripts/bench_debug_edits.py --samples 7 > results.json
+```
+
+The script runs Cargo and a warm Flux daemon in separate workspaces with
+debug information disabled and `panic = "abort"`. It enables the experiments
+listed in the script. Each sample checks, builds, and runs the same consumer
+with both tools. Build times exclude the preceding check. The edits affect a
+local dependency and its caller. Results separate unchanged files, a body
+edit in the dependency, an unused API change, a used return type change,
+and a new argument with a matching caller edit. Caller-only edits change
+either a decimal argument or an arithmetic expression. The suite compares
+program output and checks that both tools diagnose a stale call, a type
+error and an out-of-range argument.
+
+Pass `--arena` to run the same edits on a temporary copy of `flux-arena`.
+The script adds a public function that allocates a value in an arena.
+Both the executable and a second public function call it. This exercises
+public body edits without changing the function's signature.
+
+Pass `--bridge` to generate three local crates without any registry
+dependencies. The executable calls a function whose argument list changes.
+An intermediate library reads an array from another function in the same
+dependency. This workload enables independent library, archive and
+specialization reuse. After timing the edits, the script adds one more
+argument and records whether the intermediate library reused its archive
+in `archive_probe` for both check and build.
+
+Pass `--baseline-compiler <dir>` to include a second Flux build in the same
+run. The directory must contain `flux`, `fluxc` and its matching
+`flux-builtins.flib`. Each version gets its own daemon and workspace.
+The script compares all three outputs. For each edit kind, it shuffles the
+six possible tool orders and uses each once before repeating any. Use
+`--samples 12` for two complete rounds with the baseline compiler.
 
 ## Checking
 
@@ -227,9 +554,10 @@ per-crate phases, as for `flux build`.
 builds. It listens on a socket in the temporary directory, named after the
 `fluxc` executable, or on `FLUX_DAEMON_SOCKET`. These commands use a listening
 daemon, which runs the command with the client's standard streams, arguments
-and working directory. Without one, they run by themselves. `FLUX_DAEMON=0`
-skips the daemon. The daemon sends the binary that `flux run` starts and the
-harnesses that `flux test` starts back to the client, which runs them, so a
+and working directory. `flux check` connects directly to the daemon. If the
+daemon is unavailable or declines a request, the command runs locally.
+`FLUX_DAEMON=0` skips the daemon. The daemon sends the binary that `flux run`
+starts and the harnesses that `flux test` starts back to the client, so a
 long-running program neither holds the daemon nor misses the client's signals.
 Doctest examples still run in the daemon.
 
@@ -241,11 +569,13 @@ change on disk. Interrupting a client does not stop a build already running in
 the daemon.
 
 Between requests the daemon polls the Rust sources and manifests of the local
-packages its last build planned, and the lockfile. Once they have changed and
-then stayed unchanged for one poll, it runs that build or check again with its
-output discarded. The next `flux build` or `flux check` still runs in full and
-prints its own output, but finds the crates fresh. A request that arrives during a background build
-waits for it. `flux daemon --no-watch` turns this off.
+packages its last build planned, and the lockfile. It checks for changes every
+150 ms while idle and confirms a save after 30 ms of stability. It then runs
+the last build or check again with its output discarded. The next
+`flux build` or `flux check` runs its freshness checks and prints its own
+output. Incoming requests wake the daemon immediately between polls. A request
+that arrives during a background build waits for it. `flux daemon --no-watch`
+turns off background checking and building.
 
 The daemon reuses lowered code in unoptimized whole programs, which are
 executables with native link requests. After an edit to the body of a
@@ -253,24 +583,270 @@ non-generic function in a dependency, only that crate's functions outside its
 interface are lowered again.
 
 Between requests the daemon also keeps what it read from files that have not
-changed for two seconds: source hashes, artifact identities and freshness
-records. Each entry is
-reused only while the file's device, inode, size, and modification and change
-times stay the same.
+changed for two seconds: source and executable hashes, artifact identities and
+freshness records. Each entry is reused only while the file's device, inode,
+size, and modification and change times stay the same.
 
 With staged built-in libraries, the daemon also retains one decoded dependency
 graph for checks, up to 256 MiB of encoded dependency metadata. Each check
 verifies the current artifacts and reuses the graph only when their exact
 checksums and load order match. Source crates extend their own item and
 signature tables while borrowing the checked dependency MIR. The graph retains
-procedural macro descriptors and verifies and restores the hosts for each
-compilation.
+references from that MIR and resolves their trait call targets with the current
+source crate's implementations. It also retains procedural macro descriptors
+and verifies and restores the hosts for each compilation.
 
-The daemon also retains function inference results from its last successful
-crate check. It reuses results for ordinary functions with unchanged lowered
-bodies and source positions when the crate's declarations, resolved signatures,
-and dependency checksums match. Each check still evaluates constants and runs
-the MIR and borrow checks. Pass `--timings` to see how many results it reused.
+The checker resolves trait paths for source declarations only. It can share
+the imported impl index when the source adds no impls. In that case the
+source modules append their own trait scopes to a shared table of dependency
+scopes. New impls or a missing index trigger a rebuild of both tables.
+
+The daemon also retains function inference and checked MIR from its last
+successful crate check. It reuses inference for ordinary functions with
+unchanged lowered bodies and source positions when declarations, resolved
+signatures, and dependency checksums match. Eligible functions without
+promoted constants also reuse MIR and borrow checking. A build
+of the same crate can use those results when its compiler inputs match.
+Checks continue to evaluate constants, check declarations, and publish
+metadata. Pass `--timings` to see how many functions reused each result.
+
+For daemon experiments, set these variables on both the daemon and its
+clients:
+
+- `FLUX_EXPERIMENT_WARM_PLAN=1` reuses the last native package plan when
+  its filesystem reads and environment still match. When the plan already
+  tracks a directory's contents, its settled stamp can also confirm that
+  missing entries are still absent. Dangling symlinks keep their own checks.
+  Host tools and build script outputs go through their normal freshness checks.
+- `FLUX_EXPERIMENT_WARM_PARSE=1` reuses physical-file syntax trees when
+  the edition and source bytes match. The cache budgets 32 MiB for source
+  text and the primary token and node arrays. This excludes lazy indexes
+  and trees still held by active compilations after eviction.
+- `FLUX_EXPERIMENT_FRONT_END_KEYS=1` lets checks and builds match checked
+  function results across dependency artifacts that carry identical
+  semantic sections and have the same dependency graph.
+- `FLUX_EXPERIMENT_CHECK_PREFIX_CACHE=1` loads larger dependency trees first
+  without changing the order of direct import slots. On a warm executable
+  check with deferred MIR, the daemon keeps one decoded graph up to the
+  last archive. It can append a changed last archive if every earlier
+  checksum, the built-ins and the panic strategy still match. The cache
+  admits graphs with at most 32 MiB of encoded metadata.
+- `FLUX_EXPERIMENT_REUSE_CHECK_PREFIX=1` shares decoded dependencies
+  within one warm daemon check. When a binary imports the same crates
+  as its package library in the same order, then adds that library last,
+  Flux can extend the library's dependency graph. The ordered archive
+  checksums and panic strategy must match. The graph expires at the end
+  of the request.
+- `FLUX_EXPERIMENT_REUSE_NATIVE_PREFIX=1` applies the same rule within
+  a debug daemon build. It requires a release compiler, staged built-ins,
+  debug specializations, `FLUX_EXPERIMENT_BUILD_DEPENDENCIES=1` and
+  `FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES=1`. The package library and
+  binary defer the same MIR records. The binary reads all linker inputs
+  from its own verified archives. If the library used early metadata
+  whose checksum differs from the final archive, the binary loads its
+  dependencies normally. On a first build with a checked executable
+  available for promotion, Flux skips the extra copy of the imports.
+- On macOS, `FLUX_EXPERIMENT_SYNC_CHECK_CACHE=1` uses ordinary file sync
+  before atomically replacing each regenerable package check archive.
+  This skips the stronger device flush per crate. A power loss may require
+  rebuilding these caches. Build outputs keep their usual sync policy.
+- With debug specializations enabled, `FLUX_EXPERIMENT_SINGLE_PROBE=1` saves
+  the probe object even when the executable fits in one backend unit.
+  The next build can reuse the object if the source, interfaces and native
+  symbol inputs match. It checks the object digest before linking.
+- With debug specializations and an isolated native entry enabled,
+  `FLUX_EXPERIMENT_ENTRY_PROBE=1` can rebuild just the Rust entry unit
+  after a used public function changes in the last independent library.
+  That library must contain only ordinary functions in one file. The
+  daemon checks the earlier archives, the executable's signatures, its
+  other bodies (including closures), and the concrete calls from the
+  entry. References to the library from retained bodies prevent reuse.
+  The daemon keeps one set of object paths and hashes. It verifies each
+  object and requires a successful link with the existing dependency
+  specializations. A miss runs the full probe.
+- On arm64 macOS, `FLUX_EXPERIMENT_ENTRY_LINK=1` combines entry probes
+  with native root splitting, library units and stable library symbols.
+  A used API edit can link the new entry and one changed object from the
+  final dependency together. The first link prepares a shared library for
+  the remaining objects. Reuse requires unchanged object digests outside
+  the pair and the same link interface. A reference from a retained object
+  to a definition in the changed dependency object prevents the split.
+- With batch library freshness enabled, `FLUX_EXPERIMENT_UNUSED_EXPORTS=1`
+  can skip an executable after one public function changes in a direct
+  dependency. The library must consist of ordinary functions in one file.
+  The edited name must stay the same and appear nowhere else in the library
+  or the executable's source and expanded code. Flux checks the library
+  and runs native code generation for builds. It leaves the published
+  archive in place until a request needs the new version. Checks and builds
+  keep separate evidence and revalidate the executable's inputs each time.
+- `FLUX_EXPERIMENT_INDEPENDENT_LIBRARIES=1` lets a daemon reuse an
+  intermediate debug library across a change to a public function in a
+  dependency. Native builds also need library units and stable library
+  symbols. The producer still compiles normally. The changed function must
+  be the last item in its root file, keep its name and use only simple
+  integer parameters, literals or additions. No other producer source
+  may use its name.
+
+  The daemon tracks the old and new dependency identities for one request.
+  During a check, a consumer that still names a replaced interface at a
+  current dependency path can skip the initial freshness scan. Flux still
+  validates the current graph before accepting any result.
+  It collects and lowers the consumer source, including macro expansions.
+  It checks the old configuration, ordered dependency slots, source hash
+  and encoded HIR. The changed name must be absent from the consumer's HIR,
+  including imports and reexports. A match reuses checked signatures, MIR
+  and any verified native objects. Flux writes the archive with current
+  dependency identities and freshness records. Executables still use the
+  ordinary check and link paths.
+- `FLUX_EXPERIMENT_REUSE_LIBRARY_ARCHIVES=1` lets independent libraries
+  skip loading dependency IR and rebuilding their HIR. The daemon keeps
+  the local source and interface digests for up to 1,024 library revisions.
+  If the previous interface and content hashes have no recorded digests,
+  the daemon skips the reuse attempt before reading the full archive.
+  It verifies the old configuration, source snapshot, dependency slots,
+  archive and digests before binding them to the current dependencies.
+  A hit replaces the manifest and freshness records and recomputes the
+  metadata checksum. The compiler still checks the producer and executable.
+  The HIR, signatures, function summaries and MIR stay byte-identical.
+  Flux can carry their combined digest over to the new metadata checksum.
+  The writer updates a private archive buffer in place. Within one request,
+  Flux keeps up to 32 MiB of these buffers for downstream freshness checks.
+  It compares every byte with the file before reusing the decoded records.
+  A different file goes through normal validation.
+  For libraries that ran procedural macros, Flux also verifies the original
+  expansion record and the exact metadata checksums of all unchanged
+  dependencies, including the macro hosts. The archived HIR must contain
+  no reference to the edited name, even in generated code. Flux writes the
+  new expansion record from the same dependency graph it validated.
+  A host that cannot report its inputs, a tracked macro input or an input
+  first observed while lowering bodies requires ordinary compilation.
+- With independent libraries and native debug specializations enabled,
+  `FLUX_EXPERIMENT_INDEPENDENT_SPECIALIZATIONS=1` can skip lowering and
+  compiling the dependency specializations after the same kind of edit.
+  The daemon compares the producer's signatures and MIR with the edited
+  function omitted. Any reference to that function from another row
+  prevents reuse. Intermediate libraries must keep the same semantic
+  sections and native objects. Every library must keep its instance
+  requests and native namespace.
+
+  The daemon verifies the previous ordered graph, the definitions available
+  to lowering and the specialization payload. It rejects the payload if
+  the edited name appears in the objects. It keeps one lowering record
+  and at most 256 producer revisions.
+
+  On Apple silicon, a previous successful direct link lets Flux try the
+  verified payload with a freshly compiled caller. The caller must have
+  the same symbol bindings and references per function, with no weak
+  imports. Flux checks the data sections and which functions own the unwind
+  records. The native libraries must match the recorded inputs. A failed
+  link or a mismatch runs the usual discovery probe. Flux then compares
+  the live imports with the original selection before reusing the payload.
+  If native files change during a successful link, Flux keeps the executable
+  and discards its freshness record.
+- `FLUX_EXPERIMENT_KEEP_EDITED_DEPENDENCIES=1` reserves the daemon's
+  dependency snapshot for the first eligible stale package with an existing
+  output when the root also has an output. Its dependent crates can reuse
+  an exact match without replacing the snapshot. When the executable's
+  source and dependency interfaces still match its previous probe, the
+  daemon can keep the body cache for the edited library too.
+  When a library takes this slot, an executable check eligible for native
+  promotion can save its imports in the native graph slot. This replaces the
+  previous native graph. A later check can reuse those imports if all ordered
+  checksums match. A build must also match the checked and native semantic
+  sections and attach the current objects and instance requirements before
+  using those imports for the link.
+- `FLUX_EXPERIMENT_COLD_CHECK_RETENTION=1` limits what a daemon saves during
+  the first check of a target. It keeps the target's state for the next edit
+  and saves dependency snapshots for intermediate jobs that share the same
+  ordered direct dependencies. Snapshot reuse still checks the complete
+  dependency graph.
+- `FLUX_EXPERIMENT_BODY_DELTA=1` can check one edited private function
+  against the last successful check's declarations, types and constants.
+  With `FLUX_EXPERIMENT_PUBLIC_BODY_CHECK=1`, it also accepts edits to
+  ordinary public free functions with fixed signatures. Generic, inline,
+  async and const functions still use the regular path. Flux checks the
+  public function's new body, including inference and borrow checking.
+  In a private function, a same-width edit to an unsuffixed decimal
+  argument can reuse the check even if the caller contains macros.
+  The old MIR must pass the literal directly to a non-const free function,
+  or pass the result of adding, subtracting or multiplying two such literals.
+  Flux matches the source operation to the temporary used by the call and
+  checks the arithmetic again. The new literal and the result must fit the
+  original integer type. Macro inputs still require expansion.
+  Other body edits can grow or shrink. Edits that could move an observed macro
+  location or a constant body that can read its location use the full checker.
+  Edits to bodies compiled in multiple module scopes also use the full checker.
+  All other crates in the request must be fresh. Uncertain edits and failures
+  go through the full checker. A successful body check leaves the archive
+  from the last full check in place. A build or a check that needs updated
+  metadata still compiles the current source.
+- `FLUX_EXPERIMENT_DEBUG_MACRO_HOSTS=1` skips the size optimization passes
+  for Flux procedural macro hosts when `FLUX_EXPERIMENT_COMPACT_DEBUG=1`.
+  Host executables can grow. Build scripts and target code keep their
+  selected optimization settings. Changing the host setting invalidates
+  its cached executable.
+- `FLUX_EXPERIMENT_PARALLEL_COLD_HOSTS=1` lets the native driver build
+  independent Flux macro hosts and scripts together on the first run with
+  multiple jobs. Each macro host reserves half the job budget, rounded up,
+  to limit memory use. Dependencies still wait for their own prerequisites.
+  Existing host directories or shared build-script libraries keep the
+  normal scheduling order.
+- `FLUX_EXPERIMENT_PARALLEL_HOST_CHECK=1` checks cached build scripts and
+  Flux proc-macro hosts in parallel when their prerequisites are ready.
+  A cache miss falls back to the normal host execution order.
+- `FLUX_EXPERIMENT_HOST_FRESHNESS=1` lets the daemon reuse a successful
+  host freshness check after revalidating the recorded files, directories,
+  command and environment. When a script watches several files by their
+  canonical names in one settled directory, Flux resolves the directory
+  once and checks each file's stamp. Changed inputs go through the regular
+  checks.
+- With warm planning enabled, `FLUX_EXPERIMENT_BATCH_CHECK_HOSTS=1`
+  validates the last check's native host outputs in a single worker batch.
+  If any output changes, the scheduler prepares hosts in dependency order.
+- `FLUX_EXPERIMENT_BATCH_BUILD_HOSTS=1` uses that batch for builds too.
+  A build can validate host outputs prepared by the last check or build
+  of the same plan before compiling the target crates.
+- With warm planning and native host batching enabled, requests with at
+  least eight jobs use up to three jobs to revalidate the package plan and
+  the rest to validate native hosts. The host batch holds the workspace lock.
+  Flux accepts its results only for the same validated plan and workspace
+  output directory.
+  On arm64 macOS, prepared hosts can check source files while another
+  worker resolves the default link inputs. All hosts sharing that check
+  must agree on the previous inputs and match the new observation,
+  including SDK reexports. A mismatch discards the batch.
+- With warm planning and host batching enabled on arm64 macOS,
+  `FLUX_EXPERIMENT_PREFETCH_CHECK_SDK=1` discovers the SDK while the daemon
+  validates the last plan. The host batch uses that observation for its
+  read-only checks. If a host needs to run, the scheduler resolves its inputs.
+- `FLUX_EXPERIMENT_CACHED_HOST_SDK=1` lets the daemon reuse a confirmed SDK
+  path for the explicitly selected macOS Command Line Tools during host
+  checks, native input validation and relinks. It revalidates the selection
+  and SDK catalog and still resolves the libraries for each link. Developer
+  directory overrides and custom `xcrun` commands use normal discovery.
+- `FLUX_EXPERIMENT_DIRECT_BUILD_CLIENT=1` lets `flux build` connect directly
+  to a listening daemon.
+- With isolated body checking enabled, `FLUX_EXPERIMENT_CHECK_GRAPH=1`
+  retains the last validated check graph. Each request revalidates the
+  other crates' source inputs and archive stamps. If one has changed,
+  Flux runs full graph validation again.
+- With isolated addition checking enabled,
+  `FLUX_EXPERIMENT_CHECK_NAME_FILTER=1` indexes authenticated HIR in the
+  background for the retained graph. Missing byte sequences can prove
+  that a new name is absent. Flux revalidates the graph and scans the
+  archives when the index cannot prove absence.
+- `FLUX_EXPERIMENT_STAGE_CLEANUP_PROOF=1` lets the daemon reuse the last
+  complete scan for abandoned staging directories while their parent
+  directory stamps match. It checks those stamps under the workspace lock.
+- `FLUX_EXPERIMENT_PARALLEL_CHECK_INPUTS=1` revalidates larger retained plans
+  in parallel. With graph reuse enabled, it can also revalidate the other
+  crates' sources and archives while checking the edited crate, within the
+  request's worker budget.
+
+The isolated body and new-function experiments run with
+`cargo test -p flux-mir --test body_edit_probe -- --ignored --nocapture`.
+The probe compares each result with a fresh check. It measures the
+compiler work for its restricted edit shapes, outside the daemon request.
 
 Validate with `cargo test --offline -p flux-cli --test package`. The tests
 block Cargo and rustc with rejecting executables on `PATH`; arm64 macOS tests

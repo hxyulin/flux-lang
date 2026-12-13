@@ -37,6 +37,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
             krate: flux_hir::CrateId(i as u32),
             hash: flux_hir::flib::digest(c.name.as_str().as_bytes()),
             content: flux_hir::flib::digest(c.name.as_str().as_bytes()),
+            native_namespace: None,
             indices: CrateIndices::collect(&hir.items, flux_hir::CrateId(i as u32)),
         })
         .collect();
@@ -185,6 +186,7 @@ fn call_positions_inside_utf8_codepoints_are_rejected() {
                 krate,
                 hash: flux_hir::flib::digest(c.name.as_str().as_bytes()),
                 content: flux_hir::flib::digest(c.name.as_str().as_bytes()),
+                native_namespace: None,
                 indices: CrateIndices::collect(&hir.items, krate),
             }
         })

@@ -23,7 +23,9 @@ pub mod flib;
 pub mod inline_asm;
 mod signature;
 pub mod sized_dispatch;
-pub use signature::{signatures, signatures_checked, signatures_from};
+pub use signature::{
+    signatures, signatures_checked, signatures_from, signatures_with_appended_function,
+};
 
 mod resolve;
 pub use resolve::{
@@ -48,7 +50,7 @@ pub mod regions;
 pub mod traits;
 
 use std::fmt::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use flux_arena::{ArenaMap, LayeredArenaMap};
 use flux_hir::def_map::{Def, Ns, ResolveError, Resolved};
@@ -586,8 +588,8 @@ pub fn check_main(items: &ItemTree, sigs: &Signatures) -> Option<Diagnostic> {
 #[derive(Debug)]
 pub struct TypedFile {
     pub sigs: Signatures,
-    pub bodies: ArenaMap<Function, InferenceResult>,
-    pub consts: ArenaMap<Const, InferenceResult>,
+    pub bodies: ArenaMap<Function, Arc<InferenceResult>>,
+    pub consts: ArenaMap<Const, Arc<InferenceResult>>,
     /// From signatures and every body, in source order.
     pub diagnostics: Vec<Diagnostic>,
     pub warnings: Vec<Diagnostic>,
@@ -595,7 +597,7 @@ pub struct TypedFile {
 
 /// Whether a trait path in a bound or an `impl` block did not resolve:
 /// rustc stops before type checking then.
-fn unresolved_trait(items: &ItemTree) -> bool {
+fn unresolved_trait(items: &ItemTree, from: ItemCounts) -> bool {
     let unresolved =
         |module, bound: &flux_hir::Bound| items.resolve_trait(module, bound).0.is_none();
     let in_generics = |module, generics: &Generics| {
@@ -604,15 +606,16 @@ fn unresolved_trait(items: &ItemTree) -> bool {
             .iter()
             .any(|p| unresolved(module, &p.bound))
     };
-    items.impls.values().any(|imp| {
+    items.impls.values().skip(from.impls as usize).any(|imp| {
         (imp.trait_ref.is_some() && imp.trait_.is_none()) || in_generics(imp.module, &imp.generics)
-    }) || items.traits.values().any(|t| {
+    }) || items.traits.values().skip(from.traits as usize).any(|t| {
         in_generics(t.loc.module, &t.generics)
             || t.supertraits.iter().any(|b| unresolved(t.loc.module, b))
             || (t.types.iter()).any(|ty| ty.bounds.iter().any(|b| unresolved(t.loc.module, b)))
     }) || items
         .functions
         .values()
+        .skip(from.functions as usize)
         .any(|f| in_generics(f.loc.module, &f.generics))
 }
 
@@ -649,8 +652,14 @@ pub fn check_from(
 
 /// Lets a driver reuse successful inference before body-driven type resolution.
 pub trait FunctionInference {
+    /// Supplies already resolved source signatures and signature-level values.
+    /// The driver must have matched all declaration and const inputs.
+    fn source_signatures(&self) -> Option<Signatures> {
+        None
+    }
+
     /// Captures the signatures after evaluating signature-level lengths.
-    fn prepare(&mut self, sigs: &Signatures);
+    fn prepare(&mut self, sigs: &Signatures, diagnostics: &[Diagnostic]);
 
     /// Supplies an inference result for the current body and signature state.
     fn infer(
@@ -658,7 +667,7 @@ pub trait FunctionInference {
         id: FunctionId,
         sigs: &Signatures,
         fresh: &dyn Fn() -> InferenceResult,
-    ) -> InferenceResult;
+    ) -> Arc<InferenceResult>;
 }
 
 impl InferenceResult {
@@ -918,6 +927,58 @@ pub fn call_targets(items: &ItemTree, function: FunctionId) -> Vec<FunctionId> {
     out
 }
 
+/// Functions an inferred body queues for checking, before trait dispatch.
+pub fn inference_references<'a>(
+    items: &'a ItemTree,
+    result: &'a InferenceResult,
+) -> impl Iterator<Item = FunctionId> + 'a {
+    let called = result.calls.iter().map(|(_, i)| i.function);
+    let methods = result.methods.iter().map(|(_, m)| m.function);
+    let operators = result.overloads.iter().map(|(_, i)| i.function);
+    let conversions = result.try_conversions.iter().map(|(_, i)| i.function);
+    // Functions named as values (`.map(Some)`), which their
+    // `Fn`-family impls call.
+    let values = result
+        .expr_types
+        .iter()
+        .filter_map(|(_, ty)| match ty.kind() {
+            TyKind::FnDef(def) => Some(def.function),
+            _ => None,
+        });
+    // A value made a trait object may have any method of its
+    // trait and supertraits called, through the vtable, and be
+    // dropped in place through it.
+    let traits: Vec<flux_hir::TraitId> = result
+        .unsizes
+        .iter()
+        .filter_map(|(_, &ty)| objects::unsize_trait(items, ty))
+        .collect();
+    let drop = (!traits.is_empty())
+        .then(|| objects::drop_in_place(items))
+        .flatten();
+    let objects: Vec<FunctionId> = traits
+        .into_iter()
+        .flat_map(|t| flux_solve::objects::supertraits_of(items, t))
+        .flat_map(|t| items.traits[t].functions.iter().copied())
+        .chain(drop)
+        .collect();
+    // `Deref::deref` and `DerefMut::deref_mut`, of overloaded
+    // dereferences.
+    let derefs = result
+        .overloaded_derefs
+        .iter()
+        .chain(result.coercion_derefs.iter())
+        .flat_map(|(_, steps)| steps.iter())
+        .filter_map(move |step| deref_fn(items, step.mutability));
+    called
+        .chain(methods)
+        .chain(operators)
+        .chain(conversions)
+        .chain(values)
+        .chain(objects)
+        .chain(derefs)
+}
+
 fn check(
     hir: &Hir,
     all: bool,
@@ -926,9 +987,20 @@ fn check(
     required_functions: &[FunctionId],
     mut inference: Option<&mut dyn FunctionInference>,
 ) -> TypedFile {
-    let (mut sigs, mut diagnostics) = lens_signatures_from(hir, all, eval, loaded);
+    let (mut sigs, mut diagnostics) = inference
+        .as_deref()
+        .and_then(FunctionInference::source_signatures)
+        .map_or_else(
+            || lens_signatures_from(hir, all, eval, loaded),
+            |sigs| (sigs, Vec::new()),
+        );
     let mut bodies = ArenaMap::new();
-    if sigs.cyclic || unresolved_trait(&hir.items) {
+    // Imported bounds were resolved in their defining crates. The loader
+    // captures the exact arena boundaries before collecting this source.
+    let from = loaded
+        .map(|loaded| loaded.source_counts())
+        .unwrap_or_default();
+    if sigs.cyclic || unresolved_trait(&hir.items, from) {
         Diagnostic::sort(&mut diagnostics);
         return TypedFile {
             sigs,
@@ -940,7 +1012,7 @@ fn check(
     }
     let items = &hir.items;
     if let Some(inference) = inference.as_deref_mut() {
-        inference.prepare(&sigs);
+        inference.prepare(&sigs, &diagnostics);
     }
     let _aliases = alias_cache::reuse_aliases(items, &sigs.trait_defaults);
     let mut queue: Vec<FunctionId> = Vec::new();
@@ -948,52 +1020,7 @@ fn check(
     // called from every body would queue all its blocks' for each.
     let mut expanded = rustc_hash::FxHashSet::default();
     let mut reached = |result: &InferenceResult, queue: &mut Vec<FunctionId>| {
-        let called = result.calls.iter().map(|(_, i)| i.function);
-        let methods = result.methods.iter().map(|(_, m)| m.function);
-        let operators = result.overloads.iter().map(|(_, i)| i.function);
-        let conversions = result.try_conversions.iter().map(|(_, i)| i.function);
-        // Functions named as values (`.map(Some)`), which their
-        // `Fn`-family impls call.
-        let values = result
-            .expr_types
-            .iter()
-            .filter_map(|(_, ty)| match ty.kind() {
-                TyKind::FnDef(def) => Some(def.function),
-                _ => None,
-            });
-        // A value made a trait object may have any method of its
-        // trait and supertraits called, through the vtable, and be
-        // dropped in place through it.
-        let traits: Vec<flux_hir::TraitId> = result
-            .unsizes
-            .iter()
-            .filter_map(|(_, &ty)| objects::unsize_trait(items, ty))
-            .collect();
-        let drop = (!traits.is_empty())
-            .then(|| objects::drop_in_place(items))
-            .flatten();
-        let objects: Vec<FunctionId> = traits
-            .into_iter()
-            .flat_map(|t| flux_solve::objects::supertraits_of(items, t))
-            .flat_map(|t| items.traits[t].functions.iter().copied())
-            .chain(drop)
-            .collect();
-        // `Deref::deref` and `DerefMut::deref_mut`, of overloaded
-        // dereferences.
-        let derefs = result
-            .overloaded_derefs
-            .iter()
-            .chain(result.coercion_derefs.iter())
-            .flat_map(|(_, steps)| steps.iter())
-            .filter_map(|step| deref_fn(items, step.mutability));
-        for f in called
-            .chain(methods)
-            .chain(operators)
-            .chain(conversions)
-            .chain(values)
-            .chain(objects)
-            .chain(derefs)
-        {
+        for f in inference_references(items, result) {
             if expanded.insert(f) {
                 queue.extend(call_targets(items, f));
             }
@@ -1011,7 +1038,7 @@ fn check(
                 .konst(id)
                 .clone(),
             flib::BodyOrigin::Imported => continue,
-            flib::BodyOrigin::Source => infer_const(items, &sigs, id, body, source_map),
+            flib::BodyOrigin::Source => Arc::new(infer_const(items, &sigs, id, body, source_map)),
         };
         reached(&result, &mut queue);
         consts.insert(id, result);
@@ -1077,7 +1104,7 @@ fn check(
                     let (body, source_map) = hir.const_body(id).expect("inferred above");
                     let result = infer_const(items, &sigs, id, body, source_map);
                     reached(&result, &mut queue);
-                    consts.insert(id, result);
+                    consts.insert(id, Arc::new(result));
                 }
                 let redo: Vec<FunctionId> = bodies
                     .iter()
@@ -1088,7 +1115,7 @@ fn check(
                     let (body, source_map) = hir.body(id).expect("inferred above");
                     let result = infer_body(items, &sigs, id, body, source_map);
                     reached(&result, &mut queue);
-                    bodies.insert(id, result);
+                    bodies.insert(id, Arc::new(result));
                 }
             }
         }
@@ -1114,7 +1141,7 @@ fn check(
                     {
                         inference.infer(id, &sigs, &fresh)
                     } else {
-                        fresh()
+                        Arc::new(fresh())
                     }
                 }
             };
@@ -1162,7 +1189,7 @@ fn check(
         );
         if !proof.holds(goal.predicate, &mut Vec::new()) {
             if let Some(body) = bodies.get_mut(id) {
-                body.deferred_auto_traits.push(goal);
+                Arc::make_mut(body).deferred_auto_traits.push(goal);
             } else {
                 diagnostics.push(Diagnostic {
                     file: items.functions[id].loc.file,

@@ -36,6 +36,7 @@ fn sample_tree() -> SyntaxTree {
                 descendants: 0,
             },
         ],
+        Vec::new(),
         crate::Edition::E2024,
     )
 }
@@ -205,6 +206,7 @@ pub fn exercise_tree() {
             end_token: 1,
             descendants: 0,
         }],
+        Vec::new(),
         crate::Edition::E2024,
     );
     trivia.set_origins(&[], call);
@@ -218,7 +220,7 @@ pub fn exercise_tree() {
     println!("trivia mapping {:?}", trivia.root().text_range());
     // Exercise an invariant failure, rather than only valid construction.
     let mut invalid = sample_tree();
-    invalid.starts[2] = 0;
+    Arc::get_mut(&mut invalid.parsed).unwrap().starts[2] = 0;
     assert_eq!(
         invalid.validate().unwrap_err(),
         "tokens do not tile the text"

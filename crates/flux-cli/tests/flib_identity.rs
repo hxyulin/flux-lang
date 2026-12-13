@@ -74,6 +74,7 @@ fn graph_hash(padding: bool, alias: &str, dependency_hash: [u8; 32]) -> [u8; 32]
         krate: a,
         hash: dependency_hash,
         content: dependency_hash,
+        native_namespace: None,
         indices: CrateIndices::collect(&hir.items, a),
     }];
     crate_hash(&hir.items, own, &dependencies, b"config").unwrap()
@@ -88,11 +89,68 @@ fn crate_identity_uses_dependency_aliases_and_hashes_instead_of_arena_offsets() 
 }
 
 #[test]
+fn crate_identity_binds_aliases_to_dependency_slots() {
+    let mut db = flux_hir::SourceDb::new();
+    let mut graph = Vec::new();
+    for name in ["left", "right"] {
+        graph.push(flux_hir::SourceCrate {
+            root: db.add(format!("{name}.rs"), "pub struct Data;"),
+            name: Symbol::intern(name),
+            dependencies: Vec::new(),
+        });
+    }
+    graph.push(flux_hir::SourceCrate {
+        root: db.add("consumer.rs", "pub struct Consumer;"),
+        name: Symbol::intern("consumer"),
+        dependencies: vec![(Symbol::intern("a"), 0), (Symbol::intern("b"), 1)],
+    });
+    let mut hir = flux_hir::lower_sources(&mut db, &graph);
+    assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    let own = hir.items.main_crate();
+    let mut dependencies = [2, 1].map(|offset| {
+        let krate = flux_hir::CrateId(own.0 - offset);
+        Dependency {
+            krate,
+            hash: [offset as u8; 32],
+            content: [offset as u8; 32],
+            native_namespace: None,
+            indices: CrateIndices::collect(&hir.items, krate),
+        }
+    });
+    let identity = |items: &flux_hir::ItemTree, deps: &[Dependency]| {
+        crate_hash(items, own, deps, b"config").unwrap()
+    };
+    let original = identity(&hir.items, &dependencies);
+    dependencies.reverse();
+    assert_eq!(original, identity(&hir.items, &dependencies));
+
+    // Keep the same set of hashes but retarget each alias to the other one.
+    let [left, right] = &mut dependencies;
+    std::mem::swap(&mut left.hash, &mut right.hash);
+    std::mem::swap(&mut left.content, &mut right.content);
+    assert_ne!(original, identity(&hir.items, &dependencies));
+
+    let mut duplicate = dependencies.clone();
+    duplicate[0].hash = duplicate[1].hash;
+    duplicate[0].content = duplicate[1].content;
+    let same_hash = identity(&hir.items, &duplicate);
+    duplicate.reverse();
+    assert_eq!(same_hash, identity(&hir.items, &duplicate));
+
+    // Package slots follow the archive order, including for source hashes.
+    hir.items.crates[own.0 as usize].package = Some("consumer".into());
+    let package = identity(&hir.items, &dependencies);
+    dependencies.reverse();
+    assert_ne!(package, identity(&hir.items, &dependencies));
+}
+
+#[test]
 fn built_executable_identity_hashes_all_bytes() {
-    let path = std::path::Path::new(env!("CARGO_BIN_EXE_fluxc"));
+    let path = std::env::current_exe().unwrap();
     let started = std::time::Instant::now();
     let mut bytes = std::fs::read(path).unwrap();
     let expected = flux_hir::flib::digest(&bytes);
+    assert_eq!(flux_cli::flib::compiler_identity().unwrap(), expected);
     eprintln!(
         "compiler identity: {} bytes read and SHA-256 in {:?}",
         bytes.len(),

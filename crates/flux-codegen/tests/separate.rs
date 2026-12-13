@@ -375,10 +375,11 @@ fn optimized_library_defers_aggregate_copies_until_mutation() {
     .module;
     keel_ir::verify_module(&module).unwrap();
     let calls_write = |name: &str| {
+        let segment = format!("{}{name}", name.len());
         let function = module
             .functions
             .iter()
-            .find(|function| function.name.contains(name))
+            .find(|function| function.name.contains(&segment))
             .expect("the public transfer function is emitted");
         function.layout_insts().any(|(_, inst)| {
             matches!(
@@ -389,15 +390,15 @@ fn optimized_library_defers_aggregate_copies_until_mutation() {
         })
     };
     assert!(
-        !calls_write("8transfer82"),
+        !calls_write("transfer"),
         "the single transfer is lowered to a copy"
     );
     assert!(
-        calls_write("17transfer_and_read82"),
+        calls_write("transfer_and_read"),
         "a later read needs the snapshot"
     );
     assert!(
-        calls_write("20transfer_two_changes82"),
+        calls_write("transfer_two_changes"),
         "multiple effects keep the eager snapshot"
     );
     for target in [Target::Aarch64AppleDarwin, Target::X86_64LinuxGnu] {

@@ -1,5 +1,7 @@
 //! Checked dependency signatures and ownership for source-only type checking.
 
+use std::sync::Arc;
+
 use flux_hir::flib::{CrateIndices, Error};
 use flux_hir::{ConstId, CrateId, FunctionId, ItemCounts, ItemTree, ModuleId};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -23,6 +25,11 @@ pub struct LoadedCrate<'a> {
 pub struct LoadedTypes {
     signatures: Signatures,
     source_counts: ItemCounts,
+    owners: Arc<Owners>,
+}
+
+#[derive(Debug)]
+struct Owners {
     hashes: FxHashMap<CrateId, [u8; 32]>,
     functions: FxHashSet<FunctionId>,
     consts: FxHashSet<ConstId>,
@@ -228,10 +235,29 @@ impl LoadedTypes {
         Ok(Self {
             signatures,
             source_counts: items.counts(),
-            hashes,
-            functions,
-            consts,
+            owners: Arc::new(Owners {
+                hashes,
+                functions,
+                consts,
+            }),
         })
+    }
+
+    fn fork_indexed_signatures(&self) -> Signatures {
+        let mut signatures = self.signatures.fork_for_extension();
+        signatures.impl_index = self.signatures.impl_index.clone();
+        signatures.traits_in_scope = self.signatures.traits_in_scope.clone();
+        signatures
+    }
+
+    /// Reuses validated ownership for the same dependency graph. Source type
+    /// identities stay local to each compilation.
+    pub fn fork_for_source(&self) -> Self {
+        Self {
+            signatures: self.fork_indexed_signatures(),
+            source_counts: self.source_counts,
+            owners: self.owners.clone(),
+        }
     }
 
     /// The checked dependency tables, before any source signatures are added.
@@ -246,17 +272,17 @@ impl LoadedTypes {
 
     /// The exact content identity supplied for one loaded crate.
     pub fn hash(&self, krate: CrateId) -> Option<[u8; 32]> {
-        self.hashes.get(&krate).copied()
+        self.owners.hashes.get(&krate).copied()
     }
 
     /// Whether a function already has checked dependency metadata.
     pub fn owns_function(&self, function: FunctionId) -> bool {
-        self.functions.contains(&function)
+        self.owners.functions.contains(&function)
     }
 
     /// Whether a constant already has checked dependency metadata.
     pub fn owns_const(&self, konst: ConstId) -> bool {
-        self.consts.contains(&konst)
+        self.owners.consts.contains(&konst)
     }
 
     /// Resolves only source signatures while preserving checked dependency rows.
@@ -265,6 +291,25 @@ impl LoadedTypes {
         items: &ItemTree,
         lens: Option<&ArrayLens<'_>>,
     ) -> (Signatures, Vec<Diagnostic>) {
+        // An appended crate cannot add names to imported modules. It may
+        // bring traits into its own scopes. Only share the impl index when
+        // the loader supplied one and the source adds no impls.
+        if let Some(lens) = lens
+            && items.impls.len() == self.source_counts.impls as usize
+            && !self.signatures.impl_index.is_empty()
+        {
+            let mut sigs = self.fork_indexed_signatures();
+            sigs.traits_in_scope.append(items);
+            sigs.builtins = crate::Builtins::of(items);
+            return crate::signature::extend_signatures_with_indexes(
+                items,
+                sigs,
+                self.source_counts,
+                self.source_counts.impls,
+                Some(lens),
+                false,
+            );
+        }
         crate::signatures_from(
             items,
             self.signatures.fork_for_extension(),

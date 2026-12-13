@@ -141,6 +141,7 @@ fn compare(source: &str, stage: &'static str, message: &str, span: &str) {
                 krate,
                 hash: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                 content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
+                native_namespace: None,
                 indices: CrateIndices::collect(&library.items, krate),
             }
         })

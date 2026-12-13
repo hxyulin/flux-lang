@@ -1,6 +1,6 @@
 //! Native offline planning, Cargo-backed host preparation, and Flux source builds.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
 
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ pub(crate) enum Command {
     },
 }
 
-#[derive(clap::Args, Clone)]
+#[derive(clap::Args, Clone, PartialEq, Eq)]
 pub(crate) struct Options {
     #[arg(skip)]
     pub(crate) test_mode: bool,
@@ -652,14 +652,12 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
         .join(&target.name);
     std::fs::create_dir_all(executable.parent().expect("target output has a parent"))
         .map_err(|e| format!("cannot create executable directory: {e}"))?;
-    let debug_assertions = profile_debug_assertions(
+    let profile = Profile::read(
         &metadata.workspace_root.join("Cargo.toml"),
         *optimize || *fast_build,
     )?;
-    let panic_strategy = profile_panic_strategy(
-        &metadata.workspace_root.join("Cargo.toml"),
-        *optimize || *fast_build,
-    )?;
+    let debug_assertions = profile.debug_assertions()?;
+    let panic_strategy = profile.panic_strategy()?;
     crate::builtins::initialize_for_strategy(panic_strategy)?;
     let _strategy = crate::builtins::strategy_scope(panic_strategy)?;
     drop(preparation);
@@ -675,10 +673,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             optimize_build_script: false,
             timings: *timings,
             debug_assertions: Some(debug_assertions),
-            codegen_units: profile_codegen_units(
-                &metadata.workspace_root.join("Cargo.toml"),
-                *optimize || *fast_build,
-            )?,
+            codegen_units: profile.codegen_units()?,
             jit: false,
         },
         native,
@@ -1085,56 +1080,72 @@ pub(crate) fn edition(value: &str) -> Result<flux_syntax::Edition, String> {
         _ => Err(format!("unsupported edition {value}")),
     }
 }
-/// A setting of the Cargo profile a build uses: `release` with `-O` and
-/// `dev` without, from the workspace manifest's `[profile]` table. Returns
-/// the profile's name for messages.
-fn profile_setting(
-    manifest: &std::path::Path,
-    optimize: bool,
-    key: &str,
-) -> Result<(&'static str, Option<toml::Value>), String> {
-    let name = if optimize { "release" } else { "dev" };
-    let text = std::fs::read_to_string(manifest)
-        .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
-    let mut table: toml::Table = text
-        .parse()
-        .map_err(|e| format!("invalid TOML in {}: {e}", manifest.display()))?;
-    let setting = table
-        .remove("profile")
-        .and_then(|mut profiles| profiles.as_table_mut()?.remove(name))
-        .and_then(|mut profile| profile.as_table_mut()?.remove(key));
-    Ok((name, setting))
+/// The workspace's `release` profile for optimized builds or `dev` otherwise.
+pub(crate) struct Profile {
+    name: &'static str,
+    settings: Option<toml::Value>,
 }
 
-/// The `debug-assertions` setting of the Cargo profile a build uses, with
-/// Cargo's defaults (on for `dev`, off for `release`).
-pub(crate) fn profile_debug_assertions(
-    manifest: &std::path::Path,
-    optimize: bool,
-) -> Result<bool, String> {
-    match profile_setting(manifest, optimize, "debug-assertions")? {
-        (_, None) => Ok(!optimize),
-        (name, Some(value)) => value
-            .as_bool()
-            .ok_or_else(|| format!("profile.{name}.debug-assertions must be a boolean")),
+impl Profile {
+    pub(crate) fn read(manifest: &Path, optimize: bool) -> Result<Self, String> {
+        let text = std::fs::read_to_string(manifest)
+            .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+        let table: toml::Table = text
+            .parse()
+            .map_err(|e| format!("invalid TOML in {}: {e}", manifest.display()))?;
+        Ok(Self::select(table.get("profile"), optimize))
     }
-}
 
-/// The `codegen-units` setting of the Cargo profile a build uses, if any.
-pub(crate) fn profile_codegen_units(
-    manifest: &std::path::Path,
-    optimize: bool,
-) -> Result<Option<std::num::NonZeroUsize>, String> {
-    let (name, setting) = profile_setting(manifest, optimize, "codegen-units")?;
-    setting
-        .map(|value| {
-            value
-                .as_integer()
-                .and_then(|units| usize::try_from(units).ok())
-                .and_then(std::num::NonZeroUsize::new)
-                .ok_or_else(|| format!("profile.{name}.codegen-units must be a positive integer"))
-        })
-        .transpose()
+    fn select(profiles: Option<&toml::Value>, optimize: bool) -> Self {
+        let name = if optimize { "release" } else { "dev" };
+        let settings = profiles.and_then(|profiles| profiles.get(name)).cloned();
+        Self { name, settings }
+    }
+
+    pub(crate) fn debug_assertions(&self) -> Result<bool, String> {
+        match self
+            .settings
+            .as_ref()
+            .and_then(|p| p.get("debug-assertions"))
+        {
+            None => Ok(self.name == "dev"),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("profile.{}.debug-assertions must be a boolean", self.name)),
+        }
+    }
+
+    /// Flux keeps abort as its default; an explicit Cargo profile opts into unwinding.
+    pub(crate) fn panic_strategy(&self) -> Result<flux_syntax::PanicStrategy, String> {
+        match self.settings.as_ref().and_then(|p| p.get("panic")) {
+            None => Ok(flux_syntax::PanicStrategy::Abort),
+            Some(value) => {
+                let value = value.as_str().ok_or_else(|| {
+                    format!("profile.{}.panic must be `abort` or `unwind`", self.name)
+                })?;
+                parse_panic_strategy(value)
+            }
+        }
+    }
+
+    pub(crate) fn codegen_units(&self) -> Result<Option<std::num::NonZeroUsize>, String> {
+        self.settings
+            .as_ref()
+            .and_then(|p| p.get("codegen-units"))
+            .map(|value| {
+                value
+                    .as_integer()
+                    .and_then(|units| usize::try_from(units).ok())
+                    .and_then(std::num::NonZeroUsize::new)
+                    .ok_or_else(|| {
+                        format!(
+                            "profile.{}.codegen-units must be a positive integer",
+                            self.name
+                        )
+                    })
+            })
+            .transpose()
+    }
 }
 
 pub(crate) fn parse_panic_strategy(value: &str) -> Result<flux_syntax::PanicStrategy, String> {
@@ -1144,22 +1155,6 @@ pub(crate) fn parse_panic_strategy(value: &str) -> Result<flux_syntax::PanicStra
         _ => Err(format!(
             "panic strategy must be `abort` or `unwind`, found `{value}`"
         )),
-    }
-}
-
-/// Flux keeps abort as its default; an explicit Cargo profile opts into unwinding.
-pub(crate) fn profile_panic_strategy(
-    manifest: &std::path::Path,
-    optimize: bool,
-) -> Result<flux_syntax::PanicStrategy, String> {
-    match profile_setting(manifest, optimize, "panic")? {
-        (_, None) => Ok(flux_syntax::PanicStrategy::Abort),
-        (name, Some(value)) => {
-            let value = value
-                .as_str()
-                .ok_or_else(|| format!("profile.{name}.panic must be `abort` or `unwind`"))?;
-            parse_panic_strategy(value)
-        }
     }
 }
 
@@ -1362,7 +1357,7 @@ mod tests {
         let manifest = directory.join("Cargo.toml");
         let check = |text: &str, optimize: bool| {
             std::fs::write(&manifest, text).unwrap();
-            super::profile_panic_strategy(&manifest, optimize)
+            super::Profile::read(&manifest, optimize)?.panic_strategy()
         };
         assert_eq!(check("", false), Ok(Abort));
         assert_eq!(check("", true), Ok(Abort));
@@ -1382,7 +1377,9 @@ mod tests {
         let manifest = directory.join("Cargo.toml");
         let check = |text: &str, optimize: bool| {
             std::fs::write(&manifest, text).unwrap();
-            super::profile_codegen_units(&manifest, optimize).map(|units| units.map(|u| u.get()))
+            super::Profile::read(&manifest, optimize)?
+                .codegen_units()
+                .map(|units| units.map(|u| u.get()))
         };
         assert_eq!(check("", true), Ok(None));
         let profiles = "[profile.dev]\ncodegen-units=256\n[profile.release]\ncodegen-units=1\n";
@@ -1400,7 +1397,7 @@ mod tests {
         let manifest = directory.join("Cargo.toml");
         let check = |text: &str, optimize: bool| {
             std::fs::write(&manifest, text).unwrap();
-            super::profile_debug_assertions(&manifest, optimize)
+            super::Profile::read(&manifest, optimize)?.debug_assertions()
         };
         let package = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n";
         assert_eq!(check(package, false), Ok(true));

@@ -1,7 +1,7 @@
 //! Parsed compilation sources and the embedded core, alloc and std libraries.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use flux_syntax::Parse;
 
@@ -45,6 +45,7 @@ impl FileId {
 #[derive(Debug, Clone)]
 pub struct SourceFile {
     pub(crate) diagnostic_text: Option<Arc<str>>,
+    body_syntax: Option<Arc<OnceLock<crate::body_syntax::BodySyntax>>>,
     pub path: PathBuf,
     pub edition: flux_syntax::Edition,
     /// Included fragments occupy distinct coordinates while semantic passes
@@ -58,6 +59,21 @@ pub struct SourceFile {
 }
 
 impl SourceFile {
+    /// Checks that source offsets, node IDs and cfg-dependent syntax agree.
+    pub fn shares_physical_parse(&self, other: &Self) -> bool {
+        self.expansion_of.is_none()
+            && other.expansion_of.is_none()
+            && self.range_base == 0
+            && other.range_base == 0
+            && self.parse.tree().shares_physical_parse(other.parse.tree())
+    }
+
+    pub(crate) fn body_syntax(&self) -> Option<&crate::body_syntax::BodySyntax> {
+        self.body_syntax.as_ref().map(|index| {
+            index.get_or_init(|| crate::body_syntax::BodySyntax::new(self.parse.root()))
+        })
+    }
+
     pub(crate) fn contains_range(&self, range: flux_syntax::TextRange) -> bool {
         self.range_base != 0
             && range.start() >= self.range_base
@@ -78,6 +94,60 @@ impl SourceFile {
     }
 }
 
+/// A daemon cache of physical source parses, before configuration or expansion.
+#[derive(Debug, Default)]
+pub struct SourceParseCache {
+    entries: Mutex<ParsedSources>,
+    index_bodies: bool,
+}
+
+#[derive(Debug, Default)]
+struct ParsedSources {
+    files: rustc_hash::FxHashMap<PathBuf, Arc<SourceFile>>,
+    tree_bytes: usize,
+}
+
+impl SourceParseCache {
+    /// Also retains the body syntax index shared by configurations of a source.
+    pub fn with_body_index() -> Self {
+        Self {
+            index_bodies: true,
+            ..Self::default()
+        }
+    }
+
+    fn get(
+        &self,
+        path: &Path,
+        edition: flux_syntax::Edition,
+        text: &str,
+    ) -> Option<Arc<SourceFile>> {
+        self.entries
+            .lock()
+            .expect("source parse cache poisoned")
+            .files
+            .get(path)
+            .filter(|file| file.edition == edition && file.text() == text)
+            .cloned()
+    }
+
+    fn insert(&self, file: Arc<SourceFile>, budget: usize) {
+        let len = file.parse.tree().heap_size();
+        if len > budget {
+            return;
+        }
+        let mut entries = self.entries.lock().expect("source parse cache poisoned");
+        if let Some(previous) = entries.files.remove(&file.path) {
+            entries.tree_bytes -= previous.parse.tree().heap_size();
+        }
+        if entries.tree_bytes + len > budget {
+            *entries = ParsedSources::default();
+        }
+        entries.tree_bytes += len;
+        entries.files.insert(file.path.clone(), file);
+    }
+}
+
 /// Every file read so far. `core`'s files, under [`CORE_ROOT`], come
 /// from the copy of `library/core` built into flux rather than from
 /// disk. They are parsed once per process and are the first files of
@@ -85,6 +155,8 @@ impl SourceFile {
 #[derive(Debug)]
 pub struct SourceDb {
     files: Vec<Arc<SourceFile>>,
+    parse_cache: Option<&'static SourceParseCache>,
+    reused_parses: usize,
     /// The first file at each path: crates can have thousands of files.
     by_path: rustc_hash::FxHashMap<PathBuf, FileId>,
     next_include_offset: u32,
@@ -810,6 +882,7 @@ pub(crate) fn core_files() -> &'static [Arc<SourceFile>] {
                 .map(|(root, name, text)| {
                     scope.spawn(move || SourceFile {
                         diagnostic_text: None,
+                        body_syntax: None,
                         path: Path::new(root).join(name),
                         parse: flux_syntax::parse_source_file(text),
                         edition: flux_syntax::Edition::E2024,
@@ -848,6 +921,8 @@ impl SourceDb {
     pub fn fork(&self) -> SourceDb {
         SourceDb {
             files: self.files.clone(),
+            parse_cache: self.parse_cache,
+            reused_parses: 0,
             by_path: self.by_path.clone(),
             next_include_offset: self.next_include_offset,
             crate_output_overrides: self.crate_output_overrides.clone(),
@@ -862,6 +937,25 @@ impl SourceDb {
             debug_assertions: self.debug_assertions,
             panic_strategy: self.panic_strategy,
         }
+    }
+
+    /// A temporary source view for checking a single appended declaration.
+    pub(crate) fn with_reparsed_source(&self, file: FileId, parse: Parse) -> Self {
+        let mut db = self.fork();
+        let source = Arc::make_mut(&mut db.files[file.0 as usize]);
+        source.parse = parse.with_cfg_options(source.parse.tree().cfg_options().cloned());
+        source.body_syntax = None;
+        db
+    }
+
+    /// Shares physical source parses after verifying the current file text.
+    pub fn cache_source_parses(&mut self, cache: &'static SourceParseCache) {
+        self.parse_cache = Some(cache);
+    }
+
+    /// Counts physical source reads that reused a parse in this database.
+    pub fn reused_source_parses(&self) -> usize {
+        self.reused_parses
     }
 
     /// All embedded library sources before building the shared item tree.
@@ -882,6 +976,8 @@ impl SourceDb {
             .max(1 << 30);
         SourceDb {
             files,
+            parse_cache: None,
+            reused_parses: 0,
             by_path,
             next_include_offset,
             crate_output_overrides: Default::default(),
@@ -1116,6 +1212,7 @@ impl SourceDb {
         let path = self.file(file).path.clone();
         self.files.push(Arc::new(SourceFile {
             diagnostic_text: None,
+            body_syntax: None,
             path,
             parse,
             edition: self.file(file).edition,
@@ -1144,6 +1241,7 @@ impl SourceDb {
         let parse = parse.with_source_offset(range_base);
         self.files.push(Arc::new(SourceFile {
             diagnostic_text: None,
+            body_syntax: None,
             path,
             parse,
             edition,
@@ -1195,6 +1293,7 @@ impl SourceDb {
         self.by_path.entry(path.clone()).or_insert(id);
         self.files.push(Arc::new(SourceFile {
             diagnostic_text: None,
+            body_syntax: None,
             path,
             parse,
             edition,
@@ -1215,6 +1314,7 @@ impl SourceDb {
         let id = FileId(self.files.len() as u32);
         self.files.push(Arc::new(SourceFile {
             diagnostic_text: Some(text.into()),
+            body_syntax: None,
             path,
             edition,
             range_base: 0,
@@ -1291,7 +1391,29 @@ impl SourceDb {
         if text.starts_with('\u{feff}') {
             text.remove(0);
         }
-        Ok(self.add_with_edition(path, text, edition))
+        if let Some(file) = self
+            .parse_cache
+            .and_then(|cache| cache.get(path, edition, &text))
+        {
+            let id = FileId(self.files.len() as u32);
+            self.by_path.insert(path.to_owned(), id);
+            self.files.push(file);
+            self.reused_parses += 1;
+            return Ok(id);
+        }
+        let id = self.add_with_edition(path, text, edition);
+        if let Some(cache) = self.parse_cache {
+            let file = &mut self.files[id.0 as usize];
+            if cache.index_bodies {
+                Arc::get_mut(file)
+                    .expect("newly parsed source is owned by this database")
+                    .body_syntax = Some(Arc::default());
+            }
+            // Include the token and node arrays. They can dwarf the source text.
+            const MAX_TREE_BYTES: usize = 32 * 1024 * 1024;
+            cache.insert(file.clone(), MAX_TREE_BYTES);
+        }
+        Ok(id)
     }
 
     /// Resolves data and source includes against their physical containing file.
@@ -1371,4 +1493,33 @@ impl SourceDb {
             .enumerate()
             .map(|(i, f)| (FileId(i as u32), &**f))
     }
+}
+
+#[test]
+fn parse_cache_charges_syntax_tables_and_releases_replaced_trees() {
+    let cache = SourceParseCache::default();
+    let mut db = SourceDb::empty();
+    let first = db.add("one.rs", "fn first() {}");
+    let second = db.add("one.rs", "fn second() { let sum = 1 + 2; }");
+    let other = db.add("other.rs", "fn other() {}");
+    let last = db.add("last.rs", "fn last() {}");
+    let size = db.file(second).parse.tree().heap_size();
+    let budget = size + db.file(other).parse.tree().heap_size();
+    cache.insert(db.shared(other), budget);
+    cache.insert(db.shared(first), budget);
+    cache.insert(db.shared(second), budget);
+    assert_eq!(cache.entries.lock().unwrap().tree_bytes, budget);
+    let cached = |id| {
+        let file = db.file(id);
+        cache.get(&file.path, file.edition, file.text()).is_some()
+    };
+    assert!(!cached(first));
+    assert!(cached(second));
+    assert!(cached(other));
+    cache.insert(db.shared(last), budget);
+    assert!(!cached(second));
+    assert!(cached(last));
+    cache.insert(db.shared(second), size - 1);
+    assert!(!cached(second));
+    assert!(cached(last));
 }

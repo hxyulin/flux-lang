@@ -83,6 +83,19 @@ pub fn signatures_from(
     extend_signatures(items, seed, from, from.impls, Some(&lens))
 }
 
+/// Checks a free function appended to a checked item tree. Only the value
+/// namespace gains a binding, so the trait lookup indexes stay valid.
+pub fn signatures_with_appended_function(
+    items: &ItemTree,
+    prior: &Signatures,
+    from: ItemCounts,
+    lens: &ArrayLens<'_>,
+) -> (Signatures, Vec<Diagnostic>) {
+    let mut sigs = prior.clone();
+    sigs.type_ids = prior.type_ids.fork();
+    extend_signatures_with_indexes(items, sigs, from, from.impls, Some(lens), false)
+}
+
 /// The signatures of [`Core`]'s items, its `impl` blocks unchecked as in
 /// every build, resolved the first time they are asked for.
 pub(super) fn core_signatures() -> &'static (Signatures, Vec<Diagnostic>) {
@@ -116,13 +129,26 @@ pub(super) fn core_signatures() -> &'static (Signatures, Vec<Diagnostic>) {
 /// their traits.
 pub(super) fn extend_signatures(
     items: &ItemTree,
-    mut sigs: Signatures,
+    sigs: Signatures,
     from: ItemCounts,
     checked_impls: u32,
     lens: Option<&ArrayLens<'_>>,
 ) -> (Signatures, Vec<Diagnostic>) {
-    sigs.traits_in_scope = in_scope::TraitsInScope::new(items);
-    sigs.builtins = Builtins::of(items);
+    extend_signatures_with_indexes(items, sigs, from, checked_impls, lens, true)
+}
+
+pub(super) fn extend_signatures_with_indexes(
+    items: &ItemTree,
+    mut sigs: Signatures,
+    from: ItemCounts,
+    checked_impls: u32,
+    lens: Option<&ArrayLens<'_>>,
+    refresh_indexes: bool,
+) -> (Signatures, Vec<Diagnostic>) {
+    if refresh_indexes {
+        sigs.traits_in_scope = in_scope::TraitsInScope::new(items);
+        sigs.builtins = Builtins::of(items);
+    }
     if let Some(lens) = lens {
         // Independent signature checks must reconstruct types with the same
         // constant values and argument types as the initial resolution.
@@ -149,7 +175,9 @@ pub(super) fn extend_signatures(
         let ty = impl_type(items, &sigs, imp, lens, &mut reported);
         sigs.impls.insert(id, ty);
     }
-    sigs.impl_index = impl_index::ImplIndex::new(items, &sigs);
+    if refresh_indexes {
+        sigs.impl_index = impl_index::ImplIndex::new(items, &sigs);
+    }
     struct_fields(items, &mut sigs, from, lens, &mut reported);
     impl_headers(items, &mut sigs, from, lens, &mut reported);
     check_struct_layouts(items, &sigs, from, &mut reported);

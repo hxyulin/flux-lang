@@ -1034,6 +1034,10 @@ fn expand_at_depth(
                 let text = file.text();
                 let offset = (outermost_call.start().saturating_sub(file.range_base) as usize)
                     .min(text.len());
+                if matches!(builtin, Builtin::Line | Builtin::Column) {
+                    site.items.crates[site.krate.0 as usize]
+                        .observe_source_position(site.real_file, offset as u32);
+                }
                 let before = &text[..offset];
                 let line = before.matches('\n').count() as u32 + 1;
                 let line_start = before.rfind('\n').map_or(0, |i| i + 1);

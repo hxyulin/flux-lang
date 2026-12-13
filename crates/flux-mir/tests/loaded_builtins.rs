@@ -48,7 +48,7 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
     write_builtin_suite(&core.items, &SourceDb::new(), &mut encoder).unwrap();
     mir.encode_builtin_suite(&mut encoder, &core.items, &typed.sigs)
         .unwrap();
-    let staged_bytes = encoder.into_bytes();
+    let staged_bytes = Arc::new(encoder.into_bytes());
     let mut decoder = Decoder::new(&bytes);
     let (mut db, items) = read_builtin_suite(&mut decoder).unwrap();
     let mut signatures = Signatures::default();
@@ -118,13 +118,21 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
         let mut decoder = Decoder::new(&staged_bytes);
         read_builtin_suite(&mut decoder).unwrap();
         let mut mir = empty_mir();
-        mir.decode_builtin_suite(&mut decoder, &items, loaded.signatures(), lazy)
-            .unwrap();
+        mir.decode_builtin_suite(
+            &mut decoder,
+            &items,
+            loaded.signatures(),
+            lazy,
+            lazy.then_some(&staged_bytes),
+        )
+        .unwrap();
         decoder.finish().unwrap();
         Arc::new(mir)
     };
     assert_eq!(staged(false).bodies.iter().count(), functions.len());
     let staged = staged(true);
+    assert_eq!(Arc::strong_count(&staged_bytes), 2);
+    drop(staged_bytes);
     let lent = ImportedMir::with_builtin_prefix(&items, empty_mir(), Arc::clone(&staged)).unwrap();
     let root = db.add("main.rs", source);
     let hir = flux_hir::lower_source_on(&mut db, items, root, Symbol::intern("main"), Vec::new());

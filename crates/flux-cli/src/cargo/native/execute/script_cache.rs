@@ -9,7 +9,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod proof;
 
 type Digest = [u8; 32];
 
@@ -45,6 +48,8 @@ struct FileHashes {
     entries: BTreeMap<PathBuf, FileHash>,
     #[serde(skip)]
     changed: bool,
+    #[serde(skip)]
+    observation: Option<proof::Paths>,
 }
 
 impl FileHashes {
@@ -92,8 +97,18 @@ impl<'a> RunCache<'a> {
         }
     }
 
-    pub(super) fn fresh_stdout(&self, command: &Command) -> Option<String> {
-        let mut record: Record = serde_json::from_slice(&fs::read(self.path()).ok()?).ok()?;
+    pub(super) fn fresh_stdout(&self, command: &Command, refresh_hashes: bool) -> Option<Arc<str>> {
+        let path = self.path();
+        let enabled = proof::enabled();
+        if enabled && let Some(stdout) = proof::reuse(&path, self.out, command) {
+            return Some(stdout);
+        }
+        let before = enabled.then(|| Stamp::settled_file(&path)).flatten();
+        let mut record: Record = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        record.file_hashes.observation = before.and_then(|stamp| {
+            let mut paths = proof::Paths::default();
+            paths.record(&path, stamp).then_some(paths)
+        });
         if record.version != 1
             || command_key(command, None, &mut record.file_hashes)? != record.command
             || record.package.is_some_and(|digest| {
@@ -110,14 +125,36 @@ impl<'a> RunCache<'a> {
         {
             return None;
         }
-        let stdout = fs::read_to_string(self.directory.join("stdout")).ok()?;
+        let stdout_path = self.directory.join("stdout");
+        let stdout_before = record
+            .file_hashes
+            .observation
+            .as_ref()
+            .and_then(|_| Stamp::settled_file(&stdout_path));
+        let stdout: Arc<str> = fs::read_to_string(&stdout_path).ok()?.into();
         if blake3::hash(stdout.as_bytes()).as_bytes() != &record.stdout {
             return None;
         }
-        if record.file_hashes.changed
+        if refresh_hashes
+            && record.file_hashes.changed
             && let Ok(bytes) = serde_json::to_vec(&record)
         {
-            let _ = crate::flib::write_cache(&self.path(), &bytes);
+            let _ = crate::flib::write_cache(&path, &bytes);
+        } else if let (Some(before), Some(stdout_before), Some(mut paths)) =
+            (before, stdout_before, record.file_hashes.observation)
+            && Stamp::settled_file(&path) == Some(before)
+            && Stamp::settled_file(&stdout_path) == Some(stdout_before)
+            && paths.record(&stdout_path, stdout_before)
+        {
+            proof::save(
+                path,
+                self.out,
+                command,
+                paths,
+                record.package.is_some(),
+                record.environment,
+                stdout.clone(),
+            );
         }
         Some(stdout)
     }
@@ -246,15 +283,25 @@ fn package_fingerprint(
     )?);
     // Preserve freshness when an inherited input changes, even when the
     // script omitted its rerun-if-env-changed declaration.
+    inherited_fields(command, &mut hash);
+    Some(hash.finalize().into())
+}
+
+fn inherited_environment(command: &Command) -> Digest {
+    let mut hash = blake3::Hasher::new();
+    inherited_fields(command, &mut hash);
+    hash.finalize().into()
+}
+
+fn inherited_fields(command: &Command, hash: &mut blake3::Hasher) {
     let mut inherited: BTreeMap<_, _> = std::env::vars_os().collect();
     for (name, _) in command.get_envs() {
         inherited.remove(name);
     }
     for (name, value) in inherited {
-        field(&mut hash, &name);
-        field(&mut hash, &value);
+        field(hash, &name);
+        field(hash, &value);
     }
-    Some(hash.finalize().into())
 }
 
 fn fingerprint(
@@ -328,11 +375,25 @@ fn fingerprint_tree(
             // Symlinks and special files can observe state outside this tree.
             return None;
         }
-        (Stamp::of(&fs::symlink_metadata(path).ok()?) == before).then_some(())
+        if Stamp::of(&fs::symlink_metadata(path).ok()?) != before {
+            return None;
+        }
+        if let Some(proof) = &mut file_hashes.observation
+            && !proof.record(path, before)
+        {
+            file_hashes.observation = None;
+        }
+        Some(())
     }
 
     let mut hash = blake3::Hasher::new();
-    field(&mut hash, fs::canonicalize(path).ok()?.as_os_str());
+    let resolved = fs::canonicalize(path).ok()?;
+    field(&mut hash, resolved.as_os_str());
+    if let Some(proof) = &mut file_hashes.observation
+        && !proof.resolved(path, &resolved)
+    {
+        file_hashes.observation = None;
+    }
     visit(path, watch, started, &mut hash, file_hashes, package_root)?;
     Some(hash.finalize().into())
 }

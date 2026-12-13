@@ -26,3 +26,7 @@ use flux_codegen::workers as backend_workers;
 mod target;
 
 mod probe;
+
+#[cfg(test)]
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;

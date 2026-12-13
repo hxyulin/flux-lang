@@ -1,6 +1,7 @@
 //! Imports in source order, indexed for lookup during item collection.
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use flux_intern::Symbol;
 use rustc_hash::FxHashMap;
@@ -9,8 +10,12 @@ use super::{ModuleId, Use, UseKind};
 
 /// Append-only imports with read-only access to their source order.
 /// Keeping mutation here prevents the name index from becoming stale.
+/// Tree forks share the index until an import is added.
 #[derive(Debug, Clone, Default)]
-pub struct Uses {
+pub struct Uses(Arc<ImportIndex>);
+
+#[derive(Debug, Clone, Default)]
+struct ImportIndex {
     values: Vec<Use>,
     names: FxHashMap<(ModuleId, Symbol), Vec<usize>>,
     globs: FxHashMap<ModuleId, Vec<usize>>,
@@ -23,32 +28,33 @@ impl Uses {
     }
 
     pub fn push(&mut self, import: Use) {
+        let index = Arc::make_mut(&mut self.0);
+        let position = index.values.len();
         if let UseKind::Named(name) | UseKind::Module(name) = import.kind {
-            self.names
+            index
+                .names
                 .entry((import.module, name))
                 .or_default()
-                .push(self.values.len());
+                .push(position);
         }
         if matches!(import.kind, UseKind::Glob) {
-            self.glob_order.push(self.values.len());
-            self.globs
-                .entry(import.module)
-                .or_default()
-                .push(self.values.len());
+            index.glob_order.push(position);
+            index.globs.entry(import.module).or_default().push(position);
         }
-        self.values.push(import);
+        index.values.push(import);
     }
 
     pub(crate) fn globs(&self, module: ModuleId) -> impl Iterator<Item = (usize, &Use)> {
-        self.globs
+        self.0
+            .globs
             .get(&module)
             .into_iter()
             .flatten()
-            .map(|&index| (index, &self.values[index]))
+            .map(|&index| (index, &self.0.values[index]))
     }
 
     pub(crate) fn all_globs(&self) -> impl Iterator<Item = &Use> {
-        self.glob_order.iter().map(|&index| &self.values[index])
+        self.0.glob_order.iter().map(|&index| &self.0.values[index])
     }
 
     /// The most recent matching binding not already followed by this lookup.
@@ -59,12 +65,13 @@ impl Uses {
         followed: &[usize],
     ) -> Option<(usize, &Use)> {
         let &index = self
+            .0
             .names
             .get(&(module, name))?
             .iter()
             .rev()
             .find(|index| !followed.contains(index))?;
-        Some((index, &self.values[index]))
+        Some((index, &self.0.values[index]))
     }
 }
 
@@ -88,7 +95,7 @@ impl Deref for Uses {
     type Target = [Use];
 
     fn deref(&self) -> &Self::Target {
-        &self.values
+        &self.0.values
     }
 }
 
@@ -126,7 +133,9 @@ mod tests {
             import(a, UseKind::Anonymous { module_only: false }),
             import(a, UseKind::Module(x)),
         ] {
+            let prior = uses.clone();
             uses.push(value);
+            assert_eq!(uses.len(), prior.len() + 1);
             for mask in 0..1usize << uses.len() {
                 let followed: Vec<_> = (0..uses.len()).filter(|i| mask & (1 << i) != 0).collect();
                 for module in [a, b] {

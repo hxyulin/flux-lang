@@ -12,6 +12,9 @@ static PLUS: [u16; N + 1] = [10; N + 1];
 const TABLE: [u32; N] = [5, 6, 7, 8];
 type Row = [u8; M];
 static ROW: Row = [9; M];
+static LARGE_TABLE: [u16; 40_000] = [7; 40_000];
+static TABLE_VIEW: &[u16] = &LARGE_TABLE;
+const LAST_ENTRY: u16 = LARGE_TABLE[39_999];
 
 struct Holder {
     data: [u8; N],
@@ -42,6 +45,9 @@ fn main() {
     println!("work {}", work(M - 1, 5));
     println!("plus {}", PLUS.iter().map(|&x| x as u32).sum::<u32>());
     println!("table {} row {} {}", TABLE[3], ROW[7], ROW.len());
+    let index = std::env::args().len() % LARGE_TABLE.len();
+    let same_address = core::ptr::eq(&LARGE_TABLE[index], &TABLE_VIEW[index]);
+    println!("large table {} {} {same_address}", LAST_ENTRY, TABLE_VIEW[index]);
     println!("hold {:?} mac {:?}", HOLD.data, MAC);
     for line in 0..120 {
         println!("line {line:3}: {:?} {:?}", BUF, &ROW[..line % M]);

@@ -5,6 +5,47 @@ use flux_arena::Idx;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
+fn read_counts(d: &mut Decoder<'_>) -> Result<[usize; 10], Error> {
+    let mut counts = [0; 10];
+    for count in &mut counts {
+        *count = d.length()?;
+    }
+    Ok(counts)
+}
+
+struct Source {
+    path: std::path::PathBuf,
+    text: Arc<str>,
+    edition: flux_syntax::Edition,
+    included: bool,
+    expansion: Option<u32>,
+}
+
+impl Source {
+    fn read(d: &mut Decoder<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            path: Decode::decode(d)?,
+            text: Decode::decode(d)?,
+            edition: Decode::decode(d)?,
+            included: Decode::decode(d)?,
+            expansion: Decode::decode(d)?,
+        })
+    }
+}
+
+/// Reads a physical source from the diagnostic file table without decoding
+/// declarations. The caller must authenticate the enclosing archive first.
+pub fn archived_source(bytes: &[u8], path: &std::path::Path) -> Option<Arc<str>> {
+    let mut d = Decoder::new(bytes);
+    for _ in 0..read_counts(&mut d).ok()?[9] {
+        let source = Source::read(&mut d).ok()?;
+        if source.path == path && !source.included && source.expansion.is_none() {
+            return Some(source.text);
+        }
+    }
+    None
+}
+
 /// Writes one crate's names, items, scopes, macro tokens and diagnostic sources.
 /// The encoder must map this crate at slot zero and its dependency references.
 pub fn write_items(items: &ItemTree, krate: CrateId, e: &mut Encoder) -> Result<(), Error> {
@@ -22,6 +63,45 @@ pub fn write_items_with_indices(
     let result = write_item_records(items, krate, indices, e);
     e.symbols = None;
     result
+}
+
+/// Writes the position-independent item records and returns their omitted
+/// byte ranges in the same order. Only cache keys use this representation.
+pub fn write_items_with_omitted_ranges(
+    items: &ItemTree,
+    krate: CrateId,
+    indices: &CrateIndices,
+    e: &mut Encoder,
+) -> Result<Vec<u8>, Error> {
+    let positions = std::mem::replace(&mut e.positions, super::Positions::Omitted);
+    e.omitted_ranges = Some(Vec::new());
+    let result = write_items_with_indices(items, krate, indices, e);
+    let ranges = e.omitted_ranges.take().unwrap_or_default();
+    e.positions = positions;
+    result.map(|()| ranges)
+}
+
+#[test]
+fn omitted_ranges_record_moves_without_changing_item_identity() {
+    let encode = |source: &str| {
+        let (_, _, hir) = crate::lower_text_bare("example.rs", source);
+        assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+        let krate = hir.items.main_crate();
+        let indices = CrateIndices::collect(&hir.items, krate);
+        let mut position_independent = Encoder::new();
+        position_independent.positions = super::Positions::Omitted;
+        write_items_with_indices(&hir.items, krate, &indices, &mut position_independent).unwrap();
+        let mut combined = Encoder::new();
+        let ranges =
+            write_items_with_omitted_ranges(&hir.items, krate, &indices, &mut combined).unwrap();
+        let bytes = combined.into_bytes();
+        assert_eq!(bytes, position_independent.into_bytes());
+        (bytes, ranges)
+    };
+    let (items, ranges) = encode("fn example() {}");
+    let (moved_items, moved_ranges) = encode("\nfn example() {}");
+    assert_eq!(items, moved_items);
+    assert_ne!(ranges, moved_ranges);
 }
 
 fn write_item_records(
@@ -219,10 +299,7 @@ impl ItemArchiveLayout {
         if !d.ids.is_strict() {
             return Err(Error("item loading requires checked reference mappings"));
         }
-        let mut counts = [0; 10];
-        for count in &mut counts {
-            *count = d.length()?;
-        }
+        let counts = read_counts(d)?;
         let starts = *self;
         let krate = CrateId(u32::try_from(self.crates).map_err(|_| Error("too many crates"))?);
         let next_crate = self.crates.checked_add(1).ok_or(Error("too many crates"))?;
@@ -250,22 +327,9 @@ impl ItemArchiveLayout {
             self.arenas[n] = end;
         }
         self.crates = next_crate;
-        struct Source {
-            path: std::path::PathBuf,
-            text: Arc<str>,
-            edition: flux_syntax::Edition,
-            included: bool,
-            expansion: Option<u32>,
-        }
         let mut sources = Vec::new();
         for _ in 0..counts[9] {
-            sources.push(Source {
-                path: Decode::decode(d)?,
-                text: Decode::decode(d)?,
-                edition: Decode::decode(d)?,
-                included: Decode::decode(d)?,
-                expansion: Decode::decode(d)?,
-            });
+            sources.push(Source::read(d)?);
         }
         // File slots are reserved by appending diagnostic-only records. They cannot
         // become semantic inputs if a later record rejects the artifact.
@@ -537,7 +601,10 @@ impl DecodedItems {
         append!(type_aliases, aliases);
         append!(macros, macros);
         append!(macro_scopes, scopes);
-        items.def_map.scopes.extend(def_scopes);
+        items
+            .def_map
+            .scopes
+            .extend(def_scopes.into_iter().map(Arc::new));
         items.uses.extend(uses);
         items.sized_dispatch.extend(sized);
         for (key, values) in associated {

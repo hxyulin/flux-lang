@@ -13,11 +13,13 @@ use flux_hir::{ProcMacroExpander, ProcMacroResolver};
 
 use crate::flib::executable::Stamp;
 
+use super::local::SessionProtocol;
 use super::{Catalog, CatalogState, Host, Reply, SUPPORTED_COMMIT, Service, TIMEOUT, Task};
 
 const MAGIC: &[u8] = b"FLUXPM01";
 const LOCAL_PROTOCOL: &str = "FPM1";
 const LOCAL_SESSION_PROTOCOL: &str = "FPM-SESSION1";
+const LOCAL_PIPE_PROTOCOL: &str = "FPM-SESSION2";
 const LEGACY_RUSTC_HOST: u8 = 1;
 const RUSTC_HOST_WITH_EDITION: u8 = 2;
 
@@ -107,7 +109,7 @@ fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
 pub(super) enum HostIdentity {
     Local {
         executable: FileIdentity,
-        session: bool,
+        session: Option<SessionProtocol>,
     },
     Rustc {
         server: FileIdentity,
@@ -119,7 +121,7 @@ impl HostIdentity {
     pub(super) fn local(path: &Path) -> Result<Self, String> {
         Ok(Self::Local {
             executable: FileIdentity::capture(path)?,
-            session: true,
+            session: Some(SessionProtocol::Pipe),
         })
     }
     pub(super) fn rustc(server: &Path, dylib: &Path, edition: Edition) -> Result<Self, String> {
@@ -166,10 +168,10 @@ impl HostIdentity {
                 session,
             } => {
                 0u8.encode(e).map_err(|e| e.to_string())?;
-                let protocol = if *session {
-                    LOCAL_SESSION_PROTOCOL
-                } else {
-                    LOCAL_PROTOCOL
+                let protocol = match session {
+                    None => LOCAL_PROTOCOL,
+                    Some(SessionProtocol::Marker) => LOCAL_SESSION_PROTOCOL,
+                    Some(SessionProtocol::Pipe) => LOCAL_PIPE_PROTOCOL,
                 };
                 protocol.encode(e).map_err(|e| e.to_string())?;
                 executable.encode(e)
@@ -214,10 +216,18 @@ impl HostIdentity {
         let kind = u8::decode(&mut d).map_err(|e| e.to_string())?;
         let protocol = String::decode(&mut d).map_err(|e| e.to_string())?;
         let identity = match kind {
-            0 if protocol == LOCAL_PROTOCOL || protocol == LOCAL_SESSION_PROTOCOL => Self::Local {
-                executable: FileIdentity::decode(&mut d)?,
-                session: protocol == LOCAL_SESSION_PROTOCOL,
-            },
+            0 => {
+                let session = match protocol.as_str() {
+                    LOCAL_PROTOCOL => None,
+                    LOCAL_SESSION_PROTOCOL => Some(SessionProtocol::Marker),
+                    LOCAL_PIPE_PROTOCOL => Some(SessionProtocol::Pipe),
+                    _ => return Err("unsupported procedural macro host protocol".into()),
+                };
+                Self::Local {
+                    executable: FileIdentity::decode(&mut d)?,
+                    session,
+                }
+            }
             LEGACY_RUSTC_HOST | RUSTC_HOST_WITH_EDITION if protocol == SUPPORTED_COMMIT => {
                 let server = FileIdentity::decode(&mut d)?;
                 let dylib = FileIdentity::decode(&mut d)?;
@@ -352,12 +362,12 @@ impl ProcMacroResolver for FlibHostResolver {
         let key = key.into_bytes();
         if let HostIdentity::Local { session, .. } = &identity {
             identity.verify()?;
-            let catalog = session.then(|| {
+            let catalog = session.map(|protocol| {
                 self.local_catalogs
                     .lock()
                     .expect("local proc-macro resolver poisoned")
                     .entry(key)
-                    .or_default()
+                    .or_insert_with(|| Arc::new(super::local::Catalog::new(protocol)))
                     .clone()
             });
             return Ok(super::local::restore_host(identity, name, catalog));

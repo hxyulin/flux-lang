@@ -19,7 +19,7 @@ pub(super) fn scan_in_order(
     workers: usize,
     mut merge: impl FnMut(&mut Vec<Instance>, Instance, Uses) -> Result<(), Diagnostic>,
 ) -> Result<ConstValues, Diagnostic> {
-    if workers <= 1 || native_leaf.is_some() {
+    if workers <= 1 {
         let mut next = 0;
         while let Some(&caller) = instances.get(next) {
             next += 1;
@@ -59,11 +59,13 @@ pub(super) fn scan_in_order(
         let mut published = 0;
         let mut merged = 0;
         while merged < instances.len() {
-            queue.publish(&instances[published..]);
+            queue.publish(&instances[published..], native_leaf);
             published = instances.len();
-            for uses in queue.take(scan, workers) {
-                let caller = instances[merged];
-                merge(instances, caller, uses)?;
+            for result in queue.take(scan, workers) {
+                if let ResultSlot::Scanned(uses) = result {
+                    let caller = instances[merged];
+                    merge(instances, caller, uses)?;
+                }
                 merged += 1;
             }
         }
@@ -98,9 +100,15 @@ struct Queue {
 struct State {
     waiting: VecDeque<(usize, Instance)>,
     /// The results of the instances not merged yet.
-    results: VecDeque<Option<Uses>>,
+    results: VecDeque<ResultSlot>,
     merged: usize,
     closed: bool,
+}
+
+enum ResultSlot {
+    Pending,
+    NativeLeaf,
+    Scanned(Uses),
 }
 
 impl State {
@@ -111,7 +119,7 @@ impl State {
 
     fn finish(&mut self, scanned: Vec<(usize, Uses)>) {
         for (index, uses) in scanned {
-            self.results[index - self.merged] = Some(uses);
+            self.results[index - self.merged] = ResultSlot::Scanned(uses);
         }
     }
 }
@@ -121,12 +129,20 @@ impl Queue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn publish(&self, instances: &[Instance]) {
+    fn publish(&self, instances: &[Instance], native_leaf: Option<&dyn Fn(Instance) -> bool>) {
+        // Symbol admission belongs to the collector thread. Resolve it in
+        // queue order, outside the lock, before workers can read the bodies.
+        let leaves =
+            native_leaf.map(|is_leaf| instances.iter().copied().map(is_leaf).collect::<Vec<_>>());
         let mut state = self.lock();
-        for &instance in instances {
+        for (offset, &instance) in instances.iter().enumerate() {
             let index = state.merged + state.results.len();
-            state.results.push_back(None);
-            state.waiting.push_back((index, instance));
+            if leaves.as_ref().is_some_and(|leaves| leaves[offset]) {
+                state.results.push_back(ResultSlot::NativeLeaf);
+            } else {
+                state.results.push_back(ResultSlot::Pending);
+                state.waiting.push_back((index, instance));
+            }
         }
         drop(state);
         self.work.notify_all();
@@ -153,13 +169,17 @@ impl Queue {
 
     /// The results that are next in order, at least one. Scans instances until
     /// there is one.
-    fn take(&self, scan: &mut Scan<'_>, workers: usize) -> Vec<Uses> {
+    fn take(&self, scan: &mut Scan<'_>, workers: usize) -> Vec<ResultSlot> {
         let mut state = self.lock();
         loop {
-            let ready = state.results.iter().take_while(|r| r.is_some()).count();
+            let ready = state
+                .results
+                .iter()
+                .take_while(|result| !matches!(result, ResultSlot::Pending))
+                .count();
             if ready > 0 {
                 state.merged += ready;
-                return state.results.drain(..ready).flatten().collect();
+                return state.results.drain(..ready).collect();
             }
             assert!(!state.closed, "mono worker panicked");
             if state.waiting.is_empty() {
@@ -183,5 +203,97 @@ impl Drop for Close<'_> {
         self.0.lock().closed = true;
         self.0.work.notify_all();
         self.0.results.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_scans_keep_leaf_admission_and_collection_order() {
+        let (_, _, hir) = flux_hir::lower_text_bare(
+            "linked-scan.rs",
+            "fn main() { native(); local(); }
+             fn native() { native_callee(); }
+             fn native_callee() {}
+             fn local() { local_callee(); }
+             fn local_callee() {}",
+        );
+        let typed = crate::check_file(&hir);
+        let mir = crate::build_file(&hir, &typed);
+        assert!(typed.diagnostics.is_empty());
+        assert!(mir.diagnostics.is_empty());
+        let name = |instance: Instance| hir.items.functions[instance.function].name;
+        let collect = |workers| {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let native_leaf = |instance| {
+                let name = name(instance);
+                seen.borrow_mut().push(name);
+                name.as_str() == "native"
+            };
+            let result = collect_linked_executable_with_workers(
+                &hir,
+                &typed.sigs,
+                &mir,
+                &[],
+                &[],
+                Some(&native_leaf),
+                workers,
+            )
+            .unwrap();
+            (result.instances, seen.into_inner())
+        };
+        let serial = collect(1);
+        assert_eq!(collect(4), serial);
+        assert!(serial.0.iter().any(|&i| name(i).as_str() == "local_callee"));
+        assert!(
+            serial
+                .0
+                .iter()
+                .all(|&i| name(i).as_str() != "native_callee")
+        );
+    }
+
+    #[test]
+    fn linked_scans_report_the_first_error_in_collection_order() {
+        let (_, _, hir) = flux_hir::lower_text_bare(
+            "linked-layout-errors.rs",
+            "fn first(_: [u8; 2305843009213693952]) {}
+             fn second(_: [u8; 2305843009213693952]) {}",
+        );
+        let typed = crate::check_file(&hir);
+        let mir = crate::build_file(&hir, &typed);
+        assert!(typed.diagnostics.is_empty());
+        assert!(mir.diagnostics.is_empty());
+        let roots: Vec<_> = hir
+            .items
+            .functions
+            .iter()
+            .map(|(function, _)| Instance {
+                function,
+                args: &[],
+            })
+            .collect();
+        let collect = |workers| {
+            collect_linked_executable_with_workers(
+                &hir,
+                &typed.sigs,
+                &mir,
+                &roots,
+                &[],
+                Some(&|_| false),
+                workers,
+            )
+            .expect_err("collection should reject the layout")
+        };
+        let serial = collect(1);
+        assert_eq!(collect(4), serial);
+        assert!(serial.message.contains("[u8;"), "{}", serial.message);
+        let names = |id| hir.items.const_name(id);
+        let mut scan = Scan::new(&hir, &typed.sigs, &mir, &names);
+        let later = scan.uses(roots[1]).error.expect("oversized later local");
+        assert_ne!(later.range, serial.range);
+        assert_eq!(scan.uses(roots[0]).error, Some(serial));
     }
 }

@@ -2,7 +2,7 @@
 //! never pass through this policy.
 use crate::{FileId, ItemTree, ModuleId};
 use flux_syntax::{
-    NodeId, TextRange,
+    NodeId, SyntaxNode, TextRange,
     ast::{self, AstNode},
 };
 
@@ -137,51 +137,56 @@ impl ItemTree {
             let Some(source) = self.files.get(&file) else {
                 continue;
             };
-            let mut enabled_nodes = rustc_hash::FxHashMap::default();
-            for attr in source
-                .parse
-                .root()
-                .descendants()
-                .filter_map(ast::Attr::cast)
-            {
-                if !may_set_lints(attr, &["allow", "warn", "deny", "expect"]) {
-                    continue;
-                }
-                let attrs = crate::cfg::Attrs::new(std::iter::once(attr));
-                if !attrs.iter().any(|expanded| {
-                    if !matches!(
-                        crate::item_tree::attr_name(expanded),
-                        Some("allow" | "warn" | "deny" | "expect")
-                    ) {
-                        return false;
-                    }
-                    expanded
-                        .meta()
-                        .and_then(|m| m.token_tree())
-                        .is_some_and(|tree| {
-                            tree.syntax().tokens().any(|token| {
-                                let name = token.text().strip_prefix("r#").unwrap_or(token.text());
-                                DENIED_BY_DEFAULT.contains(&name) || name == "warnings"
-                            })
-                        })
-                }) {
-                    continue;
-                }
-                if !enabled(attr.syntax(), &mut enabled_nodes) {
-                    continue;
-                }
-                if let Some(parent) = attr.syntax().parent() {
-                    for lint in DENIED_BY_DEFAULT {
-                        if let Some(error) = self.lint_setting(module, file, parent.id(), lint).1 {
-                            found.push(error);
-                        }
-                    }
-                }
-            }
+            found.extend(self.lint_override_errors(module, file, source.parse.root()));
         }
         crate::Diagnostic::sort(&mut found);
         found.dedup_by(|a, b| a.file == b.file && a.range == b.range && a.message == b.message);
         self.diagnostics.extend(found);
+    }
+    pub(crate) fn lint_override_errors(
+        &self,
+        module: ModuleId,
+        file: FileId,
+        syntax: SyntaxNode<'_>,
+    ) -> Vec<crate::Diagnostic> {
+        let mut found = Vec::new();
+        let mut enabled_nodes = rustc_hash::FxHashMap::default();
+        for attr in syntax.descendants().filter_map(ast::Attr::cast) {
+            if !may_set_lints(attr, &["allow", "warn", "deny", "expect"]) {
+                continue;
+            }
+            let attrs = crate::cfg::Attrs::new(std::iter::once(attr));
+            if !attrs.iter().any(|expanded| {
+                if !matches!(
+                    crate::item_tree::attr_name(expanded),
+                    Some("allow" | "warn" | "deny" | "expect")
+                ) {
+                    return false;
+                }
+                expanded
+                    .meta()
+                    .and_then(|m| m.token_tree())
+                    .is_some_and(|tree| {
+                        tree.syntax().tokens().any(|token| {
+                            let name = token.text().strip_prefix("r#").unwrap_or(token.text());
+                            DENIED_BY_DEFAULT.contains(&name) || name == "warnings"
+                        })
+                    })
+            }) {
+                continue;
+            }
+            if !enabled(attr.syntax(), &mut enabled_nodes) {
+                continue;
+            }
+            if let Some(parent) = attr.syntax().parent() {
+                for lint in DENIED_BY_DEFAULT {
+                    if let Some(error) = self.lint_setting(module, file, parent.id(), lint).1 {
+                        found.push(error);
+                    }
+                }
+            }
+        }
+        found
     }
     fn lint_sites(&self, file: FileId, node: NodeId, sites: &mut Vec<(FileId, NodeId)>) {
         let Some(source) = self.files.get(&file) else {

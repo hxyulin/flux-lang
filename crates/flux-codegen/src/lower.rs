@@ -34,7 +34,10 @@
 mod abi;
 mod deferred_copy;
 mod instances;
+mod library_collection;
+mod library_ir;
 mod reuse;
+pub use library_ir::{LibraryCode, LibraryEdit, closure_source_positions};
 pub use reuse::{COVERED, ProgramReuse, enable as enable_reuse};
 mod popped_payload;
 mod push_slots;
@@ -48,6 +51,7 @@ use abi::{
 use unwind::Call;
 pub(crate) use unwind::PERSONALITY as UNWIND_PERSONALITY;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use flux_arena::{SliceId, SlicePool};
@@ -63,7 +67,7 @@ use flux_mir::{
 };
 use flux_ty::{FnSig, GenericArgs, IntTy, Mutability, Signatures, Ty, TyKind, TypedFile};
 use flux_ty_ir::query_identity;
-use flux_ty_ir::type_identity::DefinitionKeys;
+use flux_ty_ir::type_identity::{DefinitionKeys, DefinitionOrdinalPrefix};
 use keel_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use keel_ir::ConvertOp;
 use keel_ir::{
@@ -101,6 +105,10 @@ pub struct LoweringTimings {
     pub substitute: std::time::Duration,
     /// Checking each substituted body with the MIR validator.
     pub validate: std::time::Duration,
+    /// Validating C ABI signatures and call sites.
+    pub native_abi: std::time::Duration,
+    /// Preparing native declarations, statics, and instance ownership.
+    pub native_inputs: std::time::Duration,
     /// Instances copied from an earlier build in this process, and all of them.
     pub reused: Option<(usize, usize)>,
 }
@@ -181,8 +189,63 @@ pub struct Compilation<'a> {
 /// One lowered object and the concrete definitions it expects other objects to supply.
 pub struct LoweredCrate {
     pub module: Module,
+    pub(crate) rust_entry: Option<String>,
+    pub(crate) edited_symbol: Option<String>,
     pub required_instances: Vec<Instance>,
     pub call_hints: crate::slice_last::CallHints,
+    pub(crate) library: Option<library_ir::LibraryLowering>,
+    native_roots: Option<NativeRootPlan>,
+}
+
+/// Roots and admitted instances from a successful native executable build.
+pub struct NativeRootPlan {
+    revisions: ([u8; 32], [u8; 32]),
+    required: Vec<FunctionId>,
+    roots: reachability::Roots,
+    admitted: FxHashSet<Instance>,
+    collection: Option<NativeCollection>,
+}
+
+struct NativeCollection {
+    collected: std::sync::Arc<flux_mir::mono::Collected>,
+    admitted: FxHashSet<Instance>,
+}
+
+/// An exact dependency and specialization revision plus a checked body edit
+/// that preserves declarations, closure bodies, and all other MIR.
+pub struct NativeRootReuse<'a> {
+    pub revisions: ([u8; 32], [u8; 32]),
+    /// A placement hint from a previous check, independent of code reuse.
+    pub isolate: Option<FunctionId>,
+    pub edit: Option<(&'a NativeRootPlan, FunctionId, &'a Body)>,
+    pub code: Option<LibraryEdit>,
+}
+
+impl LoweredCrate {
+    pub fn has_native_roots(&self) -> bool {
+        self.native_roots.is_some()
+    }
+
+    /// Identity of the checked function and its native calling convention.
+    /// An instance's linkage name alone need not change with its signature.
+    pub fn native_edit_bridge(&self) -> Option<(String, [u8; 32])> {
+        let name = self.edited_symbol.as_ref()?;
+        let f = self.module.functions.iter().find(|f| &f.name == name)?;
+        if f.local || !f.hidden || f.weak_odr || f.attrs.weak {
+            return None;
+        }
+        let (graph, payload) = self.native_roots.as_ref()?.revisions;
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(graph);
+        hash.update(payload);
+        hash.update(format!("{}{}", f.sig, f.attrs));
+        Some((format!("_{name}"), hash.finalize().into()))
+    }
+
+    pub fn take_native_roots(&mut self) -> Option<NativeRootPlan> {
+        self.native_roots.take()
+    }
 }
 
 /// Lowers one object using stable crate identities and a fixed Rust convention.
@@ -269,6 +332,51 @@ pub fn lower_with_optimization(
     )
 }
 
+/// Validated inputs for reusing the native roots of a separately built library.
+pub struct LibraryReachability<'a> {
+    /// Path ordinals for shared, immutable dependency items.
+    pub ordinals: Option<&'a DefinitionOrdinalPrefix>,
+    /// The published interface, including the declarations, signatures, and
+    /// checked constant and closure bodies.
+    pub interface: [u8; 32],
+    /// The exact ordered metadata checksums, including the built-in suite.
+    pub dependencies: &'a [u8],
+    /// The current process IDs behind the artifact's local indices.
+    pub indices: &'a flux_hir::flib::CrateIndices,
+    /// Retain the instances when the full collector inputs also match.
+    pub reuse_collection: bool,
+    /// Keep ownership of lowered code after split object emission.
+    pub retain_code: bool,
+}
+
+/// Lowers a debug library with a cache of its native roots.
+pub fn lower_with_library_roots(
+    hir: &Hir,
+    typed: &TypedFile,
+    mir: &FileMir,
+    compilation: Compilation<'_>,
+    inputs: &LibraryReachability<'_>,
+    edit: Option<LibraryEdit>,
+    timings: Option<&mut LoweringTimings>,
+) -> Result<LoweredCrate, Vec<Diagnostic>> {
+    lower_inner(
+        hir,
+        typed,
+        mir,
+        Some(compilation),
+        timings,
+        LoweringPolicy {
+            library_reachability: Some(inputs),
+            native_ordinals: inputs.ordinals,
+            library_edit: edit,
+            optimization: Some(crate::ObjectOptimization::Tier(
+                crate::OptimizationTier::None,
+            )),
+            ..LoweringPolicy::default()
+        },
+    )
+}
+
 /// Lowers a whole program whose symbols keep their names across source edits.
 ///
 /// `identities` names every crate. It must not depend on crate contents.
@@ -321,13 +429,14 @@ pub fn lower_partitioned_crate(
     typed: &TypedFile,
     mir: &FileMir,
     compilation: Compilation<'_>,
+    timings: Option<&mut LoweringTimings>,
 ) -> Result<LoweredCrate, Vec<Diagnostic>> {
     let mut lowered = lower_inner(
         hir,
         typed,
         mir,
         Some(compilation),
-        None,
+        timings,
         LoweringPolicy {
             identity: SymbolIdentity::Query,
             ..LoweringPolicy::default()
@@ -364,9 +473,14 @@ struct LoweringPolicy<'a> {
     /// Edit-stable crate identities that name a whole program's symbols.
     program: Option<&'a [(flux_hir::CrateId, [u8; 32])]>,
     provided_symbols: Option<NativeDefinitions<'a>>,
+    entry_only: Option<FunctionId>,
+    native_ordinals: Option<&'a DefinitionOrdinalPrefix>,
+    native_root_reuse: Option<NativeRootReuse<'a>>,
     inline_small_builtins: bool,
     optimization: Option<crate::ObjectOptimization>,
     reuse: Option<&'a ProgramReuse<'a>>,
+    library_reachability: Option<&'a LibraryReachability<'a>>,
+    library_edit: Option<LibraryEdit>,
 }
 
 /// Lowers a separately linked executable. The symbol set must come from the
@@ -435,23 +549,103 @@ pub fn lower_native_object(
     optimization: crate::ObjectOptimization,
     timings: Option<&mut LoweringTimings>,
 ) -> Result<LoweredCrate, Vec<Diagnostic>> {
-    lower_inner(
+    lower_native_object_with_ordinals(
         hir,
         typed,
         mir,
-        Some(compilation),
+        compilation,
+        (definitions, None, None),
+        optimization,
         timings,
-        LoweringPolicy {
-            provided_symbols: Some(definitions),
-            optimization: Some(optimization),
-            inline_small_builtins: matches!(
-                optimization,
-                crate::ObjectOptimization::Tier(crate::OptimizationTier::Full)
-            ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort
-                && cfg!(all(target_arch = "aarch64", target_os = "macos")),
-            ..LoweringPolicy::default()
-        },
     )
+}
+
+/// Lowers separately linked code using the ordinals of shared dependency items.
+///
+/// # Errors
+/// Returns the same diagnostics as [`lower_native_object`].
+pub fn lower_native_object_with_ordinals(
+    hir: &Hir,
+    typed: &TypedFile,
+    mir: &FileMir,
+    compilation: Compilation<'_>,
+    (definitions, prefix, native_root_reuse): (
+        NativeDefinitions<'_>,
+        Option<&DefinitionOrdinalPrefix>,
+        Option<NativeRootReuse<'_>>,
+    ),
+    optimization: crate::ObjectOptimization,
+    timings: Option<&mut LoweringTimings>,
+) -> Result<LoweredCrate, Vec<Diagnostic>> {
+    let mut policy = LoweringPolicy {
+        provided_symbols: Some(definitions),
+        native_ordinals: prefix,
+        optimization: Some(optimization),
+        inline_small_builtins: matches!(
+            optimization,
+            crate::ObjectOptimization::Tier(crate::OptimizationTier::Full)
+        ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort
+            && cfg!(all(target_arch = "aarch64", target_os = "macos")),
+        ..LoweringPolicy::default()
+    };
+    if let Some(mut reuse) = native_root_reuse {
+        policy.library_edit = reuse.code.take();
+        policy.native_root_reuse = Some(reuse);
+    }
+    lower_inner(hir, typed, mir, Some(compilation), timings, policy)
+}
+
+/// Rebuilds only the isolated Rust entry unit. The caller must supply all
+/// remaining definitions from a graph with the same non-entry inputs.
+pub fn lower_native_entry(
+    hir: &Hir,
+    typed: &TypedFile,
+    mir: &FileMir,
+    compilation: Compilation<'_>,
+    entry: FunctionId,
+    optimization: crate::ObjectOptimization,
+    prefix: Option<&DefinitionOrdinalPrefix>,
+) -> Option<crate::Module> {
+    if !matches!(compilation.kind, OutputKind::Executable)
+        || !matches!(
+            optimization,
+            crate::ObjectOptimization::CompactDebug
+                | crate::ObjectOptimization::Tier(crate::OptimizationTier::None)
+        )
+    {
+        return None;
+    }
+    let empty = std::collections::HashSet::new();
+    let policy = LoweringPolicy {
+        entry_only: Some(entry),
+        native_ordinals: prefix,
+        provided_symbols: Some(NativeDefinitions {
+            dependencies: &empty,
+            specializations: Some(&empty),
+            specialization_roots: None,
+        }),
+        optimization: Some(optimization),
+        ..LoweringPolicy::default()
+    };
+    let lowered = lower_inner(hir, typed, mir, Some(compilation), None, policy).ok()?;
+    if !lowered.call_hints.last.is_empty() || !lowered.call_hints.unwrap.is_empty() {
+        return None;
+    }
+    // The C entry wrapper stays in its original object. Use the same
+    // partition rules to copy literals and declare out-of-unit symbols.
+    let partition = crate::Partition::with_separate_entry(
+        &lowered,
+        std::num::NonZeroUsize::new(2)?,
+        crate::InlineCopies {
+            instructions: 0,
+            templates: false,
+            depth: 64,
+        },
+        "0",
+    )?;
+    partition
+        .isolates_entry_of(&lowered)
+        .then(|| partition.module(1))
 }
 
 fn lower_inner(
@@ -466,9 +660,14 @@ fn lower_inner(
         identity,
         program,
         provided_symbols,
+        entry_only,
+        native_ordinals,
+        native_root_reuse,
         inline_small_builtins,
         optimization,
         reuse,
+        library_reachability,
+        mut library_edit,
     } = policy;
     // Exceptional bodies cannot silently use abort-mode object emission.
     if mir.panic_strategy == flux_mir::PanicStrategy::Abort
@@ -523,11 +722,42 @@ fn lower_inner(
             compilation.expect("query symbols require object ownership"),
         )
     });
+    let debug_optimization = matches!(
+        optimization,
+        Some(
+            crate::ObjectOptimization::CompactDebug
+                | crate::ObjectOptimization::Tier(crate::OptimizationTier::None)
+        )
+    );
+    // Inserting an argument before a closure shifts its HIR expression
+    // number. That must not rename every downstream generic instance. Only
+    // the executable can name closures owned by its own source functions.
+    let mut closure_ordinals = FxHashMap::default();
+    if provided_symbols.is_some()
+        && compilation.is_some_and(|c| matches!(c.kind, OutputKind::Executable))
+        && debug_optimization
+    {
+        let own = items.main_crate();
+        for (function, (body, _)) in hir.bodies.iter() {
+            if items.modules[items.functions[function].loc.module].krate != own {
+                continue;
+            }
+            let owner = flux_ty::ClosureOwner::Function(function);
+            let mut ordinal = 0;
+            for (expr, node) in body.exprs.iter() {
+                if matches!(node, flux_hir::Expr::Closure { .. }) {
+                    closure_ordinals.insert(flux_ty::ClosureId { owner, expr }, ordinal);
+                    ordinal += 1;
+                }
+            }
+        }
+    }
     let naming = Naming {
+        known_instances: None,
+        closure_ordinals: &closure_ordinals,
         items,
         separate: stable_names,
         program: program.is_some(),
-        identities,
         queries: queries.as_ref(),
         query_all_instances: identity == SymbolIdentity::Query
             && compilation.is_some_and(|c| {
@@ -536,12 +766,24 @@ fn lower_inner(
                     && !c.builtin_object
             }),
     };
-    let symbols = Symbols::new(naming);
+    let mut keys = DefinitionKeys::new(items, identities);
+    if let Some(prefix) = native_ordinals {
+        keys = keys.with_prefix(prefix);
+    }
+    let known_instances;
+    let mut symbols = Symbols::new(naming, keys);
     let admitted = std::cell::RefCell::new(FxHashSet::default());
     let native_leaf = |instance: Instance| {
         let Some(provided) = &provided_symbols else {
             return false;
         };
+        if let Some(entry) = entry_only {
+            if instance.function == entry {
+                return false;
+            }
+            admitted.borrow_mut().insert(instance);
+            return true;
+        }
         let function = &items.functions[instance.function];
         let expand = || {
             inline_small_builtins
@@ -600,6 +842,12 @@ fn lower_inner(
         .map(|_| &native_leaf as &dyn Fn(Instance) -> bool);
     let mut retained_functions = FxHashSet::default();
     let mut retained_statics = FxHashSet::default();
+    let mut native_roots = None;
+    let mut native_collection = None;
+    let mut collection_key = None;
+    let analysis_edit = library_edit
+        .as_ref()
+        .filter(|_| std::env::var_os("FLUX_EXPERIMENT_REUSE_LIBRARY_ANALYSIS").is_some());
     if let Some(c) = compilation {
         if matches!(c.kind, OutputKind::BuiltinSuite) {
             for (id, function) in hir
@@ -631,6 +879,16 @@ fn lower_inner(
                 retained_statics.insert(id);
             }
         } else if !matches!(c.kind, OutputKind::DependencySpecializations) {
+            let mut imports = vec![false; items.crates.len()];
+            for krate in c.imported {
+                if let Some(imported) = imports.get_mut(krate.0 as usize) {
+                    *imported = true;
+                }
+            }
+            let imported = |function: FunctionId| {
+                let owner = items.modules[items.functions[function].loc.module].krate;
+                imports[owner.0 as usize]
+            };
             // The imported provider also sees dead metadata bodies. Their user
             // definitions enter through export/template reachability below, rather
             // than becoming unconditional roots of the executable's source crate.
@@ -638,16 +896,86 @@ fn lower_inner(
                 .required_functions
                 .iter()
                 .copied()
-                .filter(|&id| {
-                    !c.imported
-                        .contains(&hir.items.modules[hir.items.functions[id].loc.module].krate)
-                        && monomorphic(id).is_some()
-                })
+                .filter(|&id| !imported(id) && monomorphic(id).is_some())
                 .collect();
             let own = match c.kind {
-                OutputKind::Library(krate) => reachability::library(hir, &typed.sigs, mir, krate),
+                OutputKind::Library(krate) => {
+                    if let Some(inputs) = library_reachability {
+                        let (roots, reused, key) = reachability::library_reusing(
+                            hir,
+                            &typed.sigs,
+                            mir,
+                            krate,
+                            inputs,
+                            analysis_edit,
+                            timings.is_some(),
+                        );
+                        if inputs.reuse_collection {
+                            collection_key = key.map(|key| (key, inputs.indices));
+                        }
+                        if reused && timings.is_some() {
+                            eprintln!("reused native library roots");
+                        }
+                        roots
+                    } else {
+                        reachability::library(hir, &typed.sigs, mir, krate)
+                    }
+                }
                 OutputKind::Executable => {
-                    reachability::executable(hir, &typed.sigs, mir, &source_required, native_leaf)
+                    let reuse = native_root_reuse
+                        .as_ref()
+                        .filter(|_| provided_symbols.is_some() && !inline_small_builtins);
+                    let checked = reuse.and_then(|reuse| {
+                        let (prior, function, old) = reuse.edit?;
+                        (prior.revisions == reuse.revisions
+                            && prior.required == source_required
+                            && reachability::same_body_effects(old, mir.bodies.get(function)?))
+                        .then_some((prior, function, old))
+                    });
+                    let roots = if let Some((checked, function, old)) = checked {
+                        if timings.is_some() {
+                            eprintln!("reused executable native roots");
+                        }
+                        native_collection = checked.collection.as_ref().filter(|_| {
+                            let encode = |body| {
+                                let mut e = flux_hir::flib::Encoder::new();
+                                e.positions = flux_hir::flib::Positions::Omitted;
+                                flux_mir::mono::encode_collection_inputs(body, &typed.sigs, &mut e)
+                                    .ok()?;
+                                Some(e.into_bytes())
+                            };
+                            mir.bodies
+                                .get(function)
+                                .and_then(encode)
+                                .zip(encode(old))
+                                .is_some_and(|(current, old)| current == old)
+                        });
+                        admitted
+                            .borrow_mut()
+                            .extend(checked.admitted.iter().copied());
+                        checked.roots.clone()
+                    } else {
+                        reachability::executable(
+                            hir,
+                            &typed.sigs,
+                            mir,
+                            &source_required,
+                            native_leaf,
+                        )
+                    };
+                    if let Some(reuse) = reuse
+                        && admitted.borrow().len() + roots.functions.len() + roots.statics.len()
+                            <= 65_536
+                    {
+                        native_roots = Some(NativeRootPlan {
+                            revisions: reuse.revisions,
+                            required: source_required,
+                            roots: roots.clone(),
+                            admitted: admitted.borrow().clone(),
+                            collection: None,
+                        });
+                    }
+                    roots
                 }
                 OutputKind::BuiltinSuite | OutputKind::DependencySpecializations => unreachable!(),
             };
@@ -669,8 +997,7 @@ fn lower_inner(
                 }));
             }
             for &function in c.required_functions {
-                let owner = hir.items.modules[hir.items.functions[function].loc.module].krate;
-                if !c.imported.contains(&owner) || retained_functions.contains(&function) {
+                if !imported(function) || retained_functions.contains(&function) {
                     retained_functions.insert(function);
                 }
             }
@@ -686,23 +1013,20 @@ fn lower_inner(
     let specialization_roots = provided_symbols
         .as_ref()
         .and_then(|definitions| definitions.specialization_roots);
+    let debug_specializations = specialization_roots.is_some()
+        && matches!(
+            compilation.map(|c| c.kind),
+            Some(OutputKind::DependencySpecializations)
+        )
+        && debug_optimization;
     if let Some(compilation) = compilation {
         if let Some(names) = specialization_roots {
-            // Match the instance mangling's final digest component before
-            // computing type keys for every instance of each function.
-            let bases: FxHashSet<_> = names
+            // Use the function's mangled path to skip unrelated instances
+            // before computing their type keys. Exact names still decide
+            // which specializations are emitted.
+            let candidates: BTreeSet<_> = names
                 .iter()
                 .map(|name| name.strip_suffix(".__flux_reify").unwrap_or(name))
-                .collect();
-            let prefixes: FxHashSet<_> = bases
-                .iter()
-                .filter_map(|name| {
-                    let (prefix, suffix) = name.split_at_checked(name.len().checked_sub(68)?)?;
-                    let hash = suffix.strip_prefix("65h")?.strip_suffix('E')?;
-                    hash.bytes()
-                        .all(|byte| byte.is_ascii_hexdigit())
-                        .then_some(prefix)
-                })
                 .collect();
             roots.extend(
                 compilation
@@ -710,16 +1034,19 @@ fn lower_inner(
                     .iter()
                     .copied()
                     .filter(|&instance| {
-                        let base = symbols.function(instance.function).name.as_str();
-                        if !bases.contains(base)
-                            && base
-                                .strip_suffix('E')
-                                .is_some_and(|prefix| !prefixes.contains(prefix))
+                        let function = symbols.function(instance.function);
+                        if !candidates.contains(function.name.as_str())
+                            && function.instance_path().is_some_and(|path| {
+                                candidates
+                                    .range(path..)
+                                    .next()
+                                    .is_none_or(|name| !name.starts_with(path))
+                            })
                         {
                             return false;
                         }
                         let name = instance_symbol(hir, &symbols, instance);
-                        bases.contains(name.as_str())
+                        candidates.contains(name.as_str())
                     }),
             );
         } else {
@@ -736,64 +1063,177 @@ fn lower_inner(
     } else {
         None
     };
+    let mut library_analysis = None;
     let collected = match compilation.map(|c| c.kind) {
-        Some(OutputKind::Library(_) | OutputKind::BuiltinSuite) => {
-            flux_mir::mono::collect_from_roots_and_statics(
-                hir,
-                &typed.sigs,
-                mir,
-                &roots,
-                &static_roots,
-            )
-        }
-        Some(OutputKind::DependencySpecializations) => {
-            if specialization_roots.is_some()
-                && let Some(native_leaf) = native_leaf
+        Some(OutputKind::Library(_)) => {
+            let workers = if roots.len() >= 256
+                && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_MONO").is_some()
             {
-                // A native definition still refers to any specializations used
-                // by its body. Record it as supplied, then visit its checked MIR.
-                let native_without_mir = |instance: Instance| {
-                    native_leaf(instance)
-                        && mir
-                            .function_body(items, &typed.sigs, instance.function)
-                            .ok()
-                            .flatten()
-                            .is_none()
-                };
-                flux_mir::mono::collect_linked_roots(
+                crate::workers::limit().get().min(4)
+            } else {
+                1
+            };
+            let collect = || {
+                flux_mir::mono::collect_library(
                     hir,
                     &typed.sigs,
                     mir,
                     &roots,
-                    Some(&native_without_mir),
+                    &static_roots,
+                    workers,
                 )
+            };
+            if let Some((reachability, indices)) = collection_key {
+                library_collection::get(
+                    hir,
+                    &typed.sigs,
+                    mir,
+                    &library_collection::Inputs {
+                        reachability: reachability.digest,
+                        indices,
+                        roots: &roots,
+                        statics: &static_roots,
+                        edit: analysis_edit,
+                        timings: timings.is_some(),
+                    },
+                    collect,
+                )
+                .map(|result| {
+                    library_analysis = result.key.map(|collection| library_ir::LibraryAnalysis {
+                        reachability,
+                        collection,
+                        direct_requirements: None,
+                    });
+                    if timings.is_some() {
+                        if result.reused {
+                            eprintln!("reused library monomorphization");
+                        } else if !result.collected.const_values.is_empty() {
+                            eprintln!(
+                                "library monomorphization evaluated {} constant instances",
+                                result.collected.const_values.len()
+                            );
+                        }
+                    }
+                    result.collected
+                })
             } else {
-                flux_mir::mono::collect_linked_roots(hir, &typed.sigs, mir, &roots, native_leaf)
+                collect().map(std::sync::Arc::new)
             }
         }
-        Some(OutputKind::Executable) => flux_mir::mono::collect_linked_executable(
+        Some(OutputKind::BuiltinSuite) => flux_mir::mono::collect_from_roots_and_statics(
             hir,
             &typed.sigs,
             mir,
             &roots,
             &static_roots,
-            native_leaf,
-        ),
+        )
+        .map(std::sync::Arc::new),
+        Some(OutputKind::DependencySpecializations) => {
+            let result = if specialization_roots.is_some()
+                && let Some(native_leaf) = native_leaf
+            {
+                // A native definition still refers to any specializations used
+                // by its body. Record it as supplied, then let the collector
+                // decode and visit its checked MIR.
+                let native_without_mir = |instance: Instance| {
+                    native_leaf(instance) && !mir.has_function_body(instance.function)
+                };
+                let workers = if debug_specializations {
+                    crate::workers::limit().get().min(4)
+                } else {
+                    1
+                };
+                flux_mir::mono::collect_linked_roots_with_workers(
+                    hir,
+                    &typed.sigs,
+                    mir,
+                    &roots,
+                    Some(&native_without_mir),
+                    workers,
+                )
+            } else {
+                flux_mir::mono::collect_linked_roots(hir, &typed.sigs, mir, &roots, native_leaf)
+            };
+            result.map(std::sync::Arc::new)
+        }
+        Some(OutputKind::Executable) if native_collection.is_some() => {
+            let cached = native_collection.expect("matching executable instance collection");
+            admitted.borrow_mut().clone_from(&cached.admitted);
+            if timings.is_some() {
+                eprintln!("reused executable monomorphization");
+            }
+            Ok(cached.collected.clone())
+        }
+        Some(OutputKind::Executable) => {
+            let compact_specializations =
+                matches!(optimization, Some(crate::ObjectOptimization::CompactDebug))
+                    && provided_symbols
+                        .as_ref()
+                        .is_some_and(|defs| defs.specializations.is_some());
+            let parallel_debug = matches!(
+                optimization,
+                None | Some(crate::ObjectOptimization::Tier(
+                    crate::OptimizationTier::None
+                ))
+            ) && !inline_small_builtins
+                && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_LINKED_MONO").is_some();
+            let workers = if compact_specializations || parallel_debug {
+                crate::workers::limit().get().min(4)
+            } else {
+                1
+            };
+            if workers > 1 && timings.is_some() {
+                eprintln!("linked monomorphization worker budget: {workers}");
+            }
+            flux_mir::mono::collect_linked_executable_with_workers(
+                hir,
+                &typed.sigs,
+                mir,
+                &roots,
+                &static_roots,
+                native_leaf,
+                workers,
+            )
+            .map(std::sync::Arc::new)
+        }
         None => {
             let workers = crate::workers::limit().get();
-            flux_mir::mono::collect_all(hir, &typed.sigs, mir, workers)
+            flux_mir::mono::collect_all(hir, &typed.sigs, mir, workers).map(std::sync::Arc::new)
         }
     }
     .map_err(|d| vec![d])?;
     if let (Some(timings), Some(start)) = (timings.as_deref_mut(), collection) {
         timings.collect = start.elapsed();
     }
+    let native_inputs_start = timings.as_ref().map(|_| std::time::Instant::now());
     let admitted = admitted.into_inner();
+    if let Some(roots) = &mut native_roots
+        && collected.const_values.is_empty()
+        && collected.instances.len() + collected.reified.len() + admitted.len() <= 65_536
+    {
+        roots.collection = Some(NativeCollection {
+            collected: collected.clone(),
+            admitted: admitted.clone(),
+        });
+    }
     if provided_symbols.is_some() && timings.is_some() {
         eprintln!(
             "native cutoff: {} verified dependency instances",
             admitted.len()
         );
+    }
+    let retain_native = library_reachability.is_some_and(|library| library.retain_code)
+        && provided_symbols.is_none()
+        && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_NATIVE_REUSE").is_some();
+    if retain_native
+        && let Some(ordinals) = library_edit
+            .as_mut()
+            .and_then(|edit| edit.take_ordinals(&collected))
+    {
+        symbols.definitions.borrow_mut().reuse_ordinals(ordinals);
+        if timings.is_some() {
+            eprintln!("reused library definition ordinals");
+        }
     }
     let instances = &collected.instances;
     let strong_symbols: FxHashSet<_> = instances
@@ -811,14 +1251,40 @@ fn lower_inner(
                 .link_name
                 .is_some_and(|name| strong_symbols.contains(&name))
     };
-    let required_instances = compilation.map_or_else(Vec::new, |compilation| {
-        instances
-            .iter()
-            .copied()
-            .filter(|&instance| !owns_instance(&hir.items, instance, compilation))
-            .collect()
-    });
-    let errors = check_c_abi(hir, typed, mir, instances, &admitted);
+    let requirements = || {
+        compilation.map_or_else(Vec::new, |compilation| {
+            instances
+                .iter()
+                .copied()
+                .filter(|&instance| !owns_instance(&hir.items, instance, compilation))
+                .collect()
+        })
+    };
+    let native_abi_start = timings.as_ref().map(|_| std::time::Instant::now());
+    let edited_instances = library_edit
+        .as_ref()
+        .filter(|_| retain_native || native_roots.is_some())
+        .and_then(|edit| edit.changed_function(&collected))
+        .map(|function| {
+            instances
+                .iter()
+                .copied()
+                .filter(|instance| instance.function == function)
+                .collect::<Vec<_>>()
+        });
+    if timings.is_some() && edited_instances.is_some() {
+        eprintln!("rechecked C ABI call sites in the edited function");
+    }
+    let errors = check_c_abi(
+        hir,
+        typed,
+        mir,
+        edited_instances.as_deref().unwrap_or(instances),
+        &admitted,
+    );
+    if let (Some(timings), Some(start)) = (timings.as_deref_mut(), native_abi_start) {
+        timings.native_abi = start.elapsed();
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -975,11 +1441,101 @@ fn lower_inner(
         specialize_string_scans: inline_small_builtins,
         defer_aggregate_copies: full_abort,
         defer_inline_copies,
+        coalesce_builtins: debug_specializations,
         collected: &collected,
         external_signatures: &external_signatures,
         statics: &statics,
         retained_statics: &retained_statics,
     };
+    let imported = |instance| {
+        admitted.contains(&instance)
+            || compilation.is_some_and(|c| !owns_instance(items, instance, c))
+    };
+    let retain_module = library_reachability.is_some_and(|inputs| {
+        inputs.retain_code && collection_key.is_some() && collected.const_values.is_empty()
+    }) || native_roots
+        .as_ref()
+        .is_some_and(|roots| roots.collection.is_some());
+    let mut library = retain_module.then(|| library_ir::LibraryLowering {
+        collection: std::sync::Arc::clone(&collected),
+        edit: None,
+        plan: None,
+        ordinals: None,
+        location_ends: FxHashMap::default(),
+        analysis: library_analysis,
+    });
+    // Native admission already named most generic instances. All lowering
+    // workers can borrow those names and keep only new lookups locally.
+    if provided_symbols.is_some()
+        && library_edit.is_none()
+        && compilation.is_some_and(|c| matches!(c.kind, OutputKind::Executable))
+        && !symbols.instances.borrow().is_empty()
+    {
+        known_instances = symbols.instances.take();
+        symbols.naming.known_instances = Some(&known_instances);
+    }
+    let edited_symbol = native_root_reuse
+        .as_ref()
+        .and_then(|reuse| reuse.isolate)
+        .filter(|&id| native_roots.is_some() && hir.bodies.get(id).is_some())
+        .map(|id| symbols.function(id).name.clone());
+    let replacement_start = timings.as_ref().map(|_| std::time::Instant::now());
+    if let Some(edit) = library_edit
+        && let Some(retained) = &mut library
+        && let Some(replacement) = library_ir::replace(
+            edit,
+            &retained.collection,
+            inputs,
+            &symbols,
+            &names,
+            |instance| {
+                let function = &items.functions[instance.function];
+                instances.contains(&instance)
+                    && !imported(instance)
+                    && !is_overridden(function)
+                    && !function.is_naked
+            },
+            retain_native,
+        )
+    {
+        if let (Some(timings), Some(start), Some(end)) = (
+            timings.as_deref_mut(),
+            native_inputs_start,
+            replacement_start,
+        ) {
+            timings.native_inputs = (end - start).saturating_sub(timings.native_abi);
+        }
+        if timings.is_some() {
+            if native_roots.is_some() {
+                eprintln!("reused the lowered executable after checking the edited function");
+            } else {
+                eprintln!("reused the lowered library after checking the edited function");
+            }
+        }
+        retained.edit = replacement.edit;
+        retained.location_ends = replacement.location_ends;
+        let required_instances = if let Some(direct) = replacement.direct_requirements {
+            let instances = direct.to_vec();
+            if let Some(analysis) = &mut retained.analysis {
+                analysis.direct_requirements = Some(direct);
+            }
+            instances
+        } else {
+            requirements()
+        };
+        if retain_native {
+            retained.retain_ordinals(&symbols);
+        }
+        return Ok(LoweredCrate {
+            module: replacement.module,
+            rust_entry: None,
+            edited_symbol,
+            required_instances,
+            call_hints: crate::CallHints::default(),
+            library,
+            native_roots,
+        });
+    }
     let mut ctx = Ctx::new(inputs, &symbols, &names);
     ctx.pending_statics = if compilation.is_some() {
         static_roots
@@ -995,9 +1551,7 @@ fn lower_inner(
             ctx.declare_instance(instance, &mut declared, &mut module.decls);
             continue;
         }
-        if admitted.contains(&instance)
-            || compilation.is_some_and(|c| !owns_instance(items, instance, c))
-        {
+        if imported(instance) {
             if inline_small_builtins
                 && inline_body_requested(items, instance)
                 && let Some(body) = mir.instance_body(items, instance).map(|(body, _)| body)
@@ -1025,6 +1579,9 @@ fn lower_inner(
             continue;
         }
         owned.push(instance);
+    }
+    if let (Some(timings), Some(start)) = (timings.as_deref_mut(), native_inputs_start) {
+        timings.native_inputs = start.elapsed().saturating_sub(timings.native_abi);
     }
     // Without stable names, a symbol counts the instances named before it.
     let workers = if stable_names {
@@ -1056,8 +1613,15 @@ fn lower_inner(
         reified.sort_unstable();
         reuse::Session::start(reuse, &reified)
     });
-    module.functions =
-        instances::lower(&mut ctx, inputs, naming, &owned, workers, timings, session);
+    module.functions = instances::lower(
+        &mut ctx,
+        inputs,
+        symbols.naming,
+        &owned,
+        workers,
+        timings,
+        session,
+    );
     if !deferred_inline.is_empty() {
         inline_copies = used_inline_copies(&mut ctx, &module.functions, &deferred_inline);
     }
@@ -1089,12 +1653,20 @@ fn lower_inner(
             continue;
         }
         let symbol = &statics[&id];
-        let Some(value) = mir.const_values.items.get(id) else {
+        let item = &items.consts[id];
+        let Some(value) = mir
+            .const_values
+            .get_checked(id, &[], items, &typed.sigs)
+            .map_err(|error| {
+                let mut diagnostic = Diagnostic::new(item.def_range, error.to_string());
+                diagnostic.file = item.loc.file;
+                vec![diagnostic]
+            })?
+        else {
             continue;
         };
         let ty = typed.sigs.consts[id];
         let (bytes, align) = ctx.value_bytes(value, ty);
-        let item = &items.consts[id];
         let exported = item.export_symbol.is_some();
         let section = link_section(item.link_section).unwrap_or_else(|message| {
             ctx.data_errors
@@ -1138,16 +1710,39 @@ fn lower_inner(
     ctx.data
         .sort_by(|a, b| (&a.name, a.init.is_none()).cmp(&(&b.name, b.init.is_none())));
     ctx.data.dedup_by(|a, b| a.name == b.name);
+    let mut required_instances = requirements();
     if defer_imports {
-        // Downstream instantiations still need the full requirements list.
-        // This object's declarations only need symbols requested while lowering
-        // its functions and data, plus names that assembly can refer to directly.
-        for &instance in &required_instances {
+        // The final collector follows calls inside the built-in templates.
+        // Record a concrete built-in as a root only when this library's
+        // functions or data name it. Assembly can also use an explicit link
+        // name. Keep every non-builtin and argument-free requirement.
+        let direct = library_reachability.is_some()
+            && std::env::var_os("FLUX_EXPERIMENT_DIRECT_BUILTIN_ROOTS").is_some();
+        let total = required_instances.len();
+        required_instances.retain(|&instance| {
             let function = &items.functions[instance.function];
             if function.link_name.is_some() || symbols.instances.borrow().contains_key(&instance) {
                 ctx.declare_instance(instance, &mut declared, &mut module.decls);
+                return true;
+            }
+            !direct
+                || instance.function.into_raw() >= items.core.functions
+                || instance.args.is_empty()
+        });
+        if direct && required_instances.len() < total {
+            if start.is_some() {
+                eprintln!(
+                    "library object requirements: {}/{total}",
+                    required_instances.len()
+                );
+            }
+            if let Some(analysis) = library.as_mut().and_then(|l| l.analysis.as_mut()) {
+                analysis.direct_requirements = Some(required_instances.as_slice().into());
             }
         }
+    }
+    if let Some(retained) = &mut library {
+        retained.location_ends = library_ir::take_location_ends(&mut ctx);
     }
     module.data = ctx.data;
     if ctx.uses_abort && !declared_abort {
@@ -1170,6 +1765,7 @@ fn lower_inner(
             && f.owner.is_none()
             && mir.bodies.get(*id).is_some()
     });
+    let mut rust_entry = None;
     if let Some((id, _)) =
         main.filter(|_| compilation.is_none_or(|c| matches!(c.kind, OutputKind::Executable)))
     {
@@ -1236,6 +1832,9 @@ fn lower_inner(
         } else {
             None
         };
+        if debug_optimization && provided_symbols.is_some() {
+            rust_entry = Some(symbols.function(id).name.clone());
+        }
         let entry = entry_point(
             &symbols.function(id).name,
             &main_sig,
@@ -1262,10 +1861,17 @@ fn lower_inner(
     if let Some(error) = mir.deferred_error() {
         return Err(vec![Diagnostic::new(Default::default(), error.to_string())]);
     }
+    if retain_native && let Some(retained) = &mut library {
+        retained.retain_ordinals(&symbols);
+    }
     Ok(LoweredCrate {
         module,
+        rust_entry,
+        edited_symbol,
         required_instances,
         call_hints: ctx.call_hints,
+        library,
+        native_roots,
     })
 }
 
@@ -1293,12 +1899,8 @@ fn sync_function_attrs(module: &mut Module) {
 }
 
 fn content_symbol(domain: &str, bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut name = format!("__flux_{domain}_");
-    for byte in crate::digest::digest(bytes) {
-        write!(&mut name, "{byte:02x}").expect("writing to a string succeeds");
-    }
-    name
+    let hash = crate::digest::symbol_hash(&crate::digest::digest(bytes));
+    format!("__flux_{domain}_{hash}")
 }
 
 fn data_key(items: &[DataItem], align: u32) -> Vec<u8> {
@@ -1432,16 +2034,27 @@ impl QuerySymbols {
 struct FunctionSymbol {
     name: String,
     query_identity: bool,
+    /// The mangled source path before the definition's identity component.
+    instance_prefix: Option<usize>,
+}
+
+impl FunctionSymbol {
+    fn instance_path(&self) -> Option<&str> {
+        self.instance_prefix
+            .map(|end| &self.name[..end])
+            .or_else(|| self.name.strip_suffix('E'))
+    }
 }
 
 /// What decides the symbols of a module.
 #[derive(Clone, Copy)]
 struct Naming<'a> {
+    known_instances: Option<&'a FxHashMap<Instance, String>>,
+    closure_ordinals: &'a FxHashMap<flux_ty::ClosureId, u32>,
     items: &'a flux_hir::ItemTree,
     separate: bool,
     /// No other object names these symbols, so short keys suffice.
     program: bool,
-    identities: &'a [(flux_hir::CrateId, [u8; 32])],
     queries: Option<&'a QuerySymbols>,
     query_all_instances: bool,
 }
@@ -1452,21 +2065,18 @@ struct Symbols<'a> {
     /// The keys of definitions, under the compilation's crate identities.
     definitions: std::cell::RefCell<DefinitionKeys<'a>>,
     query_type_keys: std::cell::RefCell<FxHashMap<Ty, Vec<u8>>>,
-    type_keys: std::cell::RefCell<FxHashMap<Ty, Vec<u8>>>,
+    type_keys: std::cell::RefCell<FxHashMap<Ty, [u8; 32]>>,
     /// The symbol of each instance named so far.
     instances: std::cell::RefCell<FxHashMap<Instance, String>>,
 }
 
 impl<'a> Symbols<'a> {
-    fn new(naming: Naming<'a>) -> Self {
+    fn new(naming: Naming<'a>, definitions: DefinitionKeys<'a>) -> Self {
         Symbols {
             functions: (0..naming.items.functions.len())
                 .map(|_| std::cell::OnceCell::new())
                 .collect(),
-            definitions: std::cell::RefCell::new(DefinitionKeys::new(
-                naming.items,
-                naming.identities,
-            )),
+            definitions: std::cell::RefCell::new(definitions),
             query_type_keys: std::cell::RefCell::default(),
             type_keys: std::cell::RefCell::default(),
             instances: std::cell::RefCell::default(),
@@ -1482,6 +2092,7 @@ impl<'a> Symbols<'a> {
         let items = self.naming.items;
         let f = &items.functions[id];
         let mut query_identity = false;
+        let mut instance_prefix = None;
         let name = if f.is_extern || f.link_name.is_some() {
             f.link_name.unwrap_or(f.name).to_string()
         } else {
@@ -1521,9 +2132,10 @@ impl<'a> Symbols<'a> {
             // An impl may live in a different crate from its target.
             // Separate objects use the definition owner's crate identity;
             // the whole-program path retains its process-local suffix.
-            let identity;
+            let mut name = mangle(&path);
             if self.naming.separate || id.index() >= items.core.functions as usize {
-                identity = if self.naming.separate {
+                let identity = if self.naming.separate {
+                    instance_prefix = Some(name.len() - 1);
                     if let Some(key) = self.naming.queries.and_then(|queries| {
                         queries.definition(items, flux_hir::flib::IdKind::Function, id.into_raw())
                     }) {
@@ -1539,13 +2151,16 @@ impl<'a> Symbols<'a> {
                 } else {
                     format!("__flux_f{}", id.index())
                 };
-                path.push(&identity);
+                name.pop();
+                push_mangled_segment(&mut name, &identity);
+                name.push('E');
             }
-            mangle(&path)
+            name
         };
         FunctionSymbol {
             name,
             query_identity,
+            instance_prefix,
         }
     }
 }
@@ -1859,6 +2474,13 @@ fn owns_static(
 /// Separate objects hash stable identities. Private whole-program instances
 /// use an ordinal from this module's instance table.
 fn instance_symbol(hir: &Hir, symbols: &Symbols<'_>, instance: Instance) -> String {
+    if let Some(name) = symbols
+        .naming
+        .known_instances
+        .and_then(|names| names.get(&instance))
+    {
+        return name.clone();
+    }
     if let Some(symbol) = symbols.instances.borrow().get(&instance) {
         return symbol.clone();
     }
@@ -1902,28 +2524,75 @@ fn instance_symbol_uncached(hir: &Hir, symbols: &Symbols<'_>, instance: Instance
             encode_type(arg, symbols, &mut feed);
         }
     }
-    use std::fmt::Write;
-    let mut hash = String::new();
     let digest = crate::digest::digest(&key);
     let digest = &digest[..if symbols.naming.program { 16 } else { 32 }];
-    for byte in digest {
-        write!(&mut hash, "{byte:02x}").expect("writing to a string succeeds");
-    }
-    format!("{}{}h{hash}E", &base[..base.len() - 1], hash.len() + 1)
+    let hash = crate::digest::symbol_hash(digest);
+    // The instance hash already includes the definition's full identity.
+    let path = function_symbol
+        .instance_path()
+        .unwrap_or_else(|| &base[..base.len() - 1]);
+    format!("{path}{}h{hash}E", hash.len() + 1)
 }
 
 fn encode_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])) {
     let mut keys = symbols.type_keys.borrow_mut();
-    let key = keys.entry(ty).or_insert_with(|| {
-        let key = (symbols.definitions.borrow_mut().stable_key(ty))
-            .expect("code generation uses fully resolved types");
-        if symbols.naming.program {
-            crate::digest::digest(&key).to_vec()
-        } else {
-            key
+    if !keys.contains_key(&ty) {
+        cache_link_types(ty, symbols, &mut keys);
+    }
+    feed(&keys[&ty]);
+}
+
+/// Linker names only. Hash each shared subtree of nested generic arguments
+/// once. Each constructor has a distinct tag followed by its own fields and
+/// the fixed-width child digests in declaration order. Use an explicit stack
+/// since a type can be deep even when its outer signature is small.
+fn cache_link_types(root: Ty, symbols: &Symbols<'_>, keys: &mut FxHashMap<Ty, [u8; 32]>) {
+    let mut pending: Vec<(Ty, Option<Vec<u8>>)> = vec![(root, None)];
+    while let Some((ty, header)) = pending.pop() {
+        if let Some(mut bytes) = header {
+            for child in ty.children() {
+                bytes.extend_from_slice(&keys[&child]);
+            }
+            keys.insert(ty, crate::digest::digest(&bytes));
+            continue;
         }
-    });
-    feed(key);
+        if keys.contains_key(&ty) {
+            continue;
+        }
+        let header = match ty.kind() {
+            TyKind::Adt(adt, _) => {
+                let mut definitions = symbols.definitions.borrow_mut();
+                let id = definitions
+                    .key(flux_hir::flib::IdKind::Struct, adt.strukt.into_raw())
+                    .expect("resolved ADT definition");
+                let name = adt.name.as_str().as_bytes();
+                let mut bytes = vec![1];
+                bytes.extend_from_slice(&crate::digest::digest(id));
+                bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(name);
+                bytes
+            }
+            TyKind::Tuple(_) => vec![2],
+            TyKind::Ref(m, _) => vec![3, m as u8],
+            TyKind::RawPtr(m, _) => vec![4, m as u8],
+            TyKind::Array(..) => vec![5],
+            TyKind::Slice(_) => vec![6],
+            _ => {
+                // The canonical encoding starts with "flux-type-id" and
+                // handles closure ordinals, function signatures, constants
+                // and the stable ordering of trait bounds.
+                let bytes = symbols
+                    .definitions
+                    .borrow_mut()
+                    .instance_key(ty, symbols.naming.closure_ordinals)
+                    .expect("code generation uses fully resolved types");
+                keys.insert(ty, crate::digest::digest(&bytes));
+                continue;
+            }
+        };
+        pending.push((ty, Some(header)));
+        pending.extend(ty.children().map(|child| (child, None)));
+    }
 }
 
 fn encode_query_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])) {
@@ -1955,10 +2624,15 @@ fn encode_query_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])
 fn mangle(path: &[&str]) -> String {
     let mut symbol = "_ZN".to_owned();
     for segment in path {
-        symbol.push_str(&format!("{}{segment}", segment.len()));
+        push_mangled_segment(&mut symbol, segment);
     }
     symbol.push('E');
     symbol
+}
+
+fn push_mangled_segment(symbol: &mut String, segment: &str) {
+    use std::fmt::Write;
+    write!(symbol, "{}{segment}", segment.len()).expect("writing to a string succeeds");
 }
 
 /// The keel type of a scalar: an integer, `bool` or pointer.
@@ -2319,6 +2993,7 @@ struct Inputs<'a> {
     specialize_string_scans: bool,
     defer_aggregate_copies: bool,
     defer_inline_copies: bool,
+    coalesce_builtins: bool,
     collected: &'a flux_mir::mono::Collected,
     external_signatures: &'a FxHashMap<String, Signature>,
     statics: &'a FxHashMap<flux_hir::ConstId, String>,
@@ -2338,6 +3013,7 @@ struct Ctx<'a> {
     mir: &'a FileMir,
     specialize_string_scans: bool,
     defer_aggregate_copies: bool,
+    coalesce_builtins: bool,
     indirect_thunks: FxHashMap<Signature, String>,
     generated_functions: Vec<Function>,
     /// Reuse SSA construction tables across functions without retaining their state.
@@ -2368,6 +3044,8 @@ struct Ctx<'a> {
     /// The data object of each `Location` a `#[track_caller]` function
     /// is passed, by file and offset.
     locations: FxHashMap<(flux_hir::FileId, u32), String>,
+    /// The last location materialized in each file on completed workers.
+    location_ends: FxHashMap<flux_hir::FileId, u32>,
     /// Where each line of a file of a `Location` starts.
     line_starts: FxHashMap<flux_hir::FileId, Box<[u32]>>,
     /// The data object holding each distinct C string, by its bytes.
@@ -2412,6 +3090,7 @@ impl<'a> Ctx<'a> {
             mir,
             specialize_string_scans: inputs.specialize_string_scans,
             defer_aggregate_copies: inputs.defer_aggregate_copies,
+            coalesce_builtins: inputs.coalesce_builtins,
             indirect_thunks: FxHashMap::default(),
             generated_functions: Vec::new(),
             builder_context: FunctionBuilderContext::new(),
@@ -2438,6 +3117,7 @@ impl<'a> Ctx<'a> {
             statics: inputs.statics,
             uses_abort: false,
             locations: FxHashMap::default(),
+            location_ends: FxHashMap::default(),
             line_starts: FxHashMap::default(),
             strings: FxHashMap::default(),
             vtables: FxHashMap::default(),
@@ -2738,8 +3418,17 @@ impl<'a> Ctx<'a> {
             &self.hir.items,
             &self.hir.items.functions[instance.function],
         );
-        function.weak_odr =
-            fallback || self.compilation.is_some() && generic_instance(&self.hir.items, instance);
+        // The executable and its demand-compiled dependency instances can
+        // both reach the same embedded Rust body. Let the executable's copy
+        // prevail, including for a track_caller function's pointer wrapper.
+        let shared_builtin = self.coalesce_builtins
+            && instance.function.into_raw() < self.hir.items.core.functions
+            && self.hir.items.functions[instance.function]
+                .link_name
+                .is_none();
+        function.weak_odr = fallback
+            || shared_builtin
+            || self.compilation.is_some() && generic_instance(&self.hir.items, instance);
         // Separate instances coalesce inside the executable and cannot be
         // interposed by another image. Hidden binding permits direct addresses.
         function.hidden = self.compilation.is_some() && !fallback;
@@ -8106,6 +8795,266 @@ mod partition_identity_tests {
         )
     }
 
+    #[test]
+    fn nested_link_types_share_subtrees_and_keep_distinct_names() {
+        let hir = graph("fn main() {}");
+        let hashes = [(hir.items.main_crate(), [7; 32])];
+        let closure_ordinals = FxHashMap::default();
+        let symbols = Symbols::new(
+            Naming {
+                known_instances: None,
+                closure_ordinals: &closure_ordinals,
+                items: &hir.items,
+                separate: true,
+                program: false,
+                queries: None,
+                query_all_instances: false,
+            },
+            DefinitionKeys::new(&hir.items, &hashes),
+        );
+        let mut keys = FxHashMap::default();
+        let mut shared = Ty::BOOL;
+        for _ in 0..40 {
+            shared = Ty::tuple(&[shared, shared]);
+        }
+        cache_link_types(shared, &symbols, &mut keys);
+        assert_eq!(keys.len(), 41);
+        let types = [
+            Ty::tuple(&[shared, Ty::CHAR]),
+            Ty::tuple(&[Ty::CHAR, shared]),
+            Ty::array(shared, 2),
+            Ty::array(shared, 3),
+            Ty::slice(shared),
+            Ty::new(TyKind::Ref(Mutability::Not, shared)),
+            Ty::new(TyKind::Ref(Mutability::Mut, shared)),
+            Ty::raw_ptr(Mutability::Not, shared),
+            Ty::raw_ptr(Mutability::Mut, shared),
+        ];
+        for ty in types {
+            cache_link_types(ty, &symbols, &mut keys);
+        }
+        assert_eq!(
+            types
+                .map(|ty| keys[&ty])
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .len(),
+            types.len()
+        );
+    }
+
+    #[test]
+    fn local_closure_instances_survive_earlier_argument_edits() {
+        let names = |before: &str| {
+            let hir = graph(&format!(
+                "fn apply<F: Fn(u32) -> u32>(f: F) -> u32 {{ f(3) }}\n\
+                 fn main() {{ {before} let _ = apply(|x| x + 1); let _ = apply(|x| x + 2); }}"
+            ));
+            assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+            let typed = flux_mir::check_file(&hir);
+            assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+            let mir = flux_mir::build_file(&hir, &typed);
+            assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+            let lowered = lower_native_object(
+                &hir,
+                &typed,
+                &mir,
+                Compilation {
+                    kind: OutputKind::Executable,
+                    crate_hashes: &[(hir.items.main_crate(), [7; 32])],
+                    imported: &[],
+                    required_instances: &[],
+                    required_functions: &[],
+                    builtin_object: false,
+                },
+                NativeDefinitions {
+                    dependencies: &Default::default(),
+                    specializations: None,
+                    specialization_roots: None,
+                },
+                crate::ObjectOptimization::Tier(crate::OptimizationTier::None),
+                None,
+            )
+            .unwrap();
+            let units = crate::Partition::with_separate_entry(
+                &lowered,
+                std::num::NonZeroUsize::new(4).unwrap(),
+                crate::InlineCopies {
+                    instructions: 0,
+                    templates: false,
+                    depth: 0,
+                },
+                "0",
+            )
+            .unwrap();
+            assert_eq!(units.len(), 4);
+            let entry = units.module(3);
+            assert_eq!(entry.functions.len(), 1);
+            assert_eq!(
+                entry.functions[0].name,
+                *lowered.rust_entry.as_ref().unwrap()
+            );
+            lowered
+                .module
+                .functions
+                .iter()
+                .filter(|f| f.name.contains("5apply"))
+                .map(|f| f.name.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let original = names("");
+        assert_eq!(original.len(), 2, "{original:?}");
+        assert_eq!(original, names("let _ = (7, 8);"));
+    }
+
+    #[test]
+    fn native_edit_reuses_code_and_discovers_new_callees() {
+        let compile = |expression: &str, edit: Option<NativeRootReuse<'_>>| {
+            let hir = graph(&format!(
+                "fn main() {{ let _ = selected(); }}\n\
+                 fn selected() -> u64 {{ {expression:<16} }}\n\
+                 fn alternate() -> u64 {{ 81 }}\n"
+            ));
+            assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+            let typed = flux_mir::check_file(&hir);
+            assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+            let mir = flux_mir::build_file(&hir, &typed);
+            assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+            let (function, _) = hir
+                .items
+                .functions
+                .iter()
+                .find(|(_, function)| function.name.as_str() == "selected")
+                .unwrap();
+            let hashes = [(hir.items.main_crate(), [7; 32])];
+            let lowered = lower_native_object_with_ordinals(
+                &hir,
+                &typed,
+                &mir,
+                Compilation {
+                    kind: OutputKind::Executable,
+                    crate_hashes: &hashes,
+                    imported: &[],
+                    required_instances: &[],
+                    required_functions: &[],
+                    builtin_object: false,
+                },
+                (
+                    NativeDefinitions {
+                        dependencies: &Default::default(),
+                        specializations: None,
+                        specialization_roots: None,
+                    },
+                    None,
+                    edit,
+                ),
+                crate::ObjectOptimization::Tier(crate::OptimizationTier::None),
+                None,
+            )
+            .unwrap();
+            (function, mir.bodies[function].clone(), lowered)
+        };
+        let revisions = ([1; 32], [2; 32]);
+        let (function, old_body, mut before) = compile(
+            "1",
+            Some(NativeRootReuse {
+                revisions,
+                isolate: None,
+                edit: None,
+                code: None,
+            }),
+        );
+        let count = std::num::NonZeroUsize::new(4).unwrap();
+        let copies = crate::InlineCopies {
+            instructions: 0,
+            templates: false,
+            depth: 0,
+        };
+        let units = crate::Partition::with_separate_entry(&before, count, copies, "0").unwrap();
+        assert_eq!(units.len(), count.get());
+        assert_eq!(
+            units.module(3).functions[0].name,
+            *before.rust_entry.as_ref().unwrap()
+        );
+        let plan = units.into_plan();
+        before.retain_partition(plan);
+        let roots = before.take_native_roots().unwrap();
+        let (_, _, mut edited) = compile(
+            "2",
+            Some(NativeRootReuse {
+                revisions,
+                isolate: None,
+                edit: Some((&roots, function, &old_body)),
+                code: Some(LibraryEdit {
+                    previous: before.take_library_code().unwrap(),
+                    function,
+                    old_body: Box::new(old_body.clone()),
+                }),
+            }),
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &roots.collection.as_ref().unwrap().collected,
+            &edited
+                .native_roots
+                .as_ref()
+                .unwrap()
+                .collection
+                .as_ref()
+                .unwrap()
+                .collected,
+        ));
+        assert_eq!(
+            edited.module.to_string(),
+            compile("2", None).2.module.to_string()
+        );
+        let edit = edited.take_partition_edit().unwrap();
+        let reused = crate::Partition::after_edit(
+            &edited.module,
+            &edited.call_hints,
+            count,
+            copies,
+            "0",
+            edit,
+            Some(2),
+        )
+        .unwrap();
+        let fresh = compile("2", None).2;
+        assert_eq!(
+            reused.keys(),
+            crate::Partition::with_separate_entry(&fresh, count, copies, "0")
+                .unwrap()
+                .keys()
+        );
+        // Even a full cache hit consumes the module on the ownership path.
+        // A later edit must not start from its empty replacement.
+        let plan = reused.into_plan();
+        assert!(edited.can_retain_library_code());
+        let module = edited.take_module_for_units();
+        let _units = plan.move_modules(module, std::iter::empty());
+        assert!(edited.take_library_code().is_none());
+
+        let (_, _, changed) = compile(
+            "alternate()",
+            Some(NativeRootReuse {
+                revisions,
+                isolate: None,
+                edit: Some((&roots, function, &old_body)),
+                code: None,
+            }),
+        );
+        assert!(
+            changed
+                .module
+                .functions
+                .iter()
+                .any(|function| function.name.contains("alternate"))
+        );
+        assert_eq!(
+            changed.module.to_string(),
+            compile("alternate()", None).2.module.to_string()
+        );
+    }
+
     fn lower(source: &str, revision: u8, identity: SymbolIdentity) -> Module {
         lower_with_builtin_object(source, revision, identity, false)
     }
@@ -8157,7 +9106,7 @@ mod partition_identity_tests {
                     .module
             }
             SymbolIdentity::Query => {
-                lower_partitioned_crate(&hir, &typed, &mir, compilation)
+                lower_partitioned_crate(&hir, &typed, &mir, compilation, None)
                     .unwrap()
                     .module
             }
@@ -8323,7 +9272,7 @@ mod partition_identity_tests {
         let ordinary = lower_crate_with_requirements(&hir, &typed, &mir, compilation)
             .unwrap()
             .module;
-        let partitioned = lower_partitioned_crate(&hir, &typed, &mir, compilation)
+        let partitioned = lower_partitioned_crate(&hir, &typed, &mir, compilation, None)
             .unwrap()
             .module;
         let names = |module: &Module| {

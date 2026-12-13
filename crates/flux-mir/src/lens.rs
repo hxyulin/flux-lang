@@ -4,6 +4,9 @@
 //! function that infers the constants and the `const fn`s they call,
 //! builds their MIR and evaluates them, as rustc's queries do.
 
+use std::sync::Arc;
+
+use crate::FunctionBodies;
 use crate::imported::{ImportedMir, SharedMir};
 use flux_arena::ArenaMap;
 use flux_hir::{ConstId, Diagnostic, FunctionId, Hir};
@@ -122,7 +125,7 @@ fn eval_lens_from(
                 consts.insert(id, body);
             }
         }
-        let mut bodies = ArenaMap::new();
+        let mut bodies = FunctionBodies::default();
         for (id, result) in typed.bodies.iter() {
             if result.diagnostics.is_empty() && result.missing_lens.is_empty() {
                 let body = match shared(ClosureOwner::Function(id)) {
@@ -301,7 +304,9 @@ fn infer_consts(
                 .konst(id)
                 .clone(),
             BodyOrigin::Imported => continue,
-            BodyOrigin::Source => flux_ty::infer_const(items, &sigs, id, body, source_map),
+            BodyOrigin::Source => {
+                Arc::new(flux_ty::infer_const(items, &sigs, id, body, source_map))
+            }
         };
         reached(&result, &mut queue);
         consts.insert(id, result);
@@ -323,7 +328,7 @@ fn infer_consts(
                 let Some((body, source_map)) = hir.body(id) else {
                     continue;
                 };
-                flux_ty::infer_body(items, &sigs, id, body, source_map)
+                Arc::new(flux_ty::infer_body(items, &sigs, id, body, source_map))
             }
         };
         reached(&result, &mut queue);

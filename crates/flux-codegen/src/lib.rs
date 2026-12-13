@@ -32,17 +32,20 @@ pub mod workers;
 
 use std::path::{Path, PathBuf};
 
+pub use flux_ty_ir::type_identity::DefinitionOrdinalPrefix;
 pub use keel_ir::{Module, Target};
 pub use keel_opt::OptimizationTier;
 pub use lower::{
-    COVERED, Compilation, LoweredCrate, LoweringTimings, NativeDefinitions, OutputKind,
-    ProgramReuse, enable_reuse, lower_crate, lower_crate_with_requirements,
-    lower_linked_executable, lower_module, lower_native_object, lower_partitioned_crate,
-    lower_program, lower_with_native_definitions, lower_with_optimization,
+    COVERED, Compilation, LibraryCode, LibraryEdit, LibraryReachability, LoweredCrate,
+    LoweringTimings, NativeDefinitions, NativeRootPlan, NativeRootReuse, OutputKind, ProgramReuse,
+    closure_source_positions, enable_reuse, lower_crate, lower_crate_with_requirements,
+    lower_linked_executable, lower_module, lower_native_entry, lower_native_object,
+    lower_native_object_with_ordinals, lower_partitioned_crate, lower_program,
+    lower_with_library_roots, lower_with_native_definitions, lower_with_optimization,
     lower_with_requirements_and_timings, lower_with_timings,
 };
 pub use native::{NativeLink, NativeLinkInputs};
-pub use partition::{InlineCopies, Partition};
+pub use partition::{InlineCopies, OwnedPartition, Partition, PartitionEdit, PartitionPlan};
 pub use slice_last::CallHints;
 pub use units::split_fast_module;
 
@@ -88,6 +91,8 @@ pub fn compile_object_with_panic_strategy(
 pub enum ObjectOptimization {
     /// The existing tier-based selection policy.
     Tier(OptimizationTier),
+    /// Size-focused optimization for objects built with the debug profile.
+    CompactDebug,
     /// Short IR optimization with full native instruction selection.
     FastBuild,
     /// Optimize the startup and execution of a native build-script executable.
@@ -130,6 +135,7 @@ pub fn compile_lowered_object(
     options: ObjectOptions,
     timings: Option<&mut ObjectTimings>,
 ) -> Result<Vec<u8>, Error> {
+    lowered.library = None;
     compile_options(
         &mut lowered.module,
         target,
@@ -161,6 +167,10 @@ fn compile_options(
 ) -> Result<Vec<u8>, Error> {
     let (tier, selection) = match options.optimization {
         ObjectOptimization::Tier(tier) => (tier, None),
+        ObjectOptimization::CompactDebug => (
+            OptimizationTier::Size,
+            Some(keel_codegen::SelectionTier::Full),
+        ),
         ObjectOptimization::FastBuild => (
             OptimizationTier::Fast,
             Some(keel_codegen::SelectionTier::Full),
@@ -594,6 +604,37 @@ pub fn macos_link_inputs(native: &NativeLink, sdk: &Path) -> Result<NativeLinkIn
     Ok(native::darwin_at(native, sdk.to_owned())?.inputs())
 }
 
+/// A macOS SDK and libraries resolved for one executable link.
+pub struct ResolvedMacosLink(native::DarwinLibraries);
+
+impl ResolvedMacosLink {
+    /// Loads the native libraries and SDK files used by the link.
+    pub fn resolve(native: &NativeLink) -> Result<Self, Error> {
+        native::darwin(native).map(Self)
+    }
+
+    /// Loads the link inputs for an already validated SDK selection.
+    pub fn resolve_in_sdk(native: &NativeLink, sdk: PathBuf) -> Result<Self, Error> {
+        native::darwin_at(native, sdk).map(Self)
+    }
+
+    /// Describes the loaded inputs, including the resolved exports and archives.
+    pub fn inputs(&self) -> NativeLinkInputs {
+        self.0.inputs()
+    }
+
+    /// Links against these same inputs and atomically installs the executable.
+    pub fn write(self, objects: &[ObjectInput<'_>], output: &Path) -> Result<Vec<String>, Error> {
+        if std::env::var_os("FLUX_EXPERIMENT_STREAM_NATIVE_LINK").is_some() {
+            return self.0.link_signed(objects, output);
+        }
+        let executable = self.0.link(objects)?;
+        keel_link::write_signed(&executable, output)
+            .map_err(|message| Error::message(Stage::Write, message))?;
+        Ok(executable.warnings)
+    }
+}
+
 /// One native object supplied to the executable link.
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectInput<'a> {
@@ -665,12 +706,9 @@ pub fn link_objects_with_inputs(
 ) -> Result<(Vec<String>, NativeLinkInputs), Error> {
     match target {
         Target::Aarch64AppleDarwin => {
-            let resolved = native::darwin(native)?;
+            let resolved = ResolvedMacosLink::resolve(native)?;
             let consumed = resolved.inputs();
-            let executable = resolved.link(objects)?;
-            keel_link::write_signed(&executable, output)
-                .map_err(|message| Error::message(Stage::Write, message))?;
-            Ok((executable.warnings, consumed))
+            Ok((resolved.write(objects, output)?, consumed))
         }
         Target::X86_64LinuxGnu => linux::link(objects, output, native),
         Target::Aarch64LinuxGnu => Err(Error::message(

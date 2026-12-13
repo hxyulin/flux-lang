@@ -1,4 +1,4 @@
-//! Executes the unchanged Values iterator excerpt, not the complete arena crate.
+//! Compares the Values iterator excerpt with rustc.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 mod support;
@@ -20,12 +20,19 @@ fn actual_arena_values_matches_rustc() {
 fn main() {
     let a = [2, 3, 5, 7];
     let b = [11, 13, 17, 19];
-    for left in 0..=4 {
-        for right in 0..=4 {
-            let mut v = Values { frozen: a[..left].iter(), data: b[..right].iter() };
-            println!("{} {} {:?} {:?} {:?} {:?} {:?} {}", left, right,
-                v.size_hint(), v.next_back(), v.next(), v.nth(1), v.next_back(), v.len());
-            for x in v { println!("remaining {}", x); }
+    let c = [23, 29, 31, 37];
+    for prefix in 0..=4 {
+        for tail in 0..=4 {
+            for local in 0..=4 {
+                let mut v = Values {
+                    frozen: a[..prefix].iter(),
+                    tail: b[..tail].iter(),
+                    data: c[..local].iter(),
+                };
+                println!("{} {} {} {:?} {:?} {:?} {:?} {:?} {}", prefix, tail, local,
+                    v.size_hint(), v.next_back(), v.next(), v.nth(1), v.next_back(), v.len());
+                for x in v { println!("remaining {}", x); }
+            }
         }
     }
 }

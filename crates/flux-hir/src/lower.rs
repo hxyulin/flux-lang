@@ -105,6 +105,7 @@ pub fn lower_const<'a>(tree: &'a SyntaxTree, items: &'a ItemTree, konst: ConstId
         ctx.macro_scope = data.macro_scope;
         ctx.place = Some(Place {
             tree,
+            retained: true,
             file: data.loc.file,
             function: None,
             item_start: data.item_range.start(),
@@ -120,6 +121,7 @@ pub fn lower_const<'a>(tree: &'a SyntaxTree, items: &'a ItemTree, konst: ConstId
     ctx.macro_scope = data.macro_scope;
     ctx.place = Some(Place {
         tree,
+        retained: true,
         file: data.loc.file,
         function: None,
         item_start: data.item_range.start(),
@@ -154,16 +156,40 @@ pub fn lower_body<'a>(
     if let Some((strukt, derive)) = data.derived {
         return derive::derived_body(items, function, strukt, derive);
     }
-    let _file = crate::item_tree::TypesFile::enter(data.loc.file);
     if let Some((strukt, variant)) = data.ctor {
+        let _file = crate::item_tree::TypesFile::enter(data.loc.file);
         return ctor_body(items, function, strukt, variant);
     }
     let node = tree.node(data.node);
     let f = ast::Fn::cast(node).expect("functions point at FN nodes");
+    lower_function(f, items, function, true)
+}
+
+/// Lowers a function parsed separately at its original source coordinates.
+/// Its declaration and name-resolution scope must already be in `items`.
+/// Its body must have no expansions or items collected by syntax node ID.
+pub fn lower_function_body<'a>(
+    f: ast::Fn<'a>,
+    items: &'a ItemTree,
+    function: FunctionId,
+) -> LoweredBody {
+    lower_function(f, items, function, false)
+}
+
+fn lower_function<'a>(
+    f: ast::Fn<'a>,
+    items: &'a ItemTree,
+    function: FunctionId,
+    retained: bool,
+) -> LoweredBody {
+    let data = &items.functions[function];
+    let _file = crate::item_tree::TypesFile::enter(data.loc.file);
+    let tree = f.syntax().tree();
     let mut ctx = Ctx::new(items, data.loc.module, data.owner, Some(&data.generics));
     ctx.macro_scope = data.macro_scope;
     ctx.place = Some(Place {
         tree,
+        retained,
         file: data.loc.file,
         function: Some(function),
         item_start: data.item_range.start(),
@@ -368,6 +394,8 @@ pub(crate) fn visible_bindings<'t>(node: SyntaxNode<'t>, at: u32, out: &mut Vec<
 #[derive(Clone, Copy)]
 struct Place<'a> {
     tree: &'a SyntaxTree,
+    /// Whether this tree's node IDs are those collected by the item tree.
+    retained: bool,
     file: crate::FileId,
     /// The function whose body it is, if it is one's.
     function: Option<FunctionId>,
@@ -724,7 +752,7 @@ impl<'a> Ctx<'a> {
             .filter(|file| std::ptr::eq(node.tree(), self.items.files[file].parse.tree()))
             .or_else(|| {
                 self.place
-                    .filter(|p| std::ptr::eq(node.tree(), p.tree))
+                    .filter(|p| p.retained && std::ptr::eq(node.tree(), p.tree))
                     .map(|p| p.file)
             })
     }

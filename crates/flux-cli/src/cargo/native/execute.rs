@@ -1,6 +1,8 @@
 //! Flux build-script compilation and native host preparation.
+mod check_hosts;
 mod script_cache;
 mod toolchain_cache;
+pub(super) use check_hosts::prefetch as prefetch_hosts;
 
 use super::{Domain, Options, Plan, PlannedPackage, Result, Target};
 use crate::build::{CompileRequest, SourceInput};
@@ -9,11 +11,12 @@ use crate::flib::semantic::FreshArtifacts;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, OnceLock};
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 struct ScriptOutput {
     cfgs: Vec<String>,
     check_cfgs: Vec<String>,
@@ -30,39 +33,60 @@ struct ScriptOutput {
 struct Output {
     artifact: Option<PathBuf>,
     script: Option<ScriptOutput>,
+    /// A probe can still be discarded after parsing a cached script.
+    #[serde(skip)]
+    pending_warnings: String,
     #[serde(skip)]
     macros: Option<Vec<flux_hir::ProcMacro>>,
     #[serde(skip)]
     rustc_command: Option<Arc<Command>>,
 }
 #[derive(Serialize)]
-struct Prepared {
+struct Prepared<'a> {
     version: u32,
     kind: &'static str,
     rustc: String,
     macro_host_compiler: &'static str,
-    plan: Plan,
+    plan: &'a Plan,
     outputs: Vec<Output>,
+}
+
+/// Starts SDK discovery while the planner validates the last plan's inputs.
+pub(super) fn prefetch_host_sdk<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    plan: &Plan,
+    options: &Options,
+) -> Option<std::thread::ScopedJoinHandle<'scope, Option<PathBuf>>> {
+    (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && options.jobs != Some(1)
+        && matches!(
+            options.macro_host_compiler,
+            crate::package::MacroHostCompiler::Flux
+        )
+        && check_hosts::enabled(options.check_mode)
+        && (!options.check_mode
+            || std::env::var_os("FLUX_EXPERIMENT_PREFETCH_CHECK_SDK").is_some()
+            || std::env::var_os("FLUX_EXPERIMENT_CACHED_HOST_SDK").is_some())
+        && std::env::var_os("SDKROOT").is_none_or(|root| root.is_empty())
+        && plan.units.iter().any(|unit| {
+            unit.domain == Domain::Host
+                && matches!(unit.target.kind.as_str(), "build-script" | "proc-macro")
+        }))
+    .then(|| scope.spawn(crate::host_cache::discover_sdk_for_probe))
 }
 
 /// Prepares host tools, then builds the plan's binary when `build` is given.
 /// `start`, set when timings are requested, is when planning began.
-pub(super) fn run(
-    plan: Plan,
-    options: &Options,
-    build: Option<crate::BuildOptions>,
-    start: Option<std::time::Instant>,
-) -> Result<ExitCode> {
-    std::thread::scope(|scope| run_scoped(scope, plan, options, build, start))
-}
-
-fn run_scoped<'scope>(
+pub(super) fn run<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
-    plan: Plan,
+    plan: Arc<Plan>,
     options: &Options,
     build: Option<crate::BuildOptions>,
     start: Option<std::time::Instant>,
+    sdk: Option<std::thread::ScopedJoinHandle<'scope, Option<PathBuf>>>,
+    hosts: Option<std::thread::ScopedJoinHandle<'scope, Option<check_hosts::Prefetched>>>,
 ) -> Result<ExitCode> {
+    let requested_build = build;
     let native_macros = matches!(
         options.macro_host_compiler,
         crate::package::MacroHostCompiler::Flux
@@ -113,18 +137,18 @@ fn run_scoped<'scope>(
     // with `--release`, `dev` otherwise. An explicit setting overrides it.
     let command_options = options;
     let optimize = build.is_some_and(|b| b.optimized());
-    let manifest = plan.workspace_root.join("Cargo.toml");
+    let profile = crate::cargo::Profile::select(plan.profiles.as_ref(), optimize);
     let host_profile = (!rustc_units.is_empty())
-        .then(|| RustcHostProfile::read(&manifest, optimize))
+        .then(|| RustcHostProfile::read(&profile))
         .transpose()?;
     let debug_assertions = match build.and_then(|b| b.debug_assertions) {
         Some(enabled) => enabled,
-        None => crate::cargo::profile_debug_assertions(&manifest, optimize)?,
+        None => profile.debug_assertions()?,
     };
     let panic_strategy = if options.test_mode {
         flux_syntax::PanicStrategy::Unwind
     } else {
-        crate::cargo::profile_panic_strategy(&manifest, optimize)?
+        profile.panic_strategy()?
     };
     let shared_build_scripts = shared_build_scripts(&plan);
     if build.is_some() {
@@ -135,7 +159,7 @@ fn run_scoped<'scope>(
         crate::builtins::select_for_strategy(flux_syntax::PanicStrategy::Abort)?;
     }
     let _strategy = crate::builtins::strategy_scope(panic_strategy)?;
-    let codegen_units = crate::cargo::profile_codegen_units(&manifest, optimize)?;
+    let codegen_units = profile.codegen_units()?;
     let build = build.map(|b| crate::BuildOptions {
         panic_strategy,
         debug_assertions: Some(debug_assertions),
@@ -149,11 +173,31 @@ fn run_scoped<'scope>(
         .join("\n");
     // Stable paths: outputs depend only on their inputs, and fresh rustc
     // artifacts from an earlier preparation are reused.
+    let directory_started = start.map(|_| std::time::Instant::now());
     let root = plan.workspace_root.join("target/flux/native-host");
     std::fs::create_dir_all(root.join("deps")).map_err(|e| e.to_string())?;
     let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let _lock = lock_directory(&root)?;
-    remove_stale_stages(&plan.workspace_root.join("target/flux"));
+    let (lock, mut prefetched_hosts) = hosts
+        .and_then(|worker| worker.join().expect("host validation worker panicked"))
+        .filter(|probe| Arc::ptr_eq(&probe.plan, &plan) && probe.root == root && probe.jobs == jobs)
+        .map_or((None, None), |probe| {
+            (Some(probe.lock), Some(probe.outputs))
+        });
+    let _lock = match lock {
+        Some(lock) => lock,
+        None => lock_directory(&root)?,
+    };
+    if clean_stages(&plan.workspace_root.join("target/flux")) {
+        // Build scripts may observe a staging directory removed here.
+        prefetched_hosts = None;
+    }
+    if let Some(started) = directory_started {
+        eprintln!(
+            "{:<38}  {:>10.2?}",
+            "lock and stage cleanup",
+            started.elapsed()
+        );
+    }
     let selected: Vec<bool> = (plan.units.iter().enumerate())
         .map(|(index, unit)| {
             unit.domain == Domain::Host
@@ -209,7 +253,13 @@ fn run_scoped<'scope>(
     let mut early_considered = BTreeSet::new();
     let early_artifacts = early_parent.as_deref().map(FreshArtifacts::for_outputs);
     let host_artifacts = FreshArtifacts::for_outputs(&root);
-    let host_sdk = OnceLock::new();
+    let host_link_inputs =
+        crate::host_cache::LinkInputs::new(serial_macro_hosts && early_root.is_none());
+    let mut parallel_fresh_hosts = serial_macro_hosts
+        && options.check_mode
+        && jobs > 1
+        && crate::daemon::serving()
+        && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_HOST_CHECK").is_some();
     let (finished, completions) = std::sync::mpsc::channel::<(usize, Result<Option<Output>>)>();
     let host = HostSettings {
         version: &version,
@@ -224,11 +274,116 @@ fn run_scoped<'scope>(
         timings: start.is_some(),
         shared_dependencies: false,
         artifacts: &host_artifacts,
-        sdk: &host_sdk,
+        link_inputs: &host_link_inputs,
     };
-    let plan_ref = &plan;
+    let batch_hosts = native_macros
+        && jobs > 1
+        && shared_build_scripts.is_empty()
+        && check_hosts::enabled(options.check_mode)
+        && selected.iter().any(|&selected| selected)
+        && selected.iter().enumerate().all(|(index, selected)| {
+            !*selected
+                || waits[index]
+                    .iter()
+                    .all(|&id| plan.units[id].target.kind != "proc-macro")
+        });
+    let plan_ref = plan.as_ref();
     let output_root = root.as_path();
     let macro_server = OnceLock::new();
+    let host_started = start.map(|_| std::time::Instant::now());
+    let graph_jobs = jobs / 2;
+    let mut early_graph = (batch_hosts
+        && options.check_mode
+        && !options.test_mode
+        && options.run_args.is_none()
+        && plan.root_units.len() == 1
+        && std::env::var_os("FLUX_EXPERIMENT_OVERLAP_CHECK_HOSTS").is_some())
+    .then(|| super::build::check_graph::prefetch(scope, graph_jobs))
+    .flatten();
+    let host_probe_jobs = if early_graph.is_some() {
+        jobs - graph_jobs
+    } else {
+        jobs
+    };
+    let hosts_were_prefetched = prefetched_hosts.is_some();
+    if hosts_were_prefetched && start.is_some() {
+        eprintln!("validated host inputs during plan validation");
+    }
+    let checked_hosts = prefetched_hosts.or_else(|| {
+        batch_hosts
+            .then(|| {
+                // Only the read-only batch can use an early SDK observation.
+                // If a job needs to run, the scheduler resolves its own inputs.
+                let mut probing = crate::host_cache::LinkInputs::new(serial_macro_hosts);
+                let link_inputs = match sdk
+                    .and_then(|worker| worker.join().expect("SDK discovery worker panicked"))
+                {
+                    Some(sdk) => {
+                        probing.set_sdk(sdk);
+                        &probing
+                    }
+                    None => host.link_inputs,
+                };
+                let probe = HostSettings {
+                    link_inputs,
+                    ..host
+                };
+                check_hosts::reuse(&plan, &selected, &root, &probe, host_probe_jobs)
+            })
+            .flatten()
+    });
+    let reused_hosts = if let Some(checked) = checked_hosts {
+        outputs = checked;
+        started.fill(true);
+        done.fill(true);
+        if start.is_some() {
+            let action = if options.check_mode { "check" } else { "build" };
+            eprintln!("reused native {action} host inputs");
+            if early_graph.is_some() && !hosts_were_prefetched {
+                eprintln!("started check graph validation during host validation");
+            }
+        }
+        let mut status = String::new();
+        for (index, &selected) in selected.iter().enumerate() {
+            if selected {
+                status.push_str(&outputs[index].pending_warnings);
+                writeln!(
+                    status,
+                    "fresh {} host {}",
+                    plan.units[index].target.kind, plan.packages[plan.units[index].package].name,
+                )
+                .expect("writing to a string");
+            }
+        }
+        eprint!("{status}");
+        true
+    } else {
+        false
+    };
+    if !reused_hosts && let Some(graph) = early_graph.take() {
+        // A host job can regenerate inputs after the probe read them.
+        let _ = graph.current();
+    }
+    // Under the workspace lock, only schedule independent jobs together if
+    // no previous host outputs can be consumed. On a partial rebuild a script
+    // can change a sibling's inputs after its freshness check.
+    let cold_hosts = !reused_hosts
+        && serial_macro_hosts
+        && jobs > 1
+        && shared_build_scripts.is_empty()
+        && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_COLD_HOSTS").is_some()
+        && selected.iter().enumerate().all(|(index, selected)| {
+            !selected
+                || matches!(
+                    root.join(unit_name(&plan, index, &version)).try_exists(),
+                    Ok(false)
+                )
+        });
+    if cold_hosts && start.is_some() {
+        eprintln!("scheduling cold native hosts in parallel");
+    }
+    // Workers can share SDK discovery, but must capture their own link inputs.
+    let worker_inputs = crate::host_cache::LinkInputs::new(false);
     std::thread::scope(|scope| -> Result<()> {
         let mut running = 0;
         let mut failure = None;
@@ -295,7 +450,55 @@ fn run_scoped<'scope>(
                     });
                 }
                 if failure.is_none() {
-                    if serial_macro_hosts {
+                    if serial_macro_hosts && !cold_hosts {
+                        if parallel_fresh_hosts {
+                            let ready: Vec<_> = (0..plan.units.len())
+                                .filter(|&index| ready(&started, index))
+                                .take(jobs)
+                                .collect();
+                            if let [first, rest @ ..] = ready.as_slice()
+                                && !rest.is_empty()
+                            {
+                                let probe = |index| {
+                                    let host = HostSettings {
+                                        shared_dependencies: shared_build_scripts.contains(&index),
+                                        ..host
+                                    };
+                                    flux_unit(&plan, &outputs, index, &root, &host, HostJob::Probe)
+                                        .ok()
+                                        .flatten()
+                                };
+                                let fresh = std::thread::scope(|scope| {
+                                    let workers: Vec<_> = rest
+                                        .iter()
+                                        .map(|&index| scope.spawn(move || probe(index)))
+                                        .collect();
+                                    let first = probe(*first);
+                                    std::iter::once(first)
+                                        .chain(workers.into_iter().map(|worker| {
+                                            worker.join().expect("host freshness worker panicked")
+                                        }))
+                                        .collect::<Option<Vec<_>>>()
+                                });
+                                if let Some(fresh) = fresh {
+                                    for (index, output) in ready.into_iter().zip(fresh) {
+                                        eprintln!(
+                                            "{}fresh {} host {}",
+                                            output.pending_warnings,
+                                            plan.units[index].target.kind,
+                                            plan.packages[plan.units[index].package].name,
+                                        );
+                                        outputs[index] = output;
+                                        started[index] = true;
+                                        done[index] = true;
+                                    }
+                                    continue;
+                                }
+                                // Execute misses in the ordinary order. A
+                                // running script can change sibling inputs.
+                                parallel_fresh_hosts = false;
+                            }
+                        }
                         // Keep the Flux macro-host path in its original order.
                         if let Some(index) = (0..plan.units.len()).find(|&i| ready(&started, i)) {
                             started[index] = true;
@@ -304,39 +507,54 @@ fn run_scoped<'scope>(
                                 compile_jobs: jobs.min(4),
                                 ..host
                             };
-                            match flux_unit(&plan, &outputs, index, &root, &host) {
-                                Ok(output) => {
+                            match flux_unit(&plan, &outputs, index, &root, &host, HostJob::Build) {
+                                Ok(Some(output)) => {
                                     outputs[index] = output;
                                     done[index] = true;
                                 }
+                                Ok(None) => unreachable!("host job did not compile"),
                                 Err(error) => failure = Some(error),
                             }
                             continue;
                         }
                     } else {
-                        let ready_scripts: Vec<_> = (0..plan.units.len())
-                            .filter(|&index| script(index) && ready(&started, index))
+                        let ready_hosts: Vec<_> = (0..plan.units.len())
+                            .filter(|&index| {
+                                (script(index) || cold_hosts) && ready(&started, index)
+                            })
                             .collect();
-                        let ready_count = ready_scripts.len();
-                        for (position, index) in ready_scripts.into_iter().enumerate() {
+                        let ready_count = ready_hosts.len();
+                        for (position, index) in ready_hosts.into_iter().enumerate() {
                             if running == jobs {
                                 break;
                             }
                             let shared_dependencies = shared_build_scripts.contains(&index);
-                            // Leave a slot for each other ready script, then lend
-                            // spare slots to this script's dependency scheduler.
-                            let other_scripts = ready_count - position - 1;
-                            let compile_jobs = if shared_dependencies {
+                            let compile_jobs = if !script(index) {
+                                // A macro host compiles its entire source graph
+                                // in one worker. Limit live graphs to two.
+                                let slots = jobs.div_ceil(2);
+                                if slots > jobs - running {
+                                    continue;
+                                }
+                                slots
+                            } else if shared_dependencies {
+                                // Leave a slot for each other ready script.
+                                let other_scripts = ready_count - position - 1;
                                 (jobs - running).saturating_sub(other_scripts).clamp(1, 4)
                             } else {
                                 1
                             };
                             // The worker reads completed outputs. The coordinator
-                            // publishes this script's output only after it succeeds.
+                            // publishes this host's output only after it succeeds.
                             let inputs = outputs.clone();
                             let host = HostSettings {
                                 shared_dependencies,
                                 compile_jobs,
+                                link_inputs: if cold_hosts {
+                                    &worker_inputs
+                                } else {
+                                    host.link_inputs
+                                },
                                 ..host
                             };
                             let sender = finished.clone();
@@ -348,12 +566,16 @@ fn run_scoped<'scope>(
                                         index,
                                         result: None,
                                     };
-                                    completion.result = Some(
-                                        flux_unit(plan_ref, &inputs, index, output_root, &host)
-                                            .map(Some),
-                                    );
+                                    completion.result = Some(flux_unit(
+                                        plan_ref,
+                                        &inputs,
+                                        index,
+                                        output_root,
+                                        &host,
+                                        HostJob::Build,
+                                    ));
                                 })
-                                .map_err(|error| format!("cannot start build script: {error}"))?;
+                                .map_err(|error| format!("cannot start native host: {error}"))?;
                             started[index] = true;
                             running += compile_jobs;
                             reservations[index] = compile_jobs;
@@ -444,12 +666,30 @@ fn run_scoped<'scope>(
     if done.iter().any(|d| !d) {
         return Err("native host units depend on each other in a cycle".into());
     }
+    if batch_hosts {
+        if !reused_hosts {
+            check_hosts::record(&plan, &outputs);
+        }
+        check_hosts::remember(
+            &plan,
+            options,
+            requested_build,
+            &root,
+            &selected,
+            &host,
+            serial_macro_hosts,
+        );
+    }
+    if let Some(started) = host_started {
+        eprintln!("{:<38}  {:>10.2?}", "native host jobs", started.elapsed());
+    }
+    let plan_started = start.map(|_| std::time::Instant::now());
     let prepared = Prepared {
         version: 1,
         kind: "flux-native-prepared",
         rustc: version,
         macro_host_compiler: if native_macros { "flux" } else { "rustc" },
-        plan,
+        plan: plan_ref,
         outputs,
     };
     crate::daemon::watch_packages(
@@ -479,6 +719,13 @@ fn run_scoped<'scope>(
         "prepared native host tools without Cargo: {}",
         path.display()
     );
+    if let Some(started) = plan_started {
+        eprintln!(
+            "{:<38}  {:>10.2?}",
+            "prepared plan publication",
+            started.elapsed()
+        );
+    }
     match build {
         Some(options) => {
             if let Some(server) = server {
@@ -502,6 +749,19 @@ fn run_scoped<'scope>(
                     "{:<38}  {:>10.2?}",
                     "planning + native host preparation",
                     start.elapsed()
+                );
+            }
+            if let Some(graph) = early_graph
+                && let &[root] = prepared.plan.root_units.as_slice()
+            {
+                return compile_root(
+                    &prepared,
+                    root,
+                    options,
+                    jobs,
+                    super::build::Mode::Check(Some(graph)),
+                    &macro_server,
+                    &early_libraries,
                 );
             }
             compile_plan(
@@ -633,21 +893,101 @@ fn lock_directory(root: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-/// Deletes the staging directories of killed builds. The caller holds the
-/// workspace lock, so no running build uses one.
-fn remove_stale_stages(target: &Path) {
-    let directories = std::fs::read_dir(target).into_iter().flatten().flatten();
-    for entry in directories
-        .flat_map(|profile| std::fs::read_dir(profile.path().join("deps")))
-        .flatten()
-        .flatten()
+type StageDirectory = (PathBuf, crate::flib::executable::Stamp);
+
+/// A settled scan can be reused while its directory entries still match.
+fn clean_stages(target: &Path) -> bool {
+    static LAST: std::sync::Mutex<Option<(PathBuf, Vec<StageDirectory>)>> =
+        std::sync::Mutex::new(None);
+    if !crate::daemon::serving()
+        || std::env::var_os("FLUX_EXPERIMENT_STAGE_CLEANUP_PROOF").is_none()
     {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(".flux-pipeline-") || name.starts_with(".flux-early-target-") {
-            let _ = std::fs::remove_dir_all(entry.path());
+        return remove_stale_stages(target).0;
+    }
+    let mut last = LAST.lock().expect("stage cleanup cache poisoned");
+    if last.as_ref().is_some_and(|(path, directories)| {
+        path == target
+            && directories
+                .iter()
+                .all(|(path, stamp)| stage_directory_stamp(path) == Some(*stamp))
+    }) {
+        return false;
+    }
+    let before = stage_directories(target);
+    let (removed, complete) = remove_stale_stages(target);
+    *last = before
+        .filter(|before| complete && !removed && stage_directories(target).as_ref() == Some(before))
+        .map(|directories| (target.to_owned(), directories));
+    removed
+}
+
+fn stage_directory_stamp(path: &Path) -> Option<crate::flib::executable::Stamp> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let stamp = crate::flib::executable::Stamp::of(&metadata);
+    (metadata.is_dir() && stamp.settled()).then_some(stamp)
+}
+
+fn stage_directories(target: &Path) -> Option<Vec<StageDirectory>> {
+    let mut directories = vec![(target.to_owned(), stage_directory_stamp(target)?)];
+    for entry in std::fs::read_dir(target).ok()? {
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        if kind.is_symlink() {
+            return None;
+        }
+        if kind.is_dir() {
+            let path = entry.path();
+            // The profile stamp also detects the creation of an absent deps directory.
+            directories.push((path.clone(), stage_directory_stamp(&path)?));
+            let deps = path.join("deps");
+            match std::fs::symlink_metadata(&deps) {
+                Ok(_) => directories.push((deps.clone(), stage_directory_stamp(&deps)?)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
         }
     }
+    directories.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Some(directories)
+}
+
+/// Deletes the staging directories of killed builds. The caller holds the
+/// workspace lock, so no running build uses one.
+fn remove_stale_stages(target: &Path) -> (bool, bool) {
+    let Ok(profiles) = std::fs::read_dir(target) else {
+        return (false, false);
+    };
+    let mut removed = false;
+    let mut complete = true;
+    for profile in profiles {
+        let Ok(profile) = profile else {
+            complete = false;
+            continue;
+        };
+        let deps = match std::fs::read_dir(profile.path().join("deps")) {
+            Ok(deps) => deps,
+            Err(error) => {
+                complete &= matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                );
+                continue;
+            }
+        };
+        for entry in deps {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".flux-pipeline-") || name.starts_with(".flux-early-target-") {
+                removed = true;
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    (removed, complete)
 }
 
 /// Units whose outputs `index` reads: its dependencies and build script, and
@@ -778,53 +1118,123 @@ struct HostSettings<'a> {
     timings: bool,
     shared_dependencies: bool,
     artifacts: &'a FreshArtifacts,
-    sdk: &'a OnceLock<Option<PathBuf>>,
+    link_inputs: &'a crate::host_cache::LinkInputs,
 }
 
-/// Compiles a build script with Flux and runs it, or builds a Flux macro host.
+/// The invocation parameters of a script in an unchanged host plan.
+struct PreparedScript {
+    sources: Vec<SourceInput>,
+    native: flux_codegen::NativeLink,
+    command: Command,
+    cache: OnceLock<crate::host_cache::HostCache>,
+}
+
+enum HostJob<'a> {
+    Build,
+    Probe,
+    ProbeScript(&'a PreparedScript),
+    ProbeMacro(&'a crate::proc_macro_native::MacroHost),
+}
+
+impl PreparedScript {
+    fn new(
+        plan: &Plan,
+        outputs: &[Output],
+        index: usize,
+        root: &Path,
+        host: &HostSettings<'_>,
+    ) -> Result<Self> {
+        let directory = root.join(unit_name(plan, index, host.version));
+        let (sources, native) = host_sources(plan, outputs, index, host.version)?;
+        let command = script_command(plan, outputs, index, &directory, host)?;
+        Ok(Self {
+            sources,
+            native,
+            command,
+            cache: OnceLock::new(),
+        })
+    }
+}
+
+/// Compiles and runs a build script, or builds a Flux macro host. A probe
+/// checks the existing outputs without executing the job.
 fn flux_unit(
     plan: &Plan,
     outputs: &[Output],
     index: usize,
     root: &Path,
     host: &HostSettings<'_>,
-) -> Result<Output> {
+    job: HostJob<'_>,
+) -> Result<Option<Output>> {
+    let fresh_only = !matches!(job, HostJob::Build);
+    let prepared = match job {
+        HostJob::ProbeScript(prepared) => Some(prepared),
+        HostJob::Build | HostJob::Probe | HostJob::ProbeMacro(_) => None,
+    };
     let HostSettings {
         version,
-        cfg,
-        rustc,
-        native_macros,
         debug_assertions,
-        release,
-        jobs,
         compile_jobs,
         optimize_scripts,
         timings,
         shared_dependencies,
         artifacts,
-        sdk,
+        link_inputs,
+        ..
     } = *host;
     let unit = &plan.units[index];
     let package = &plan.packages[unit.package];
     let directory = root.join(unit_name(plan, index, version));
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    if !fresh_only {
+        std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    }
     let stem = unit.target.name.replace('-', "_");
     let mut output = Output::default();
+    let compile_started = (timings && !fresh_only).then(std::time::Instant::now);
     if unit.target.kind != "build-script" {
-        let (sources, native) = host_sources(plan, outputs, index, version)?;
-        eprintln!("flux host {} proc-macro ({index})", package.name);
-        output.macros = Some(crate::proc_macro_native::build_host_graph(
-            sources, &directory, native,
-        )?);
+        output.macros = if let HostJob::ProbeMacro(prepared) = job {
+            prepared.probe(link_inputs)?
+        } else {
+            let (sources, native) = host_sources(plan, outputs, index, version)?;
+            if !fresh_only {
+                eprintln!("flux host {} proc-macro ({index})", package.name);
+            }
+            crate::proc_macro_native::build_host_graph(
+                sources,
+                &directory,
+                native,
+                Some(link_inputs),
+                fresh_only,
+            )?
+        };
+        if output.macros.is_none() {
+            return if fresh_only {
+                Ok(None)
+            } else {
+                Err("cannot compile procedural macro host with flux".into())
+            };
+        }
         output.artifact = Some(directory.join("host"));
-        return Ok(output);
+        if let Some(started) = compile_started {
+            eprintln!(
+                "macro host {} compile: {:.2?}",
+                package.name,
+                started.elapsed()
+            );
+        }
+        return Ok(Some(output));
     }
-    let built = unit.build_script.and_then(|id| outputs[id].script.as_ref());
-    let env = unit_environment(plan, index, built)?;
-    let compile_started = timings.then(std::time::Instant::now);
     let artifact = directory.join("build-script");
-    let (sources, native) = host_sources(plan, outputs, index, version)?;
-    eprintln!("flux host {} build-script ({index})", package.name);
+    let inputs;
+    let (sources, native): (&[SourceInput], _) = if let Some(prepared) = prepared {
+        (&prepared.sources, prepared.native.clone())
+    } else {
+        inputs = host_sources(plan, outputs, index, version)?;
+        (&inputs.0, inputs.1)
+    };
+    if !fresh_only {
+        eprintln!("flux host {} build-script ({index})", package.name);
+    }
     let options = crate::BuildOptions {
         panic_strategy: flux_syntax::PanicStrategy::Abort,
         optimize: false,
@@ -836,8 +1246,12 @@ fn flux_unit(
         jit: false,
     };
     let compiled = if shared_dependencies && native == flux_codegen::NativeLink::default() {
+        if fresh_only {
+            return Ok(None);
+        }
+        link_inputs.clear();
         super::build::run_script(
-            &sources,
+            sources,
             &artifact,
             &root.join("flux-deps"),
             artifacts,
@@ -851,15 +1265,20 @@ fn flux_unit(
                 file: &unit.target.root,
                 crate_name: &stem,
                 output: &artifact,
-                sources: &sources,
+                sources,
                 native,
                 options,
                 jit: None,
             },
-            sdk,
+            link_inputs,
+            fresh_only,
+            prepared.map(|prepared| &prepared.cache),
         )?
     };
     if !compiled {
+        if fresh_only {
+            return Ok(None);
+        }
         return Err(format!(
             "cannot compile build script for {} with flux",
             package.name
@@ -873,12 +1292,94 @@ fn flux_unit(
         );
     }
     let out = directory.join("out");
-    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let mut run = Command::new(&artifact);
+    if !fresh_only {
+        std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    }
+    let mut command = prepared
+        .is_none()
+        .then(|| script_command(plan, outputs, index, &directory, host))
+        .transpose()?;
+    let run = prepared
+        .map(|prepared| &prepared.command)
+        .or(command.as_ref())
+        .expect("script has a command");
+    let cache = script_cache::RunCache::new(&directory, &out);
+    if let Some(stdout) = cache.fresh_stdout(run, !fresh_only)
+        && let Ok((script, _)) = parse_script(
+            &stdout,
+            out.clone(),
+            fresh_only.then_some(&mut output.pending_warnings),
+        )
+    {
+        if !fresh_only {
+            eprintln!("fresh build script {}", package.name);
+        }
+        output.script = Some(script);
+        output.artifact = Some(artifact);
+        return Ok(Some(output));
+    }
+    if fresh_only {
+        return Ok(None);
+    }
+    cache.invalidate().map_err(|e| e.to_string())?;
+    link_inputs.clear();
+    let started = std::time::SystemTime::now();
+    let run_started = timings.then(std::time::Instant::now);
+    let command = command.as_mut().expect("only a build can run a script");
+    let result = command
+        .output()
+        .map_err(|e| format!("cannot run build script for {}: {e}", package.name))?;
+    if let Some(started) = run_started {
+        eprintln!(
+            "build script {} run: {:.2?}",
+            package.name,
+            started.elapsed()
+        );
+    }
+    std::fs::write(directory.join("stdout"), &result.stdout).map_err(|e| e.to_string())?;
+    std::fs::write(directory.join("stderr"), &result.stderr).map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(format!(
+            "build script for {} failed: {}\n{}\n{}",
+            package.name,
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    let text = String::from_utf8(result.stdout)
+        .map_err(|e| format!("invalid build-script output: {e}"))?;
+    let (script, rerun) = parse_script(&text, out.clone(), None)?;
+    cache.record(command, &rerun, &text, started);
+    output.script = Some(script);
+    output.artifact = Some(artifact);
+    Ok(Some(output))
+}
+
+fn script_command(
+    plan: &Plan,
+    outputs: &[Output],
+    index: usize,
+    directory: &Path,
+    host: &HostSettings<'_>,
+) -> Result<Command> {
+    let HostSettings {
+        cfg,
+        rustc,
+        native_macros,
+        release,
+        jobs,
+        ..
+    } = *host;
+    let unit = &plan.units[index];
+    let package = &plan.packages[unit.package];
+    let built = unit.build_script.and_then(|id| outputs[id].script.as_ref());
+    let env = unit_environment(plan, index, built)?;
+    let mut run = Command::new(directory.join("build-script"));
     clean_environment(&mut run);
     run.current_dir(package.manifest.parent().ok_or("manifest has no parent")?)
         .envs(&env)
-        .env("OUT_DIR", &out)
+        .env("OUT_DIR", directory.join("out"))
         .env("HOST", &plan.host)
         .env("TARGET", &plan.target)
         .env("OPT_LEVEL", if release { "3" } else { "0" })
@@ -920,46 +1421,7 @@ fn flux_unit(
     for (name, value) in dependency_metadata(plan, index, outputs)? {
         run.env(name, value);
     }
-    let cache = script_cache::RunCache::new(&directory, &out);
-    if let Some(stdout) = cache.fresh_stdout(&run)
-        && let Ok((script, _)) = parse_script(&stdout, out.clone())
-    {
-        eprintln!("fresh build script {}", package.name);
-        output.script = Some(script);
-        output.artifact = Some(artifact);
-        return Ok(output);
-    }
-    cache.invalidate().map_err(|e| e.to_string())?;
-    let started = std::time::SystemTime::now();
-    let run_started = timings.then(std::time::Instant::now);
-    let result = run
-        .output()
-        .map_err(|e| format!("cannot run build script for {}: {e}", package.name))?;
-    if let Some(started) = run_started {
-        eprintln!(
-            "build script {} run: {:.2?}",
-            package.name,
-            started.elapsed()
-        );
-    }
-    std::fs::write(directory.join("stdout"), &result.stdout).map_err(|e| e.to_string())?;
-    std::fs::write(directory.join("stderr"), &result.stderr).map_err(|e| e.to_string())?;
-    if !result.status.success() {
-        return Err(format!(
-            "build script for {} failed: {}\n{}\n{}",
-            package.name,
-            result.status,
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        ));
-    }
-    let text = String::from_utf8(result.stdout)
-        .map_err(|e| format!("invalid build-script output: {e}"))?;
-    let (script, rerun) = parse_script(&text, out.clone())?;
-    cache.record(&run, &rerun, &text, started);
-    output.script = Some(script);
-    output.artifact = Some(artifact);
-    Ok(output)
+    Ok(run)
 }
 
 /// Profile settings for rustc-compiled host libraries and procedural macros.
@@ -970,15 +1432,10 @@ struct RustcHostProfile {
 }
 
 impl RustcHostProfile {
-    fn read(manifest: &Path, release: bool) -> Result<Self> {
-        let name = if release { "release" } else { "dev" };
+    fn read(profile: &crate::cargo::Profile) -> Result<Self> {
+        let name = profile.name;
         let env_prefix = format!("CARGO_PROFILE_{}", name.to_ascii_uppercase());
-        let text = std::fs::read_to_string(manifest)
-            .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
-        let table: toml::Table = text
-            .parse()
-            .map_err(|e| format!("invalid manifest {}: {e}", manifest.display()))?;
-        let profile = table.get("profile").and_then(|profiles| profiles.get(name));
+        let profile = profile.settings.as_ref();
         let overrides = profile.and_then(|profile| profile.get("build-override"));
         let env_setting = |prefix: &str, key: &str| {
             let env = format!("{prefix}_{}", key.replace('-', "_").to_ascii_uppercase());
@@ -1025,7 +1482,7 @@ impl RustcHostProfile {
                     return value.as_bool().ok_or_else(error);
                 }
             }
-            Ok(!release)
+            Ok(name == "dev")
         };
         Ok(Self {
             opt_level,
@@ -1710,7 +2167,11 @@ fn linked_build_script(plan: &Plan, dependency: usize) -> Option<(&str, usize)> 
     ))
 }
 
-fn parse_script(text: &str, out_dir: PathBuf) -> Result<(ScriptOutput, script_cache::Rerun)> {
+fn parse_script(
+    text: &str,
+    out_dir: PathBuf,
+    mut pending_warnings: Option<&mut String>,
+) -> Result<(ScriptOutput, script_cache::Rerun)> {
     let mut output = ScriptOutput {
         out_dir,
         ..Default::default()
@@ -1778,7 +2239,12 @@ fn parse_script(text: &str, out_dir: PathBuf) -> Result<(ScriptOutput, script_ca
                 let (key, value) = value.split_once('=').ok_or("expected metadata=KEY=VALUE")?;
                 output.metadata.insert(key.into(), value.into());
             }
-            "warning" => eprintln!("build script warning: {value}"),
+            "warning" => match pending_warnings.as_deref_mut() {
+                Some(buffer) => {
+                    writeln!(buffer, "build script warning: {value}").expect("writing to a string")
+                }
+                None => eprintln!("build script warning: {value}"),
+            },
             "error" => return Err(format!("build script error: {value}")),
             _ if key.starts_with("rustc-") || modern => {
                 return Err(format!("unsupported build-script directive {key}"));
@@ -1792,7 +2258,7 @@ fn parse_script(text: &str, out_dir: PathBuf) -> Result<(ScriptOutput, script_ca
 }
 
 fn compile_plan(
-    prepared: &Prepared,
+    prepared: &Prepared<'_>,
     options: crate::BuildOptions,
     jobs: usize,
     cli: &super::Options,
@@ -1801,15 +2267,47 @@ fn compile_plan(
 ) -> Result<ExitCode> {
     let mut failed = false;
     for &root in &prepared.plan.root_units {
-        let status = compile_root(
-            prepared,
-            root,
-            options,
-            jobs,
-            cli.check_mode,
-            macro_server,
-            early_libraries,
-        )?;
+        let status = std::thread::scope(|scope| {
+            let mode = if cli.check_mode {
+                // Native macro catalogs are already prepared. The remaining
+                // target inputs can be assembled while the graph is checked.
+                let graph = if !cli.test_mode
+                    && prepared.macro_host_compiler == "flux"
+                    && prepared.plan.root_units.len() == 1
+                {
+                    super::build::check_graph::prefetch(scope, jobs)
+                } else {
+                    None
+                };
+                super::build::Mode::Check(graph)
+            } else {
+                let target = &prepared.plan.units[root].target;
+                let graph = if !cli.test_mode
+                    && prepared.macro_host_compiler == "flux"
+                    && early_libraries.is_empty()
+                    && prepared.plan.root_units.len() == 1
+                    && target.kind == "bin"
+                {
+                    super::build::preflight::prefetch(
+                        scope,
+                        &output_directory(prepared.plan, options).join(&target.name),
+                        jobs,
+                    )
+                } else {
+                    None
+                };
+                super::build::Mode::Build(graph)
+            };
+            compile_root(
+                prepared,
+                root,
+                options,
+                jobs,
+                mode,
+                macro_server,
+                early_libraries,
+            )
+        })?;
         if status != ExitCode::SUCCESS {
             return Ok(status);
         }
@@ -1818,7 +2316,7 @@ fn compile_plan(
             && prepared.plan.units[root].target.kind.starts_with("test")
             && !cli.test_no_run
         {
-            let plan = &prepared.plan;
+            let plan = prepared.plan;
             let unit = &plan.units[root];
             let directory = output_directory(plan, options);
             let script = unit
@@ -1831,7 +2329,7 @@ fn compile_plan(
                 .args(&cli.test_args)
                 .envs(unit_environment(plan, root, script)?)
                 .envs(binary_paths(plan, root, &directory))
-                .current_dir(package_directory(&prepared.plan, root)?);
+                .current_dir(package_directory(plan, root)?);
             if crate::daemon::defer(&command, Some(101)) {
                 continue;
             }
@@ -1851,11 +2349,11 @@ fn compile_plan(
 
 /// Runs the one binary `flux run` built, in the current directory.
 fn run_binary(
-    prepared: &Prepared,
+    prepared: &Prepared<'_>,
     options: crate::BuildOptions,
     args: &[String],
 ) -> Result<ExitCode> {
-    let plan = &prepared.plan;
+    let plan = prepared.plan;
     let binaries: Vec<usize> = (plan.root_units.iter().copied())
         .filter(|&root| plan.units[root].target.kind == "bin")
         .collect();
@@ -1912,7 +2410,7 @@ fn binary_paths(plan: &Plan, test: usize, directory: &Path) -> BTreeMap<String, 
 type MacroCatalog = (flux_hir::CrateCfg, Vec<flux_hir::ProcMacro>);
 
 fn target_macro_catalog(
-    prepared: &Prepared,
+    prepared: &Prepared<'_>,
     id: usize,
     macro_server: &OnceLock<Result<PathBuf>>,
 ) -> Result<MacroCatalog> {
@@ -1920,7 +2418,7 @@ fn target_macro_catalog(
     let script = unit
         .build_script
         .and_then(|id| prepared.outputs[id].script.as_ref());
-    let mut cfg = unit_cfg(&prepared.plan, id, script)?;
+    let mut cfg = unit_cfg(prepared.plan, id, script)?;
     cfg.names.push(flux_intern::Symbol::intern("proc_macro"));
     let output = &prepared.outputs[id];
     let server = if output.macros.is_none() {
@@ -1939,7 +2437,7 @@ fn target_macro_catalog(
 }
 
 fn prepare_macro_catalogs(
-    prepared: &Prepared,
+    prepared: &Prepared<'_>,
     units: &[usize],
     jobs: usize,
     macro_server: &OnceLock<Result<PathBuf>>,
@@ -2000,15 +2498,15 @@ fn target_source(
 }
 
 fn compile_root(
-    prepared: &Prepared,
+    prepared: &Prepared<'_>,
     root_unit: usize,
     options: crate::BuildOptions,
     jobs: usize,
-    check: bool,
+    mode: super::build::Mode<'_>,
     macro_server: &OnceLock<Result<PathBuf>>,
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<ExitCode> {
-    let plan = &prepared.plan;
+    let plan = prepared.plan;
     if plan.units[root_unit].target.kind == "proc-macro" {
         return Ok(ExitCode::SUCCESS);
     }
@@ -2194,14 +2692,26 @@ fn compile_root(
     };
     let directory = output_directory(plan, options);
     std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    if check {
-        // Libraries are checked into `deps`. An executable's record lies
-        // beside the build's output and never replaces it. Integration tests
-        // check the package's binaries too, with unwinding.
-        let strategy = options.panic_strategy.as_str();
-        let output = directory.join(format!("check-{strategy}-{name}"));
-        return super::build::check(&sources, root, &output, options, jobs, library, &native);
-    }
+    let graph = match mode {
+        super::build::Mode::Build(graph) => graph,
+        super::build::Mode::Check(graph) => {
+            // Libraries are checked into `deps`. An executable's record lies
+            // beside the build's output and never replaces it. Integration tests
+            // check the package's binaries too, with unwinding.
+            let strategy = options.panic_strategy.as_str();
+            let output = super::build::checked_output(&directory.join(name), strategy)
+                .ok_or("invalid check output path")?;
+            return super::build::check(
+                &sources,
+                root,
+                &output,
+                options,
+                jobs,
+                super::build::CheckTarget { library, graph },
+                &native,
+            );
+        }
+    };
     let output = directory.join(name);
     super::build::run_with_early_libraries(
         &sources,
@@ -2212,5 +2722,6 @@ fn compile_root(
         library,
         &native,
         early_libraries,
+        graph,
     )
 }

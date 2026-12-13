@@ -1,5 +1,6 @@
 //! Native definitions retained by exported interfaces and their MIR templates.
 use flux_hir::def_map::{Def, Ns, Resolved};
+use flux_hir::flib::{Encode, Encoder, Error, Positions};
 use flux_hir::{
     ConstId, CrateId, FunctionId, Hir, ItemTree, ModuleId, Owner, StructId, TraitId, TypeRef,
     Visibility,
@@ -13,10 +14,135 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::cell::OnceCell;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Mutex;
 
+use super::library_ir::{AnalysisKey, LibraryEdit};
+
+#[derive(Clone)]
 pub(super) struct Roots {
     pub functions: Vec<FunctionId>,
     pub statics: Vec<ConstId>,
+}
+
+pub(super) fn same_body_effects(old: &Body, current: &Body) -> bool {
+    let encode = |body| {
+        let mut encoder = Encoder::new();
+        encoder.positions = Positions::Omitted;
+        BodyEffects::collect(body).encode(body, &mut encoder)?;
+        Ok::<_, Error>(encoder.into_bytes())
+    };
+    encode(old)
+        .ok()
+        .zip(encode(current).ok())
+        .is_some_and(|(old, current)| old == current)
+}
+
+struct CachedRoots {
+    key: [u8; 32],
+    roots: Roots,
+}
+
+static LAST_LIBRARY: Mutex<Option<CachedRoots>> = Mutex::new(None);
+
+/// Reuses roots only when the declarations, exact dependency archives and
+/// local effects read by the walk all match.
+pub(super) fn library_reusing(
+    hir: &Hir,
+    sigs: &Signatures,
+    mir: &FileMir,
+    krate: CrateId,
+    inputs: &super::LibraryReachability<'_>,
+    edit: Option<&LibraryEdit>,
+    timings: bool,
+) -> (Roots, bool, Option<AnalysisKey>) {
+    let key = library_key(mir, inputs, edit, timings).ok();
+    if let Some(key) = key
+        && let Some(cached) = LAST_LIBRARY
+            .lock()
+            .expect("library reachability cache poisoned")
+            .as_ref()
+            .filter(|cached| cached.key == key.digest)
+    {
+        return (cached.roots.clone(), true, Some(key));
+    }
+    let roots = library(hir, sigs, mir, krate);
+    if let Some(key) = key
+        && mir.deferred_error().is_none()
+    {
+        *LAST_LIBRARY
+            .lock()
+            .expect("library reachability cache poisoned") = Some(CachedRoots {
+            key: key.digest,
+            roots: roots.clone(),
+        });
+    }
+    (roots, false, key)
+}
+
+fn library_key(
+    mir: &FileMir,
+    inputs: &super::LibraryReachability<'_>,
+    edit: Option<&LibraryEdit>,
+    timings: bool,
+) -> Result<AnalysisKey, Error> {
+    let mut encoder = Encoder::new();
+    encoder.positions = Positions::Omitted;
+    encoder.write(&inputs.interface);
+    encoder.blob(inputs.dependencies)?;
+    // A build without a separate built-in object borrows only the templates
+    // local checking reached. That subset affects the native walk.
+    mir.shared_builtin_mir().is_some().encode(&mut encoder)?;
+    let builtin_functions = mir.restricted_builtin_functions().map(|functions| {
+        let mut functions: Vec<_> = functions.iter().copied().collect();
+        functions.sort_unstable();
+        functions
+    });
+    builtin_functions.encode(&mut encoder)?;
+    for (_, table) in inputs.indices.tables() {
+        table.encode(&mut encoder)?;
+    }
+    // A consuming library can evaluate instances of imported constants.
+    // Include those values since they can name functions through pointers.
+    let mut instances = Vec::with_capacity(mir.const_values.instances.len());
+    for (instance, value) in &mir.const_values.instances {
+        let mut row = Encoder::new();
+        row.positions = Positions::Omitted;
+        instance.konst.encode(&mut row)?;
+        instance.args.encode(&mut row)?;
+        value.encode(&mut row)?;
+        instances.push(row.into_bytes());
+    }
+    instances.sort_unstable();
+    instances.encode(&mut encoder)?;
+    let context = crate::digest::digest(&encoder.into_bytes());
+    let encode_body = |body: &Body, e: &mut Encoder| BodyEffects::collect(body).encode(body, e);
+    if let Some(key) = edit.and_then(|edit| {
+        edit.analysis()?
+            .reachability
+            .after_edit(context, edit, mir, encode_body)
+    }) {
+        if timings {
+            eprintln!("reused reachability inputs after checking the edited function");
+        }
+        return Ok(key);
+    }
+
+    // The interface covers closure and constant bodies. Ordinary function
+    // bodies contribute only what Reach and its ownership analysis read.
+    let mut encoder = Encoder::new();
+    encoder.positions = Positions::Omitted;
+    encoder.write(&context);
+    for &id in &inputs.indices.functions {
+        let body = mir.bodies.get(FunctionId::from_raw(id));
+        body.is_some().encode(&mut encoder)?;
+        if let Some(body) = body {
+            encode_body(body, &mut encoder)?;
+        }
+    }
+    Ok(AnalysisKey {
+        context,
+        digest: crate::digest::digest(&encoder.into_bytes()),
+    })
 }
 
 pub(super) fn library(hir: &Hir, sigs: &Signatures, mir: &FileMir, krate: CrateId) -> Roots {
@@ -83,7 +209,7 @@ pub(super) fn library(hir: &Hir, sigs: &Signatures, mir: &FileMir, krate: CrateI
             }
         }
     }
-    reach.finish()
+    Ty::with_substitution_cache(|| reach.finish())
 }
 
 pub(super) fn executable(
@@ -110,7 +236,7 @@ pub(super) fn executable(
     for &id in required {
         reach.function(id, true);
     }
-    reach.finish()
+    Ty::with_substitution_cache(|| reach.finish())
 }
 
 type Context = (ClosureOwner, flux_ty::GenericArgs);
@@ -163,11 +289,13 @@ struct BodyEffects<'a> {
     constants: Vec<flux_ty::ConstInstance>,
     inline_constants: usize,
     operations: Vec<BodyEffect<'a>>,
+    local_types: OnceCell<Vec<Ty>>,
 }
 
 enum BodyEffect<'a> {
     Call(FunctionId, flux_ty::GenericArgs),
     Drop(&'a Place),
+    Indirect(&'a [Operand]),
     Unsize(&'a Operand, Ty),
     Pointer(FunctionId, flux_ty::GenericArgs),
 }
@@ -189,6 +317,9 @@ impl<'a> BodyEffects<'a> {
                     operations.push(BodyEffect::Call(*func, generic_args));
                 }
                 TerminatorKind::Drop { place, .. } => operations.push(BodyEffect::Drop(place)),
+                TerminatorKind::CallIndirect { args, .. } => {
+                    operations.push(BodyEffect::Indirect(args))
+                }
                 _ => {}
             }
             for statement in &block.statements {
@@ -229,7 +360,62 @@ impl<'a> BodyEffects<'a> {
             constants,
             inline_constants,
             operations,
+            local_types: OnceCell::new(),
         }
+    }
+
+    fn function_item_types(&self, body: &Body) -> impl Iterator<Item = Ty> + '_ {
+        self.local_types
+            .get_or_init(|| {
+                let mut seen = FxHashSet::default();
+                body.locals
+                    .values()
+                    .rev()
+                    .map(|local| local.ty)
+                    .filter(|ty| {
+                        (ty.has_function_items() || ty.has_params() || ty.has_aliases_or_opaques())
+                            && seen.insert(*ty)
+                    })
+                    .collect()
+            })
+            // Keep the last occurrence of each input so the LIFO walk keeps
+            // its order even when different types normalize to the same type.
+            .iter()
+            .rev()
+            .copied()
+    }
+
+    fn encode(&self, body: &Body, encoder: &mut Encoder) -> Result<(), Error> {
+        flux_mir::mono::encode_reachability_local_types(body, encoder)?;
+        self.inline_constants.encode(encoder)?;
+        self.constants.len().encode(encoder)?;
+        for constant in &self.constants {
+            constant.konst.encode(encoder)?;
+            constant.args.encode(encoder)?;
+        }
+        self.operations.len().encode(encoder)?;
+        for operation in &self.operations {
+            match *operation {
+                BodyEffect::Call(function, args) => (0u8, function, args).encode(encoder)?,
+                BodyEffect::Drop(place) => {
+                    (1u8, body.locals[place.local].ty, &place.projection).encode(encoder)?;
+                }
+                BodyEffect::Unsize(operand, to) => {
+                    (2u8, to).encode(encoder)?;
+                    match operand {
+                        Operand::Copy(place) | Operand::Move(place) => {
+                            (false, body.locals[place.local].ty, &place.projection)
+                                .encode(encoder)?;
+                        }
+                        Operand::Const(constant) => (true, constant).encode(encoder)?,
+                    }
+                }
+                BodyEffect::Pointer(function, args) => (3u8, function, args).encode(encoder)?,
+                // The library drop table follows ownership of indirect arguments.
+                BodyEffect::Indirect(args) => (4u8, args).encode(encoder)?,
+            }
+        }
+        body.promoted.encode(encoder)
     }
 }
 
@@ -253,6 +439,7 @@ struct Reach<'a> {
     opaque: FxHashSet<StructId>,
     opaque_traits: FxHashMap<TraitId, Vec<Ty>>,
     callback_bounds: FxHashMap<TraitId, Vec<flux_ty::Predicate>>,
+    callback_requests: FxHashSet<Context>,
     callback_subjects: FxHashMap<Ty, Option<usize>>,
     seen_callback_contexts: FxHashSet<(TraitId, flux_ty::GenericArgs)>,
     callback_contexts: FxHashMap<(TraitId, Option<CallbackAnchor>), Vec<CallbackContext>>,
@@ -272,6 +459,7 @@ struct Reach<'a> {
     closures: OnceCell<FxHashMap<ClosureOwner, Vec<&'a Body>>>,
     // This walk borrows each body for its lifetime, including lazy imports.
     body_effects: FxHashMap<*const Body, Rc<BodyEffects<'a>>>,
+    parameter_contexts: FxHashMap<ClosureOwner, (flux_ty::GenericArgs, flux_ty::GenericArgs)>,
 }
 
 impl<'a> Reach<'a> {
@@ -285,6 +473,7 @@ impl<'a> Reach<'a> {
             native_leaf: None,
             closures: OnceCell::new(),
             body_effects: FxHashMap::default(),
+            parameter_contexts: FxHashMap::default(),
             functions: FxHashSet::default(),
             const_functions: FxHashSet::default(),
             runtime_functions: FxHashSet::default(),
@@ -298,6 +487,7 @@ impl<'a> Reach<'a> {
             opaque: FxHashSet::default(),
             opaque_traits: FxHashMap::default(),
             callback_bounds: FxHashMap::default(),
+            callback_requests: FxHashSet::default(),
             callback_subjects: FxHashMap::default(),
             seen_callback_contexts: FxHashSet::default(),
             callback_contexts: FxHashMap::default(),
@@ -653,18 +843,16 @@ impl<'a> Reach<'a> {
         }
     }
 
-    fn parameters(&self, owner: ClosureOwner) -> flux_ty::GenericArgs {
+    fn parameters(items: &ItemTree, owner: ClosureOwner) -> flux_ty::GenericArgs {
         let names = match owner {
             ClosureOwner::Function(f) => flux_ty::generic_names(
-                self.items,
-                self.items.functions[f].owner,
-                &self.items.functions[f].generics,
+                items,
+                items.functions[f].owner,
+                &items.functions[f].generics,
             ),
-            ClosureOwner::Const(c) => flux_ty::generic_names(
-                self.items,
-                self.items.consts[c].owner,
-                &flux_hir::Generics::default(),
-            ),
+            ClosureOwner::Const(c) => {
+                flux_ty::generic_names(items, items.consts[c].owner, &flux_hir::Generics::default())
+            }
         };
         Ty::list(
             &names
@@ -680,10 +868,13 @@ impl<'a> Reach<'a> {
         // `call`, before this point. Inspect its parametric body once, rather
         // than constructing every producer/consumer adapter combination.
         // Closed invocations retain their precise instance selection.
-        let args = if args.is_empty() || args.iter().any(|ty| ty.has_params()) {
-            self.parameters(owner)
+        let (args, key) = if args.is_empty() || args.iter().any(|ty| ty.has_params()) {
+            *self.parameter_contexts.entry(owner).or_insert_with(|| {
+                let args = Self::parameters(self.items, owner);
+                (args, template_key(args))
+            })
         } else {
-            args
+            (args, args)
         };
         // Recursive generic templates are legal before instantiation. Stop a
         // growing symbolic cycle; concrete mono still diagnoses invalid uses.
@@ -697,7 +888,6 @@ impl<'a> Reach<'a> {
         // Equivalent parameter renamings describe the same symbolic body.
         // Keep original arguments in the work item for substitution and use
         // the canonical form only to deduplicate analysis contexts.
-        let key = template_key(args);
         let changed = match owner {
             ClosureOwner::Function(f) if runtime => self.runtime_functions.insert((f, key)),
             ClosureOwner::Function(f) => self.const_functions.insert((f, key)),
@@ -769,14 +959,7 @@ impl<'a> Reach<'a> {
     }
 
     fn constant_reference(&mut self, c: flux_ty::ConstInstance) {
-        self.callback_contracts(
-            flux_solve::traits::owner_predicates(
-                self.items,
-                self.sigs,
-                self.items.consts[c.konst].owner,
-            ),
-            c.args,
-        );
+        self.callback_contracts(ClosureOwner::Const(c.konst), c.args);
         self.konst_args(c.konst, c.args);
         if !c.args.iter().any(|ty| ty.has_params()) {
             let resolved = flux_solve::traits::resolve_const(self.items, self.sigs, c);
@@ -822,7 +1005,22 @@ impl<'a> Reach<'a> {
         }
     }
 
-    fn callback_contracts(&mut self, bounds: Vec<flux_ty::Predicate>, args: flux_ty::GenericArgs) {
+    fn callback_contracts(&mut self, owner: ClosureOwner, args: flux_ty::GenericArgs) {
+        // Declared requirements are immutable. Exposing more types can only
+        // make a previously considered callback subject become available.
+        if !self.callback_requests.insert((owner, args)) {
+            return;
+        }
+        let bounds = match owner {
+            ClosureOwner::Function(id) => {
+                flux_solve::traits::predicates_of(self.items, self.sigs, id)
+            }
+            ClosureOwner::Const(id) => flux_solve::traits::owner_predicates(
+                self.items,
+                self.sigs,
+                self.items.consts[id].owner,
+            ),
+        };
         let bounds: Vec<_> = bounds.into_iter().map(|bound| bound.subst(args)).collect();
         let mut pending = flux_solve::traits::elaborate(self.sigs, &bounds);
         while let Some(bound) = pending.pop() {
@@ -925,10 +1123,7 @@ impl<'a> Reach<'a> {
     }
 
     fn call(&mut self, f: FunctionId, args: flux_ty::GenericArgs, runtime: bool) {
-        self.callback_contracts(
-            flux_solve::traits::predicates_of(self.items, self.sigs, f),
-            args,
-        );
+        self.callback_contracts(ClosureOwner::Function(f), args);
         if runtime && args.iter().any(|ty| ty.has_params()) {
             let effects = self
                 .drop_parameters
@@ -1128,7 +1323,16 @@ impl<'a> Reach<'a> {
                 flux_solve::traits::instance_ty(items, sigs, ty, args)
             }
         };
-        let list = |args: flux_ty::GenericArgs| flux_ty_ir::ty::map_list(args, subst);
+        let list = |args: flux_ty::GenericArgs| {
+            if args
+                .iter()
+                .all(|ty| !ty.has_params() && (symbolic || !ty.has_aliases_or_opaques()))
+            {
+                args
+            } else {
+                flux_ty_ir::ty::map_list(args, subst)
+            }
+        };
         let place_ty = |place: &Place| {
             let base = PlaceTy::from(subst(body.locals[place.local].ty));
             place
@@ -1138,10 +1342,19 @@ impl<'a> Reach<'a> {
                 .ty
         };
         if runtime {
-            let mut types: Vec<_> = body.locals.values().map(|local| subst(local.ty)).collect();
+            let mut types: Vec<_> = effects
+                .function_item_types(body)
+                // Substitution and normalization can reveal a function item.
+                .filter(|ty| {
+                    ty.has_function_items()
+                        || ty.has_params()
+                        || (!symbolic && ty.has_aliases_or_opaques())
+                })
+                .map(subst)
+                .collect();
             let mut seen = FxHashSet::default();
             while let Some(ty) = types.pop() {
-                if !seen.insert(ty) {
+                if !ty.has_function_items() || !seen.insert(ty) {
                     continue;
                 }
                 if let TyKind::FnDef(def) = ty.kind() {
@@ -1211,7 +1424,7 @@ impl<'a> Reach<'a> {
                 BodyEffect::Pointer(function, ptr_args) => {
                     self.call(function, list(ptr_args), true)
                 }
-                BodyEffect::Drop(_) | BodyEffect::Unsize(..) => {}
+                BodyEffect::Drop(_) | BodyEffect::Unsize(..) | BodyEffect::Indirect(_) => {}
             }
         }
         for value in &body.promoted {
@@ -1312,9 +1525,31 @@ impl<'a> Reach<'a> {
         }
     }
 
-    fn finish(mut self) -> Roots {
+    fn discover(&mut self, mut prefetch: impl FnMut(&[Template])) {
+        // Only this crate's functions and statics can become roots. Once
+        // all of them are present, following more imported templates cannot
+        // change the set. Concrete collection still checks each native leaf.
+        let local_roots = self.native_leaf.map(|_| {
+            let functions = self
+                .items
+                .functions
+                .iter()
+                .filter(|(_, f)| self.own(f.loc.module))
+                .count();
+            let statics = self
+                .items
+                .consts
+                .iter()
+                .filter(|(_, c)| c.is_static.is_some() && self.own(c.loc.module))
+                .count();
+            functions + statics
+        });
         loop {
             while let Some(template) = self.work.pop() {
+                if local_roots == Some(self.functions.len() + self.statics.len()) {
+                    return;
+                }
+                prefetch(&self.work);
                 let (owner, args) = template.context;
                 self.current = template.ancestors;
                 self.current.push(template.context);
@@ -1446,6 +1681,53 @@ impl<'a> Reach<'a> {
             {
                 break;
             }
+        }
+    }
+
+    fn finish(mut self) -> Roots {
+        if crate::workers::limit().get() > 1
+            && std::env::var_os("FLUX_EXPERIMENT_PREFETCH_REACH_MIR").is_some()
+        {
+            let (items, sigs, mir) = (self.items, self.sigs, self.mir);
+            std::thread::scope(|scope| {
+                let mut steps = 0usize;
+                let mut worker = None::<std::thread::ScopedJoinHandle<'_, ()>>;
+                self.discover(|work| {
+                    steps += 1;
+                    if !steps.is_multiple_of(32)
+                        || worker.as_ref().is_some_and(|worker| !worker.is_finished())
+                    {
+                        return;
+                    }
+                    if let Some(worker) = worker.take() {
+                        worker.join().expect("queued MIR worker panicked");
+                    }
+                    let functions = work.iter().rev().skip(1).take(128).filter_map(|template| {
+                        match template.context.0 {
+                            ClosureOwner::Function(id) => Some(id),
+                            ClosureOwner::Const(_) => None,
+                        }
+                    });
+                    let groups = mir.deferred_functions.queued_groups(functions, 8);
+                    if groups.len() >= 2 {
+                        worker = std::thread::Builder::new()
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn_scoped(scope, move || {
+                                // Start with the farthest group so the walk
+                                // can keep processing its current templates.
+                                for id in groups.into_iter().rev() {
+                                    let _ = mir.function_body(items, sigs, id);
+                                }
+                            })
+                            .ok();
+                    }
+                });
+                if let Some(worker) = worker {
+                    worker.join().expect("queued MIR worker panicked");
+                }
+            });
+        } else {
+            self.discover(|_| {});
         }
         let mut functions: Vec<_> = self.functions.into_iter().collect();
         functions.sort_unstable();
@@ -1682,6 +1964,43 @@ fn embeds_cached(previous: Ty, next: Ty, cache: &mut FxHashMap<(Ty, Ty), bool>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_root_key_tracks_calls_and_ignores_scalar_arithmetic() {
+        let key = |value: &str| {
+            let text = format!(
+                "pub fn answer(x: u32) -> u32 {{ {value} }}
+                 fn helper(x: u32) -> u32 {{ x * 2 }}
+                 fn double(x: u32) -> u32 {{ x * 3 }}"
+            );
+            let (_, _, hir) = flux_hir::lower_text("effect.rs", &text);
+            assert!(hir.diagnostics.is_empty());
+            let typed = flux_mir::check_file(&hir);
+            assert!(typed.diagnostics.is_empty());
+            let mir = flux_mir::build_file(&hir, &typed);
+            assert!(mir.diagnostics.is_empty());
+            let indices = flux_hir::flib::CrateIndices::collect(&hir.items, hir.items.main_crate());
+            library_key(
+                &mir,
+                &super::super::LibraryReachability {
+                    interface: [1; 32],
+                    ordinals: None,
+                    dependencies: b"exact dependencies",
+                    indices: &indices,
+                    reuse_collection: false,
+                    retain_code: false,
+                },
+                None,
+                false,
+            )
+            .unwrap()
+            .digest
+        };
+        let baseline = key("x + 1");
+        assert_eq!(baseline, key("x + 2"));
+        assert_eq!(baseline, key("x + 1 + 2"));
+        assert_ne!(key("helper(x)"), key("double(x)"));
+    }
 
     #[test]
     fn callback_subject_rechecks_types_after_exposure() {

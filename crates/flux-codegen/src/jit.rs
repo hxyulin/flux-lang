@@ -6,6 +6,7 @@
 //! [`run_image`]. Test runners and other programs start an image as they
 //! would an executable.
 
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use flux_hir::{NativeKind, NativeLibrary};
@@ -14,6 +15,13 @@ use crate::{NativeLink, ObjectInput};
 
 /// Follows the `#!` line.
 const MAGIC: &[u8; 12] = b"FLUX-JIT-v2\n";
+const PADDED_MAGIC: &[u8; 12] = b"FLUX-JIT-v3\n";
+const OBJECT_ALIGNMENT: usize = 4096;
+static OBJECT_PADDING: [u8; OBJECT_ALIGNMENT] = [0; OBJECT_ALIGNMENT];
+
+fn object_padding(length: usize) -> usize {
+    (OBJECT_ALIGNMENT - length % OBJECT_ALIGNMENT) % OBJECT_ALIGNMENT
+}
 
 /// The argument after fluxc's path in an image's `#!` line.
 pub const EXEC_ARGUMENT: &str = "__jit-exec";
@@ -39,56 +47,130 @@ pub fn write_image(
     interpreter: &Path,
     output: &Path,
 ) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let interpreter = interpreter
-        .to_str()
-        .filter(|path| !path.contains(char::is_whitespace) && path.len() < 400)
-        .ok_or_else(|| {
-            format!(
-                "--jit needs a fluxc path without spaces, not {}",
-                interpreter.display()
-            )
-        })?;
-    let size: usize = objects
-        .iter()
-        .map(|o| o.name.len() + o.bytes.len() + 12)
-        .sum();
-    let mut image = Vec::with_capacity(size + 512);
-    image.extend_from_slice(format!("#!{interpreter} {EXEC_ARGUMENT}\n").as_bytes());
-    image.extend_from_slice(MAGIC);
-    let string = |image: &mut Vec<u8>, bytes: &[u8]| {
-        image.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        image.extend_from_slice(bytes);
-    };
+    Image::new(objects, native, interpreter)?.write(output)
+}
+
+/// A JIT image's headers and borrowed object bytes.
+pub struct Image<'a> {
+    header: Vec<u8>,
+    objects: Vec<(Vec<u8>, &'a [u8])>,
+    padded: bool,
+}
+
+impl<'a> Image<'a> {
+    /// Prepares the image's headers in file order.
+    ///
+    /// # Errors
+    /// Returns an error if the interpreter path cannot be used in a shebang.
+    pub fn new(
+        objects: &[ObjectInput<'a>],
+        native: &NativeLink,
+        interpreter: &Path,
+    ) -> Result<Self, String> {
+        Self::from_objects(objects, native, interpreter, false)
+    }
+
+    /// Rounds each object's storage size to 4 KiB, keeping later objects at
+    /// their offsets when an edit changes the payload within that space.
+    ///
+    /// # Errors
+    /// Returns an error if the interpreter path cannot be used in a shebang.
+    pub fn padded(
+        objects: &[ObjectInput<'a>],
+        native: &NativeLink,
+        interpreter: &Path,
+    ) -> Result<Self, String> {
+        Self::from_objects(objects, native, interpreter, true)
+    }
+
+    fn from_objects(
+        objects: &[ObjectInput<'a>],
+        native: &NativeLink,
+        interpreter: &Path,
+        padded: bool,
+    ) -> Result<Self, String> {
+        let interpreter = interpreter
+            .to_str()
+            .filter(|path| !path.contains(char::is_whitespace) && path.len() < 400)
+            .ok_or_else(|| {
+                format!(
+                    "--jit needs a fluxc path without spaces, not {}",
+                    interpreter.display()
+                )
+            })?;
+        let mut header = format!("#!{interpreter} {EXEC_ARGUMENT}\n").into_bytes();
+        header.extend_from_slice(if padded { PADDED_MAGIC } else { MAGIC });
+        write_native(&mut header, native).expect("writing to a vector succeeds");
+        header.extend_from_slice(&(objects.len() as u32).to_le_bytes());
+        let objects = objects
+            .iter()
+            .map(|object| {
+                let mut header = Vec::with_capacity(12 + object.name.len());
+                header.extend_from_slice(&(object.name.len() as u32).to_le_bytes());
+                header.extend_from_slice(object.name.as_bytes());
+                header.extend_from_slice(&(object.bytes.len() as u64).to_le_bytes());
+                (header, object.bytes)
+            })
+            .collect();
+        Ok(Self {
+            header,
+            objects,
+            padded,
+        })
+    }
+
+    /// The file header, then each object's header, payload and padding.
+    pub fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(self.header.as_slice()).chain(self.objects.iter().flat_map(
+            |(header, bytes)| {
+                let padding = if self.padded {
+                    object_padding(bytes.len())
+                } else {
+                    0
+                };
+                [header.as_slice(), *bytes, &OBJECT_PADDING[..padding]]
+            },
+        ))
+    }
+
+    /// Publishes the image as an executable.
+    ///
+    /// # Errors
+    /// Returns an error if writing or publishing fails.
+    pub fn write(&self, output: &Path) -> Result<(), String> {
+        crate::native::install_executable(output, |file| {
+            let mut image = BufWriter::new(file);
+            for part in self.parts() {
+                image.write_all(part)?;
+            }
+            image.flush()
+        })
+        .map_err(|error| format!("cannot write {}: {error}", output.display()))
+    }
+}
+
+fn write_native(mut image: impl Write, native: &NativeLink) -> io::Result<()> {
+    fn string(image: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+        image.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        image.write_all(bytes)
+    }
     let libraries: Vec<_> = native.libraries.iter().filter(|l| !system(l)).collect();
-    image.extend_from_slice(&(libraries.len() as u32).to_le_bytes());
+    image.write_all(&(libraries.len() as u32).to_le_bytes())?;
     for library in libraries {
-        image.push(match library.kind {
+        image.write_all(&[match library.kind {
             NativeKind::Dylib => 0,
             NativeKind::Static => 1,
             NativeKind::Framework => 2,
-        });
-        string(&mut image, library.name.as_str().as_bytes());
+        }])?;
+        string(&mut image, library.name.as_str().as_bytes())?;
     }
     for paths in [&native.search_paths, &native.framework_paths] {
-        image.extend_from_slice(&(paths.len() as u32).to_le_bytes());
+        image.write_all(&(paths.len() as u32).to_le_bytes())?;
         for path in paths {
-            string(&mut image, path.as_os_str().as_encoded_bytes());
+            string(&mut image, path.as_os_str().as_encoded_bytes())?;
         }
     }
-    image.extend_from_slice(&(objects.len() as u32).to_le_bytes());
-    for object in objects {
-        image.extend_from_slice(&(object.name.len() as u32).to_le_bytes());
-        image.extend_from_slice(object.name.as_bytes());
-        image.extend_from_slice(&(object.bytes.len() as u64).to_le_bytes());
-        image.extend_from_slice(object.bytes);
-    }
-    let error = |e: std::io::Error| format!("cannot write {}: {e}", output.display());
-    // Replace rather than overwrite, which a running image may be reading.
-    let temporary = output.with_extension("jit-partial");
-    std::fs::write(&temporary, &image).map_err(error)?;
-    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).map_err(error)?;
-    std::fs::rename(&temporary, output).map_err(error)
+    Ok(())
 }
 
 /// What [`write_image`] wrote: native libraries and objects, which borrow
@@ -101,7 +183,12 @@ struct Program<'a> {
 
 fn parse(image: &[u8]) -> Option<Program<'_>> {
     let newline = image.iter().position(|&b| b == b'\n')?;
-    let mut rest = image[newline + 1..].strip_prefix(MAGIC.as_slice())?;
+    let payload = &image[newline + 1..];
+    let (padded, mut rest) = if let Some(rest) = payload.strip_prefix(PADDED_MAGIC.as_slice()) {
+        (true, rest)
+    } else {
+        (false, payload.strip_prefix(MAGIC.as_slice())?)
+    };
     let mut take = |n: usize| {
         let (head, tail) = rest.split_at_checked(n)?;
         rest = tail;
@@ -138,6 +225,9 @@ fn parse(image: &[u8]) -> Option<Program<'_>> {
         let name = String::from_utf8(take(length)?.to_vec()).ok()?;
         let length = usize::try_from(u64::from_le_bytes(take(8)?.try_into().ok()?)).ok()?;
         program.objects.push((name, take(length)?));
+        if padded {
+            take(object_padding(length))?;
+        }
     }
     Some(program)
 }
@@ -190,6 +280,92 @@ pub fn run(
         args,
         None,
     )
+}
+
+/// Publishes an executable using a previously linked native debug library.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub struct NativeSplitLinker {
+    entry: Vec<u8>,
+    libraries: Vec<keel_link::Dylib>,
+    sdk_version: u32,
+    root_exports: Option<Vec<String>>,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl NativeSplitLinker {
+    /// Reads the library's actual export trie and the SDK link interfaces.
+    pub fn new(
+        library: &Path,
+        sdk: &Path,
+        native: &NativeLink,
+        root_exports: Option<Vec<String>>,
+    ) -> Result<Self, String> {
+        let mapped = keel_jit::MappedFile::open(library).map_err(|error| error.to_string())?;
+        let stable = keel_link::Dylib::from_macho(&library.to_string_lossy(), mapped.bytes())
+            .map_err(|error| error.to_string())?;
+        let mut resolved =
+            crate::native::darwin_at(native, sdk.to_owned()).map_err(|error| error.to_string())?;
+        resolved.dylibs.insert(0, stable);
+        let entry = keel_asm::assemble_object(".text\n.globl _main\n_main:\n b _fent\n")
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            entry,
+            libraries: resolved.dylibs,
+            sdk_version: resolved.sdk_version,
+            root_exports,
+        })
+    }
+
+    /// Links and atomically installs the entry point and current edited object.
+    pub fn write(&self, hot: &[u8], output: &Path) -> Result<(), String> {
+        self.write_with_dependency(hot, None, output)
+    }
+
+    /// Link the entry and its optional private dependency in the same image.
+    pub fn write_with_dependency(
+        &self,
+        hot: &[u8],
+        dependency: Option<&[u8]>,
+        output: &Path,
+    ) -> Result<(), String> {
+        self.write_with_dependencies(hot, dependency, output)
+    }
+
+    /// Link current private objects in their original link order.
+    pub fn write_with_dependencies<'a>(
+        &self,
+        hot: &[u8],
+        dependencies: impl IntoIterator<Item = &'a [u8]>,
+        output: &Path,
+    ) -> Result<(), String> {
+        let mut inputs = vec![
+            keel_link::Input {
+                name: "entry.o",
+                bytes: &self.entry,
+            },
+            keel_link::Input {
+                name: "edit.o",
+                bytes: hot,
+            },
+        ];
+        inputs.extend(dependencies.into_iter().map(|bytes| keel_link::Input {
+            name: "dependency.o",
+            bytes,
+        }));
+        keel_link::link_signed(
+            &inputs,
+            keel_link::Options {
+                dylibs: self.libraries.clone(),
+                sdk_version: self.sdk_version,
+                dead_strip: self.root_exports.is_some(),
+                required_exports: self.root_exports.clone().unwrap_or_default(),
+                ..keel_link::Options::default()
+            },
+            output,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -275,14 +451,11 @@ mod tests {
             search_paths: vec!["/opt/lib".into()],
             framework_paths: Vec::new(),
         };
-        super::write_image(
-            &inputs,
-            &native,
-            std::path::Path::new("/bin/fluxc"),
-            &output,
-        )
-        .unwrap();
+        let layout =
+            super::Image::new(&inputs, &native, std::path::Path::new("/bin/fluxc")).unwrap();
+        layout.write(&output).unwrap();
         let image = std::fs::read(&output).unwrap();
+        assert_eq!(layout.parts().flatten().copied().collect::<Vec<_>>(), image);
         assert!(image.starts_with(b"#!/bin/fluxc __jit-exec\n"));
         let program = super::parse(&image).unwrap();
         // The system's libraries are loaded already.
@@ -295,6 +468,15 @@ mod tests {
                 ("b".to_owned(), &b""[..])
             ]
         );
+        let padded =
+            super::Image::padded(&inputs, &native, std::path::Path::new("/bin/fluxc")).unwrap();
+        padded.write(&output).unwrap();
+        let padded = std::fs::read(&output).unwrap();
+        assert_eq!(
+            padded.len(),
+            image.len() + super::OBJECT_ALIGNMENT - b"first".len()
+        );
+        assert_eq!(super::parse(&padded), Some(program));
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

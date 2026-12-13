@@ -1,9 +1,8 @@
 //! `flux build` and `flux run`: the whole pipeline, from source to an
 //! executable.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use flux_codegen::Target;
@@ -63,13 +62,28 @@ impl Timings {
         &mut self,
         f: impl FnOnce(&mut flux_codegen::LoweringTimings) -> T,
     ) -> T {
+        self.time_lowering_phase("mono + keel lowering (inclusive)", f)
+    }
+
+    pub(crate) fn time_lowering_phase<T>(
+        &mut self,
+        phase: &'static str,
+        f: impl FnOnce(&mut flux_codegen::LoweringTimings) -> T,
+    ) -> T {
         let mut parts = flux_codegen::LoweringTimings::default();
-        let result = self.time("mono + keel lowering (inclusive)", || f(&mut parts));
+        let result = self.time(phase, || f(&mut parts));
         let inclusive = self.phases.last().map_or(Duration::ZERO, |p| p.1);
-        let measured = parts.roots + parts.collect + parts.substitute + parts.validate;
+        let measured = parts.roots
+            + parts.collect
+            + parts.substitute
+            + parts.validate
+            + parts.native_abi
+            + parts.native_inputs;
         self.phases.extend([
             ("  native root discovery", parts.roots),
             ("  mono collection", parts.collect),
+            ("  native ABI checks", parts.native_abi),
+            ("  native inputs", parts.native_inputs),
             ("  body substitution", parts.substitute),
             ("  mir validation", parts.validate),
             ("  keel lowering", inclusive.saturating_sub(measured)),
@@ -131,6 +145,25 @@ pub(crate) struct CompileRequest<'a> {
     pub jit: Option<&'a std::sync::Mutex<Option<JitProgram>>>,
 }
 
+impl CompileRequest<'_> {
+    /// A macro host runs during compilation. It can skip the size passes
+    /// independently of the code we emit for the target program.
+    pub(crate) fn object_options(&self, macro_host: bool) -> flux_codegen::ObjectOptions {
+        let mut options = self.options.object_options();
+        if macro_host
+            && matches!(
+                options.optimization,
+                flux_codegen::ObjectOptimization::CompactDebug
+            )
+            && std::env::var_os("FLUX_EXPERIMENT_DEBUG_MACRO_HOSTS").is_some()
+        {
+            options.optimization =
+                flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::None);
+        }
+        options
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SourceInput {
     pub host_macros: Option<Vec<flux_hir::ProcMacro>>,
@@ -175,21 +208,42 @@ pub(crate) fn compile(request: CompileRequest<'_>) -> Result<bool, String> {
 /// Reuses a host executable only; callers must still run it or invoke its macros.
 pub(crate) fn compile_cached(
     request: CompileRequest<'_>,
-    sdk: &OnceLock<Option<PathBuf>>,
+    link_inputs: &crate::host_cache::LinkInputs,
+    fresh_only: bool,
+    prepared: Option<&std::sync::OnceLock<crate::host_cache::HostCache>>,
 ) -> Result<bool, String> {
-    compile_host_cached(request, sdk)
+    compile_host_cached(request, link_inputs, fresh_only, prepared)
+}
+
+/// Exports and executable key previously verified for a prepared macro host.
+pub(crate) struct PreparedMacroCache {
+    stamp: crate::flib::executable::Stamp,
+    exports: Vec<Export>,
+    host: crate::host_cache::HostCache,
 }
 
 /// Collects the actual macro crate before adding its executable entry point.
 pub(crate) fn compile_macro_host(
     request: CompileRequest<'_>,
     runner_path: &Path,
+    link_inputs: Option<&crate::host_cache::LinkInputs>,
+    fresh_only: bool,
+    prepared: Option<&std::sync::OnceLock<PreparedMacroCache>>,
     discover: impl FnOnce(&flux_hir::ItemTree) -> Result<Vec<Export>, String>,
     generate: impl Fn(&[Export]) -> String,
 ) -> Result<Option<Vec<Export>>, String> {
     request.options.validate()?;
-    if let Some(exports) = fresh_macro_host(&request, &generate)? {
+    if let Some(exports) = fresh_macro_host(&request, &generate, link_inputs, prepared)? {
+        if !fresh_only {
+            eprintln!("fresh flux host {}", request.crate_name);
+        }
         return Ok(Some(exports));
+    }
+    if fresh_only {
+        return Ok(None);
+    }
+    if let Some(inputs) = link_inputs {
+        inputs.clear();
     }
     let _strategy = crate::builtins::compilation_scope(request.options.panic_strategy)?;
     let mut timings = Timings::new(request.options.timings, "compile scoped elapsed");
@@ -197,7 +251,7 @@ pub(crate) fn compile_macro_host(
     db.set_native_macro_host(root);
     let original = db.file(root).text().to_owned();
     let mut collected = if let Some(suite) = crate::builtins::active() {
-        flux_hir::collect_sources_on(&mut db, suite.items.clone(), &graph)
+        flux_hir::collect_sources_on(&mut db, (*suite.items).clone(), &graph)
     } else {
         flux_hir::collect_sources(&mut db, &graph)
     };
@@ -209,13 +263,17 @@ pub(crate) fn compile_macro_host(
     }
     let exports = discover(&collected.items)?;
     let runner = generate(&exports);
-    let cache = crate::host_cache::HostCache::new(&request, Some((&runner, &original)), None)?;
+    let cache =
+        crate::host_cache::HostCache::new(&request, Some((&runner, &original)), link_inputs)?;
     if let Some(cache) = &cache
         && cache.is_fresh(&request)?
     {
         eprintln!("fresh flux host {}", request.crate_name);
         crate::host_cache::record_exports(request.output, &exports)?;
         return Ok(Some(exports));
+    }
+    if let Some(inputs) = link_inputs {
+        inputs.clear();
     }
     crate::host_cache::invalidate(request.output)?;
     let host = collected.items.main_crate();
@@ -236,8 +294,14 @@ pub(crate) fn compile_macro_host(
         ],
     );
     let hir = collected.lower(&db);
-    let cache = cache.as_ref().map(|cache| (cache, Some(original.as_str())));
-    if !compile_lowered(&request, &mut timings, db, hir, cache)? {
+    if !compile_lowered(
+        &request,
+        &mut timings,
+        db,
+        hir,
+        cache.as_ref(),
+        Some(&original),
+    )? {
         return Ok(None);
     }
     crate::host_cache::record_exports(request.output, &exports)?;
@@ -249,7 +313,21 @@ pub(crate) fn compile_macro_host(
 fn fresh_macro_host(
     request: &CompileRequest<'_>,
     generate: impl Fn(&[Export]) -> String,
+    link_inputs: Option<&crate::host_cache::LinkInputs>,
+    prepared: Option<&std::sync::OnceLock<PreparedMacroCache>>,
 ) -> Result<Option<Vec<Export>>, String> {
+    let stamp = prepared.and_then(|_| crate::host_cache::exports_stamp(request.output));
+    if let Some(prior) = prepared.and_then(std::sync::OnceLock::get)
+        && Some(prior.stamp) == stamp
+    {
+        let _strategy = crate::builtins::strategy_scope(request.options.panic_strategy)?;
+        if link_inputs.is_some_and(|inputs| prior.host.matches_link_inputs(request, inputs)) {
+            return prior
+                .host
+                .is_fresh(request)
+                .map(|fresh| fresh.then(|| prior.exports.clone()));
+        }
+    }
     let Some(exports) = crate::host_cache::exports(request.output) else {
         return Ok(None);
     };
@@ -259,29 +337,53 @@ fn fresh_macro_host(
     let _strategy = crate::builtins::strategy_scope(request.options.panic_strategy)?;
     let runner = generate(&exports);
     let generated = Some((runner.as_str(), original.as_str()));
-    let Some(cache) = crate::host_cache::HostCache::new(request, generated, None)? else {
+    let Some(cache) = crate::host_cache::HostCache::new(request, generated, link_inputs)? else {
         return Ok(None);
     };
     if !cache.is_fresh(request)? {
         return Ok(None);
     }
-    eprintln!("fresh flux host {}", request.crate_name);
+    if let (Some(slot), Some(stamp)) = (prepared, stamp)
+        && crate::host_cache::exports_stamp(request.output) == Some(stamp)
+    {
+        let _ = slot.set(PreparedMacroCache {
+            stamp,
+            exports: exports.clone(),
+            host: cache,
+        });
+    }
     Ok(Some(exports))
 }
 
 fn compile_host_cached(
     request: CompileRequest<'_>,
-    sdk: &OnceLock<Option<PathBuf>>,
+    link_inputs: &crate::host_cache::LinkInputs,
+    fresh_only: bool,
+    prepared: Option<&std::sync::OnceLock<crate::host_cache::HostCache>>,
 ) -> Result<bool, String> {
     request.options.validate()?;
     let _strategy = crate::builtins::strategy_scope(request.options.panic_strategy)?;
-    let cache = crate::host_cache::HostCache::new(&request, None, Some(sdk))?;
-    if let Some(cache) = &cache
-        && cache.is_fresh(&request)?
+    if let Some(cache) = prepared.and_then(std::sync::OnceLock::get)
+        && cache.matches_link_inputs(&request, link_inputs)
     {
-        eprintln!("fresh flux host {}", request.crate_name);
+        return cache.is_fresh(&request);
+    }
+    let mut cache = crate::host_cache::HostCache::new(&request, None, Some(link_inputs))?;
+    if let Some(current) = &cache
+        && current.is_fresh(&request)?
+    {
+        if !fresh_only {
+            eprintln!("fresh flux host {}", request.crate_name);
+        }
+        if let Some(slot) = prepared {
+            let _ = slot.set(cache.take().expect("the script has a validated key"));
+        }
         return Ok(true);
     }
+    if fresh_only {
+        return Ok(false);
+    }
+    link_inputs.clear();
     crate::host_cache::invalidate(request.output)?;
     let mut timings = Timings::new(request.options.timings, "compile scoped elapsed");
     compile_inner(request, &mut timings, cache.as_ref())
@@ -361,13 +463,13 @@ fn compile_inner(
             if graph.is_empty() {
                 flux_hir::lower_source_on(
                     &mut db,
-                    suite.items.clone(),
+                    (*suite.items).clone(),
                     root,
                     Symbol::intern(crate_name),
                     Vec::new(),
                 )
             } else {
-                flux_hir::lower_sources_on(&mut db, suite.items.clone(), &graph)
+                flux_hir::lower_sources_on(&mut db, (*suite.items).clone(), &graph)
             }
         } else if graph.is_empty() {
             flux_hir::lower(&mut db, root, Symbol::intern(crate_name))
@@ -375,7 +477,7 @@ fn compile_inner(
             flux_hir::lower_sources(&mut db, &graph)
         }
     });
-    compile_lowered(&request, timings, db, hir, cache.map(|cache| (cache, None)))
+    compile_lowered(&request, timings, db, hir, cache, None)
 }
 
 fn compile_lowered(
@@ -383,10 +485,12 @@ fn compile_lowered(
     timings: &mut Timings,
     db: SourceDb,
     hir: flux_hir::Hir,
-    cache: Option<(&crate::host_cache::HostCache, Option<&str>)>,
+    cache: Option<&crate::host_cache::HostCache>,
+    macro_source: Option<&str>,
 ) -> Result<bool, String> {
     let options = request.options;
     let output = request.output;
+    let object_options = request.object_options(macro_source.is_some());
     let mut native = options.native_link(&request.native);
     let mut linked_inputs = None;
     let suite = crate::builtins::active();
@@ -462,15 +566,21 @@ fn compile_lowered(
                     builtin_object,
                 });
             let lowered = if units.get() > 1 {
-                timings.time("mono + keel lowering", || {
+                let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
                     flux_codegen::lower_partitioned_crate(
                         &hir,
                         &typed,
                         &mir,
                         compilation.expect("partitioned ABI selected"),
+                        parts,
                     )
                     .map(|lowered| lowered.module)
-                })
+                };
+                if options.timings {
+                    timings.time_lowering(|parts| lower(Some(parts)))
+                } else {
+                    lower(None)
+                }
             } else if options.timings {
                 timings.time_lowering(|parts| {
                     flux_codegen::lower_with_timings(&hir, &typed, &mir, compilation, parts)
@@ -504,7 +614,7 @@ fn compile_lowered(
                         flux_codegen::compile_object_with_options_and_timings(
                             &mut module,
                             target,
-                            options.object_options(),
+                            object_options,
                         )
                     });
                     for (name, duration) in [
@@ -522,7 +632,7 @@ fn compile_lowered(
                     let result = flux_codegen::compile_object_with_options(
                         &mut module,
                         target,
-                        options.object_options(),
+                        object_options,
                     );
                     result.map_err(|error| error.to_string())?
                 };
@@ -576,10 +686,10 @@ fn compile_lowered(
     }
     report_all(&db, &mut errors);
     if errors.is_empty()
-        && let Some((cache, original)) = cache
+        && let Some(cache) = cache
         && let Some(consumed) = &linked_inputs
     {
-        cache.record(request, &hir.items, original, consumed)?;
+        cache.record(request, &hir.items, macro_source, consumed)?;
     }
     Ok(errors.is_empty())
 }

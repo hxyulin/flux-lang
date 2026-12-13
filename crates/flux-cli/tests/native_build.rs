@@ -97,6 +97,97 @@ impl Fixture {
 }
 
 #[test]
+fn compact_debug_rebuilds_native_artifacts_when_the_policy_changes() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nhelper={path='helper'}\n",
+    );
+    f.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
+         [[package]]\nname='helper'\nversion='0.1.0'\n",
+    );
+    f.write(
+        "helper/src/lib.rs",
+        "pub fn value() -> u32 { if cfg!(debug_assertions) { 42 } else { 0 } }\n",
+    );
+    f.write(
+        "src/main.rs",
+        "fn main() { println!(\"{} {}\", cfg!(debug_assertions), helper::value()); }\n",
+    );
+
+    for (compact, status) in [
+        (false, "Compiling"),
+        (true, "Compiling"),
+        (true, "Fresh"),
+        (false, "Compiling"),
+    ] {
+        let mut command = f.command(&[], "");
+        command
+            .env("FLUX_DAEMON", "0")
+            .env_remove("FLUX_EXPERIMENT_COMPACT_DEBUG");
+        if compact {
+            command.env("FLUX_EXPERIMENT_COMPACT_DEBUG", "1");
+        }
+        let output =
+            support::process::run(&mut command, f.path(), "build", Duration::from_secs(120))
+                .completed();
+        support::oracle::success(&output, "debug build");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(&format!("{status} helper")), "{stderr}");
+        assert!(stderr.contains(&format!("{status} app")), "{stderr}");
+        f.run(b"true 42\n");
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn streamed_native_link_matches_buffered_output_and_preserves_failed_links() {
+    let f = Fixture::new();
+    f.write("main.rs", "fn main() { println!(\"streamed link\"); }\n");
+    let path = f.path().join("target/flux/debug/app");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let build = |stream| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fluxc"));
+        command
+            .args(["build", "main.rs", "-o"])
+            .arg(&path)
+            .current_dir(f.path())
+            .env_remove("FLUX_EXPERIMENT_STREAM_NATIVE_LINK");
+        if stream {
+            command.env("FLUX_EXPERIMENT_STREAM_NATIVE_LINK", "1");
+        }
+        support::process::run(
+            &mut command,
+            f.path(),
+            "native link",
+            Duration::from_secs(120),
+        )
+        .completed()
+    };
+    support::oracle::success(&build(false), "buffered native link");
+    let expected = std::fs::read(&path).unwrap();
+    support::oracle::success(&build(true), "streamed native link");
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    f.run(b"streamed link\n");
+
+    f.write(
+        "main.rs",
+        "unsafe extern \"C\" { fn flux_test_missing_link_symbol(); }\n\
+         fn main() { unsafe { flux_test_missing_link_symbol() } }\n",
+    );
+    let failure = build(true);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("flux_test_missing_link_symbol"));
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+}
+
+#[test]
 fn build_scripts_without_directives_track_package_files() {
     let f = Fixture::new();
     f.write(
@@ -630,9 +721,20 @@ fn parallel_library_build_preserves_the_last_graph_on_backend_failure() {
     let leaf = "#[inline(never)] pub fn value() -> u32 { 42 }\npub fn identity<T>(value: T) -> T { value }";
     f.write("leaf/src/lib.rs", leaf);
     let args = ["--lib", "--timings", "-j4"];
-    let first = f.success(&args, "");
+    let build = || {
+        let mut command = f.command(&args, "");
+        command.env("FLUX_EXPERIMENT_PIPELINE_ENCODING", "1");
+        support::process::run(&mut command, f.path(), "build", Duration::from_secs(120)).completed()
+    };
+    let success = || {
+        let output = build();
+        support::oracle::success(&output, "native Flux crate build");
+        assert!(!f.path().join("compiler-was-called").exists());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let first = success();
     assert!(first.contains("Metadata ready leaf"), "{first}");
-    let warm = f.success(&args, "");
+    let warm = success();
     for name in ["leaf", "middle", "app"] {
         assert!(warm.contains(&format!("Fresh {name}")), "{warm}");
     }
@@ -660,7 +762,7 @@ fn parallel_library_build_preserves_the_last_graph_on_backend_failure() {
             "{leaf}\npub fn native_error() {{ unsafe {{ core::arch::asm!(\"flux_invalid_instruction\") }} }}"
         ),
     );
-    let failed = f.build(&args, "");
+    let failed = build();
     assert!(!failed.status.success());
     let message = String::from_utf8(failed.stderr).unwrap();
     assert!(message.contains("Metadata ready leaf"), "{message}");
@@ -676,7 +778,7 @@ fn parallel_library_build_preserves_the_last_graph_on_backend_failure() {
     }));
 
     f.write("leaf/src/lib.rs", &leaf.replace("42", "43"));
-    f.success(&args, "");
+    success();
     f.write("main.rs", "fn main() { println!(\"{}\", app::answer()); }");
     let app = saved()
         .into_keys()
@@ -926,7 +1028,7 @@ fn native_cutoff_reuses_dependency_objects_and_tracks_edits() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn optimized_executable_reuses_current_dependency_specializations() {
+fn native_executable_reuses_current_dependency_specializations() {
     let f = Fixture::new();
     let staged = scratch::Scratch::new(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/native-build-staging"),
@@ -940,12 +1042,13 @@ fn optimized_executable_reuses_current_dependency_specializations() {
         .env_remove("FLUX_BUILTINS_SOURCE")
         .output()
         .unwrap();
-    support::oracle::success(&stage, "stage built-ins for the release fixture");
+    support::oracle::success(&stage, "stage built-ins for the native fixture");
     f.write(
         "Cargo.toml",
         "[workspace]\nmembers=['helper']\ndefault-members=['.']\n\
          [package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
-         [dependencies]\nhelper={path='helper'}\n[profile.release]\npanic='abort'\n",
+         [dependencies]\nhelper={path='helper'}\n[profile.release]\npanic='abort'\n\
+         [profile.dev]\npanic='abort'\n",
     );
     f.write(
         "Cargo.lock",
@@ -957,17 +1060,16 @@ fn optimized_executable_reuses_current_dependency_specializations() {
         "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
     );
     let helper = |offset: u32| {
+        let fixture = include_str!("../../../tests/run/specialized_closure_sum.rs");
         f.write(
             "helper/src/lib.rs",
             &format!(
-                "static VALUES: [u32; 3] = [1, 3, 7];\n\
+                "{fixture}\n\
                  #[track_caller] pub fn location() -> &'static str {{\n\
                      std::panic::Location::caller().file()\n\
                  }}\n\
                  pub fn value() -> u32 {{\n\
-                     let values = VALUES.iter().map(|v| v * 2).collect::<Vec<_>>();\n\
-                     let sum: Box<dyn Fn() -> u32> = Box::new(move || values.iter().sum());\n\
-                     sum() + {offset}\n\
+                     specialized_closure_sum({offset})\n\
                  }}\n"
             ),
         );
@@ -984,18 +1086,28 @@ fn optimized_executable_reuses_current_dependency_specializations() {
             ),
         );
     };
-    let run_build = |args: &[&str]| {
+    let run_with_policy = |args: &[&str], compact_debug: bool| {
         let mut command = f.command_from(&wrapper, args, "");
         command
             .env_remove("FLUX_BUILTINS_SOURCE")
-            .env_remove("FLUX_EXPERIMENTAL_NATIVE_LINK");
+            .env_remove("FLUX_EXPERIMENTAL_NATIVE_LINK")
+            .env_remove("FLUX_EXPERIMENT_COMPACT_DEBUG")
+            .env("FLUX_DAEMON", "0")
+            .env("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "1");
+        if compact_debug {
+            command.env("FLUX_EXPERIMENT_COMPACT_DEBUG", "1");
+        }
+        if !args.contains(&"--release") {
+            command.env("FLUX_BACKEND_UNITS", "4");
+        }
         let built =
             support::process::run(&mut command, f.path(), "build", Duration::from_secs(120))
                 .completed();
-        support::oracle::success(&built, "release fixture build");
+        support::oracle::success(&built, "native fixture build");
         assert!(!f.path().join("compiler-was-called").exists());
         String::from_utf8(built.stderr).unwrap()
     };
+    let run_build = |args: &[&str]| run_with_policy(args, false);
     let release = f.path().join("target/flux/release");
     let build = |target: &str, expected: &str| {
         let log = run_build(&["--release", "--timings", "--bin", target]);
@@ -1082,6 +1194,46 @@ fn optimized_executable_reuses_current_dependency_specializations() {
     let launcher = changed.find("Compiling app").expect(&changed);
     assert!(prepared < launcher, "{changed}");
     assert_ne!(std::fs::read(&cache).unwrap()[..32], original[..32]);
+
+    let debug = f
+        .path()
+        .join("target/flux/debug/app.dependency-specializations");
+    let build_debug = |word: &str, value: u32, compact: bool| {
+        consumer("src/main.rs", word);
+        let log = run_with_policy(&["--timings", "--bin", "app"], compact);
+        f.run(format!("{value} true {word}\n").as_bytes());
+        log
+    };
+    let first = build_debug("debug", 27, false);
+    assert!(
+        first.contains("dependency specialization cache write"),
+        "{first}"
+    );
+    let debug_object = std::fs::read(&debug).unwrap();
+    let units = debug.with_extension("specializations.backend-units");
+    assert!(units.join("unit-0.json").is_file());
+    assert!(!units.join("unit-0.o").exists());
+    let edited = build_debug("debug edit", 27, false);
+    assert!(
+        edited.contains("reused compiled dependency specializations"),
+        "{edited}"
+    );
+    assert_eq!(std::fs::read(&debug).unwrap(), debug_object);
+
+    let compact = build_debug("compact", 27, true);
+    assert!(
+        compact.contains("dependency specialization cache write"),
+        "{compact}"
+    );
+    let compact_object = std::fs::read(&debug).unwrap();
+    assert_ne!(compact_object[..32], debug_object[..32]);
+    helper(7);
+    let changed = build_debug("dependency edit", 29, true);
+    assert!(
+        changed.contains("dependency specialization cache write"),
+        "{changed}"
+    );
+    assert_ne!(std::fs::read(&debug).unwrap()[..32], compact_object[..32]);
 }
 
 #[test]

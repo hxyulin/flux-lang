@@ -1,6 +1,11 @@
 //! Assembly of checked semantic sections into a Fluxlib archive.
 
 mod fresh_record;
+mod name_filter;
+mod specialization;
+mod staged_archive;
+
+use std::path::PathBuf;
 
 use flux_hir::flib::{
     CrateIndices, Decode, DecodedItems, Decoder, Encode, Encoder, IdMap, ItemArchiveLayout,
@@ -8,6 +13,7 @@ use flux_hir::flib::{
 };
 use flux_hir::{CrateId, ItemTree, SourceDb};
 use flux_mir::FileMir;
+use flux_mir::flib::{DeferredMirFile, EncodedFunctionGroups, FunctionGroupReuse};
 use flux_ty::Signatures;
 use flux_ty::flib::DecodedSignatureRows;
 
@@ -19,18 +25,57 @@ struct ArtifactIndex {
     archive: ArchiveIndex,
     metadata: MetadataIndex,
     read: ArchiveRead,
+    linkage: Linkage,
+    deferred_stamp: Option<super::executable::Stamp>,
+}
+
+#[derive(Debug, Default)]
+struct Linkage {
+    namespace: Option<[u8; 32]>,
+    object_checksum: Option<[u8; 32]>,
+    /// Validated instance stream, relative to the metadata member.
+    requirements: std::ops::Range<usize>,
+    requirements_digest: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArchiveRead {
     Full,
     Metadata,
+    SplitObjects,
 }
 
 impl ArtifactIndex {
     fn decode(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode_full(bytes, false)
+    }
+
+    fn decode_full(bytes: &[u8], parallel: bool) -> Result<Self, String> {
         let archive = super::time("archive decode", || ArchiveIndex::decode(bytes))
             .map_err(|e| e.to_string())?;
+        const MIN_PARALLEL_MEMBER: usize = 2 * 1024 * 1024;
+        if parallel
+            && archive.metadata.len() >= MIN_PARALLEL_MEMBER
+            && let Some(object) = archive.object(bytes)
+            && object.len() >= MIN_PARALLEL_MEMBER
+            && let workers = crate::backend_workers::limit().get()
+            && let borrowed = (workers == 1)
+                .then(|| crate::backend_workers::borrow(std::time::Duration::ZERO))
+                .flatten()
+            && (workers > 1 || borrowed.is_some())
+        {
+            // Both checksums cover disjoint slices of the same captured
+            // archive. Keep the metadata error first even if both are invalid.
+            return std::thread::scope(|scope| {
+                let hash = || super::time("overlapped object checksum", || super::digest(object));
+                let worker = std::thread::Builder::new().spawn_scoped(scope, hash).ok();
+                Self::from_framing_with_hash(archive, bytes, ArchiveRead::Full, || {
+                    Some(worker.map_or_else(hash, |worker| {
+                        worker.join().expect("archive checksum worker panicked")
+                    }))
+                })
+            });
+        }
         Self::from_framing(archive, bytes, ArchiveRead::Full)
     }
 
@@ -39,28 +84,46 @@ impl ArtifactIndex {
         bytes: &[u8],
         read: ArchiveRead,
     ) -> Result<Self, String> {
+        let object = if read == ArchiveRead::Full {
+            archive.object(bytes)
+        } else {
+            None
+        };
+        Self::from_framing_with_hash(archive, bytes, read, || object.map(super::digest))
+    }
+
+    fn from_framing_with_hash(
+        archive: ArchiveIndex,
+        bytes: &[u8],
+        read: ArchiveRead,
+        object_hash: impl FnOnce() -> Option<[u8; 32]>,
+    ) -> Result<Self, String> {
         let compiler = compiler_identity()?;
         let metadata_bytes = match read {
             ArchiveRead::Full => archive.metadata(bytes),
-            ArchiveRead::Metadata => bytes,
+            ArchiveRead::Metadata | ArchiveRead::SplitObjects => bytes,
         };
         let metadata = super::time("metadata envelope", || {
             MetadataIndex::decode(metadata_bytes, compiler)
         })
         .map_err(|e| e.to_string())?;
-        let index = Self {
+        let mut index = Self {
             archive,
             metadata,
             read,
+            linkage: Linkage::default(),
+            deferred_stamp: None,
         };
-        super::time("linkage validation", || validate_linkage(index.view(bytes)))?;
+        index.linkage = super::time("linkage validation", || {
+            validate_linkage(index.view(bytes), object_hash)
+        })?;
         Ok(index)
     }
 
     fn metadata_start(&self) -> usize {
         match self.read {
             ArchiveRead::Full => self.archive.metadata.start,
-            ArchiveRead::Metadata => 0,
+            ArchiveRead::Metadata | ArchiveRead::SplitObjects => 0,
         }
     }
 
@@ -79,7 +142,7 @@ impl<'a> ArtifactView<'a> {
     fn metadata_bytes(self) -> &'a [u8] {
         match self.index.read {
             ArchiveRead::Full => self.index.archive.metadata(self.bytes),
-            ArchiveRead::Metadata => self.bytes,
+            ArchiveRead::Metadata | ArchiveRead::SplitObjects => self.bytes,
         }
     }
 
@@ -88,6 +151,10 @@ impl<'a> ArtifactView<'a> {
             .metadata
             .section(self.metadata_bytes(), tag)
             .ok_or_else(|| format!("missing flux metadata section {tag}"))
+    }
+
+    fn requirements(self) -> &'a [u8] {
+        &self.metadata_bytes()[self.index.linkage.requirements.clone()]
     }
 
     fn object(self) -> Option<&'a [u8]> {
@@ -99,6 +166,17 @@ impl<'a> ArtifactView<'a> {
     fn has_object(self) -> bool {
         self.index.archive.has_object()
     }
+
+    fn checked_hir(self) -> Option<CheckedHir> {
+        std::env::var_os("FLUX_EXPERIMENT_CHECK_ADDITIONS")?;
+        let range = self.index.metadata.section_range(3)?;
+        let digest = *blake3::hash(self.metadata_bytes().get(range.clone())?).as_bytes();
+        let start = self.index.archive.metadata.start;
+        Some(CheckedHir {
+            bytes: start + range.start..start + range.end,
+            digest,
+        })
+    }
 }
 
 /// An exact crate identity already present in a compilation.
@@ -109,7 +187,15 @@ pub struct Dependency {
     pub hash: [u8; 32],
     /// The crate hash, which changes with any of its code.
     pub content: [u8; 32],
+    /// A producer's native symbol namespace, when it differs from `hash`.
+    pub native_namespace: Option<[u8; 32]>,
     pub indices: CrateIndices,
+}
+
+impl Dependency {
+    pub(crate) fn native_identity(&self) -> (CrateId, [u8; 32]) {
+        (self.krate, self.native_namespace.unwrap_or(self.hash))
+    }
 }
 
 /// A decoded dependency's reusable object and identity.
@@ -143,9 +229,51 @@ pub(crate) fn crate_hash_with_indices(
     dependencies: &[Dependency],
     configuration: &[u8],
 ) -> Result<[u8; 32], String> {
+    Ok(source_hash(items, krate, indices, dependencies, configuration, None)?.hash)
+}
+
+/// Names in the local part use the archive's dependency slots. Binding
+/// their identities separately lets a daemon reuse this digest without
+/// retaining the source, macro token streams or encoded interface.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalHash([u8; 32]);
+
+impl LocalHash {
+    pub(crate) fn bind(
+        self,
+        configuration: &[u8],
+        dependencies: impl IntoIterator<Item = [u8; 32]>,
+    ) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.0);
+        hash.update((configuration.len() as u64).to_le_bytes());
+        hash.update(configuration);
+        for dependency in dependencies {
+            hash.update(dependency);
+        }
+        hash.finalize().into()
+    }
+}
+
+pub(crate) struct SourceHash {
+    pub hash: [u8; 32],
+    pub local: LocalHash,
+}
+
+/// Replaying a prior root text is only useful for verifying an edit. All
+/// other sources, expansion observations and configuration remain current.
+pub(crate) fn source_hash(
+    items: &ItemTree,
+    krate: CrateId,
+    indices: &CrateIndices,
+    dependencies: &[Dependency],
+    configuration: &[u8],
+    prior_root: Option<&str>,
+) -> Result<SourceHash, String> {
     let mut e = Encoder::new();
     let encode = |result: Result<(), flux_hir::flib::Error>| result.map_err(|e| e.to_string());
-    encode("FLIB-CRATE-ID-v2".encode(&mut e))?;
+    encode("FLIB-CRATE-ID-v3".encode(&mut e))?;
     encode(compiler_identity()?.as_slice().encode(&mut e))?;
     let data = items
         .crates
@@ -153,7 +281,6 @@ pub(crate) fn crate_hash_with_indices(
         .ok_or("invalid crate identity")?;
     encode(data.name.encode(&mut e))?;
     encode(data.edition.encode(&mut e))?;
-    encode(configuration.encode(&mut e))?;
     encode(data.compilation_dir.encode(&mut e))?;
     encode(data.environment.as_deref().encode(&mut e))?;
     encode(data.cfg.as_deref().encode(&mut e))?;
@@ -164,15 +291,26 @@ pub(crate) fn crate_hash_with_indices(
             .get(&flux_hir::FileId(index))
             .ok_or("missing crate source")?;
         if file.expansion_of.is_none() {
-            sources.push((&file.path, file.text()));
+            let text = if items.modules[data.root].file.0 == index {
+                prior_root.unwrap_or_else(|| file.text())
+            } else {
+                file.text()
+            };
+            sources.push((&file.path, text));
         }
     }
     encode(sources.encode(&mut e))?;
     // Observations are a hash input, not one bounded metadata record.
     // Digest the complete stream before encoding it in the crate identity.
+    let mut slots: Vec<_> = dependencies.iter().collect();
+    if data.package.is_none() {
+        // Standalone callers may supply externs in any order, even before
+        // deduplicating by hash. Break ties consistently within this graph.
+        slots.sort_by_key(|d| (d.hash, d.krate.0));
+    }
     data.with_tracked_inputs(|tracked| {
         let observations =
-            expansion_observations(items, krate, indices, dependencies, &tracked.macro_outputs)?;
+            expansion_observations(items, krate, indices, &slots, &tracked.macro_outputs)?;
         encode(crate::flib::digest(&observations).as_slice().encode(&mut e))?;
         let files: Vec<_> = tracked
             .files
@@ -184,19 +322,19 @@ pub(crate) fn crate_hash_with_indices(
     })?;
     let mut aliases = Vec::new();
     for (alias, krate) in &data.dependencies {
-        let hash = dependencies
+        let slot = slots
             .iter()
-            .find(|d| d.krate == *krate)
-            .ok_or("missing dependency identity")?
-            .hash;
-        aliases.push((alias.as_str(), hash.to_vec()));
+            .position(|d| d.krate == *krate)
+            .ok_or("missing dependency identity")?;
+        aliases.push((alias.as_str(), slot));
     }
     aliases.sort();
     encode(aliases.encode(&mut e))?;
-    let mut hashes: Vec<_> = dependencies.iter().map(|d| d.hash.to_vec()).collect();
-    hashes.sort();
-    encode(hashes.encode(&mut e))?;
-    Ok(crate::flib::digest(&e.into_bytes()))
+    let local = LocalHash(crate::flib::digest(&e.into_bytes()));
+    Ok(SourceHash {
+        hash: local.bind(configuration, slots.iter().map(|d| d.hash)),
+        local,
+    })
 }
 
 // Host macros can observe undeclared inputs. Hash their actual tokens and
@@ -205,11 +343,9 @@ fn expansion_observations(
     items: &ItemTree,
     krate: CrateId,
     own: &CrateIndices,
-    dependencies: &[Dependency],
+    dependencies: &[&Dependency],
     macro_outputs: &[Vec<flux_hir::ProcMacroToken>],
 ) -> Result<Vec<u8>, String> {
-    let mut dependencies: Vec<_> = dependencies.iter().collect();
-    dependencies.sort_by_key(|d| d.hash);
     // The embedded macros are implicit imports. Compiler identity already
     // covers them, even for callers that supply no explicit dependencies.
     let mut implicit: Vec<_> = items
@@ -287,7 +423,7 @@ pub struct CheckedCrate<'a> {
 /// Writes already checked metadata. This function never checks or lowers source.
 pub fn write_checked(checked: CheckedCrate<'_>) -> Result<Vec<u8>, String> {
     let indices = CrateIndices::collect(checked.items, checked.krate);
-    write_checked_with_indices(checked, &indices, &[], &std::cell::OnceCell::new())
+    write_checked_with_indices(checked, &indices, &[], &std::cell::OnceCell::new(), None)
 }
 
 pub(crate) fn write_checked_with_indices(
@@ -295,7 +431,231 @@ pub(crate) fn write_checked_with_indices(
     indices: &CrateIndices,
     checked_dependencies: &[u8],
     function_summary: &std::cell::OnceCell<Option<flux_mir::imported::FunctionSummary>>,
+    native_namespace: Option<[u8; 32]>,
 ) -> Result<Vec<u8>, String> {
+    let archive = encode_checked_sections(
+        &checked,
+        indices,
+        function_summary,
+        PriorSections::default(),
+        false,
+        native_namespace,
+        None,
+    )?
+    .archive(checked.object, checked.freshness, checked_dependencies)?;
+    archive.encode().map_err(|e| e.to_string())
+}
+
+/// Encoded sections shared by the pipeline's metadata-only archive and
+/// the final linkable archive for the same checked crate.
+pub(crate) struct CheckedSections {
+    metadata: Metadata,
+    target: String,
+    requirements: Vec<u8>,
+    mir_groups: Option<EncodedFunctionGroups>,
+    native_namespace: Option<[u8; 32]>,
+}
+
+pub(crate) struct ArchivePublication<'a> {
+    pub announce: &'a dyn Fn() -> Result<(), String>,
+    pub sync_cache: bool,
+}
+
+/// An encoded linkage list from a successful build with the same item mapping.
+pub(crate) struct EncodedRequirements {
+    instances: Box<[flux_ty::Instance]>,
+    bytes: Box<[u8]>,
+}
+
+pub(crate) struct EncodedMirGroups {
+    bytes: Vec<u8>,
+    groups: EncodedFunctionGroups,
+}
+
+pub(crate) struct MirGroupEdit {
+    pub previous: EncodedMirGroups,
+    pub changed: std::collections::BTreeSet<flux_hir::FunctionId>,
+    pub changed_closures: Option<std::collections::BTreeSet<flux_hir::FunctionId>>,
+}
+
+#[derive(Default)]
+pub(crate) struct PriorSections {
+    pub(crate) requirements: Option<EncodedRequirements>,
+    pub(crate) mir: Option<MirGroupEdit>,
+    pub(crate) declarations: EncodedDeclarations,
+}
+
+#[derive(Default)]
+pub(crate) struct EncodedDeclarations {
+    pub(crate) signatures: Option<Vec<u8>>,
+    pub(crate) summary: Option<Vec<u8>>,
+}
+
+impl CheckedSections {
+    pub(crate) fn archive(
+        &mut self,
+        object: Option<Vec<u8>>,
+        freshness: Option<&super::freshness::Snapshot>,
+        checked_dependencies: &[u8],
+    ) -> Result<Archive, String> {
+        let checksum = super::time("object checksum write", || {
+            object.as_ref().map(|bytes| super::digest(bytes))
+        });
+        self.finish_metadata(checksum, freshness, checked_dependencies)?;
+        let metadata = self.metadata.encode().map_err(|e| e.to_string())?;
+        Ok(Archive { metadata, object })
+    }
+
+    pub(crate) fn encode_pipeline_archive(&mut self) -> Result<Vec<u8>, String> {
+        self.finish_metadata(None, None, &[])?;
+        super::archive_stream::encode_metadata(&self.metadata)
+    }
+
+    pub(crate) fn write_streamed_archive(
+        &mut self,
+        path: &std::path::Path,
+        objects: Option<&[Vec<u8>]>,
+        freshness: Option<&super::freshness::Snapshot>,
+        checked_dependencies: &[u8],
+        announce_stage: Option<ArchivePublication<'_>>,
+    ) -> Result<(), String> {
+        let objects = objects
+            .map(super::archive_stream::Objects::new)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        if let Some(objects) = objects.as_ref()
+            && crate::backend_workers::limit().get() > 1
+            && std::env::var_os("FLUX_EXPERIMENT_OVERLAP_ARCHIVE_WRITE").is_some()
+            && objects.len() >= 1024 * 1024
+        {
+            // The checksum is always 32 bytes, so its value cannot move the
+            // object member. Encode the freshness sections only once.
+            self.finish_metadata(Some([0; 32]), freshness, checked_dependencies)?;
+            return super::archive_stream::write_overlapping(
+                path,
+                &self.metadata,
+                objects,
+                announce_stage,
+                |checksum| self.encode_linkage(Some(checksum)),
+            )
+            .map_err(|error| format!("cannot write {}: {error}", path.display()));
+        }
+        #[cfg(not(unix))]
+        let _ = announce_stage;
+        let checksum = super::time("object checksum write", || {
+            objects
+                .as_ref()
+                .map(super::archive_stream::Objects::checksum)
+        });
+        self.finish_metadata(checksum, freshness, checked_dependencies)?;
+        super::archive_stream::write_atomic(path, &self.metadata, objects.as_ref())
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    }
+
+    fn finish_metadata(
+        &mut self,
+        checksum: Option<[u8; 32]>,
+        freshness: Option<&super::freshness::Snapshot>,
+        checked_dependencies: &[u8],
+    ) -> Result<(), String> {
+        // The section vector stores tags 1 through 9 in order.
+        self.metadata.sections[1].bytes = freshness
+            .map(super::freshness::Snapshot::to_bytes)
+            .transpose()?
+            .unwrap_or_default();
+        self.metadata.sections[3].bytes = checked_dependencies.to_vec();
+        self.metadata.sections[8].bytes = self.encode_linkage(checksum)?;
+        Ok(())
+    }
+
+    fn encode_linkage(&self, checksum: Option<[u8; 32]>) -> Result<Vec<u8>, String> {
+        let mut linkage = Encoder::new();
+        (2u32, &self.target, checksum.map(|hash| hash.to_vec()))
+            .encode(&mut linkage)
+            .map_err(|e| e.to_string())?;
+        linkage
+            .blob(&self.requirements)
+            .map_err(|e| e.to_string())?;
+        if let Some(namespace) = self.native_namespace {
+            namespace
+                .as_slice()
+                .encode(&mut linkage)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(linkage.into_bytes())
+    }
+
+    pub(crate) fn retain_requirements(
+        self,
+        instances: Vec<flux_ty::Instance>,
+    ) -> Option<EncodedRequirements> {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        let size = self.requirements.len() + std::mem::size_of_val(instances.as_slice());
+        (size <= MAX_BYTES).then(|| EncodedRequirements {
+            instances: instances.into_boxed_slice(),
+            bytes: self.requirements.into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn mir_group_counts(&self) -> Option<(usize, usize)> {
+        self.mir_groups
+            .as_ref()
+            .map(EncodedFunctionGroups::group_counts)
+    }
+
+    pub(crate) fn closure_group_counts(&self) -> Option<(usize, usize)> {
+        self.mir_groups.as_ref()?.closure_group_counts()
+    }
+
+    pub(crate) fn take_mir_groups(&mut self) -> Option<EncodedMirGroups> {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        let groups = self.mir_groups.take()?;
+        let bytes = &mut self.metadata.sections[7].bytes;
+        (bytes.capacity() <= MAX_BYTES).then(|| EncodedMirGroups {
+            bytes: std::mem::take(bytes),
+            groups,
+        })
+    }
+
+    pub(crate) fn take_declarations(&mut self) -> EncodedDeclarations {
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        let take = |section: &mut Section| {
+            (section.bytes.capacity() <= MAX_BYTES).then(|| std::mem::take(&mut section.bytes))
+        };
+        EncodedDeclarations {
+            signatures: take(&mut self.metadata.sections[4]),
+            summary: take(&mut self.metadata.sections[5]),
+        }
+    }
+}
+
+fn encode_identity(
+    name: &str,
+    hash: [u8; 32],
+    dependencies: impl Iterator<Item = [u8; 32]>,
+    content: [u8; 32],
+) -> Result<Encoder, flux_hir::flib::Error> {
+    let mut identity = Encoder::new();
+    name.encode(&mut identity)?;
+    hash.as_slice().encode(&mut identity)?;
+    let hashes: Vec<_> = dependencies.map(|hash| hash.to_vec()).collect();
+    hashes.encode(&mut identity)?;
+    content.as_slice().encode(&mut identity)?;
+    Ok(identity)
+}
+
+/// Encodes the checked crate. Reused requirements must use the same artifact
+/// ID mapping as the current crate.
+pub(crate) fn encode_checked_sections(
+    checked: &CheckedCrate<'_>,
+    indices: &CrateIndices,
+    function_summary: &std::cell::OnceCell<Option<flux_mir::imported::FunctionSummary>>,
+    previous: PriorSections,
+    retain_mir: bool,
+    native_namespace: Option<[u8; 32]>,
+    artifact_mapping: Option<IdMap>,
+) -> Result<CheckedSections, String> {
     let CheckedCrate {
         items,
         sigs,
@@ -304,106 +664,124 @@ pub(crate) fn write_checked_with_indices(
         hash,
         content,
         dependencies,
-        object,
         required_instances,
-        freshness,
-    } = checked;
-    let ids = artifact_ids(indices, krate, dependencies)?;
-    let mut identity = Encoder::new();
-    items.crates[krate.0 as usize]
-        .name
-        .encode(&mut identity)
-        .map_err(|e| e.to_string())?;
-    hash.as_slice()
-        .encode(&mut identity)
-        .map_err(|e| e.to_string())?;
-    let hashes: Vec<_> = dependencies.iter().map(|d| d.hash.to_vec()).collect();
-    hashes.encode(&mut identity).map_err(|e| e.to_string())?;
-    content
-        .as_slice()
-        .encode(&mut identity)
-        .map_err(|e| e.to_string())?;
+        ..
+    } = *checked;
+    let ids = super::time("artifact ID mapping", || {
+        artifact_mapping.map_or_else(|| artifact_ids(indices, krate, dependencies), Ok)
+    })?;
+    let mut identity = encode_identity(
+        items.crates[krate.0 as usize].name.as_str(),
+        hash,
+        dependencies.iter().map(|d| d.hash),
+        content,
+    )
+    .map_err(|e| e.to_string())?;
     let mut names = Encoder::with_ids(ids);
     super::time("HIR encode", || {
         flux_hir::flib::write_items_with_indices(items, krate, indices, &mut names)
     })
     .map_err(|e| names.describe(&e, items))?;
-    let mut types = Encoder::with_ids(std::mem::take(&mut names.ids));
-    super::time("signature encode", || sigs.encode_flib(&mut types))
-        .map_err(|e| types.describe(&e, items))?;
-    validate_required_instances(items, required_instances)?;
-    let mut requirements = Encoder::with_ids(std::mem::take(&mut types.ids));
-    required_instances
-        .encode(&mut requirements)
-        .map_err(|e| e.to_string())?;
-    let mut bodies = Encoder::with_ids(std::mem::take(&mut requirements.ids));
-    super::time("MIR encode", || {
-        if mir
-            .encode_crate_flib(&mut bodies, true, items, sigs)
-            .is_err()
-        {
-            // Restarted allocation tables can require more space than a
-            // single stream when functions share a large constant.
-            bodies = Encoder::with_ids(std::mem::take(&mut bodies.ids));
-            mir.encode_crate_flib(&mut bodies, false, items, sigs)?;
+    let ids = std::mem::take(&mut names.ids);
+    let (ids, types) = if let Some(bytes) = previous.declarations.signatures {
+        super::time("reused encoded signatures", || (ids, bytes))
+    } else {
+        let mut types = Encoder::with_ids(ids);
+        super::time("signature encode", || sigs.encode_flib(&mut types))
+            .map_err(|e| types.describe(&e, items))?;
+        (std::mem::take(&mut types.ids), types.into_bytes())
+    };
+    let requirements = previous.requirements.and_then(|old| {
+        super::time("object requirements lookup", || {
+            (old.instances.as_ref() == required_instances).then_some(old.bytes)
+        })
+    });
+    let (ids, requirements) = if let Some(bytes) = requirements {
+        super::time("reused object requirements", || (ids, bytes.into_vec()))
+    } else {
+        super::time("object requirements encode", || {
+            super::time("object requirements validation", || {
+                validate_required_instances(items, required_instances)
+            })?;
+            let mut encoder = Encoder::with_ids(ids);
+            required_instances
+                .encode(&mut encoder)
+                .map_err(|e| e.to_string())?;
+            let ids = std::mem::take(&mut encoder.ids);
+            Ok::<_, String>((ids, encoder.into_bytes()))
+        })?
+    };
+    let mut bodies = Encoder::with_ids(ids);
+    let mir_groups = super::time("MIR encode", || {
+        let encoded = if retain_mir {
+            let previous = previous.mir.as_ref().map(|edit| FunctionGroupReuse {
+                bytes: &edit.previous.bytes,
+                groups: &edit.previous.groups,
+                changed: &edit.changed,
+                changed_closures: edit.changed_closures.as_ref(),
+            });
+            mir.encode_crate_flib_reusing(&mut bodies, items, sigs, previous)
+        } else {
+            mir.encode_crate_flib(&mut bodies, true, items, sigs)
+                .map(|()| None)
+        };
+        if let Ok(groups) = encoded {
+            if groups
+                .as_ref()
+                .is_some_and(EncodedFunctionGroups::reused_tail)
+            {
+                super::time("reused MIR constants", || ());
+            }
+            return Ok(groups);
         }
-        Ok::<_, flux_hir::flib::Error>(())
+        // Restarted allocation tables can require more space than a
+        // single stream when functions share a large constant.
+        bodies = Encoder::with_ids(std::mem::take(&mut bodies.ids));
+        mir.encode_crate_flib(&mut bodies, false, items, sigs)?;
+        Ok::<_, flux_hir::flib::Error>(None)
     })
     .map_err(|e| e.to_string())?;
-    let summary = super::time("function summary encode", || {
-        let mut encoder = Encoder::with_ids(std::mem::take(&mut bodies.ids));
-        if let Some(summary) = function_summary.get_or_init(|| {
-            flux_mir::imported::FunctionSummary::collect(mir, items, &indices.functions)
-        }) && summary.encode(&mut encoder).is_ok()
-        {
-            encoder.into_bytes()
-        } else {
-            Vec::new()
-        }
-    });
+    drop(previous.mir);
+    let summary = if let Some(bytes) = previous.declarations.summary {
+        super::time("reused encoded function summary", || bytes)
+    } else {
+        super::time("function summary encode", || {
+            let mut encoder = Encoder::with_ids(std::mem::take(&mut bodies.ids));
+            if let Some(summary) = function_summary.get_or_init(|| {
+                flux_mir::imported::FunctionSummary::collect(mir, items, &indices.functions)
+            }) && summary.encode(&mut encoder).is_ok()
+            {
+                encoder.into_bytes()
+            } else {
+                Vec::new()
+            }
+        })
+    };
     let mut summary = Some(summary);
-    let mut linkage = Encoder::new();
-    let target = artifact_target()?;
-    (
-        2u32,
-        target,
-        object
-            .as_ref()
-            .map(|bytes| crate::flib::digest(bytes).to_vec()),
-    )
-        .encode(&mut linkage)
-        .map_err(|e| e.to_string())?;
-    linkage
-        .blob(&requirements.into_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut freshness = freshness
-        .map(super::freshness::Snapshot::to_bytes)
-        .transpose()?;
+    let mut types = Some(types);
     let sections = (1..=9)
         .map(|tag| Section {
             tag,
             bytes: match tag {
                 1 => identity_bytes(&mut identity),
-                2 => freshness.take().unwrap_or_default(),
                 3 => identity_bytes(&mut names),
-                4 => checked_dependencies.to_vec(),
-                5 => identity_bytes(&mut types),
+                5 => types.take().unwrap_or_default(),
                 6 => summary.take().unwrap_or_default(),
                 8 => identity_bytes(&mut bodies),
-                9 => identity_bytes(&mut linkage),
                 _ => Vec::new(),
             },
         })
         .collect();
-    let metadata = Metadata {
-        compiler: compiler_identity()?,
-        sections,
-    }
-    .encode()
-    .map_err(|e| e.to_string())?;
-    Archive { metadata, object }
-        .encode()
-        .map_err(|e| e.to_string())
+    Ok(CheckedSections {
+        metadata: Metadata {
+            compiler: compiler_identity()?,
+            sections,
+        },
+        target: artifact_target()?,
+        requirements,
+        mir_groups,
+        native_namespace,
+    })
 }
 pub(crate) fn artifact_ids(
     indices: &CrateIndices,
@@ -422,11 +800,17 @@ pub(crate) fn artifact_ids(
     Ok(ids)
 }
 
+pub(crate) struct LibraryInterface {
+    pub(crate) hash: [u8; 32],
+    pub(crate) local: LocalHash,
+    pub(crate) source_ends: Option<Vec<(flux_hir::FileId, u32)>>,
+}
+
 /// Hashes what a dependent compiled without optimization reads from a
 /// library: its items and signatures without source positions, the bodies
-/// `instantiated` selects plus every closure and constant, with their panic
-/// locations, and its dependencies' own interface hashes. An edit to the
-/// body of any other function keeps the hash, so dependents are reused.
+/// `instantiated` selects plus every closure and constant, with source
+/// positions where they can affect code, and its dependencies' interface
+/// hashes. An edit to a private body can keep the hash and reuse dependents.
 ///
 /// A `checked` library's dependents generate no code, so they read only the
 /// closures they can name: those of functions they instantiate and of
@@ -440,9 +824,11 @@ pub(crate) fn interface_hash(
     checked: &CheckedCrate<'_>,
     indices: &CrateIndices,
     configuration: &[u8],
+    function_summary: &std::cell::OnceCell<Option<flux_mir::imported::FunctionSummary>>,
     instantiated: impl Fn(flux_hir::FunctionId) -> bool,
     checked_only: bool,
-) -> Result<[u8; 32], String> {
+    track_positions: bool,
+) -> Result<LibraryInterface, String> {
     use flux_hir::flib::{Positions, SourceLines};
     let CheckedCrate {
         items,
@@ -454,7 +840,7 @@ pub(crate) fn interface_hash(
     } = *checked;
     let error = |e: flux_hir::flib::Error| e.to_string();
     let mut e = Encoder::new();
-    "flux-interface-v1".encode(&mut e).map_err(error)?;
+    "flux-interface-v3".encode(&mut e).map_err(error)?;
     compiler_identity()?
         .as_slice()
         .encode(&mut e)
@@ -463,32 +849,51 @@ pub(crate) fn interface_hash(
         .name
         .encode(&mut e)
         .map_err(error)?;
-    configuration.encode(&mut e).map_err(error)?;
-    let hashes: Vec<_> = dependencies.iter().map(|d| d.hash.to_vec()).collect();
-    hashes.encode(&mut e).map_err(error)?;
     let mut section = Encoder::with_ids(artifact_ids(indices, krate, dependencies)?);
     section.positions = Positions::Omitted;
     flux_hir::flib::write_items_with_indices(items, krate, indices, &mut section)
         .map_err(|e| section.describe(&e, items))?;
     sigs.encode_flib(&mut section)
         .map_err(|e| section.describe(&e, items))?;
-    if let Some(summary) =
+    if let Some(summary) = function_summary.get_or_init(|| {
         flux_mir::imported::FunctionSummary::collect(mir, items, &indices.functions)
-    {
+    }) {
         summary.encode(&mut section).map_err(error)?;
     }
-    let lines = std::sync::Arc::new(SourceLines::new(items, &indices.files));
+    let mut lines = SourceLines::new(items, &indices.files);
+    if track_positions {
+        lines.track_offsets();
+    }
+    let lines = std::sync::Arc::new(lines);
     let named_closures = |function: flux_hir::FunctionId| {
         let data = &items.functions[function];
         !checked_only || data.is_async || !data.opaques.is_empty() || instantiated(function)
     };
-    mir.encode_interface(&mut section, &instantiated, named_closures, |owner| {
-        let file = match owner {
-            flux_ty::ClosureOwner::Function(f) => items.functions[f].loc.file,
-            flux_ty::ClosureOwner::Const(c) => items.consts[c].loc.file,
-        };
-        Positions::Lines(lines.clone(), file)
-    })
+    let uses_source_positions = flux_codegen::closure_source_positions(items);
+    mir.encode_interface(
+        &mut section,
+        &instantiated,
+        named_closures,
+        Some((items, sigs)),
+        |owner, body| {
+            let file = match owner {
+                flux_ty::ClosureOwner::Function(f) => {
+                    let function = &items.functions[f];
+                    if !instantiated(f)
+                        && !function.const_unstable
+                        && !function.is_async
+                        && function.opaques.is_empty()
+                        && !uses_source_positions(body)
+                    {
+                        return Positions::Omitted;
+                    }
+                    function.loc.file
+                }
+                flux_ty::ClosureOwner::Const(c) => items.consts[c].loc.file,
+            };
+            Positions::Lines(lines.clone(), file)
+        },
+    )
     .map_err(error)?;
     // A call through a pointer reports a `#[track_caller]` function's
     // definition as its location.
@@ -499,8 +904,14 @@ pub(crate) fn interface_hash(
             function.def_range.encode(&mut section).map_err(error)?;
         }
     }
-    e.blob(&section.into_bytes()).map_err(error)?;
-    Ok(crate::flib::digest(&e.into_bytes()))
+    let section = crate::flib::digest(&section.into_bytes());
+    section.as_slice().encode(&mut e).map_err(error)?;
+    let local = LocalHash(crate::flib::digest(&e.into_bytes()));
+    Ok(LibraryInterface {
+        hash: local.bind(configuration, dependencies.iter().map(|d| d.hash)),
+        local,
+        source_ends: lines.encoded_offsets(),
+    })
 }
 
 fn identity_bytes(e: &mut Encoder) -> Vec<u8> {
@@ -630,6 +1041,7 @@ fn prepare_hir<'a, 'dep>(
         name,
         hash,
         content,
+        native_namespace: artifact.index.linkage.namespace,
         names,
         prepared,
     })
@@ -639,12 +1051,14 @@ struct PreparedHir<'a> {
     name: flux_intern::Symbol,
     hash: [u8; 32],
     content: [u8; 32],
+    native_namespace: Option<[u8; 32]>,
     names: Decoder<'a>,
     prepared: PreparedItems,
 }
 
 struct DecodedHir<'a> {
     header: (flux_intern::Symbol, [u8; 32], [u8; 32]),
+    native_namespace: Option<[u8; 32]>,
     names: Decoder<'a>,
     records: DecodedItems,
 }
@@ -658,6 +1072,7 @@ impl<'a> PreparedHir<'a> {
         })?;
         Ok(DecodedHir {
             header: (self.name, self.hash, self.content),
+            native_namespace: self.native_namespace,
             names: self.names,
             records,
         })
@@ -684,6 +1099,7 @@ impl DecodedHir<'_> {
                 krate,
                 hash,
                 content,
+                native_namespace: self.native_namespace,
                 indices,
             },
             self.names.ids,
@@ -708,7 +1124,7 @@ fn load_ir(
     mir: &mut FileMir,
     dependency: &Dependency,
     ids: IdMap,
-    (signature_input, defer): (SignatureInput, Option<&Resolved>),
+    (signature_input, defer): (SignatureInput, Option<(&Resolved, bool)>),
 ) -> Result<LoadedIr, String> {
     let ids = match signature_input {
         SignatureInput::Append(Some(rows)) => {
@@ -728,27 +1144,44 @@ fn load_ir(
             types.ids
         }
     };
-    let mut requirements = Decoder::with_ids(link_requirements(artifact)?, ids);
-    let required_instances =
-        Vec::<flux_ty::Instance>::decode(&mut requirements).map_err(|e| e.to_string())?;
-    requirements.finish().map_err(|e| e.to_string())?;
-    validate_required_instances(items, &required_instances)?;
+    let (required_instances, ids) = decode_requirements(items, artifact.requirements(), ids)?;
     let records = artifact.section(6)?;
-    let source = defer.filter(|_| !records.is_empty()).map(|source| {
-        let section = artifact
-            .index
-            .metadata
-            .sections
-            .iter()
-            .find(|section| section.tag == 8)
-            .expect("validated metadata has a MIR section");
-        flux_mir::flib::DeferredFunctionSource {
-            bytes: source.bytes.clone(),
-            section_end: artifact.index.metadata_start() + section.bytes.end,
-            functions: &dependency.indices.functions,
-        }
-    });
-    let mut bodies = Decoder::with_ids(artifact.section(8)?, requirements.ids);
+    let mir_bytes = artifact.section(8)?;
+    let source = defer
+        .filter(|_| !records.is_empty())
+        .map(|(source, defer_closures)| -> Result<_, String> {
+            let section = artifact
+                .index
+                .metadata
+                .sections
+                .iter()
+                .find(|section| section.tag == 8)
+                .expect("validated metadata has a MIR section");
+            let (bytes, section_end) = if let Some(file) = &source.backing_file {
+                let offset = artifact.index.archive.metadata.start + section.bytes.start;
+                (
+                    flux_mir::flib::DeferredBytes::file(
+                        file.clone(),
+                        offset as u64,
+                        mir_bytes.len(),
+                    ),
+                    mir_bytes.len(),
+                )
+            } else {
+                (
+                    source.read_bytes()?.clone().into(),
+                    artifact.index.metadata_start() + section.bytes.end,
+                )
+            };
+            Ok(flux_mir::flib::DeferredFunctionSource {
+                bytes,
+                section_end,
+                functions: &dependency.indices.functions,
+                defer_closures,
+            })
+        })
+        .transpose()?;
+    let mut bodies = Decoder::with_ids(mir_bytes, ids);
     super::time("MIR decode and validation", || {
         mir.decode_flib_for_import(
             &mut bodies,
@@ -873,11 +1306,15 @@ fn decode_manifest(bytes: &[u8], linkable: bool) -> Result<Manifest, String> {
     })
 }
 
+type ArchiveBytes = std::sync::OnceLock<Result<std::sync::Arc<Vec<u8>>, String>>;
+
 /// A validated artifact in dependency order, ready for semantic loading.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Resolved {
     pub path: std::path::PathBuf,
-    bytes: std::sync::Arc<Vec<u8>>,
+    bytes: std::sync::Arc<ArchiveBytes>,
+    objects: Option<std::sync::Arc<Vec<u8>>>,
+    backing_file: Option<std::sync::Arc<DeferredMirFile>>,
     index: std::sync::Arc<ArtifactIndex>,
     pub manifest: Manifest,
 }
@@ -888,15 +1325,315 @@ impl Resolved {
         let manifest = manifest_from_view(index.view(&bytes))?;
         Ok(Self {
             path,
-            bytes: std::sync::Arc::new(bytes),
+            bytes: std::sync::Arc::new(Ok(std::sync::Arc::new(bytes)).into()),
+            objects: None,
+            backing_file: None,
             index,
             manifest,
         })
     }
 
-    /// The immutable bytes whose framing and checksums were validated.
+    /// The immutable bytes returned by the public dependency resolver.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.read_bytes()
+            .expect("publicly resolved archives contain their bytes")
+    }
+
+    /// A checked graph already has the semantic tables. Read just the
+    /// instance stream from a deferred archive and match it to the stream
+    /// captured when the complete metadata checksum was verified.
+    fn requirements(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        use std::borrow::Cow;
+
+        if self.bytes.get().is_none()
+            && let Some(bytes) = self.read_stamped_requirements()
+            && *blake3::hash(&bytes).as_bytes() == self.index.linkage.requirements_digest
+        {
+            return Ok(Cow::Owned(bytes));
+        }
+        // A pinned descriptor can still supply the original after a rename.
+        // Otherwise, check all metadata before using a replacement.
+        Ok(Cow::Borrowed(self.view()?.requirements()))
+    }
+
+    fn read_stamped_requirements(&self) -> Option<Vec<u8>> {
+        use super::executable::Stamp;
+
+        let stamp = self.index.deferred_stamp?;
+        let start = self.index.archive.metadata.start;
+        let range = &self.index.linkage.requirements;
+        let absolute = start + range.start..start + range.end;
+        if let Some(file) = &self.backing_file {
+            if Stamp::of(&file.metadata().ok()?) != stamp {
+                return None;
+            }
+            let bytes = file.read_at(absolute.start as u64, absolute.len()).ok()?;
+            return (Stamp::of(&file.metadata().ok()?) == stamp).then_some(bytes);
+        }
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        if Stamp::of(&file.metadata().ok()?) != stamp {
+            return None;
+        }
+        let bytes = ArchiveIndex::read_member(&mut file, &absolute).ok()?;
+        (Stamp::of(&file.metadata().ok()?) == stamp).then_some(bytes)
+    }
+
+    fn read_bytes(&self) -> Result<&std::sync::Arc<Vec<u8>>, String> {
+        self.bytes
+            .get_or_init(|| {
+                let range = &self.index.archive.metadata;
+                // Small archives do not pin a descriptor. A replacement at
+                // the same path must still match the original metadata digest.
+                let bytes = match &self.backing_file {
+                    Some(file) => file.read_at(range.start as u64, range.len()),
+                    None => std::fs::File::open(&self.path)
+                        .and_then(|mut file| ArchiveIndex::read_member(&mut file, range)),
+                }
+                .map_err(|error| format!("cannot reread {}: {error}", self.path.display()))?;
+                let footer = bytes.len() - 32;
+                let expected = self.index.metadata.checksum;
+                if bytes[footer..] != expected || super::digest(&bytes[..footer]) != expected {
+                    return Err(format!(
+                        "{}: flux metadata checksum mismatch; rebuild the artifact",
+                        self.path.display()
+                    ));
+                }
+                Ok(std::sync::Arc::new(bytes))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn view(&self) -> Result<ArtifactView<'_>, String> {
+        Ok(self.index.view(self.read_bytes()?))
+    }
+
+    pub(crate) fn matches_checked_source(
+        &self,
+        items: &ItemTree,
+        indices: &CrateIndices,
+        configuration: &[u8],
+        dependencies: &[[u8; 32]],
+    ) -> bool {
+        use super::freshness::{MacroFreshness, Snapshot};
+
+        !self.manifest.linkable
+            && self.manifest.dependencies == dependencies
+            && self
+                .view()
+                .and_then(|view| view.section(2))
+                .is_ok_and(|bytes| {
+                    Snapshot::from_bytes(bytes).is_ok_and(|snapshot| {
+                        // Bind the checked rows to the source and macro inputs
+                        // this build actually read, including private bodies.
+                        Snapshot::capture_with_indices(
+                            items,
+                            items.main_crate(),
+                            indices,
+                            configuration,
+                            dependencies,
+                            MacroFreshness::Cargo,
+                        )
+                        .is_ok_and(|current| current.as_ref() == Some(&snapshot))
+                    })
+                })
+    }
+
+    pub(crate) fn archived_hir(&self) -> Option<&[u8]> {
+        self.view().ok()?.section(3).ok()
+    }
+
+    pub(crate) fn archived_snapshot(&self) -> Option<super::freshness::Snapshot> {
+        super::freshness::Snapshot::from_bytes(self.view().ok()?.section(2).ok()?).ok()
+    }
+
+    pub(crate) fn archived_expansion(&self) -> Option<&[u8]> {
+        self.view().ok()?.section(4).ok()
+    }
+
+    /// Rebind only a complete archive with a matching proof layout. The
+    /// caller has verified that every retained slot still has its meaning.
+    pub(crate) fn rebind_archive(
+        self,
+        hash: [u8; 32],
+        content: [u8; 32],
+        dependencies: &[[u8; 32]],
+        freshness: super::freshness::Snapshot,
+        expansion: Vec<u8>,
+    ) -> Option<ReboundArchive> {
+        use std::sync::Arc;
+
+        if self.index.read != ArchiveRead::Full {
+            return None;
+        }
+        let identity = encode_identity(
+            &self.manifest.name,
+            hash,
+            dependencies.iter().copied(),
+            content,
+        )
+        .ok()?
+        .into_bytes();
+        // Full reads own an initialized buffer. Keep any other reader's
+        // verified bytes intact, but patch the usual private buffer in place.
+        let bytes = Arc::unwrap_or_clone(self.bytes).into_inner()?.ok()?;
+        let mut bytes = Arc::unwrap_or_clone(bytes);
+        let metadata = bytes.get_mut(self.index.archive.metadata.clone())?;
+        for (tag, value) in [
+            (1, identity),
+            (2, freshness.to_bytes().ok()?),
+            (4, expansion),
+        ] {
+            let section = metadata.get_mut(self.index.metadata.section_range(tag)?)?;
+            if section.len() != value.len() {
+                return None;
+            }
+            section.copy_from_slice(&value);
+        }
+        let (body, checksum) = metadata.split_at_mut(metadata.len().checked_sub(32)?);
+        let rebound = super::digest(body);
+        checksum.copy_from_slice(&rebound);
+        let view = self.index.view(&bytes);
+        let artifact = Arc::new(FreshArtifact {
+            manifest: manifest_from_view(view).ok()?,
+            snapshot: Some(freshness),
+            hir: view.checked_hir(),
+        });
+        // Checked section ranges are disjoint. Only sections 1, 2 and 4
+        // changed, so a known digest of 3, 5, 6 and 8 is still exact.
+        if let Some(digest) = section_digest_for(self.index.metadata.checksum) {
+            remember_section_digest(rebound, digest);
+        }
+        Some(ReboundArchive { bytes, artifact })
+    }
+
+    /// Reads the checked local rows in the current item's numbering. The
+    /// caller has already matched the dependency slots and front-end inputs.
+    pub(crate) fn checked_crate_mir(
+        &self,
+        items: &ItemTree,
+        indices: &CrateIndices,
+        dependencies: &[Dependency],
+        imported: &Signatures,
+        panic_strategy: flux_mir::PanicStrategy,
+    ) -> Result<(flux_ty::TypedFile, FileMir, Vec<flux_ty::Instance>), String> {
+        let view = self.view()?;
+        let krate = items.main_crate();
+        let mut names = Encoder::with_ids(artifact_ids(indices, krate, dependencies)?);
+        flux_hir::flib::write_items_with_indices(items, krate, indices, &mut names)
+            .map_err(|error| error.to_string())?;
+        if names.into_bytes() != view.section(3)? {
+            return Err("checked declarations or macro expansions changed".into());
+        }
+        let dependency = Dependency {
+            krate,
+            hash: self.manifest.hash,
+            content: self.manifest.content,
+            native_namespace: self.native_namespace(),
+            indices: indices.clone(),
+        };
+        let mut ids = IdMap::for_dependencies(dependencies.len()).map_err(|e| e.to_string())?;
+        let mut add = |indices: &CrateIndices, krate, slot| {
+            indices
+                .add_decode_mapping(&mut ids, krate, slot)
+                .map_err(|e| e.to_string())
+        };
+        add(indices, krate, 0)?;
+        for (index, dependency) in dependencies.iter().enumerate() {
+            add(&dependency.indices, dependency.krate, (index + 1) as u32)?;
+        }
+        let mut sigs = imported.fork_for_extension();
+        let mut mir = FileMir {
+            panic_strategy,
+            ..FileMir::default()
+        };
+        let loaded = load_ir(
+            view,
+            items,
+            &mut sigs,
+            &mut mir,
+            &dependency,
+            ids,
+            (SignatureInput::Standalone, None),
+        )?;
+        Ok((
+            flux_ty::TypedFile {
+                sigs,
+                bodies: Default::default(),
+                consts: Default::default(),
+                diagnostics: Vec::new(),
+                warnings: Vec::new(),
+            },
+            mir,
+            loaded.required_instances,
+        ))
+    }
+
+    pub(crate) fn native_namespace(&self) -> Option<[u8; 32]> {
+        self.index.linkage.namespace
+    }
+
+    /// The recorded digest, checked against the bytes when loading objects.
+    pub(crate) fn native_checksum(&self) -> Option<[u8; 32]> {
+        self.index.linkage.object_checksum
+    }
+
+    pub(crate) fn native_objects(&self) -> Result<Vec<ObjectBytes>, String> {
+        if let Some(payload) = &self.objects {
+            return crate::flib::unpack_objects(payload)
+                .map_err(|error| error.to_string())
+                .map(|objects| {
+                    objects
+                        .into_iter()
+                        .map(|object| {
+                            // Every slice returned by unpack_objects is within payload.
+                            let start = object.as_ptr().addr() - payload.as_ptr().addr();
+                            ObjectBytes {
+                                buffer: payload.clone(),
+                                range: start..start + object.len(),
+                            }
+                        })
+                        .collect()
+                });
+        }
+        let payload = self
+            .view()?
+            .object()
+            .ok_or("dependency object was not read for linking")?;
+        Ok(crate::flib::unpack_objects(payload)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|object| ObjectBytes {
+                buffer: std::sync::Arc::new(object.to_vec()),
+                range: 0..object.len(),
+            })
+            .collect())
+    }
+
+    fn append_native_objects(
+        &self,
+        objects: &mut Vec<(PathBuf, ObjectBytes)>,
+    ) -> Result<(), String> {
+        if self.index.archive.has_object() {
+            let member = self
+                .native_objects()
+                .map_err(|error| format!("{}: {error}", self.path.display()))?;
+            objects.extend(member.into_iter().map(|object| (self.path.clone(), object)));
+        }
+        Ok(())
+    }
+}
+
+/// One native object backed by an immutable buffer, possibly shared by units.
+#[derive(Debug)]
+pub struct ObjectBytes {
+    buffer: std::sync::Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+}
+
+impl AsRef<[u8]> for ObjectBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.buffer[self.range.clone()]
     }
 }
 
@@ -1037,7 +1774,20 @@ fn resolve_with<T>(
     let mut known = known.iter().copied().collect();
     let mut active = std::collections::BTreeSet::new();
     let mut out = Vec::new();
-    for &root in &roots {
+    // Load larger dependency trees first. A change to an independent leaf
+    // then leaves the earlier numeric IDs intact. Keep the extern slots in
+    // their original order for the caller.
+    let mut order = std::borrow::Cow::Borrowed(&roots);
+    if roots.len() > 1 && dependency_files.is_some() && incremental_check_enabled() {
+        order.to_mut().sort_by_key(|hash| {
+            std::cmp::Reverse(
+                candidates
+                    .get(hash)
+                    .map(|item| manifest(item).dependencies.len()),
+            )
+        });
+    }
+    for &root in order.iter() {
         visit(
             root,
             &mut candidates,
@@ -1051,12 +1801,9 @@ fn resolve_with<T>(
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/support/scratch.rs"]
-mod scratch;
-
-#[cfg(test)]
 mod dependency_tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1096,7 +1843,7 @@ mod dependency_tests {
 
     #[test]
     fn parallel_archive_reads_report_the_first_requested_error() {
-        let scratch = super::scratch::Scratch::new(std::env::temp_dir().join("flux-read-tests"));
+        let scratch = Scratch::new(std::env::temp_dir().join("flux-read-tests"));
         let paths: Vec<_> = (0..8)
             .rev()
             .map(|index| scratch.path().join(format!("{index}.flib")))
@@ -1119,17 +1866,13 @@ mod dependency_tests {
         assert_eq!(crate::backend_workers::with_limit(4, resolve), serial);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn verified_archive_index_is_reused_and_invalidated_on_write() {
-        let scratch = super::scratch::Scratch::new(std::env::temp_dir().join("flux-index-tests"));
-        let path = scratch.path().join("dep.flib");
+    fn archive_fixture(object_len: usize, metadata_padding: usize) -> Archive {
         let mut identity = Encoder::new();
         "dep".encode(&mut identity).unwrap();
         vec![0u8; 32].encode(&mut identity).unwrap();
         Vec::<Vec<u8>>::new().encode(&mut identity).unwrap();
         vec![0u8; 32].encode(&mut identity).unwrap();
-        let object = vec![17, 42, 50];
+        let object = vec![17; object_len];
         let mut linkage = Encoder::new();
         (
             2u32,
@@ -1138,18 +1881,19 @@ mod dependency_tests {
         )
             .encode(&mut linkage)
             .unwrap();
-        linkage.blob(&[]).unwrap();
+        linkage.blob(&0u32.to_le_bytes()).unwrap();
         let sections = (1..=9)
             .map(|tag| Section {
                 tag,
                 bytes: match tag {
                     1 => identity_bytes(&mut identity),
+                    8 => vec![0; metadata_padding],
                     9 => identity_bytes(&mut linkage),
                     _ => Vec::new(),
                 },
             })
             .collect();
-        let mut archive = Archive {
+        Archive {
             metadata: Metadata {
                 compiler: compiler_identity().unwrap(),
                 sections,
@@ -1157,7 +1901,239 @@ mod dependency_tests {
             .encode()
             .unwrap(),
             object: Some(object),
+        }
+    }
+
+    #[test]
+    fn rebinding_consumes_private_bytes_and_preserves_shared_archives() {
+        let scratch = Scratch::new(std::env::temp_dir().join("flux-rebind-archive"));
+        let source = scratch.path().join("lib.rs");
+        std::fs::write(&source, "pub fn value() -> u32 { 42 }").unwrap();
+        let mut db = SourceDb::new();
+        let root = db.load(&source).unwrap();
+        let items = flux_hir::lower(&mut db, root, flux_intern::Symbol::intern("dep")).items;
+        let snapshot =
+            crate::flib::freshness::Snapshot::capture(&items, items.main_crate(), b"config", &[])
+                .unwrap()
+                .unwrap();
+        let mut archive = archive_fixture(64, 0);
+        let mut metadata =
+            Metadata::decode(&archive.metadata, compiler_identity().unwrap()).unwrap();
+        metadata.sections[1].bytes = snapshot.to_bytes().unwrap();
+        archive.metadata = metadata.encode().unwrap();
+        let original = archive.encode().unwrap();
+        let old = Resolved::new(source.clone(), original.clone()).unwrap();
+        let original_checksum = old.index.metadata.checksum;
+        let semantic = experimental_section_digest(&old).unwrap();
+        let rebind = |dep: Resolved| {
+            dep.rebind_archive([1; 32], [2; 32], &[], snapshot.clone(), Vec::new())
+                .unwrap()
         };
+        let shared = rebind(old.clone());
+        assert_eq!(old.bytes(), original);
+        let buffer = old.bytes().as_ptr();
+        let private = rebind(old);
+        assert_eq!(private.bytes.as_ptr(), buffer);
+        assert_eq!(private.bytes, shared.bytes);
+
+        let path = scratch.path().join("staged.flib");
+        std::fs::write(&path, &private.bytes).unwrap();
+        let rebound = Resolved::new(path.clone(), shared.bytes).unwrap();
+        assert_ne!(rebound.index.metadata.checksum, original_checksum);
+        assert_eq!(
+            section_digest_for(rebound.index.metadata.checksum),
+            Some(semantic)
+        );
+        assert_eq!(compute_section_digest(&rebound), Some(semantic));
+        assert_eq!(rebound.manifest.hash, [1; 32]);
+        assert_eq!(rebound.manifest.content, [2; 32]);
+        assert_eq!(rebound.view().unwrap().object(), archive.object.as_deref());
+
+        let cache = FreshArtifacts::default();
+        let saved = private.artifact.clone();
+        cache.remember_rebound(&path, private);
+        assert!(std::sync::Arc::ptr_eq(&saved, &cache.read(&path).unwrap()));
+        // Equal length alone must not permit a stale or damaged artifact.
+        assert_eq!(rebound.bytes().len(), original.len());
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(cache.read(&path).unwrap().manifest.hash, [0; 32]);
+        let mut damaged = rebound.bytes().to_vec();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, damaged).unwrap();
+        assert!(cache.read(&path).is_err());
+    }
+
+    #[test]
+    fn parallel_archive_checksums_validate_both_members() {
+        let mut archive = archive_fixture(2 * 1024 * 1024, 2 * 1024 * 1024);
+        let check = |archive: &Archive| {
+            let bytes = archive.encode().unwrap();
+            crate::backend_workers::with_limit(2, || ArtifactIndex::decode_full(&bytes, true))
+        };
+        assert!(check(&archive).is_ok());
+
+        archive.object.as_mut().unwrap()[0] ^= 1;
+        assert!(check(&archive).unwrap_err().contains("object checksum"));
+
+        *archive.metadata.last_mut().unwrap() ^= 1;
+        assert!(check(&archive).unwrap_err().contains("metadata checksum"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefetched_freshness_rejects_a_rewritten_archive() {
+        let scratch = Scratch::new(std::env::temp_dir().join("flux-prefetched-freshness"));
+        let first = scratch.path().join("first.flib");
+        let second = scratch.path().join("second.flib");
+        let mut archive = archive_fixture(8, 0);
+        let bytes = archive.encode().unwrap();
+        std::fs::write(&first, &bytes).unwrap();
+        std::fs::write(&second, bytes).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        let validation = FreshArtifacts::for_check_validation(scratch.path());
+        validation.prefetch_freshness(&[&first, &second], 2);
+        assert!(validation.has_validated_artifact(&first));
+        assert!(validation.has_validated_artifact(&second));
+        assert!(validation.validation_is_current());
+
+        archive.object.as_mut().unwrap()[0] ^= 1;
+        std::fs::write(&first, archive.encode().unwrap()).unwrap();
+        assert!(!validation.validation_is_current());
+        let next = FreshArtifacts::for_check_validation(scratch.path());
+        let error = next.read(&first).err().expect("object checksum changed");
+        assert!(error.contains("object checksum"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_archive_identity_loads_bytes_only_on_demand() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::sync::Arc;
+
+        let scratch = Scratch::new(std::env::temp_dir().join("flux-metadata-backing-tests"));
+        let path = scratch.path().join("dep.flib");
+        let archive = archive_fixture(8, 2 * 1024 * 1024);
+        std::fs::write(&path, archive.encode().unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        let cache = FreshArtifacts {
+            file_backed_mir: true,
+            retain_native_objects: true,
+            ..FreshArtifacts::for_outputs(scratch.path())
+        };
+        let first = cache
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap();
+        let file = first.backing_file.as_ref().unwrap().clone();
+        let index = first.index.clone();
+        let objects = Arc::downgrade(first.objects.as_ref().unwrap());
+        let bytes = Arc::downgrade(first.read_bytes().unwrap());
+        drop(first);
+        assert!(bytes.upgrade().is_none());
+
+        let next = cache
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap();
+        assert!(Arc::ptr_eq(&index, &next.index));
+        assert!(Arc::ptr_eq(&file, next.backing_file.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            &objects.upgrade().unwrap(),
+            next.objects.as_ref().unwrap()
+        ));
+        assert_eq!(next.native_objects().unwrap()[0].as_ref(), &[17; 8]);
+        assert!(next.bytes.get().is_none());
+        assert_eq!(next.requirements().unwrap().as_ref(), 0u32.to_le_bytes());
+        assert!(next.bytes.get().is_none());
+        assert_eq!(next.read_bytes().unwrap().as_slice(), archive.metadata);
+        assert_eq!(next.requirements().unwrap().as_ref(), 0u32.to_le_bytes());
+        drop(next);
+
+        drop(file);
+        // A native build can use a checked graph after all original native
+        // archive handles have been released. Reopen only the stamped file.
+        let reopened = cache
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap();
+        assert!(Arc::ptr_eq(&index, &reopened.index));
+        assert!(reopened.bytes.get().is_none());
+        assert_eq!(reopened.native_objects().unwrap()[0].as_ref(), &[17; 8]);
+        let pending = cache.read_resolved(&path, ArchiveRead::Metadata).unwrap();
+        assert!(pending.bytes.get().is_none());
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let offset = index.archive.metadata.start + index.linkage.requirements.start;
+        writer.seek(SeekFrom::Start(offset as u64)).unwrap();
+        writer.write_all(&[1]).unwrap();
+        let error = reopened.requirements().unwrap_err();
+        assert!(error.contains("metadata checksum mismatch"), "{error}");
+        writer
+            .seek(SeekFrom::Start(index.archive.metadata.start as u64 + 9))
+            .unwrap();
+        writer.write_all(&[255]).unwrap();
+        let error = pending.read_bytes().unwrap_err();
+        assert!(error.contains("metadata checksum mismatch"), "{error}");
+
+        let mut corrupt = archive;
+        corrupt.object.as_mut().unwrap()[0] ^= 1;
+        std::fs::write(&path, corrupt.encode().unwrap()).unwrap();
+        let error = cache
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap_err();
+        assert!(error.contains("object checksum mismatch"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_objects_can_skip_unrequested_metadata_without_a_descriptor() {
+        let scratch = Scratch::new(std::env::temp_dir().join("flux-small-metadata-tests"));
+        let path = scratch.path().join("dep.flib");
+        let archive = archive_fixture(8, 0);
+        std::fs::write(&path, archive.encode().unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let cache = FreshArtifacts {
+            file_backed_mir: true,
+            ..FreshArtifacts::for_outputs(scratch.path())
+        };
+        let first = cache
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap();
+        let index = first.index.clone();
+        drop(first);
+        let next = cache
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&index, &next.index));
+        assert!(next.backing_file.is_none());
+        assert_eq!(next.native_objects().unwrap()[0].as_ref(), &[17; 8]);
+        assert_eq!(next.requirements().unwrap().as_ref(), 0u32.to_le_bytes());
+        assert!(next.bytes.get().is_none());
+        assert_eq!(next.read_bytes().unwrap().as_slice(), archive.metadata);
+        drop(next);
+
+        let pending = cache
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap();
+        assert!(pending.bytes.get().is_none());
+        let replacement = scratch.path().join("other.flib");
+        // Change only the crate name. The file length, requirements and
+        // their offset stay identical, but this is a different archive.
+        let mut other = archive;
+        let mut meta = Metadata::decode(&other.metadata, compiler_identity().unwrap()).unwrap();
+        meta.sections[0].bytes[4] ^= 1;
+        other.metadata = meta.encode().unwrap();
+        std::fs::write(&replacement, other.encode().unwrap()).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(pending.requirements().is_err());
+        let error = pending.read_bytes().unwrap_err();
+        assert!(error.contains("metadata checksum mismatch"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_archive_index_is_reused_and_invalidated_on_write() {
+        let scratch = Scratch::new(std::env::temp_dir().join("flux-index-tests"));
+        let path = scratch.path().join("dep.flib");
+        let mut archive = archive_fixture(128 * 1024 + 3, 0);
         std::fs::write(&path, archive.encode().unwrap()).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(2));
         let cache = FreshArtifacts::for_outputs(scratch.path());
@@ -1167,14 +2143,62 @@ mod dependency_tests {
 
         let partial = cache.read_resolved(&path, ArchiveRead::Metadata).unwrap();
         assert!(partial.manifest.linkable);
-        assert!(partial.index.view(partial.bytes()).object().is_none());
+        assert!(partial.view().unwrap().object().is_none());
         assert_eq!(partial.bytes(), archive.metadata);
+        let next_request = FreshArtifacts::for_outputs(scratch.path());
+        let repeated = next_request
+            .read_resolved(&path, ArchiveRead::Metadata)
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&partial.bytes, &repeated.bytes));
+        assert!(std::sync::Arc::ptr_eq(&partial.index, &repeated.index));
+        let split = next_request
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&partial.bytes, &split.bytes));
+        assert!(std::sync::Arc::ptr_eq(&partial.index, &split.index));
+        let objects = split.native_objects().unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].as_ref(), archive.object.as_deref().unwrap());
+        assert!(std::sync::Arc::ptr_eq(
+            &objects[0].buffer,
+            split.objects.as_ref().unwrap(),
+        ));
 
         // A metadata-only read must never satisfy a later full-object read.
         archive.object.as_mut().unwrap()[0] ^= 1;
         std::fs::write(&path, archive.encode().unwrap()).unwrap();
-        assert!(cache.read_resolved(&path, ArchiveRead::Metadata).is_ok());
+        let changed = cache.read_resolved(&path, ArchiveRead::Metadata).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&partial.bytes, &changed.bytes));
+        let bytes = std::sync::Arc::downgrade(&partial.bytes);
+        drop((partial, repeated, split));
+        assert!(bytes.upgrade().is_none());
         let error = cache.read_resolved(&path, ArchiveRead::Full).unwrap_err();
+        assert!(error.contains("object checksum"), "{error}");
+        let error = cache
+            .read_resolved(&path, ArchiveRead::SplitObjects)
+            .unwrap_err();
+        assert!(error.contains("object checksum"), "{error}");
+
+        // A disk proof can survive a loss of archive data. A daemon using
+        // ordinary file sync verifies the file on its first read instead.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let stamp = super::super::executable::Stamp::settled_file(&path).unwrap();
+        let record = fresh_record::path(&path);
+        fresh_record::record(
+            &record,
+            stamp,
+            changed.view().unwrap().section(1).unwrap(),
+            &[],
+            true,
+            None,
+        );
+        assert!(fresh_record::read(&record, stamp).is_some());
+        let checking = FreshArtifacts {
+            verify_disk_archives: true,
+            validation: Some(Default::default()),
+            ..FreshArtifacts::for_outputs(scratch.path())
+        };
+        let error = checking.read(&path).err().expect("object checksum changed");
         assert!(error.contains("object checksum"), "{error}");
 
         let mut bad_padding = archive.encode().unwrap();
@@ -1200,7 +2224,7 @@ pub struct DependencyState {
     pub sigs: Signatures,
     pub mir: FileMir,
     pub dependencies: Vec<Dependency>,
-    pub objects: Vec<(std::path::PathBuf, Vec<u8>)>,
+    pub objects: Vec<(std::path::PathBuf, ObjectBytes)>,
     pub required_instances: Vec<flux_ty::Instance>,
     pub function_summaries: flux_mir::imported::ImportedFunctionSummaries,
     /// Exact identities in the order of the explicit paths passed to `load`.
@@ -1252,54 +2276,211 @@ impl DependencyInputs {
     }
 
     /// Admits graphs by their encoded metadata size before retaining decoded tables.
-    pub(crate) fn metadata_fits(&self, limit: usize) -> bool {
-        !self.artifacts.is_empty()
+    pub(crate) fn metadata_fits(&self, limit: usize, allow_empty: bool) -> bool {
+        (allow_empty || !self.artifacts.is_empty())
             && self
                 .artifacts
                 .iter()
                 .try_fold(limit, |left, artifact| {
-                    left.checked_sub(artifact.index.view(&artifact.bytes).metadata_bytes().len())
+                    left.checked_sub(artifact.index.archive.metadata.len())
                 })
                 .is_some()
+    }
+
+    /// Native members from the current verified archives, in link order.
+    pub(crate) fn native_objects(&self) -> Result<Vec<(PathBuf, ObjectBytes)>, String> {
+        let mut objects = Vec::new();
+        for artifact in &self.artifacts {
+            artifact.append_native_objects(&mut objects)?;
+        }
+        Ok(objects)
+    }
+
+    pub(crate) fn freshness_identities(&self) -> DependencyIdentities {
+        DependencyIdentities::collect(
+            self.artifacts.iter().map(|artifact| &artifact.manifest),
+            self.roots.clone(),
+        )
+    }
+
+    /// Matches the ordered semantic input graph and its direct import slots.
+    pub(crate) fn same_front_end(
+        &self,
+        (checked, roots): (&[std::sync::Arc<CheckedFingerprint>], &[[u8; 32]]),
+    ) -> bool {
+        if self.artifacts.len() != checked.len() || self.roots.len() != roots.len() {
+            return false;
+        }
+        let mapping: std::collections::HashMap<_, _> = checked
+            .iter()
+            .zip(&self.artifacts)
+            .map(|(original, native)| (original.manifest.hash, native.manifest.hash))
+            .collect();
+        let same = |native: &[[u8; 32]], original: &[[u8; 32]]| {
+            native.len() == original.len()
+                && native
+                    .iter()
+                    .zip(original)
+                    .all(|(native, original)| native == mapping.get(original).unwrap_or(original))
+        };
+        same(&self.roots, roots)
+            && self
+                .artifacts
+                .iter()
+                .zip(checked)
+                .all(|(native, original)| {
+                    native.manifest.name == original.manifest.name
+                        && same(
+                            &native.manifest.dependencies,
+                            &original.manifest.dependencies,
+                        )
+                        && experimental_section_digest(native) == Some(original.semantic)
+                })
+    }
+
+    /// The checked graph supplied the same items, signatures and MIR in the
+    /// same slots. Replace its archive identities and decode only the object
+    /// requirements, which are absent from metadata-only checks.
+    pub(crate) fn attach_native_objects(
+        &self,
+        state: &mut DependencyState,
+        checked: &[[u8; 32]],
+    ) -> Option<()> {
+        if !state.dependencies.iter().map(|dep| &dep.hash).eq(checked) {
+            return None;
+        }
+        let prefix = state.dependencies.len().checked_sub(self.artifacts.len())?;
+        for (i, artifact) in self.artifacts.iter().enumerate() {
+            let (prior, rest) = state.dependencies.split_at_mut(prefix + i);
+            let dep = &mut rest[0];
+            dep.hash = artifact.manifest.hash;
+            dep.content = artifact.manifest.content;
+            dep.native_namespace = artifact.native_namespace();
+            let requirements = artifact.requirements().ok()?;
+            if requirements.as_ref() == 0u32.to_le_bytes() {
+                continue;
+            }
+            let hashes = &artifact.manifest.dependencies;
+            let mut ids = IdMap::for_dependencies(hashes.len()).ok()?;
+            dep.indices
+                .add_decode_mapping(&mut ids, dep.krate, 0)
+                .ok()?;
+            for (index, hash) in hashes.iter().enumerate() {
+                let imported = prior.iter().find(|d| &d.hash == hash)?;
+                imported
+                    .indices
+                    .add_decode_mapping(&mut ids, imported.krate, (index + 1) as u32)
+                    .ok()?;
+            }
+            let (instances, _) = decode_requirements(&state.items, &requirements, ids).ok()?;
+            state.required_instances.extend(instances);
+        }
+        state.objects = self.native_objects().ok()?;
+        Some(())
     }
 
     /// Each validated metadata checksum binds all sections, including the
     /// expected native-object digest. Order also binds the loading context.
     pub(crate) fn checksums(&self) -> Vec<u8> {
-        if self.artifacts.is_empty() {
+        Self::graph_checksums(
+            self.artifacts
+                .iter()
+                .map(|artifact| artifact.index.metadata.checksum),
+        )
+    }
+
+    pub(crate) fn checked_checksums(checked: &[std::sync::Arc<CheckedFingerprint>]) -> Vec<u8> {
+        Self::graph_checksums(checked.iter().map(|artifact| artifact.checksum))
+    }
+
+    fn graph_checksums(checksums: impl ExactSizeIterator<Item = [u8; 32]>) -> Vec<u8> {
+        if checksums.len() == 0 {
             return Vec::new();
         }
-        let mut result = Vec::with_capacity(33 + self.artifacts.len() * 32);
+        let mut result = Vec::with_capacity(33 + checksums.len() * 32);
         if let Some(checksum) = crate::builtins::payload_checksum() {
             result.push(1);
             result.extend_from_slice(&checksum);
         } else {
             result.push(0);
         }
-        for artifact in &self.artifacts {
-            let metadata = artifact.index.view(&artifact.bytes).metadata_bytes();
-            result.extend_from_slice(&metadata[metadata.len() - 32..]);
+        for checksum in checksums {
+            result.extend_from_slice(&checksum);
         }
         result
+    }
+
+    /// Recreate the checked expansion record for a change already proved
+    /// independent. Unchanged slots, including hosts, must match byte for byte.
+    pub(crate) fn rebind_expansion(
+        &self,
+        prior: &[[u8; 32]],
+        root: [u8; 32],
+        recorded: &[u8],
+    ) -> Option<Vec<u8>> {
+        let (&flag, body) = recorded.split_last()?;
+        if flag != 1 || prior.len() != self.artifacts.len() || prior.is_empty() {
+            return None;
+        }
+        let mut prefix = Self::graph_checksums(prior.iter().copied());
+        prefix.extend_from_slice(&root);
+        let old = body.strip_prefix(prefix.as_slice())?;
+        let checksums = self.checksums();
+        let start = checksums.len().checked_sub(prior.len() * 32)?;
+        if old.len() != checksums.len() || old[..start] != checksums[..start] {
+            return None;
+        }
+        let (recorded, _) = old[start..].as_chunks::<32>();
+        for ((artifact, hash), checksum) in self.artifacts.iter().zip(prior).zip(recorded) {
+            if artifact.manifest.hash == *hash && artifact.index.metadata.checksum != *checksum {
+                return None;
+            }
+        }
+        let mut bytes = self.identities();
+        bytes.extend_from_slice(&root);
+        bytes.extend_from_slice(&checksums);
+        bytes.push(flag);
+        Some(bytes)
+    }
+
+    /// Compares the semantic records a source checker can read, independent
+    /// of native object contents and the capability at which they were published.
+    pub(crate) fn experimental_front_end_checksums(&self) -> Option<Vec<u8>> {
+        use sha2::{Digest, Sha256};
+
+        let builtins = crate::builtins::payload_checksum()?;
+        let slots: std::collections::HashMap<_, _> = self
+            .artifacts
+            .iter()
+            .enumerate()
+            .map(|(index, artifact)| (artifact.manifest.hash, index as u64))
+            .collect();
+        let mut hash = Sha256::new();
+        hash.update(b"flux-front-end-inputs-v1");
+        hash.update(builtins);
+        hash.update((self.artifacts.len() as u64).to_le_bytes());
+        for artifact in &self.artifacts {
+            // References in each section use the producer's slots. Compare
+            // where those slots resolve in the current ordered graph as well.
+            hash.update((artifact.manifest.dependencies.len() as u64).to_le_bytes());
+            for dep in &artifact.manifest.dependencies {
+                if let Some(slot) = slots.get(dep) {
+                    hash.update([1]);
+                    hash.update(slot.to_le_bytes());
+                } else {
+                    hash.update([0]);
+                    hash.update(dep);
+                }
+            }
+            hash.update(experimental_section_digest(artifact)?);
+        }
+        Some(hash.finalize().to_vec())
     }
 
     /// The published hash of each dependency, which binds everything a
     /// checked dependent read, plus the built-in payload.
     pub(crate) fn identities(&self) -> Vec<u8> {
-        if self.artifacts.is_empty() {
-            return Vec::new();
-        }
-        let mut result = Vec::with_capacity(33 + self.artifacts.len() * 32);
-        if let Some(checksum) = crate::builtins::payload_checksum() {
-            result.push(1);
-            result.extend_from_slice(&checksum);
-        } else {
-            result.push(0);
-        }
-        for artifact in &self.artifacts {
-            result.extend_from_slice(&artifact.manifest.hash);
-        }
-        result
+        Self::graph_checksums(self.artifacts.iter().map(|artifact| artifact.manifest.hash))
     }
 
     pub(crate) fn all_linkable(&self, staging: Option<&std::path::Path>) -> bool {
@@ -1310,6 +2491,129 @@ impl DependencyInputs {
     }
 }
 
+pub(crate) struct CheckedFingerprint {
+    manifest: Manifest,
+    semantic: [u8; 32],
+    checksum: [u8; 32],
+}
+
+impl CheckedFingerprint {
+    pub(crate) fn hash(&self) -> [u8; 32] {
+        self.manifest.hash
+    }
+}
+
+type CheckedDependencyGraph = (Vec<std::sync::Arc<CheckedFingerprint>>, Vec<[u8; 32]>);
+
+type FingerprintSlot = std::sync::Arc<
+    std::sync::Mutex<Option<(super::executable::Stamp, std::sync::Arc<CheckedFingerprint>)>>,
+>;
+
+/// Per-build fingerprints for checked dependencies shared by its library jobs.
+#[derive(Default)]
+pub(crate) struct CheckedFingerprints {
+    entries: std::sync::Mutex<std::collections::BTreeMap<PathBuf, FingerprintSlot>>,
+}
+
+impl CheckedFingerprints {
+    pub(crate) fn resolve(
+        &self,
+        paths: &[PathBuf],
+        known: &[[u8; 32]],
+        dependency_files: &[&std::path::Path],
+        cache: &FreshArtifacts,
+    ) -> Result<CheckedDependencyGraph, String> {
+        resolve_with(
+            paths,
+            known,
+            Some(dependency_files),
+            |path| self.read(path, cache),
+            |artifact| &artifact.manifest,
+        )
+    }
+
+    fn read(
+        &self,
+        path: &std::path::Path,
+        cache: &FreshArtifacts,
+    ) -> Result<std::sync::Arc<CheckedFingerprint>, String> {
+        use super::executable::Stamp;
+
+        let slot = self
+            .entries
+            .lock()
+            .expect("checked library fingerprint cache poisoned")
+            .entry(path.to_owned())
+            .or_default()
+            .clone();
+        let mut slot = slot
+            .lock()
+            .expect("checked library fingerprint slot poisoned");
+        let stamp = Stamp::settled_file(path);
+        if let Some((before, fingerprint)) = slot.as_ref()
+            && stamp == Some(*before)
+        {
+            return Ok(fingerprint.clone());
+        }
+        let artifact = cache.read_resolved(path, ArchiveRead::Metadata)?;
+        let semantic = experimental_section_digest(&artifact)
+            .ok_or("cannot fingerprint checked library semantics")?;
+        let fingerprint = std::sync::Arc::new(CheckedFingerprint {
+            manifest: artifact.manifest,
+            semantic,
+            checksum: artifact.index.metadata.checksum,
+        });
+        *slot = stamp
+            .filter(|stamp| Stamp::settled_file(path) == Some(*stamp))
+            .map(|stamp| (stamp, fingerprint.clone()));
+        Ok(fingerprint)
+    }
+}
+
+static SECTION_DIGESTS: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], [u8; 32]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn section_digest_for(exact: [u8; 32]) -> Option<[u8; 32]> {
+    SECTION_DIGESTS
+        .lock()
+        .expect("semantic digest cache poisoned")
+        .get(&exact)
+        .copied()
+}
+
+fn remember_section_digest(exact: [u8; 32], digest: [u8; 32]) {
+    let mut entries = SECTION_DIGESTS
+        .lock()
+        .expect("semantic digest cache poisoned");
+    if entries.len() >= 1024 {
+        entries.clear();
+    }
+    entries.insert(exact, digest);
+}
+
+fn experimental_section_digest(artifact: &Resolved) -> Option<[u8; 32]> {
+    let exact = artifact.index.metadata.checksum;
+    if let Some(digest) = section_digest_for(exact) {
+        return Some(digest);
+    }
+    let digest = compute_section_digest(artifact)?;
+    remember_section_digest(exact, digest);
+    Some(digest)
+}
+
+fn compute_section_digest(artifact: &Resolved) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    let view = artifact.view().ok()?;
+    let mut hash = Sha256::new();
+    for section in [3, 5, 6, 8] {
+        let bytes = view.section(section).ok()?;
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    Some(hash.finalize().into())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Recheck {
     Full,
@@ -1317,7 +2621,8 @@ pub(crate) enum Recheck {
     Collect,
 }
 
-/// Reads the prior checked output only from the package build's own cache.
+/// Reads the prior checked output. A metadata read can reject reuse, while
+/// keeping a linkable output requires a full read.
 ///
 /// `checked` lists what the earlier check depended on: its first `identities`
 /// bytes the dependencies' published hashes, the rest their exact metadata.
@@ -1329,14 +2634,15 @@ pub(crate) fn reusable_library(
     checked: &[u8],
     identities: usize,
     cache: Option<&FreshArtifacts>,
+    read: ArchiveRead,
 ) -> Result<(Manifest, Recheck, bool), String> {
     let artifact = if let Some(cache) = cache {
-        cache.read_resolved(output, ArchiveRead::Full)?
+        cache.read_resolved(output, read)?
     } else {
         let bytes = std::fs::read(output).map_err(|e| e.to_string())?;
         Resolved::new(output.to_owned(), bytes)?
     };
-    let view = artifact.index.view(&artifact.bytes);
+    let view = artifact.view()?;
     let (recheck, exact) = match view.section(4)?.split_last() {
         Some((&flag, recorded))
             if !checked.is_empty()
@@ -1359,12 +2665,26 @@ impl DependencyState {
     /// Starts with the compiler-owned embedded libraries and their signature tables.
     pub fn new() -> Result<Self, String> {
         if let Some(suite) = crate::builtins::active() {
-            Self::from_interface(&suite.db, &suite.items, &suite.sigs)
+            let dependencies = (crate::daemon::serving()
+                && std::env::var_os("FLUX_EXPERIMENT_BUILTIN_OWNERSHIP").is_some())
+            .then(|| {
+                suite
+                    .dependencies
+                    .get_or_init(|| Self::prefix_dependencies(&suite.items, &suite.compiler))
+                    .clone()
+            });
+            Self::with_prefix(
+                suite.db.fork(),
+                (*suite.items).clone(),
+                suite.sigs.fork_for_extension(),
+                dependencies,
+            )
         } else {
             Self::with_prefix(
                 SourceDb::new(),
                 flux_hir::Core::get().items.clone(),
                 flux_ty::LibraryTypes::get().sigs.fork_for_extension(),
+                None,
             )
         }
     }
@@ -1374,26 +2694,20 @@ impl DependencyState {
         items: &ItemTree,
         sigs: &Signatures,
     ) -> Result<Self, String> {
-        Self::with_prefix(db.fork(), items.clone(), sigs.fork_for_extension())
+        Self::with_prefix(db.fork(), items.clone(), sigs.fork_for_extension(), None)
     }
 
-    fn with_prefix(db: SourceDb, mut items: ItemTree, sigs: Signatures) -> Result<Self, String> {
+    fn with_prefix(
+        db: SourceDb,
+        mut items: ItemTree,
+        sigs: Signatures,
+        dependencies: Option<Vec<Dependency>>,
+    ) -> Result<Self, String> {
         items.core = items.counts();
-        let compiler = compiler_identity()?;
-        let dependencies = items
-            .crates
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let krate = CrateId(i as u32);
-                Dependency {
-                    krate,
-                    hash: embedded_hash(&compiler, c.name.as_str()),
-                    content: embedded_hash(&compiler, c.name.as_str()),
-                    indices: CrateIndices::collect(&items, krate),
-                }
-            })
-            .collect();
+        let dependencies = match dependencies {
+            Some(known) => known,
+            None => Self::prefix_dependencies(&items, &compiler_identity()?),
+        };
         Ok(Self {
             db,
             items,
@@ -1416,6 +2730,25 @@ impl DependencyState {
             function_summaries: Default::default(),
             roots: Vec::new(),
         })
+    }
+
+    fn prefix_dependencies(items: &ItemTree, compiler: &[u8; 32]) -> Vec<Dependency> {
+        items
+            .crates
+            .iter()
+            .enumerate()
+            .map(|(i, data)| {
+                let krate = CrateId(i as u32);
+                let hash = embedded_hash(compiler, data.name.as_str());
+                Dependency {
+                    krate,
+                    hash,
+                    content: hash,
+                    native_namespace: None,
+                    indices: CrateIndices::collect(items, krate),
+                }
+            })
+            .collect()
     }
 
     /// Loads exact artifact dependencies. Failure consumes the unpublished staging state.
@@ -1453,7 +2786,13 @@ impl DependencyState {
         let mut prepared: Vec<DependencyWork<'a>> = Vec::new();
         let mut first_error = None;
         for (index, artifact) in artifacts.iter().enumerate() {
-            let view = artifact.index.view(&artifact.bytes);
+            let view = match artifact.view() {
+                Ok(view) => view,
+                Err(error) => {
+                    first_error = Some(error);
+                    break;
+                }
+            };
             let result = prepare_hir(
                 view,
                 |hash| {
@@ -1496,33 +2835,184 @@ impl DependencyState {
         (prepared, first_error)
     }
 
+    fn fork_prefix(&mut self) -> Option<Self> {
+        super::time("fork dependency prefix", || {
+            self.items.freeze();
+            self.sigs.freeze();
+            let mut items = self.items.clone();
+            if self.db.has_proc_macros() {
+                crate::flib_build::check_dependencies::detach_macro_hosts(&mut items).ok()?;
+                items.macros.freeze();
+            }
+            let mut sigs = self.sigs.clone();
+            sigs.type_ids = self.sigs.type_ids.fork();
+            Some(DependencyState {
+                db: self.db.fork(),
+                items,
+                sigs,
+                mir: self.mir.fork_imports(),
+                dependencies: self.dependencies.clone(),
+                objects: Vec::new(),
+                required_instances: self.required_instances.clone(),
+                function_summaries: self.function_summaries.clone(),
+                roots: Vec::new(),
+            })
+        })
+    }
+
+    /// Keep a single checked prefix for a warm executable. Only deferred
+    /// metadata checks use it. Every request resolves the current archives
+    /// and supplies new root slots and a fresh MIR validation context.
+    pub(crate) fn load_incremental_check(
+        self,
+        inputs: &DependencyInputs,
+        timings: bool,
+    ) -> Result<Self, String> {
+        static LAST: std::sync::Mutex<Option<SavedImportPrefix>> = std::sync::Mutex::new(None);
+        if inputs.artifacts.len() < 2
+            || !incremental_check_enabled()
+            || !inputs.metadata_fits(32 * 1024 * 1024, false)
+        {
+            return self.load_deferred_inputs(inputs, false, true);
+        }
+        let count = inputs.artifacts.len() - 1;
+        let checksums = DependencyInputs::graph_checksums(
+            inputs.artifacts[..count]
+                .iter()
+                .map(|artifact| artifact.index.metadata.checksum),
+        );
+        let saved = LAST.lock().expect("daemon check prefix poisoned").take();
+        let mut state = if let Some(saved) = saved.filter(|saved| {
+            saved.archives == count
+                && saved.checksums == checksums
+                && saved.state.mir.panic_strategy == crate::builtins::selected_strategy()
+        }) {
+            if timings {
+                eprintln!("reused {count} unchanged dependency archives");
+            }
+            saved.state
+        } else {
+            self.load_range(inputs, 0..count, (false, true, false, true))?
+        };
+        if let Some(prefix) = state.fork_prefix() {
+            let saved = SavedImportPrefix {
+                checksums,
+                archives: count,
+                state: prefix,
+            };
+            let previous = LAST
+                .lock()
+                .expect("daemon check prefix poisoned")
+                .replace(saved);
+            drop(previous);
+        }
+        state.load_import_suffix(inputs, true, count, true)
+    }
+
     pub(crate) fn load_inputs(
-        mut self,
+        self,
         inputs: &DependencyInputs,
         hir_only: bool,
         defer_functions: bool,
         link_dependency_objects: bool,
     ) -> Result<Self, String> {
-        let resolver: std::sync::Arc<dyn flux_hir::ProcMacroResolver> =
-            std::sync::Arc::new(crate::proc_macro::FlibHostResolver::default());
+        self.load_range(
+            inputs,
+            0..inputs.artifacts.len(),
+            (hir_only, defer_functions, link_dependency_objects, false),
+        )
+    }
+
+    pub(crate) fn load_deferred_inputs(
+        self,
+        inputs: &DependencyInputs,
+        hir_only: bool,
+        defer_functions: bool,
+    ) -> Result<Self, String> {
+        self.load_range(
+            inputs,
+            0..inputs.artifacts.len(),
+            (hir_only, defer_functions, false, true),
+        )
+    }
+
+    /// Read native objects while leaving indexed function and closure MIR
+    /// to the consumers that reach those bodies.
+    pub(crate) fn load_link_inputs(self, inputs: &DependencyInputs) -> Result<Self, String> {
+        self.load_range(inputs, 0..inputs.artifacts.len(), (false, true, true, true))
+    }
+
+    pub(crate) fn load_import_suffix(
+        self,
+        inputs: &DependencyInputs,
+        defer_functions: bool,
+        prefix: usize,
+        defer_closures: bool,
+    ) -> Result<Self, String> {
+        self.load_range(
+            inputs,
+            prefix..inputs.artifacts.len(),
+            (false, defer_functions, false, defer_closures),
+        )
+    }
+
+    fn load_range(
+        mut self,
+        inputs: &DependencyInputs,
+        range: std::ops::Range<usize>,
+        flags: (bool, bool, bool, bool),
+    ) -> Result<Self, String> {
+        let resolver = std::sync::Arc::new(crate::proc_macro::FlibHostResolver::default());
+        if range.start != 0 && self.db.has_proc_macros() {
+            use flux_hir::ProcMacroResolver;
+            crate::flib_build::check_dependencies::map_macro_hosts(
+                &mut self.items,
+                |descriptor| resolver.resolve(&descriptor),
+            )?;
+        }
+        let resolver: std::sync::Arc<dyn flux_hir::ProcMacroResolver> = resolver;
         self.roots.clone_from(&inputs.roots);
+        let artifacts = &inputs.artifacts[range];
         let total = crate::backend_workers::limit().get();
-        let workers = total.min(inputs.artifacts.len() / 4);
-        let flags = (hir_only, defer_functions, link_dependency_objects);
+        let workers = total.min(artifacts.len() / 4);
         if workers <= 1 {
-            for artifact in &inputs.artifacts {
+            for artifact in artifacts {
                 self.append_dependency(artifact, None, &resolver, flags)?;
             }
             return Ok(self);
         }
 
         use std::sync::atomic::{AtomicUsize, Ordering};
+        // A cached graph needs only the validated identities. Read the bytes
+        // in parallel when we have to decode a graph.
+        if artifacts
+            .iter()
+            .any(|artifact| artifact.bytes.get().is_none())
+        {
+            let read = |group: &[Resolved]| {
+                for artifact in group {
+                    // Ordered decoding reports any errors stored by these reads.
+                    let _ = artifact.read_bytes();
+                }
+            };
+            std::thread::scope(|scope| {
+                let mut groups = artifacts.chunks(artifacts.len().div_ceil(workers));
+                let first = groups.next().unwrap_or_default();
+                for group in groups {
+                    if std::thread::Builder::new()
+                        .spawn_scoped(scope, move || read(group))
+                        .is_err()
+                    {
+                        read(group);
+                    }
+                }
+                read(first);
+            });
+        }
         let (mut work, first_error) = super::time("prepare dependency layouts", || {
-            self.prepare_dependency_batch(&inputs.artifacts, &resolver, !hir_only)
+            self.prepare_dependency_batch(artifacts, &resolver, !flags.0)
         });
-        let mut decoded = (0..inputs.artifacts.len())
-            .map(|_| None)
-            .collect::<Vec<_>>();
+        let mut decoded = (0..artifacts.len()).map(|_| None).collect::<Vec<_>>();
         if let Some(error) = first_error {
             decoded[work.len()] = Some(Err(error));
         }
@@ -1582,7 +3072,7 @@ impl DependencyState {
                     decoded[index] = Some(result);
                 }
             }
-            for (index, artifact) in inputs.artifacts.iter().enumerate() {
+            for (index, artifact) in artifacts.iter().enumerate() {
                 while decoded[index].is_none() {
                     let (ready, result): (usize, _) =
                         receiver.recv().expect("dependency decoder stopped");
@@ -1608,10 +3098,15 @@ impl DependencyState {
         artifact: &Resolved,
         decoded: Option<DecodedDependency<'_>>,
         resolver: &std::sync::Arc<dyn flux_hir::ProcMacroResolver>,
-        (hir_only, defer_functions, link_dependency_objects): (bool, bool, bool),
+        (hir_only, defer_functions, link_dependency_objects, defer_closures): (
+            bool,
+            bool,
+            bool,
+            bool,
+        ),
     ) -> Result<(), String> {
         let context = |error| format!("{}: {error}", artifact.path.display());
-        let view = artifact.index.view(&artifact.bytes);
+        let view = artifact.view().map_err(context)?;
         let ((dependency, ids), signatures) = if let Some(decoded) = decoded {
             let hir = super::time("HIR append", || {
                 decoded.hir.append(&mut self.items, &mut self.db)
@@ -1642,22 +3137,15 @@ impl DependencyState {
                 ids,
                 (
                     SignatureInput::Append(signatures),
-                    defer_functions.then_some(artifact),
+                    defer_functions.then_some((artifact, defer_closures)),
                 ),
             )
             .map_err(context)?;
             self.required_instances.extend(ir.required_instances);
             self.function_summaries
                 .append(ir.function_summary, &dependency.indices.functions);
-            if link_dependency_objects && view.has_object() {
-                let object = view
-                    .object()
-                    .ok_or_else(|| context("dependency object was not read for linking".into()))?;
-                for object in crate::flib::unpack_objects(object)
-                    .map_err(|error| context(error.to_string()))?
-                {
-                    self.objects.push((artifact.path.clone(), object.to_vec()));
-                }
+            if link_dependency_objects {
+                artifact.append_native_objects(&mut self.objects)?;
             }
         }
         self.dependencies.push(dependency);
@@ -1718,18 +3206,331 @@ fn stamped_artifacts() -> &'static StampedArtifacts {
     ENTRIES.get_or_init(Default::default)
 }
 
-/// Validated metadata shared by the workers of one package build. The cache
-/// retains identities and freshness snapshots, and drops the archive bytes.
+fn cached_freshness(
+    path: &std::path::Path,
+    stamp: super::executable::Stamp,
+) -> Option<std::sync::Arc<FreshArtifact>> {
+    stamped_artifacts()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(path)
+        .filter(|cached| cached.stamp == stamp)
+        .map(|cached| cached.artifact.clone())
+}
+
+fn remember_freshness(
+    path: &std::path::Path,
+    stamp: super::executable::Stamp,
+    artifact: &std::sync::Arc<FreshArtifact>,
+) {
+    stamped_artifacts()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            path.to_owned(),
+            StampedArtifact {
+                stamp,
+                artifact: artifact.clone(),
+            },
+        );
+}
+
+pub(crate) struct ReboundArchive {
+    bytes: Vec<u8>,
+    artifact: std::sync::Arc<FreshArtifact>,
+}
+
+impl ReboundArchive {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+type ReboundArchives =
+    std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<ReboundArchive>>>;
+
+/// Validated metadata shared by the workers of one package build.
 #[derive(Default)]
 pub(crate) struct FreshArtifacts {
+    pub(crate) independent: crate::flib_build::unused_exports::Changes,
+    file_backed_mir: bool,
+    retain_native_objects: bool,
     indexes: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, StampedIndex>>,
     output_directory: Option<std::path::PathBuf>,
+    verify_disk_archives: bool,
     output_locks: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, OutputLock>>,
+    validation: Option<StampedArtifacts>,
+    retained_check_graph: Option<std::sync::atomic::AtomicBool>,
+    cold_check: std::sync::OnceLock<ColdCheckRetention>,
+    staged_archive: Option<std::sync::Mutex<Option<staged_archive::StagedArchive>>>,
+    rebound: std::sync::OnceLock<ReboundArchives>,
+    import_prefix: std::sync::OnceLock<ImportPrefix>,
+}
+
+struct ColdCheckRetention {
+    root: PathBuf,
+    shared: std::collections::BTreeSet<PathBuf>,
+}
+
+struct ImportPrefix {
+    producer: std::path::PathBuf,
+    consumer: std::path::PathBuf,
+    saved: std::sync::Mutex<Option<SavedImportPrefix>>,
+}
+
+fn incremental_check_enabled() -> bool {
+    crate::daemon::serving() && std::env::var_os("FLUX_EXPERIMENT_CHECK_PREFIX_CACHE").is_some()
+}
+
+struct SavedImportPrefix {
+    checksums: Vec<u8>,
+    archives: usize,
+    state: DependencyState,
 }
 
 struct StampedArtifact {
     stamp: super::executable::Stamp,
     artifact: std::sync::Arc<FreshArtifact>,
+}
+
+#[derive(Clone)]
+struct CheckedHir {
+    bytes: std::ops::Range<usize>,
+    digest: [u8; 32],
+}
+
+struct CheckedFile {
+    path: std::path::PathBuf,
+    stamp: super::executable::Stamp,
+    hir: Option<CheckedHir>,
+}
+
+impl CheckedFile {
+    fn read_hir<T>(&self, visit: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        use super::executable::Stamp;
+
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        let meta = file.metadata().ok()?;
+        if Stamp::of(&meta) != self.stamp {
+            return None;
+        }
+        let result = if let Some(hir) = &self.hir {
+            let bytes = ArchiveIndex::read_member(&mut file, &hir.bytes).ok()?;
+            if blake3::hash(&bytes).as_bytes() != &hir.digest {
+                return None;
+            }
+            visit(&bytes)
+        } else {
+            let (archive, bytes) = ArchiveIndex::read_metadata(&mut file, meta.len()).ok()?;
+            let index = ArtifactIndex::from_framing(archive, &bytes, ArchiveRead::Metadata).ok()?;
+            visit(index.view(&bytes).section(3).ok()?)
+        };
+        (Stamp::of(&file.metadata().ok()?) == self.stamp).then_some(result)
+    }
+}
+
+impl StampedArtifact {
+    fn checked_file(&self, path: &std::path::Path) -> CheckedFile {
+        CheckedFile {
+            path: path.to_owned(),
+            stamp: self.stamp,
+            hir: self.artifact.hir.clone(),
+        }
+    }
+}
+
+/// The settled files and source snapshots read by a successful graph check.
+pub(crate) struct CheckedArtifacts {
+    files: std::sync::Arc<[CheckedFile]>,
+    sources: Vec<std::sync::Arc<FreshArtifact>>,
+    source_inputs: super::freshness::CheckedSources,
+    names: std::sync::Arc<std::sync::OnceLock<name_filter::NameFilter>>,
+}
+
+impl CheckedArtifacts {
+    fn capture(mut files: Vec<CheckedFile>, sources: Vec<std::sync::Arc<FreshArtifact>>) -> Self {
+        let source_inputs = super::freshness::CheckedSources::capture(
+            sources
+                .iter()
+                .filter_map(|artifact| artifact.snapshot.as_ref()),
+        );
+        files.sort_by_key(|file| {
+            std::cmp::Reverse(
+                file.hir
+                    .as_ref()
+                    .map_or(file.stamp.file_len(), |hir| hir.bytes.len() as u64),
+            )
+        });
+        Self {
+            files: files.into(),
+            sources,
+            source_inputs,
+            names: Default::default(),
+        }
+    }
+
+    /// Whether validation of this graph also verifies the exact revisions
+    /// used by a retained source check.
+    pub(crate) fn covers_stamps(&self, stamps: &[(PathBuf, super::executable::Stamp)]) -> bool {
+        stamps.iter().all(|(path, stamp)| {
+            self.files
+                .iter()
+                .any(|file| file.stamp == *stamp && file.path == *path)
+        })
+    }
+
+    /// Exact HIR records contain the original and expanded source text,
+    /// resolved symbols, and procedural macro token outputs.
+    pub(crate) fn lacks_name(&self, name: &str, workers: usize) -> bool {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let workers = workers.min(self.files.len() / 4).max(1);
+        if self
+            .names
+            .get()
+            .is_some_and(|index| index.proves_absent(name.as_bytes()))
+        {
+            // The caller still checks the stamps of every file in this proof.
+            return true;
+        }
+        let find = memchr::memmem::Finder::new(name);
+        let has_proof = |checked: &CheckedFile| {
+            checked.read_hir(|bytes| find.find(bytes).is_none()) == Some(true)
+        };
+        if workers == 1 {
+            return self.files.iter().all(has_proof);
+        }
+        let next = AtomicUsize::new(0);
+        let scan = || {
+            std::iter::from_fn(|| self.files.get(next.fetch_add(1, Ordering::Relaxed)))
+                .all(has_proof)
+        };
+        std::thread::scope(|scope| {
+            let mut helpers = Vec::new();
+            for _ in 1..workers {
+                let Ok(helper) = std::thread::Builder::new().spawn_scoped(scope, scan) else {
+                    break;
+                };
+                helpers.push(helper);
+            }
+            let mut absent = scan();
+            for helper in helpers {
+                absent &= helper.join().expect("check name worker panicked");
+            }
+            absent
+        })
+    }
+
+    /// The worker reads only the recorded absolute ranges. The daemon can
+    /// continue checking requests while it verifies and indexes the bytes.
+    pub(crate) fn start_name_filter(&self, workers: usize) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static INDEXING: AtomicBool = AtomicBool::new(false);
+        struct Indexing;
+        impl Drop for Indexing {
+            fn drop(&mut self) {
+                INDEXING.store(false, Ordering::Release);
+            }
+        }
+
+        if std::env::var_os("FLUX_EXPERIMENT_CHECK_NAME_FILTER").is_none()
+            || self
+                .files
+                .iter()
+                .any(|file| file.hir.is_none() || !file.path.is_absolute())
+            || INDEXING.swap(true, Ordering::Acquire)
+        {
+            return;
+        }
+        let indexing = Indexing;
+        let files = self.files.clone();
+        let names = std::sync::Arc::downgrade(&self.names);
+        let workers = workers.min(files.len() / 4).clamp(1, 4);
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _indexing = indexing;
+            if let Some(index) = Self::index_names(&files, workers, || names.strong_count() == 0)
+                && let Some(names) = names.upgrade()
+            {
+                let _ = names.set(index);
+            }
+        });
+    }
+
+    fn index_names(
+        files: &[CheckedFile],
+        workers: usize,
+        discarded: impl Fn() -> bool + Sync,
+    ) -> Option<name_filter::NameFilter> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let next = AtomicUsize::new(0);
+        let scan = || {
+            let mut index = name_filter::NameFilter::new();
+            while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if discarded() {
+                    return None;
+                }
+                file.read_hir(|bytes| index.insert(bytes))?;
+            }
+            Some(index)
+        };
+        std::thread::scope(|scope| {
+            let mut helpers = Vec::new();
+            for _ in 1..workers {
+                let Ok(helper) = std::thread::Builder::new().spawn_scoped(scope, scan) else {
+                    break;
+                };
+                helpers.push(helper);
+            }
+            let mut index = scan()?;
+            for helper in helpers {
+                index.merge(helper.join().expect("check name index worker panicked")?);
+            }
+            Some(index)
+        })
+    }
+
+    pub(crate) fn is_current(&self, workers: usize) -> bool {
+        use super::freshness::validation_chunk;
+
+        let parallel =
+            workers > 1 && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_CHECK_INPUTS").is_some();
+        let Ok(directory) = std::env::current_dir() else {
+            return false;
+        };
+        let current = |source: &std::sync::Arc<FreshArtifact>| {
+            source
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.request_is_current(&directory))
+        };
+        let files_current = |files: &[CheckedFile]| {
+            files.iter().all(|file| {
+                std::fs::metadata(&file.path)
+                    .is_ok_and(|meta| super::executable::Stamp::of(&meta) == file.stamp)
+            })
+        };
+        let check = |index| {
+            validation_chunk(&self.sources, index, workers)
+                .iter()
+                .all(current)
+                && (!parallel
+                    || (self.source_inputs.chunk_is_current(index, workers)
+                        && files_current(validation_chunk(&self.files, index, workers))))
+        };
+        let valid = std::thread::scope(|scope| {
+            let helpers: Vec<_> = (1..workers)
+                .map(|index| scope.spawn(move || check(index)))
+                .collect();
+            let mut valid = check(0);
+            for helper in helpers {
+                valid &= helper.join().expect("check validation worker panicked");
+            }
+            valid
+        });
+        valid && (parallel || (self.source_inputs.is_current() && files_current(&self.files)))
+    }
 }
 
 struct StampedIndex {
@@ -1738,9 +3539,59 @@ struct StampedIndex {
     manifest: Manifest,
 }
 
+struct RetainedMetadata {
+    bytes: std::sync::Weak<Vec<u8>>,
+    reload: std::sync::Weak<ArchiveBytes>,
+    backing_file: std::sync::Weak<DeferredMirFile>,
+    index: std::sync::Arc<ArtifactIndex>,
+    manifest: Manifest,
+}
+
+type RetainedMetadataCache =
+    std::sync::Mutex<std::collections::HashMap<super::executable::Stamp, RetainedMetadata>>;
+static RETAINED_METADATA: std::sync::LazyLock<RetainedMetadataCache> =
+    std::sync::LazyLock::new(Default::default);
+
+type NativeObjectKey = (super::executable::Stamp, [u8; 32]);
+type ObjectBuffer = std::sync::Arc<Vec<u8>>;
+
+#[derive(Default)]
+struct NativeObjects {
+    buffers: std::collections::VecDeque<(NativeObjectKey, ObjectBuffer)>,
+    bytes: usize,
+}
+
+impl NativeObjects {
+    fn get(&mut self, key: NativeObjectKey) -> Option<ObjectBuffer> {
+        let index = self.buffers.iter().position(|(stamp, _)| *stamp == key)?;
+        let entry = self.buffers.remove(index).expect("found native object");
+        let result = entry.1.clone();
+        self.buffers.push_back(entry);
+        Some(result)
+    }
+
+    fn remember(&mut self, key: NativeObjectKey, bytes: &ObjectBuffer) {
+        const LIMIT: usize = 128 * 1024 * 1024;
+        let size = bytes.capacity();
+        if size > LIMIT || self.get(key).is_some() {
+            return;
+        }
+        while self.bytes + size > LIMIT || self.buffers.len() >= 512 {
+            let (_, old) = self.buffers.pop_front().expect("native object usage");
+            self.bytes -= old.capacity();
+        }
+        self.bytes += size;
+        self.buffers.push_back((key, bytes.clone()));
+    }
+}
+
+static RETAINED_NATIVE_OBJECTS: std::sync::LazyLock<std::sync::Mutex<NativeObjects>> =
+    std::sync::LazyLock::new(Default::default);
+
 pub(crate) struct FreshArtifact {
     manifest: Manifest,
     snapshot: Option<super::freshness::Snapshot>,
+    hir: Option<CheckedHir>,
 }
 
 pub(crate) struct DependencyIdentities {
@@ -1750,7 +3601,86 @@ pub(crate) struct DependencyIdentities {
     pub explicit: Vec<[u8; 32]>,
 }
 
+impl DependencyIdentities {
+    fn collect<'a>(manifests: impl Iterator<Item = &'a Manifest>, explicit: Vec<[u8; 32]>) -> Self {
+        let (ordered, contents) = manifests
+            .map(|manifest| (manifest.hash, manifest.content))
+            .unzip();
+        Self {
+            ordered,
+            contents,
+            explicit,
+        }
+    }
+}
+
 impl FreshArtifacts {
+    pub(crate) fn prefix_producer(&self, output: &std::path::Path) -> bool {
+        self.import_prefix
+            .get()
+            .is_some_and(|prefix| prefix.producer == output)
+    }
+
+    /// Share dependency imports between a package library and its binary
+    /// for this request only. The consumer still opens its own archives.
+    pub(crate) fn plan_import_prefix(
+        &self,
+        producer: &std::path::Path,
+        consumer: &std::path::Path,
+    ) {
+        self.import_prefix.get_or_init(|| ImportPrefix {
+            producer: producer.to_owned(),
+            consumer: consumer.to_owned(),
+            saved: Default::default(),
+        });
+    }
+
+    pub(crate) fn save_import_prefix(
+        &self,
+        output: &std::path::Path,
+        inputs: &DependencyInputs,
+        state: &mut DependencyState,
+    ) {
+        let Some(prefix) = self
+            .import_prefix
+            .get()
+            .filter(|prefix| prefix.producer == output)
+        else {
+            return;
+        };
+        if inputs.artifacts.is_empty() {
+            return;
+        }
+        let copy = state.fork_prefix().map(|state| SavedImportPrefix {
+            checksums: inputs.checksums(),
+            archives: inputs.artifacts.len(),
+            state,
+        });
+        *prefix.saved.lock().expect("import prefix cache poisoned") = copy;
+    }
+
+    pub(crate) fn take_import_prefix(
+        &self,
+        output: &std::path::Path,
+        inputs: &DependencyInputs,
+    ) -> Option<(DependencyState, usize)> {
+        let prefix = self
+            .import_prefix
+            .get()
+            .filter(|prefix| prefix.consumer == output)?;
+        let saved = prefix
+            .saved
+            .lock()
+            .expect("import prefix cache poisoned")
+            .take()?;
+        // The complete artifact checksums bind the input records and their
+        // order, which also guarantee the old numeric IDs in the extended graph.
+        (saved.archives < inputs.artifacts.len()
+            && saved.state.mir.panic_strategy == crate::builtins::selected_strategy()
+            && inputs.checksums().starts_with(&saved.checksums))
+        .then_some((saved.state, saved.archives))
+    }
+
     pub(crate) fn output_lock(&self, path: &std::path::Path) -> OutputLock {
         self.output_locks
             .lock()
@@ -1764,13 +3694,234 @@ impl FreshArtifacts {
     pub(crate) fn for_outputs(directory: &std::path::Path) -> Self {
         Self {
             output_directory: Some(directory.to_owned()),
+            file_backed_mir: crate::daemon::serving()
+                && std::env::var_os("FLUX_EXPERIMENT_FILE_BACKED_MIR").is_some(),
+            retain_native_objects: crate::daemon::serving()
+                && std::env::var_os("FLUX_EXPERIMENT_NATIVE_OBJECT_CACHE").is_some(),
+            verify_disk_archives: super::use_standard_build_cache_sync(),
             ..Self::default()
         }
     }
 
+    pub(crate) fn for_package_outputs(
+        directory: &std::path::Path,
+        output: &std::path::Path,
+    ) -> Self {
+        let warm = output.is_file();
+        let keep_edited =
+            warm && std::env::var_os("FLUX_EXPERIMENT_KEEP_EDITED_DEPENDENCIES").is_some();
+        let reuse_staged =
+            warm && std::env::var_os("FLUX_EXPERIMENT_REUSE_STAGED_ARCHIVE").is_some();
+        Self {
+            retained_check_graph: keep_edited.then(Default::default),
+            staged_archive: reuse_staged.then(Default::default),
+            ..Self::for_outputs(directory)
+        }
+    }
+
+    /// Keep the first archives in the graph for downstream freshness reads.
+    /// Later jobs can use more of these than the last library in the chain.
+    pub(crate) fn remember_rebound(&self, path: &std::path::Path, archive: ReboundArchive) {
+        let mut entries = self
+            .rebound
+            .get_or_init(Default::default)
+            .lock()
+            .expect("rebound archive cache poisoned");
+        let retained = entries.values().map(|a| a.bytes.capacity()).sum::<usize>();
+        if entries.len() < 32 && retained + archive.bytes.capacity() <= staged_archive::MAX_BYTES {
+            entries.insert(path.to_owned(), std::sync::Arc::new(archive));
+        }
+    }
+
+    pub(crate) fn stage_archive(&self, path: &std::path::Path) {
+        if let Some(slot) = &self.staged_archive {
+            *slot.lock().expect("staged archive cache poisoned") =
+                Some(staged_archive::StagedArchive::new(path));
+        }
+    }
+
+    pub(crate) fn publish_staged_archive(&self, from: &std::path::Path, output: &std::path::Path) {
+        if let Some(slot) = &self.staged_archive
+            && let Some(archive) = slot.lock().expect("staged archive cache poisoned").as_mut()
+        {
+            archive.publish(from, output);
+        }
+    }
+
+    pub(crate) fn take_staged_objects(&self, path: &std::path::Path) -> Option<Vec<u8>> {
+        self.staged_archive
+            .as_ref()?
+            .lock()
+            .expect("staged archive cache poisoned")
+            .as_mut()?
+            .take_objects(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn visit_staged_objects<T>(
+        &self,
+        visit: impl FnOnce(&std::path::Path, &[u8]) -> T,
+    ) -> Option<T> {
+        let slot = self
+            .staged_archive
+            .as_ref()?
+            .lock()
+            .expect("staged archive cache poisoned");
+        let (path, bytes) = slot.as_ref()?.validated_objects()?;
+        Some(visit(path, bytes))
+    }
+
+    /// During a warm graph rebuild, retain the first stale package's
+    /// dependency graph before checking the packages that use it.
+    pub(crate) fn keep_dependency_snapshot(
+        &self,
+        check: bool,
+        output: &std::path::Path,
+        only_builtins: bool,
+    ) -> bool {
+        if let Some(cold) = self.cold_check.get() {
+            return cold.root == output || cold.shared.contains(output);
+        }
+        match &self.retained_check_graph {
+            Some(retained) => {
+                // Built-ins occupy a separate cache slot. An edited leaf
+                // need not evict or suppress its consumer's checked graph.
+                output.is_file()
+                    && (only_builtins || !retained.swap(true, std::sync::atomic::Ordering::Relaxed))
+            }
+            None => check || output.is_file(),
+        }
+    }
+
+    pub(crate) fn limit_cold_check_retention(
+        &self,
+        root: PathBuf,
+        shared: std::collections::BTreeSet<PathBuf>,
+    ) {
+        self.cold_check
+            .get_or_init(|| ColdCheckRetention { root, shared });
+    }
+
+    pub(crate) fn retain_checked_source(&self, output: &std::path::Path) -> bool {
+        self.cold_check.get().is_none_or(|cold| cold.root == output)
+    }
+
+    /// Shares artifact reads across one check of a graph whose outputs will
+    /// all be left in place. The caller must verify the stamps before use.
+    pub(crate) fn for_check_validation(directory: &std::path::Path) -> Self {
+        Self {
+            validation: Some(Default::default()),
+            ..Self::for_outputs(directory)
+        }
+    }
+
+    pub(crate) fn validation_is_current(&self) -> bool {
+        self.validation.as_ref().is_some_and(|validation| {
+            validation
+                .lock()
+                .expect("check validation cache poisoned")
+                .iter()
+                .all(|(path, cached)| {
+                    std::fs::metadata(path)
+                        .is_ok_and(|meta| super::executable::Stamp::of(&meta) == cached.stamp)
+                })
+        })
+    }
+
+    /// Loads the settled archive records before a first check of the graph.
+    /// The caller still validates the sources and the recorded stamps.
+    pub(crate) fn prefetch_freshness(&self, paths: &[&std::path::Path], workers: usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let next = AtomicUsize::new(0);
+        let load = || {
+            while let Some(&path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if super::executable::Stamp::settled_file(path).is_some() {
+                    let _ = self.read(path);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, load)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            load();
+        });
+    }
+
+    pub(crate) fn has_validated_artifact(&self, path: &std::path::Path) -> bool {
+        self.validation.as_ref().is_some_and(|validation| {
+            validation
+                .lock()
+                .expect("check validation cache poisoned")
+                .contains_key(path)
+        })
+    }
+
+    /// Keeps the proof for a dependency-closed subset that passed full
+    /// freshness checks. Other archive reads can belong to dirty libraries.
+    pub(crate) fn library_proof<'a>(
+        &self,
+        outputs: impl Iterator<Item = &'a std::path::Path>,
+    ) -> Option<CheckedArtifacts> {
+        let validation = self
+            .validation
+            .as_ref()?
+            .lock()
+            .expect("check validation cache poisoned");
+        let mut files = Vec::new();
+        let mut sources = Vec::new();
+        for path in outputs {
+            let entry = validation.get(path)?;
+            entry.artifact.snapshot.as_ref()?;
+            files.push(entry.checked_file(path));
+            sources.push(entry.artifact.clone());
+        }
+        drop(validation);
+        Some(CheckedArtifacts::capture(files, sources))
+    }
+
+    /// Keeps the proof for successful source checks whose states are still in
+    /// the request's read cache. Exclude any source checked by the edit path.
+    pub(crate) fn checked_artifacts<'a>(
+        &self,
+        all_outputs: impl Iterator<Item = &'a std::path::Path>,
+        unedited_outputs: impl Iterator<Item = &'a std::path::Path>,
+    ) -> Option<CheckedArtifacts> {
+        let validation = self
+            .validation
+            .as_ref()?
+            .lock()
+            .expect("check validation cache poisoned");
+        if !all_outputs
+            .into_iter()
+            .all(|path| validation.contains_key(path))
+        {
+            return None;
+        }
+        let sources = unedited_outputs
+            .map(|path| {
+                let artifact = &validation.get(path)?.artifact;
+                artifact.snapshot.as_ref()?;
+                Some(artifact.clone())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let files = validation
+            .iter()
+            .map(|(path, entry)| entry.checked_file(path))
+            .collect();
+        drop(validation);
+        Some(CheckedArtifacts::capture(files, sources))
+    }
+
     /// Reads explicitly enumerated package inputs within the scheduler's worker
     /// budget. The resolver consumes each result in its original input order.
-    fn prefetch<'a>(
+    pub(crate) fn prefetch<'a>(
         &self,
         paths: &'a [std::path::PathBuf],
         files: &[&'a std::path::Path],
@@ -1822,10 +3973,13 @@ impl FreshArtifacts {
         })
     }
 
-    /// Reads a new byte buffer, reusing a verified index only while the
-    /// settled file stamp is unchanged. Neither the archive bytes nor its
-    /// decoded HIR are retained by the package cache.
-    fn read_resolved(&self, path: &std::path::Path, read: ArchiveRead) -> Result<Resolved, String> {
+    /// Reads a dependency archive. A matching settled stamp can reuse the
+    /// index and, for metadata reads, bytes already held by another consumer.
+    pub(crate) fn read_resolved(
+        &self,
+        path: &std::path::Path,
+        read: ArchiveRead,
+    ) -> Result<Resolved, String> {
         use super::executable::Stamp;
         use std::io::Read;
 
@@ -1834,25 +3988,187 @@ impl FreshArtifacts {
         let metadata = file.metadata().map_err(io_error)?;
         let length = metadata.len();
         let before = Stamp::of(&metadata);
+        if read == ArchiveRead::SplitObjects
+            && self.validation.as_ref().is_some_and(|validation| {
+                validation
+                    .lock()
+                    .expect("check validation cache poisoned")
+                    .get(path)
+                    .is_some_and(|checked| checked.stamp != before)
+            })
+        {
+            return Err(format!("{} changed since validation", path.display()));
+        }
         let managed = self
             .output_directory
             .as_ref()
             .is_some_and(|root| path.starts_with(root));
-        if read == ArchiveRead::Metadata && managed {
+        if read != ArchiveRead::Full && managed {
+            let cacheable = metadata.is_file() && before.settled();
+            let finish = |file: &mut std::fs::File, mut artifact: Resolved| {
+                let mut remember = None;
+                if read == ArchiveRead::SplitObjects
+                    && let Some(range) = &artifact.index.archive.object
+                {
+                    let checksum = artifact.index.linkage.object_checksum;
+                    let key = checksum
+                        .filter(|_| cacheable && self.retain_native_objects)
+                        .map(|checksum| (before, checksum));
+                    let cached = key.and_then(|key| {
+                        RETAINED_NATIVE_OBJECTS
+                            .lock()
+                            .expect("native object cache poisoned")
+                            .get(key)
+                    });
+                    artifact.objects = if let Some(cached) = cached {
+                        Some(cached)
+                    } else {
+                        // Use the same file and framing as the validated metadata.
+                        let bytes = ArchiveIndex::read_member(file, range).map_err(io_error)?;
+                        if Some(crate::flib::digest(&bytes)) != checksum {
+                            return Err(format!(
+                                "{}: flux artifact object checksum mismatch; rebuild the artifact",
+                                path.display()
+                            ));
+                        }
+                        remember = key;
+                        Some(std::sync::Arc::new(bytes))
+                    };
+                }
+                if artifact.backing_file.is_none()
+                    && self.file_backed_mir
+                    && artifact.index.archive.metadata.len() >= 1024 * 1024
+                {
+                    artifact.backing_file =
+                        DeferredMirFile::retain(file, |bytes| *blake3::hash(bytes).as_bytes());
+                }
+                if Stamp::of(&file.metadata().map_err(io_error)?) != before {
+                    return Err(format!("{} changed while reading", path.display()));
+                }
+                if let Some(key) = remember {
+                    RETAINED_NATIVE_OBJECTS
+                        .lock()
+                        .expect("native object cache poisoned")
+                        .remember(
+                            key,
+                            artifact.objects.as_ref().expect("verified native object"),
+                        );
+                }
+                Ok(artifact)
+            };
+            let reuse = || {
+                let entries = RETAINED_METADATA
+                    .lock()
+                    .expect("retained metadata cache poisoned");
+                let entry = entries.get(&before)?;
+                let backing_file = self
+                    .file_backed_mir
+                    .then(|| entry.backing_file.upgrade())
+                    .flatten();
+                let bytes = entry
+                    .reload
+                    .upgrade()
+                    .filter(|bytes| bytes.get().is_some() || backing_file.is_some())
+                    .or_else(|| {
+                        entry
+                            .bytes
+                            .upgrade()
+                            .map(|bytes| std::sync::Arc::new(Ok(bytes).into()))
+                    })
+                    .or_else(|| {
+                        // A native link with a retained graph may only need
+                        // the stamped index and verified object. Load the
+                        // metadata on first use even without an open handle.
+                        (backing_file.is_some()
+                            || (self.file_backed_mir && read == ArchiveRead::SplitObjects))
+                            .then(|| std::sync::Arc::new(ArchiveBytes::new()))
+                    })?;
+                Some(Resolved {
+                    path: path.to_owned(),
+                    bytes,
+                    objects: None,
+                    backing_file,
+                    index: entry.index.clone(),
+                    manifest: entry.manifest.clone(),
+                })
+            };
+            if cacheable && let Some(artifact) = reuse() {
+                let artifact = finish(&mut file, artifact)?;
+                if let Some(backing) = &artifact.backing_file
+                    && let Some(entry) = RETAINED_METADATA
+                        .lock()
+                        .expect("retained metadata cache poisoned")
+                        .get_mut(&before)
+                {
+                    entry.reload = std::sync::Arc::downgrade(&artifact.bytes);
+                    entry.backing_file = std::sync::Arc::downgrade(backing);
+                }
+                return Ok(artifact);
+            }
             let (archive, bytes) = ArchiveIndex::read_metadata(&mut file, length)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            if Stamp::of(&file.metadata().map_err(io_error)?) != before {
-                return Err(format!("{} changed while reading", path.display()));
-            }
-            let index = ArtifactIndex::from_framing(archive, &bytes, read)
+            let mut index = ArtifactIndex::from_framing(archive, &bytes, ArchiveRead::Metadata)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
+            index.deferred_stamp = cacheable.then_some(before);
             let manifest = manifest_from_view(index.view(&bytes))?;
-            return Ok(Resolved {
-                path: path.to_owned(),
-                bytes: std::sync::Arc::new(bytes),
-                index: std::sync::Arc::new(index),
-                manifest,
-            });
+            let artifact = finish(
+                &mut file,
+                Resolved {
+                    path: path.to_owned(),
+                    bytes: std::sync::Arc::new(Ok(std::sync::Arc::new(bytes)).into()),
+                    objects: None,
+                    backing_file: None,
+                    index: std::sync::Arc::new(index),
+                    manifest,
+                },
+            )?;
+            if cacheable {
+                // The initial check already verified this settled dependency.
+                // Keep its small freshness record for the first edit.
+                if self.cold_check.get().is_some()
+                    && !artifact.manifest.linkable
+                    && cached_freshness(path, before).is_none()
+                    && let Ok(view) = artifact.view()
+                    && let Ok(bytes) = view.section(2)
+                    && let Ok(snapshot) = super::freshness::Snapshot::from_bytes(bytes)
+                {
+                    let fresh = std::sync::Arc::new(FreshArtifact {
+                        manifest: artifact.manifest.clone(),
+                        snapshot: Some(snapshot),
+                        hir: view.checked_hir(),
+                    });
+                    remember_freshness(path, before, &fresh);
+                }
+                let mut entries = RETAINED_METADATA
+                    .lock()
+                    .expect("retained metadata cache poisoned");
+                if entries.len() >= 512 {
+                    entries.retain(|_, entry| {
+                        entry.bytes.strong_count() != 0
+                            || entry.reload.strong_count() != 0
+                            || entry.backing_file.strong_count() != 0
+                    });
+                    if entries.len() >= 512 {
+                        entries.clear();
+                    }
+                }
+                // Do not keep the bytes or a descriptor alive just for the index.
+                entries.insert(
+                    before,
+                    RetainedMetadata {
+                        bytes: std::sync::Arc::downgrade(artifact.read_bytes()?),
+                        reload: std::sync::Arc::downgrade(&artifact.bytes),
+                        backing_file: artifact
+                            .backing_file
+                            .as_ref()
+                            .map(std::sync::Arc::downgrade)
+                            .unwrap_or_default(),
+                        index: artifact.index.clone(),
+                        manifest: artifact.manifest.clone(),
+                    },
+                );
+            }
+            return Ok(artifact);
         }
         let cacheable = before.settled() && managed;
         let mut bytes = Vec::new();
@@ -1872,7 +4188,9 @@ impl FreshArtifacts {
         if let Some(previous) = indexes.get(path).filter(|entry| entry.stamp == before) {
             return Ok(Resolved {
                 path: path.to_owned(),
-                bytes: std::sync::Arc::new(bytes),
+                bytes: std::sync::Arc::new(Ok(std::sync::Arc::new(bytes)).into()),
+                objects: None,
+                backing_file: None,
                 index: previous.index.clone(),
                 manifest: previous.manifest.clone(),
             });
@@ -1917,70 +4235,191 @@ impl FreshArtifacts {
         use super::executable::Stamp;
         use std::io::Read;
 
-        let read_error = |error| format!("cannot read {}: {error}", path.display());
-        let mut file = std::fs::File::open(path).map_err(read_error)?;
-        let before = Stamp::of(&file.metadata().map_err(read_error)?);
-        let mut entries = before.settled().then(|| {
-            stamped_artifacts()
+        if let Some(slot) = &self.staged_archive
+            && let Some(archive) = slot.lock().expect("staged archive cache poisoned").as_mut()
+            && let Some(artifact) = archive.validate(path)
+        {
+            return Ok(artifact);
+        }
+        // An unsettled dependency can be reread by every downstream job.
+        // Compare all bytes outside the lock before using the writer's proof.
+        if let Some(entries) = self.rebound.get() {
+            let saved = entries
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
-        });
-        if let Some(cached) = entries.as_ref().and_then(|entries| entries.get(path))
-            && cached.stamp == before
+                .expect("rebound archive cache poisoned")
+                .get(path)
+                .cloned();
+            if let Some(saved) = saved
+                && staged_archive::same_bytes(path, &saved.bytes).unwrap_or(false)
+            {
+                return Ok(saved.artifact.clone());
+            }
+        }
+        if let Some(validation) = &self.validation
+            && let Some(cached) = validation
+                .lock()
+                .expect("check validation cache poisoned")
+                .get(path)
         {
             return Ok(cached.artifact.clone());
+        }
+        if let Ok(metadata) = std::fs::metadata(path)
+            && metadata.is_file()
+        {
+            let stamp = Stamp::of(&metadata);
+            if stamp.settled()
+                && let Some(artifact) = cached_freshness(path, stamp)
+            {
+                self.remember_validation(path, stamp, &artifact);
+                return Ok(artifact);
+            }
+        }
+        let read_error = |error| format!("cannot read {}: {error}", path.display());
+        let mut file = std::fs::File::open(path).map_err(read_error)?;
+        let metadata = file.metadata().map_err(read_error)?;
+        let before = Stamp::of(&metadata);
+        let cacheable = metadata.is_file() && before.settled();
+        if cacheable && let Some(artifact) = cached_freshness(path, before) {
+            self.remember_validation(path, before, &artifact);
+            return Ok(artifact);
         }
         let record = self
             .output_directory
             .as_ref()
-            .filter(|root| entries.is_some() && path.starts_with(root))
+            .filter(|root| cacheable && path.starts_with(root))
             .map(|_| fresh_record::path(path));
-        let cached = record.as_ref().and_then(|record| {
-            super::time("freshness record lookup", || {
-                fresh_record::read(record, before)
+        // Only archives with native objects can use ordinary file sync. A
+        // fresh process checks both checksums before trusting those archives.
+        let cached = record
+            .as_ref()
+            .and_then(|record| {
+                super::time("freshness record lookup", || {
+                    fresh_record::read(record, before)
+                })
             })
-        });
+            .filter(|artifact| !self.verify_disk_archives || !artifact.manifest.linkable);
+        let mut staged = None;
         let artifact = if let Some(cached) = cached {
             if before != Stamp::of(&file.metadata().map_err(read_error)?) {
                 return Err(format!("{} changed while reading", path.display()));
             }
             cached
-        } else {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).map_err(read_error)?;
-            let index = ArtifactIndex::decode(&bytes)
+        } else if self.verify_disk_archives && self.validation.is_some() {
+            let (archive, bytes) = ArchiveIndex::read_metadata(&mut file, metadata.len())
                 .map_err(|error| format!("{}: {error}", path.display()))?;
+            let index = ArtifactIndex::from_framing(archive, &bytes, ArchiveRead::Metadata)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let checksum = super::time("archive object verification", || {
+                index.archive.object_digest(&mut file)
+            })
+            .map_err(read_error)?;
+            if checksum != index.linkage.object_checksum {
+                return Err(format!(
+                    "{}: flux artifact object checksum mismatch; rebuild the artifact",
+                    path.display()
+                ));
+            }
             let view = index.view(&bytes);
             let manifest = manifest_from_view(view)?;
             let snapshot_bytes = view.section(2)?;
             let snapshot = super::freshness::Snapshot::from_bytes(snapshot_bytes).ok();
-            let after = Stamp::of(&file.metadata().map_err(read_error)?);
-            if before != after {
+            let hir = view.checked_hir();
+            if before != Stamp::of(&file.metadata().map_err(read_error)?) {
                 return Err(format!("{} changed while reading", path.display()));
             }
-            if let Some(record) = record {
+            if !manifest.linkable
+                && let Some(record) = record
+            {
                 fresh_record::record(
                     &record,
                     before,
                     view.section(1)?,
                     snapshot_bytes,
-                    manifest.linkable,
+                    false,
+                    hir.as_ref(),
                 );
+            }
+            FreshArtifact {
+                manifest,
+                snapshot,
+                hir,
+            }
+        } else {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(read_error)?;
+            let parallel = !cacheable
+                && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_ARCHIVE_CHECKSUM").is_some();
+            let index = ArtifactIndex::decode_full(&bytes, parallel)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let view = index.view(&bytes);
+            let manifest = manifest_from_view(view)?;
+            let snapshot_bytes = view.section(2)?;
+            let snapshot = super::freshness::Snapshot::from_bytes(snapshot_bytes).ok();
+            let hir = view.checked_hir();
+            let after = Stamp::of(&file.metadata().map_err(read_error)?);
+            if before != after {
+                return Err(format!("{} changed while reading", path.display()));
+            }
+            let staged_object = index.archive.object.clone();
+            if let Some(record) = record {
+                if !self.verify_disk_archives || !manifest.linkable {
+                    fresh_record::record(
+                        &record,
+                        before,
+                        view.section(1)?,
+                        snapshot_bytes,
+                        manifest.linkable,
+                        hir.as_ref(),
+                    );
+                }
                 self.remember_index(path, before, std::sync::Arc::new(index), manifest.clone());
             }
-            FreshArtifact { manifest, snapshot }
+            if self.staged_archive.is_some()
+                && bytes.len() <= staged_archive::MAX_BYTES
+                && let Some(object) = staged_object
+            {
+                staged = Some((bytes, object));
+            }
+            FreshArtifact {
+                manifest,
+                snapshot,
+                hir,
+            }
         };
         let artifact = std::sync::Arc::new(artifact);
-        if let Some(entries) = &mut entries {
-            entries.insert(
-                path.to_owned(),
-                StampedArtifact {
-                    stamp: before,
-                    artifact: artifact.clone(),
-                },
-            );
+        if cacheable {
+            remember_freshness(path, before, &artifact);
+        }
+        if let Some((bytes, object)) = staged
+            && let Some(slot) = &self.staged_archive
+            && let Some(archive) = slot.lock().expect("staged archive cache poisoned").as_mut()
+        {
+            archive.remember(path, &artifact, bytes, object);
+        }
+        if cacheable {
+            self.remember_validation(path, before, &artifact);
         }
         Ok(artifact)
+    }
+
+    fn remember_validation(
+        &self,
+        path: &std::path::Path,
+        stamp: super::executable::Stamp,
+        artifact: &std::sync::Arc<FreshArtifact>,
+    ) {
+        if let Some(validation) = &self.validation {
+            validation
+                .lock()
+                .expect("check validation cache poisoned")
+                .insert(
+                    path.to_owned(),
+                    StampedArtifact {
+                        stamp,
+                        artifact: artifact.clone(),
+                    },
+                );
+        }
     }
 
     pub(crate) fn dependencies(
@@ -1996,21 +4435,30 @@ impl FreshArtifacts {
             |path| self.read(path),
             |artifact| &artifact.manifest,
         )?;
-        Ok(DependencyIdentities {
-            ordered: artifacts
-                .iter()
-                .map(|artifact| artifact.manifest.hash)
-                .collect(),
-            contents: artifacts
-                .iter()
-                .map(|artifact| artifact.manifest.content)
-                .collect(),
-            explicit: roots,
-        })
+        Ok(DependencyIdentities::collect(
+            artifacts.iter().map(|artifact| &artifact.manifest),
+            roots,
+        ))
     }
 }
 
 impl FreshArtifact {
+    pub(crate) fn snapshot(&self) -> Option<&super::freshness::Snapshot> {
+        self.snapshot.as_ref()
+    }
+
+    pub(crate) fn library_identity(&self) -> ([u8; 32], [u8; 32]) {
+        (self.manifest.hash, self.manifest.content)
+    }
+
+    pub(crate) fn dependency_hashes(&self) -> &[[u8; 32]] {
+        &self.manifest.dependencies
+    }
+
+    pub(crate) fn matches_content(&self, content: [u8; 32]) -> bool {
+        self.manifest.content == content
+    }
+
     pub(crate) fn is_fresh(
         &self,
         configuration: &[u8],
@@ -2027,8 +4475,16 @@ impl FreshArtifact {
     }
 }
 
-fn validate_linkage(artifact: ArtifactView<'_>) -> Result<bool, String> {
-    let mut d = Decoder::new(artifact.section(9)?);
+fn validate_linkage(
+    artifact: ArtifactView<'_>,
+    object_hash: impl FnOnce() -> Option<[u8; 32]>,
+) -> Result<Linkage, String> {
+    let section = artifact
+        .index
+        .metadata
+        .section_range(9)
+        .ok_or("missing flux metadata section 9")?;
+    let mut d = Decoder::new(&artifact.metadata_bytes()[section.clone()]);
     let abi = u32::decode(&mut d).map_err(|e| e.to_string())?;
     if abi != 2 {
         return Err(format!(
@@ -2040,31 +4496,45 @@ fn validate_linkage(artifact: ArtifactView<'_>) -> Result<bool, String> {
         return Err("flux artifact target mismatch; rebuild the artifact".into());
     }
     let checksum = Option::<Vec<u8>>::decode(&mut d).map_err(|e| e.to_string())?;
-    d.blob().map_err(|e| e.to_string())?;
+    let requirements = d.blob().map_err(|e| e.to_string())?;
+    let end = section.start + d.position();
+    let namespace = if d.remaining() == 0 {
+        None
+    } else {
+        Some(decode_hash(&mut d)?)
+    };
     d.finish().map_err(|e| e.to_string())?;
-    match (checksum, artifact.has_object()) {
-        (None, false) => Ok(false),
+    let object_checksum = match (checksum, artifact.has_object()) {
+        (None, false) => None,
         (Some(checksum), true)
             if checksum.len() == 32
-                && artifact
-                    .object()
-                    .is_none_or(|bytes| checksum.as_slice() == crate::flib::digest(bytes)) =>
+                && object_hash().is_none_or(|hash| checksum.as_slice() == hash) =>
         {
-            Ok(true)
+            let checksum = checksum
+                .try_into()
+                .expect("validated object checksum length");
+            Some(checksum)
         }
-        _ => Err("flux artifact object checksum mismatch; rebuild the artifact".into()),
-    }
+        _ => return Err("flux artifact object checksum mismatch; rebuild the artifact".into()),
+    };
+    Ok(Linkage {
+        namespace,
+        object_checksum,
+        requirements: end - requirements.len()..end,
+        requirements_digest: *blake3::hash(requirements).as_bytes(),
+    })
 }
 
-fn link_requirements(artifact: ArtifactView<'_>) -> Result<&[u8], String> {
-    // Three bounded fields precede the length-delimited structural instance stream.
-    let mut d = Decoder::new(artifact.section(9)?);
-    u32::decode(&mut d).map_err(|e| e.to_string())?;
-    String::decode(&mut d).map_err(|e| e.to_string())?;
-    Option::<Vec<u8>>::decode(&mut d).map_err(|e| e.to_string())?;
-    let bytes = d.blob().map_err(|e| e.to_string())?;
-    d.finish().map_err(|e| e.to_string())?;
-    Ok(bytes)
+fn decode_requirements(
+    items: &ItemTree,
+    bytes: &[u8],
+    ids: IdMap,
+) -> Result<(Vec<flux_ty::Instance>, IdMap), String> {
+    let mut decoder = Decoder::with_ids(bytes, ids);
+    let instances = Vec::<flux_ty::Instance>::decode(&mut decoder).map_err(|e| e.to_string())?;
+    decoder.finish().map_err(|e| e.to_string())?;
+    validate_required_instances(items, &instances)?;
+    Ok((instances, decoder.ids))
 }
 
 fn validate_required_instances(

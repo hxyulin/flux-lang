@@ -3,15 +3,18 @@
 mod allocations;
 mod archive;
 mod builtin_suite;
-pub use builtin_suite::{BUILTIN_CRATE_NAMES, read_builtin_suite, write_builtin_suite};
+pub use builtin_suite::{
+    BUILTIN_CRATE_NAMES, BuiltinSources, read_builtin_sources, read_builtin_suite,
+    write_builtin_suite,
+};
 mod digest;
 mod id_map;
 mod identity;
 mod items;
 mod macros;
 pub use archive::{
-    DecodedItems, ItemArchiveLayout, PreparedItems, read_items, write_items,
-    write_items_with_indices,
+    DecodedItems, ItemArchiveLayout, PreparedItems, archived_source, read_items, write_items,
+    write_items_with_indices, write_items_with_omitted_ranges,
 };
 pub use digest::digest;
 pub use id_map::IdMap;
@@ -73,6 +76,8 @@ pub enum Positions {
     /// Byte ranges, which a decoder restores.
     #[default]
     Exact,
+    /// Byte ranges without source text or syntax indices, for hashing declarations.
+    Ranges,
     /// Nothing, for a hash that must not change when an edit moves code.
     Omitted,
     /// The file, line and column of each offset in the given file: what a
@@ -84,63 +89,110 @@ pub enum Positions {
 #[derive(Debug)]
 pub struct SourceLines {
     files: rustc_hash::FxHashMap<crate::FileId, FileLines>,
+    included: Vec<crate::FileId>,
+    track_offsets: bool,
+    missing_file: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
 struct FileLines {
     /// Its position among the crate's files.
     index: u32,
-    /// Where an included fragment's coordinates start; 0 for a file's own.
-    base: u32,
-    text: std::sync::Arc<str>,
+    source: std::sync::Arc<crate::SourceFile>,
     starts: Vec<u32>,
+    last_offset: std::sync::atomic::AtomicU32,
 }
 
 impl SourceLines {
     pub fn new(items: &crate::ItemTree, files: &[u32]) -> Self {
+        let mut included = Vec::new();
         let files = files
             .iter()
             .enumerate()
             .filter_map(|(index, &file)| {
                 let file = crate::FileId(file);
                 let source = items.files.get(&file)?;
-                let text: std::sync::Arc<str> = source.text().into();
                 let starts = std::iter::once(0)
-                    .chain(text.match_indices('\n').map(|(at, _)| at as u32 + 1))
+                    .chain(
+                        source
+                            .text()
+                            .match_indices('\n')
+                            .map(|(at, _)| at as u32 + 1),
+                    )
                     .collect();
+                if source.range_base != 0 {
+                    included.push(file);
+                }
                 let lines = FileLines {
                     index: index as u32,
-                    base: source.range_base,
-                    text,
+                    source: source.clone(),
                     starts,
+                    last_offset: 0.into(),
                 };
                 Some((file, lines))
             })
             .collect();
-        Self { files }
+        Self {
+            files,
+            included,
+            track_offsets: false,
+            missing_file: false.into(),
+        }
+    }
+
+    /// Records the greatest offset encoded in each source file.
+    pub fn track_offsets(&mut self) {
+        self.track_offsets = self.included.is_empty();
+    }
+
+    /// Returns the bounds if every encoded offset belonged to a known file.
+    pub fn encoded_offsets(&self) -> Option<Vec<(crate::FileId, u32)>> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        (self.track_offsets && !self.missing_file.load(Relaxed)).then(|| {
+            self.files
+                .iter()
+                .map(|(&file, lines)| (file, lines.last_offset.load(Relaxed)))
+                .collect()
+        })
     }
 
     /// The file index, one-based line and one-based column in characters of
     /// `offset` in `file`, as code generation computes a panic location.
     fn locate(&self, file: crate::FileId, offset: u32) -> [u32; 3] {
+        use std::sync::atomic::Ordering::Relaxed;
+
         // An included fragment has coordinates of its own above every file's.
-        let included = self.files.values().find(|lines| {
-            lines.base != 0 && (lines.base..=lines.base + lines.text.len() as u32).contains(&offset)
-        });
+        let included = self
+            .included
+            .iter()
+            .map(|file| &self.files[file])
+            .find(|lines| {
+                let base = lines.source.range_base;
+                (base..=base + lines.source.text().len() as u32).contains(&offset)
+            });
         let (lines, offset) = match included {
-            Some(lines) => (lines, offset - lines.base),
+            Some(lines) => (lines, offset - lines.source.range_base),
             None => match self.files.get(&file) {
-                Some(lines) => (lines, offset),
-                None => return [u32::MAX, 0, offset],
+                Some(lines) => {
+                    if self.track_offsets {
+                        lines.last_offset.fetch_max(offset, Relaxed);
+                    }
+                    (lines, offset)
+                }
+                None => {
+                    if self.track_offsets {
+                        self.missing_file.store(true, Relaxed);
+                    }
+                    return [u32::MAX, 0, offset];
+                }
             },
         };
-        let mut at = (offset as usize).min(lines.text.len());
-        while !lines.text.is_char_boundary(at) {
-            at -= 1;
-        }
+        let text = lines.source.text();
+        let at = text.floor_char_boundary((offset as usize).min(text.len()));
         let line = lines.starts.partition_point(|&start| start as usize <= at);
         let start = lines.starts[line - 1] as usize;
-        let column = lines.text[start..at].chars().count() + 1;
+        let column = text[start..at].chars().count() + 1;
         [lines.index, line as u32, column as u32]
     }
 }
@@ -149,6 +201,7 @@ impl std::fmt::Debug for Positions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Exact => "Exact",
+            Self::Ranges => "Ranges",
             Self::Omitted => "Omitted",
             Self::Lines(..) => "Lines",
         })
@@ -162,7 +215,11 @@ pub struct Encoder {
     /// Anything other than [`Positions::Exact`] writes bytes for hashing
     /// only, which no decoder reads.
     pub positions: Positions,
+    /// Used only to hash native code inputs. On disk, closure identities
+    /// always retain their expression indices.
+    pub closure_ordinals: Option<(crate::FunctionId, Vec<crate::ExprId>)>,
     bytes: Vec<u8>,
+    omitted_ranges: Option<Vec<u8>>,
     depth: u32,
     pub ids: IdMap,
     symbols: Option<rustc_hash::FxHashMap<Symbol, u32>>,
@@ -176,6 +233,12 @@ pub struct Encoder {
     failed_item: Option<(IdKind, u32)>,
 }
 
+/// Location and allocation charge of an independently encoded record group.
+pub struct EncodedRecordGroup {
+    bytes: std::ops::Range<usize>,
+    expansion: [usize; 2],
+}
+
 impl Encoder {
     pub fn new() -> Self {
         Self::default()
@@ -184,7 +247,9 @@ impl Encoder {
         Self {
             trusted_builtin_suite: false,
             positions: Positions::Exact,
+            closure_ordinals: None,
             bytes: Vec::new(),
+            omitted_ranges: None,
             depth: 0,
             ids,
             symbols: None,
@@ -204,22 +269,70 @@ impl Encoder {
         &mut self,
         encode: impl FnOnce(&mut Encoder) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.record_group(encode).map(drop)
+    }
+
+    /// Writes a fresh group and records the information needed to copy it.
+    pub fn record_group(
+        &mut self,
+        encode: impl FnOnce(&mut Encoder) -> Result<(), Error>,
+    ) -> Result<EncodedRecordGroup, Error> {
         let mut child = Self::with_ids(std::mem::take(&mut self.ids));
         child.trusted_builtin_suite = self.trusted_builtin_suite;
         child.positions = self.positions.clone();
-        child.expanded_allocation_bytes = self.expanded_allocation_bytes;
+        let before = self.expanded_allocation_bytes;
+        child.expanded_allocation_bytes = before;
         child.bytes = std::mem::take(&mut self.bytes);
+        child.omitted_ranges = self.omitted_ranges.take();
         let offset = child.bytes.len();
         child.write(&[0; 4]);
         let result = encode(&mut child);
         self.ids = std::mem::take(&mut child.ids);
         self.expanded_allocation_bytes = child.expanded_allocation_bytes;
+        self.omitted_ranges = child.omitted_ranges.take();
         self.bytes = child.into_bytes();
         result?;
         let size = u32::try_from(self.bytes.len() - offset - 4)
             .map_err(|_| Error("metadata record group is too large"))?;
         self.bytes[offset..offset + 4].copy_from_slice(&size.to_le_bytes());
-        Ok(())
+        Ok(EncodedRecordGroup {
+            bytes: offset..self.bytes.len(),
+            expansion: std::array::from_fn(|i| self.expanded_allocation_bytes[i] - before[i]),
+        })
+    }
+
+    /// Records the final bytes and their allocation charge for a later encoding.
+    pub fn record_tail(
+        &mut self,
+        encode: impl FnOnce(&mut Encoder) -> Result<(), Error>,
+    ) -> Result<EncodedRecordGroup, Error> {
+        let offset = self.bytes.len();
+        let before = self.expanded_allocation_bytes;
+        encode(self)?;
+        Ok(EncodedRecordGroup {
+            bytes: offset..self.bytes.len(),
+            expansion: std::array::from_fn(|i| self.expanded_allocation_bytes[i] - before[i]),
+        })
+    }
+
+    /// Copies retained bytes with the same item mappings and settings.
+    /// Their expansion still counts towards this artifact's limit.
+    pub fn copy_record_group(
+        &mut self,
+        source: &[u8],
+        record: &EncodedRecordGroup,
+    ) -> Result<EncodedRecordGroup, Error> {
+        let bytes = source
+            .get(record.bytes.clone())
+            .ok_or(Error("invalid metadata record group bounds"))?;
+        self.charge_allocation_expansion(record.expansion[0], 1)?;
+        self.charge_integer_table_expansion(record.expansion[1], 1)?;
+        let start = self.bytes.len();
+        self.write(bytes);
+        Ok(EncodedRecordGroup {
+            bytes: start..self.bytes.len(),
+            expansion: record.expansion,
+        })
     }
     /// Returns a memoized semantic depth without requiring a wire definition.
     pub fn type_depth(&self, raw: u32) -> Option<u32> {
@@ -328,6 +441,10 @@ impl Encoder {
     pub fn bytes_written(&self) -> usize {
         self.bytes.len()
     }
+    /// Reserves output space for an encoding whose previous size is known.
+    pub fn reserve_bytes(&mut self, additional: usize) {
+        self.bytes.reserve(additional);
+    }
     /// Writes one bounded byte stream without treating bytes as collection records.
     pub fn blob(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.len() > MAX_BYTE_LENGTH {
@@ -367,6 +484,26 @@ pub struct Decoder<'a> {
 /// A cumulative expansion limit shared by independently decoded records.
 #[derive(Debug, Clone)]
 pub struct AllocationBudget(std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>);
+
+impl AllocationBudget {
+    /// Copies the spent budget once per archive when forking an imported graph.
+    /// Its lazy function and data readers still share one limit in each fork.
+    pub fn forked_copies() -> impl FnMut(&Self) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut copies = BTreeMap::<usize, Self>::new();
+        move |budget| {
+            copies
+                .entry(std::sync::Arc::as_ptr(&budget.0).addr())
+                .or_insert_with(|| {
+                    Self(std::sync::Arc::new(budget.0.each_ref().map(|spent| {
+                        AtomicUsize::new(spent.load(Ordering::Relaxed))
+                    })))
+                })
+                .clone()
+        }
+    }
+}
 
 impl<'a> Decoder<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
@@ -797,8 +934,14 @@ fn archive_symbols_reuse_only_preceding_names() {
 impl Encode for flux_syntax::TextRange {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
         match &e.positions {
-            Positions::Exact => {}
-            Positions::Omitted => return 2u8.encode(e),
+            Positions::Exact | Positions::Ranges => {}
+            Positions::Omitted => {
+                if let Some(ranges) = &mut e.omitted_ranges {
+                    ranges.extend_from_slice(&self.start().to_le_bytes());
+                    ranges.extend_from_slice(&self.end().to_le_bytes());
+                }
+                return 2u8.encode(e);
+            }
             Positions::Lines(lines, file) => {
                 let (start, end) = (
                     lines.locate(*file, self.start()),

@@ -3,7 +3,7 @@ use super::{Result, boolean, condition_matches, configuration_paths, read_table}
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Configuration {
     /// The `[env]` variables, for compilation, build scripts and tests.
     pub(super) environment: BTreeMap<String, String>,
@@ -19,7 +19,7 @@ impl Configuration {
         let mut build_flags = Vec::new();
         // Nearer files come first and take precedence.
         for path in configuration_paths(root) {
-            if !path.is_file() {
+            if !super::plan_inputs::is_file(&path) {
                 continue;
             }
             let table = read_table(&path)?;

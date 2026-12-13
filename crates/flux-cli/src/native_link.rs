@@ -82,9 +82,22 @@ pub(crate) struct Snapshot {
     context: [u8; 32],
 }
 
+/// Only the SDK selection can be reused. Resolve libraries and hash the
+/// selected files on every observation, including the one after linking.
+pub(crate) fn daemon_sdk() -> Option<PathBuf> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && crate::daemon::serving()
+        && std::env::var_os("FLUX_EXPERIMENT_CACHED_HOST_SDK").is_some()
+    {
+        crate::host_cache::discover_sdk_for_probe()
+    } else {
+        None
+    }
+}
+
 impl Snapshot {
     pub(crate) fn capture(link: &flux_codegen::NativeLink) -> Result<Self, String> {
-        Self::capture_in_sdk(link, None)
+        Self::capture_in_sdk(link, daemon_sdk().as_deref())
     }
 
     pub(crate) fn capture_in_sdk(
@@ -97,6 +110,13 @@ impl Snapshot {
             None => flux_codegen::native_link_inputs(target, link),
         }
         .map_err(|error| error.to_string())?;
+        Self::from_resolved(link, resolved)
+    }
+
+    pub(crate) fn from_resolved(
+        link: &flux_codegen::NativeLink,
+        resolved: flux_codegen::NativeLinkInputs,
+    ) -> Result<Self, String> {
         let inputs = resolved
             .files
             .into_iter()

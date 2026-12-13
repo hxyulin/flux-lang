@@ -2,11 +2,11 @@
 use flux_hir::{SourceCrate, SourceDb};
 use flux_intern::Symbol;
 
-fn dependency_errors(dependency: &str, consumer: &str) -> Vec<String> {
+fn lower_dependency(dependency: &str, consumer: &str) -> flux_hir::Hir {
     let mut db = SourceDb::new();
     let dep = db.add("/body-imports/dep/lib.rs", dependency);
     let main = db.add("/body-imports/main.rs", consumer);
-    let hir = flux_hir::lower_sources(
+    flux_hir::lower_sources(
         &mut db,
         &[
             SourceCrate {
@@ -20,8 +20,31 @@ fn dependency_errors(dependency: &str, consumer: &str) -> Vec<String> {
                 dependencies: vec![(Symbol::intern("renamed"), 0)],
             },
         ],
+    )
+}
+
+fn dependency_errors(dependency: &str, consumer: &str) -> Vec<String> {
+    lower_dependency(dependency, consumer)
+        .diagnostics
+        .into_iter()
+        .map(|d| d.message)
+        .collect()
+}
+
+#[test]
+fn extern_macro_imports_have_stable_archive_order() {
+    let hir = lower_dependency(
+        r#"
+        #[macro_export] macro_rules! zed { () => { 1 }; }
+        #[macro_export] macro_rules! alpha { () => { 2 }; }
+        pub use alpha as middle;
+        "#,
+        "#[macro_use] extern crate renamed; fn main() { let _ = (zed!(), alpha!(), middle!()); }",
     );
-    hir.diagnostics.into_iter().map(|d| d.message).collect()
+    assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    let imports = &hir.items.crates[hir.items.main_crate().0 as usize].macro_use;
+    assert!(!imports.is_empty());
+    assert!(imports.iter().map(|(name, _)| name.as_str()).is_sorted());
 }
 
 #[test]

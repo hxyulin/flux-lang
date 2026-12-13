@@ -62,6 +62,7 @@ fn decoded_generic_mir_and_library_object_link_into_downstream_program() {
                 krate,
                 hash: digest(c.name.as_str().as_bytes()),
                 content: digest(c.name.as_str().as_bytes()),
+                native_namespace: None,
                 indices: CrateIndices::collect(&a.items, krate),
             }
         })

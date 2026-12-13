@@ -33,15 +33,19 @@ pub(super) fn lower<'a>(
     let statics = session.map(|_| std::mem::take(&mut ctx.pending_statics));
     let (mut chunks, kept) = std::thread::scope(|scope| {
         let mut helpers = Vec::new();
+        let next = &next;
         for _ in 1..workers {
+            let definitions = ctx.symbols.definitions.borrow().fork();
             let helper = std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, || help(inputs, naming, instances, &next, session));
+                .spawn_scoped(scope, move || {
+                    help(inputs, naming, definitions, instances, next, session)
+                });
             // The calling worker can finish all remaining instances.
             let Ok(helper) = helper else { break };
             helpers.push(helper);
         }
-        let (mut chunks, mut kept) = drain(ctx, instances, &next, timings.as_deref_mut(), session);
+        let (mut chunks, mut kept) = drain(ctx, instances, next, timings.as_deref_mut(), session);
         for helper in helpers {
             let (lowered, part, helper_kept) = helper.join().expect("lowering worker panicked");
             chunks.extend(lowered);
@@ -181,9 +185,10 @@ fn lower_instance(
     }
 }
 
-fn help(
-    inputs: Inputs<'_>,
-    naming: Naming<'_>,
+fn help<'a>(
+    inputs: Inputs<'a>,
+    naming: Naming<'a>,
+    definitions: DefinitionKeys<'a>,
     instances: &[Instance],
     next: &AtomicUsize,
     reuse: Option<&reuse::Session<'_>>,
@@ -193,11 +198,17 @@ fn help(
     let _queries = flux_solve::remember_solver_queries(items, sigs);
     let _fields = flux_solve::remember_field_types(sigs);
     let _headers = flux_solve::remember_impl_headers(items, sigs);
-    let symbols = Symbols::new(naming);
+    let symbols = Symbols::new(naming, definitions);
     let names = |id: flux_hir::ConstId| items.const_name(id);
     let mut ctx = Ctx::new(inputs, &symbols, &names);
     let (chunks, kept) = drain(&mut ctx, instances, next, None, reuse);
     let mut part = Part::take(&mut ctx);
+    if ctx
+        .compilation
+        .is_some_and(|c| matches!(c.kind, OutputKind::Library(_)))
+    {
+        part.location_ends = library_ir::take_location_ends(&mut ctx);
+    }
     part.named = symbols.instances.take();
     (chunks, part, kept)
 }
@@ -205,6 +216,7 @@ fn help(
 /// What a helper's instances add to the module besides their functions.
 struct Part {
     named: FxHashMap<Instance, String>,
+    location_ends: FxHashMap<flux_hir::FileId, u32>,
     call_hints: crate::slice_last::CallHints,
     inline_refs: Option<FxHashMap<String, Instance>>,
     push_layouts: FxHashMap<String, push_slots::VecLayout>,
@@ -221,6 +233,7 @@ impl Part {
     fn take(ctx: &mut Ctx<'_>) -> Part {
         Part {
             named: FxHashMap::default(),
+            location_ends: FxHashMap::default(),
             call_hints: std::mem::take(&mut ctx.call_hints),
             inline_refs: ctx.inline_refs.as_mut().map(std::mem::take),
             push_layouts: std::mem::take(&mut ctx.push_layouts),
@@ -262,6 +275,7 @@ impl Part {
 
     fn merge(self, ctx: &mut Ctx<'_>) {
         ctx.symbols.instances.borrow_mut().extend(self.named);
+        library_ir::include_locations(&mut ctx.location_ends, self.location_ends);
         ctx.call_hints.last.extend(self.call_hints.last);
         ctx.call_hints.unwrap.extend(self.call_hints.unwrap);
         if let (Some(refs), Some(part)) = (&mut ctx.inline_refs, self.inline_refs) {

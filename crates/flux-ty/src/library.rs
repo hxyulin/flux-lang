@@ -1,5 +1,5 @@
-//! The embedded libraries' bodies, inferred once per process apart from
-//! any program, for every compilation to copy.
+//! The embedded libraries' bodies, inferred once per process and shared
+//! by each compilation.
 //!
 //! A library body names only library items, which come before a
 //! program's in its item tree and keep their ids, so the library's
@@ -15,7 +15,7 @@
 //! program's evaluator, so its result cannot be shared. The libraries
 //! have no such body; inferring each one asserts it.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use flux_arena::ArenaMap;
 use flux_hir::{Const, ConstId, Core, FunctionId, Hir, ItemCounts};
@@ -38,9 +38,9 @@ pub struct LibraryTypes {
     /// The libraries' signatures, as a program without items has them.
     pub sigs: Signatures,
     /// Every library constant's value, inferred.
-    pub consts: ArenaMap<Const, InferenceResult>,
+    pub consts: ArenaMap<Const, Arc<InferenceResult>>,
     /// Function bodies by function index, inferred when first asked for.
-    bodies: Box<[OnceLock<InferenceResult>]>,
+    bodies: Box<[OnceLock<Arc<InferenceResult>>]>,
 }
 
 impl LibraryTypes {
@@ -87,7 +87,7 @@ impl LibraryTypes {
 
     /// Library function `function`'s body inferred, if it has one,
     /// inferred now if it was not yet.
-    pub fn body(&self, function: FunctionId) -> Option<&InferenceResult> {
+    pub fn body(&self, function: FunctionId) -> Option<&Arc<InferenceResult>> {
         let hir = Core::get().hir();
         let (body, source_map) = hir.body(function)?;
         Some(self.bodies[function.index()].get_or_init(|| {
@@ -99,7 +99,7 @@ impl LibraryTypes {
     }
 
     /// Library constant `konst`'s value inferred; it must have one.
-    pub fn konst(&self, konst: ConstId) -> &InferenceResult {
+    pub fn konst(&self, konst: ConstId) -> &Arc<InferenceResult> {
         self.consts
             .get(konst)
             .expect("library constants with values are inferred")
@@ -108,11 +108,11 @@ impl LibraryTypes {
 
 /// `result`, which every program can share: one that waits for
 /// evaluation would be inferred again with the program's evaluator.
-fn shared(result: InferenceResult, name: impl FnOnce() -> String) -> InferenceResult {
+fn shared(result: InferenceResult, name: impl FnOnce() -> String) -> Arc<InferenceResult> {
     assert!(
         result.missing_lens.is_empty() && result.new_arg_tys.is_empty(),
         "library body `{}` needs constants evaluated before inference",
         name()
     );
-    result
+    Arc::new(result)
 }

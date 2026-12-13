@@ -20,6 +20,7 @@
 //! silently ignored.
 
 mod body;
+mod body_syntax;
 mod cfg;
 pub use cfg::native_target_features;
 pub mod def_map;
@@ -37,6 +38,7 @@ mod literal;
 pub use lints::LintLevel;
 mod lower;
 mod macros;
+mod parallel;
 mod pretty;
 mod proc_macro;
 pub use proc_macro::{
@@ -47,8 +49,8 @@ mod source;
 
 pub use body::{
     AsmOptions, AsmRegister, AsmTemplatePiece, Binding, BindingId, Body, BodyLists, BodySourceMap,
-    Expr, ExprId, InlineAsm, Literal, LoopSource, MatchArm, Pat, PatId, PathGenerics, RecordTarget,
-    Res, SegmentArgs, Stmt, TypeRefId, VariantPatternFields,
+    Expr, ExprId, FunctionBodies, InlineAsm, Literal, LoopSource, MatchArm, Pat, PatId,
+    PathGenerics, RecordTarget, Res, SegmentArgs, Stmt, TypeRefId, VariantPatternFields,
 };
 pub use flux_syntax::ast::{ArithOp, BinaryOp, CmpOp, LogicOp, UnaryOp};
 pub use item_tree::{
@@ -62,9 +64,9 @@ pub use item_tree::{
     array_target, enables_target_feature, is_primitive, raw_ptr_target, slice_target,
 };
 pub use library::{Core, has_default_global, is_atomic_storage, owned_box};
-pub use lower::{LoweredBody, lower_body, lower_const};
+pub use lower::{LoweredBody, lower_body, lower_const, lower_function_body};
 pub use macros::{Builtin, MacroDef, MacroId, MacroKind, MacroScope, MacroScopeId};
-pub use source::{CORE_ROOT, CrateCfg, FileId, SourceDb, SourceFile};
+pub use source::{CORE_ROOT, CrateCfg, FileId, SourceDb, SourceFile, SourceParseCache};
 
 use flux_arena::ArenaMap;
 use flux_intern::Symbol;
@@ -103,7 +105,7 @@ pub type Bodies<T> = ArenaMap<T, (Body, BodySourceMap)>;
 pub struct Hir {
     pub items: ItemTree,
     /// The program's function bodies.
-    pub bodies: Bodies<Function>,
+    pub bodies: FunctionBodies,
     /// The value of every constant of the program that has one.
     const_bodies: Bodies<Const>,
     /// From the item tree and every body, by file and position.
@@ -112,7 +114,7 @@ pub struct Hir {
 
 impl Hir {
     /// Moves source bodies out for comparison without retaining the item tree.
-    pub fn take_bodies(&mut self) -> (Bodies<Function>, Bodies<Const>) {
+    pub fn take_bodies(&mut self) -> (FunctionBodies, Bodies<Const>) {
         (
             std::mem::take(&mut self.bodies),
             std::mem::take(&mut self.const_bodies),
@@ -123,7 +125,7 @@ impl Hir {
     pub fn from_checked_items(items: ItemTree) -> Self {
         Self {
             items,
-            bodies: ArenaMap::default(),
+            bodies: FunctionBodies::default(),
             const_bodies: ArenaMap::default(),
             diagnostics: Vec::new(),
         }
@@ -230,7 +232,51 @@ impl CollectedSource {
     }
 
     pub fn lower(self, db: &SourceDb) -> Hir {
-        lower_items_from(db, self.items, true, self.from)
+        self.lower_with_workers(db, 1)
+    }
+
+    /// Lowers bodies using at most the worker slots reserved for this crate.
+    pub fn lower_with_workers(self, db: &SourceDb, workers: usize) -> Hir {
+        lower_items_from(
+            db,
+            self.items,
+            true,
+            self.from,
+            workers,
+            FunctionBodies::default(),
+        )
+    }
+
+    /// Reuses written bodies from matching source and name-resolution tables.
+    /// The caller proves that the previous lowering produced no diagnostics
+    /// or external observations and that `matches` selects the same physical
+    /// syntax and declaration IDs.
+    pub fn lower_reusing(
+        self,
+        db: &SourceDb,
+        workers: usize,
+        previous: &FunctionBodies,
+        mut matches: impl FnMut(FunctionId, &Function) -> bool,
+    ) -> (Hir, usize) {
+        let mut bodies = FunctionBodies::default();
+        let mut reused = 0;
+        for (id, function) in self
+            .items
+            .functions
+            .iter()
+            .skip(self.from.functions as usize)
+        {
+            if function.has_body
+                && matches(id, function)
+                && parallel::can_lower_on_worker(db, function)
+                && let Some(body) = previous.shared(id)
+            {
+                bodies.insert(id, body);
+                reused += 1;
+            }
+        }
+        let hir = lower_items_from(db, self.items, true, self.from, workers, bodies);
+        (hir, reused)
     }
 }
 
@@ -248,7 +294,7 @@ pub fn collect_source_on(
 
 fn lower_items(db: &SourceDb, items: ItemTree, with_core: bool) -> Hir {
     let from = items.core;
-    lower_items_from(db, items, with_core, from)
+    lower_items_from(db, items, with_core, from, 1, FunctionBodies::default())
 }
 
 fn lower_items_from(
@@ -256,17 +302,25 @@ fn lower_items_from(
     mut items: ItemTree,
     with_core: bool,
     from: item_tree::ItemCounts,
+    workers: usize,
+    mut bodies: FunctionBodies,
 ) -> Hir {
     let mut diagnostics = std::mem::take(&mut items.diagnostics);
     if with_core && !items.has_artifact_builtins() {
         diagnostics.extend(Core::get().diagnostics.iter().cloned());
     }
-    let mut bodies = ArenaMap::new();
+    let mut parallel =
+        parallel::lower_functions(db, &items, from.functions as usize, workers, &bodies)
+            .unwrap_or_default()
+            .into_iter()
+            .peekable();
     let functions = items.functions.iter().skip(from.functions as usize);
     for (id, function) in functions {
-        if function.has_body {
-            let tree = db.file(function.loc.file).parse.tree();
-            let lowered = lower_body(tree, &items, id);
+        if function.has_body && bodies.get(id).is_none() {
+            let lowered = match parallel.next_if(|(function, _)| id == *function) {
+                Some((_, body)) => body,
+                None => lower_body(db.file(function.loc.file).parse.tree(), &items, id),
+            };
             diagnostics.extend(lowered.diagnostics.into_iter().map(|mut d| {
                 d.file = function.loc.file;
                 d

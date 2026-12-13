@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use flux_hir::flib::{CrateIndices, Decode, Decoder, Encode, Encoder, Error};
 
+use super::executable::Stamp;
 use crate::flib::digest;
 use flux_hir::{CrateId, ItemTree};
 
@@ -12,31 +13,36 @@ use flux_hir::{CrateId, ItemTree};
 /// every request, so the hash of a settled file is kept for its stamp.
 fn file_digest(path: &Path) -> Option<[u8; 32]> {
     use super::executable::Stamp;
+    use std::collections::HashMap;
     use std::io::Read;
-    use std::sync::{Mutex, OnceLock};
-    type Digests = Mutex<BTreeMap<PathBuf, (Stamp, [u8; 32])>>;
-    static DIGESTS: OnceLock<Digests> = OnceLock::new();
-    let digests = DIGESTS.get_or_init(Default::default);
-    let mut file = std::fs::File::open(path).ok()?;
-    let before = Stamp::of(&file.metadata().ok()?);
-    let settled = before.settled();
-    if settled
-        && let Some(&(stamp, hash)) = digests
+    use std::sync::{LazyLock, Mutex};
+    const MAX_DIGESTS: usize = 8192;
+    static DIGESTS: LazyLock<Mutex<HashMap<Stamp, [u8; 32]>>> = LazyLock::new(Mutex::default);
+    let cached_stamp = |metadata: &std::fs::Metadata| {
+        let stamp = Stamp::of(metadata);
+        (metadata.is_file() && stamp.settled()).then_some(stamp)
+    };
+    if let Some(stamp) = std::fs::metadata(path).ok().as_ref().and_then(cached_stamp)
+        && let Some(&hash) = DIGESTS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(path)
-        && stamp == before
+            .get(&stamp)
     {
         return Some(hash);
     }
+    let mut file = std::fs::File::open(path).ok()?;
+    let before = cached_stamp(&file.metadata().ok()?);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     let hash = digest(&bytes);
-    if settled && Stamp::of(&file.metadata().ok()?) == before {
-        digests
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(path.to_owned(), (before, hash));
+    if let Some(before) = before
+        && Stamp::of(&file.metadata().ok()?) == before
+    {
+        let mut digests = DIGESTS.lock().unwrap_or_else(|error| error.into_inner());
+        if digests.len() >= MAX_DIGESTS {
+            digests.clear();
+        }
+        digests.insert(before, hash);
     }
     Some(hash)
 }
@@ -44,12 +50,280 @@ fn file_digest(path: &Path) -> Option<[u8; 32]> {
 const MAGIC: &[u8; 8] = b"FLUXFRSH";
 const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Input {
     path: PathBuf,
     /// Missing candidates are recorded too: adding `m.rs` next to `m/mod.rs`
     /// changes module resolution even when previously loaded files are unchanged.
     state: Option<(PathBuf, [u8; 32])>,
+}
+
+/// Files that matched checked contents and their directory proofs.
+/// Directory identity lets unrelated edits in a shared directory proceed.
+#[derive(Default)]
+pub(crate) struct CheckedSources {
+    directories: Vec<CheckedDirectory>,
+    files: Vec<(PathBuf, Stamp)>,
+    alias_parents: Vec<(PathBuf, PathBuf)>,
+    fallback: Vec<Input>,
+}
+
+#[derive(Default)]
+struct SourceProofBuilder {
+    directories: BTreeMap<PathBuf, Stamp>,
+    files: BTreeMap<PathBuf, Stamp>,
+    missing: BTreeMap<PathBuf, (Stamp, BTreeSet<PathBuf>)>,
+    alias_parents: BTreeMap<PathBuf, PathBuf>,
+    fallback: BTreeSet<Input>,
+}
+
+struct CheckedDirectory {
+    path: PathBuf,
+    identity: Stamp,
+    missing: Option<MissingInputs>,
+}
+
+struct MissingInputs {
+    stamp: Stamp,
+    paths: Vec<PathBuf>,
+}
+
+impl CheckedDirectory {
+    fn is_current(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|entry| {
+            let stamp = Stamp::of(&entry);
+            entry.is_dir()
+                && self.identity.same_file(stamp)
+                && self.missing.as_ref().is_none_or(|missing| {
+                    missing.stamp == stamp || missing.paths.iter().all(|path| missing_path(path))
+                })
+        })
+    }
+}
+
+impl CheckedSources {
+    pub(crate) fn path_count(&self) -> usize {
+        self.directories.len()
+            + self.files.len()
+            + self.alias_parents.len()
+            + self.fallback.len()
+            + self
+                .directories
+                .iter()
+                .filter_map(|directory| directory.missing.as_ref())
+                .map(|missing| missing.paths.len())
+                .sum::<usize>()
+    }
+
+    pub(crate) fn capture<'a>(snapshots: impl Iterator<Item = &'a Snapshot>) -> Self {
+        Self::from_inputs(snapshots.flat_map(|snapshot| &snapshot.inputs))
+    }
+
+    fn from_inputs<'a>(inputs: impl Iterator<Item = &'a Input>) -> Self {
+        let mut builder = SourceProofBuilder::default();
+        for input in inputs {
+            let remembered = if input.state.is_none() {
+                builder.remember_missing(&input.path)
+            } else {
+                builder.remember(input)
+            };
+            if !remembered {
+                builder.fallback.insert(input.clone());
+            }
+        }
+        let directories = builder
+            .directories
+            .into_iter()
+            .map(|(path, identity)| {
+                let missing = builder
+                    .missing
+                    .remove(&path)
+                    .map(|(stamp, paths)| MissingInputs {
+                        stamp,
+                        paths: paths.into_iter().collect(),
+                    });
+                CheckedDirectory {
+                    path,
+                    identity,
+                    missing,
+                }
+            })
+            .collect();
+        debug_assert!(builder.missing.is_empty());
+        Self {
+            directories,
+            files: builder.files.into_iter().collect(),
+            alias_parents: builder.alias_parents.into_iter().collect(),
+            fallback: builder.fallback.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.chunk_is_current(0, 1)
+    }
+
+    pub(crate) fn chunk_is_current(&self, index: usize, workers: usize) -> bool {
+        validation_chunk(&self.directories, index, workers)
+            .iter()
+            .all(CheckedDirectory::is_current)
+            && validation_chunk(&self.alias_parents, index, workers)
+                .iter()
+                .all(|(path, resolved)| path.canonicalize().ok().as_ref() == Some(resolved))
+            && validation_chunk(&self.files, index, workers)
+                .iter()
+                .all(|(path, stamp)| {
+                    std::fs::symlink_metadata(path).is_ok_and(|file| Stamp::of(&file) == *stamp)
+                })
+            && validation_chunk(&self.fallback, index, workers)
+                .iter()
+                .all(Input::current)
+    }
+}
+
+pub(super) fn validation_chunk<T>(items: &[T], index: usize, workers: usize) -> &[T] {
+    items
+        .chunks(items.len().div_ceil(workers).max(1))
+        .nth(index)
+        .unwrap_or_default()
+}
+
+/// Observe real parent directories up to a previously observed ancestor.
+pub(crate) fn regular_parents(
+    path: &Path,
+    known: &BTreeMap<PathBuf, Stamp>,
+) -> Option<Vec<(PathBuf, Stamp)>> {
+    let mut parents = Vec::new();
+    for parent in path.ancestors().skip(1) {
+        if known.contains_key(parent) {
+            break;
+        }
+        let directory = std::fs::symlink_metadata(parent).ok()?;
+        if !directory.is_dir() {
+            return None;
+        }
+        parents.push((parent.to_owned(), Stamp::of(&directory)));
+    }
+    Some(parents)
+}
+
+impl SourceProofBuilder {
+    fn remember_missing(&mut self, path: &Path) -> bool {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        // An unchanged directory also proves its missing direct entries
+        // stayed missing. Use the first missing component of a deeper path.
+        let mut missing = path;
+        let (directory, stamp) = loop {
+            let Some(parent) = missing.parent() else {
+                return false;
+            };
+            match std::fs::symlink_metadata(parent) {
+                Ok(metadata) if metadata.is_dir() => break (parent, Stamp::of(&metadata)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = parent,
+                _ => return false,
+            }
+        };
+        let Some(parents) = regular_parents(missing, &self.directories) else {
+            return false;
+        };
+        if !stamp.settled()
+            || !missing_path(missing)
+            || !std::fs::symlink_metadata(directory)
+                .is_ok_and(|entry| entry.is_dir() && Stamp::of(&entry) == stamp)
+        {
+            return false;
+        }
+        let (old_stamp, paths) = self
+            .missing
+            .entry(directory.to_owned())
+            .or_insert_with(|| (stamp, BTreeSet::new()));
+        if *old_stamp != stamp {
+            return false;
+        }
+        paths.insert(path.to_owned());
+        self.directories.extend(parents);
+        true
+    }
+
+    fn remember(&mut self, input: &Input) -> bool {
+        let Some((resolved, digest)) = &input.state else {
+            return false;
+        };
+        let path = &input.path;
+        if !path.is_absolute() {
+            return false;
+        }
+        let alias_parent = if path == resolved {
+            None
+        } else {
+            let (Some(parent), Some(canonical)) = (path.parent(), resolved.parent()) else {
+                return false;
+            };
+            // Files reached through an aliased directory can share a
+            // canonicalization check if their own names resolve directly.
+            if path.file_name() != resolved.file_name()
+                || path.canonicalize().ok().as_ref() != Some(resolved)
+                || !self.alias_parents.get(parent).map_or_else(
+                    || parent.canonicalize().ok().as_deref() == Some(canonical),
+                    |observed| observed == canonical,
+                )
+            {
+                return false;
+            }
+            Some((parent, canonical))
+        };
+        let Ok(file) = std::fs::symlink_metadata(resolved) else {
+            return false;
+        };
+        let stamp = Stamp::of(&file);
+        if !file.is_file() || !stamp.settled() {
+            return false;
+        }
+        let Some(parents) = regular_parents(resolved, &self.directories) else {
+            return false;
+        };
+        if file_digest(resolved) != Some(*digest)
+            || !std::fs::symlink_metadata(resolved).is_ok_and(|file| Stamp::of(&file) == stamp)
+            || self
+                .files
+                .get(resolved)
+                .is_some_and(|prior| *prior != stamp)
+        {
+            return false;
+        }
+        if let Some((parent, canonical)) = alias_parent {
+            self.alias_parents
+                .entry(parent.to_owned())
+                .or_insert_with(|| canonical.to_owned());
+        }
+        self.directories.extend(parents);
+        self.files.insert(resolved.clone(), stamp);
+        true
+    }
+}
+
+impl Input {
+    fn current(&self) -> bool {
+        match &self.state {
+            Some((resolved, hash)) => {
+                self.path.canonicalize().as_ref().ok() == Some(resolved)
+                    && file_digest(&self.path) == Some(*hash)
+            }
+            None => missing_path(&self.path),
+        }
+    }
+}
+
+fn missing_path(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// Inputs observed while compiling one crate under an explicit configuration.
@@ -75,10 +349,32 @@ pub(crate) enum MacroFreshness {
 enum RootSource<'a> {
     Physical,
     Generated { path: &'a Path, text: &'a str },
+    Projected([u8; 32]),
     MacroWrapper,
 }
 
 impl Snapshot {
+    /// Validates the physical inputs of a transient compilation of a checked
+    /// source prefix. Keep this observation separate from artifact freshness.
+    pub(crate) fn observe_projection(
+        items: &ItemTree,
+        krate: CrateId,
+        indices: &CrateIndices,
+        configuration: &[u8],
+        dependencies: &[[u8; 32]],
+        physical: [u8; 32],
+    ) -> Result<Option<Self>, String> {
+        Self::capture_checked_root(
+            items,
+            krate,
+            indices,
+            configuration,
+            dependencies,
+            RootSource::Projected(physical),
+            MacroFreshness::Reexpand,
+        )
+    }
+
     /// Captures checked physical sources, or declines reuse for untracked inputs.
     /// Call only after complete successful HIR lowering and checking. Includes
     /// and environment macros use the HIR input trace. Actual host invocations
@@ -194,16 +490,19 @@ impl Snapshot {
                 continue;
             }
             let path = absolute(&current, &file.path);
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Some(content) = file_digest(&path) else {
                 return Ok(None);
             };
             let matches_source = match root_source {
                 RootSource::MacroWrapper if id == root => file.text().is_empty(),
+                RootSource::Projected(physical) if id == root => content == physical,
                 RootSource::Generated {
                     path: original,
                     text,
-                } if id == root && absolute(&current, original) == path => bytes == text.as_bytes(),
-                _ => bytes == file.text().as_bytes(),
+                } if id == root && absolute(&current, original) == path => {
+                    content == digest(text.as_bytes())
+                }
+                _ => content == digest(file.text().as_bytes()),
             };
             if !matches_source {
                 return Ok(None);
@@ -218,7 +517,7 @@ impl Snapshot {
                 path.clone(),
                 Input {
                     path: path.clone(),
-                    state: Some((resolved, digest(&bytes))),
+                    state: Some((resolved, content)),
                 },
             );
             if id != root
@@ -240,10 +539,7 @@ impl Snapshot {
         }
         for (path, hash) in &tracked_files {
             let path = absolute(&current, path);
-            let Ok(bytes) = std::fs::read(&path) else {
-                return Ok(None);
-            };
-            if digest(&bytes) != *hash {
+            if file_digest(&path) != Some(*hash) {
                 return Ok(None);
             }
             let Ok(resolved) = std::fs::canonicalize(&path) else {
@@ -288,6 +584,109 @@ impl Snapshot {
         dependencies: &[[u8; 32]],
         environment: Option<&BTreeMap<String, String>>,
     ) -> Result<bool, String> {
+        Ok(
+            self.matches_request(configuration, dependencies, environment)?
+                && self.inputs.iter().all(Input::current),
+        )
+    }
+
+    /// Revalidates a source snapshot after its artifact and request have
+    /// already been matched by the graph checker.
+    pub(crate) fn request_is_current(&self, directory: &Path) -> bool {
+        self.compilation_directory == directory
+            && super::compiler_identity().is_ok_and(|compiler| self.compiler == compiler)
+            && self
+                .environment_is_current(self.environment.as_ref())
+                .unwrap_or(false)
+    }
+
+    /// Finds one changed physical input while validating all other inputs.
+    /// A removed file, a new candidate or a changed link resolution needs a
+    /// normal recheck. With `known_edit`, the caller has validated every
+    /// other input from this snapshot.
+    pub(crate) fn edited_input(
+        &self,
+        configuration: &[u8],
+        dependencies: &[[u8; 32]],
+        environment: Option<&BTreeMap<String, String>>,
+        known_edit: Option<&Path>,
+    ) -> Option<(&Path, String, [u8; 32])> {
+        if !self
+            .matches_request(configuration, dependencies, environment)
+            .ok()?
+        {
+            return None;
+        }
+        let edit = if let Some(path) = known_edit {
+            self.inputs.iter().find(|input| input.path == path)?
+        } else {
+            let mut changes = self.inputs.iter().filter(|input| !input.current());
+            let edit = changes.next()?;
+            if changes.next().is_some() {
+                return None;
+            }
+            edit
+        };
+        let (resolved, before) = edit.state.as_ref()?;
+        if edit.path.canonicalize().ok().as_ref() != Some(resolved) {
+            return None;
+        }
+        let text = std::fs::read_to_string(&edit.path).ok()?;
+        let current = digest(text.as_bytes());
+        (current != *before).then_some((&edit.path, text, current))
+    }
+
+    /// The completed check saw the proposed edit and no other source change.
+    pub(crate) fn matches_edit(&self, baseline: Self, path: &Path, digest: [u8; 32]) -> bool {
+        baseline.with_edit(path, digest).as_ref() == Some(self) && self.observed_inputs_current()
+    }
+
+    pub(crate) fn with_edit(mut self, path: &Path, digest: [u8; 32]) -> Option<Self> {
+        let (_, prior_digest) = self
+            .inputs
+            .iter_mut()
+            .find(|input| input.path == path)?
+            .state
+            .as_mut()?;
+        *prior_digest = digest;
+        Some(self)
+    }
+
+    pub(crate) fn observed_inputs_current(&self) -> bool {
+        std::env::current_dir().is_ok_and(|dir| self.request_is_current(&dir))
+            && self.inputs.iter().all(Input::current)
+    }
+
+    pub(crate) fn same_sources(&self, other: &Self, edit: Option<(&Path, [u8; 32])>) -> bool {
+        self.compiler == other.compiler
+            && self.compilation_directory == other.compilation_directory
+            && self.environment == other.environment
+            && self.observed_environment == other.observed_environment
+            && self.inputs.len() == other.inputs.len()
+            && self.inputs.iter().zip(&other.inputs).all(|(old, new)| {
+                old == new
+                    || edit.is_some_and(|(path, digest)| {
+                        old.path == path
+                            && new.path == path
+                            && old
+                                .state
+                                .as_ref()
+                                .zip(new.state.as_ref())
+                                .is_some_and(|(old, new)| old.0 == new.0 && new.1 == digest)
+                    })
+            })
+    }
+
+    pub(crate) fn inputs_except(&self, path: &Path) -> CheckedSources {
+        CheckedSources::from_inputs(self.inputs.iter().filter(|input| input.path != path))
+    }
+
+    pub(crate) fn matches_request(
+        &self,
+        configuration: &[u8],
+        dependencies: &[[u8; 32]],
+        environment: Option<&BTreeMap<String, String>>,
+    ) -> Result<bool, String> {
         if self.compilation_directory
             != std::env::current_dir()
                 .map_err(|e| format!("cannot inspect compilation directory: {e}"))?
@@ -301,31 +700,36 @@ impl Snapshot {
         {
             return Ok(false);
         }
+        self.environment_is_current(environment)
+    }
+
+    fn environment_is_current(
+        &self,
+        environment: Option<&BTreeMap<String, String>>,
+    ) -> Result<bool, String> {
         for (key, expected) in &self.observed_environment {
             if read_environment(key, environment)?.as_ref() != expected.as_ref() {
                 return Ok(false);
             }
         }
-        for input in &self.inputs {
-            match &input.state {
-                Some((resolved, hash)) => {
-                    if std::fs::canonicalize(&input.path).as_ref().ok() != Some(resolved) {
-                        return Ok(false);
-                    }
-                    if file_digest(&input.path) != Some(*hash) {
-                        return Ok(false);
-                    }
-                }
-                None => match std::fs::symlink_metadata(&input.path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => return Ok(false),
-                },
-            }
-        }
         Ok(true)
     }
 
-    /// Encodes a snapshot for metadata section two.
+    /// Update aliases and dependency slots only after validating the complete
+    /// predecessor request, including missing files and observed inputs.
+    pub(crate) fn rebind_library(
+        &mut self,
+        previous: (&[u8], &[[u8; 32]]),
+        current: (Vec<u8>, Vec<[u8; 32]>),
+        environment: Option<&BTreeMap<String, String>>,
+    ) -> Option<()> {
+        if !self.is_fresh(previous.0, previous.1, environment).ok()? {
+            return None;
+        }
+        (self.configuration, self.dependencies) = current;
+        Some(())
+    }
+
     /// Replaces the dependency hashes when the first `published` of them
     /// are unchanged. Returns whether they were.
     pub(crate) fn relink_dependencies(
@@ -342,6 +746,7 @@ impl Snapshot {
         true
     }
 
+    /// Encodes a snapshot for metadata section two.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut e = Encoder::new();
         self.encode(&mut e).map_err(|e| e.to_string())?;
@@ -506,5 +911,74 @@ impl Decode for Snapshot {
             inputs,
             observed_environment,
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{CheckedSources, Input};
+
+    #[test]
+    fn files_under_an_alias_share_a_parent_proof() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let scratch = crate::scratch::Scratch::new(std::env::temp_dir().join("flux-source-alias"));
+        let root = scratch.path().canonicalize().unwrap();
+        let actual = root.join("actual");
+        let alternate = root.join("alternate");
+        let alias = root.join("alias");
+        fs::create_dir(&actual).unwrap();
+        fs::create_dir(&alternate).unwrap();
+        symlink(&actual, &alias).unwrap();
+        let inputs = ["a.rs", "b.rs"].map(|name| {
+            let resolved = actual.join(name);
+            let source = b"pub fn value() {}";
+            fs::write(&resolved, source).unwrap();
+            fs::hard_link(&resolved, alternate.join(name)).unwrap();
+            Input {
+                path: alias.join(name),
+                state: Some((resolved, super::digest(source))),
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let checked = CheckedSources::from_inputs(inputs.iter());
+        assert_eq!(checked.alias_parents.len(), 1);
+        assert_eq!(checked.files.len(), 2);
+        assert!(checked.is_current());
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&alternate, &alias).unwrap();
+        assert!(!checked.is_current());
+    }
+
+    #[test]
+    fn missing_module_proof_falls_back_after_directory_changes() {
+        let scratch =
+            crate::scratch::Scratch::new(std::env::temp_dir().join("flux-missing-module"));
+        let root = scratch.path().canonicalize().unwrap();
+        let module = root.join("child/mod.rs");
+        let another = root.join("another.rs");
+        let inputs = [&module, &another].map(|path| Input {
+            path: path.clone(),
+            state: None,
+        });
+        // The proof requires the directory's change time to be settled.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let checked = CheckedSources::from_inputs(inputs.iter());
+        let mut missing = checked
+            .directories
+            .iter()
+            .filter_map(|directory| directory.missing.as_ref());
+        assert_eq!(missing.next().unwrap().paths.len(), 2);
+        assert!(missing.next().is_none());
+        assert!(checked.is_current());
+
+        std::fs::write(root.join("other.txt"), "unrelated").unwrap();
+        assert!(checked.is_current());
+        std::fs::create_dir(root.join("child")).unwrap();
+        assert!(checked.is_current());
+        std::fs::write(&module, "pub fn added() {}").unwrap();
+        assert!(!checked.is_current());
     }
 }

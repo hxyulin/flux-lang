@@ -134,6 +134,43 @@ fn independent_records_share_the_parent_expansion_limit() {
     assert!(parent.charge_integer_table_expansion(1, 1).is_err());
 }
 
+#[test]
+fn forked_import_limits_keep_prior_charges_and_separate_consumers() {
+    const LIMIT: usize = 256 << 20;
+    let mut original = Decoder::new(&[]);
+    original.charge_allocation_expansion(1, LIMIT - 2).unwrap();
+    let shared = original.share_allocation_budget();
+    let mut copies = super::AllocationBudget::forked_copies();
+    let mut functions = Decoder::new(&[]).with_allocation_budget(copies(&shared));
+    let mut values = Decoder::new(&[]).with_allocation_budget(copies(&shared));
+    functions.charge_allocation_expansion(1, 1).unwrap();
+    values.charge_allocation_expansion(1, 1).unwrap();
+    assert!(functions.charge_allocation_expansion(1, 1).is_err());
+    original.charge_allocation_expansion(1, 2).unwrap();
+}
+
+#[test]
+fn copied_records_charge_the_same_expansion_budget() {
+    const LIMIT: usize = 256 << 20;
+    let mut original = Encoder::new();
+    let group = original
+        .record_group(|row| {
+            row.charge_allocation_expansion(1, LIMIT - 1)?;
+            row.charge_integer_table_expansion(1, LIMIT - 1)
+        })
+        .unwrap();
+    let bytes = original.into_bytes();
+    let mut current = Encoder::new();
+    current.copy_record_group(&bytes, &group).unwrap();
+    assert!(current.charge_allocation_expansion(1, 2).is_err());
+    assert!(current.charge_integer_table_expansion(1, 2).is_err());
+    assert_eq!(current.into_bytes(), bytes);
+
+    let mut full = Encoder::new();
+    full.charge_allocation_expansion(1, 2).unwrap();
+    assert!(full.copy_record_group(&bytes, &group).is_err());
+}
+
 impl Encoder {
     pub fn charge_allocation_expansion(&mut self, count: usize, size: usize) -> Result<(), Error> {
         charge_expansion(

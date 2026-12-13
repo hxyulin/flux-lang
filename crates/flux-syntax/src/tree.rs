@@ -1,14 +1,13 @@
 //! A flat, lossless syntax tree.
 //!
-//! A [`SyntaxTree`] owns the source text, its tokens and its nodes, each in
-//! one array. Tokens are a kind and a start offset, trivia included. Nodes
-//! are stored in preorder: each covers a contiguous range of tokens, and its
-//! descendants follow it directly, so a node's subtree is one slice of the
-//! node array and a whole file is three allocations.
+//! A [`SyntaxTree`] shares the source text, tokens and nodes with other
+//! views of the same parse. Tokens store their kind and start offset,
+//! including trivia. Nodes are stored in preorder, so a subtree occupies
+//! one contiguous slice of the node array.
 //!
 //! [`SyntaxNode`] and [`SyntaxToken`] are `Copy` handles: a reference to the
-//! tree and a 32-bit index. Parents are not stored; [`SyntaxNode::parent`]
-//! walks down from the root.
+//! tree and a 32-bit index. [`SyntaxNode::parent`] builds the shared parent
+//! table on first use.
 
 use std::fmt;
 use std::iter::FusedIterator;
@@ -147,33 +146,33 @@ impl Default for CfgOptions {
 /// A parsed file: its text, tokens and nodes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SyntaxTree {
+    parsed: Arc<ParsedTree>,
+    edition: crate::Edition,
+    token_editions: Vec<(u32, crate::Edition)>,
+    /// For a macro expansion, where its tokens and nodes came from.
+    spans: Option<Arc<Spans>>,
+    cfg: Option<Arc<CfgOptions>>,
+    /// For a macro expansion, the call in the source that led to it.
+    outermost_call: Option<TextRange>,
+}
+
+/// Source and topology shared by every configured view of this parse.
+#[derive(PartialEq, Eq)]
+struct ParsedTree {
     text: Box<str>,
     kinds: Vec<SyntaxKind>,
     /// Sparse lexical kinds of contextual keywords remapped by the parser.
     remapped: Vec<(u32, SyntaxKind)>,
-    edition: crate::Edition,
-    token_editions: Vec<(u32, crate::Edition)>,
     /// Start offset of each token, plus one final entry at `text.len()`.
     starts: Vec<u32>,
     nodes: Vec<NodeData>,
-    /// For a macro expansion, where its tokens and nodes came from.
-    spans: Option<Box<Spans>>,
-    cfg: Option<Arc<CfgOptions>>,
-    /// For a macro expansion, the call in the source that led to it.
-    outermost_call: Option<TextRange>,
     parents: Parents,
 }
 
 /// Each node's parent id, built on the first [`SyntaxNode::parent`] call.
-/// A cache only: it never affects equality, and a clone starts empty.
+/// A cache only: it never affects equality.
 #[derive(Default)]
 struct Parents(std::sync::OnceLock<Box<[u32]>>);
-
-impl Clone for Parents {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
 
 impl PartialEq for Parents {
     fn eq(&self, _: &Self) -> bool {
@@ -275,7 +274,7 @@ fn in_order(a: TokenOrigin, b: TokenOrigin) -> bool {
 /// The ranges of a macro expansion's tokens and nodes in the file it is
 /// part of, rather than in its own text, and its tokens' hygiene
 /// contexts.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct Spans {
     tokens: Box<[TokenOrigin]>,
     nodes: Box<[TextRange]>,
@@ -287,28 +286,43 @@ impl SyntaxTree {
         kinds: Vec<SyntaxKind>,
         starts: Vec<u32>,
         nodes: Vec<NodeData>,
+        remapped: Vec<(u32, SyntaxKind)>,
         edition: crate::Edition,
     ) -> SyntaxTree {
         debug_assert_eq!(kinds.len() + 1, starts.len());
         debug_assert_eq!(starts.last().copied(), Some(text.len() as u32));
         debug_assert!(!nodes.is_empty());
         SyntaxTree {
-            text,
-            kinds,
-            remapped: Vec::new(),
+            parsed: Arc::new(ParsedTree {
+                text,
+                kinds,
+                remapped,
+                starts,
+                nodes,
+                parents: Parents::default(),
+            }),
             edition,
             token_editions: Vec::new(),
-            starts,
-            nodes,
             spans: None,
             cfg: None,
             outermost_call: None,
-            parents: Parents::default(),
         }
     }
 
     pub fn cfg_options(&self) -> Option<&Arc<CfgOptions>> {
         self.cfg.as_ref()
+    }
+
+    /// Whether these are equally configured views of the same physical parse.
+    pub fn shares_physical_parse(&self, other: &Self) -> bool {
+        self.spans.is_none()
+            && other.spans.is_none()
+            && self.outermost_call.is_none()
+            && other.outermost_call.is_none()
+            && self.edition == other.edition
+            && self.token_editions == other.token_editions
+            && self.cfg == other.cfg
+            && Arc::ptr_eq(&self.parsed, &other.parsed)
     }
 
     pub(crate) fn set_cfg_options(&mut self, cfg: Option<Arc<CfgOptions>>) {
@@ -324,17 +338,14 @@ impl SyntaxTree {
         self.outermost_call = call;
     }
 
-    pub(crate) fn set_remapped_tokens(&mut self, tokens: Vec<(u32, SyntaxKind)>) {
-        self.remapped = tokens;
-    }
-
     pub(crate) fn set_token_editions(&mut self, editions: &[(u32, crate::Edition)]) {
         self.token_editions = editions
             .iter()
             .filter_map(|&(start, edition)| {
                 (edition != self.edition)
                     .then(|| {
-                        self.starts
+                        self.parsed
+                            .starts
                             .binary_search(&start)
                             .ok()
                             .map(|i| (i as u32, edition))
@@ -356,15 +367,15 @@ impl SyntaxTree {
             group: TokenOrigin::SYNTHETIC,
             ctxt: 0,
         };
-        let n = self.kinds.len();
+        let n = self.parsed.kinds.len();
         let mut tokens = Vec::with_capacity(n);
         let mut next = 0;
         for i in 0..n {
-            let (start, end) = (self.starts[i], self.starts[i + 1]);
+            let (start, end) = (self.parsed.starts[i], self.parsed.starts[i + 1]);
             while next < origins.len() && origins[next].0 < start {
                 next += 1;
             }
-            if self.kinds[i].is_trivia() {
+            if self.parsed.kinds[i].is_trivia() {
                 tokens.push(TokenOrigin {
                     range: TextRange::empty(call_site.start()),
                     group: TokenOrigin::TRIVIA,
@@ -433,6 +444,7 @@ impl SyntaxTree {
             };
         }
         let nodes = self
+            .parsed
             .nodes
             .iter()
             .map(|node| {
@@ -452,7 +464,7 @@ impl SyntaxTree {
                 }
             })
             .collect();
-        self.spans = Some(Box::new(Spans {
+        self.spans = Some(Arc::new(Spans {
             tokens: tokens.into(),
             nodes,
         }));
@@ -480,10 +492,15 @@ impl SyntaxTree {
         let Some(spans) = &self.spans else {
             return range;
         };
-        let i = self.starts.partition_point(|&s| s <= range.start()).max(1) - 1;
-        let sig = (i..self.kinds.len())
-            .find(|&j| !self.kinds[j].is_trivia())
-            .or_else(|| (0..i).rev().find(|&j| !self.kinds[j].is_trivia()));
+        let i = self
+            .parsed
+            .starts
+            .partition_point(|&s| s <= range.start())
+            .max(1)
+            - 1;
+        let sig = (i..self.parsed.kinds.len())
+            .find(|&j| !self.parsed.kinds[j].is_trivia())
+            .or_else(|| (0..i).rev().find(|&j| !self.parsed.kinds[j].is_trivia()));
         match sig {
             Some(j) => spans.tokens[j].range,
             None => spans.nodes[0],
@@ -495,33 +512,36 @@ impl SyntaxTree {
     }
 
     pub fn node(&self, id: NodeId) -> SyntaxNode<'_> {
-        assert!(id.index() < self.nodes.len(), "{id:?} is out of range");
+        assert!(
+            id.index() < self.parsed.nodes.len(),
+            "{id:?} is out of range"
+        );
         SyntaxNode { tree: self, id }
     }
 
     pub fn text(&self) -> &str {
-        &self.text
+        &self.parsed.text
     }
 
     /// Number of tokens, trivia included.
     pub fn token_count(&self) -> usize {
-        self.kinds.len()
+        self.parsed.kinds.len()
     }
 
     pub fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.parsed.nodes.len()
     }
 
-    /// Bytes of heap memory used by the tree, including the text.
+    /// Bytes in the source text and primary syntax tables, which clones share.
     pub fn heap_size(&self) -> usize {
-        self.text.len()
-            + self.kinds.capacity() * size_of::<SyntaxKind>()
-            + self.starts.capacity() * size_of::<u32>()
-            + self.nodes.capacity() * size_of::<NodeData>()
+        self.parsed.text.len()
+            + self.parsed.kinds.capacity() * size_of::<SyntaxKind>()
+            + self.parsed.starts.capacity() * size_of::<u32>()
+            + self.parsed.nodes.capacity() * size_of::<NodeData>()
     }
 
     fn data(&self, id: NodeId) -> &NodeData {
-        &self.nodes[id.index()]
+        &self.parsed.nodes[id.index()]
     }
 
     fn token_range(&self, index: u32) -> TextRange {
@@ -533,43 +553,46 @@ impl SyntaxTree {
 
     fn raw_token_range(&self, index: u32) -> TextRange {
         let i = index as usize;
-        TextRange::new(self.starts[i], self.starts[i + 1])
+        TextRange::new(self.parsed.starts[i], self.parsed.starts[i + 1])
     }
 
     fn range_of_tokens(&self, first: u32, end: u32) -> TextRange {
-        TextRange::new(self.starts[first as usize], self.starts[end as usize])
+        TextRange::new(
+            self.parsed.starts[first as usize],
+            self.parsed.starts[end as usize],
+        )
     }
 
     /// Checks the invariants that make the tree lossless: every token
     /// belongs to the root, every node lies inside its parent, and a
     /// node's children and tokens tile its range in order.
     pub fn validate(&self) -> Result<(), String> {
-        if self.starts.first() != Some(&0)
-            || self.starts.last() != Some(&(self.text.len() as u32))
-            || self.starts.windows(2).any(|w| w[0] >= w[1])
+        if self.parsed.starts.first() != Some(&0)
+            || self.parsed.starts.last() != Some(&(self.parsed.text.len() as u32))
+            || self.parsed.starts.windows(2).any(|w| w[0] >= w[1])
         {
             return Err("tokens do not tile the text".into());
         }
-        let root = &self.nodes[0];
-        if root.first_token != 0 || root.end_token as usize != self.kinds.len() {
+        let root = &self.parsed.nodes[0];
+        if root.first_token != 0 || root.end_token as usize != self.parsed.kinds.len() {
             return Err("root does not cover every token".into());
         }
-        if root.descendants as usize != self.nodes.len() - 1 {
+        if root.descendants as usize != self.parsed.nodes.len() - 1 {
             return Err("root does not contain every node".into());
         }
-        for (i, node) in self.nodes.iter().enumerate() {
+        for (i, node) in self.parsed.nodes.iter().enumerate() {
             let id = NodeId(i as u32);
             if node.first_token > node.end_token {
                 return Err(format!("{id:?} ends before it starts"));
             }
-            if i + node.descendants as usize >= self.nodes.len() {
+            if i + node.descendants as usize >= self.parsed.nodes.len() {
                 return Err(format!("{id:?} has descendants past the end"));
             }
             let mut pos = node.first_token;
             let mut child = i + 1;
             let end_child = i + 1 + node.descendants as usize;
             while child < end_child {
-                let c = &self.nodes[child];
+                let c = &self.parsed.nodes[child];
                 if c.first_token < pos || c.end_token > node.end_token {
                     return Err(format!(
                         "{:?} is out of order or outside {id:?}",
@@ -629,7 +652,7 @@ impl<'t> SyntaxNode<'t> {
     }
 
     pub fn text(self) -> &'t str {
-        &self.tree.text[self.raw_range()]
+        &self.tree.parsed.text[self.raw_range()]
     }
 
     /// The hygiene context of the node's first token: 0 outside macro
@@ -687,8 +710,8 @@ impl<'t> SyntaxNode<'t> {
     /// The node directly containing this one. The first call builds a
     /// parent table for the whole tree.
     pub fn parent(self) -> Option<SyntaxNode<'t>> {
-        let parents = self.tree.parents.0.get_or_init(|| {
-            let nodes = &self.tree.nodes;
+        let parents = self.tree.parsed.parents.0.get_or_init(|| {
+            let nodes = &self.tree.parsed.nodes;
             let mut parents = vec![u32::MAX; nodes.len()].into_boxed_slice();
             for (id, node) in nodes.iter().enumerate() {
                 let end = id + node.descendants as usize;
@@ -780,16 +803,17 @@ impl<'t> SyntaxToken<'t> {
     /// Before contextual-keyword classification, as macro token trees require.
     pub fn lexical_kind(self) -> SyntaxKind {
         self.tree
+            .parsed
             .remapped
             .binary_search_by_key(&self.index, |&(index, _)| index)
-            .map_or_else(|_| self.kind(), |i| self.tree.remapped[i].1)
+            .map_or_else(|_| self.kind(), |i| self.tree.parsed.remapped[i].1)
     }
     pub fn index(self) -> usize {
         self.index as usize
     }
 
     pub fn kind(self) -> SyntaxKind {
-        self.tree.kinds[self.index as usize]
+        self.tree.parsed.kinds[self.index as usize]
     }
 
     pub fn text_range(self) -> TextRange {
@@ -802,7 +826,7 @@ impl<'t> SyntaxToken<'t> {
     }
 
     pub fn text(self) -> &'t str {
-        &self.tree.text[self.raw_range()]
+        &self.tree.parsed.text[self.raw_range()]
     }
 
     /// The token's hygiene context: 0 outside macro expansions.

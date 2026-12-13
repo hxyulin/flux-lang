@@ -3,7 +3,10 @@
 //! Resolved semantic tables survive loading. Source-only body expansion caches
 //! and unresolved sized-dispatch declarations are omitted: this prefix must use
 //! decoded checked MIR, and its HIR bodies cannot be lowered again.
+use std::sync::Arc;
+
 use super::{Decode, Decoder, Encode, Encoder, Error, IdMap};
+use crate::def_map::Scope;
 use crate::{FileId, ItemTree, SourceDb};
 use flux_arena::LayeredArena;
 
@@ -161,7 +164,8 @@ fn write_records(items: &ItemTree, e: &mut Encoder) -> Result<(), Error> {
     let mut files: Vec<_> = items.files.keys().copied().collect();
     files.sort_by_key(|id| id.0);
     files.encode(e)?;
-    items.def_map.scopes.encode(e)?;
+    let scopes: Vec<_> = items.def_map.scopes.iter().map(Arc::as_ref).collect();
+    scopes.encode(e)?;
     items.def_map.prelude.encode(e)?;
     items.def_map.std_prelude.encode(e)?;
     items.def_map.prelude_2018.encode(e)?;
@@ -177,6 +181,16 @@ fn write_records(items: &ItemTree, e: &mut Encoder) -> Result<(), Error> {
 /// Restores trusted compiler libraries into an empty database with exact prefix IDs.
 /// Only call after the enclosing artifact's compiler identity has been verified.
 pub fn read_builtin_suite(d: &mut Decoder<'_>) -> Result<(SourceDb, ItemTree), Error> {
+    read_builtin_sources(d)?.read_items(d)
+}
+
+/// Source coordinates and item counts shared by the HIR and signature readers.
+pub struct BuiltinSources {
+    counts: [usize; 11],
+    db: SourceDb,
+}
+
+pub fn read_builtin_sources(d: &mut Decoder<'_>) -> Result<BuiltinSources, Error> {
     if String::decode(d)? != MAGIC {
         return Err(Error("invalid builtin HIR suite magic"));
     }
@@ -212,30 +226,36 @@ pub fn read_builtin_suite(d: &mut Decoder<'_>) -> Result<(SourceDb, ItemTree), E
             d.ids.add_source_range(id.0, base, end);
         }
     }
-    let previous = d.trusted_builtin_suite;
-    d.trusted_builtin_suite = true;
-    d.symbols = Some(Vec::new());
-    let result = read_records(&counts, &db, d);
-    d.symbols = None;
-    d.trusted_builtin_suite = previous;
-    let mut items = result?;
-    roles(&items)?;
-    items.core = items.counts();
-    items.artifact_builtins = true;
-    crate::library::note_library(&items);
-    macro_rules! freeze {($($field:ident),*)=>{$(items.$field.freeze();)*};}
-    freeze!(
-        modules,
-        functions,
-        structs,
-        traits,
-        impls,
-        consts,
-        type_aliases,
-        macros,
-        macro_scopes
-    );
-    Ok((SourceDb::with_files(db.all_files()), items))
+    Ok(BuiltinSources { counts, db })
+}
+
+impl BuiltinSources {
+    pub fn read_items(self, d: &mut Decoder<'_>) -> Result<(SourceDb, ItemTree), Error> {
+        let previous = d.trusted_builtin_suite;
+        d.trusted_builtin_suite = true;
+        d.symbols = Some(Vec::new());
+        let result = read_records(&self.counts, &self.db, d);
+        d.symbols = None;
+        d.trusted_builtin_suite = previous;
+        let mut items = result?;
+        roles(&items)?;
+        items.core = items.counts();
+        items.artifact_builtins = true;
+        crate::library::note_library(&items);
+        macro_rules! freeze {($($field:ident),*)=>{$(items.$field.freeze();)*};}
+        freeze!(
+            modules,
+            functions,
+            structs,
+            traits,
+            impls,
+            consts,
+            type_aliases,
+            macros,
+            macro_scopes
+        );
+        Ok((SourceDb::with_files(self.db.all_files()), items))
+    }
 }
 fn read_records(
     counts: &[usize; 11],
@@ -291,7 +311,7 @@ fn read_records(
             return Err(Error("duplicate builtin source"));
         }
     }
-    items.def_map.scopes = Decode::decode(d)?;
+    items.def_map.scopes = Vec::<Scope>::decode(d)?.into_iter().map(Arc::new).collect();
     items.def_map.prelude = Decode::decode(d)?;
     items.def_map.std_prelude = Decode::decode(d)?;
     items.def_map.prelude_2018 = Decode::decode(d)?;

@@ -48,6 +48,75 @@ fn associated_generics(t: ast::TypeAlias<'_>, diagnostics: &mut Vec<Diagnostic>)
 }
 
 impl ItemTree {
+    /// Continues a checked crate's declarations with one ordinary function.
+    /// The caller verifies the suffix syntax and that the new name cannot
+    /// change resolution in existing items or imports. The temporary source
+    /// keeps all prefix node IDs, even if a body edit precedes the addition.
+    pub fn with_appended_function(
+        &self,
+        db: &SourceDb,
+        declaration: &str,
+        name: Symbol,
+    ) -> Option<(Self, FunctionId, crate::LoweredBody)> {
+        let module = self.module_of(self.main_crate());
+        let file = self.modules[module].file;
+        let source = self.files.get(&file)?;
+        if source.expansion_of.is_some()
+            || source.range_base != 0
+            || self.def_map.scopes[module.index()]
+                .values
+                .contains_key(&name)
+            || self.modules.iter().any(|(id, other)| {
+                id != module
+                    && other.block.is_none()
+                    && self
+                        .files
+                        .get(&other.file)
+                        .is_some_and(|f| f.path == source.path)
+            })
+        {
+            return None;
+        }
+        let prefix = source.text();
+        let parse = flux_syntax::parse_source_text_with_edition(
+            format!("{prefix}\n{declaration}").into_boxed_str(),
+            source.edition,
+        );
+        if !parse.errors().is_empty() {
+            return None;
+        }
+        let mut db = db.with_reparsed_source(file, parse);
+        let mut items = self.clone();
+        let updated = db.shared(file);
+        let function = ast::Fn::cast(updated.parse.root().children().last()?)?;
+        if function.syntax().text_range().start() as usize <= prefix.len()
+            || function.name()?.text() != name.as_str()
+        {
+            return None;
+        }
+        items.insert_file(file, Arc::clone(&updated));
+        let from = items.counts();
+        let mut collector = Collector::new(&mut db, &mut items);
+        let ctx = Ctx { module, file };
+        let _file = TypesFile::enter(file);
+        let id = collector.collect_fn(ctx, function, None, None)?;
+        collector.collect_anon_consts(ctx, function.syntax().id());
+        crate::def_map::define_items(collector.items, from);
+        collector.collect_legacy_consts();
+        let mut expected = from;
+        expected.functions += 1;
+        if items.counts() != expected
+            || !items.diagnostics.is_empty()
+            || !items
+                .lint_override_errors(module, file, function.syntax())
+                .is_empty()
+        {
+            return None;
+        }
+        let body = crate::lower_function_body(function, &items, id);
+        Some((items, id, body))
+    }
+
     pub(crate) fn add_source_crate(
         &mut self,
         db: &mut SourceDb,
@@ -58,30 +127,7 @@ impl ItemTree {
     ) {
         let from = self.counts();
         let scope_start = self.macro_scopes.len();
-        let mut collector = Collector {
-            db,
-            items: self,
-            derives: Vec::new(),
-            ctors: Vec::new(),
-            block_counts: Default::default(),
-            module_dir_kinds: Default::default(),
-            physical_paths: Default::default(),
-            fn_ids: Default::default(),
-            impl_ids: Default::default(),
-            adt_ids: Default::default(),
-            macro_scope: None,
-            expansion_depth: 0,
-            macro_paths: Vec::new(),
-            collected_imports: Default::default(),
-            pending_items: Vec::new(),
-            pending_macro_imports: Vec::new(),
-            has_deferred_macro_scopes: false,
-            replaced_assoc_items: Default::default(),
-            pending_body_macros: Vec::new(),
-            namespace_preview_dirty: true,
-            legacy_calls: Vec::new(),
-            body_expansion_consts: Vec::new(),
-        };
+        let mut collector = Collector::new(db, self);
         collector.collect_crate(root, name, is_core, dependencies);
         collector.collect_pending_items(from);
         collector.collect_pending_body_macros(from);
@@ -347,7 +393,34 @@ fn path_attribute_dir(dir: &FsPath, kind: Option<ModuleDirKind>) -> &FsPath {
     }
 }
 
-impl Collector<'_> {
+impl<'a> Collector<'a> {
+    fn new(db: &'a mut SourceDb, items: &'a mut ItemTree) -> Self {
+        Self {
+            db,
+            items,
+            derives: Vec::new(),
+            ctors: Vec::new(),
+            block_counts: Default::default(),
+            module_dir_kinds: Default::default(),
+            physical_paths: Default::default(),
+            fn_ids: Default::default(),
+            impl_ids: Default::default(),
+            adt_ids: Default::default(),
+            macro_scope: None,
+            expansion_depth: 0,
+            macro_paths: Vec::new(),
+            collected_imports: Default::default(),
+            pending_items: Vec::new(),
+            pending_macro_imports: Vec::new(),
+            has_deferred_macro_scopes: false,
+            replaced_assoc_items: Default::default(),
+            pending_body_macros: Vec::new(),
+            namespace_preview_dirty: true,
+            legacy_calls: Vec::new(),
+            body_expansion_consts: Vec::new(),
+        }
+    }
+
     /// Gives the diagnostics added since `start` without a file `file`.
     fn tag(&mut self, start: usize, file: FileId) {
         for d in &mut self.items.diagnostics[start..] {
@@ -1098,10 +1171,7 @@ impl Collector<'_> {
                 // anonymous blocks. They add empty scopes and cannot change
                 // the bindings already resolved by the preview.
                 // Grow only between rounds to keep expansion order intact.
-                self.items
-                    .def_map
-                    .scopes
-                    .resize_with(self.items.modules.len(), Default::default);
+                self.items.def_map.resize_scopes(self.items.modules.len());
             }
             let pending = std::mem::take(&mut self.pending_body_macros);
             let mut progress = false;
@@ -3210,18 +3280,17 @@ impl Collector<'_> {
     /// becomes a module inside `ctx.module`.
     fn collect_body_items(&mut self, ctx: Ctx, node: NodeId, owner: BodyOwner) {
         let shared = self.db.shared(ctx.file);
-        let tree = shared.parse.tree();
+        let node = shared.parse.tree().node(node);
         // Most bodies have no items: they are found without a walk.
-        if !tree.node(node).descendants().any(|n| {
-            is_item_kind(n.kind())
-                || matches!(
-                    n.kind(),
-                    SyntaxKind::MACRO_EXPR | SyntaxKind::MACRO_TYPE | SyntaxKind::CALL_EXPR
-                )
-        }) {
-            return;
+        if shared.body_syntax().map_or_else(
+            || {
+                node.descendants()
+                    .any(|n| crate::body_syntax::needs_collection(n.kind()))
+            },
+            |index| index.collects(node),
+        ) {
+            self.collect_body_node(ctx, node, Some(owner));
         }
-        self.collect_body_node(ctx, tree.node(node), Some(owner));
     }
 
     fn block_has_items(block: SyntaxNode<'_>) -> bool {
@@ -3280,6 +3349,14 @@ impl Collector<'_> {
     /// Walk expressions without crossing item or block scopes. Retained macro
     /// expansions collect items through the same path as written block items.
     fn collect_body_node(&mut self, ctx: Ctx, node: SyntaxNode<'_>, owner: Option<BodyOwner>) {
+        if self
+            .db
+            .file(ctx.file)
+            .body_syntax()
+            .is_some_and(|index| !index.needs_walk(node))
+        {
+            return;
+        }
         if is_item_kind(node.kind()) {
             let _file = TypesFile::enter(ctx.file);
             self.collect_scoped_item(ctx, node);
@@ -4297,6 +4374,10 @@ impl Collector<'_> {
                 }
             }
             exported = selected;
+        } else {
+            // Hash table order depends on when symbols were interned. Keep the
+            // archive stable without changing which import wins for a name.
+            exported.sort_by_key(|(name, _)| name.as_str());
         }
         self.items.crates[krate.0 as usize]
             .macro_use

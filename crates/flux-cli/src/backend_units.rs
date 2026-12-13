@@ -6,6 +6,8 @@ use std::sync::{Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::flib::ArchiveIndex;
+
 const VARIABLE: &str = "FLUX_BACKEND_UNITS";
 /// What [`compile_program`] compiles, which decides when it splits and what
 /// each unit copies.
@@ -15,9 +17,19 @@ pub(crate) enum Program {
     Whole,
     /// An executable's own object, linked with its dependencies' objects.
     Executable,
-    /// A library's object. Its symbols are named by the crate's source hash,
-    /// so an edit renames them all and its units are not cached.
+    /// A library's object.
     Library,
+    /// Dependency specializations, with reusable debug units across graph revisions.
+    DependencySpecializations,
+}
+
+/// Debug libraries can keep units while their published interface is unchanged.
+pub(crate) fn reuse_library_units(options: flux_codegen::ObjectOptions) -> bool {
+    matches!(
+        options.optimization,
+        flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::None)
+            | flux_codegen::ObjectOptimization::CompactDebug
+    ) && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_UNITS").is_some()
 }
 
 impl Program {
@@ -27,7 +39,7 @@ impl Program {
     fn min_functions(self) -> usize {
         match self {
             Program::Whole => 4096,
-            Program::Executable | Program::Library => 1024,
+            Program::Executable | Program::Library | Program::DependencySpecializations => 1024,
         }
     }
 
@@ -43,7 +55,7 @@ impl Program {
     pub(crate) fn units(self, profile: Option<NonZeroUsize>) -> Result<NonZeroUsize, String> {
         let default = match self {
             Program::Whole => 64,
-            Program::Executable | Program::Library => 16,
+            Program::Executable | Program::Library | Program::DependencySpecializations => 16,
         };
         let default = NonZeroUsize::new(default).expect("nonzero");
         Ok(requested()?.unwrap_or_else(|| profile.map_or(default, |units| units.min(default))))
@@ -69,11 +81,13 @@ impl Program {
                 templates: false,
                 depth: 8,
             },
-            Program::Executable | Program::Library => flux_codegen::InlineCopies {
-                instructions: if full { 96 } else { 0 },
-                templates: full,
-                depth: 64,
-            },
+            Program::Executable | Program::Library | Program::DependencySpecializations => {
+                flux_codegen::InlineCopies {
+                    instructions: if full { 96 } else { 0 },
+                    templates: full,
+                    depth: 64,
+                }
+            }
         }
     }
 }
@@ -82,6 +96,39 @@ impl Program {
 pub(crate) fn count(enabled: bool) -> Result<NonZeroUsize, String> {
     let requested = if enabled { requested()? } else { None };
     Ok(requested.unwrap_or(NonZeroUsize::MIN))
+}
+
+pub(crate) fn small_jit_executable_units(options: crate::BuildOptions) -> bool {
+    options.jit
+        && !options.optimized()
+        && options.codegen_units.is_none()
+        && std::env::var_os(VARIABLE).is_none()
+        && std::env::var_os("FLUX_EXPERIMENT_SMALL_EXECUTABLE_UNITS").is_some()
+}
+
+pub(crate) fn executable_units(
+    lowered: &flux_codegen::LoweredCrate,
+    options: crate::BuildOptions,
+) -> Result<NonZeroUsize, String> {
+    if small_jit_executable_units(options) && (512..2048).contains(&lowered.module.functions.len())
+    {
+        // A small module has enough work for parallel emission, but the
+        // default sixteen partitions spend more time assembling objects.
+        return Ok(NonZeroUsize::new(4).expect("nonzero"));
+    }
+    let program = Program::Executable;
+    let units = program.units(options.codegen_units)?;
+    // Even a small executable can link a large set of dependency objects.
+    // Keep its editable unit separate so the daemon can reuse the other
+    // objects after pruning unreachable builtins from the executable.
+    let split_root = lowered.has_native_roots()
+        && crate::artifact_cache::native_root_enabled()
+        && crate::daemon::serving();
+    Ok(if split_root || splits(lowered, program, units)? {
+        units
+    } else {
+        NonZeroUsize::MIN
+    })
 }
 
 fn requested() -> Result<Option<NonZeroUsize>, String> {
@@ -230,14 +277,14 @@ pub(crate) fn compile_program(
     timings: bool,
 ) -> Result<Vec<Vec<u8>>, String> {
     compile_program_files(lowered, count, kind, salt, target, output, options, timings)
-        .map(|(objects, _)| objects)
+        .map(|(objects, _, _)| objects)
 }
 
 /// A cached object file and the blake3 hash of its contents.
 pub(crate) type ObjectFile = (PathBuf, [u8; 32]);
 
-/// Objects, and their cache files when every one has a file.
-pub(crate) type ObjectsWithFiles = (Vec<Vec<u8>>, Option<Vec<ObjectFile>>);
+/// Objects, their cache files, and whether the final unit isolates the entry.
+pub(crate) type ObjectsWithFiles = (Vec<Vec<u8>>, Option<Vec<ObjectFile>>, bool);
 
 /// Like [`compile_program`], and also names the cache file of each object
 /// when every unit is cached on disk.
@@ -259,24 +306,129 @@ pub(crate) fn compile_program_files(
     let copies = kind.copies(full);
     let start = std::time::Instant::now();
     let functions = lowered.module.functions.len();
-    let split = splits(lowered, kind, count)?;
-    let Some(program) = split
-        .then(|| {
+    let split = match kind {
+        // `executable_units` has already applied the executable policy.
+        Program::Executable => count.get() > 1,
+        Program::Whole | Program::Library | Program::DependencySpecializations => {
+            splits(lowered, kind, count)?
+        }
+    };
+    let cached = match kind {
+        Program::Library => reuse_library_units(options),
+        Program::DependencySpecializations => !full,
+        Program::Executable | Program::Whole => true,
+    };
+    let edit = lowered.take_partition_edit();
+    let isolate = match kind {
+        Program::Library => std::env::var_os("FLUX_EXPERIMENT_ISOLATE_EDITED_FUNCTION").is_some(),
+        Program::Executable => std::env::var_os("FLUX_EXPERIMENT_ISOLATE_NATIVE_EDIT").is_some(),
+        Program::Whole | Program::DependencySpecializations => false,
+    };
+    let plan = || {
+        let reused = edit.and_then(|edit| {
+            // Every import of the edited unit becomes an export of the stable
+            // library. Even one unrelated function can pull in dead code that
+            // has no compiled specializations in a demand-linked executable.
+            let isolate_at = isolate.then(|| {
+                if matches!(kind, Program::Executable)
+                    && lowered.has_native_roots()
+                    && crate::artifact_cache::native_root_enabled()
+                {
+                    2
+                } else {
+                    128
+                }
+            });
+            flux_codegen::Partition::after_edit(
+                &lowered.module,
+                &lowered.call_hints,
+                count,
+                copies,
+                salt,
+                edit,
+                isolate_at,
+            )
+        });
+        if let Some(program) = reused {
+            if timings {
+                eprintln!("reused the backend unit placement");
+            }
+            let keys = if cached { program.keys() } else { Vec::new() };
+            return Some((program, keys));
+        }
+        let program = if isolate
+            && matches!(kind, Program::Executable)
+            && let Some(program) =
+                flux_codegen::Partition::with_separate_edit(lowered, count, copies, salt)
+        {
+            if timings {
+                eprintln!("isolated the checked function on the first native rebuild");
+            }
+            Some(program)
+        } else if isolate
+            && matches!(kind, Program::Executable)
+            && functions >= kind.min_functions()
+            && count.get() > 2
+        {
+            flux_codegen::Partition::with_separate_entry(lowered, count, copies, salt)
+        } else {
             flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies, salt)
-        })
-        .flatten()
-    else {
+        }?;
+        let keys = if cached { program.keys() } else { Vec::new() };
+        Some((program, keys))
+    };
+    let planned = split.then(|| {
+        let workers = crate::backend_workers::limit().get();
+        if matches!(kind, Program::Library)
+            && cached
+            && functions >= kind.min_functions()
+            && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_UNIT_PLAN").is_some()
+        {
+            // Publishing metadata returns the library's helper slots. While
+            // its dependents are idle, borrow them back for partition planning.
+            // Give the scheduler time to process the publication before
+            // asking for the first slot.
+            let helpers: Vec<_> = (workers..count.get().min(6))
+                .map_while(|worker| {
+                    let wait = if worker == workers { 1 } else { 0 };
+                    crate::backend_workers::borrow(std::time::Duration::from_millis(wait))
+                })
+                .collect();
+            if timings {
+                eprintln!("partition planning borrowed {} workers", helpers.len());
+            }
+            crate::backend_workers::with_limit(workers + helpers.len(), plan)
+        } else {
+            plan()
+        }
+    });
+    let Some((program, keys)) = planned.flatten() else {
         return flux_codegen::compile_lowered_object(lowered, target, options, None)
-            .map(|object| (vec![object], None))
+            .map(|object| (vec![object], None, false))
             .map_err(|e| e.to_string());
     };
-    let directory = output.with_extension("backend-units");
-    let cached = !matches!(kind, Program::Library);
+    // Specializations already have a single published archive. Keep the
+    // unit keys and digests beside it so a graph edit can reuse just the
+    // unchanged members without storing a second copy of every object.
+    let packed = matches!(kind, Program::DependencySpecializations);
+    let directory = output.with_extension(if packed {
+        "specializations.backend-units"
+    } else {
+        "backend-units"
+    });
+    let ranges = if packed && cached {
+        ArchiveIndex::unit_ranges(
+            output,
+            crate::flib_build::specialization_object::HEADER_LEN,
+            program.len(),
+        )
+    } else {
+        None
+    };
     if cached {
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     }
     let compiler = crate::flib::compiler_identity()?;
-    let keys = if cached { program.keys() } else { Vec::new() };
     let entries: Vec<Option<Entry>> = (0..program.len())
         .map(|unit| {
             let mut hash = blake3::Hasher::new();
@@ -285,7 +437,14 @@ pub(crate) fn compile_program_files(
             hash.update(target.triple().as_bytes());
             hash.update(format!("{options:?}").as_bytes());
             hash.update(keys.get(unit)?);
-            Some(Entry::at(&directory, unit, *hash.finalize().as_bytes()))
+            let mut entry = Entry::at(&directory, unit, *hash.finalize().as_bytes());
+            if packed {
+                entry.object = UnitObject::Member {
+                    archive: output.to_owned(),
+                    range: ranges.as_ref().map(|ranges| ranges[unit].clone()),
+                };
+            }
+            Some(entry)
         })
         .collect();
     let planned = start.elapsed();
@@ -304,6 +463,7 @@ pub(crate) fn compile_program_files(
             .flat_map(|reader| reader.join().expect("backend cache reader panicked"))
             .collect()
     });
+    let read_elapsed = start.elapsed().saturating_sub(planned);
     let (mut objects, mut files): (Vec<_>, Vec<_>) = read
         .into_iter()
         .map(|read| read.map_or((None, None), |(bytes, hash)| (Some(bytes), Some(hash))))
@@ -315,6 +475,34 @@ pub(crate) fn compile_program_files(
     // The largest unit decides when the build ends, so it starts first and
     // gets threads in proportion to its size.
     missing.sort_unstable_by_key(|&(weight, _)| std::cmp::Reverse(weight));
+    enum Units<'a> {
+        Borrowed(flux_codegen::Partition<'a>),
+        Owned(flux_codegen::OwnedPartition),
+    }
+    let isolated = program.isolates_entry_of(lowered);
+    let move_definitions = match kind {
+        Program::DependencySpecializations => true,
+        Program::Library => !lowered.can_retain_library_code(),
+        Program::Executable => std::env::var_os("FLUX_EXPERIMENT_MOVE_EXECUTABLE_UNITS").is_some(),
+        Program::Whole => false,
+    };
+    let units = if move_definitions
+        && matches!(
+            options.optimization,
+            flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::None)
+                | flux_codegen::ObjectOptimization::CompactDebug
+        ) {
+        let begin = std::time::Instant::now();
+        let plan = program.into_plan();
+        let module = lowered.take_module_for_units();
+        let units = plan.move_modules(module, missing.iter().map(|&(_, unit)| unit));
+        if timings {
+            eprintln!("backend unit ownership transfer: {:.2?}", begin.elapsed());
+        }
+        Units::Owned(units)
+    } else {
+        Units::Borrowed(program)
+    };
     let total: usize = missing.iter().map(|&(weight, _)| weight).sum();
     let workers = crate::backend_workers::limit().get();
     let jobs = workers.min(missing.len()).max(1);
@@ -322,7 +510,10 @@ pub(crate) fn compile_program_files(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(missing.len()));
     let compile = |unit: usize| {
-        let mut module = program.module(unit);
+        let mut module = match &units {
+            Units::Borrowed(program) => program.module(unit),
+            Units::Owned(program) => program.take_module(unit),
+        };
         let result = flux_codegen::compile_unit(&mut module, &lowered.call_hints, target, options);
         let file = match (&result, &entries[unit]) {
             (Ok(object), Some(entry)) => entry.record(object),
@@ -385,12 +576,21 @@ pub(crate) fn compile_program_files(
             start.elapsed()
         );
     }
+    if timings {
+        eprintln!("backend unit cache reads: {read_elapsed:.2?}");
+    }
     let files = entries
         .iter()
         .zip(files)
-        .map(|(entry, hash)| Some((entry.as_ref()?.object.clone(), hash?)))
+        .map(|(entry, hash)| match &entry.as_ref()?.object {
+            UnitObject::File(path) => Some((path.clone(), hash?)),
+            UnitObject::Member { .. } => None,
+        })
         .collect();
-    Ok((objects.into_iter().flatten().collect(), files))
+    if let Units::Borrowed(program) = units {
+        lowered.retain_partition(program.into_plan());
+    }
+    Ok((objects.into_iter().flatten().collect(), files, isolated))
 }
 
 /// The threads of one build, divided among the units compiling at the moment.
@@ -437,9 +637,17 @@ struct Record {
     object: [u8; 32],
 }
 
+enum UnitObject {
+    File(PathBuf),
+    Member {
+        archive: PathBuf,
+        range: Option<std::ops::Range<usize>>,
+    },
+}
+
 struct Entry {
     metadata: PathBuf,
-    object: PathBuf,
+    object: UnitObject,
     key: [u8; 32],
 }
 
@@ -486,7 +694,7 @@ impl Entry {
     fn at(directory: &Path, index: usize, key: [u8; 32]) -> Self {
         Self {
             metadata: directory.join(format!("unit-{index}.json")),
-            object: directory.join(format!("unit-{index}.o")),
+            object: UnitObject::File(directory.join(format!("unit-{index}.o"))),
             key,
         }
     }
@@ -497,7 +705,14 @@ impl Entry {
         if record.key != self.key {
             return None;
         }
-        let bytes = std::fs::read(&self.object).ok()?;
+        let bytes = match &self.object {
+            UnitObject::File(path) => std::fs::read(path).ok()?,
+            UnitObject::Member { archive, range } => {
+                let range = range.as_ref()?;
+                let mut file = std::fs::File::open(archive).ok()?;
+                ArchiveIndex::read_member(&mut file, range).ok()?
+            }
+        };
         (blake3::hash(&bytes).as_bytes() == &record.object).then_some((bytes, record.object))
     }
 
@@ -507,10 +722,16 @@ impl Entry {
             key: self.key,
             object: *blake3::hash(bytes).as_bytes(),
         };
-        let result = crate::flib::write_atomic(&self.object, bytes).and_then(|()| {
+        // Both files are disposable. Readers verify the object digest and
+        // rebuild the unit if either file is missing or out of date.
+        let result = match &self.object {
+            UnitObject::File(path) => crate::flib::write_cache(path, bytes),
+            UnitObject::Member { .. } => Ok(()),
+        }
+        .and_then(|()| {
             let metadata =
                 serde_json::to_vec(&record).expect("unit record contains only byte arrays");
-            crate::flib::write_atomic(&self.metadata, &metadata)
+            crate::flib::write_cache(&self.metadata, &metadata)
         });
         match result {
             Ok(()) => Some(record.object),
@@ -525,6 +746,60 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn specialization_units_reuse_only_matching_archive_members() {
+        use crate::flib_build::specialization_object::HEADER_LEN;
+        let scratch = crate::scratch::Scratch::new(std::env::temp_dir().join("flux-unit-archive"));
+        let archive = scratch.path().join("app.dependency-specializations");
+        let objects = vec![b"odd".to_vec(), b"even".to_vec()];
+        let mut packed =
+            crate::flib::pack_objects_after(&[0; HEADER_LEN], objects.clone()).unwrap();
+        std::fs::write(&archive, &packed).unwrap();
+        let ranges = ArchiveIndex::unit_ranges(&archive, HEADER_LEN, 2).unwrap();
+        let unit = |index: usize, key| Entry {
+            object: UnitObject::Member {
+                archive: archive.clone(),
+                range: Some(ranges[index].clone()),
+            },
+            ..Entry::at(scratch.path(), index, key)
+        };
+        for (index, object) in objects.iter().enumerate() {
+            let entry = unit(index, [1; 32]);
+            assert!(entry.read().is_none());
+            entry.record(object).unwrap();
+            assert!(!scratch.path().join(format!("unit-{index}.o")).exists());
+            assert_eq!(entry.read().unwrap().0, *object);
+            assert!(unit(index, [2; 32]).read().is_none());
+        }
+
+        // Pause publication between the record and archive writes. A reader
+        // holding the old file must still see the old bytes after the rename.
+        let mut old = std::fs::File::open(&archive).unwrap();
+        let next = unit(0, [2; 32]);
+        next.record(b"new").unwrap();
+        assert!(next.read().is_none());
+        packed[ranges[0].clone()].copy_from_slice(b"new");
+        crate::flib::write_cache(&archive, &packed).unwrap();
+        assert_eq!(
+            ArchiveIndex::read_member(&mut old, &ranges[0]).unwrap(),
+            b"odd"
+        );
+        assert_eq!(next.read().unwrap().0, b"new");
+
+        // The graph can change while individual units remain identical.
+        packed[0] ^= 1;
+        packed[ranges[0].start] ^= 1;
+        std::fs::write(&archive, &packed).unwrap();
+        assert!(next.read().is_none());
+        assert_eq!(unit(1, [1; 32]).read().unwrap().0, objects[1]);
+
+        std::fs::write(&archive, &packed[..packed.len() - 1]).unwrap();
+        assert!(ArchiveIndex::unit_ranges(&archive, HEADER_LEN, 2).is_none());
+        assert!(unit(1, [1; 32]).read().is_none());
+        std::fs::remove_file(&archive).unwrap();
+        assert!(unit(1, [1; 32]).read().is_none());
+    }
 
     #[test]
     fn unprinted_signatures_participate_in_cache_identity() {

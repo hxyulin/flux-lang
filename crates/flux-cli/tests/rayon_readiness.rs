@@ -157,3 +157,317 @@ rayon = "=1.12.0"
         std::panic::resume_unwind(error);
     }
 }
+
+#[test]
+fn specialization_objects_follow_dependency_and_source_edits() {
+    let scratch = support::scratch::Scratch::new(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/rayon-specialization-reuse"),
+    );
+    let root = scratch.path();
+    for dir in ["compiler", "src", "leaf/src", "base/src", "bridge/src"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let compiler = root.join("compiler/fluxc");
+    let flux = root.join("compiler/flux");
+    std::fs::copy(env!("CARGO_BIN_EXE_fluxc"), &compiler).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_flux"), &flux).unwrap();
+    run(
+        Command::new(&compiler)
+            .arg("build-builtins")
+            .current_dir(root)
+            .env_remove("FLUX_BUILTINS_SOURCE"),
+        root,
+        "stage built-ins",
+    );
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nrayon='=1.12.0'\nleaf={path='leaf'}\nbridge={path='bridge'}\n\
+         [profile.dev]\npanic='abort'\ndebug=0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("leaf/Cargo.toml"),
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("base/Cargo.toml"),
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("bridge/Cargo.toml"),
+        "[package]\nname='bridge'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nbase={path='../base'}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("bridge/src/lib.rs"),
+        "pub fn extra() -> u32 { base::extra() }\n\
+         struct Later(u32);\n\
+         pub fn later() -> u32 {\n\
+             let unwrap: fn(Option<Later>) -> Later = Option::unwrap;\n\
+             unwrap(Some(Later(42))).0\n\
+         }",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("build.rs"),
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-link-search=native={}", env!("CARGO_MANIFEST_DIR"));
+            println!("cargo:rustc-link-lib=static=flux_fixture");
+        }"#,
+    )
+    .unwrap();
+    let archive = |value: u32| {
+        std::fs::write(
+            root.join("native.c"),
+            format!("unsigned native_value(void) {{ return {value}; }}"),
+        )
+        .unwrap();
+        run(
+            Command::new("cc")
+                .args(["-c", "native.c", "-o", "native.o"])
+                .current_dir(root),
+            root,
+            "compile the native function",
+        );
+        run(
+            Command::new("ar")
+                .args(["crs", "libflux_fixture.a", "native.o"])
+                .current_dir(root),
+            root,
+            "write the native archive",
+        );
+    };
+    let base = |value| {
+        let callbacks = include_str!("../../../tests/run/shared_builtin_callbacks.rs");
+        std::fs::write(
+            root.join("base/src/lib.rs"),
+            format!("{callbacks}\npub fn extra() -> u32 {{ from_code({value}) }}"),
+        )
+        .unwrap();
+    };
+    let leaf = |value: u32, offset| {
+        std::fs::write(
+            root.join("leaf/src/lib.rs"),
+            format!(
+                "pub fn value() -> u32 {{ {value} }}\n\
+                 pub fn generic<T: Into<u32>>(v: T) -> u32 {{ v.into() + {offset} }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let source = |label| {
+        let text = include_str!("fixtures/rayon/consumer.rs.txt").replacen(
+            "fn main() {",
+            &format!(
+                "unsafe extern \"C\" {{ fn native_value() -> u32; }}\n\
+                 fn main() {{\n\
+                    println!(\"{label} {{}} {{}} {{}}\", leaf::value(), leaf::generic(4u8), bridge::extra());\n\
+                    println!(\"native {{}}\", unsafe {{ native_value() }});\n\
+                    println!(\"char {{}}\", char::from_u32(0x20ac).unwrap());"
+            ),
+            1,
+        );
+        std::fs::write(root.join("src/main.rs"), text).unwrap();
+    };
+    leaf(10, 1);
+    base(90);
+    archive(41);
+    source("value");
+    run(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root),
+        root,
+        "lock Rayon and its dependencies",
+    );
+    let build = |expected: &[u8]| {
+        let output = run(
+            Command::new(&flux)
+                .args(["build", "--offline", "-j4", "--timings"])
+                .current_dir(root)
+                .env_remove("FLUX_BUILTINS_SOURCE")
+                .env_remove("FLUX_EXPERIMENT_NATIVE_ROOT_SPLIT")
+                .env("FLUX_DAEMON", "0")
+                .env("FLUX_BACKEND_UNITS", "4")
+                .env("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "1")
+                .env("FLUX_EXPERIMENTAL_NATIVE_LINK", "cutoff"),
+            root,
+            "build with dependency specializations",
+        );
+        let actual = run(
+            Command::new(root.join("target/flux/debug/app")).current_dir(root),
+            root,
+            "run the specialized executable",
+        );
+        assert!(actual.stdout.starts_with(expected), "{actual:?}");
+        (String::from_utf8(output.stderr).unwrap(), actual.stdout)
+    };
+    let reused_probe = "reused specialization probe objects";
+    let reused_linked = "reused specialized executable objects";
+    let relinked = "relinked with cached dependency specializations";
+    let reused_inputs = "reused the specialization probe's link inputs";
+
+    let (initial, _) = build(b"value 10 5 90\n");
+    assert!(
+        initial.contains("specialization probe lowering"),
+        "{initial}"
+    );
+    let linked_probe = "linked specialization probe objects with native definitions";
+    assert!(initial.contains(linked_probe), "{initial}");
+    leaf(11, 1);
+    let (updated, _) = build(b"value 11 5 90\nnative 41\n");
+    assert!(updated.contains(relinked), "{updated}");
+    assert!(updated.contains(reused_inputs), "{updated}");
+    assert!(
+        updated.contains("link with resolved native inputs"),
+        "{updated}"
+    );
+
+    archive(42);
+    leaf(12, 1);
+    let (archive_edit, _) = build(b"value 12 5 90\nnative 42\n");
+    assert!(archive_edit.contains(relinked), "{archive_edit}");
+    assert!(
+        archive_edit.contains("specialization probe link"),
+        "{archive_edit}"
+    );
+    assert!(!archive_edit.contains(reused_inputs), "{archive_edit}");
+
+    // A longer immediate moves the text that follows it. Run the probe
+    // again even though the affected library still supplies no instances.
+    leaf(12345678, 1);
+    let (layout_edit, _) = build(b"value 12345678 5 90\n");
+    assert!(layout_edit.contains(relinked), "{layout_edit}");
+    assert!(
+        layout_edit.contains("specialization probe link"),
+        "{layout_edit}"
+    );
+    assert!(!layout_edit.contains(reused_inputs), "{layout_edit}");
+
+    let payload = root.join("target/flux/debug/app.demand.dependency-specializations");
+    let mut bytes = std::fs::read(&payload).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(payload, bytes).unwrap();
+    leaf(12345679, 1);
+    let (bad_payload, _) = build(b"value 12345679 5 90\n");
+    assert!(!bad_payload.contains(relinked), "{bad_payload}");
+    assert!(
+        bad_payload.contains("demand specialization dependency IR"),
+        "{bad_payload}"
+    );
+
+    let record = std::fs::read(root.join("target/flux/debug/app.fresh.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    for entry in [&record["demand"]["probe"], &record["demand"]["linked"][1]] {
+        std::fs::write(entry[0][0].as_str().unwrap(), b"corrupt backend unit").unwrap();
+    }
+    leaf(12, 1);
+    let (recovered, _) = build(b"value 12 5 90\n");
+    assert!(
+        recovered.contains("specialization probe lowering"),
+        "{recovered}"
+    );
+    assert!(!recovered.contains(reused_probe), "{recovered}");
+    assert!(!recovered.contains(reused_linked), "{recovered}");
+
+    base(91);
+    let (transitive_edit, _) = build(b"value 12 5 91\n");
+    assert!(!transitive_edit.contains(relinked), "{transitive_edit}");
+    assert!(
+        transitive_edit.contains("demand specialization dependency IR"),
+        "{transitive_edit}"
+    );
+
+    leaf(13, 2);
+    let (generic_edit, _) = build(b"value 13 6 91\n");
+    assert!(!generic_edit.contains(relinked), "{generic_edit}");
+    assert!(!generic_edit.contains(reused_probe), "{generic_edit}");
+    assert!(!generic_edit.contains(reused_linked), "{generic_edit}");
+
+    source("edited");
+    leaf(14, 2);
+    let (source_edit, _) = build(b"edited 14 6 91\n");
+    assert!(!source_edit.contains(relinked), "{source_edit}");
+    assert!(!source_edit.contains(reused_probe), "{source_edit}");
+    assert!(!source_edit.contains(reused_linked), "{source_edit}");
+
+    // The caller still compiles, but its old return ABI would truncate the value.
+    let path = root.join("leaf/src/lib.rs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("-> u32 { 14 }", "-> u64 { 4294967310 }"),
+    )
+    .unwrap();
+    let (signature_edit, _) = build(b"edited 4294967310 6 91\n");
+    let direct = "linked updated executable with cached dependency specializations";
+    assert!(signature_edit.contains(direct), "{signature_edit}");
+    assert!(!signature_edit.contains(relinked), "{signature_edit}");
+
+    // Both source and interface change, but the new call before the Rayon
+    // closures has no effect on the specializations required by the link.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace(
+            "value() -> u64 { 4294967310 }",
+            "value(x: u64) -> u64 { 4294967310 + x }",
+        ),
+    )
+    .unwrap();
+    let caller = root.join("src/main.rs");
+    let text = std::fs::read_to_string(&caller).unwrap();
+    std::fs::write(&caller, text.replace("leaf::value()", "leaf::value(7)")).unwrap();
+    let (arity_edit, _) = build(b"edited 4294967317 6 91\n");
+    assert!(arity_edit.contains(direct), "{arity_edit}");
+    assert!(
+        !arity_edit.contains("specialization probe link"),
+        "{arity_edit}"
+    );
+    assert!(
+        !arity_edit.contains("demand specialization dependency IR"),
+        "{arity_edit}"
+    );
+    assert!(!arity_edit.contains(reused_probe), "{arity_edit}");
+    assert!(!arity_edit.contains(reused_linked), "{arity_edit}");
+
+    // Make a previously dead instance reachable without changing its
+    // library. A partial payload must fall back to discovery and lowering.
+    let text = std::fs::read_to_string(&caller).unwrap();
+    std::fs::write(
+        &caller,
+        text.replace("bridge::extra()", "bridge::extra() + bridge::later()"),
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("4294967310 + x", "4294967311 + x")).unwrap();
+    let (expanded, actual) = build(b"edited 4294967318 6 133\n");
+    assert!(
+        expanded.contains("read compatible dependency specializations"),
+        "{expanded}"
+    );
+    assert!(expanded.contains("specialization probe link"), "{expanded}");
+    assert!(
+        expanded.contains("demand specialization dependency IR"),
+        "{expanded}"
+    );
+    assert!(!expanded.contains(direct), "{expanded}");
+    run(
+        Command::new("cargo")
+            .args(["build", "--offline", "--locked"])
+            .current_dir(root),
+        root,
+        "build the edited program with rustc",
+    );
+    let expected = run(
+        Command::new(root.join("target/debug/app")).current_dir(root),
+        root,
+        "run the rustc executable",
+    );
+    assert_eq!(actual, expected.stdout);
+}

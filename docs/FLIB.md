@@ -163,6 +163,16 @@ An executable links its dependencies' code, so its own hash and freshness use
 their crate hashes. Optimized dependents copy small bodies of any function and
 inspect others, so an optimized library publishes its crate hash.
 
+The v3 source and interface hashes each bind a local SHA-256 digest to
+the length-prefixed request configuration and the dependency identities
+in slot order. Package source aliases and macro origins use archive
+order. Standalone source hashes sort resolved dependencies by hash so
+that the order of extern arguments does not matter. An incremental
+build can recompute both identities after proving that a dependency
+edit leaves the local records unchanged. The archive format still stores
+only the final hashes. The compiler identity invalidates archives from
+earlier compilers.
+
 ## Remapping and loading
 
 Artifact item references are `(crate slot, item kind, local index)`. Slot zero
@@ -198,6 +208,11 @@ leave a partial crate visible. Keep privileged embedded-library identity under
 compiler control; an input artifact cannot grant itself `is_core` privileges.
 
 ## Symbols and linkage
+
+A package library may record an edit-stable native namespace after the
+structural instance requirements in its linkage section. Readers use the
+published interface hash as the native namespace when the record is absent.
+The interface hash still identifies the semantic dependency in either case.
 
 The existing legacy-style mangler is a starting spelling only. Its instance
 hash currently includes arena indices for some types. Replace those inputs with
@@ -283,6 +298,11 @@ compilation needs to know about every function: the functions it names, whether
 it constructs a coroutine, and which type parameters it can drop. A compilation
 finds what it reaches from those rows and borrows the suite's bodies. Closures,
 constants, values, signatures and the item tree are decoded when the suite loads.
+The item tree and signature rows have separate records.
+`FLUX_EXPERIMENT_PARALLEL_BUILTIN_PREFIX=1` decodes those records concurrently
+before building the signature indexes. For a metadata-only suite outside the
+daemon, `FLUX_EXPERIMENT_SHARED_BUILTIN_MIR=1` keeps the verified archive buffer
+as the backing storage for deferred MIR bodies.
 
 An atomically written `flux-builtins.flib.stamp` caches the suite file's own stat
 fields after staging, and the stat fields and hash of the executable that last
@@ -384,6 +404,19 @@ dependency objects. Function roots feed type checking and MIR construction;
 concrete instance roots retain generic arguments for codegen. This matters even for an unused emitted library function: its object
 may still contain references to embedded runtime functions. Lookup through the
 provider decides whether a visited body is already checked.
+
+For indexed MIR, the writer groups closure records in batches of 128 once
+there is a full batch. Smaller tables use the serial encoding. Managed checks
+and debug builds with deferred native closures read the index, recorded
+callees and coroutine owners. They decode and validate a group when a consumer
+requests one of its bodies. Groups with promoted vtables are decoded with
+the other runtime roots. Standalone imports and ordinary native builds
+validate closure bodies when they load the archive.
+
+The in-memory function table holds a shared pointer for each present body.
+Deferred functions leave empty pointer slots. Forking an import graph shares
+eager bodies until a consumer mutates one. The archive still stores bodies
+by value.
 
 Linkage ABI 2 records concrete instance requirements from the producing object's
 actual monomorphization traversal, before imported definitions are excluded from

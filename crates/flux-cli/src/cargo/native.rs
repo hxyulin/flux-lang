@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,7 @@ pub(crate) mod build;
 mod config;
 mod execute;
 mod fetch;
+pub(crate) mod plan_inputs;
 mod resolve;
 mod targets;
 pub(crate) use fetch::FetchOptions;
@@ -85,7 +87,7 @@ struct Features {
     optional: BTreeSet<String>,
     forwarded: BTreeMap<String, BTreeSet<String>>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Plan {
     version: u32,
     kind: &'static str,
@@ -99,8 +101,10 @@ struct Plan {
     root_units: Vec<usize>,
     #[serde(skip)]
     configuration: config::Configuration,
+    #[serde(skip)]
+    profiles: Option<toml::Value>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct PlannedPackage {
     name: String,
     version: String,
@@ -111,7 +115,7 @@ struct PlannedPackage {
     #[serde(skip)]
     fields: toml::Table,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Unit {
     package: usize,
     domain: Domain,
@@ -151,7 +155,7 @@ struct Planner {
 
 fn make_plan(options: &Options) -> Result<Plan> {
     let manifest = canonical(&options.manifest_path)?;
-    let (workspace, workspace_table) = workspace(&manifest)?;
+    let (workspace, mut workspace_table) = workspace(&manifest)?;
     validate_overrides(&workspace, &workspace_table)?;
     let lockfile = workspace.join("Cargo.lock");
     let lock: Lock = toml::from_str(&read(&lockfile)?)
@@ -397,6 +401,7 @@ fn make_plan(options: &Options) -> Result<Plan> {
         root_unit,
         root_units,
         configuration,
+        profiles: workspace_table.remove("profile"),
     };
     Ok(plan)
 }
@@ -984,7 +989,7 @@ fn load(path: &Path) -> Result<Package> {
     }
     let dir = manifest.parent().ok_or("manifest has no parent")?;
     let library = if table.contains_key("lib")
-        || (boolean(&fields, "autolib", true)? && dir.join("src/lib.rs").is_file())
+        || (boolean(&fields, "autolib", true)? && plan_inputs::is_file(&dir.join("src/lib.rs")))
     {
         let lib = table
             .get("lib")
@@ -1004,7 +1009,7 @@ fn load(path: &Path) -> Result<Package> {
         Some(toml::Value::Boolean(false)) => None,
         Some(toml::Value::String(path)) => Some(canonical(&dir.join(path))?),
         None | Some(toml::Value::Boolean(true)) => {
-            dir.join("build.rs").is_file().then(|| dir.join("build.rs"))
+            plan_inputs::is_file(&dir.join("build.rs")).then(|| dir.join("build.rs"))
         }
         _ => return Err("expected a build script path or boolean".into()),
     };
@@ -1120,7 +1125,7 @@ fn workspace_from_table(manifest: &Path, table: &Table) -> Result<(PathBuf, Opti
             if table.contains_key("workspace") {
                 return Ok((ancestor.into(), None));
             }
-        } else if path.is_file() {
+        } else if plan_inputs::is_file(&path) {
             let table = read_table(&path)?;
             if table.contains_key("workspace") && !excluded(ancestor, &table, manifest)? {
                 return Ok((ancestor.into(), Some(table)));
@@ -1163,7 +1168,7 @@ fn members(root: &Path, table: &Table, manifest: &Path) -> Result<Vec<PathBuf>> 
         index += 1;
         for path in path_dependencies(root, table, &member)? {
             // A platform-specific dependency can be absent here.
-            let Ok(path) = path.canonicalize() else {
+            let Ok(path) = canonical(&path) else {
                 continue;
             };
             if path.starts_with(root)
@@ -1243,7 +1248,7 @@ fn validate_configuration(root: &Path, table: &Table, reject_target: bool) -> Re
         return Err("native source operations do not support patch or replace tables yet".into());
     }
     for config in configuration_paths(root) {
-        if !config.is_file() {
+        if !plan_inputs::is_file(&config) {
             continue;
         }
         let table = read_table(&config)?;
@@ -1390,7 +1395,7 @@ struct GitManifest {
 
 fn read_checkout_manifests(root: &Path, found: &mut Vec<GitManifest>) -> Result<()> {
     let manifest = root.join("Cargo.toml");
-    if manifest.is_file() {
+    if plan_inputs::is_file(&manifest) {
         let mut table = read_table(&manifest)?;
         if let Some(toml::Value::Table(package)) = table.remove("package")
             && package.get("name").and_then(toml::Value::as_str).is_some()
@@ -1412,9 +1417,10 @@ fn read_checkout_manifests(root: &Path, found: &mut Vec<GitManifest>) -> Result<
     Ok(())
 }
 fn directories(path: &Path) -> Result<Vec<PathBuf>> {
-    if !path.exists() {
+    if !plan_inputs::exists(path) {
         return Ok(Vec::new());
     }
+    plan_inputs::file_contents(path);
     let mut paths = Vec::new();
     for entry in
         std::fs::read_dir(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
@@ -1428,10 +1434,10 @@ fn directories(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 fn canonical(path: &Path) -> Result<PathBuf> {
-    path.canonicalize()
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))
+    plan_inputs::canonical(path).map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 fn read(path: &Path) -> Result<String> {
+    plan_inputs::file_contents(path);
     std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 fn read_table(path: &Path) -> Result<Table> {
@@ -1482,11 +1488,81 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
     let start = build
         .is_some_and(|b| b.timings)
         .then(std::time::Instant::now);
-    let plan = make_plan(options)?;
-    if let Some(start) = start {
-        eprintln!("{:<38}  {:>10.2?}", "planning", start.elapsed());
+    std::thread::scope(|scope| {
+        let mut sdk = None;
+        let mut hosts = None;
+        let plan = if crate::daemon::serving()
+            && std::env::var_os("FLUX_EXPERIMENT_WARM_PLAN").is_some()
+        {
+            warm_plan(options, start.is_some(), |previous| {
+                hosts = execute::prefetch_hosts(scope, previous, options, build);
+                if hosts.is_none() {
+                    sdk = execute::prefetch_host_sdk(scope, previous, options);
+                }
+                hosts.is_some()
+            })?
+        } else {
+            Arc::new(make_plan(options)?)
+        };
+        if let Some(start) = start {
+            eprintln!("{:<38}  {:>10.2?}", "planning", start.elapsed());
+        }
+        execute::run(scope, plan, options, build, start, sdk, hosts)
+    })
+}
+
+struct WarmPlan {
+    options: Options,
+    directory: PathBuf,
+    environment: BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    inputs: plan_inputs::Inputs,
+    plan: Arc<Plan>,
+}
+
+// Leave at least five of the eight jobs required for host prefetch to
+// check macro and script inputs and resolve the SDK in parallel.
+const PLAN_JOBS_WITH_HOSTS: usize = 3;
+
+fn warm_plan(
+    options: &Options,
+    timings: bool,
+    prefetch: impl FnOnce(&Arc<Plan>) -> bool,
+) -> Result<Arc<Plan>> {
+    static LAST: std::sync::Mutex<Option<WarmPlan>> = std::sync::Mutex::new(None);
+    let directory = std::env::current_dir().map_err(|e| e.to_string())?;
+    let environment: BTreeMap<_, _> = std::env::vars_os().collect();
+    let mut key = options.clone();
+    key.check_mode = false;
+    key.plan = None;
+    key.jobs = None;
+    let mut last = LAST.lock().expect("plan cache poisoned");
+    if let Some(snapshot) = last.as_mut()
+        && snapshot.options == key
+        && snapshot.directory == directory
+        && snapshot.environment == environment
+    {
+        let jobs = if prefetch(&snapshot.plan) {
+            Some(PLAN_JOBS_WITH_HOSTS)
+        } else {
+            options.jobs.map(|jobs| jobs as usize)
+        };
+        if snapshot.inputs.current(jobs) {
+            if timings {
+                eprintln!("reused native package plan");
+            }
+            return Ok(snapshot.plan.clone());
+        }
     }
-    execute::run(plan, options, build, start)
+    let (plan, inputs) = plan_inputs::trace(|| make_plan(options));
+    let plan = Arc::new(plan?);
+    *last = Some(WarmPlan {
+        options: key,
+        directory,
+        environment,
+        inputs,
+        plan: plan.clone(),
+    });
+    Ok(plan)
 }
 
 fn cached_source(home: &Path, package: &Locked) -> Result<Option<PathBuf>> {
@@ -1529,9 +1605,9 @@ fn find_cached_source(
                 continue;
             }
             let root = registry.join(format!("{}-{}", package.name, package.version));
-            if root.join("Cargo.toml").is_file() {
+            if plan_inputs::is_file(&root.join("Cargo.toml")) {
                 let checksum_file = root.join(".cargo-checksum.json");
-                if checksum_file.is_file() {
+                if plan_inputs::is_file(&checksum_file) {
                     let checksum: serde_json::Value = serde_json::from_str(&read(&checksum_file)?)
                         .map_err(|e| format!("invalid cached checksum: {e}"))?;
                     if checksum["package"].as_str() != package.checksum.as_deref() {
@@ -1597,15 +1673,18 @@ fn git_revisions(home: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
             }
             let head = match read_git_head(&checkout.join(".git")) {
                 Some(head) => head,
-                None => super::output(
-                    Command::new("git")
-                        .arg("-C")
-                        .arg(&checkout)
-                        .args(["rev-parse", "HEAD"]),
-                    "cached git revision",
-                )?
-                .trim()
-                .to_owned(),
+                None => {
+                    plan_inputs::untracked_read();
+                    super::output(
+                        Command::new("git")
+                            .arg("-C")
+                            .arg(&checkout)
+                            .args(["rev-parse", "HEAD"]),
+                        "cached git revision",
+                    )?
+                    .trim()
+                    .to_owned()
+                }
             };
             revisions.entry(head).or_default().push(checkout);
         }
@@ -1619,7 +1698,7 @@ fn git_revisions(home: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
 fn read_git_head(git: &Path) -> Option<String> {
     let is_hash =
         |text: &str| matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit());
-    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = read(&git.join("HEAD")).ok()?;
     let head = head.trim();
     if is_hash(head) {
         return Some(head.to_owned());
@@ -1628,11 +1707,11 @@ fn read_git_head(git: &Path) -> Option<String> {
     if !name.starts_with("refs/") || name.split('/').any(|part| part.is_empty() || part == "..") {
         return None;
     }
-    if let Ok(target) = std::fs::read_to_string(git.join(name)) {
+    if let Ok(target) = read(&git.join(name)) {
         let target = target.trim();
         return is_hash(target).then(|| target.to_owned());
     }
-    let packed = std::fs::read_to_string(git.join("packed-refs")).ok()?;
+    let packed = read(&git.join("packed-refs")).ok()?;
     packed.lines().find_map(|line| {
         let (hash, reference) = line.split_once(' ')?;
         (reference == name && is_hash(hash)).then(|| hash.to_owned())

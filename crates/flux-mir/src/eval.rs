@@ -26,8 +26,8 @@ use flux_syntax::TextRange;
 use flux_ty::{ConstInstance, GenericArgs, IntTy, Signatures, Ty, TyKind, subst_list};
 
 use crate::{
-    AggregateKind, AssertMessage, BinOp, Body, Constant, Operand, Place, ProjectionElem, Rvalue,
-    StatementKind, TerminatorKind, UnOp,
+    AggregateKind, AssertMessage, BinOp, Body, Constant, FunctionBodies, Operand, Place,
+    ProjectionElem, Rvalue, StatementKind, TerminatorKind, UnOp,
 };
 
 pub(crate) mod bytes;
@@ -471,7 +471,7 @@ const MAX_FILL: u64 = 1 << 32;
 pub struct Evaluator<'a> {
     pub items: &'a ItemTree,
     pub sigs: &'a Signatures,
-    pub functions: &'a ArenaMap<flux_hir::Function, Body>,
+    pub functions: &'a FunctionBodies,
     pub consts: &'a ArenaMap<flux_hir::Const, Body>,
     /// Each constant's name, for messages.
     pub names: &'a dyn Fn(ConstId) -> String,
@@ -523,7 +523,7 @@ impl<'a> Evaluator<'a> {
     pub fn new(
         items: &'a ItemTree,
         sigs: &'a Signatures,
-        functions: &'a ArenaMap<flux_hir::Function, Body>,
+        functions: &'a FunctionBodies,
         consts: &'a ArenaMap<flux_hir::Const, Body>,
         names: &'a dyn Fn(ConstId) -> String,
     ) -> Evaluator<'a> {
@@ -6408,7 +6408,7 @@ mod tests {
         let place = root.index(crate::Local::from_raw(1)).field(0);
         let items = ItemTree::default();
         let sigs = Signatures::default();
-        let functions = ArenaMap::default();
+        let functions = FunctionBodies::default();
         let consts = ArenaMap::default();
         let mut evaluator = Evaluator::new(&items, &sigs, &functions, &consts, &|_| String::new());
         write(

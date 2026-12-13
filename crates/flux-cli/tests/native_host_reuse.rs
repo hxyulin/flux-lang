@@ -244,6 +244,100 @@ fn main(){
 }
 
 #[test]
+fn cold_macro_hosts_wait_for_scripts_and_track_object_settings() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['app','left','right']\ndefault-members=['app']\nresolver='3'\n",
+    );
+    f.write(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nleft={path='../left'}\nright={path='../right'}\n",
+    );
+    f.write(
+        "app/src/main.rs",
+        "fn main() { let _: [u8; 42] = [0; left::value!() + right::value!()]; println!(\"{}\", left::value!() + right::value!()); }",
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['left','right']\n[[package]]\nname='left'\nversion='0.1.0'\n[[package]]\nname='right'\nversion='0.1.0'\n");
+    let script = |name: &str, value: u32| {
+        f.write(
+            &format!("{name}/build.rs"),
+            &format!("fn main() {{ println!(\"cargo:rustc-env=MACRO_VALUE={value}\"); }}"),
+        );
+    };
+    for (name, value) in [("left", 12), ("right", 30)] {
+        f.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n"),
+        );
+        script(name, value);
+        f.write(
+            &format!("{name}/src/lib.rs"),
+            r#"extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    env!("MACRO_VALUE").parse().unwrap()
+}"#,
+        );
+    }
+    let invoke = |action: &str, debug: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command
+            .args([action, "--offline", "--timings", "-j4", "--manifest-path"])
+            .arg(f.path().join("Cargo.toml"))
+            .env("FLUX_DAEMON", "0")
+            .env("FLUX_EXPERIMENT_PARALLEL_COLD_HOSTS", "1")
+            .env("FLUX_EXPERIMENT_COMPACT_DEBUG", "1")
+            .env_remove("FLUX_EXPERIMENT_DEBUG_MACRO_HOSTS");
+        if debug {
+            command.env("FLUX_EXPERIMENT_DEBUG_MACRO_HOSTS", "1");
+        }
+        support::process::run(
+            &mut command,
+            f.path(),
+            "cold-hosts",
+            Duration::from_secs(120),
+        )
+        .completed()
+    };
+    let first = invoke("check", true);
+    support::oracle::success(&first, "check generated macro inputs");
+    let log = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        log.contains("scheduling cold native hosts in parallel"),
+        "{log}"
+    );
+    for debug in [true, false] {
+        let build = invoke("build", debug);
+        support::oracle::success(&build, "build with generated macro inputs");
+        let log = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            !log.contains("scheduling cold native hosts in parallel"),
+            "{log}"
+        );
+        for name in ["left", "right"] {
+            assert_eq!(
+                log.contains(&format!("fresh flux host {name}")),
+                debug,
+                "{log}"
+            );
+        }
+        let output = Command::new(f.path().join("target/flux/debug/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, "macro consumer");
+        assert_eq!(output.stdout, b"42\n");
+    }
+    script("right", 31);
+    let invalid = invoke("check", false);
+    let log = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        !invalid.status.success() && log.contains("mismatched types"),
+        "{log}"
+    );
+}
+
+#[test]
 fn macro_host_reuse_tracks_generated_root_inputs() {
     let f = Fixture::new();
     f.write(

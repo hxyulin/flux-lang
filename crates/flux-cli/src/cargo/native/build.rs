@@ -1,5 +1,6 @@
 //! Dependency-ordered Fluxlib builds sharing immutable compiler-owned libraries.
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -8,12 +9,20 @@ use flux_intern::Symbol;
 use serde::{Deserialize, Serialize};
 
 use crate::build::SourceInput;
-use crate::flib::semantic::FreshArtifacts;
+use crate::flib::semantic::{CheckedArtifacts, FreshArtifacts};
 use crate::flib_build::specialization_object::Specializations;
-use crate::flib_build::{ArtifactOutput, ExternalLibraries, PipelinedLibrary, PublishMetadata};
+use crate::flib_build::{
+    ArtifactOutput, ExecutableReuse, ExternalLibraries, PipelineMetadata, PipelinedLibrary,
+    PrefetchedRelink, PublishMetadata,
+};
 use crate::{BuildOptions, CrateType};
 
-#[derive(Deserialize, Serialize)]
+mod addition;
+pub(super) mod check_graph;
+pub(super) mod preflight;
+mod unused;
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct Macro {
     name: String,
     kind: String,
@@ -39,7 +48,7 @@ impl<T> Drop for JobCompletion<T> {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct Request {
     file: PathBuf,
     name: String,
@@ -74,6 +83,22 @@ struct Request {
 }
 
 impl Request {
+    fn replay_warnings(&self) {
+        if !self.hide_warnings {
+            crate::flib_build::replay_warnings(&self.output);
+        }
+    }
+
+    fn append_fresh_status(&self, status: &mut String) {
+        writeln!(status, "Fresh {}", self.name).expect("writing to a string");
+        if !self.hide_warnings
+            && let Some(warnings) = crate::flib_build::warnings_for_replay(&self.output)
+        {
+            eprint!("{status}{warnings}");
+            status.clear();
+        }
+    }
+
     fn library_output(
         &self,
         directory: &Path,
@@ -237,8 +262,15 @@ pub(crate) fn worker(path: &Path) -> Result<bool, String> {
         &Default::default(),
         None,
         request.backend_jobs,
-        None,
+        ExecutableCaches::default(),
     )
+}
+
+#[derive(Default)]
+struct ExecutableCaches<'a> {
+    specializations: Option<Specializations>,
+    relink: Option<PrefetchedRelink>,
+    checked_artifact: Option<crate::flib_build::CheckedArtifact<'a>>,
 }
 
 fn compile_request(
@@ -246,7 +278,7 @@ fn compile_request(
     artifacts: &FreshArtifacts,
     dependency_files: Option<&[&Path]>,
     workers: usize,
-    specializations: Option<Specializations>,
+    caches: ExecutableCaches<'_>,
 ) -> Result<bool, String> {
     compile_request_pipelined(
         request,
@@ -255,7 +287,7 @@ fn compile_request(
         &request.externs,
         None,
         workers,
-        specializations,
+        caches,
     )
 }
 
@@ -266,7 +298,7 @@ fn compile_request_pipelined(
     externs: &[(String, PathBuf)],
     pipeline: Option<PipelinedLibrary<'_>>,
     workers: usize,
-    specializations: Option<Specializations>,
+    caches: ExecutableCaches<'_>,
 ) -> Result<bool, String> {
     let kind = if request.library {
         CrateType::Lib
@@ -293,44 +325,52 @@ fn compile_request_pipelined(
         dependency_files,
         cache: Some(artifacts),
     };
-    let fresh = if request.library || request.metadata_only {
-        crate::flib_build::is_fresh_with_capability(
-            &source,
-            &request.output,
-            options,
-            libraries,
-            kind,
-            request.metadata_only,
-            artifacts,
-        )?
-    } else {
-        crate::flib_build::is_binary_fresh(
-            &source,
-            &request.output,
-            options,
-            libraries,
-            &native,
-            artifacts,
-        )?
-    };
-    if fresh {
-        eprintln!("Fresh {}", request.name);
-        crate::flib_build::replay_warnings(&request.output);
-        return Ok(true);
-    }
-    if !request.library
+    let stale = request.library
         && !request.metadata_only
-        && crate::flib_build::relink_executable(
-            &source,
-            &request.output,
-            options,
-            libraries,
-            &native,
-            artifacts,
-        )?
-    {
-        eprintln!("Relinked {}", request.name);
-        crate::flib_build::replay_warnings(&request.output);
+        && pipeline.is_some()
+        && !options.optimized()
+        && (pipeline
+            .as_ref()
+            .is_some_and(|stage| stage.projected_root.is_some())
+            || crate::flib_build::built_library_source_changed(&source, &request.output));
+    let reused = if stale {
+        if options.timings {
+            eprintln!("source changed since the last build of {}", request.name);
+        }
+        None
+    } else if request.library || request.metadata_only {
+        crate::backend_workers::with_limit(workers, || {
+            crate::flib_build::is_fresh_with_capability(
+                &source,
+                &request.output,
+                options,
+                libraries,
+                kind,
+                request.metadata_only,
+                artifacts,
+            )
+        })?
+        .then_some(ExecutableReuse::Fresh)
+    } else {
+        crate::backend_workers::with_limit(workers, || {
+            crate::flib_build::reuse_executable(
+                &source,
+                &request.output,
+                options,
+                libraries,
+                &native,
+                artifacts,
+                caches.relink,
+            )
+        })?
+    };
+    if let Some(reused) = reused {
+        let status = match reused {
+            ExecutableReuse::Fresh => "Fresh",
+            ExecutableReuse::Relinked => "Relinked",
+        };
+        eprintln!("{status} {}", request.name);
+        request.replay_warnings();
         return Ok(true);
     }
     if request.check {
@@ -344,8 +384,11 @@ fn compile_request_pipelined(
             ArtifactOutput {
                 path: &request.output,
                 pipeline,
-                specializations,
+                specializations: caches.specializations,
                 check: request.check,
+                stale_source: stale,
+                unpublished_snapshot: None,
+                checked_artifact: caches.checked_artifact,
             },
             options,
             kind,
@@ -385,9 +428,12 @@ impl EarlyLibrary {
                     .expect("early output has a staging directory"),
                 output: stage,
                 publish: None,
+                sync_cache: false,
+                transient: false,
+                projected_root: None,
             }),
             1,
-            None,
+            ExecutableCaches::default(),
         )
     }
 }
@@ -410,6 +456,7 @@ pub(crate) fn run(
         library,
         native,
         &BTreeMap::new(),
+        None,
     )
 }
 
@@ -423,9 +470,10 @@ pub(super) fn run_with_early_libraries(
     library: bool,
     native: &flux_codegen::NativeLink,
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
+    graph: Option<preflight::Probe<'_>>,
 ) -> Result<ExitCode, String> {
     let parent = output.parent().ok_or("build output has no parent")?;
-    let artifacts = FreshArtifacts::for_outputs(parent);
+    let artifacts = FreshArtifacts::for_package_outputs(parent, output);
     run_in_directory(
         sources,
         root,
@@ -436,13 +484,18 @@ pub(super) fn run_with_early_libraries(
             shared_outputs: false,
             optimize_root: false,
             early_libraries,
-            check: false,
+            mode: Mode::Build(graph),
         },
         options,
         jobs,
         library,
         native,
     )
+}
+
+pub(super) fn checked_output(output: &Path, strategy: &str) -> Option<PathBuf> {
+    let name = output.file_name()?.to_str()?;
+    Some(output.with_file_name(format!("check-{strategy}-{name}")))
 }
 
 /// Type- and borrow-checks the root and its dependencies without generating
@@ -454,11 +507,11 @@ pub(super) fn check(
     output: &Path,
     options: BuildOptions,
     jobs: usize,
-    library: bool,
+    target: CheckTarget<'_>,
     native: &flux_codegen::NativeLink,
 ) -> Result<ExitCode, String> {
     let parent = output.parent().ok_or("check output has no parent")?;
-    let artifacts = FreshArtifacts::for_outputs(parent);
+    let artifacts = FreshArtifacts::for_package_outputs(parent, output);
     run_in_directory(
         sources,
         root,
@@ -469,11 +522,11 @@ pub(super) fn check(
             shared_outputs: false,
             optimize_root: false,
             early_libraries: &BTreeMap::new(),
-            check: true,
+            mode: Mode::Check(target.graph),
         },
         options,
         jobs,
-        library,
+        target.library,
         native,
     )
 }
@@ -499,7 +552,7 @@ pub(super) fn run_script(
             shared_outputs: true,
             optimize_root: options.optimize_build_script,
             early_libraries: &BTreeMap::new(),
-            check: false,
+            mode: Mode::Build(None),
         },
         BuildOptions {
             optimize_build_script: false,
@@ -511,14 +564,24 @@ pub(super) fn run_script(
     )
 }
 
-struct Destination<'a> {
+pub(super) struct CheckTarget<'scope> {
+    pub(super) library: bool,
+    pub(super) graph: Option<check_graph::Probe<'scope>>,
+}
+
+pub(super) enum Mode<'scope> {
+    Build(Option<preflight::Probe<'scope>>),
+    Check(Option<check_graph::Probe<'scope>>),
+}
+
+struct Destination<'a, 'scope> {
     output: &'a Path,
     dependencies: &'a Path,
     artifacts: &'a FreshArtifacts,
     shared_outputs: bool,
     optimize_root: bool,
     early_libraries: &'a BTreeMap<PathBuf, PathBuf>,
-    check: bool,
+    mode: Mode<'scope>,
 }
 
 fn run_in_directory(
@@ -531,13 +594,23 @@ fn run_in_directory(
         shared_outputs,
         optimize_root,
         early_libraries,
-        check,
-    }: Destination<'_>,
+        mode,
+    }: Destination<'_, '_>,
     options: BuildOptions,
     jobs: usize,
     library: bool,
     native: &flux_codegen::NativeLink,
 ) -> Result<ExitCode, String> {
+    let (check, check_probe, build_probe) = match mode {
+        Mode::Check(probe) => (true, probe, None),
+        Mode::Build(probe) => (false, None, probe),
+    };
+    let sync_cache = !library
+        && !check
+        && !shared_outputs
+        && !options.optimized()
+        && crate::flib::use_standard_build_cache_sync()
+        && output.is_file();
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     let needed = needed_units(sources, root)?;
     let mut requests: BTreeMap<usize, Request> = BTreeMap::new();
@@ -567,6 +640,80 @@ fn run_in_directory(
         request.library = index != root || library;
         requests.insert(index, request);
     }
+    if check
+        && !requests[&root].output.is_file()
+        && crate::daemon::serving()
+        && std::env::var_os("FLUX_EXPERIMENT_COLD_CHECK_RETENTION").is_some()
+    {
+        // Retain intermediate imports only where another check can use them.
+        // Each cache hit still requires the exact ordered artifact checksums.
+        let mut groups = BTreeMap::<Vec<usize>, Vec<PathBuf>>::new();
+        for (&index, request) in requests.iter().filter(|&(&index, _)| index != root) {
+            let dependencies = sources[index]
+                .dependencies
+                .iter()
+                .map(|(_, id)| *id)
+                .collect();
+            groups
+                .entry(dependencies)
+                .or_default()
+                .push(request.output.clone());
+        }
+        artifacts.limit_cold_check_retention(
+            requests[&root].output.clone(),
+            groups
+                .into_values()
+                .filter(|group| group.len() > 1)
+                .flatten()
+                .collect(),
+        );
+    }
+    let checked_requests: BTreeMap<_, Request> = if !check
+        && !shared_outputs
+        && !options.optimized()
+        && !options.fast_build
+        && crate::daemon::serving()
+        && std::env::var_os("FLUX_EXPERIMENT_PROMOTE_CHECKED_LIBRARIES").is_some()
+    {
+        let mut checked: BTreeMap<_, Request> = BTreeMap::new();
+        for (&index, request) in &requests {
+            let mut request = request.clone();
+            request.metadata_only = true;
+            request.check = true;
+            request.externs = sources[index]
+                .dependencies
+                .iter()
+                .map(|(alias, id)| (alias.clone(), checked[id].output.clone()))
+                .collect();
+            request.output = if request.library {
+                request.library_output(directory, None)?
+            } else if let Some(path) = checked_output(&request.output, &request.panic_strategy) {
+                path
+            } else {
+                continue;
+            };
+            checked.insert(index, request);
+        }
+        checked
+    } else {
+        BTreeMap::new()
+    };
+    let checked_fingerprints = crate::flib::semantic::CheckedFingerprints::default();
+    let checked_artifact = |index| {
+        let request = checked_requests.get(&index)?;
+        let files = needed_units(sources, index)
+            .ok()?
+            .into_iter()
+            .filter(|&id| id != index)
+            .map(|id| checked_requests[&id].output.as_path())
+            .collect();
+        Some(crate::flib_build::CheckedArtifact {
+            path: &request.output,
+            externs: &request.externs,
+            files,
+            fingerprints: &checked_fingerprints,
+        })
+    };
     // A library can publish a complete companion when its dependency closure
     // covers every input to the executable. Other graphs use the existing
     // executable-owned cache.
@@ -602,6 +749,308 @@ fn run_in_directory(
             .map(|dependency| requests[&dependency].output.as_path())
             .collect())
     };
+    if !check
+        && !library
+        && !shared_outputs
+        && !optimize_root
+        && std::env::var_os("FLUX_EXPERIMENT_ADDITION_RELINK").is_some()
+        && !options.optimized()
+        && let Some(result) = addition::build(
+            sources,
+            root,
+            output,
+            directory,
+            &requests,
+            options,
+            native,
+            jobs,
+            &dependency_files,
+        )?
+    {
+        return Ok(result);
+    }
+    if check
+        && let Some(retained) = crate::flib_build::delta_output()
+        && let Some((&edited, request)) = requests
+            .iter()
+            .find(|(_, request)| request.output == retained)
+    {
+        let started = options.timings.then(std::time::Instant::now);
+        let validation =
+            FreshArtifacts::for_check_validation(output.parent().expect("an output directory"));
+        let kind = |index| {
+            if requests[&index].library {
+                CrateType::Lib
+            } else {
+                CrateType::Bin
+            }
+        };
+        let remaining: Vec<_> = requests
+            .keys()
+            .copied()
+            .filter(|&index| index != edited)
+            .collect();
+        // A dirty graph falls back to the dependency scheduler. On a fresh
+        // graph these jobs only read, so they need no dependency ordering.
+        let workers = jobs.min(remaining.len() / 8).max(1);
+        let graph = check_graph::enabled();
+        let probe = check_probe
+            .filter(|probe| graph.is_some_and(|payload| probe.matches(payload, edited, &requests)));
+        if probe.is_none()
+            && workers > 1
+            && let Some(payload) = graph
+            && !check_graph::retains(payload, edited, &requests)
+        {
+            let paths: BTreeSet<_> = requests
+                .values()
+                .map(|request| request.output.as_path())
+                .collect();
+            let paths: Vec<_> = paths.into_iter().collect();
+            crate::flib::time("check graph freshness records", || {
+                validation.prefetch_freshness(&paths, workers);
+            });
+        }
+        let record_graph = |payload| {
+            if let Some(checked) = validation.checked_artifacts(
+                requests.values().map(|request| request.output.as_path()),
+                remaining
+                    .iter()
+                    .map(|index| requests[index].output.as_path()),
+            ) {
+                check_graph::record(payload, edited, &requests, checked, workers);
+            }
+        };
+        let files = dependency_files(edited)?;
+        let fresh = |index| {
+            let request = &requests[&index];
+            dependency_files(index).is_ok_and(|files| {
+                crate::flib_build::is_fresh_with_capability(
+                    &sources[index],
+                    &request.output,
+                    options,
+                    ExternalLibraries {
+                        externs: &request.externs,
+                        dependency_files: Some(&files),
+                        cache: Some(&validation),
+                    },
+                    kind(index),
+                    true,
+                    &validation,
+                )
+                .unwrap_or(false)
+            })
+        };
+        let check_edit = |pending_proof: Option<&CheckedArtifacts>| {
+            let body = crate::flib_build::check_body_delta(
+                &sources[edited],
+                &request.output,
+                options,
+                ExternalLibraries {
+                    externs: &request.externs,
+                    dependency_files: Some(&files),
+                    cache: Some(&validation),
+                },
+                kind(edited),
+                &validation,
+                pending_proof,
+            );
+            let valid = match body {
+                Some(
+                    crate::flib_build::CheckEdit::Body(_)
+                    | crate::flib_build::CheckEdit::FreshSuffix,
+                ) => true,
+                Some(crate::flib_build::CheckEdit::Addition(..)) => false,
+                None => fresh(edited),
+            };
+            (body, valid)
+        };
+        let reuse_graph =
+            |payload, workers| check_graph::reuse(payload, edited, &requests, workers);
+        let mut checked_graph = None;
+        let (body, edited_valid, reused_graph) = if let Some(probe) = probe {
+            let proposed = check_edit(Some(probe.artifacts()));
+            checked_graph = probe.checked();
+            let current = checked_graph.is_some();
+            // If the graph changed, the edit must independently verify the
+            // dependency revisions before it can use the per-crate fallback.
+            let (body, valid) = if current { proposed } else { check_edit(None) };
+            if options.timings && valid && current {
+                eprintln!("used prefetched check graph proof");
+            }
+            (body, valid, valid && current)
+        } else if let Some(payload) = graph
+            && workers > 1
+            && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_CHECK_INPUTS").is_some()
+        {
+            // The retained proof covers the other crates. It can read their
+            // inputs while this thread checks the edited crate.
+            std::thread::scope(|scope| {
+                let graph = scope.spawn(|| reuse_graph(payload, workers - 1));
+                let (body, valid) = check_edit(None);
+                let graph = graph
+                    .join()
+                    .expect("check graph validation worker panicked");
+                (body, valid, valid && graph)
+            })
+        } else {
+            let (body, valid) = check_edit(None);
+            (
+                body,
+                valid,
+                valid && graph.is_some_and(|payload| reuse_graph(payload, workers)),
+            )
+        };
+        if edited_valid
+            && (reused_graph
+                || (std::thread::scope(|scope| {
+                    let mut chunks = remaining.chunks(remaining.len().div_ceil(workers).max(1));
+                    let first = chunks.next().unwrap_or_default();
+                    let workers: Vec<_> = chunks
+                        .map(|chunk| scope.spawn(move || chunk.iter().copied().all(fresh)))
+                        .collect();
+                    let mut valid = first.iter().copied().all(fresh);
+                    for worker in workers {
+                        valid &= worker.join().expect("check validation worker panicked");
+                    }
+                    valid
+                }) && validation.validation_is_current()))
+        {
+            if let Some(payload) = graph
+                && !reused_graph
+            {
+                record_graph(payload);
+            }
+            if let Some(started) = started {
+                if reused_graph {
+                    eprintln!("reused check graph validation");
+                }
+                let phase = if body.is_some() {
+                    "isolated check and graph validation"
+                } else {
+                    "fresh check graph validation"
+                };
+                eprintln!("{phase}: {:.2?}", started.elapsed());
+            }
+            let mut status = String::new();
+            for (&index, request) in &requests {
+                if index == edited
+                    && let Some(crate::flib_build::CheckEdit::Body(function)) = &body
+                {
+                    writeln!(status, "Checked {} ({function} body only)", request.name)
+                        .expect("writing to a string");
+                } else {
+                    request.append_fresh_status(&mut status);
+                }
+            }
+            eprint!("{status}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        let executable_addition = edited == root
+            && !library
+            && !options.optimized()
+            && std::env::var_os("FLUX_EXPERIMENT_ADDITION_RELINK").is_some();
+        if (request.library || executable_addition)
+            && let Some(crate::flib_build::CheckEdit::Addition(added, declaration)) = body
+            && let Some(payload) = graph
+            && let Some(graph) = {
+                if executable_addition
+                    && declaration.is_some()
+                    && !check_graph::retains(payload, edited, &requests)
+                    && remaining.iter().copied().all(fresh)
+                    && validation.validation_is_current()
+                {
+                    record_graph(payload);
+                }
+                check_graph::proves_unused(payload, edited, &requests, &added.name, workers)
+            }
+        {
+            let mut timings = crate::build::Timings::new(options.timings, "addition proof elapsed");
+            let mut added = *added;
+            let mut snapshot = declaration.as_deref().and_then(|declaration| {
+                crate::flib_build::check_addition_delta(
+                    &request.output,
+                    options,
+                    &added,
+                    declaration,
+                )
+            });
+            let isolated = snapshot.is_some();
+            if !isolated {
+                added.prefix = None;
+            }
+            if !isolated && request.library && graph.current(workers) {
+                eprintln!("Checking {}", request.name);
+                if !crate::backend_workers::with_limit(jobs, || {
+                    crate::flib_build::compile_native_pipelined(
+                        &sources[edited],
+                        ArtifactOutput {
+                            path: &request.output,
+                            pipeline: None,
+                            specializations: None,
+                            check: true,
+                            stale_source: true,
+                            unpublished_snapshot: Some(&mut snapshot),
+                            checked_artifact: None,
+                        },
+                        options,
+                        CrateType::Lib,
+                        true,
+                        ExternalLibraries {
+                            externs: &request.externs,
+                            dependency_files: Some(&files),
+                            cache: Some(artifacts),
+                        },
+                        &request.native.link(),
+                    )
+                })? {
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+            if let Some(snapshot) = snapshot
+                && timings.time("addition source freshness", || {
+                    if isolated {
+                        snapshot.observed_inputs_current()
+                    } else {
+                        snapshot.matches_edit(added.baseline.clone(), &added.path, added.digest)
+                    }
+                })
+                && timings.time("addition graph freshness", || {
+                    (isolated
+                        && checked_graph
+                            .as_ref()
+                            .is_some_and(|checked| std::sync::Arc::ptr_eq(checked, &graph)))
+                        || graph.current(workers)
+                })
+            {
+                eprintln!("Checked {} (added function {})", request.name, added.name);
+                if options.timings && isolated {
+                    eprintln!("checked added function in isolation");
+                }
+                if !library
+                    && std::env::var_os("FLUX_EXPERIMENT_ADDITION_RELINK").is_some()
+                    && let Some(executable_sources) = validation
+                        .read(&requests[&root].output)
+                        .ok()
+                        .and_then(|artifact| artifact.snapshot().cloned())
+                {
+                    if executable_addition {
+                        crate::flib_build::remember_executable_addition(&request.output, &added);
+                    }
+                    graph.record_addition(check_graph::AdditionProof {
+                        added,
+                        producer_sources: snapshot,
+                        executable_sources,
+                    });
+                }
+                let mut status = String::new();
+                for index in remaining {
+                    requests[&index].append_fresh_status(&mut status);
+                }
+                eprint!("{status}");
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+    }
     enum Phase {
         Metadata(PathBuf),
         Finished(bool),
@@ -613,9 +1062,6 @@ fn run_in_directory(
         && jobs > 1
         && !shared_outputs
         && needed.len() > 1;
-    let scratch = pipeline
-        .then(|| super::fetch::Temporary::with_prefix(directory, "pipeline"))
-        .transpose()?;
     let mut early = BTreeMap::<usize, PathBuf>::new();
     let mut staged = BTreeMap::new();
     for (&index, request) in &requests {
@@ -648,7 +1094,7 @@ fn run_in_directory(
         }
         let files = dependency_files(root).ok()?;
         let source = root_request.source().ok()?;
-        if crate::flib_build::is_binary_fresh(
+        if crate::flib_build::ensure_binary_fresh(
             &source,
             &root_request.output,
             options,
@@ -674,13 +1120,126 @@ fn run_in_directory(
             )
         })
     };
+    let mut done: BTreeSet<_> = staged.keys().copied().collect();
+    if cfg!(unix)
+        && crate::daemon::serving()
+        && jobs > 1
+        && !shared_outputs
+        && early_libraries.is_empty()
+        && std::env::var_os("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS").is_some()
+        && output.is_file()
+    {
+        let started = options.timings.then(std::time::Instant::now);
+        done = preflight::libraries(
+            &requests,
+            sources,
+            output.parent().expect("a package output directory"),
+            options,
+            jobs,
+            &dependency_files,
+            build_probe,
+        );
+        if let Some(started) = started {
+            eprintln!(
+                "library freshness preflight: {} fresh in {:.2?}",
+                done.len(),
+                started.elapsed()
+            );
+        }
+        let mut status = String::new();
+        for index in &done {
+            requests[index].append_fresh_status(&mut status);
+        }
+        if !status.is_empty() {
+            eprint!("{status}");
+        }
+        // Preflight only marks a library fresh after all its dependencies.
+        // With just one library left, the binary is its only consumer.
+        if !library
+            && !optimize_root
+            && !options.optimized()
+            && done.len() + 2 == requests.len()
+            && crate::flib_build::unused_exports::enabled()
+            && let Some((&index, producer)) = requests
+                .iter()
+                .find(|(i, req)| req.library && !done.contains(i))
+            && !requests.values().any(|other| {
+                other.library
+                    && other
+                        .externs
+                        .iter()
+                        .any(|(_, path)| path == &producer.output)
+            })
+            && let Some(result) = unused::try_reuse(
+                (producer, &dependency_files(index)?),
+                (&requests[&root], &dependency_files(root)?),
+                directory,
+                options,
+                jobs,
+            )?
+        {
+            return Ok(result);
+        }
+        // With all libraries already published, only the executable can
+        // need work. Its normal path still validates or relinks the output.
+        if !check
+            && !library
+            && pipeline
+            && specialization_producer.is_none()
+            && done.len() + 1 == requests.len()
+        {
+            let dependencies = dependency_files(root)?;
+            if compile_request(
+                &requests[&root],
+                artifacts,
+                Some(&dependencies),
+                jobs,
+                ExecutableCaches {
+                    checked_artifact: checked_artifact(root),
+                    ..ExecutableCaches::default()
+                },
+            )? {
+                return Ok(ExitCode::SUCCESS);
+            }
+            eprintln!("compilation of {} failed", sources[root].name);
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    let share_prefix = if check {
+        output.is_file() && std::env::var_os("FLUX_EXPERIMENT_REUSE_CHECK_PREFIX").is_some()
+    } else {
+        !shared_outputs
+            && !optimize_root
+            && !crate::flib_build::whole_program_native(native)
+            && std::env::var_os("FLUX_EXPERIMENT_REUSE_NATIVE_PREFIX").is_some()
+            // On the first build after a check the binary can import the
+            // checked graph directly. Avoid pinning a second copy through
+            // the first link. If promotion misses, load the inputs normally.
+            && (output.is_file()
+                || checked_requests
+                    .get(&root)
+                    .is_none_or(|request| !request.output.is_file()))
+    };
+    if !library
+        && share_prefix
+        && crate::daemon::serving()
+        && let Some(((_, producer), direct)) = sources[root].dependencies.split_last()
+        && sources[*producer].dependencies == direct
+        && !done.contains(producer)
+    {
+        // A binary normally inherits the package library's dependencies,
+        // then adds that library as its final input.
+        artifacts.plan_import_prefix(&requests[producer].output, output);
+    }
+    let scratch = pipeline
+        .then(|| super::fetch::Temporary::with_prefix(directory, "pipeline"))
+        .transpose()?;
     let stage_path = |index| {
         scratch
             .as_ref()
             .map(|dir| dir.0.join(format!("object-{index}.flib")))
     };
     let (finished, completions) = std::sync::mpsc::channel();
-    let mut done: BTreeSet<_> = staged.keys().copied().collect();
     let mut started = done.clone();
     let mut running = 0;
     let mut reservations = BTreeMap::new();
@@ -688,6 +1247,55 @@ fn run_in_directory(
     let mut diagnosed = false;
     let _pool = crate::backend_workers::open_pool(jobs);
     std::thread::scope(|scope| -> Result<(), String> {
+        let one_ready_library = || {
+            requests
+                .keys()
+                .copied()
+                .filter(|&index| {
+                    index != root
+                        && !done.contains(&index)
+                        && sources[index]
+                            .dependencies
+                            .iter()
+                            .all(|(_, id)| done.contains(id))
+                })
+                .take(2)
+                .count()
+                == 1
+        };
+        let mut relink_reads = if cfg!(unix)
+            && pipeline
+            && !library
+            && !options.optimized()
+            && crate::daemon::serving()
+            && jobs >= 4
+            && requests.len() - done.len() <= jobs
+            && !(options.jit && crate::flib_build::has_sparse_relink(output))
+            && std::env::var_os("FLUX_EXPERIMENT_PREFETCH_RELINK").is_some()
+            && std::env::var_os("FLUX_EXPERIMENT_RELINK_OBJECT_RANGES").is_some()
+            && one_ready_library()
+        {
+            let published = done
+                .iter()
+                .map(|index| requests[index].output.as_path())
+                .collect();
+            struct ReaderSlot;
+            impl Drop for ReaderSlot {
+                fn drop(&mut self) {
+                    crate::backend_workers::unreserve(1);
+                }
+            }
+            crate::backend_workers::reserve(1);
+            let slot = ReaderSlot;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let _slot = slot;
+                    PrefetchedRelink::read(output, &published)
+                })
+                .ok()
+        } else {
+            None
+        };
         loop {
             if failure.is_none() && !diagnosed {
                 let ready = |index: usize, started: &BTreeSet<usize>| {
@@ -702,12 +1310,22 @@ fn run_in_directory(
                         }
                 };
                 for (&index, request) in &requests {
-                    if running == jobs {
+                    let reading = relink_reads
+                        .as_ref()
+                        .is_some_and(|worker| !worker.is_finished());
+                    if running >= jobs - usize::from(reading) {
                         break;
                     }
                     if !ready(index, &started) {
                         continue;
                     }
+                    let prefetched = if index == root
+                        && let Some(reader) = relink_reads.take()
+                    {
+                        reader.join().expect("relink prefetch worker panicked")
+                    } else {
+                        None
+                    };
                     started.insert(index);
                     // When this library is the only runnable job, its borrow checks
                     // and dependency loading can use slots that would otherwise idle.
@@ -728,7 +1346,7 @@ fn run_in_directory(
                         || producer
                         || (index == root && done.len() + 1 == requests.len())
                     {
-                        jobs - running
+                        jobs - running - usize::from(index != root && reading)
                     } else {
                         request.backend_jobs
                     };
@@ -742,6 +1360,7 @@ fn run_in_directory(
                             let output = &requests[&index].output;
                             std::fs::rename(&path, output)
                                 .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
+                            artifacts.publish_staged_archive(&path, output);
                         }
                     }
                     let early_inputs = if let Some(dir) = &scratch
@@ -797,6 +1416,7 @@ fn run_in_directory(
                                     })
                                 })
                                 .flatten();
+                            let checked_artifact = checked_artifact(index);
                             // Each job owns its source/dependency state and creates
                             // solver scopes on this thread. Only immutable builtins
                             // and the synchronized interners are shared across jobs.
@@ -806,16 +1426,25 @@ fn run_in_directory(
                                 {
                                     let paths: Vec<_> =
                                         paths.iter().map(PathBuf::as_path).collect();
-                                    let publish = |bytes: &[u8]| {
-                                        crate::flib::write_cache(&metadata, bytes)
-                                            .map_err(|e| e.to_string())?;
+                                    let publish = |ready: PipelineMetadata<'_>| {
+                                        let path = match ready {
+                                            PipelineMetadata::Encoded(bytes) => {
+                                                crate::flib::write_cache(&metadata, bytes)
+                                                    .map_err(|e| e.to_string())?;
+                                                metadata.clone()
+                                            }
+                                            PipelineMetadata::StagedArchive(path) => {
+                                                artifacts.stage_archive(path);
+                                                path.to_owned()
+                                            }
+                                        };
                                         if request.timings {
                                             eprintln!("Metadata ready {}", request.name);
                                         }
                                         crate::backend_workers::release_helpers();
                                         let _ = completion
                                             .sender
-                                            .send((index, Ok(Phase::Metadata(metadata.clone()))));
+                                            .send((index, Ok(Phase::Metadata(path))));
                                         Ok(())
                                     };
                                     let publish: &PublishMetadata<'_> = &publish;
@@ -828,9 +1457,15 @@ fn run_in_directory(
                                             directory,
                                             output: &output,
                                             publish: (index != root).then_some(publish),
+                                            sync_cache,
+                                            transient: false,
+                                            projected_root: None,
                                         }),
                                         workers,
-                                        None,
+                                        ExecutableCaches {
+                                            checked_artifact,
+                                            ..ExecutableCaches::default()
+                                        },
                                     )
                                 } else {
                                     dependency_files(index).and_then(|files| {
@@ -844,7 +1479,11 @@ fn run_in_directory(
                                             artifacts,
                                             Some(&files),
                                             workers,
-                                            specializations,
+                                            ExecutableCaches {
+                                                specializations,
+                                                relink: prefetched,
+                                                checked_artifact,
+                                            },
                                         )
                                     })
                                 };
@@ -858,8 +1497,8 @@ fn run_in_directory(
             }
             let (index, result) = completions.recv().map_err(|e| e.to_string())?;
             if let Ok(Phase::Metadata(path)) = result {
-                // A pipelined library has finished its front end and will
-                // emit a single native object. Its helpers have all joined.
+                // The producer has metadata consumers can read. All of
+                // its helpers have joined before the publication callback.
                 let workers = reservations
                     .get_mut(&index)
                     .expect("publishing job has a reservation");

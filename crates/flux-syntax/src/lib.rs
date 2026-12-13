@@ -261,6 +261,32 @@ mod tests {
     }
 
     #[test]
+    fn configured_parses_share_syntax_and_keep_independent_spans() {
+        let parse = parse_source_file("fn f() {}");
+        let root = parse.root();
+        assert_eq!(root.first_child().unwrap().parent(), Some(root));
+
+        let cfg = std::sync::Arc::new(CfgOptions {
+            debug_assertions: false,
+            ..CfgOptions::default()
+        });
+        let configured = parse.clone().with_cfg_options(Some(cfg.clone()));
+        assert!(std::ptr::eq(parse.tree().text(), configured.tree().text()));
+        assert_eq!(configured.tree().cfg_options(), Some(&cfg));
+        assert_eq!(parse.tree().cfg_options(), None);
+        assert_eq!(
+            configured.root().first_child().unwrap().parent(),
+            Some(configured.root())
+        );
+
+        let relocated = configured.clone().with_source_offset(100);
+        assert_eq!(relocated.root().text_range(), TextRange::new(100, 109));
+        assert_eq!(configured.root().text_range(), TextRange::new(0, 9));
+        assert_eq!(relocated.root().raw_range(), configured.root().raw_range());
+        assert_eq!(relocated.root().text(), configured.root().text());
+    }
+
+    #[test]
     fn navigation() {
         let parse = parse_source_file("// c\nfn f(a: u8) {}\n");
         let root = parse.root();

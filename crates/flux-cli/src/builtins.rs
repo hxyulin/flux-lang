@@ -13,6 +13,7 @@ use crate::flib::digest;
 use flux_hir::{ItemTree, SourceDb};
 use flux_mir::FileMir;
 use flux_ty::Signatures;
+use flux_ty::flib::DecodedSignatureRows;
 
 use crate::flib::executable::{CheckMethod, CheckedIdentity, ExecutableIdentity};
 use crate::flib::{Archive, ArchiveIndex, write_atomic};
@@ -69,11 +70,12 @@ pub(crate) fn compilation_scope(strategy: PanicStrategy) -> Result<StrategyGuard
 pub struct BuiltinSuite {
     pub compiler: [u8; 32],
     pub db: SourceDb,
-    pub items: ItemTree,
+    pub items: Arc<ItemTree>,
     pub sigs: Signatures,
     pub mir: Arc<FileMir>,
     pub object: Option<Vec<u8>>,
     pub optimized: bool,
+    pub(crate) dependencies: OnceLock<Vec<crate::flib::semantic::Dependency>>,
 }
 
 /// The suite explicitly selected by the CLI. In-process callers stay in source mode.
@@ -128,6 +130,20 @@ pub(crate) fn link_object(optimized: bool) -> Option<std::borrow::Cow<'static, [
 
 pub(crate) fn payload_checksum() -> Option<[u8; 32]> {
     selected().map(|suite| suite.payload_checksum)
+}
+
+/// Native rebuilds can share the suite's immutable path numbering even when
+/// a new dependency interface invalidates the rest of the graph.
+pub(crate) fn native_ordinals() -> Option<&'static flux_codegen::DefinitionOrdinalPrefix> {
+    if !crate::daemon::serving() || std::env::var_os("FLUX_EXPERIMENT_NATIVE_ORDINALS").is_none() {
+        return None;
+    }
+    let suite = active()?;
+    Some(
+        selected()?
+            .ordinals
+            .get_or_init(|| flux_codegen::DefinitionOrdinalPrefix::new(Arc::clone(&suite.items))),
+    )
 }
 
 /// Selects one source or suite path before any compilation starts.
@@ -248,10 +264,11 @@ struct PreparedSuite {
     cached: bool,
     archive: Mutex<Option<SuiteArchive>>,
     decoded: OnceLock<Result<Arc<BuiltinSuite>, String>>,
+    ordinals: OnceLock<flux_codegen::DefinitionOrdinalPrefix>,
 }
 
 struct SuiteArchive {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     index: ArchiveIndex,
     stamp: Option<SuiteStamp>,
 }
@@ -278,7 +295,12 @@ impl PreparedSuite {
         let (_, payload, _) =
             envelope(archive.index.metadata(&archive.bytes)).map_err(|e| invalid(&self.path, e))?;
         let object = archive.index.object(&archive.bytes).map(<[u8]>::to_vec);
-        let mut suite = decode_payload_with(payload, object, checks, work)
+        let shared = (checks == BodyChecks::Staged
+            && object.is_none()
+            && !crate::daemon::serving()
+            && std::env::var_os("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR").is_some())
+        .then_some(&archive.bytes);
+        let mut suite = decode_payload_with(payload, object, checks, work, shared)
             .map_err(|e| invalid(&self.path, e))?;
         suite.compiler = self.compiler.hash;
         if let Some(stamp) = archive.stamp {
@@ -386,11 +408,12 @@ fn prepare(path: &Path, executable: &Path) -> Result<Option<PreparedSuite>, Stri
             .map_err(|_| invalid(path, "invalid suite checksum length"))?,
         cached,
         archive: Mutex::new(Some(SuiteArchive {
-            bytes,
+            bytes: Arc::new(bytes),
             index,
             stamp: pending_stamp,
         })),
         decoded: OnceLock::new(),
+        ordinals: OnceLock::new(),
     }))
 }
 
@@ -579,7 +602,7 @@ fn decode_payload(
     object: Option<Vec<u8>>,
     checks: BodyChecks,
 ) -> Result<BuiltinSuite, String> {
-    decode_payload_with(payload, object, checks, None)
+    decode_payload_with(payload, object, checks, None, None)
 }
 
 /// How a load treats the suite's function bodies.
@@ -600,6 +623,7 @@ fn decode_payload_with(
     object: Option<Vec<u8>>,
     checks: BodyChecks,
     work: Option<InterfaceWork<'_>>,
+    archive: Option<&Arc<Vec<u8>>>,
 ) -> Result<BuiltinSuite, String> {
     let mut d = Decoder::new(payload);
     if checks != BodyChecks::Types {
@@ -610,21 +634,52 @@ fn decode_payload_with(
         strategy,
         ..
     } = read_payload_options(&mut d, object.as_deref())?;
-    let (db, items) = measured("hir-and-sources", || {
-        flux_hir::flib::read_builtin_suite(&mut d).map_err(|e| e.to_string())
-    })?;
-    let mut sigs = Signatures::default();
-    measured("types-and-signatures", || {
-        sigs.decode_flib_into(&mut d, &items)
-            .map_err(|e| e.to_string())?;
-        sigs.freeze();
-        Ok::<_, String>(())
-    })?;
+    let hir = d.blob().map_err(|e| e.to_string())?;
+    let signatures = d.blob().map_err(|e| e.to_string())?;
+    let budget = d.share_allocation_budget();
+    let mut hir = Decoder::new(hir).with_allocation_budget(budget.clone());
+    let sources = flux_hir::flib::read_builtin_sources(&mut hir).map_err(|e| e.to_string())?;
+    d.ids = hir.ids.clone();
+    let decode_hir = || {
+        measured("hir-and-sources", || {
+            let result = sources.read_items(&mut hir).map_err(|e| e.to_string())?;
+            hir.finish().map_err(|e| e.to_string())?;
+            Ok(result)
+        })
+    };
+    let decode_types = || {
+        measured("types-and-signatures", || {
+            let mut types =
+                Decoder::with_ids(signatures, d.ids.clone()).with_allocation_budget(budget.clone());
+            DecodedSignatureRows::decode(&mut types).map_err(|e| e.to_string())
+        })
+    };
+    let (hir, rows) = if std::env::var_os("FLUX_EXPERIMENT_PARALLEL_BUILTIN_PREFIX").is_some()
+        && std::thread::available_parallelism().is_ok_and(|jobs| jobs.get() > 1)
+    {
+        std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, decode_types)
+            {
+                Ok(types) => (
+                    decode_hir(),
+                    types.join().expect("built-in signature worker panicked"),
+                ),
+                Err(_) => (decode_hir(), decode_types()),
+            }
+        })
+    } else {
+        (decode_hir(), decode_types())
+    };
+    let (db, items) = hir?;
+    let mut sigs = rows?.finish(&items);
+    sigs.freeze();
     let decode_mir = |d: &mut Decoder<'_>| {
         let mut mir = empty_mir();
         mir.panic_strategy = strategy;
         measured("mir-and-values", || {
-            mir.decode_builtin_suite(d, &items, &sigs, checks == BodyChecks::Staged)
+            mir.decode_builtin_suite(d, &items, &sigs, checks == BodyChecks::Staged, archive)
                 .map_err(|e| e.to_string())
         })?;
         Ok::<_, String>(mir)
@@ -644,11 +699,12 @@ fn decode_payload_with(
     Ok(BuiltinSuite {
         compiler: [0; 32],
         db,
-        items,
+        items: Arc::new(items),
         sigs,
         mir: Arc::new(mir),
         object,
         optimized,
+        dependencies: OnceLock::new(),
     })
 }
 
@@ -693,6 +749,7 @@ pub fn graph_hashes(items: &ItemTree) -> Result<Vec<(flux_hir::CrateId, [u8; 32]
             krate,
             hash,
             content: hash,
+            native_namespace: None,
             indices: CrateIndices::collect(items, krate),
         })
         .collect();
@@ -706,6 +763,7 @@ pub fn graph_hashes(items: &ItemTree) -> Result<Vec<(flux_hir::CrateId, [u8; 32]
             krate,
             hash,
             content: hash,
+            native_namespace: None,
             indices: CrateIndices::collect(items, krate),
         });
     }
@@ -831,8 +889,10 @@ pub(crate) fn stage_with_strategy(
         .map(|bytes| digest(bytes).to_vec())
         .encode(&mut e)
         .map_err(|e| e.to_string())?;
-    flux_hir::flib::write_builtin_suite(&hir.items, &db, &mut e).map_err(|e| e.to_string())?;
-    typed.sigs.encode_flib(&mut e).map_err(|e| e.to_string())?;
+    e.independent_records(|e| flux_hir::flib::write_builtin_suite(&hir.items, &db, e))
+        .map_err(|e| e.to_string())?;
+    e.independent_records(|e| typed.sigs.encode_flib(e))
+        .map_err(|e| e.to_string())?;
     mir.encode_builtin_suite(&mut e, &hir.items, &typed.sigs)
         .map_err(|e| e.to_string())?;
     let payload = e.into_bytes();

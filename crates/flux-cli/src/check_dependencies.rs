@@ -1,52 +1,124 @@
-//! One validated dependency graph retained between daemon check requests.
+//! Validated dependency graphs retained between daemon requests.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use flux_hir::{
     ItemTree, MacroKind, ProcMacroExpander, ProcMacroInput, ProcMacroResolver, ProcMacroToken,
     SourceDb,
 };
 use flux_mir::{PanicStrategy, imported::ImportedMir};
-use flux_ty::Signatures;
+use flux_ty::flib::LoadedTypes;
 
 use crate::flib::semantic::{Dependency, DependencyInputs, DependencyState};
 
 /// Retain one graph, with a ceiling on the encoded input it can pin in memory.
 const MAX_METADATA_BYTES: usize = 256 * 1024 * 1024;
+const MAX_NATIVE_METADATA_BYTES: usize = 320 * 1024 * 1024;
 
-static LAST: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
+type Slot = Mutex<Option<Arc<Snapshot>>>;
+static LAST: Slot = Mutex::new(None);
+static LAST_NATIVE: Slot = Mutex::new(None);
+// A library using only staged builtins can share the prefix with its check
+// without evicting the consumer's decoded dependency graph.
+static BUILTINS: Slot = Mutex::new(None);
+
+pub(super) enum Retention {
+    Normal,
+    /// Keep a checked executable's imports in the native slot while an
+    /// edited library needs the check slot. The key stays check-only.
+    PendingLink,
+}
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Key {
     strategy: PanicStrategy,
+    defer_closures: bool,
+    native_link: bool,
     checksums: Vec<u8>,
 }
 
 impl Key {
-    pub(super) fn for_daemon_check(inputs: &DependencyInputs) -> Option<Self> {
+    pub(super) fn for_daemon(
+        inputs: &DependencyInputs,
+        retain_empty: bool,
+        defer_closures: bool,
+    ) -> Option<Self> {
         if !crate::daemon::serving()
             || crate::builtins::payload_checksum().is_none()
-            || !inputs.metadata_fits(MAX_METADATA_BYTES)
+            || !inputs.metadata_fits(MAX_METADATA_BYTES, retain_empty)
+        {
+            return None;
+        }
+        let checksums = inputs.checksums();
+        Some(Self::for_check(checksums, defer_closures))
+    }
+
+    pub(super) fn for_check(checksums: Vec<u8>, defer_closures: bool) -> Self {
+        Self {
+            strategy: crate::builtins::selected_strategy(),
+            defer_closures: defer_closures && !checksums.is_empty(),
+            native_link: false,
+            checksums,
+        }
+    }
+
+    pub(super) fn for_native_daemon(
+        inputs: &DependencyInputs,
+        exact_checksums: &[u8],
+        defer_closures: bool,
+    ) -> Option<Self> {
+        if !crate::daemon::serving()
+            || crate::builtins::payload_checksum().is_none()
+            || !inputs.metadata_fits(MAX_NATIVE_METADATA_BYTES, false)
         {
             return None;
         }
         Some(Self {
             strategy: crate::builtins::selected_strategy(),
-            checksums: inputs.checksums(),
+            defer_closures,
+            native_link: true,
+            checksums: exact_checksums.to_vec(),
         })
     }
 
-    pub(super) fn reuse(&self, roots: &[[u8; 32]]) -> Option<(DependencyState, Arc<ImportedMir>)> {
-        let snapshot = LAST
-            .lock()
-            .expect("check dependency cache poisoned")
-            .as_ref()
-            .filter(|snapshot| snapshot.key == *self)?
-            .clone();
-        if snapshot.mir.mir().deferred_error().is_some() {
+    pub(super) fn only_builtins(&self) -> bool {
+        self.checksums.is_empty()
+    }
+
+    fn slot(&self) -> &'static Slot {
+        if self.native_link {
+            &LAST_NATIVE
+        } else if self.only_builtins() {
+            &BUILTINS
+        } else {
+            &LAST
+        }
+    }
+
+    pub(super) fn reuse(
+        &self,
+        roots: &[[u8; 32]],
+    ) -> Option<(DependencyState, Arc<LoadedTypes>, RetainedImports)> {
+        let find = |slot: &Slot| {
+            slot.lock()
+                .expect("check dependency cache poisoned")
+                .as_ref()
+                .filter(|snapshot| snapshot.key == *self)
+                .cloned()
+        };
+        // A pending link can also serve another check of the same inputs.
+        // Native lookups require native_link in the key even in this slot.
+        let snapshot = find(self.slot()).or_else(|| {
+            if self.native_link || self.only_builtins() {
+                return None;
+            }
+            find(&LAST_NATIVE)
+        })?;
+        if snapshot.imports.mir.mir().deferred_error().is_some() {
             return None;
         }
-        crate::flib::time("fork check dependencies", || {
+        crate::flib::time("fork checked dependencies", || {
             let mut items = (*snapshot.items).clone();
             if snapshot.db.has_proc_macros() {
                 let resolver = crate::proc_macro::FlibHostResolver::default();
@@ -56,7 +128,7 @@ impl Key {
                 DependencyState {
                     db: snapshot.db.fork(),
                     items,
-                    sigs: snapshot.sigs.fork_for_extension(),
+                    sigs: Default::default(),
                     mir: Default::default(),
                     dependencies: snapshot.dependencies.clone(),
                     objects: Vec::new(),
@@ -64,7 +136,8 @@ impl Key {
                     function_summaries: Default::default(),
                     roots: roots.to_vec(),
                 },
-                snapshot.mir.clone(),
+                snapshot.types.clone(),
+                snapshot.imports.clone(),
             ))
         })
     }
@@ -74,54 +147,84 @@ struct Snapshot {
     key: Key,
     db: SourceDb,
     items: Arc<ItemTree>,
-    sigs: Arc<Signatures>,
+    types: Arc<LoadedTypes>,
     dependencies: Vec<Dependency>,
-    mir: Arc<ImportedMir>,
+    imports: RetainedImports,
 }
 
-/// Prepares the immutable tables and gives subsequent checks access to the MIR.
+type NativeFunctions = Arc<HashSet<String>>;
+
+#[derive(Clone)]
+pub(super) struct RetainedImports {
+    pub(super) mir: Arc<ImportedMir>,
+    pub(super) ordinals: Option<Arc<flux_codegen::DefinitionOrdinalPrefix>>,
+    pub(super) native_symbols: Option<Arc<OnceLock<NativeFunctions>>>,
+}
+
+/// Prepares the immutable tables and gives subsequent requests access to the MIR.
 pub(super) fn retain(
     key: Key,
+    retention: Retention,
     state: &mut DependencyState,
-    signatures: &Signatures,
+    types: &LoadedTypes,
     mut mir: ImportedMir,
-) -> Arc<ImportedMir> {
+) -> RetainedImports {
     state.items.freeze();
     let mut items = state.items.clone();
     if state.db.has_proc_macros() {
-        let detached = map_macro_hosts(&mut items, |descriptor| {
-            Ok(Arc::new(ArchivedHost(descriptor)))
-        });
+        let detached = detach_macro_hosts(&mut items);
         if detached.is_err() {
-            return Arc::new(mir);
+            if mir.needs_closure_validation() {
+                mir.pin_validation(
+                    Arc::new(state.items.clone()),
+                    Arc::new(types.signatures().clone()),
+                );
+            }
+            return RetainedImports {
+                mir: Arc::new(mir),
+                ordinals: None,
+                native_symbols: None,
+            };
         }
         items.macros.freeze();
     }
     let items = Arc::new(items);
-    let mut sigs = signatures.clone();
-    sigs.type_ids = signatures.type_ids.fork();
-    let sigs = Arc::new(sigs);
-    mir.pin_validation(items.clone(), sigs.clone());
-    let mir = Arc::new(mir);
+    let mut signatures = types.signatures().clone();
+    signatures.type_ids = signatures.type_ids.fork();
+    mir.pin_validation(items.clone(), Arc::new(signatures));
+    let types = Arc::new(types.fork_for_source());
+    let imports = RetainedImports {
+        mir: Arc::new(mir),
+        ordinals: (key.native_link
+            && std::env::var_os("FLUX_EXPERIMENT_NATIVE_ORDINALS").is_some())
+        .then(|| Arc::new(flux_codegen::DefinitionOrdinalPrefix::new(items.clone()))),
+        native_symbols: (key.native_link
+            && std::env::var_os("FLUX_EXPERIMENT_NATIVE_SYMBOLS").is_some())
+        .then(Default::default),
+    };
+    let slot = match retention {
+        Retention::Normal => key.slot(),
+        Retention::PendingLink => &LAST_NATIVE,
+    };
     let snapshot = Arc::new(Snapshot {
         key,
         db: state.db.fork(),
         items,
-        sigs,
+        types,
         dependencies: state.dependencies.clone(),
-        mir: mir.clone(),
+        imports: imports.clone(),
     });
     // Release the old graph without holding the cache lock.
-    let previous = LAST
+    let previous = slot
         .lock()
         .expect("check dependency cache poisoned")
         .replace(snapshot);
     drop(previous);
-    mir
+    imports
 }
 
 /// Replaces host handles without changing the macro IDs in the item tree.
-fn map_macro_hosts(
+pub(crate) fn map_macro_hosts(
     items: &mut ItemTree,
     mut host: impl FnMut(Vec<u8>) -> Result<Arc<dyn ProcMacroExpander>, String>,
 ) -> Result<(), String> {
@@ -138,6 +241,11 @@ fn map_macro_hosts(
         items.macros.alloc(definition);
     }
     Ok(())
+}
+
+/// Leaves only verified archive descriptors in a snapshot's macro table.
+pub(crate) fn detach_macro_hosts(items: &mut ItemTree) -> Result<(), String> {
+    map_macro_hosts(items, |descriptor| Ok(Arc::new(ArchivedHost(descriptor))))
 }
 
 /// A snapshot retains the identity of an archived export. Each consumer

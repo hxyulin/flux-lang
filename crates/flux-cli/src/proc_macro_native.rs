@@ -1,7 +1,8 @@
 //! Flux compilation of procedural macro source graphs.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use flux_hir::def_map::{BindingKind, Def};
 use flux_hir::{CrateCfg, ItemTree, ProcMacro, ProcMacroKind, Visibility};
@@ -20,84 +21,157 @@ pub(crate) fn build_host(
 ) -> Result<Vec<ProcMacro>, String> {
     let mut input = SourceInput::standalone(source, name);
     input.edition = edition;
-    build_host_graph(vec![input], output, Default::default())
+    build_host_graph(vec![input], output, Default::default(), None, false)?
+        .ok_or_else(|| "cannot compile procedural macro host with flux".into())
 }
 
 pub(crate) fn build_host_graph(
-    mut sources: Vec<SourceInput>,
+    sources: Vec<SourceInput>,
     output: &Path,
     native: flux_codegen::NativeLink,
-) -> Result<Vec<ProcMacro>, String> {
-    let root = sources.last().ok_or("missing macro root source")?;
-    let source = root.file.clone();
-    let name = root.name.clone();
-    let mut cfg = native_cfg()?;
-    for symbol in &root.cfg.names {
-        cfg.insert(symbol.to_string());
-    }
-    for (key, value) in &root.cfg.values {
-        cfg.insert(format!("{key}={value:?}"));
-    }
-    std::fs::create_dir_all(output)
-        .map_err(|e| format!("cannot create macro host directory: {e}"))?;
-    let output = output.canonicalize().map_err(|e| e.to_string())?;
-    let source = source.canonicalize().map_err(|e| e.to_string())?;
-    let runtime = runtime(&output)?;
-    for source in &mut sources {
-        for (_, dependency) in &mut source.dependencies {
-            *dependency += 1;
+    link_inputs: Option<&crate::host_cache::LinkInputs>,
+    fresh_only: bool,
+) -> Result<Option<Vec<ProcMacro>>, String> {
+    MacroHost::prepare(sources, output, native, fresh_only)?.build(link_inputs, fresh_only, None)
+}
+
+/// The source graph and generated entry paths of a native macro host.
+pub(crate) struct MacroHost {
+    requested_source: PathBuf,
+    requested_output: PathBuf,
+    source: PathBuf,
+    directory: PathBuf,
+    executable: PathBuf,
+    runner: PathBuf,
+    name: String,
+    cfg: HashSet<String>,
+    sources: Vec<SourceInput>,
+    native: flux_codegen::NativeLink,
+    cache: OnceLock<crate::build::PreparedMacroCache>,
+}
+
+impl MacroHost {
+    pub(crate) fn prepare(
+        mut sources: Vec<SourceInput>,
+        output: &Path,
+        native: flux_codegen::NativeLink,
+        fresh_only: bool,
+    ) -> Result<Self, String> {
+        let root = sources.last().ok_or("missing macro root source")?;
+        let requested_source = root.file.clone();
+        let name = root.name.clone();
+        let mut cfg = native_cfg()?;
+        for symbol in &root.cfg.names {
+            cfg.insert(symbol.to_string());
         }
-        if source.host_macros.is_none() {
-            if source
-                .dependencies
-                .iter()
-                .any(|(alias, _)| alias == "proc_macro")
-            {
-                return Err("proc_macro is reserved for the native token API".into());
+        for (key, value) in &root.cfg.values {
+            cfg.insert(format!("{key}={value:?}"));
+        }
+        if !fresh_only {
+            std::fs::create_dir_all(output)
+                .map_err(|e| format!("cannot create macro host directory: {e}"))?;
+        }
+        let directory = output.canonicalize().map_err(|e| e.to_string())?;
+        let source = requested_source.canonicalize().map_err(|e| e.to_string())?;
+        // A checked host snapshot includes the generated runtime sources.
+        let runtime = if fresh_only {
+            runtime_input(&directory)
+        } else {
+            runtime(&directory)?
+        };
+        for source in &mut sources {
+            for (_, dependency) in &mut source.dependencies {
+                *dependency += 1;
             }
-            source.dependencies.push(("proc_macro".into(), 0));
+            if source.host_macros.is_none() {
+                if source
+                    .dependencies
+                    .iter()
+                    .any(|(alias, _)| alias == "proc_macro")
+                {
+                    return Err("proc_macro is reserved for the native token API".into());
+                }
+                source.dependencies.push(("proc_macro".into(), 0));
+            }
         }
-    }
-    let root = sources.last_mut().ok_or("missing macro root source")?;
-    root.file = source.clone();
-    root.cfg.names.push(Symbol::intern("proc_macro"));
-    sources.insert(0, runtime);
-    let executable = output.join("host");
-    let exports = crate::build::compile_macro_host(
-        CompileRequest {
-            file: &source,
-            crate_name: &name,
-            output: &executable,
-            options: crate::BuildOptions {
-                panic_strategy: flux_syntax::PanicStrategy::Abort,
-                optimize: false,
-                fast_build: false,
-                optimize_build_script: false,
-                timings: false,
-                debug_assertions: None,
-                codegen_units: None,
-                jit: false,
-            },
-            sources: &sources,
+        let root = sources.last_mut().ok_or("missing macro root source")?;
+        root.file = source.clone();
+        root.cfg.names.push(Symbol::intern("proc_macro"));
+        sources.insert(0, runtime);
+        Ok(Self {
+            requested_source,
+            requested_output: output.to_owned(),
+            source,
+            executable: directory.join("host"),
+            runner: directory.join("runner.rs"),
+            directory,
+            name,
+            cfg,
+            sources,
             native,
-            jit: None,
-        },
-        &output.join("runner.rs"),
-        |items| discover_exports(items, &cfg),
-        generate_runner,
-    )?
-    .ok_or("cannot compile procedural macro host with flux")?;
-    Ok(local::descriptors(&executable, exports))
+            cache: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn probe(
+        &self,
+        link_inputs: &crate::host_cache::LinkInputs,
+    ) -> Result<Option<Vec<ProcMacro>>, String> {
+        // The prepared paths must still be the paths selected by this plan.
+        if self.requested_source.canonicalize().ok().as_ref() != Some(&self.source)
+            || self.requested_output.canonicalize().ok().as_ref() != Some(&self.directory)
+        {
+            return Ok(None);
+        }
+        self.build(Some(link_inputs), true, Some(&self.cache))
+    }
+
+    fn build(
+        &self,
+        link_inputs: Option<&crate::host_cache::LinkInputs>,
+        fresh_only: bool,
+        prepared: Option<&OnceLock<crate::build::PreparedMacroCache>>,
+    ) -> Result<Option<Vec<ProcMacro>>, String> {
+        let exports = crate::build::compile_macro_host(
+            CompileRequest {
+                file: &self.source,
+                crate_name: &self.name,
+                output: &self.executable,
+                options: crate::BuildOptions {
+                    panic_strategy: flux_syntax::PanicStrategy::Abort,
+                    optimize: false,
+                    fast_build: false,
+                    optimize_build_script: false,
+                    timings: false,
+                    debug_assertions: None,
+                    codegen_units: None,
+                    jit: false,
+                },
+                sources: &self.sources,
+                native: self.native.clone(),
+                jit: None,
+            },
+            &self.runner,
+            link_inputs,
+            fresh_only,
+            prepared,
+            |items| discover_exports(items, &self.cfg),
+            generate_runner,
+        )?;
+        Ok(exports.map(|exports| local::descriptors(&self.executable, exports)))
+    }
 }
 
 /// Writes the `proc_macro` crate that macro hosts use below `directory`.
 pub(crate) fn runtime(directory: &Path) -> Result<SourceInput, String> {
-    let runtime = directory.join("runtime");
-    std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
-    flux_proc_macro::write_sources(&runtime).map_err(|e| e.to_string())?;
-    Ok(SourceInput {
+    flux_proc_macro::write_sources(&directory.join("runtime")).map_err(|e| e.to_string())?;
+    Ok(runtime_input(directory))
+}
+
+fn runtime_input(directory: &Path) -> SourceInput {
+    SourceInput {
         edition: Edition::E2024,
-        file: runtime.join("lib.rs"),
+        file: directory.join("runtime/lib.rs"),
         name: "proc_macro".into(),
         dependencies: Vec::new(),
         package_identity: None,
@@ -106,7 +180,7 @@ pub(crate) fn runtime(directory: &Path) -> Result<SourceInput, String> {
         environment: None,
         cfg: CrateCfg::default(),
         hide_warnings: false,
-    })
+    }
 }
 
 fn generate_runner(exports: &[Export]) -> String {

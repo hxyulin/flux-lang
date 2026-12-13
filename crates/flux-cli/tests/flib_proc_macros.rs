@@ -126,6 +126,7 @@ use proc_macro::TokenStream;
             krate: CrateId(index as u32),
             hash: flux_hir::flib::digest(data.name.as_str().as_bytes()),
             content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
+            native_namespace: None,
             indices: CrateIndices::collect(&hir.items, CrateId(index as u32)),
         })
         .collect();
@@ -367,6 +368,7 @@ fn body_only_host_observations_change_identity_with_identical_source_and_host() 
                     krate,
                     hash: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                     content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
+                    native_namespace: None,
                     indices: CrateIndices::collect(&hir.items, krate),
                 }
             })
