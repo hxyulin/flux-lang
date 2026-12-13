@@ -824,8 +824,10 @@ fn lower_inner(
             }
         }
     }
+    let type_keys = mangle::TypeKeys::default();
     let naming = Naming {
         known_instances: None,
+        type_keys: &type_keys,
         closure_ordinals: &closure_ordinals,
         items,
         separate: stable_names,
@@ -5917,9 +5919,11 @@ mod partition_identity_tests {
         let hir = graph("fn main() {}");
         let hashes = [(hir.items.main_crate(), [7; 32])];
         let closure_ordinals = FxHashMap::default();
+        let type_keys = super::mangle::TypeKeys::default();
         let symbols = Symbols::new(
             Naming {
                 known_instances: None,
+                type_keys: &type_keys,
                 closure_ordinals: &closure_ordinals,
                 items: &hir.items,
                 separate: true,

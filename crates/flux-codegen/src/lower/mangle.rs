@@ -161,6 +161,42 @@ pub(super) struct Naming<'a> {
     pub(super) program: bool,
     pub(super) queries: Option<&'a QuerySymbols>,
     pub(super) query_all_instances: bool,
+    /// Link type keys that every thread of this lowering can read.
+    pub(super) type_keys: &'a TypeKeys,
+}
+
+/// The link key of each type, shared by the threads that name instances.
+/// Most instances of a program take arguments built from the same types, so
+/// a thread that hashes only what no thread has hashed does a fraction of the
+/// work.
+pub(super) struct TypeKeys {
+    shards: [std::sync::Mutex<FxHashMap<Ty, [u8; 32]>>; 64],
+}
+
+impl Default for TypeKeys {
+    fn default() -> Self {
+        TypeKeys {
+            shards: std::array::from_fn(|_| std::sync::Mutex::default()),
+        }
+    }
+}
+
+impl TypeKeys {
+    fn shard(&self, ty: Ty) -> std::sync::MutexGuard<'_, FxHashMap<Ty, [u8; 32]>> {
+        use std::hash::BuildHasher;
+        let hash = rustc_hash::FxBuildHasher.hash_one(ty);
+        // The map uses the low bits of the same hash for its buckets.
+        let shard = (hash >> 57) as usize % self.shards.len();
+        self.shards[shard].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, ty: Ty) -> Option<[u8; 32]> {
+        self.shard(ty).get(&ty).copied()
+    }
+
+    fn insert(&self, ty: Ty, key: [u8; 32]) {
+        self.shard(ty).insert(ty, key);
+    }
 }
 
 pub(super) struct Symbols<'a> {
@@ -670,14 +706,21 @@ pub(super) fn cache_link_types(
 ) {
     let mut pending: Vec<(Ty, Option<Vec<u8>>)> = vec![(root, None)];
     while let Some((ty, header)) = pending.pop() {
+        let shared = symbols.naming.type_keys;
         if let Some(mut bytes) = header {
             for child in ty.children() {
                 bytes.extend_from_slice(&keys[&child]);
             }
-            keys.insert(ty, crate::digest::digest(&bytes));
+            let key = crate::digest::digest(&bytes);
+            shared.insert(ty, key);
+            keys.insert(ty, key);
             continue;
         }
         if keys.contains_key(&ty) {
+            continue;
+        }
+        if let Some(key) = shared.get(ty) {
+            keys.insert(ty, key);
             continue;
         }
         let header = match ty.kind() {
@@ -707,7 +750,9 @@ pub(super) fn cache_link_types(
                     .borrow_mut()
                     .instance_key(ty, symbols.naming.closure_ordinals)
                     .expect("code generation uses fully resolved types");
-                keys.insert(ty, crate::digest::digest(&bytes));
+                let key = crate::digest::digest(&bytes);
+                shared.insert(ty, key);
+                keys.insert(ty, key);
                 continue;
             }
         };
