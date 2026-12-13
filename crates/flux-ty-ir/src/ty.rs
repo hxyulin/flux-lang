@@ -885,6 +885,50 @@ fn shard(hash: u64) -> usize {
     (hash >> 40) as usize % SHARDS
 }
 
+/// Keep the common cases inline. Rare, large variants such as trait
+/// objects would otherwise determine the size of every interned type.
+/// Projections are common enough to store just their payload out of line.
+#[derive(Debug)]
+enum StoredKind {
+    Adt(AdtId, GenericArgs),
+    Tuple(&'static [Ty]),
+    Ref(Mutability, Ty),
+    Array(Ty, Ty),
+    Closure(ClosureId, GenericArgs),
+    Infer(InferVar),
+    Alias(Box<AliasTy>),
+    Other(Box<TyKind>),
+}
+
+impl StoredKind {
+    fn new(kind: TyKind) -> Self {
+        match kind {
+            TyKind::Adt(id, args) => Self::Adt(id, args),
+            TyKind::Tuple(fields) => Self::Tuple(fields),
+            TyKind::Ref(mutability, ty) => Self::Ref(mutability, ty),
+            TyKind::Array(ty, len) => Self::Array(ty, len),
+            TyKind::Closure(id, args) => Self::Closure(id, args),
+            TyKind::Infer(var) => Self::Infer(var),
+            TyKind::Alias(alias) => Self::Alias(Box::new(alias)),
+            other => Self::Other(Box::new(other)),
+        }
+    }
+
+    #[inline]
+    fn kind(&self) -> TyKind {
+        match *self {
+            Self::Adt(id, args) => TyKind::Adt(id, args),
+            Self::Tuple(fields) => TyKind::Tuple(fields),
+            Self::Ref(mutability, ty) => TyKind::Ref(mutability, ty),
+            Self::Array(ty, len) => TyKind::Array(ty, len),
+            Self::Closure(id, args) => TyKind::Closure(id, args),
+            Self::Infer(var) => TyKind::Infer(var),
+            Self::Alias(ref alias) => TyKind::Alias(**alias),
+            Self::Other(ref other) => **other,
+        }
+    }
+}
+
 /// Each type's kind and dense flags ([`HAS_PARAM`], [`HAS_INFER`], ...), by
 /// index, written once when it is interned. Bucket `b` holds `FIRST << b`
 /// slots, so the table grows without moving what it holds.
@@ -893,7 +937,7 @@ struct Kinds {
 }
 
 struct Bucket {
-    kinds: Box<[OnceLock<TyKind>]>,
+    kinds: Box<[OnceLock<StoredKind>]>,
     /// Bit 7 ([`FLAG_INIT`]) marks an initialized slot so flag queries avoid
     /// copying the full [`TyKind`] while still synchronizing with predefined
     /// type initialization.
@@ -917,9 +961,9 @@ impl Kinds {
     }
 
     #[inline]
-    fn get_kind(&self, i: u32) -> Option<TyKind> {
+    fn get_kind(&self, i: u32) -> Option<&StoredKind> {
         let (bucket, slot) = Kinds::locate(i);
-        self.buckets[bucket].get()?.kinds[slot].get().copied()
+        self.buckets[bucket].get()?.kinds[slot].get()
     }
 
     #[inline]
@@ -938,7 +982,9 @@ impl Kinds {
                 flags: (0..len).map(|_| AtomicU8::new(0)).collect(),
             }
         });
-        b.kinds[slot].set(kind).expect("each type is written once");
+        b.kinds[slot]
+            .set(StoredKind::new(kind))
+            .expect("each type is written once");
         b.flags[slot].store(flags | FLAG_INIT, Ordering::Release);
     }
 }
@@ -993,7 +1039,12 @@ impl Interner {
     /// The index of `kind`, whose hash is `hash`, interning it if it is new.
     fn intern(&self, kind: TyKind, hash: u64) -> u32 {
         let shard = &self.kinds[shard(hash)].0;
-        let eq = |&(h, id): &(u64, u32)| h == hash && KINDS.get_kind(id) == Some(kind);
+        let eq = |&(h, id): &(u64, u32)| {
+            h == hash
+                && KINDS
+                    .get_kind(id)
+                    .is_some_and(|stored| stored.kind() == kind)
+        };
         // Most calls find the kind, so look under a shared lock first.
         if let Some(&(_, id)) = shard.read().unwrap().find(hash, eq) {
             return id;
@@ -1096,7 +1147,7 @@ impl Ty {
     #[inline]
     pub fn kind(self) -> TyKind {
         match KINDS.get_kind(self.0) {
-            Some(kind) => kind,
+            Some(kind) => kind.kind(),
             None => self.first_kind(),
         }
     }
@@ -1109,6 +1160,7 @@ impl Ty {
         KINDS
             .get_kind(self.0)
             .expect("types are interned before use")
+            .kind()
     }
 
     #[cold]
@@ -2244,6 +2296,11 @@ mod tests {
         assert_eq!(Ty::BOOL.children().count(), 0);
         let names = [Symbol::intern("ListAssocA"), Symbol::intern("ListAssocB")];
         assert!(std::ptr::eq(symbol_list(&names), symbol_list(&names)));
+    }
+
+    #[test]
+    fn interned_slots_stay_compact() {
+        assert!(size_of::<OnceLock<StoredKind>>() <= size_of::<OnceLock<TyKind>>() / 2);
     }
 
     #[test]
