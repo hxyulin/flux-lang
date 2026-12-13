@@ -273,7 +273,10 @@ copy the small functions they call, so inlining still crosses crates.
 single backend module. With `-O`, a unit keeps each generic instance with the
 functions that use it, so that they can inline it, and a unit that holds more
 than 300,000 IR values splits again by module: `fluxc` builds as 99 units.
-`FLUX_BACKEND_UNIT_VALUES` sets that limit. Other builds retain their separate native dependency
+`FLUX_BACKEND_UNIT_VALUES` sets that limit. Without `-O`, such a program also
+keeps `<executable>.lowering-summaries`: the next build lowers only the
+instances an edit changed and the definitions of the units that compile.
+`FLUX_LOWERING_SUMMARIES=0` turns that off. Other builds retain their separate native dependency
 objects. A library or executable object of at least 1024 functions compiles as
 16 units, and so does the object of dependency instances an executable needs.
 A dependency starts once its dependencies have published their metadata, so

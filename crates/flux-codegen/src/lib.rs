@@ -27,6 +27,7 @@ mod native;
 mod nounwind;
 mod profile;
 mod slice_last;
+mod summary;
 mod units;
 mod wide_dispatch;
 pub mod workers;
@@ -39,11 +40,11 @@ pub use keel_opt::OptimizationTier;
 pub use lower::{
     COVERED, Compilation, LibraryCode, LibraryEdit, LibraryReachability, LoweredCrate,
     LoweringTimings, NativeDefinitions, NativeRootPlan, NativeRootReuse, OutputKind, ProgramReuse,
-    closure_source_positions, enable_reuse, lower_crate, lower_crate_with_requirements,
-    lower_linked_executable, lower_module, lower_native_entry, lower_native_object,
-    lower_native_object_with_ordinals, lower_partitioned_crate, lower_program,
-    lower_with_library_roots, lower_with_native_definitions, lower_with_optimization,
-    lower_with_requirements_and_timings, lower_with_timings,
+    StoreSummaries, SummaryRecord, closure_source_positions, enable_reuse, lower_crate,
+    lower_crate_with_requirements, lower_linked_executable, lower_module, lower_native_entry,
+    lower_native_object, lower_native_object_with_ordinals, lower_partitioned_crate, lower_program,
+    lower_summarized, lower_with_library_roots, lower_with_native_definitions,
+    lower_with_optimization, lower_with_requirements_and_timings, lower_with_timings,
 };
 pub use native::{NativeLink, NativeLinkInputs};
 pub use partition::{

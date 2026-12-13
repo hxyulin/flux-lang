@@ -12,10 +12,22 @@ use super::*;
 /// How many instances a worker takes at a time.
 const CHUNK: usize = 32;
 
+/// What became of one instance of a program that records summaries.
+pub(super) struct Record {
+    pub(super) symbol: String,
+    /// The identity of its body, if a later build may skip it.
+    pub(super) body: Option<[u8; 32]>,
+    /// The last build's instance, when this build did not lower it.
+    pub(super) reused: Option<u32>,
+    /// How many functions it has in the module: two with a pointer wrapper.
+    pub(super) functions: u8,
+}
+
 /// Lowers `instances` in order. `ctx` then knows everything they refer to.
 ///
-/// With `reuse`, each instance starts from empty tables, so what it made can
-/// be kept on its own, and an unchanged instance copies what it made before.
+/// With `reuse`, an instance that the last build lowered from the same
+/// inputs gets a function without a body for each of its entries in that
+/// build's table, and the result has a [`Record`] for every instance.
 pub(super) fn lower<'a>(
     ctx: &mut Ctx<'a>,
     inputs: Inputs<'a>,
@@ -23,15 +35,11 @@ pub(super) fn lower<'a>(
     instances: &[Instance],
     workers: usize,
     mut timings: Option<&mut LoweringTimings>,
-    reuse: Option<reuse::Session<'_>>,
-) -> Vec<Function> {
+    reuse: Option<&reuse::Session<'_>>,
+) -> (Vec<Function>, Vec<Record>) {
     let next = AtomicUsize::new(0);
     let workers = workers.min(instances.len().div_ceil(CHUNK));
-    let session = reuse.as_ref();
-    // A whole program's statics are pending from the start. They belong to
-    // no instance, so keep them out of the first one's tables.
-    let statics = session.map(|_| std::mem::take(&mut ctx.pending_statics));
-    let (mut chunks, kept) = std::thread::scope(|scope| {
+    let mut chunks = std::thread::scope(|scope| {
         let mut helpers = Vec::new();
         let next = &next;
         for _ in 1..workers {
@@ -39,43 +47,38 @@ pub(super) fn lower<'a>(
             let helper = std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
-                    help(inputs, naming, definitions, instances, next, session)
+                    help(inputs, naming, definitions, instances, next, reuse)
                 });
             // The calling worker can finish all remaining instances.
             let Ok(helper) = helper else { break };
             helpers.push(helper);
         }
-        let (mut chunks, mut kept) = drain(ctx, instances, next, timings.as_deref_mut(), session);
+        let mut chunks = drain(ctx, instances, next, timings.as_deref_mut(), reuse);
         for helper in helpers {
-            let (lowered, part, helper_kept) = helper.join().expect("lowering worker panicked");
+            let (lowered, part) = helper.join().expect("lowering worker panicked");
             chunks.extend(lowered);
-            kept.extend(helper_kept);
             part.merge(ctx);
         }
-        (chunks, kept)
+        chunks
     });
-    if let Some(mut statics) = statics {
-        statics.append(&mut ctx.pending_statics);
-        ctx.pending_statics = statics;
+    if let (Some(session), Some(timings)) = (reuse, timings) {
+        timings.reused = Some((session.reused(), instances.len()));
     }
-    if let Some(session) = reuse {
-        if let Some(timings) = timings {
-            timings.reused = Some((session.reused(), instances.len()));
-        }
-        // An evaluation failure is reported only by the first instance that
-        // needs the constant, so the others' entries would hide it.
-        if ctx.evaluator.failures.is_empty() && ctx.data_errors.is_empty() {
-            session.finish(kept);
-        }
+    chunks.sort_unstable_by_key(|chunk| chunk.start);
+    let mut functions = Vec::new();
+    let mut records = Vec::new();
+    for mut chunk in chunks {
+        functions.append(&mut chunk.functions);
+        records.append(&mut chunk.records);
     }
-    chunks.sort_unstable_by_key(|&(start, _)| start);
-    chunks
-        .into_iter()
-        .flat_map(|(_, functions)| functions)
-        .collect()
+    (functions, records)
 }
 
-type Chunk = (usize, Vec<Function>);
+struct Chunk {
+    start: usize,
+    functions: Vec<Function>,
+    records: Vec<Record>,
+}
 
 fn drain(
     ctx: &mut Ctx<'_>,
@@ -83,78 +86,69 @@ fn drain(
     next: &AtomicUsize,
     mut timings: Option<&mut LoweringTimings>,
     reuse: Option<&reuse::Session<'_>>,
-) -> (Vec<Chunk>, Vec<reuse::Kept>) {
+) -> Vec<Chunk> {
     let mut chunks = Vec::new();
-    let mut kept = Vec::new();
-    // What this worker's instances made, while `ctx` holds one instance's.
-    let mut made = reuse.map(|_| Part::take(ctx));
     loop {
         let start = next.fetch_add(CHUNK, Ordering::Relaxed);
         if start >= instances.len() {
-            if let Some(made) = made {
-                made.merge(ctx);
-            }
-            return (chunks, kept);
+            return chunks;
         }
         let end = (start + CHUNK).min(instances.len());
         let mut functions = Vec::new();
+        let mut records = Vec::new();
         for &instance in &instances[start..end] {
-            match (reuse, &mut made) {
-                (Some(session), Some(made)) => reuse_or_lower(
+            match reuse {
+                Some(session) => records.push(reuse_or_lower(
                     ctx,
                     session,
                     instance,
                     &mut functions,
-                    made,
-                    &mut kept,
                     timings.as_deref_mut(),
-                ),
-                _ => lower_instance(ctx, instance, &mut functions, timings.as_deref_mut()),
+                )),
+                None => lower_instance(ctx, instance, &mut functions, timings.as_deref_mut()),
             }
         }
-        chunks.push((start, functions));
+        chunks.push(Chunk {
+            start,
+            functions,
+            records,
+        });
     }
 }
 
-/// Copies what `instance` made in the last build if its body is unchanged,
-/// and otherwise lowers it from empty tables and keeps what it makes.
+/// A function that stands for one the last build lowered: the module has
+/// its name, and its entry in that build's table has the rest.
+pub(super) fn summarized(name: &str) -> Function {
+    Function::new(name, Signature::new(&[], &[]))
+}
+
+/// Lowers `instance`, unless the last build lowered it from the same body:
+/// then its functions keep their entries in that build's table.
 fn reuse_or_lower(
     ctx: &mut Ctx<'_>,
     session: &reuse::Session<'_>,
     instance: Instance,
     functions: &mut Vec<Function>,
-    made: &mut Part,
-    kept: &mut Vec<reuse::Kept>,
     timings: Option<&mut LoweringTimings>,
-) {
+) -> Record {
     let symbol = instance_symbol(ctx.hir, ctx.symbols, instance);
     let body = session.body(instance.function);
-    if let Some(entry) = body.and_then(|body| session.reusable(&symbol, body)) {
-        functions.extend(entry.functions.iter().cloned());
-        made.generated_functions
-            .extend(entry.generated.iter().cloned());
-        made.data.extend(entry.data.iter().cloned());
-        made.uses_abort |= entry.uses_abort;
-        kept.push((symbol, std::sync::Arc::clone(entry)));
-        return;
-    }
-    ctx.forget_instance_tables();
     let first = functions.len();
-    lower_instance(ctx, instance, functions, timings);
-    let part = Part::take(ctx);
-    if let Some(body) = body
-        && part.is_reusable()
-    {
-        let entry = reuse::Entry::new(
-            body,
-            functions[first..].to_vec(),
-            part.generated_functions.clone(),
-            part.data.clone(),
-            part.uses_abort,
-        );
-        kept.push((symbol, std::sync::Arc::new(entry)));
+    let reused = body.and_then(|body| session.reusable(&symbol, body));
+    match (reused, &session.previous) {
+        (Some(reused), Some(previous)) => {
+            let names = &previous.table.names;
+            let entries = previous.functions(reused);
+            functions.extend(entries.map(|entry| summarized(names.get(entry as usize))));
+        }
+        _ => lower_instance(ctx, instance, functions, timings),
     }
-    made.append(part);
+    Record {
+        symbol,
+        body,
+        reused: reused.map(|instance| instance as u32),
+        functions: (functions.len() - first) as u8,
+    }
 }
 
 fn lower_instance(
@@ -200,7 +194,7 @@ fn help<'a>(
     instances: &[Instance],
     next: &AtomicUsize,
     reuse: Option<&reuse::Session<'_>>,
-) -> (Vec<Chunk>, Part, Vec<reuse::Kept>) {
+) -> (Vec<Chunk>, Part) {
     let (items, sigs) = (&inputs.hir.items, &inputs.typed.sigs);
     let _shapes = shapes::scope(sigs);
     let _queries = flux_solve::remember_solver_queries(items, sigs);
@@ -209,7 +203,7 @@ fn help<'a>(
     let symbols = Symbols::new(naming, definitions);
     let names = |id: flux_hir::ConstId| items.const_name(id);
     let mut ctx = Ctx::new(inputs, &symbols, &names);
-    let (chunks, kept) = drain(&mut ctx, instances, next, None, reuse);
+    let chunks = drain(&mut ctx, instances, next, None, reuse);
     let mut part = Part::take(&mut ctx);
     if ctx
         .compilation
@@ -218,7 +212,7 @@ fn help<'a>(
         part.location_ends = library_ir::take_location_ends(&mut ctx);
     }
     part.named = symbols.instances.take();
-    (chunks, part, kept)
+    (chunks, part)
 }
 
 /// What a helper's instances add to the module besides their functions.
@@ -252,33 +246,6 @@ impl Part {
             data: std::mem::take(&mut ctx.data),
             data_errors: std::mem::take(&mut ctx.data_errors),
         }
-    }
-
-    /// Whether a later build can copy this instance's part. A whole program
-    /// emits every static, so its pending statics need not be kept.
-    fn is_reusable(&self) -> bool {
-        self.call_hints.last.is_empty()
-            && self.call_hints.unwrap.is_empty()
-            && self.inline_refs.as_ref().is_none_or(FxHashMap::is_empty)
-            && self.push_layouts.is_empty()
-            && self.failures.is_empty()
-            && self.data_errors.is_empty()
-    }
-
-    fn append(&mut self, other: Part) {
-        self.named.extend(other.named);
-        self.call_hints.last.extend(other.call_hints.last);
-        self.call_hints.unwrap.extend(other.call_hints.unwrap);
-        if let (Some(refs), Some(other)) = (&mut self.inline_refs, other.inline_refs) {
-            refs.extend(other);
-        }
-        self.push_layouts.extend(other.push_layouts);
-        self.generated_functions.extend(other.generated_functions);
-        self.pending_statics.extend(other.pending_statics);
-        self.failures.extend(other.failures);
-        self.uses_abort |= other.uses_abort;
-        self.data.extend(other.data);
-        self.data_errors.extend(other.data_errors);
     }
 
     fn merge(self, ctx: &mut Ctx<'_>) {

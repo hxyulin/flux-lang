@@ -1736,15 +1736,47 @@ pub fn compile_native_pipelined(
                 metadata_published = true;
             }
             let object = if partitioned_program {
-                if kind == CrateType::Bin && body_cache.is_none() {
-                    // The lowered program owns its IR, and only a retained
-                    // build reads the imported MIR again. Free it while the
-                    // units compile: it is several hundred megabytes.
+                // The lowered program owns its IR, and only a retained
+                // build reads the imported MIR again. Free it while the
+                // units compile: it is several hundred megabytes. A program
+                // with summarized definitions lowers some of them first.
+                let release_mir = kind == CrateType::Bin && body_cache.is_none();
+                let summarized = lowered.summarized() > 0;
+                if release_mir && !summarized {
                     dependency_chunks = options
                         .timings
                         .then(|| mir.deferred_functions.chunk_counts());
                     flux_codegen::release(std::mem::take(&mut mir));
                 }
+                let optimization = options.object_options().optimization;
+                let lower_summarized =
+                    |lowered: &mut flux_codegen::LoweredCrate,
+                     symbols: Option<(&[usize], &[usize])>| {
+                        flux_codegen::lower_summarized(
+                            &hir,
+                            &typed,
+                            &mir,
+                            &identities,
+                            optimization,
+                            lowered,
+                            symbols,
+                        )
+                        .map_err(|_| "cannot lower crate".to_owned())
+                    };
+                let relower = || {
+                    flux_codegen::lower_program(
+                        &hir,
+                        &typed,
+                        &mir,
+                        &identities,
+                        optimization,
+                        None,
+                        None,
+                    )
+                    .map_err(|_| "cannot lower crate".to_owned())
+                };
+                let summaries_file = crate::backend_units::summaries_file(output);
+                let keeps_summaries = lowered.keeps_summaries();
                 let objects = timings.time("backend units (parallel inclusive)", || {
                     crate::backend_units::compile_program(
                         &mut lowered,
@@ -1755,8 +1787,19 @@ pub fn compile_native_pipelined(
                         output,
                         options.object_options(),
                         options.timings,
+                        keeps_summaries.then_some(crate::backend_units::Summarized {
+                            lower: &lower_summarized,
+                            relower: &relower,
+                            store: &summaries_file,
+                        }),
                     )
                 })?;
+                if release_mir && summarized {
+                    dependency_chunks = options
+                        .timings
+                        .then(|| mir.deferred_functions.chunk_counts());
+                    flux_codegen::release(std::mem::take(&mut mir));
+                }
                 // Freeing a whole program's functions takes about 0.2 s; the
                 // link does not need to wait for it.
                 flux_codegen::release(std::mem::take(&mut lowered.module));
@@ -1809,6 +1852,7 @@ pub fn compile_native_pipelined(
                             output,
                             object_options,
                             options.timings,
+                            None,
                         )
                     })?;
                     library_code = lowered.take_library_code();
@@ -2256,6 +2300,7 @@ fn compile_executable_object(
             output,
             options.object_options(),
             options.timings,
+            None,
         )
     })
 }
@@ -3884,6 +3929,8 @@ fn link_native_executable(
         });
         (warnings, native)
     };
+    // The writer of a whole program's lowering summaries ran beside the link.
+    crate::backend_units::finish_summaries();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if !link.options.optimized()
         && link.specialization.is_some()

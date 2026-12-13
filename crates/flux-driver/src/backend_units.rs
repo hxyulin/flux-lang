@@ -11,6 +11,77 @@ use flux_metadata::flib::ArchiveIndex;
 
 const VARIABLE: &str = "FLUX_BACKEND_UNITS";
 const VALUES_VARIABLE: &str = "FLUX_BACKEND_UNIT_VALUES";
+const SUMMARIES_VARIABLE: &str = "FLUX_LOWERING_SUMMARIES";
+
+/// What a build does with the lowering summaries of a whole program.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SummaryMode {
+    /// Lower every instance and keep no summaries.
+    Off,
+    /// Lower the instances that changed and the definitions of the units
+    /// that compile.
+    On,
+    /// As [`SummaryMode::On`], then lower every other definition too and
+    /// check it against its summary.
+    Verify,
+}
+
+impl SummaryMode {
+    pub(crate) fn requested() -> Result<Self, String> {
+        match std::env::var(SUMMARIES_VARIABLE).as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("1") => Ok(Self::On),
+            Ok("0") => Ok(Self::Off),
+            Ok("verify") => Ok(Self::Verify),
+            _ => Err(format!("{SUMMARIES_VARIABLE} must be `0`, `1` or `verify`")),
+        }
+    }
+}
+
+/// Lowers the definitions of a program that have only a summary and that
+/// the lists name: those that the units about to compile hold, and those
+/// they declare.
+pub(crate) type LowerSummarized<'a> = dyn Fn(&mut flux_codegen::LoweredCrate, Option<(&[usize], &[usize])>) -> Result<bool, String>
+    + 'a;
+
+/// How a whole program that keeps lowering summaries completes its module
+/// and stores this build's summaries.
+pub(crate) struct Summarized<'a> {
+    /// Lowers the definitions that have only a summary and that the lists
+    /// name, as [`flux_codegen::lower_summarized`] does. Returns whether
+    /// each one matched its summary.
+    pub(crate) lower: &'a LowerSummarized<'a>,
+    /// Lowers the program again, keeping and using no summaries.
+    pub(crate) relower: &'a dyn Fn() -> Result<flux_codegen::LoweredCrate, String>,
+    /// Where the next build reads this build's summaries.
+    pub(crate) store: &'a Path,
+}
+
+/// The file that keeps the lowering summaries of the program at `output`.
+pub(crate) fn summaries_file(output: &Path) -> PathBuf {
+    output.with_extension("lowering-summaries")
+}
+
+/// The fewest instances a whole program compiled as `units` needs for its
+/// build to keep lowering summaries: as many as make it compile in units.
+pub(crate) fn summarized_instances(units: NonZeroUsize) -> Result<usize, String> {
+    Ok(match (units.get(), requested()?) {
+        (1, _) => usize::MAX,
+        (_, Some(_)) => 0,
+        (_, None) => Program::Whole.min_functions(),
+    })
+}
+
+/// Threads that are writing the summaries of programs this process built.
+static SUMMARY_WRITERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Waits until the summaries of every program built so far are stored.
+pub(crate) fn finish_summaries() {
+    let writers = std::mem::take(&mut *SUMMARY_WRITERS.lock().unwrap_or_else(|e| e.into_inner()));
+    for writer in writers {
+        // A build without stored summaries lowers every instance again.
+        let _ = writer.join();
+    }
+}
 /// What [`compile_program`] compiles, which decides when it splits and what
 /// each unit copies.
 #[derive(Clone, Copy)]
@@ -307,9 +378,12 @@ pub(crate) fn compile_program(
     output: &Path,
     options: flux_codegen::ObjectOptions,
     timings: bool,
+    summarized: Option<Summarized<'_>>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    compile_program_files(lowered, count, kind, salt, target, output, options, timings)
-        .map(|(objects, _, _)| objects)
+    compile_program_files(
+        lowered, count, kind, salt, target, output, options, timings, summarized,
+    )
+    .map(|(objects, _, _)| objects)
 }
 
 /// A cached object file and the blake3 hash of its contents.
@@ -330,6 +404,7 @@ pub(crate) fn compile_program_files(
     output: &Path,
     options: flux_codegen::ObjectOptions,
     timings: bool,
+    summarized: Option<Summarized<'_>>,
 ) -> Result<ObjectsWithFiles, String> {
     let full = matches!(
         options.optimization,
@@ -404,15 +479,8 @@ pub(crate) fn compile_program_files(
             && count.get() > 2
         {
             flux_codegen::Partition::with_separate_entry(lowered, count, copies, salt)
-        } else if let Some(limit) = unit_values {
-            flux_codegen::Partition::balanced(
-                &lowered.module,
-                &lowered.call_hints,
-                count,
-                copies,
-                salt,
-                limit,
-            )
+        } else if matches!(kind, Program::Whole) {
+            flux_codegen::Partition::of_program(lowered, count, copies, salt, unit_values)
         } else {
             flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies, salt)
         }?;
@@ -445,6 +513,17 @@ pub(crate) fn compile_program_files(
         }
     });
     let Some((program, keys)) = planned.flatten() else {
+        // One module needs every definition, lowered as without summaries.
+        if lowered.keeps_summaries() {
+            let complete = match &summarized {
+                Some(summarized) => (summarized.lower)(lowered, None)?,
+                None => lowered.summarized() == 0,
+            };
+            if !complete {
+                let relower = summarized.ok_or("a summarized program needs its lowering")?;
+                *lowered = (relower.relower)()?;
+            }
+        }
         return flux_codegen::compile_lowered_object(lowered, target, options, None)
             .map(|object| (vec![object], None, false))
             .map_err(|e| e.to_string());
@@ -534,6 +613,7 @@ pub(crate) fn compile_program_files(
         Vec::new()
     };
     let isolated = program.isolates_entry_of(lowered);
+    let record = lowered.summarize(&program);
     let move_definitions = match kind {
         Program::DependencySpecializations => true,
         Program::Library => !lowered.can_retain_library_code(),
@@ -550,6 +630,49 @@ pub(crate) fn compile_program_files(
             )) {
         let begin = std::time::Instant::now();
         let plan = program.into_plan();
+        if lowered.summarized() > 0 {
+            let summarized = summarized
+                .as_ref()
+                .ok_or("a summarized program needs its lowering")?;
+            let mode = SummaryMode::requested()?;
+            let symbols = lowered.module.functions.len() + lowered.module.data.len();
+            let (held, declared) = match mode {
+                SummaryMode::Verify => ((0..symbols).collect(), Vec::new()),
+                _ => plan.definitions_read_by(missing.iter().map(|&(_, unit)| unit)),
+            };
+            let absent = lowered.summarized();
+            if !(summarized.lower)(lowered, Some((&held, &declared)))? {
+                if timings || mode == SummaryMode::Verify {
+                    eprintln!("lowering summaries are out of date; lowering every instance");
+                }
+                // The plan and the keys describe the summaries, not the
+                // program. Plan again from a module that has every body.
+                let _ = std::fs::remove_file(summarized.store);
+                *lowered = (summarized.relower)()?;
+                return compile_program_files(
+                    lowered, count, kind, salt, target, output, options, timings, None,
+                );
+            }
+            if timings {
+                eprintln!(
+                    "lowered {} of {absent} summarized definitions: {:.2?}",
+                    absent - lowered.summarized(),
+                    begin.elapsed()
+                );
+            }
+        }
+        if let (Some(record), Some(summarized)) = (record, &summarized) {
+            let file = summarized.store.to_owned();
+            let store = Box::new(move |bytes: Vec<u8>| {
+                // The file is disposable: without it, or with one for other
+                // inputs, the next build lowers every instance.
+                let _ = flib::write_cache(&file, &bytes);
+            });
+            if let Some(writer) = record.keep(store) {
+                let mut writers = SUMMARY_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+                writers.push(writer);
+            }
+        }
         let module = lowered.take_module_for_units();
         let units = plan.move_modules(module, missing.iter().map(|&(_, unit)| unit));
         if timings {

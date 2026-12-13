@@ -396,7 +396,7 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
         let units = std::fs::read_dir(executable.with_extension("backend-units")).unwrap();
         let files = units.count();
         if unit_values.is_some() {
-            assert!(files > 16 && files % 2 == 0, "{name}: {files}");
+            assert!(files > 16 && files.is_multiple_of(2), "{name}: {files}");
         } else {
             assert_eq!(files, 16, "{name}");
         }
@@ -432,6 +432,147 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
         .unwrap();
     assert!(reused < units, "{stderr}");
     assert_eq!(units > 8, unit_values.is_some(), "{stderr}");
+}
+
+/// A whole program in units keeps a summary of each lowered instance. After
+/// a body edit in a dependency, a build lowers that crate's functions and
+/// the definitions of the units that compile, and its executable is the one
+/// that lowering every instance builds.
+#[test]
+fn whole_programs_lower_only_what_an_edit_reaches() {
+    let scratch =
+        support::scratch::Scratch::new(std::env::temp_dir().join("flux-lowering-summaries"));
+    let root = scratch.path();
+    for directory in ["src", "base/src"] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nbase={path='base'}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("base/Cargo.toml"),
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['base']\n\
+         [[package]]\nname='base'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    // A native link request selects whole-program lowering.
+    std::fs::write(
+        root.join("build.rs"),
+        "fn main(){println!(\"cargo:rustc-link-search=native={}\",std::env::var(\"CARGO_MANIFEST_DIR\").unwrap());}",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() { println!(\"{} {} {}\", base::value(), base::generic(5u8), base::text()); }\n",
+    )
+    .unwrap();
+    let base = |value: &str, text: &str| {
+        std::fs::write(
+            root.join("base/src/lib.rs"),
+            format!(
+                "pub fn value() -> u32 {{ {value} }}\n\
+                 pub fn text() -> &'static str {{ \"{text}\" }}\n\
+                 pub fn add_one(x: u32) -> u32 {{ x + 1 }}\n\
+                 pub fn generic<T: Into<u32>>(x: T) -> u32 {{ x.into() + 10 }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let executable = root.join("target/flux/debug/app");
+    let summaries = executable.with_extension("lowering-summaries");
+    // Builds, runs the program, and returns the build's messages and how
+    // many instances kept their summaries.
+    let build = |mode: Option<&str>, expected: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command
+            .args(["build", "--offline", "-j2", "--timings", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .env("FLUX_BACKEND_UNITS", "4")
+            .env("FLUX_DAEMON", "0")
+            .env_remove("FLUX_LOWERING_SUMMARIES");
+        if let Some(mode) = mode {
+            command.env("FLUX_LOWERING_SUMMARIES", mode);
+        }
+        let output = support::process::run(&mut command, root, "build", Duration::from_secs(300))
+            .completed();
+        support::oracle::success(&output, "whole program with summaries");
+        let actual = Command::new(&executable).output().unwrap();
+        support::oracle::success(&actual, "app");
+        assert_eq!(String::from_utf8_lossy(&actual.stdout), expected);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let app = stderr.rsplit("Compiling app").next().unwrap();
+        let reused = app
+            .lines()
+            .find_map(|line| line.strip_prefix("lowering reused "))
+            .map(|line| {
+                let counts = line.trim_end_matches(" instances");
+                let (reused, total) = counts.split_once('/').unwrap();
+                (
+                    reused.parse::<usize>().unwrap(),
+                    total.parse::<usize>().unwrap(),
+                )
+            });
+        (app.to_owned(), reused)
+    };
+    // Lowers every instance of the same sources and compares the result.
+    let matches_full_lowering = |expected: &str| {
+        let lazy = std::fs::read(&executable).unwrap();
+        std::fs::remove_file(&summaries).unwrap();
+        let mut record = executable.clone().into_os_string();
+        record.push(".fresh.json");
+        std::fs::remove_file(record).unwrap();
+        let (stderr, reused) = build(None, expected);
+        assert_eq!(reused.unwrap().0, 0, "{stderr}");
+        let units = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("backend units reused: "))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let (reused, total) = units[..units.find(',').unwrap()].split_once('/').unwrap();
+        assert_eq!(reused, total, "{stderr}");
+        assert!(
+            lazy == std::fs::read(&executable).unwrap(),
+            "lowering every instance built another executable"
+        );
+    };
+
+    base("add_one(0)", "one");
+    let (stderr, reused) = build(None, "1 15 one\n");
+    assert_eq!(reused.unwrap().0, 0, "{stderr}");
+    assert!(summaries.is_file());
+
+    base("add_one(2)", "one");
+    let (stderr, reused) = build(None, "3 15 one\n");
+    let (reused, total) = reused.unwrap();
+    assert!(0 < reused && reused < total, "{stderr}");
+    assert!(stderr.contains(" summarized definitions"), "{stderr}");
+    matches_full_lowering("3 15 one\n");
+
+    // A new instance and a new constant. `verify` lowers every summarized
+    // definition and compares it with its summary.
+    base("generic(7u16) + add_one(2)", "two words");
+    let (stderr, reused) = build(Some("verify"), "20 15 two words\n");
+    assert!(reused.unwrap().0 > 0, "{stderr}");
+    assert!(!stderr.contains("out of date"), "{stderr}");
+    matches_full_lowering("20 15 two words\n");
+
+    // Half a file is no summaries at all.
+    let bytes = std::fs::read(&summaries).unwrap();
+    std::fs::write(&summaries, &bytes[..bytes.len() / 2]).unwrap();
+    base("add_one(3)", "two words");
+    let (stderr, reused) = build(None, "4 15 two words\n");
+    assert_eq!(reused.unwrap().0, 0, "{stderr}");
+
+    base("add_one(4)", "two words");
+    let (stderr, reused) = build(Some("0"), "5 15 two words\n");
+    assert!(reused.is_none(), "{stderr}");
 }
 
 /// Builds `text` as a package split into eight units, then applies each edit

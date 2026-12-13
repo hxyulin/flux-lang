@@ -95,20 +95,32 @@ configuration and published dependency hashes, it links again from those files
 also match, because its own objects define the generic instances its
 dependencies need and import the ones they define.
 
+An unoptimized whole program that compiles in units lowers only what an edit
+reaches (`flux-codegen/src/lower/reuse.rs`, `lower/lazy.rs`, `summary.rs`).
+Unit placement and unit keys read a definition's name, what it refers to, a
+hash of its contents and a few flags, never its body. A build keeps these
+summaries, with the definitions each instance made, in
+`<executable>.lowering-summaries`. Lowering an instance reads its own MIR body,
+what the crates' interface hashes cover, and which instances are reified,
+because that picks a callee's calling convention. The environment key hashes
+the compiler, the configuration, every dependency's published hash, the
+crate's own hash against those, and the reified symbols. A body inside a
+crate's interface needs no identity of its own; any other body is identified
+by its crate's content hash. In the next build, an instance with the same
+environment, symbol and body identity is not lowered: its functions, and the
+helpers and data they reach, enter the module as names with summaries. The
+units are planned from summaries and lowered definitions alike. The
+definitions that the units without a cached object hold or declare are then
+lowered and compared with the hashes in their summaries; if one differs, the
+build lowers every instance instead. In such a program a function keeps the
+attributes of its callees as lowering wrote them, and each unit sets them from
+its own definitions and declarations, which its key covers. Building `fluxc`
+after an edit in `flux-cli`, 460 of 288,724 instances are lowered, then 12,076
+definitions for the one unit that compiles.
+
 `flux daemon` (`flux-cli/src/daemon.rs`) runs builds in one long-lived process,
-which receives each client's standard streams over a Unix socket. There,
-lowering an unoptimized whole program keeps each instance's keel functions,
-generated helpers and data in memory (`flux-codegen/src/lower/reuse.rs`). Such
-lowering reads an instance's own MIR body, what the crates' interface hashes
-cover, and which instances are reified, because that picks a callee's calling
-convention. The environment key hashes the compiler, the configuration, every
-dependency's published hash, the crate's own hash against those, and the
-reified symbols. An instance with the same environment, symbol and body
-identity copies its last result. A body inside a crate's interface needs no
-identity of its own; any other body is identified by its crate's content hash.
-Each reused or lowered instance starts from empty memo tables, so its entry
-holds every data object and helper it uses; the module deduplicates them by
-name as it does for parallel workers.
+which receives each client's standard streams over a Unix socket. It keeps the
+summaries of the last four programs in memory and writes no file for them.
 
 Between requests the daemon polls the sources of the local packages the last
 build planned (`daemon::watch_packages`, called by the planner) and, once they

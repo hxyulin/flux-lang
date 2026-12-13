@@ -2701,14 +2701,18 @@ fn reused(stderr: &str) -> (usize, usize) {
     (reused.parse().unwrap(), total.parse().unwrap())
 }
 
-/// Builds `app` again without the daemon and checks that the executable is
-/// the same.
-fn matches_local_build(root: &Path, socket: &Path) {
+/// A program this small compiles as one module unless it asks for units,
+/// and only a program in units keeps lowering summaries.
+const UNITS: &[(&str, &str)] = &[("FLUX_BACKEND_UNITS", "4")];
+
+/// Builds `app` again without the daemon, in the `environment` of the
+/// daemon's build, and checks that the executable is the same.
+fn matches_local_build(root: &Path, socket: &Path, environment: &[(&str, &str)]) {
     let daemon = std::fs::read(executable(root)).unwrap();
     let mut record = executable(root).into_os_string();
     record.push(".fresh.json");
     std::fs::remove_file(record).unwrap();
-    let (stderr, _) = build(root, socket, true);
+    let (stderr, _) = build_with_environment(root, socket, true, environment);
     assert!(stderr.contains("Compiling app"), "{stderr}");
     assert!(
         daemon == std::fs::read(executable(root)).unwrap(),
@@ -2725,32 +2729,35 @@ fn daemon_reuses_unchanged_instances() {
     // Socket paths are limited to about 100 bytes.
     let socket = std::env::temp_dir().join(format!("fxd-{}.sock", std::process::id()));
     // A background build could find the edits below first.
-    let _daemon = Daemon::start(root, socket.clone(), false);
+    let _daemon = Daemon::start_with_environment(root, socket.clone(), false, UNITS);
+    let build = |root, socket| build_with_environment(root, socket, false, UNITS);
 
-    let (stderr, output) = build(root, &socket, false);
+    let (stderr, output) = build(root, &socket);
     assert_eq!(output, "1 15 2\n");
     assert_eq!(reused(&stderr).0, 0, "{stderr}");
 
-    // A body edit in a dependency lowers that body again and copies the rest.
+    // A body edit in a dependency lowers that body again, and of the rest
+    // only what the units that compile hold.
     base(root, "add_one(2)", 10);
-    let (stderr, output) = build(root, &socket, false);
+    let (stderr, output) = build(root, &socket);
     assert_eq!(output, "3 15 2\n");
     let (reused, total) = reused(&stderr);
     assert!(0 < reused && reused < total, "{stderr}");
-    matches_local_build(root, &socket);
+    assert!(stderr.contains(" summarized definitions"), "{stderr}");
+    matches_local_build(root, &socket, UNITS);
 
     // An interface edit changes what every instance may read.
     base(root, "add_one(2)", 20);
-    let (stderr, output) = build(root, &socket, false);
+    let (stderr, output) = build(root, &socket);
     assert_eq!(output, "3 25 2\n");
     assert_eq!(self::reused(&stderr).0, 0, "{stderr}");
 
     // Taking `add_one`'s address changes its convention, which `main`'s call
     // to it uses, though no interface changes.
     base(root, "let f: fn(u32) -> u32 = add_one; f(2)", 20);
-    let (_, output) = build(root, &socket, false);
+    let (_, output) = build(root, &socket);
     assert_eq!(output, "3 25 2\n");
-    matches_local_build(root, &socket);
+    matches_local_build(root, &socket, UNITS);
 }
 
 #[test]
@@ -3045,7 +3052,7 @@ fn daemon_check_reuses_unchanged_function_inference() {
     );
     let (stderr, _) = build(root, &socket, false);
     assert!(reused_mir(&stderr) >= 2, "{stderr}");
-    matches_local_build(root, &socket);
+    matches_local_build(root, &socket, &[]);
 
     source("let _: u32 = false;");
     let (ok, stderr) = check(false);

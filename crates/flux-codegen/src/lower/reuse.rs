@@ -1,5 +1,5 @@
-//! Keel functions that a long-lived process keeps between builds of a whole
-//! program.
+//! What a build of a whole program keeps of each lowered instance, so that
+//! the next build lowers only the instances whose inputs changed.
 //!
 //! Without optimization, lowering an instance of a whole program reads its
 //! own MIR body and what the crates' interface hashes cover: items,
@@ -7,19 +7,24 @@
 //! constants. It also reads which instances are reified, because that picks
 //! a callee's calling convention. The caller hashes the interfaces and the
 //! configuration into an environment, and lowering adds the reified set.
-//! An instance is then keyed by its symbol and the identity of its body, and
-//! one with the same key gets the functions and data it made last time.
+//! An instance is then keyed by its symbol and the identity of its body.
+//!
+//! A [`Generation`] holds, for each instance of one build, the entries of
+//! its functions in the build's [`Table`] and of the generated functions and
+//! the data they reach. A later build with the same environment gives an
+//! unchanged instance those entries and no body; see [`crate::summary`]. A
+//! long-lived process keeps the generation in memory, and any other build
+//! reads and writes it through its caller.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use keel_ir::{DataObject, Function};
-use rustc_hash::FxHashMap;
-
 use flux_hir::FunctionId;
 
-/// What lets [`crate::lower_program`] reuse the instances of an earlier build
-/// in this process.
+use crate::summary::{ABSENT, Strings, Table};
+
+/// What lets [`crate::lower_program`] skip the unchanged instances of an
+/// earlier build.
 pub struct ProgramReuse<'a> {
     /// Names the program among the others this process builds.
     pub program: [u8; 32],
@@ -28,6 +33,15 @@ pub struct ProgramReuse<'a> {
     /// The identity of a function's body: [`COVERED`] when the environment
     /// covers it, or `None` when it is unknown and must be lowered again.
     pub body: &'a (dyn Fn(FunctionId) -> Option<[u8; 32]> + Sync),
+    /// Reads what [`crate::SummaryRecord::keep`] gave the last build to
+    /// store. A process that [`enable`]d reuse keeps it in memory
+    /// and does not ask.
+    pub stored: &'a (dyn Fn() -> Option<Vec<u8>> + Sync),
+    /// The fewest instances a program has to have: a smaller one compiles
+    /// as one module, which needs every body.
+    pub min_instances: usize,
+    /// Lower every instance, whatever the last build kept.
+    pub fresh: bool,
 }
 
 /// The body identity of a function whose body the environment covers.
@@ -45,70 +59,358 @@ static PROGRAMS: Mutex<Vec<([u8; 32], Arc<Generation>)>> = Mutex::new(Vec::new()
 /// How many programs keep their instances. A build script is a program too.
 const PROGRAMS_KEPT: usize = 4;
 
-/// Keeps lowered instances for later builds in this process.
+/// Keeps the summaries of lowered programs in this process for its later
+/// builds.
 pub fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
-pub(super) fn enabled() -> bool {
+fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
 /// What one build of a program lowered.
-struct Generation {
+pub(crate) struct Generation {
     sequence: u64,
     environment: [u8; 32],
-    instances: FxHashMap<String, Arc<Entry>>,
+    pub(crate) table: Arc<Table>,
+    /// A hash of each instance's symbol, ascending.
+    keys: Vec<u64>,
+    names: Strings,
+    bodies: Vec<[u8; 32]>,
+    /// The entries of an instance's function and of its pointer wrapper.
+    functions: Vec<[u32; 2]>,
+    /// The entries of the generated functions and the data that an
+    /// instance's functions reach without passing another instance.
+    made_ends: Vec<u32>,
+    made: Vec<u32>,
+    /// The table's names, of definitions and declarations, in order of text.
+    by_name: Vec<u32>,
 }
 
-/// What lowering one instance made.
-pub(super) struct Entry {
-    body: [u8; 32],
-    pub(super) functions: Vec<Function>,
-    pub(super) generated: Vec<Function>,
-    pub(super) data: Vec<DataObject>,
-    pub(super) uses_abort: bool,
+/// An instance of the build that [`Recorder::record`] describes.
+pub(crate) struct Recorded {
+    pub(crate) symbol: String,
+    pub(crate) body: [u8; 32],
+    /// The module symbols of its functions.
+    pub(crate) functions: [u32; 2],
 }
 
-pub(super) type Kept = (String, Arc<Entry>);
+fn key(symbol: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    symbol.hash(&mut hasher);
+    hasher.finish()
+}
 
-/// One build's view of the instances kept from the last.
+impl Generation {
+    /// The instance named `symbol`, if its body is `body`.
+    fn find(&self, symbol: &str, body: [u8; 32]) -> Option<usize> {
+        let key = key(symbol);
+        let first = self.keys.partition_point(|&other| other < key);
+        (first..self.keys.len())
+            .take_while(|&instance| self.keys[instance] == key)
+            .find(|&instance| self.names.get(instance) == symbol)
+            .filter(|&instance| self.bodies[instance] == body)
+    }
+
+    /// The table's definition or declaration named `name`.
+    pub(crate) fn named(&self, name: &str) -> Option<usize> {
+        let names = &self.table.names;
+        let found = self
+            .by_name
+            .binary_search_by(|&other| names.get(other as usize).cmp(name));
+        found.ok().map(|index| self.by_name[index] as usize)
+    }
+
+    /// The entries of an instance's functions.
+    pub(crate) fn functions(&self, instance: usize) -> impl Iterator<Item = u32> {
+        self.functions[instance]
+            .into_iter()
+            .filter(|&entry| entry != ABSENT)
+    }
+
+    /// The entries of what an instance's functions reach.
+    pub(crate) fn made(&self, instance: usize) -> &[u32] {
+        let start = match instance {
+            0 => 0,
+            _ => self.made_ends[instance - 1] as usize,
+        };
+        &self.made[start..self.made_ends[instance] as usize]
+    }
+
+    /// `instances` of a build whose definitions are `table`'s. A definition
+    /// in `boundary` is made anew by every build: an instance's function,
+    /// the entry point or a static.
+    fn new(
+        sequence: u64,
+        environment: [u8; 32],
+        table: Table,
+        mut instances: Vec<Recorded>,
+        boundary: &[bool],
+    ) -> Self {
+        let mut keyed: Vec<(u64, usize)> = instances
+            .iter()
+            .enumerate()
+            .map(|(index, instance)| (key(&instance.symbol), index))
+            .collect();
+        keyed.sort_unstable();
+        let definitions = table.definitions();
+        let mut generation = Generation {
+            sequence,
+            environment,
+            table: Arc::new(Table::default()),
+            keys: Vec::with_capacity(instances.len()),
+            names: Strings::default(),
+            bodies: Vec::with_capacity(instances.len()),
+            functions: Vec::with_capacity(instances.len()),
+            made_ends: Vec::with_capacity(instances.len()),
+            made: Vec::new(),
+            by_name: (0..table.names.len() as u32).collect(),
+        };
+        let names = &table.names;
+        generation
+            .by_name
+            .sort_unstable_by(|&a, &b| names.get(a as usize).cmp(names.get(b as usize)));
+        // The instance that last reached each definition.
+        let mut reached = vec![ABSENT; definitions];
+        let mut pending = Vec::new();
+        for (key, index) in keyed {
+            let instance = &mut instances[index];
+            generation.keys.push(key);
+            generation.names.push(&instance.symbol);
+            instance.symbol = String::new();
+            generation.bodies.push(instance.body);
+            generation.functions.push(instance.functions);
+            let first = generation.made.len();
+            pending.extend(instance.functions.into_iter().filter(|&f| f != ABSENT));
+            while let Some(symbol) = pending.pop() {
+                for &target in table.references(symbol as usize) {
+                    let target = target as usize;
+                    if target < definitions && !boundary[target] && reached[target] != index as u32
+                    {
+                        reached[target] = index as u32;
+                        generation.made.push(target as u32);
+                        pending.push(target as u32);
+                    }
+                }
+            }
+            generation.made[first..].sort_unstable();
+            generation.made_ends.push(generation.made.len() as u32);
+        }
+        generation.table = Arc::new(table);
+        generation
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let table = &*self.table;
+        let mut out = Vec::with_capacity(
+            table.names.bytes.len()
+                + self.names.bytes.len()
+                + 80 * table.definitions()
+                + 4 * (table.references.len() + self.made.len())
+                + 60 * self.keys.len(),
+        );
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&self.environment);
+        for strings in [&table.names, &self.names] {
+            write_u32s(&mut out, &strings.ends);
+            write_bytes(&mut out, &strings.bytes);
+        }
+        write_bytes(&mut out, &table.flags);
+        write_u32s(&mut out, &table.weights);
+        write_bytes(&mut out, table.hashes.as_flattened());
+        write_bytes(&mut out, table.declarations.as_flattened());
+        write_u32s(&mut out, &table.reference_ends);
+        write_u32s(&mut out, &table.references);
+        write_bytes(&mut out, self.bodies.as_flattened());
+        write_u32s(&mut out, self.functions.as_flattened());
+        write_u32s(&mut out, &self.made_ends);
+        write_u32s(&mut out, &self.made);
+        write_u32s(&mut out, &self.by_name);
+        out
+    }
+
+    /// The generation that [`Generation::encode`] wrote, if `bytes` are one
+    /// for `environment`. The symbol hashes are not stored: another build of
+    /// the compiler may hash differently.
+    fn decode(bytes: &[u8], environment: [u8; 32], sequence: u64) -> Option<Self> {
+        let mut input = bytes.strip_prefix(MAGIC)?;
+        if input.get(..32)? != environment {
+            return None;
+        }
+        input = &input[32..];
+        let mut strings = || {
+            Some(Strings {
+                ends: read_u32s(&mut input)?,
+                bytes: read_bytes(&mut input)?.to_vec(),
+            })
+        };
+        let (symbols, names) = (strings()?, strings()?);
+        let table = Table {
+            names: symbols,
+            flags: read_bytes(&mut input)?.to_vec(),
+            weights: read_u32s(&mut input)?,
+            hashes: read_hashes(&mut input)?,
+            declarations: read_hashes(&mut input)?,
+            reference_ends: read_u32s(&mut input)?,
+            references: read_u32s(&mut input)?,
+        };
+        let bodies = read_hashes(&mut input)?;
+        let pairs = read_u32s(&mut input)?;
+        let (functions, rest) = pairs.as_chunks::<2>();
+        let functions = functions.to_vec();
+        if !rest.is_empty() {
+            return None;
+        }
+        let made_ends = read_u32s(&mut input)?;
+        let made = read_u32s(&mut input)?;
+        let by_name = read_u32s(&mut input)?;
+        let instances = names.len();
+        let definitions = table.definitions();
+        let defined = |&entry: &u32| (entry as usize) < definitions;
+        let mut start = 0;
+        let valid = input.is_empty()
+            && table.is_valid()
+            && names.is_valid()
+            && bodies.len() == instances
+            && functions.len() == instances
+            && made_ends.len() == instances
+            && functions
+                .iter()
+                .all(|[first, second]| defined(first) && (*second == ABSENT || defined(second)))
+            && made_ends.iter().all(|&end| {
+                let ordered = start <= end && end as usize <= made.len();
+                start = end;
+                ordered
+            })
+            && made.iter().all(defined)
+            && by_name.len() == table.names.len()
+            && by_name
+                .iter()
+                .all(|&name| (name as usize) < table.names.len());
+        if !valid {
+            return None;
+        }
+        let keys: Vec<u64> = (0..instances).map(|index| key(names.get(index))).collect();
+        // A file written by this compiler is in key order already.
+        if !keys.is_sorted() {
+            return None;
+        }
+        Some(Generation {
+            sequence,
+            environment,
+            table: Arc::new(table),
+            keys,
+            names,
+            bodies,
+            functions,
+            made_ends,
+            made,
+            by_name,
+        })
+    }
+}
+
+const MAGIC: &[u8] = b"flux-lowering-summaries-v1\n";
+
+fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn write_u32s(out: &mut Vec<u8>, values: &[u32]) {
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+}
+
+fn read_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (len, rest) = input.split_first_chunk::<8>()?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+    let (bytes, rest) = rest.split_at_checked(len)?;
+    *input = rest;
+    Some(bytes)
+}
+
+fn read_u32s(input: &mut &[u8]) -> Option<Vec<u32>> {
+    let (len, rest) = input.split_first_chunk::<8>()?;
+    let len = usize::try_from(u64::from_le_bytes(*len)).ok()?;
+    let (bytes, rest) = rest.split_at_checked(len.checked_mul(4)?)?;
+    *input = rest;
+    let (values, _) = bytes.as_chunks::<4>();
+    Some(
+        values
+            .iter()
+            .map(|&value| u32::from_le_bytes(value))
+            .collect(),
+    )
+}
+
+fn read_hashes(input: &mut &[u8]) -> Option<Vec<[u8; 32]>> {
+    let (hashes, rest) = read_bytes(input)?.as_chunks::<32>();
+    rest.is_empty().then(|| hashes.to_vec())
+}
+
+/// One build's view of the last build's generation.
 pub(super) struct Session<'a> {
-    sequence: u64,
-    program: [u8; 32],
-    environment: [u8; 32],
     body: &'a (dyn Fn(FunctionId) -> Option<[u8; 32]> + Sync),
-    previous: Option<Arc<Generation>>,
+    pub(super) previous: Option<Arc<Generation>>,
     reused: AtomicUsize,
 }
 
+/// Stores the generation of the build a [`Session`] served.
+pub(crate) struct Recorder {
+    sequence: u64,
+    program: [u8; 32],
+    environment: [u8; 32],
+}
+
+/// Receives the encoded summaries of a build outside a long-lived process.
+pub type StoreSummaries = Box<dyn FnOnce(Vec<u8>) + Send>;
+
 impl<'a> Session<'a> {
-    /// `reified` is the sorted symbols of the reified instances.
-    pub(super) fn start(reuse: &ProgramReuse<'a>, reified: &[String]) -> Self {
+    /// `reified` is the sorted symbols of the reified instances. A `fresh`
+    /// session finds no instance of the last build.
+    pub(super) fn start(
+        reuse: &ProgramReuse<'a>,
+        reified: &[String],
+        fresh: bool,
+    ) -> (Self, Recorder) {
         let sequence = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let mut key = Vec::with_capacity(64 + reified.len() * 64);
-        key.extend_from_slice(b"flux-lowering-reuse-v1");
+        key.extend_from_slice(b"flux-lowering-reuse-v2");
         key.extend_from_slice(&reuse.environment);
         for symbol in reified {
             key.extend_from_slice(&(symbol.len() as u64).to_le_bytes());
             key.extend_from_slice(symbol.as_bytes());
         }
         let environment = crate::digest::digest(&key);
-        let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = programs
-            .iter()
-            .find(|(program, generation)| {
-                *program == reuse.program && generation.environment == environment
-            })
-            .map(|(_, generation)| Arc::clone(generation));
-        Session {
-            sequence,
-            program: reuse.program,
-            environment,
+        let previous = if fresh {
+            None
+        } else if enabled() {
+            let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+            programs
+                .iter()
+                .find(|(program, generation)| {
+                    *program == reuse.program && generation.environment == environment
+                })
+                .map(|(_, generation)| Arc::clone(generation))
+        } else {
+            (reuse.stored)()
+                .and_then(|bytes| Generation::decode(&bytes, environment, sequence))
+                .map(Arc::new)
+        };
+        let session = Session {
             body: reuse.body,
             previous,
             reused: AtomicUsize::new(0),
-        }
+        };
+        let recorder = Recorder {
+            sequence,
+            program: reuse.program,
+            environment,
+        };
+        (session, recorder)
     }
 
     /// The identity of `function`'s body, if it is known.
@@ -116,39 +418,52 @@ impl<'a> Session<'a> {
         (self.body)(function)
     }
 
-    /// The entry of the instance named `symbol`, if its body is unchanged.
-    pub(super) fn reusable(&self, symbol: &str, body: [u8; 32]) -> Option<&Arc<Entry>> {
-        let entry = self.previous.as_ref()?.instances.get(symbol)?;
-        if entry.body != body {
-            return None;
-        }
+    /// The last build's instance named `symbol`, if its body is unchanged.
+    pub(super) fn reusable(&self, symbol: &str, body: [u8; 32]) -> Option<usize> {
+        let instance = self.previous.as_ref()?.find(symbol, body)?;
         self.reused.fetch_add(1, Ordering::Relaxed);
-        Some(entry)
+        Some(instance)
     }
 
     /// How many instances came from the last build.
     pub(super) fn reused(&self) -> usize {
         self.reused.load(Ordering::Relaxed)
     }
+}
 
-    /// Keeps this build's instances in place of the last build's. The build
-    /// does not wait: until the new generation is stored, a later build of
-    /// the program finds the old one or none, and lowers more.
-    pub(super) fn finish(self, kept: Vec<Kept>) {
-        let (sequence, program, environment) = (self.sequence, self.program, self.environment);
-        drop(self);
-        let store = move || {
-            let generation = Arc::new(Generation {
-                sequence,
-                environment,
-                instances: kept.into_iter().collect(),
-            });
-            store_generation(program, generation);
+impl Recorder {
+    /// Keeps this build's instances in place of the last build's. A
+    /// long-lived process does not wait for it: until the new generation is
+    /// stored, a later build of the program finds the old one or none, and
+    /// lowers more. Any other build gets the thread that calls `store`, and
+    /// has to wait for it before the process ends.
+    pub(crate) fn record(
+        self,
+        table: Table,
+        instances: Vec<Recorded>,
+        boundary: Vec<bool>,
+        store: StoreSummaries,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let Recorder {
+            sequence,
+            program,
+            environment,
+        } = self;
+        let memory = enabled();
+        let work = move || {
+            let generation = Generation::new(sequence, environment, table, instances, &boundary);
+            if memory {
+                store_generation(program, Arc::new(generation));
+            } else {
+                store(generation.encode());
+            }
         };
         // Without a thread, the next build lowers everything again.
-        let _ = std::thread::Builder::new()
-            .name("flux lowering reuse".into())
-            .spawn(store);
+        let thread = std::thread::Builder::new()
+            .name("flux lowering summaries".into())
+            .spawn(work)
+            .ok();
+        thread.filter(|_| !memory)
     }
 }
 
@@ -174,27 +489,14 @@ fn store_generation(program: [u8; 32], generation: Arc<Generation>) {
     };
 }
 
-impl Entry {
-    pub(super) fn new(
-        body: [u8; 32],
-        functions: Vec<Function>,
-        generated: Vec<Function>,
-        data: Vec<DataObject>,
-        uses_abort: bool,
-    ) -> Self {
-        Entry {
-            body,
-            functions,
-            generated,
-            data,
-            uses_abort,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty(sequence: u64, environment: [u8; 32]) -> Arc<Generation> {
+        let generation = Generation::new(sequence, environment, Table::default(), Vec::new(), &[]);
+        Arc::new(generation)
+    }
 
     #[test]
     fn older_generation_does_not_overwrite_newer_generation() {
@@ -205,22 +507,8 @@ mod tests {
         let newer = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
 
         // Simulate the newer build storing first, then the older build's thread arriving late.
-        store_generation(
-            program,
-            Arc::new(Generation {
-                sequence: newer,
-                environment: env_new,
-                instances: FxHashMap::default(),
-            }),
-        );
-        store_generation(
-            program,
-            Arc::new(Generation {
-                sequence: older,
-                environment: env_old,
-                instances: FxHashMap::default(),
-            }),
-        );
+        store_generation(program, empty(newer, env_new));
+        store_generation(program, empty(older, env_old));
 
         let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
         let stored = programs
@@ -228,5 +516,69 @@ mod tests {
             .find(|(key, _)| *key == program)
             .map(|(_, g)| (g.sequence, g.environment));
         assert_eq!(stored, Some((newer, env_new)));
+    }
+
+    /// Two instances share a generated function, which reaches a constant;
+    /// a static and the other instance bound what each one made.
+    fn sample() -> Generation {
+        let mut table = Table::default();
+        // 0 `a`, 1 `b`, 2 generated, 3 constant, 4 static; 5 is a declaration.
+        for name in ["a", "b", "shim", "constant", "static", "abort"] {
+            table.names.push(name);
+        }
+        table.flags = vec![0, 0, 0, crate::summary::DATA, crate::summary::DATA];
+        table.weights = vec![3, 4, 1, 0, 0];
+        table.hashes = (0..5).map(|index| [index; 32]).collect();
+        table.declarations = (0..5).map(|index| [index + 8; 32]).collect();
+        for references in [&[1, 2, 5][..], &[2, 4], &[3], &[], &[3]] {
+            table.references.extend_from_slice(references);
+            table.reference_ends.push(table.references.len() as u32);
+        }
+        let instance = |symbol: &str, function| Recorded {
+            symbol: symbol.to_owned(),
+            body: [function as u8 + 1; 32],
+            functions: [function, ABSENT],
+        };
+        let boundary = [true, true, false, false, true];
+        let instances = vec![instance("a", 0), instance("b", 1)];
+        Generation::new(7, [9; 32], table, instances, &boundary)
+    }
+
+    #[test]
+    fn an_instance_makes_what_its_functions_reach_before_another_instance() {
+        let generation = sample();
+        for (symbol, function) in [("a", 0u32), ("b", 1)] {
+            let instance = generation.find(symbol, [function as u8 + 1; 32]).unwrap();
+            assert_eq!(
+                generation.functions(instance).collect::<Vec<_>>(),
+                [function]
+            );
+            // The static's constant is the static's to make.
+            assert_eq!(generation.made(instance), [2, 3]);
+            assert!(generation.find(symbol, [0x55; 32]).is_none());
+        }
+        assert!(generation.find("c", [1; 32]).is_none());
+    }
+
+    #[test]
+    fn a_stored_generation_reads_back_for_its_environment_only() {
+        let generation = sample();
+        let bytes = generation.encode();
+        assert!(Generation::decode(&bytes, [8; 32], 1).is_none());
+        assert!(Generation::decode(&bytes[..bytes.len() - 1], [9; 32], 1).is_none());
+        let read = Generation::decode(&bytes, [9; 32], 1).unwrap();
+        assert_eq!(read.encode(), bytes);
+        let instance = read.find("b", [2; 32]).unwrap();
+        assert_eq!(read.made(instance), [2, 3]);
+        assert_eq!(read.table.references(0), [1, 2, 5]);
+        assert_eq!(read.table.names.get(5), "abort");
+        assert_eq!(read.named("constant"), Some(3));
+        assert_eq!(read.named("abort"), Some(5));
+        assert_eq!(read.named("absent"), None);
+
+        // A reference past the last name cannot come from this compiler.
+        let mut broken = sample();
+        Arc::get_mut(&mut broken.table).unwrap().references[0] = 6;
+        assert!(Generation::decode(&broken.encode(), [9; 32], 1).is_none());
     }
 }

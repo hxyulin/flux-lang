@@ -37,14 +37,16 @@ mod const_data;
 mod deferred_copy;
 mod entry;
 mod instances;
+mod lazy;
 mod library_collection;
 mod library_ir;
 mod mangle;
 mod reuse;
 mod simd;
 mod storage;
+pub use lazy::{SummaryRecord, lower_summarized};
 pub use library_ir::{LibraryCode, LibraryEdit, closure_source_positions};
-pub use reuse::{COVERED, ProgramReuse, enable as enable_reuse};
+pub use reuse::{COVERED, ProgramReuse, StoreSummaries, enable as enable_reuse};
 mod popped_payload;
 mod push_slots;
 mod reachability;
@@ -124,7 +126,12 @@ pub struct LoweringTimings {
     pub native_abi: std::time::Duration,
     /// Preparing native declarations, statics, and instance ownership.
     pub native_inputs: std::time::Duration,
-    /// Instances copied from an earlier build in this process, and all of them.
+    /// Reading the summaries that the last build of a whole program kept.
+    pub summaries: std::time::Duration,
+    /// Putting a whole program's module together from lowered definitions
+    /// and summaries.
+    pub assemble: std::time::Duration,
+    /// Instances that kept the summaries of the last build, and all of them.
     pub reused: Option<(usize, usize)>,
 }
 
@@ -212,6 +219,8 @@ pub struct LoweredCrate {
     pub call_hints: crate::slice_last::CallHints,
     pub(crate) library: Option<library_ir::LibraryLowering>,
     native_roots: Option<NativeRootPlan>,
+    /// The summaries of a whole program that keeps them between builds.
+    pub(crate) lazy: Option<lazy::Lazy>,
 }
 
 /// Roots and admitted instances from a successful native executable build.
@@ -409,21 +418,30 @@ pub fn lower_program(
     mir: &FileMir,
     identities: &[(flux_hir::CrateId, [u8; 32])],
     optimization: crate::ObjectOptimization,
-    timings: Option<&mut LoweringTimings>,
+    mut timings: Option<&mut LoweringTimings>,
     reuse: Option<&ProgramReuse<'_>>,
 ) -> Result<LoweredCrate, Vec<Diagnostic>> {
-    lower_inner(
-        hir,
-        typed,
-        mir,
-        LowerOptions {
-            timings,
-            program: Some(identities),
-            optimization: Some(optimization),
-            reuse,
-            ..LowerOptions::default()
-        },
-    )
+    let lower = |timings: Option<&mut LoweringTimings>, fresh| {
+        lower_inner(
+            hir,
+            typed,
+            mir,
+            LowerOptions {
+                timings,
+                program: Some(identities),
+                optimization: Some(optimization),
+                reuse,
+                fresh,
+                ..LowerOptions::default()
+            },
+        )
+    };
+    let lowered = lower(timings.as_deref_mut(), false)?;
+    if lowered.lazy.as_ref().is_some_and(|lazy| lazy.stale) {
+        // What the last build kept does not describe this program.
+        return lower(timings, true);
+    }
+    Ok(lowered)
 }
 
 /// Lowers a fast-build program with edit-stable source symbols and the reified Rust ABI.
@@ -497,6 +515,10 @@ struct LowerOptions<'a> {
     inline_small_builtins: bool,
     optimization: Option<crate::ObjectOptimization>,
     reuse: Option<&'a ProgramReuse<'a>>,
+    /// Lower every instance, whatever the last build kept.
+    fresh: bool,
+    /// Lower only these instances of a program whose instances are known.
+    subset: Option<lazy::Subset<'a>>,
     library_reachability: Option<&'a LibraryReachability<'a>>,
     library_edit: Option<LibraryEdit>,
 }
@@ -516,6 +538,8 @@ impl Default for LowerOptions<'_> {
             inline_small_builtins: false,
             optimization: None,
             reuse: None,
+            fresh: false,
+            subset: None,
             library_reachability: None,
             library_edit: None,
         }
@@ -712,6 +736,8 @@ fn lower_inner(
         inline_small_builtins,
         optimization,
         reuse,
+        fresh,
+        subset,
         library_reachability,
         mut library_edit,
     } = options;
@@ -1113,6 +1139,9 @@ fn lower_inner(
     };
     let mut library_analysis = None;
     let collected = match compilation.map(|c| c.kind) {
+        _ if subset.is_some() => Ok(std::sync::Arc::clone(
+            &subset.as_ref().expect("checked above").collected,
+        )),
         Some(OutputKind::Library(_)) => {
             let workers = if roots.len() >= 256
                 && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_MONO").is_some()
@@ -1323,14 +1352,19 @@ fn lower_inner(
     if timings.is_some() && edited_instances.is_some() {
         eprintln!("rechecked C ABI call sites in the edited function");
     }
-    let errors = check_c_abi(
-        hir,
-        typed,
-        mir,
-        edited_instances.as_deref().unwrap_or(instances),
-        &admitted,
-        target,
-    );
+    // The build that listed a subset's instances checked them.
+    let errors = if subset.is_some() {
+        Vec::new()
+    } else {
+        check_c_abi(
+            hir,
+            typed,
+            mir,
+            edited_instances.as_deref().unwrap_or(instances),
+            &admitted,
+            target,
+        )
+    };
     if let (Some(timings), Some(start)) = (timings.as_deref_mut(), native_abi_start) {
         timings.native_abi = start.elapsed();
     }
@@ -1590,6 +1624,7 @@ fn lower_inner(
             call_hints: crate::CallHints::default(),
             library,
             native_roots,
+            lazy: None,
         });
     }
     let mut ctx = Ctx::new(inputs, &symbols, &names);
@@ -1598,6 +1633,37 @@ fn lower_inner(
     } else {
         statics.keys().copied().collect()
     };
+    if let Some(subset) = &subset {
+        ctx.pending_statics.clear();
+        let workers = crate::workers::limit().get();
+        let naming = symbols.naming;
+        (module.functions, _) = instances::lower(
+            &mut ctx,
+            inputs,
+            naming,
+            subset.instances,
+            workers,
+            None,
+            None,
+        );
+        ctx.generated_functions.sort_by(|a, b| a.name.cmp(&b.name));
+        ctx.generated_functions.dedup_by(|a, b| a.name == b.name);
+        module.functions.append(&mut ctx.generated_functions);
+        ctx.data
+            .sort_by(|a, b| (&a.name, a.init.is_none()).cmp(&(&b.name, b.init.is_none())));
+        ctx.data.dedup_by(|a, b| a.name == b.name);
+        module.data = std::mem::take(&mut ctx.data);
+        return Ok(LoweredCrate {
+            module,
+            rust_entry: None,
+            edited_symbol: None,
+            required_instances: Vec::new(),
+            call_hints: crate::CallHints::default(),
+            library: None,
+            native_roots: None,
+            lazy: None,
+        });
+    }
     let defer_imports = compilation.is_some_and(|c| matches!(c.kind, OutputKind::Library(_)));
     let mut inline_copies = Vec::new();
     let mut deferred_inline = Vec::new();
@@ -1654,8 +1720,8 @@ fn lower_inner(
     };
     // Only whole programs name instances by stable crate identities alone,
     // and only unoptimized lowering reads no other function's body.
-    let reuse = reuse.filter(|_| {
-        reuse::enabled()
+    let reuse = reuse.filter(|reuse| {
+        owned.len() >= reuse.min_instances
             && compilation.is_none()
             && program.is_some()
             && !inputs.specialize_string_scans
@@ -1674,17 +1740,24 @@ fn lower_inner(
             .map(|&instance| instance_symbol(hir, &symbols, instance))
             .collect();
         reified.sort_unstable();
-        reuse::Session::start(reuse, &reified)
+        let start = std::time::Instant::now();
+        let session = reuse::Session::start(reuse, &reified, fresh || reuse.fresh);
+        if let Some(timings) = timings.as_deref_mut() {
+            timings.summaries = start.elapsed();
+        }
+        session
     });
-    module.functions = instances::lower(
+    let records;
+    (module.functions, records) = instances::lower(
         &mut ctx,
         inputs,
         symbols.naming,
         &owned,
         workers,
-        timings,
-        session,
+        timings.as_deref_mut(),
+        session.as_ref().map(|(session, _)| session),
     );
+    let instance_functions = module.functions.len();
     if !deferred_inline.is_empty() {
         inline_copies = used_inline_copies(&mut ctx, &module.functions, &deferred_inline);
     }
@@ -1801,15 +1874,7 @@ fn lower_inner(
         }
     }
     if ctx.uses_abort && !declared_abort {
-        module.decls.push(FuncDecl {
-            attrs: FunctionAttrs {
-                noreturn: true,
-                nounwind: true,
-                ..FunctionAttrs::default()
-            },
-            name: "abort".to_owned(),
-            sig: Signature::new(&[], &[]),
-        });
+        module.decls.push(abort_decl());
     }
     let mut rust_entry = None;
     if let Some((entry, id)) = build_entry_point(&mut ctx, &symbols, compilation) {
@@ -1825,15 +1890,45 @@ fn lower_inner(
     if let Some(retained) = &mut library {
         retained.location_ends = library_ir::take_location_ends(&mut ctx);
     }
-    module.data = ctx.data;
     ctx.generated_functions.sort_by(|a, b| a.name.cmp(&b.name));
     ctx.generated_functions.dedup_by(|a, b| a.name == b.name);
-    module.functions.append(&mut ctx.generated_functions);
+    let generated = std::mem::take(&mut ctx.generated_functions);
+    let data = std::mem::take(&mut ctx.data);
+    let assembly = std::time::Instant::now();
+    let lazy = match session {
+        Some((session, recorder)) => Some(lazy::assemble(
+            &mut module,
+            lazy::Lowered {
+                instance_functions,
+                generated,
+                data,
+                records,
+                owned,
+                collected: std::sync::Arc::clone(&collected),
+                statics: statics.values().cloned().collect(),
+            },
+            session.previous,
+            recorder,
+        )),
+        None => {
+            module.functions.extend(generated);
+            module.data = data;
+            None
+        }
+    };
+    if let Some(timings) = timings {
+        timings.assemble = assembly.elapsed();
+    }
     if !inline_copies.is_empty() {
         redirect_small_import_calls(&mut module, inline_copies);
     }
     unwind::declare_personality(&mut module);
-    sync_function_attrs(&mut module);
+    // A program that keeps summaries hashes each function as it was
+    // lowered: the units set the attributes of what they call, and their
+    // keys cover those of every definition a unit refers to.
+    if lazy.is_none() {
+        sync_function_attrs(&mut module);
+    }
     if !ctx.push_layouts.is_empty() {
         push_slots::forward_module(&mut module, &ctx.push_layouts);
     }
@@ -1851,7 +1946,21 @@ fn lower_inner(
         call_hints: ctx.call_hints,
         library,
         native_roots,
+        lazy,
     })
+}
+
+/// The C library's `abort`, which lowered code calls where it must not return.
+fn abort_decl() -> FuncDecl {
+    FuncDecl {
+        attrs: FunctionAttrs {
+            noreturn: true,
+            nounwind: true,
+            ..FunctionAttrs::default()
+        },
+        name: "abort".to_owned(),
+        sig: Signature::new(&[], &[]),
+    }
 }
 
 /// [`Module::sync_function_attrs`] on the compile job's workers.
@@ -2295,20 +2404,6 @@ impl<'a> Ctx<'a> {
             external_signatures: inputs.external_signatures,
             layouts: Layouts::new(&hir.items, &typed.sigs, &mir.discriminants),
         }
-    }
-
-    /// Forgets what earlier instances made, so the next one makes all it uses.
-    fn forget_instance_tables(&mut self) {
-        self.checked_pushes.clear();
-        self.pop_slot_helpers.clear();
-        self.indirect_thunks.clear();
-        self.retained_statics.clear();
-        self.locations.clear();
-        self.strings.clear();
-        self.vtables.clear();
-        self.promoted.clear();
-        self.referenced_storage.clear();
-        self.named_constants.clear();
     }
 
     fn resolve_instance(&mut self, instance: Instance) -> Instance {

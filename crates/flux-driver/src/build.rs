@@ -79,7 +79,9 @@ impl Timings {
             + parts.substitute
             + parts.validate
             + parts.native_abi
-            + parts.native_inputs;
+            + parts.native_inputs
+            + parts.summaries
+            + parts.assemble;
         self.phases.extend([
             ("  native root discovery", parts.roots),
             ("  mono collection", parts.collect),
@@ -87,6 +89,8 @@ impl Timings {
             ("  native inputs", parts.native_inputs),
             ("  body substitution", parts.substitute),
             ("  mir validation", parts.validate),
+            ("  lowering summaries read", parts.summaries),
+            ("  summarized module assembly", parts.assemble),
             ("  keel lowering", inclusive.saturating_sub(measured)),
         ]);
         if let Some((reused, total)) = parts.reused {

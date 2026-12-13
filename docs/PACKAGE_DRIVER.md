@@ -579,10 +579,15 @@ output. Incoming requests wake the daemon immediately between polls. A request
 that arrives during a background build waits for it. `flux daemon --no-watch`
 turns off background checking and building.
 
-The daemon reuses lowered code in unoptimized whole programs, which are
-executables with native link requests. After an edit to the body of a
-non-generic function in a dependency, only that crate's functions outside its
-interface are lowered again.
+Unoptimized whole programs, which are executables with native link requests,
+keep a summary of each lowered instance when they compile in units. After an
+edit to the body of a non-generic function in a dependency, a build lowers
+that crate's functions outside its interface and the definitions of the units
+that compile, with or without the daemon. The daemon keeps the summaries in
+memory; other builds keep them in `<executable>.lowering-summaries`.
+`FLUX_LOWERING_SUMMARIES=0` lowers every instance and keeps no summaries, and
+`FLUX_LOWERING_SUMMARIES=verify` also lowers every summarized definition and
+compares it with its summary.
 
 Between requests the daemon also keeps what it read from files that have not
 changed for two seconds: source and executable hashes, artifact identities and

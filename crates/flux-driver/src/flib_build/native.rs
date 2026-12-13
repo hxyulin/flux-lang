@@ -94,7 +94,13 @@ pub(super) fn lower_native(
         }
     } else {
         let optimization = options.object_options().optimization;
-        let reuse = if partitioned_program && crate::session::daemon_serving() {
+        // An unoptimized whole program keeps a summary of each lowered
+        // instance, and lowers again only what an edit reaches.
+        let summaries = crate::backend_units::SummaryMode::requested()?;
+        let reuse = if partitioned_program
+            && !options.optimized()
+            && summaries != crate::backend_units::SummaryMode::Off
+        {
             Some(program_reuse(
                 &hir.items,
                 output,
@@ -112,12 +118,17 @@ pub(super) fn lower_native(
                 .as_ref()
                 .and_then(|(_, _, bodies): &ProgramBodies| bodies(function))
         };
+        let stored = || std::fs::read(crate::backend_units::summaries_file(output)).ok();
+        let min_instances = crate::backend_units::summarized_instances(units)?;
         let reuse = reuse
             .as_ref()
             .map(|&(program, environment, _)| flux_codegen::ProgramReuse {
                 program,
                 environment,
                 body: &body,
+                stored: &stored,
+                min_instances,
+                fresh: false,
             });
         let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
             if partitioned_program {

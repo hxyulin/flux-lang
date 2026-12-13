@@ -415,6 +415,7 @@ impl Cache {
                     &cache_path(output),
                     policy.1,
                     false,
+                    None,
                 )
             })
             .ok()?;

@@ -21,28 +21,38 @@ pub(super) enum Call {
 }
 
 pub(super) fn declare_personality(module: &mut Module) {
-    if module.signature("_Unwind_Resume").is_none()
-        && module
-            .functions
-            .iter()
-            .any(|f| f.callees().any(|(_, c)| c.name == "_Unwind_Resume"))
-    {
-        module.decls.push(FuncDecl {
-            name: "_Unwind_Resume".into(),
+    let functions = &module.functions;
+    let resume = functions
+        .iter()
+        .any(|f| f.callees().any(|(_, c)| c.name == RESUME));
+    let personality = functions
+        .iter()
+        .any(|f| f.personality.as_deref() == Some(PERSONALITY));
+    for (used, name) in [(resume, RESUME), (personality, PERSONALITY)] {
+        if used
+            && module.signature(name).is_none()
+            && let Some(decl) = runtime_decl(name)
+        {
+            module.decls.push(decl);
+        }
+    }
+}
+
+const RESUME: &str = "_Unwind_Resume";
+
+/// The declaration of a function of the unwinding runtime, which lowered
+/// code refers to without an item that declares it.
+pub(super) fn runtime_decl(name: &str) -> Option<FuncDecl> {
+    match name {
+        RESUME => Some(FuncDecl {
+            name: RESUME.into(),
             sig: Signature::new(&[Type::Ptr], &[]),
             attrs: FunctionAttrs {
                 noreturn: true,
                 ..FunctionAttrs::default()
             },
-        });
-    }
-    if module
-        .functions
-        .iter()
-        .any(|f| f.personality.as_deref() == Some(PERSONALITY))
-        && module.signature(PERSONALITY).is_none()
-    {
-        module.decls.push(FuncDecl {
+        }),
+        PERSONALITY => Some(FuncDecl {
             name: PERSONALITY.into(),
             sig: Signature::new(
                 &[Type::I32, Type::I32, Type::I64, Type::Ptr, Type::Ptr],
@@ -52,7 +62,8 @@ pub(super) fn declare_personality(module: &mut Module) {
                 nounwind: true,
                 ..FunctionAttrs::default()
             },
-        });
+        }),
+        _ => None,
     }
 }
 
