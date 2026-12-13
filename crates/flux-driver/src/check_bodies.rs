@@ -573,8 +573,13 @@ impl<'a> Cache<'a> {
                     return None;
                 }
             }
+            // Reusing a build keeps the narrower rule it was proved under:
+            // no block of the edited function has a module.
             BodyEdit::Recheck
-                if archive_mir || self.previous.is_none() || !ordinary(function, body) =>
+                if archive_mir
+                    || self.previous.is_none()
+                    || body.block_modules.iter().next().is_some()
+                    || !ordinary(&self.hir.items, function, body) =>
             {
                 return None;
             }
@@ -860,6 +865,17 @@ impl FunctionInference for Cache<'_> {
         }
     }
 
+    fn retains(&self, id: FunctionId) -> bool {
+        // The hidden types are compared when the result is asked for.
+        self.signatures.is_some()
+            && self.previous.as_ref().is_some_and(|previous| {
+                let body = &self.hir.bodies[id];
+                previous.results.contains_key(&id)
+                    && previous.functions.get(id) == Some(body)
+                    && ordinary(&self.hir.items, &self.hir.items.functions[id], &body.0)
+            })
+    }
+
     fn infer(
         &mut self,
         id: FunctionId,
@@ -867,7 +883,9 @@ impl FunctionInference for Cache<'_> {
         fresh: &dyn Fn() -> InferenceResult,
     ) -> Arc<InferenceResult> {
         let body = &self.hir.bodies[id];
-        if self.signatures.is_none() || !ordinary(&self.hir.items.functions[id], &body.0) {
+        if self.signatures.is_none()
+            || !ordinary(&self.hir.items, &self.hir.items.functions[id], &body.0)
+        {
             return Arc::new(fresh());
         }
         let hidden: Vec<_> = self
@@ -900,12 +918,31 @@ impl FunctionInference for Cache<'_> {
     }
 }
 
-fn ordinary(function: &Function, body: &Body) -> bool {
+/// A function no other body reads and whose own inference reads no other
+/// body. A block gets a module whenever it holds a macro statement, as the
+/// macro might declare items. A module that names nothing resolves every
+/// name in the enclosing module, exactly as the block would without it.
+fn ordinary(items: &ItemTree, function: &Function, body: &Body) -> bool {
+    let declares_nothing = |module: flux_hir::ModuleId| {
+        items
+            .def_map
+            .scopes
+            .get(module.index())
+            .is_some_and(|scope| {
+                scope.types.is_empty()
+                    && scope.values.is_empty()
+                    && scope.macros.is_empty()
+                    && scope.anonymous_traits.is_empty()
+            })
+    };
     !function.is_const
         && !function.is_async
         && function.opaques.is_empty()
         && body.const_blocks.iter().next().is_none()
-        && body.block_modules.iter().next().is_none()
+        && body
+            .block_modules
+            .iter()
+            .all(|(_, &module)| declares_nothing(module))
         && !body
             .exprs
             .values()
@@ -926,7 +963,8 @@ fn same_body_dependencies(previous: &Snapshot, hir: &Hir) -> bool {
                 }
                 let function = &hir.items.functions[id];
                 previous.functions.shares(id, &hir.bodies)
-                    || (ordinary(function, &old.0) && ordinary(function, &new.0))
+                    || (ordinary(&hir.items, function, &old.0)
+                        && ordinary(&hir.items, function, &new.0))
                     || old == new
             })
         && previous.functions.iter().count() == hir.bodies.iter().count()

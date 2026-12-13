@@ -3085,6 +3085,72 @@ fn daemon_check_reuses_unchanged_function_inference() {
     );
 }
 
+/// A macro statement gives its block a module, in case the macro declares
+/// items. Editing such a function keeps the other functions' results unless
+/// the block does declare something.
+#[test]
+fn daemon_check_reuses_inference_beside_an_edited_macro_statement() {
+    let scratch =
+        support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-macro-statement"));
+    let root = scratch.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/helpers.rs"),
+        "pub fn value() -> u32 { 1 }\npub fn twice() -> u32 { value() * 2 }\n",
+    )
+    .unwrap();
+    let socket = std::env::temp_dir().join(format!("fxs-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone(), false);
+    let source = |body: &str| {
+        std::fs::write(
+            root.join("src/main.rs"),
+            format!("mod helpers;\nfn main() {{ println!(\"{{}}\", helpers::twice()); {body} }}\n"),
+        )
+        .unwrap();
+    };
+    let check = || check(root, &socket, false);
+    let reused = |stderr: &str| {
+        let line = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("reused "))
+            .find_map(|line| line.strip_suffix(" function inference results for app"))
+            .unwrap_or_else(|| panic!("no function inference timing:\n{stderr}"));
+        line.parse::<usize>().unwrap()
+    };
+
+    source("");
+    let (ok, stderr) = check();
+    assert!(ok && reused(&stderr) == 0, "{stderr}");
+    source("let _ = helpers::value();");
+    let (ok, stderr) = check();
+    assert!(ok && reused(&stderr) == 2, "{stderr}");
+    // The edited function is inferred again, not answered from the last check.
+    source("let _: bool = helpers::value();");
+    let (ok, stderr) = check();
+    assert!(
+        !ok && reused(&stderr) == 2 && stderr.contains("mismatched types"),
+        "{stderr}"
+    );
+
+    // A block that declares an item is not edited in isolation.
+    source("fn inner() -> u32 { 3 } let _ = inner();");
+    let (ok, stderr) = check();
+    assert!(ok && reused(&stderr) == 0, "{stderr}");
+    source("fn inner() -> u32 { 3 } let _ = inner() + 1;");
+    let (ok, stderr) = check();
+    assert!(ok && reused(&stderr) == 0, "{stderr}");
+}
+
 #[test]
 fn daemon_rechecks_sources_regenerated_by_a_host() {
     let scratch =
