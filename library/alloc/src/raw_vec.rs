@@ -116,12 +116,30 @@ impl<T, A: Allocator> RawVec<T, A> {
 
     /// Room for `additional` more values after `len`, growing amortized.
     pub(crate) fn reserve(&mut self, len: usize, additional: usize) {
-        if let Err(error) = self.try_reserve(len, additional) {
+        if additional > self.capacity().wrapping_sub(len) {
+            self.reserve_and_handle(len, additional);
+        }
+    }
+
+    /// The growing half of `reserve`. Out of line, as in rustc's library:
+    /// callers keep only the capacity test.
+    #[cold]
+    #[inline(never)]
+    fn reserve_and_handle(&mut self, len: usize, additional: usize) {
+        if let Err(error) = self.grow_amortized(len, additional) {
             error.handle();
         }
     }
 
     pub(crate) fn reserve_exact(&mut self, len: usize, additional: usize) {
+        if additional > self.capacity().wrapping_sub(len) {
+            self.reserve_exact_and_handle(len, additional);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_exact_and_handle(&mut self, len: usize, additional: usize) {
         if let Err(error) = self.try_reserve_exact(len, additional) {
             error.handle();
         }
@@ -142,7 +160,9 @@ impl<T, A: Allocator> RawVec<T, A> {
         self.finish_grow(cap)
     }
 
-    /// Room for one more value, full as it is.
+    /// Room for one more value, full as it is. Out of line, as in rustc's
+    /// library: a push keeps only the capacity test and this call.
+    #[inline(never)]
     pub(crate) fn grow_one(&mut self) {
         if let Err(error) = self.grow_amortized(self.cap, 1) {
             error.handle();

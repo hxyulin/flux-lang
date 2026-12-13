@@ -399,17 +399,33 @@ unsafe impl<#[may_dangle] T: ?Sized> Drop for Arc<T> {
                 return;
             }
             fence(Acquire);
-            // Retain the implicit weak through destruction, including reentrant
-            // weak drops. The guard also releases it if destruction unwinds.
-            let guard: Weak<T> = Weak {
-                ptr: Some(self.header()),
-                data: self.data,
-                owner: PhantomData,
-            };
-            // Dynamic drop uses payload metadata, never a reference to the header.
-            ptr::drop_in_place(self.data.as_ptr());
-            drop(guard);
+            self.drop_slow();
         }
+    }
+}
+
+impl<T: ?Sized> Arc<T> {
+    /// Destroys the value once the last strong owner has let go. Out of line,
+    /// as in rustc's library: few drops are the last, and every drop would
+    /// carry this code otherwise.
+    ///
+    /// # Safety
+    ///
+    /// The strong count has reached zero, and no caller runs this twice.
+    #[inline(never)]
+    unsafe fn drop_slow(&mut self) {
+        // Retain the implicit weak through destruction, including reentrant
+        // weak drops. The guard also releases it if destruction unwinds.
+        let guard: Weak<T> = Weak {
+            ptr: Some(self.header()),
+            data: self.data,
+            owner: PhantomData,
+        };
+        // SAFETY: the caller owned the last strong count, so the payload is
+        // live and nothing else reads it. Dynamic drop uses payload metadata,
+        // never a reference to the header.
+        unsafe { ptr::drop_in_place(self.data.as_ptr()) };
+        drop(guard);
     }
 }
 
