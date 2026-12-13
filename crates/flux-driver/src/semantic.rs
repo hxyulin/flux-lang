@@ -2714,8 +2714,9 @@ pub(crate) enum Recheck {
 /// `checked` lists what the earlier check depended on: its first `identities`
 /// bytes the dependencies' published hashes, the rest their exact metadata.
 /// Matching identities alone carry the earlier result over; the returned flag
-/// says whether the metadata matched too, so that dependency IR loaded on
-/// demand was validated already.
+/// says whether the metadata matched too and no input of the crate changed,
+/// so that dependency IR loaded on demand was validated already and the
+/// source can expand to what it expanded to before.
 pub(crate) fn reusable_library(
     output: &std::path::Path,
     checked: &[u8],
@@ -2741,7 +2742,12 @@ pub(crate) fn reusable_library(
                 1 => Recheck::Collect,
                 _ => Recheck::Full,
             };
-            (recheck, recorded == checked)
+            // An edited input changes what the source expands to, so loading
+            // the items alone to compare the expansion would repeat the load.
+            let exact = recorded == checked
+                && Snapshot::from_bytes(view.section(2)?)
+                    .is_ok_and(|snapshot| snapshot.inputs_current());
+            (recheck, exact)
         }
         _ => (Recheck::Full, false),
     };

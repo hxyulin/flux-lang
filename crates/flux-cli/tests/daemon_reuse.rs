@@ -3151,6 +3151,62 @@ fn daemon_check_reuses_inference_beside_an_edited_macro_statement() {
     assert!(ok && reused(&stderr) == 0, "{stderr}");
 }
 
+/// A crate that expands a host macro reads its dependencies once, and from
+/// the daemon's graph, when a module other than its root changed.
+#[test]
+fn daemon_check_reuses_dependencies_for_an_edited_module_beside_a_host_macro() {
+    let scratch =
+        support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-macro-module"));
+    let root = scratch.path();
+    package(root);
+    std::fs::write(
+        root.join("base/Cargo.toml"),
+        "[package]\nname='base'\nversion='0.1.0'\nedition='2024'\nbuild=false\n[lib]\nproc-macro=true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("base/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[proc_macro]\n\
+         pub fn two(_: TokenStream) -> TokenStream { \"2\".parse().unwrap() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        "mod helpers;\nconst _: [(); 2] = [(); base::two!()];\n\
+         fn main() { let _: u32 = helpers::value(); }\n",
+    )
+    .unwrap();
+    let helpers = |value: &str| {
+        std::fs::write(
+            root.join("src/helpers.rs"),
+            format!("pub fn value() -> u32 {{ {value} }}\n"),
+        )
+        .unwrap();
+    };
+    let socket = std::env::temp_dir().join(format!("fxe-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone(), false);
+    let check = |local| check(root, &socket, local);
+    let from_graph = |stderr: &str| stderr.contains("reused check dependencies for app");
+    let twice = |stderr: &str| stderr.contains("deferred dependency IR");
+
+    helpers("1");
+    let (ok, stderr) = check(false);
+    assert!(ok && !from_graph(&stderr), "{stderr}");
+    helpers("2");
+    let (ok, stderr) = check(false);
+    assert!(ok && from_graph(&stderr) && !twice(&stderr), "{stderr}");
+    // The graph is reused, the edited module is not.
+    helpers("false");
+    let (ok, stderr) = check(false);
+    assert!(
+        !ok && from_graph(&stderr) && stderr.contains("mismatched types"),
+        "{stderr}"
+    );
+    helpers("3");
+    let (ok, stderr) = check(true);
+    assert!(ok && !twice(&stderr), "{stderr}");
+}
+
 #[test]
 fn daemon_rechecks_sources_regenerated_by_a_host() {
     let scratch =

@@ -932,8 +932,20 @@ pub fn empty(_:proc_macro::TokenStream)->proc_macro::TokenStream{
         .unwrap()
         .len();
     assert_eq!(same_count, before);
-    // Editing a module of the adapter expands its macro again. Its root and
-    // dependencies are unchanged, so it defers loading their IR.
+    // Editing a module of the adapter expands its macro again. A changed
+    // input cannot expand to what it did, so the dependencies are read once.
+    let count = || {
+        std::fs::read(f.path().join("macro-count.txt"))
+            .unwrap()
+            .len()
+    };
+    let printed = |step: &str, expected: &[u8]| {
+        let output = Command::new(f.path().join("target/flux/debug/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, step);
+        assert_eq!(output.stdout, expected, "{step}");
+    };
     f.write(
         "adapter/src/inner.rs",
         "pub fn value()->u32{macros::value!()}\n",
@@ -944,21 +956,35 @@ pub fn empty(_:proc_macro::TokenStream)->proc_macro::TokenStream{
     assert!(
         changed.contains("Compiling app")
             && !changed.contains("Fresh app")
-            && changed.contains("deferred dependency IR"),
+            && !changed.contains("deferred dependency IR"),
+        "{changed}"
+    );
+    assert_eq!(count(), same_count + 1);
+    printed("changed transitive expansion", b"2\n");
+
+    // A variable the adapter reads makes it stale without changing an input.
+    // Its root and dependencies are unchanged too, so it defers loading
+    // their IR until the expansion turns out to differ.
+    f.write(
+        "adapter/src/inner.rs",
+        "pub fn value()->u32{let _=env!(\"HOST_RUNTIME_VALUE\");macros::value!()}\n",
+    );
+    success("2");
+    assert_eq!(count(), same_count + 2);
+    let rebuilt = f.invoke("build", "3", &["--timings"]);
+    support::oracle::success(&rebuilt, "changed expansion of unchanged inputs");
+    let changed = String::from_utf8_lossy(&rebuilt.stderr);
+    assert!(
+        changed.contains("Compiling app") && changed.contains("deferred dependency IR"),
         "{changed}"
     );
     assert_eq!(
-        std::fs::read(f.path().join("macro-count.txt"))
-            .unwrap()
-            .len(),
-        same_count + 1,
+        count(),
+        same_count + 3,
         "loading deferred IR must not repeat macro effects"
     );
-    let output = Command::new(f.path().join("target/flux/debug/app"))
-        .output()
-        .unwrap();
-    support::oracle::success(&output, "changed transitive expansion");
-    assert_eq!(output.stdout, b"2\n");
+    printed("changed expansion of unchanged inputs", b"3\n");
+    let same_count = same_count + 2;
 
     // Changing dependency metadata must disable the deferred path even when
     // the dependency's own semantic identity and source snapshot still match.
@@ -987,11 +1013,7 @@ pub fn empty(_:proc_macro::TokenStream)->proc_macro::TokenStream{
         .clear();
     archive.metadata = metadata.encode().unwrap();
     std::fs::write(&wrapper, archive.encode().unwrap()).unwrap();
-    f.write(
-        "adapter/src/inner.rs",
-        "pub fn value()->u32{macros::value!()}\n\n",
-    );
-    let malformed = f.invoke("build", "2", &["--timings"]);
+    let malformed = f.invoke("build", "4", &["--timings"]);
     std::fs::write(&wrapper, saved).unwrap();
     let diagnostics = String::from_utf8_lossy(&malformed.stderr);
     assert!(

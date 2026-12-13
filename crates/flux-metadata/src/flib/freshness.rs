@@ -667,6 +667,12 @@ impl Snapshot {
         Some(self)
     }
 
+    /// Every recorded file still resolves to the same path and content, and
+    /// no candidate that was missing has appeared.
+    pub fn inputs_current(&self) -> bool {
+        self.inputs.iter().all(Input::current)
+    }
+
     pub fn observed_inputs_current(&self) -> bool {
         std::env::current_dir().is_ok_and(|dir| self.request_is_current(&dir))
             && self.inputs.iter().all(Input::current)
