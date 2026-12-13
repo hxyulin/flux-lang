@@ -151,7 +151,11 @@ backends borrow job slots the crate graph leaves idle, since their dependents
 start from metadata before the objects exist.
 Ordinary functions group by source module, and a generic instance joins its
 callers when they share a unit. Each unit copies the literals, vtables and small
-functions it uses; a copy of a global function is private to its unit. Calls between units keep keel's `cc(fast)` through hidden
+functions it uses; a copy of a global function is private to its unit. A whole
+program gives each unit without a cached object the definitions it owns, so
+the unit's worker frees them when its object is done; only the functions that
+units copy stay shared until the last unit ends. The dependency MIR is freed
+before those units start, unless the daemon keeps the build. Calls between units keep keel's `cc(fast)` through hidden
 symbols. A private definition that other units call becomes hidden too, with a
 suffix from its object's identity, since two crates may hold private copies of
 one function. A unit's key covers everything it contains, so unchanged units are

@@ -1732,6 +1732,15 @@ pub fn compile_native_pipelined(
                 metadata_published = true;
             }
             let object = if partitioned_program {
+                if kind == CrateType::Bin && body_cache.is_none() {
+                    // The lowered program owns its IR, and only a retained
+                    // build reads the imported MIR again. Free it while the
+                    // units compile: it is several hundred megabytes.
+                    dependency_chunks = options
+                        .timings
+                        .then(|| mir.deferred_functions.chunk_counts());
+                    flux_codegen::release(std::mem::take(&mut mir));
+                }
                 let objects = timings.time("backend units (parallel inclusive)", || {
                     crate::backend_units::compile_program(
                         &mut lowered,
@@ -1746,10 +1755,7 @@ pub fn compile_native_pipelined(
                 })?;
                 // Freeing a whole program's functions takes about 0.2 s; the
                 // link does not need to wait for it.
-                let module = std::mem::take(&mut lowered.module);
-                let _ = std::thread::Builder::new()
-                    .name("flux release module".into())
-                    .spawn(move || drop(module));
+                flux_codegen::release(std::mem::take(&mut lowered.module));
                 objects
             } else if units.get() > 1 {
                 timings.time("backend units (parallel inclusive)", || {
