@@ -337,9 +337,10 @@ pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
     );
 }
 
-/// A workspace whose binary uses a library with a build script and a
-/// procedural macro whose crate has one too.
-fn overlap_workspace(f: &Fixture) {
+/// A workspace whose binary uses a library and a procedural macro whose crate
+/// has a build script. Without `plain_script` that is the only build script,
+/// so its macro host is the last host job and always overlaps the target graph.
+fn overlap_workspace(f: &Fixture, plain_script: bool) {
     f.write(
         "Cargo.toml",
         "[workspace]\nmembers=['app','plain','macros']\ndefault-members=['app']\nresolver='3'\n",
@@ -356,14 +357,18 @@ fn overlap_workspace(f: &Fixture) {
         "plain/Cargo.toml",
         "[package]\nname='plain'\nversion='0.1.0'\nedition='2024'\n",
     );
-    f.write(
-        "plain/build.rs",
-        "fn main() { println!(\"cargo:rustc-env=PLAIN_VALUE=30\"); println!(\"cargo:rustc-cfg=generated\"); }\n",
-    );
-    f.write(
-        "plain/src/lib.rs",
-        "#[cfg(generated)]\npub fn value() -> u32 { env!(\"PLAIN_VALUE\").parse().unwrap() }\n",
-    );
+    if plain_script {
+        f.write(
+            "plain/build.rs",
+            "fn main() { println!(\"cargo:rustc-env=PLAIN_VALUE=30\"); println!(\"cargo:rustc-cfg=generated\"); }\n",
+        );
+        f.write(
+            "plain/src/lib.rs",
+            "#[cfg(generated)]\npub fn value() -> u32 { env!(\"PLAIN_VALUE\").parse().unwrap() }\n",
+        );
+    } else {
+        f.write("plain/src/lib.rs", "pub fn value() -> u32 { 30 }\n");
+    }
     f.write(
         "macros/Cargo.toml",
         "[package]\nname='macros'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n",
@@ -394,63 +399,70 @@ fn build_overlap_workspace(f: &Fixture, jobs: &str) -> Output {
 
 #[test]
 fn target_crates_start_while_macro_hosts_compile() {
-    let f = Fixture::new();
-    overlap_workspace(&f);
-    let executable = f.path().join("target/flux/debug/app");
-    let run = || {
-        let output = Command::new(&executable).output().unwrap();
-        support::oracle::success(&output, "macro consumer");
-        output.stdout
-    };
-    let clean = build_overlap_workspace(&f, "-j4");
-    support::oracle::success(&clean, "clean build beside macro hosts");
-    let log = String::from_utf8_lossy(&clean.stderr);
-    assert!(
-        log.contains("started the target graph beside the macro hosts"),
-        "{log}"
-    );
-    // The library only needs its own build script. The macro crate and its
-    // consumer wait for the host.
-    let position = |text: &str| log.find(text).unwrap_or_else(|| panic!("{text}: {log}"));
-    assert!(
-        position("build script plain run") < position("Compiling plain\n"),
-        "{log}"
-    );
-    assert!(
-        position("macro host macros compile") < position("Compiling macros\n"),
-        "{log}"
-    );
-    assert!(
-        position("Compiling macros\n") < position("Compiling app\n"),
-        "{log}"
-    );
-    assert_eq!(run(), b"42\n");
-    let overlapped = std::fs::read(&executable).unwrap();
+    for plain_script in [false, true] {
+        let f = Fixture::new();
+        overlap_workspace(&f, plain_script);
+        let executable = f.path().join("target/flux/debug/app");
+        let run = || {
+            let output = Command::new(&executable).output().unwrap();
+            support::oracle::success(&output, "macro consumer");
+            output.stdout
+        };
+        let clean = build_overlap_workspace(&f, "-j4");
+        support::oracle::success(&clean, "clean build beside macro hosts");
+        let log = String::from_utf8_lossy(&clean.stderr);
+        // The library's own build script can outlast the macro host. Then
+        // the target graph starts after the hosts, as with one job.
+        if !plain_script {
+            assert!(
+                log.contains("started the target graph beside the macro hosts"),
+                "{log}"
+            );
+        }
+        // The macro crate and its consumer wait for the host.
+        let position = |text: &str| log.find(text).unwrap_or_else(|| panic!("{text}: {log}"));
+        if plain_script {
+            assert!(
+                position("build script plain run") < position("Compiling plain\n"),
+                "{log}"
+            );
+        }
+        assert!(
+            position("macro host macros compile") < position("Compiling macros\n"),
+            "{log}"
+        );
+        assert!(
+            position("Compiling macros\n") < position("Compiling app\n"),
+            "{log}"
+        );
+        assert_eq!(run(), b"42\n");
+        let overlapped = std::fs::read(&executable).unwrap();
 
-    let fresh = build_overlap_workspace(&f, "-j4");
-    support::oracle::success(&fresh, "fresh build");
-    let log = String::from_utf8_lossy(&fresh.stderr);
-    assert!(!log.contains("started the target graph"), "{log}");
-    assert!(!log.contains("scheduling native hosts"), "{log}");
-    assert!(log.contains("Fresh app"), "{log}");
+        let fresh = build_overlap_workspace(&f, "-j4");
+        support::oracle::success(&fresh, "fresh build");
+        let log = String::from_utf8_lossy(&fresh.stderr);
+        assert!(!log.contains("started the target graph"), "{log}");
+        assert!(!log.contains("scheduling native hosts"), "{log}");
+        assert!(log.contains("Fresh app"), "{log}");
 
-    // One job prepares every host before the first target crate.
-    std::fs::remove_dir_all(f.path().join("target")).unwrap();
-    let serial = build_overlap_workspace(&f, "-j1");
-    support::oracle::success(&serial, "clean build with one job");
-    let log = String::from_utf8_lossy(&serial.stderr);
-    assert!(!log.contains("started the target graph"), "{log}");
-    assert_eq!(run(), b"42\n");
-    assert!(
-        overlapped == std::fs::read(&executable).unwrap(),
-        "the executable depends on the host schedule"
-    );
+        // One job prepares every host before the first target crate.
+        std::fs::remove_dir_all(f.path().join("target")).unwrap();
+        let serial = build_overlap_workspace(&f, "-j1");
+        support::oracle::success(&serial, "clean build with one job");
+        let log = String::from_utf8_lossy(&serial.stderr);
+        assert!(!log.contains("started the target graph"), "{log}");
+        assert_eq!(run(), b"42\n");
+        assert!(
+            overlapped == std::fs::read(&executable).unwrap(),
+            "the executable depends on the host schedule"
+        );
+    }
 }
 
 #[test]
 fn failed_macro_host_stops_a_started_target_graph() {
     let f = Fixture::new();
-    overlap_workspace(&f);
+    overlap_workspace(&f, false);
     f.write(
         "macros/src/lib.rs",
         r#"extern crate proc_macro;
@@ -493,7 +505,7 @@ pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[test]
 fn target_error_beside_macro_hosts_fails_the_build() {
     let f = Fixture::new();
-    overlap_workspace(&f);
+    overlap_workspace(&f, false);
     f.write(
         "plain/src/lib.rs",
         "pub fn value() -> u32 { let broken: u32 = \"not a number\"; broken }\n",
