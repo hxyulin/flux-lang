@@ -45,17 +45,30 @@ pub struct Partition<'a> {
 }
 
 /// Pending units of a module that will not be used after code generation.
+///
+/// Each pending unit holds the definitions it owns, moved out of the module.
+/// The functions that pending units copy stay in a pool instead, and their
+/// owners clone them as the copiers do.
 pub struct OwnedPartition {
     plan: PartitionPlan,
     function_count: usize,
-    definitions: Mutex<Option<Definitions>>,
+    copy_sources: CopySources,
     units: Vec<Mutex<Option<UnitModule>>>,
 }
 
-struct Definitions {
-    functions: DefinitionSlots<Function>,
-    data: DefinitionSlots<DataObject>,
-    remaining: usize,
+/// The functions that some pending unit copies.
+struct CopySources {
+    functions: Vec<Function>,
+    /// Each function symbol's index in `functions`, or [`CopySources::ABSENT`].
+    indices: Vec<u32>,
+}
+
+impl CopySources {
+    const ABSENT: u32 = u32::MAX;
+
+    fn get(&self, symbol: usize) -> &Function {
+        &self.functions[self.indices[symbol] as usize]
+    }
 }
 
 /// Keeps the original definition allocation and tracks the position of each
@@ -87,7 +100,13 @@ impl<T> DefinitionSlots<T> {
 }
 
 struct UnitModule {
-    module: Module,
+    /// The assembly, declarations and copied data of the unit.
+    references: Module,
+    /// The functions the unit owns, in the order of its `owned`; `None` for
+    /// one in [`OwnedPartition::copy_sources`].
+    functions: Vec<Option<Function>>,
+    /// The data the unit owns, in the order of its `owned`.
+    data: Vec<Option<DataObject>>,
     private_copies: FxHashSet<String>,
 }
 
@@ -95,54 +114,86 @@ impl OwnedPartition {
     /// Takes a pending unit once so its worker can prepare and compile it.
     pub fn take_module(&self, unit: usize) -> Module {
         let UnitModule {
-            module: mut references,
+            mut references,
+            functions,
+            data,
             private_copies,
         } = self.units[unit]
             .lock()
             .expect("backend unit lock poisoned")
             .take()
             .expect("backend unit requested twice or already cached");
-        let owned = &self.plan.units[unit].owned;
-        let owned_functions = owned
+        let Unit {
+            owned: symbols,
+            copied,
+            ..
+        } = &self.plan.units[unit];
+        let copied_functions = copied
             .iter()
             .filter(|&&symbol| symbol < self.function_count)
             .count();
         let mut module = Module {
             assembly: std::mem::take(&mut references.assembly),
             decls: std::mem::take(&mut references.decls),
-            functions: Vec::with_capacity(owned_functions + references.functions.len()),
-            data: Vec::with_capacity(owned.len() - owned_functions + references.data.len()),
+            functions: Vec::with_capacity(functions.len() + copied_functions),
+            data: Vec::with_capacity(data.len() + references.data.len()),
             ..Module::default()
         };
-        let mut definitions = self
-            .definitions
-            .lock()
-            .expect("backend definitions lock poisoned");
-        let slots = definitions
-            .as_mut()
-            .expect("pending units still have definitions");
-        self.plan.add_owned(
-            &mut module,
-            unit,
-            self.function_count,
-            |index| slots.functions.take(index),
-            |index| slots.data.take(index),
-        );
-        slots.remaining -= 1;
-        let unused = if slots.remaining == 0 {
-            definitions.take()
-        } else {
-            None
-        };
-        // Other units can transfer definitions while this worker renames
-        // symbols and compiles. Cached units' original bodies are disposable.
-        drop(definitions);
-        drop(unused);
-        module.functions.append(&mut references.functions);
+        let (mut functions, mut data) = (functions.into_iter(), data.into_iter());
+        for &symbol in symbols {
+            let exported = self.plan.exported[symbol];
+            if symbol < self.function_count {
+                let mut function = functions
+                    .next()
+                    .expect("one slot for each owned function")
+                    .unwrap_or_else(|| self.copy_sources.get(symbol).clone());
+                if exported {
+                    promote_local_function(&mut function);
+                }
+                module.functions.push(function);
+            } else {
+                let mut object = data
+                    .next()
+                    .flatten()
+                    .expect("owned data moves into its unit");
+                if exported {
+                    promote_local_data(&mut object);
+                }
+                module.data.push(object);
+            }
+        }
+        for &symbol in copied {
+            if symbol < self.function_count {
+                module
+                    .functions
+                    .push(private_copy(self.copy_sources.get(symbol)));
+            }
+        }
         module.data.append(&mut references.data);
         self.plan
             .finish_module(module, |name| private_copies.contains(name))
     }
+}
+
+/// Frees `value` on another thread: a program's definitions take long enough
+/// to free that the build should not wait for it.
+pub fn release<T: Send + 'static>(value: T) {
+    let spawned = std::thread::Builder::new()
+        .name("flux release".into())
+        .spawn(move || drop(value));
+    // Without a thread, the value was dropped with the closure.
+    drop(spawned);
+}
+
+/// A unit's copy of a function another unit owns. It is private to its unit,
+/// even when other objects call the original: Rust gives functions no unique
+/// address.
+fn private_copy(function: &Function) -> Function {
+    let mut function = function.clone();
+    function.local = true;
+    function.hidden = false;
+    function.weak_odr = false;
+    function
 }
 
 /// Placement and hashes for a lowered library whose symbol graph is unchanged.
@@ -646,57 +697,115 @@ impl<'a> Partition<'a> {
             |index| self.module.functions[index].clone(),
             |index| self.module.data[index].clone(),
         );
-        self.plan.add_references(&mut module, self.module, unit);
+        self.plan
+            .add_references(&mut module, self.module, unit, true);
         let names: FxHashSet<_> = self.plan.private_copy_names(self.module, unit).collect();
         self.plan.finish_module(module, |name| names.contains(name))
     }
 }
 
 impl PartitionPlan {
-    /// Prepares pending units from the module used to build this plan.
-    /// Captures declarations and inlining copies before workers take ownership
-    /// of the definitions they compile.
+    /// Prepares pending units from the module used to build this plan: each
+    /// takes the definitions it owns. Definitions that only cached units own
+    /// are released on another thread.
     pub fn move_modules(
         self,
         source: Module,
         pending: impl Iterator<Item = usize>,
     ) -> OwnedPartition {
         let pending: Vec<_> = pending.collect();
-        let remaining = pending.len();
+        let function_count = source.functions.len();
         let prepare = |unit| {
-            let mut module = Module::default();
+            let mut references = Module::default();
             if self.pinned == Some(unit) {
-                module.assembly.clone_from(&source.assembly);
+                references.assembly.clone_from(&source.assembly);
             }
-            self.add_references(&mut module, &source, unit);
+            self.add_references(&mut references, &source, unit, false);
             let private_copies = self
                 .private_copy_names(&source, unit)
                 .map(str::to_owned)
                 .collect();
-            UnitModule {
-                module,
-                private_copies,
-            }
+            (references, private_copies)
         };
-        let prepared = if remaining > 1 {
-            parallel(remaining, |index| prepare(pending[index]))
+        let prepared = if pending.len() > 1 {
+            parallel(pending.len(), |index| prepare(pending[index]))
         } else {
             pending.iter().copied().map(prepare).collect()
         };
-        let mut units: Vec<_> = (0..self.units.len()).map(|_| None).collect();
-        for (unit, contents) in pending.into_iter().zip(prepared) {
-            units[unit] = Some(contents);
+        let mut is_copy_source = vec![false; function_count];
+        let mut copied = 0;
+        for &unit in &pending {
+            for &symbol in &self.units[unit].copied {
+                if let Some(source) = is_copy_source.get_mut(symbol)
+                    && !*source
+                {
+                    *source = true;
+                    copied += 1;
+                }
+            }
         }
-        let function_count = source.functions.len();
-        let definitions = (remaining != 0).then(|| Definitions {
-            functions: DefinitionSlots::new(source.functions),
-            data: DefinitionSlots::new(source.data),
-            remaining,
-        });
+        // Where each definition goes: its pending unit, and its place among
+        // the functions or the data that unit owns.
+        let mut slots: Vec<Option<(usize, usize)>> = vec![None; function_count + source.data.len()];
+        let mut owned_functions: Vec<Vec<Option<Function>>> =
+            (0..self.units.len()).map(|_| Vec::new()).collect();
+        let mut owned_data: Vec<Vec<Option<DataObject>>> =
+            (0..self.units.len()).map(|_| Vec::new()).collect();
+        for &unit in &pending {
+            let (mut functions, mut data) = (0, 0);
+            for &symbol in &self.units[unit].owned {
+                let count = if symbol < function_count {
+                    &mut functions
+                } else {
+                    &mut data
+                };
+                slots[symbol] = Some((unit, *count));
+                *count += 1;
+            }
+            owned_functions[unit].resize_with(functions, || None);
+            owned_data[unit].resize_with(data, || None);
+        }
+        let Module {
+            functions, data, ..
+        } = source;
+        // From the last definition, so that a build that takes them all
+        // moves each one once.
+        let mut data = DefinitionSlots::new(data);
+        for object in (0..data.positions.len()).rev() {
+            if let Some((unit, slot)) = slots[function_count + object] {
+                owned_data[unit][slot] = Some(data.take(object));
+            }
+        }
+        let mut functions = DefinitionSlots::new(functions);
+        let mut copy_sources = CopySources {
+            functions: Vec::with_capacity(copied),
+            indices: vec![CopySources::ABSENT; function_count],
+        };
+        for symbol in (0..function_count).rev() {
+            if is_copy_source[symbol] {
+                copy_sources.indices[symbol] = copy_sources.functions.len() as u32;
+                copy_sources.functions.push(functions.take(symbol));
+            } else if let Some((unit, slot)) = slots[symbol] {
+                owned_functions[unit][slot] = Some(functions.take(symbol));
+            }
+        }
+        let mut units: Vec<_> = (0..self.units.len()).map(|_| None).collect();
+        for (&unit, (references, private_copies)) in pending.iter().zip(prepared) {
+            units[unit] = Some(UnitModule {
+                references,
+                functions: std::mem::take(&mut owned_functions[unit]),
+                data: std::mem::take(&mut owned_data[unit]),
+                private_copies,
+            });
+        }
+        // What is left belongs to units with a cached object.
+        if !functions.values.is_empty() || !data.values.is_empty() {
+            release((functions, data));
+        }
         OwnedPartition {
             plan: self,
             function_count,
-            definitions: Mutex::new(definitions),
+            copy_sources,
             units: units.into_iter().map(Mutex::new).collect(),
         }
     }
@@ -730,7 +839,15 @@ impl PartitionPlan {
         }
     }
 
-    fn add_references(&self, module: &mut Module, source: &Module, unit: usize) {
+    /// Adds what `unit` refers to and does not own: declarations, copied
+    /// data and, with `function_copies`, copied functions.
+    fn add_references(
+        &self,
+        module: &mut Module,
+        source: &Module,
+        unit: usize,
+        function_copies: bool,
+    ) {
         let functions = source.functions.len();
         let Unit {
             copied,
@@ -743,15 +860,10 @@ impl PartitionPlan {
             .extend(imports.iter().map(|&i| source.decls[i].clone()));
         for &symbol in copied {
             match symbol.checked_sub(functions) {
-                // A copy is private to its unit, even of a function that other
-                // objects call: Rust gives functions no unique address.
-                None => {
-                    let mut function = source.functions[symbol].clone();
-                    function.local = true;
-                    function.hidden = false;
-                    function.weak_odr = false;
-                    module.functions.push(function);
-                }
+                None if function_copies => module
+                    .functions
+                    .push(private_copy(&source.functions[symbol])),
+                None => {}
                 Some(data) => module.data.push(source.data[data].clone()),
             }
         }

@@ -489,14 +489,16 @@ pub(crate) fn compile_program_files(
         Program::DependencySpecializations => true,
         Program::Library => !lowered.can_retain_library_code(),
         Program::Executable => std::env::var_os("FLUX_EXPERIMENT_MOVE_EXECUTABLE_UNITS").is_some(),
-        Program::Whole => false,
+        // Nothing reads a whole program's module after its units compile.
+        Program::Whole => true,
     };
     let units = if move_definitions
-        && matches!(
-            options.optimization,
-            flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::None)
-                | flux_codegen::ObjectOptimization::CompactDebug
-        ) {
+        && (matches!(kind, Program::Whole)
+            || matches!(
+                options.optimization,
+                flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::None)
+                    | flux_codegen::ObjectOptimization::CompactDebug
+            )) {
         let begin = std::time::Instant::now();
         let plan = program.into_plan();
         let module = lowered.take_module_for_units();
@@ -591,8 +593,10 @@ pub(crate) fn compile_program_files(
             UnitObject::Member { .. } => None,
         })
         .collect();
-    if let Units::Borrowed(program) = units {
-        lowered.retain_partition(program.into_plan());
+    match units {
+        Units::Borrowed(program) => lowered.retain_partition(program.into_plan()),
+        // The functions that units copied take a while to free.
+        Units::Owned(program) => flux_codegen::release(program),
     }
     Ok((objects.into_iter().flatten().collect(), files, isolated))
 }

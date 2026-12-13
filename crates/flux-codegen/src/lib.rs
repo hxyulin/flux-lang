@@ -46,7 +46,9 @@ pub use lower::{
     lower_with_requirements_and_timings, lower_with_timings,
 };
 pub use native::{NativeLink, NativeLinkInputs};
-pub use partition::{InlineCopies, OwnedPartition, Partition, PartitionEdit, PartitionPlan};
+pub use partition::{
+    InlineCopies, OwnedPartition, Partition, PartitionEdit, PartitionPlan, release,
+};
 pub use slice_last::CallHints;
 pub use units::split_fast_module;
 
