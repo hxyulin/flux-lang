@@ -113,7 +113,7 @@ pub use build::{
     check_clean_bodies_from, check_isolated_function, checked_isolated_function,
     closure_shims_with_panic_strategy,
 };
-pub use lens::{check_file, check_file_from, check_file_from_with_inference};
+pub use lens::{check_file, check_file_from, check_file_from_with_workers};
 
 pub type Local = Idx<LocalDecl>;
 pub type BasicBlock = Idx<BasicBlockData>;

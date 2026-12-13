@@ -877,6 +877,12 @@ pub fn compile_native_pipelined(
     };
     let mut warnings = String::new();
     let typed;
+    // A job the scheduler gave one worker often runs while the rest of the
+    // graph is fresh or waits for it. Inference and the body checks use the
+    // slots no job has reserved; the scheduler never waits for them.
+    let idle_slots: Vec<_> =
+        std::iter::from_fn(|| crate::backend_workers::borrow(std::time::Duration::ZERO)).collect();
+    let front_end_workers = crate::backend_workers::limit().get() + idle_slots.len();
     let mut previous_sections = semantic::PriorSections::default();
     let mut previous_interface = None;
     let mut native_root_edit = None;
@@ -1044,21 +1050,18 @@ pub fn compile_native_pipelined(
         }
         (mir, false, None)
     } else {
-        typed = timings.time(
-            "types (includes const evaluation)",
-            || match &mut body_cache {
-                Some(cache) => flux_mir::check_file_from_with_inference(
-                    &hir,
-                    &loaded,
-                    imported.as_ref(),
-                    &roots.functions,
-                    cache,
-                ),
-                None => {
-                    flux_mir::check_file_from(&hir, &loaded, imported.as_ref(), &roots.functions)
-                }
-            },
-        );
+        typed = timings.time("types (includes const evaluation)", || {
+            flux_mir::check_file_from_with_workers(
+                &hir,
+                &loaded,
+                imported.as_ref(),
+                &roots.functions,
+                body_cache
+                    .as_mut()
+                    .map(|cache| cache as &mut dyn flux_ty::FunctionInference),
+                front_end_workers,
+            )
+        });
         if options.timings
             && let Some(cache) = &body_cache
         {
@@ -1113,7 +1116,7 @@ pub fn compile_native_pipelined(
                 imported.as_ref(),
                 &roots.functions,
                 options.panic_strategy,
-                crate::backend_workers::limit().get(),
+                front_end_workers,
                 mir_key.as_ref().map(|_| &lookup as &dyn Fn(_) -> _),
             )
         });
@@ -1154,6 +1157,7 @@ pub fn compile_native_pipelined(
         }
         (local_mir, false, None)
     };
+    drop(idle_slots);
     let (mut body_cache, mut archive_ids) = body_cache.map(check_bodies::Cache::finish).unzip();
     let target = flux_codegen::Target::host().ok_or("unsupported host target")?;
     let imported_crates: Vec<_> = if whole_program {

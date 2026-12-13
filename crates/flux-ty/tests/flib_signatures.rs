@@ -186,7 +186,7 @@ fn source_trait_scopes_and_impls_match_rebuilt_indexes() {
             vec![(Symbol::intern("dep"), owner)],
         );
         let check =
-            |provider| flux_ty::check_from(&consumer, provider, &[], &|_, _, _| unreachable!());
+            |provider| flux_ty::check_from(&consumer, provider, &[], &|_, _, _| unreachable!(), 1);
         let expected = check(&fresh);
         let actual = check(&cached);
         for (module, _) in consumer.items.modules.iter() {

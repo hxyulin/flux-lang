@@ -318,6 +318,35 @@ fn build_and_check_file(
     let mut expanded = rustc_hash::FxHashSet::default();
     let mut lent = rustc_hash::FxHashSet::default();
     let mut reused = rustc_hash::FxHashSet::default();
+    // The queue decides the order of the bodies and of what they reach. The
+    // workers build ahead the bodies it would build itself, after the driver
+    // has answered for those it supplies.
+    let mut supplied = rustc_hash::FxHashMap::default();
+    let mut ahead = if workers > 1 {
+        let source: Vec<FunctionId> = hir
+            .bodies
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|&id| {
+                hir.is_program(id)
+                    && typed.bodies.get(id).is_some()
+                    && shared(ClosureOwner::Function(id)).is_none()
+                    && !imported.is_some_and(|i| {
+                        i.mir().has_function_body(id) || i.staged_callees(id).is_some()
+                    })
+            })
+            .filter(|&id| match checked_body.and_then(|reuse| reuse(id)) {
+                Some(checked) => {
+                    supplied.insert(id, checked);
+                    false
+                }
+                None => true,
+            })
+            .collect();
+        build_functions_ahead(hir, typed, imported, strategy, &source, workers)
+    } else {
+        Default::default()
+    };
     while let Some(id) = queue.pop() {
         // Their callees were collected by required_functions before source checking.
         if imported.is_some_and(|i| i.mir().has_function_body(id)) {
@@ -345,7 +374,9 @@ fn build_and_check_file(
         }
         // Checked below, after the patterns, unless it is shared.
         let (body, built_closures) = if provider.is_none()
-            && let Some(checked) = checked_body.and_then(|reuse| reuse(id))
+            && let Some(checked) = supplied
+                .remove(&id)
+                .or_else(|| checked_body.and_then(|reuse| reuse(id)))
         {
             reused.insert(id);
             (checked.body, checked.closures)
@@ -359,7 +390,10 @@ fn build_and_check_file(
                     };
                     built
                 }
-                None => Built::function(hir, typed, id, strategy, imported),
+                None => match ahead.remove(&id) {
+                    Some(built) => built,
+                    None => Built::function(hir, typed, id, strategy, imported),
+                },
             };
             (built.body, built.closures)
         };
@@ -595,6 +629,66 @@ fn build_and_check_file(
     mir
 }
 
+/// Builds the MIR of `functions` and their closures on up to `workers`
+/// threads, this one included. Each result is what [`Built::function`]
+/// returns for the function, whichever thread builds it.
+fn build_functions_ahead(
+    hir: &Hir,
+    typed: &TypedFile,
+    imported: Option<&crate::imported::ImportedMir>,
+    strategy: crate::PanicStrategy,
+    functions: &[FunctionId],
+    workers: usize,
+) -> rustc_hash::FxHashMap<FunctionId, Built> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let workers = workers.min(functions.len() / MIN_BODY_CHECKS_PER_WORKER);
+    if workers < 2 {
+        return Default::default();
+    }
+    // Start large bodies first, so that no worker ends with one alone.
+    let mut queue = functions.to_vec();
+    queue.sort_by_cached_key(|&id| {
+        std::cmp::Reverse(hir.body(id).map_or(0, |(body, _)| body.exprs.len()))
+    });
+    let next = AtomicUsize::new(0);
+    let drain = || {
+        let mut built = Vec::new();
+        while let Some(&id) = queue.get(next.fetch_add(1, Ordering::Relaxed)) {
+            built.push((id, Built::function(hir, typed, id, strategy, imported)));
+        }
+        built
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        let _queries = flux_solve::remember_solver_queries(&hir.items, &typed.sigs);
+                        let _fields = flux_solve::remember_field_types(&typed.sigs);
+                        let _headers = flux_solve::remember_impl_headers(&hir.items, &typed.sigs);
+                        flux_ty::regions::with_projection_outlives_cache(
+                            &hir.items,
+                            &typed.sigs,
+                            drain,
+                        )
+                    })
+                    .ok()
+            })
+            .collect();
+        let mut built: rustc_hash::FxHashMap<_, _> = drain().into_iter().collect();
+        for helper in helpers {
+            // A body whose building panicked is built again in its turn,
+            // where the panic reaches the caller as it always did.
+            if let Ok(more) = helper.join() {
+                built.extend(more);
+            }
+        }
+        built
+    })
+}
+
 /// Checks functions in parallel and returns their diagnostics in arena order.
 fn check_functions_in_parallel<'a>(
     hir: &Hir,
@@ -685,6 +779,57 @@ fn parallel_body_checks_preserve_closure_diagnostics() {
     let serial = check(1);
     assert_eq!(serial.diagnostics.len(), 2 * MIN_BODY_CHECKS_PER_WORKER);
     assert_eq!(check(4).diagnostics, serial.diagnostics);
+}
+
+#[test]
+fn parallel_body_building_gives_the_same_mir() {
+    use std::fmt::Write;
+
+    let mut source = String::new();
+    for index in 0..4 * MIN_BODY_CHECKS_PER_WORKER {
+        writeln!(
+            source,
+            "fn f_{index}(values: &[u32], text: String) -> usize {{
+                let scale = |n: u32| n as usize * {index};
+                let total: usize = values.iter().map(|&n| scale(n)).sum();
+                let length = move || text.len() + total;
+                {moved}
+                length()
+            }}",
+            moved = if index % 5 == 0 { "drop(text);" } else { "" },
+        )
+        .unwrap();
+    }
+    let (_, _, hir) = flux_hir::lower_text("parallel-building.rs", &source);
+    let typed = crate::check_file(&hir);
+    assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+    let build = |workers| {
+        let mir = build_file_inner(
+            &hir,
+            &typed,
+            None,
+            &[],
+            crate::PanicStrategy::Abort,
+            workers,
+            None,
+        );
+        let bodies: Vec<_> = hir
+            .bodies
+            .iter()
+            .map(|(id, _)| format!("{:?}", mir.bodies.get(id)))
+            .collect();
+        let mut closures: Vec<_> = mir
+            .closures
+            .iter()
+            .filter(|((id, _), _)| matches!(id.owner, ClosureOwner::Function(f) if hir.body(f).is_some()))
+            .map(|(key, body)| format!("{key:?} {body:?}"))
+            .collect();
+        closures.sort_unstable();
+        (bodies, closures, mir.diagnostics)
+    };
+    let serial = build(1);
+    assert!(!serial.2.is_empty());
+    assert!(build(4) == serial);
 }
 
 /// What building `bodies`, `closures` and `consts` lowered to

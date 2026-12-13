@@ -29,26 +29,19 @@ pub fn check_file_from(
     imported: &ImportedMir,
     required_functions: &[FunctionId],
 ) -> TypedFile {
-    check_file_from_inner(hir, loaded, imported, required_functions, None)
+    check_file_from_with_workers(hir, loaded, imported, required_functions, None, 1)
 }
 
-/// Checks source with a driver cache for initial function inference.
-pub fn check_file_from_with_inference(
-    hir: &Hir,
-    loaded: &LoadedTypes,
-    imported: &ImportedMir,
-    required_functions: &[FunctionId],
-    cache: &mut dyn flux_ty::FunctionInference,
-) -> TypedFile {
-    check_file_from_inner(hir, loaded, imported, required_functions, Some(cache))
-}
-
-fn check_file_from_inner(
+/// Like [`check_file_from`], inferring source bodies on up to `workers`
+/// threads, with an optional driver cache for initial function inference.
+/// The result does not depend on `workers`.
+pub fn check_file_from_with_workers(
     hir: &Hir,
     loaded: &LoadedTypes,
     imported: &ImportedMir,
     required_functions: &[FunctionId],
     cache: Option<&mut dyn flux_ty::FunctionInference>,
+    workers: usize,
 ) -> TypedFile {
     let eval = |hir: &Hir, sigs: &Signatures, wanted: &[ConstId]| {
         eval_lens_from(
@@ -61,10 +54,15 @@ fn check_file_from_inner(
         )
     };
     let mut typed = match cache {
-        Some(cache) => {
-            flux_ty::check_from_with_inference(hir, loaded, required_functions, &eval, cache)
-        }
-        None => flux_ty::check_from(hir, loaded, required_functions, &eval),
+        Some(cache) => flux_ty::check_from_with_inference(
+            hir,
+            loaded,
+            required_functions,
+            &eval,
+            cache,
+            workers,
+        ),
+        None => flux_ty::check_from(hir, loaded, required_functions, &eval, workers),
     };
     crate::auto_traits::fulfill(hir, &mut typed, Some(imported), required_functions);
     typed

@@ -47,6 +47,38 @@ pub struct DeferredAutoTrait {
     pub unsized_params: Box<[bool]>,
 }
 
+/// A hidden type that was looked up, and what the lookup found.
+pub type HiddenRead = ((FunctionId, u32), Option<Ty>);
+
+thread_local! {
+    static HIDDEN_READS: std::cell::RefCell<Option<Vec<HiddenRead>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` and returns each distinct hidden type it looked up on this
+/// thread with [`Signatures::hidden_type`]. Type checking fills the hidden
+/// types in while it infers bodies, so they are the only signature state
+/// that makes the inference of a body depend on what was inferred before
+/// it. A caller that infers a body out of order keeps the result only if
+/// every lookup still finds the same type.
+pub fn record_hidden_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<HiddenRead>) {
+    struct Restore(Option<Vec<HiddenRead>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HIDDEN_READS.with_borrow_mut(|reads| *reads = self.0.take());
+        }
+    }
+    let outer = Restore(HIDDEN_READS.with_borrow_mut(|reads| reads.replace(Vec::new())));
+    let result = f();
+    let mut reads = HIDDEN_READS
+        .with_borrow_mut(|reads| reads.take())
+        .unwrap_or_default();
+    drop(outer);
+    reads.sort_unstable_by_key(|&((function, index), _)| (function.into_raw(), index));
+    reads.dedup();
+    (result, reads)
+}
+
 /// The types of the anonymous constants of const generic arguments.
 pub type ArgTys = rustc_hash::FxHashMap<ConstId, Ty>;
 
@@ -196,7 +228,8 @@ pub struct Signatures {
     pub opaques: LayeredArenaMap<Function, Box<[OpaqueSig]>>,
     /// The hidden type of each opaque type, in terms of its function's
     /// generic parameters, once the function's body is inferred: what
-    /// code generation sees (`flux_solve::traits::reveal`).
+    /// code generation sees (`flux_solve::traits::reveal`). Body
+    /// inference reads it through [`Signatures::hidden_type`] only.
     pub hidden: rustc_hash::FxHashMap<(FunctionId, u32), Ty>,
     /// Checked suspension-live storage templates, indexed by closure owner.
     /// Missing differs from a checked future with no saved locals.
@@ -315,6 +348,18 @@ impl Index<FunctionId> for Signatures {
 }
 
 impl Signatures {
+    /// The hidden type of `function`'s opaque type `index`, once the
+    /// function's body is inferred. [`record_hidden_reads`] sees the lookup.
+    pub fn hidden_type(&self, function: FunctionId, index: u32) -> Option<Ty> {
+        let found = self.hidden.get(&(function, index)).copied();
+        HIDDEN_READS.with_borrow_mut(|reads| {
+            if let Some(reads) = reads {
+                reads.push(((function, index), found));
+            }
+        });
+        found
+    }
+
     /// Keeps the checked tables and lookup indexes for extension.
     pub fn fork_for_extension(&self) -> Self {
         Self {

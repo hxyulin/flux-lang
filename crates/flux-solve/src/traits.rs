@@ -1345,8 +1345,8 @@ pub fn reveal_own(sigs: &Signatures, function: FunctionId, ty: Ty) -> Ty {
     if !ty.has_opaques() {
         return ty;
     }
-    ty.map_opaques(&mut |o| match sigs.hidden.get(&(o.function, o.index)) {
-        Some(&hidden) if o.function == function => hidden.subst(o.args),
+    ty.map_opaques(&mut |o| match sigs.hidden_type(o.function, o.index) {
+        Some(hidden) if o.function == function => hidden.subst(o.args),
         _ => Ty::opaque(o),
     })
 }
@@ -1355,8 +1355,8 @@ fn reveal_at(sigs: &Signatures, ty: Ty, depth: u32) -> Ty {
     if !ty.has_opaques() || depth > TYPE_RECURSION_LIMIT {
         return ty;
     }
-    ty.map_opaques(&mut |o| match sigs.hidden.get(&(o.function, o.index)) {
-        Some(&hidden) => reveal_at(sigs, hidden.subst(o.args), depth + 1),
+    ty.map_opaques(&mut |o| match sigs.hidden_type(o.function, o.index) {
+        Some(hidden) => reveal_at(sigs, hidden.subst(o.args), depth + 1),
         None => Ty::opaque(o),
     })
 }
@@ -3059,7 +3059,7 @@ pub fn requires_coroutine_witness(items: &ItemTree, sigs: &Signatures, goal: Pre
                 });
             }
             TyKind::Opaque(opaque) if items.functions[opaque.function].is_async => {
-                let Some(hidden) = sigs.hidden.get(&(opaque.function, opaque.index)) else {
+                let Some(hidden) = sigs.hidden_type(opaque.function, opaque.index) else {
                     return true;
                 };
                 ty = hidden.subst(opaque.args);
@@ -3110,8 +3110,7 @@ pub fn auto_trait_requirements(
                 || ref_unwind_safe =>
         {
             let hidden = sigs
-                .hidden
-                .get(&(opaque.function, opaque.index))?
+                .hidden_type(opaque.function, opaque.index)?
                 .subst(opaque.args);
             if hidden == goal.self_ty || hidden.has_error() {
                 return None;
@@ -3603,8 +3602,8 @@ pub fn has_interior_mutability(items: &ItemTree, sigs: &Signatures, ty: Ty) -> b
             {
                 true
             }
-            TyKind::Opaque(opaque) => match sigs.hidden.get(&(opaque.function, opaque.index)) {
-                Some(&hidden) => visit(items, sigs, hidden.subst(opaque.args), seen),
+            TyKind::Opaque(opaque) => match sigs.hidden_type(opaque.function, opaque.index) {
+                Some(hidden) => visit(items, sigs, hidden.subst(opaque.args), seen),
                 None => true,
             },
             TyKind::Param(_) | TyKind::Alias(_) | TyKind::Dynamic(_) => true,

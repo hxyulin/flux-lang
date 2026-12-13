@@ -16,6 +16,7 @@
 //! checking: calls to `unsafe` functions need an `unsafe` block, and
 //! assignments need a `mut` binding.
 
+mod ahead;
 mod alias_cache;
 pub mod const_dependencies;
 pub mod entry;
@@ -674,30 +675,40 @@ fn unresolved_trait(items: &ItemTree, from: ItemCounts) -> bool {
 /// literals: evaluating others needs MIR, which
 /// [`check_file_with`]'s caller provides.
 pub fn check_file(hir: &Hir) -> TypedFile {
-    check(hir, false, &literal_lens, None, &[], None)
+    check(hir, false, &literal_lens, None, &[], None, 1)
 }
 
 /// Like [`check_file`], with every body of `core` too: for tests of
 /// `core` itself.
 pub fn check_file_all(hir: &Hir) -> TypedFile {
-    check(hir, true, &literal_lens, None, &[], None)
+    check(hir, true, &literal_lens, None, &[], None, 1)
 }
 
 /// Like [`check_file`], with `eval` evaluating the constants array
 /// lengths name.
 pub fn check_file_with(hir: &Hir, eval: LenEvaluator<'_>) -> TypedFile {
-    check(hir, false, eval, None, &[], None)
+    check(hir, false, eval, None, &[], None, 1)
 }
 
 /// Checks source bodies against loaded interfaces without inferring dependency bodies.
 /// Required roots are computed once from imported MIR by the compilation driver.
+/// Up to `workers` threads infer the source bodies; the result does not depend on the count.
 pub fn check_from(
     hir: &Hir,
     loaded: &flib::LoadedTypes,
     required_functions: &[FunctionId],
     eval: LenEvaluator<'_>,
+    workers: usize,
 ) -> TypedFile {
-    check(hir, false, eval, Some(loaded), required_functions, None)
+    check(
+        hir,
+        false,
+        eval,
+        Some(loaded),
+        required_functions,
+        None,
+        workers,
+    )
 }
 
 /// Lets a driver reuse successful inference before body-driven type resolution.
@@ -710,6 +721,13 @@ pub trait FunctionInference {
 
     /// Captures the signatures after evaluating signature-level lengths.
     fn prepare(&mut self, sigs: &Signatures, diagnostics: &[Diagnostic]);
+
+    /// Whether [`FunctionInference::infer`] expects to answer for `id`
+    /// without inferring it, so that no worker infers it ahead. A wrong
+    /// answer costs time only.
+    fn retains(&self, _id: FunctionId) -> bool {
+        false
+    }
 
     /// Supplies an inference result for the current body and signature state.
     fn infer(
@@ -737,6 +755,7 @@ pub fn check_from_with_inference(
     required_functions: &[FunctionId],
     eval: LenEvaluator<'_>,
     cache: &mut dyn FunctionInference,
+    workers: usize,
 ) -> TypedFile {
     check(
         hir,
@@ -745,6 +764,7 @@ pub fn check_from_with_inference(
         Some(loaded),
         required_functions,
         Some(cache),
+        workers,
     )
 }
 
@@ -1069,6 +1089,7 @@ fn check(
     loaded: Option<&flib::LoadedTypes>,
     required_functions: &[FunctionId],
     mut inference: Option<&mut dyn FunctionInference>,
+    workers: usize,
 ) -> TypedFile {
     let (mut sigs, mut diagnostics) = inference
         .as_deref()
@@ -1133,6 +1154,24 @@ fn check(
         queue.extend(items.functions.iter().map(|(id, _)| id));
     }
     let mut pending_opaque_dependencies = rustc_hash::FxHashSet::default();
+    // The queue below decides the order of the results and of what each
+    // body reaches. The workers only supply results early.
+    let ahead = if workers > 1 {
+        let source = hir
+            .bodies
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|&id| {
+                origin(ClosureOwner::Function(id)) == flib::BodyOrigin::Source
+                    && !inference
+                        .as_deref()
+                        .is_some_and(|inference| inference.retains(id))
+            })
+            .collect();
+        ahead::Ahead::infer(hir, &sigs, source, workers)
+    } else {
+        ahead::Ahead::default()
+    };
     let drain_queue = |queue: &mut Vec<FunctionId>,
                        bodies: &mut ArenaMap<flux_hir::Function, Arc<InferenceResult>>,
                        sigs: &mut Signatures,
@@ -1156,7 +1195,11 @@ fn check(
                     let Some((body, source_map)) = hir.body(id) else {
                         continue;
                     };
-                    let fresh = || infer_body(items, sigs, id, body, source_map);
+                    let fresh = || {
+                        ahead
+                            .take(id, sigs)
+                            .unwrap_or_else(|| infer_body(items, sigs, id, body, source_map))
+                    };
                     if let Some(inference) =
                         inference.as_deref_mut().filter(|_| !resolve_body_lengths)
                     {
@@ -1196,6 +1239,7 @@ fn check(
     };
     for resolve_body_lengths in [false, true] {
         if resolve_body_lengths {
+            ahead.clear();
             // Array lengths in bodies that name constants not evaluated yet:
             // evaluated now, and those bodies inferred again; so are the
             // constants of const generic arguments whose types they found.
