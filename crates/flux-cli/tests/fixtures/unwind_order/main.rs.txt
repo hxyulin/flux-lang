@@ -1,0 +1,113 @@
+use helper::{Guard, Loud};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+// Nothing to clean up: a panic passes straight through this frame.
+#[inline(never)]
+fn through(values: &[u64], index: usize, step: usize) -> u64 {
+    helper::at(values, index) + helper::sum(values, step)
+}
+#[inline(never)]
+fn guarded(values: &[u64], index: usize, step: usize) -> u64 {
+    let _guard = Guard(1);
+    let total = through(values, index, step);
+    let _late = Guard(2);
+    total
+}
+#[inline(never)]
+fn owned(values: &[u64], index: usize) -> u64 {
+    let guards = vec![Guard(3), Guard(4)];
+    let _guard = Guard(5);
+    let found = helper::at(values, index);
+    drop(guards);
+    found
+}
+#[inline(never)]
+fn generic(values: &[u64], index: usize) -> u64 {
+    helper::pass(7u8, values, index) + helper::pass(Guard(6), values, index + 1)
+}
+#[inline(never)]
+fn looped(values: &[u64], limit: usize) -> u64 {
+    let mut total = 0;
+    for index in 0..limit {
+        let _guard = Guard(10 + index as u32);
+        total += helper::at(values, index);
+    }
+    total
+}
+#[inline(never)]
+fn nested(values: &[u64], index: usize) -> u64 {
+    let _outer = Guard(20);
+    let inner = catch_unwind(AssertUnwindSafe(|| {
+        let _inner = Guard(21);
+        helper::at(values, index)
+    }));
+    let _after = Guard(22);
+    match inner {
+        Ok(value) => value,
+        Err(_) => helper::checked(values.get(index + 1).copied()),
+    }
+}
+#[inline(never)]
+fn dropping(loud: u32) -> u64 {
+    let _first = Guard(30);
+    let _loud = Loud(loud);
+    let _last = Guard(31);
+    loud as u64
+}
+#[inline(never)]
+fn moved(values: &[u64], index: usize) -> Guard {
+    let guard = Guard(40);
+    let _temporary = Guard(41);
+    helper::at(values, index);
+    guard
+}
+#[inline(never)]
+fn conditional(values: &[u64], index: usize, early: bool) -> u64 {
+    let guard = Guard(50);
+    if early {
+        drop(guard);
+    }
+    helper::at(values, index)
+}
+#[inline(never)]
+fn boxed(values: &[u64], index: usize) -> u64 {
+    let callback: Box<dyn Fn(usize) -> u64> = Box::new(|index| {
+        let _guard = Guard(60);
+        helper::at(values, index)
+    });
+    let _guard = Guard(61);
+    callback(index)
+}
+
+fn attempt(name: &str, run: impl FnOnce() -> u64) {
+    match catch_unwind(AssertUnwindSafe(run)) {
+        Ok(value) => println!("{name}: {value}"),
+        Err(payload) => {
+            let message = match payload.downcast_ref::<String>() {
+                Some(message) => message.as_str(),
+                None => payload.downcast_ref::<&str>().copied().unwrap_or("other"),
+            };
+            println!("{name}: panicked: {message}");
+        }
+    }
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let values = [5u64, 7, 11, 13];
+    let values = &values[..];
+    for index in [1, 9] {
+        attempt("guarded", || guarded(values, index, 1));
+        attempt("owned", || owned(values, index));
+        attempt("generic", || generic(values, index + 2));
+        attempt("looped", || looped(values, index + 2));
+        attempt("nested", || nested(values, index + 2));
+        attempt("moved", || moved(values, index).0 as u64);
+        attempt("conditional", || conditional(values, index, index == 1));
+        attempt("conditional", || conditional(values, index, index != 1));
+        attempt("boxed", || boxed(values, index));
+    }
+    attempt("stepped", || guarded(values, 0, 2));
+    attempt("dropping", || dropping(2));
+    attempt("dropping", || dropping(3));
+}

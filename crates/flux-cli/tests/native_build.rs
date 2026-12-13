@@ -300,6 +300,48 @@ fn main(){
     f.run(b"dependency cleanup\nunwind\n");
 }
 
+/// `fixtures/unwind_order/expected.txt` is what rustc prints for the program
+/// with `panic = "unwind"`, in debug and release builds alike.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn unwinding_builds_run_destructors_in_rustc_order_at_each_optimization_level() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nhelper={path='helper'}\n\
+         [profile.dev]\npanic='unwind'\n[profile.release]\npanic='unwind'\n",
+    );
+    f.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
+         [[package]]\nname='helper'\nversion='0.1.0'\n",
+    );
+    f.write(
+        "helper/src/lib.rs",
+        include_str!("fixtures/unwind_order/helper.rs.txt"),
+    );
+    f.write(
+        "src/main.rs",
+        include_str!("fixtures/unwind_order/main.rs.txt"),
+    );
+    for (args, profile) in [(&[][..], "debug"), (&["--release"][..], "release")] {
+        f.success(args, "");
+        let output = Command::new(f.path().join("target/flux").join(profile).join("app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, "native executable");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            include_str!("fixtures/unwind_order/expected.txt"),
+            "{profile}"
+        );
+    }
+}
+
 #[test]
 fn used_initializers_run_across_edition_and_crate_boundaries() {
     let f = Fixture::new();

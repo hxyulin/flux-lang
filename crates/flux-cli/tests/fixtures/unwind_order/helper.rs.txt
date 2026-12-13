@@ -1,0 +1,38 @@
+pub struct Guard(pub u32);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+pub struct Loud(pub u32);
+impl Drop for Loud {
+    fn drop(&mut self) {
+        println!("loud {}", self.0);
+        if self.0 % 2 == 1 {
+            panic!("loud {}", self.0);
+        }
+    }
+}
+// Small bodies that the calling crate copies and inlines.
+#[inline]
+pub fn at(values: &[u64], index: usize) -> u64 {
+    values[index]
+}
+pub fn checked(value: Option<u64>) -> u64 {
+    value.unwrap()
+}
+#[inline]
+pub fn pass<T>(value: T, values: &[u64], index: usize) -> u64 {
+    let found = at(values, index);
+    drop(value);
+    found
+}
+pub fn sum(values: &[u64], step: usize) -> u64 {
+    let mut total = 0u64;
+    let mut index = 0;
+    while index < values.len() {
+        total = total.wrapping_add(values[index * step]);
+        index += 1;
+    }
+    total
+}

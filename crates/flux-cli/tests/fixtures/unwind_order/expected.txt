@@ -1,0 +1,64 @@
+drop 2
+drop 1
+guarded: 43
+drop 3
+drop 4
+drop 5
+owned: 7
+drop 6
+generic: panicked: index out of bounds: the len is 4 but the index is 4
+drop 10
+drop 11
+drop 12
+looped: 23
+drop 21
+drop 22
+drop 20
+nested: 13
+drop 41
+drop 40
+moved: 40
+drop 50
+conditional: 7
+drop 50
+conditional: 7
+drop 60
+drop 61
+boxed: 7
+drop 1
+guarded: panicked: index out of bounds: the len is 4 but the index is 9
+drop 5
+drop 3
+drop 4
+owned: panicked: index out of bounds: the len is 4 but the index is 9
+generic: panicked: index out of bounds: the len is 4 but the index is 11
+drop 10
+drop 11
+drop 12
+drop 13
+drop 14
+looped: panicked: index out of bounds: the len is 4 but the index is 4
+drop 21
+drop 22
+drop 20
+nested: panicked: called `Option::unwrap()` on a `None` value
+drop 41
+drop 40
+moved: panicked: index out of bounds: the len is 4 but the index is 9
+drop 50
+conditional: panicked: index out of bounds: the len is 4 but the index is 9
+drop 50
+conditional: panicked: index out of bounds: the len is 4 but the index is 9
+drop 60
+drop 61
+boxed: panicked: index out of bounds: the len is 4 but the index is 9
+drop 1
+stepped: panicked: index out of bounds: the len is 4 but the index is 4
+drop 31
+loud 2
+drop 30
+dropping: 2
+drop 31
+loud 3
+drop 30
+dropping: panicked: loud 3
