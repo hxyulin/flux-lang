@@ -10,7 +10,7 @@
 //! An instance is then keyed by its symbol and the identity of its body, and
 //! one with the same key gets the functions and data it made last time.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use keel_ir::{DataObject, Function};
@@ -35,6 +35,10 @@ pub const COVERED: [u8; 32] = [0; 32];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Monotonic sequence assigned to each build so an older build's background
+/// store thread can never overwrite a newer build's cache entry.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 /// The latest generation of each program, most recently built last.
 static PROGRAMS: Mutex<Vec<([u8; 32], Arc<Generation>)>> = Mutex::new(Vec::new());
 
@@ -52,6 +56,7 @@ pub(super) fn enabled() -> bool {
 
 /// What one build of a program lowered.
 struct Generation {
+    sequence: u64,
     environment: [u8; 32],
     instances: FxHashMap<String, Arc<Entry>>,
 }
@@ -69,6 +74,7 @@ pub(super) type Kept = (String, Arc<Entry>);
 
 /// One build's view of the instances kept from the last.
 pub(super) struct Session<'a> {
+    sequence: u64,
     program: [u8; 32],
     environment: [u8; 32],
     body: &'a (dyn Fn(FunctionId) -> Option<[u8; 32]> + Sync),
@@ -79,6 +85,7 @@ pub(super) struct Session<'a> {
 impl<'a> Session<'a> {
     /// `reified` is the sorted symbols of the reified instances.
     pub(super) fn start(reuse: &ProgramReuse<'a>, reified: &[String]) -> Self {
+        let sequence = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let mut key = Vec::with_capacity(64 + reified.len() * 64);
         key.extend_from_slice(b"flux-lowering-reuse-v1");
         key.extend_from_slice(&reuse.environment);
@@ -95,6 +102,7 @@ impl<'a> Session<'a> {
             })
             .map(|(_, generation)| Arc::clone(generation));
         Session {
+            sequence,
             program: reuse.program,
             environment,
             body: reuse.body,
@@ -127,31 +135,43 @@ impl<'a> Session<'a> {
     /// does not wait: until the new generation is stored, a later build of
     /// the program finds the old one or none, and lowers more.
     pub(super) fn finish(self, kept: Vec<Kept>) {
-        let (program, environment) = (self.program, self.environment);
+        let (sequence, program, environment) = (self.sequence, self.program, self.environment);
         drop(self);
         let store = move || {
             let generation = Arc::new(Generation {
+                sequence,
                 environment,
                 instances: kept.into_iter().collect(),
             });
-            // Drop the old generations outside the lock.
-            let _dropped = {
-                let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-                let previous = programs
-                    .iter()
-                    .position(|(key, _)| *key == program)
-                    .map(|index| programs.remove(index));
-                programs.push((program, generation));
-                let evicted = programs.len().saturating_sub(PROGRAMS_KEPT);
-                let evicted: Vec<_> = programs.drain(..evicted).collect();
-                (previous, evicted)
-            };
+            store_generation(program, generation);
         };
         // Without a thread, the next build lowers everything again.
         let _ = std::thread::Builder::new()
             .name("flux lowering reuse".into())
             .spawn(store);
     }
+}
+
+fn store_generation(program: [u8; 32], generation: Arc<Generation>) {
+    // Drop the old generations outside the lock.
+    let _dropped = {
+        let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = programs.iter().position(|(key, _)| *key == program) {
+            if programs[index].1.sequence >= generation.sequence {
+                return;
+            }
+            let previous = programs.remove(index);
+            programs.push((program, generation));
+            let evicted = programs.len().saturating_sub(PROGRAMS_KEPT);
+            let evicted: Vec<_> = programs.drain(..evicted).collect();
+            (Some(previous), evicted)
+        } else {
+            programs.push((program, generation));
+            let evicted = programs.len().saturating_sub(PROGRAMS_KEPT);
+            let evicted: Vec<_> = programs.drain(..evicted).collect();
+            (None, evicted)
+        }
+    };
 }
 
 impl Entry {
@@ -169,5 +189,44 @@ impl Entry {
             data,
             uses_abort,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_generation_does_not_overwrite_newer_generation() {
+        let program = [0xAB; 32];
+        let env_old = [0x11; 32];
+        let env_new = [0x22; 32];
+        let older = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let newer = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+
+        // Simulate the newer build storing first, then the older build's thread arriving late.
+        store_generation(
+            program,
+            Arc::new(Generation {
+                sequence: newer,
+                environment: env_new,
+                instances: FxHashMap::default(),
+            }),
+        );
+        store_generation(
+            program,
+            Arc::new(Generation {
+                sequence: older,
+                environment: env_old,
+                instances: FxHashMap::default(),
+            }),
+        );
+
+        let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = programs
+            .iter()
+            .find(|(key, _)| *key == program)
+            .map(|(_, g)| (g.sequence, g.environment));
+        assert_eq!(stored, Some((newer, env_new)));
     }
 }

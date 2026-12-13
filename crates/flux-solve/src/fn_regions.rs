@@ -27,26 +27,41 @@ fn object_binders(items: &ItemTree, object: DynTy) -> Option<BinderRows> {
     if let Some(sig) = object.callable_signature() {
         return pointer_binders(items, sig);
     }
-    // The compact Fn representation is used for independent elided input
-    // regions. Generic output types are outside that input binder.
-    crate::fn_trait_kind(items, object.trait_)?;
-    let ([input], [output]) = (object.args, object.assoc_tys) else {
-        return None;
-    };
-    let TyKind::Tuple(inputs) = input.kind() else {
-        return None;
-    };
-    let mut ids = 0..;
-    let mut rows: BinderRows = inputs
-        .iter()
-        .map(|&ty| {
-            ids.by_ref()
-                .take(crate::regions::slots(items, ty))
-                .map(Some)
-                .collect()
-        })
-        .collect();
-    rows.push(vec![None; crate::regions::slots(items, *output)]);
+    if let Some(sig) = object.quantified_signature() {
+        return pointer_binders(items, sig);
+    }
+    if crate::fn_trait_kind(items, object.trait_).is_some() {
+        // The compact Fn representation is used for independent elided input
+        // regions. Generic output types are outside that input binder.
+        let ([input], [output]) = (object.args, object.assoc_tys) else {
+            return None;
+        };
+        let TyKind::Tuple(inputs) = input.kind() else {
+            return None;
+        };
+        let mut ids = 0..;
+        let mut rows: BinderRows = inputs
+            .iter()
+            .map(|&ty| {
+                ids.by_ref()
+                    .take(crate::regions::slots(items, ty))
+                    .map(Some)
+                    .collect()
+            })
+            .collect();
+        rows.push(vec![None; crate::regions::slots(items, *output)]);
+        return Some(rows);
+    }
+    // Non-callable, non-quantified trait object: matches the quantified layout
+    // (`owners` principal lifetimes, then args, then assoc_tys, then empty ret)
+    // with every region external (`None`).
+    let owners = items.traits[object.trait_].generics.lifetimes.len();
+    let mut rows = Vec::with_capacity(owners + object.args.len() + object.assoc_tys.len() + 1);
+    rows.resize_with(owners, || vec![None]);
+    for &ty in object.args.iter().chain(object.assoc_tys) {
+        rows.push(vec![None; crate::regions::slots(items, ty)]);
+    }
+    rows.push(Vec::new());
     Some(rows)
 }
 
@@ -115,27 +130,45 @@ pub fn callable_binder_mismatch(items: &ItemTree, a: Ty, b: Ty) -> bool {
 /// deliberately all external here; their equality is proven by the caller's
 /// region tables. A bound region can never match an external region.
 pub fn same_binders(items: &ItemTree, a: Ty, b: Ty) -> bool {
-    if a == b || a.has_infer() || b.has_infer() {
+    if a == b || matches!(a.kind(), TyKind::Infer(_)) || matches!(b.kind(), TyKind::Infer(_)) {
         return true;
     }
     if let (TyKind::Dynamic(a), TyKind::Dynamic(b)) = (a.kind(), b.kind())
         && a.trait_ == b.trait_
-        && crate::fn_trait_kind(items, a.trait_).is_some()
     {
-        return compare_rows(object_binders(items, a), object_binders(items, b)) != Some(false)
+        let has_infer = a.args.iter().chain(a.assoc_tys).any(|t| t.has_infer())
+            || b.args.iter().chain(b.assoc_tys).any(|t| t.has_infer());
+        let binders_ok = if has_infer || crate::fn_trait_kind(items, a.trait_).is_some() {
+            compare_rows(object_binders(items, a), object_binders(items, b)) != Some(false)
+        } else {
+            compare_rows(object_binders(items, a), object_binders(items, b)) == Some(true)
+        };
+        return binders_ok
             && a.args
                 .iter()
                 .chain(a.assoc_tys)
                 .zip(b.args.iter().chain(b.assoc_tys))
                 .all(|(&a, &b)| same_binders(items, a, b));
     }
-    if let (TyKind::FnPtr(a), TyKind::FnPtr(b)) = (a.kind(), b.kind())
-        && compare_rows(pointer_binders(items, a), pointer_binders(items, b)) != Some(true)
-    {
-        return false;
+    if let (TyKind::FnPtr(a), TyKind::FnPtr(b)) = (a.kind(), b.kind()) {
+        let has_infer = a.inputs_output.iter().any(|t| t.has_infer())
+            || b.inputs_output.iter().any(|t| t.has_infer());
+        let binders_ok = if has_infer {
+            compare_rows(pointer_binders(items, a), pointer_binders(items, b)) != Some(false)
+        } else {
+            compare_rows(pointer_binders(items, a), pointer_binders(items, b)) == Some(true)
+        };
+        return binders_ok
+            && a.inputs_output
+                .iter()
+                .zip(b.inputs_output)
+                .all(|(&a, &b)| same_binders(items, a, b));
+    }
+    if std::mem::discriminant(&a.kind()) != std::mem::discriminant(&b.kind()) {
+        return true;
     }
     // Ordinary type matching/normalization owns all non-callable shapes.
-    // This guard only adds binder identity at corresponding callable nodes.
+    // This guard only adds binder identity at corresponding callable/quantified nodes.
     a.children()
         .zip(b.children())
         .all(|(a, b)| same_binders(items, a, b))
@@ -291,11 +324,100 @@ fn same_shape_in(a: Ty, b: Ty, items: Option<&ItemTree>) -> bool {
                 && a.auto_traits == b.auto_traits
                 && a.quantified == b.quantified
                 && a.args == b.args
+                && a.assoc_traits == b.assoc_traits
                 && a.assoc_names == b.assoc_names
                 && a.assoc_tys == b.assoc_tys
                 && same_callable_shape(a, b)
                 && compare_rows(object_binders(items, a), object_binders(items, b)) == Some(true)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flux_hir::SourceDb;
+    use flux_intern::Symbol;
+    use flux_ty_ir::{InferVar, Mutability};
+
+    #[test]
+    fn same_binders_and_mismatch_handle_quantified_dyn_and_infer_siblings() {
+        let mut db = SourceDb::new();
+        let root = db.add("binders.rs", "trait Tr<'a> {}");
+        let items = ItemTree::new(&mut db, root, Symbol::intern("binders"), false);
+        let tr = items.traits.iter().next().unwrap().0;
+
+        let ref_u8 = Ty::new(TyKind::Ref(Mutability::Not, Ty::int(flux_ty_ir::IntTy::U8)));
+        let static_fn = Ty::new(TyKind::FnPtr(FnSigTy {
+            regions: Some(FnPtrRegions::intern(
+                0,
+                0,
+                &[vec![FnRegion::Static], vec![]],
+                &[],
+            )),
+            ..FnSigTy::new(&[ref_u8], Ty::UNIT, false)
+        }));
+        let hrtb_fn = Ty::new(TyKind::FnPtr(FnSigTy {
+            regions: Some(FnPtrRegions::intern(
+                1,
+                0,
+                &[vec![FnRegion::Bound(0)], vec![]],
+                &[],
+            )),
+            ..FnSigTy::new(&[ref_u8], Ty::UNIT, false)
+        }));
+        let infer = Ty::infer(InferVar(0));
+
+        // Outer `has_infer()` must not skip checking concrete sibling binders.
+        assert!(!same_binders(
+            &items,
+            Ty::tuple(&[static_fn, infer]),
+            Ty::tuple(&[hrtb_fn, infer])
+        ));
+        assert!(same_binders(
+            &items,
+            Ty::tuple(&[hrtb_fn, infer]),
+            Ty::tuple(&[hrtb_fn, Ty::BOOL])
+        ));
+
+        // Higher-ranked non-callable `dyn for<'a> Tr<'a>` vs `dyn Tr<'static>`.
+        let ref_unit = Ty::new(TyKind::Ref(Mutability::Not, Ty::UNIT));
+        let q_sig = Ty::new(TyKind::FnPtr(FnSigTy {
+            regions: Some(FnPtrRegions::intern(
+                1,
+                0,
+                &[vec![FnRegion::Bound(0)], vec![]],
+                &[],
+            )),
+            ..FnSigTy::new(&[ref_unit], Ty::UNIT, false)
+        }));
+        let dyn_hrtb = Ty::new(TyKind::Dynamic(DynTy {
+            callable: None,
+            quantified: Some(q_sig),
+            auto_traits: &[],
+            trait_: tr,
+            name: Symbol::intern("Tr"),
+            args: &[],
+            assoc_traits: &[],
+            assoc_names: &[],
+            assoc_tys: &[],
+        }));
+        let dyn_static = Ty::new(TyKind::Dynamic(DynTy {
+            callable: None,
+            quantified: None,
+            auto_traits: &[],
+            trait_: tr,
+            name: Symbol::intern("Tr"),
+            args: &[],
+            assoc_traits: &[],
+            assoc_names: &[],
+            assoc_tys: &[],
+        }));
+        assert!(!same_binders(&items, dyn_hrtb, dyn_static));
+        assert!(callable_binder_mismatch(&items, dyn_hrtb, dyn_static));
+        assert!(!crate::traits::match_ty(dyn_hrtb, dyn_static, &mut []));
+        assert!(same_binders(&items, dyn_hrtb, dyn_hrtb));
+        assert!(!callable_binder_mismatch(&items, dyn_hrtb, dyn_hrtb));
     }
 }

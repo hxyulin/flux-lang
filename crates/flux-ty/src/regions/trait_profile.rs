@@ -959,13 +959,19 @@ fn object_slots(
         )?;
     }
     let associated = flux_solve::objects::dyn_assoc(items, object.trait_);
-    if object.assoc_names.len() != associated.len()
+    if object.assoc_traits.len() != associated.len()
+        || object.assoc_names.len() != associated.len()
         || object.assoc_tys.len() != associated.len()
         || object
-            .assoc_names
+            .assoc_traits
             .iter()
+            .zip(object.assoc_names)
             .zip(&associated)
-            .any(|(&actual, &(_, expected))| actual != expected)
+            .any(
+                |((&actual_trait, &actual_name), &(expected_trait, expected_name))| {
+                    actual_trait != expected_trait || actual_name != expected_name
+                },
+            )
     {
         return None;
     }

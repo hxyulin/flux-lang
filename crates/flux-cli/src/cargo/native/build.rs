@@ -81,7 +81,7 @@ impl Request {
     ) -> Result<PathBuf, String> {
         // Identity excludes plan position, compiler version, timing output and dependency contents.
         // Configuration and compiler changes are checked by the artifact's input snapshot.
-        // Tests unwind and builds abort, so each keeps its own artifacts.
+        // Tests unwind and builds abort, and feature/profile modes keep separate artifacts.
         let identity = serde_json::to_vec(&(
             &self.file,
             &self.name,
@@ -90,6 +90,9 @@ impl Request {
             &self.cfg,
             self.metadata_only,
             &self.panic_strategy,
+            self.debug_assertions,
+            self.optimize,
+            self.fast_build,
         ))
         .map_err(|e| e.to_string())?;
         // Whole-program builds also use metadata-only libraries, but they
@@ -996,5 +999,73 @@ mod tests {
         });
         assert_eq!(receiver.recv().unwrap(), (3, Ok(true)));
         assert!(receiver.recv().is_err());
+    }
+
+    #[test]
+    fn library_output_differentiates_features_and_profile_flags() {
+        let dir = Path::new("/tmp/deps");
+        let base_source = SourceInput::standalone(Path::new("/tmp/lib.rs"), "demo");
+        let base_opts = BuildOptions {
+            optimize: false,
+            fast_build: false,
+            optimize_build_script: false,
+            timings: false,
+            debug_assertions: Some(true),
+            panic_strategy: flux_syntax::PanicStrategy::Abort,
+            codegen_units: None,
+            jit: false,
+        };
+        let base = Request::new(&base_source, base_opts)
+            .unwrap()
+            .library_output(dir, None)
+            .unwrap();
+
+        let mut with_feature = SourceInput::standalone(Path::new("/tmp/lib.rs"), "demo");
+        with_feature
+            .cfg
+            .values
+            .push((Symbol::intern("feature"), Symbol::intern("extra")));
+        let feat = Request::new(&with_feature, base_opts)
+            .unwrap()
+            .library_output(dir, None)
+            .unwrap();
+        assert_ne!(base, feat);
+
+        let no_debug_assert = Request::new(
+            &base_source,
+            BuildOptions {
+                debug_assertions: Some(false),
+                ..base_opts
+            },
+        )
+        .unwrap()
+        .library_output(dir, None)
+        .unwrap();
+        assert_ne!(base, no_debug_assert);
+
+        let release = Request::new(
+            &base_source,
+            BuildOptions {
+                optimize: true,
+                ..base_opts
+            },
+        )
+        .unwrap()
+        .library_output(dir, None)
+        .unwrap();
+        assert_ne!(base, release);
+
+        let fast = Request::new(
+            &base_source,
+            BuildOptions {
+                fast_build: true,
+                ..base_opts
+            },
+        )
+        .unwrap()
+        .library_output(dir, None)
+        .unwrap();
+        assert_ne!(base, fast);
+        assert_ne!(release, fast);
     }
 }

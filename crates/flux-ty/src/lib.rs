@@ -65,9 +65,9 @@ pub use flux_ty_ir::{
     ConstInstance, DeferredAutoTrait, DynTy, FloatTy, FnDefTy, FnProjection, FnPtrRegions,
     FnRegion, FnSig, FnSigTy, GenericArgs, InferVar, Instance, IntTy, LenValues, Metadata,
     Mutability, OpaqueSig, OpaqueTy, ParamTy, Signatures, Ty, TyKind, async_fn_trait_kind,
-    fn_trait, fn_trait_kind, is_call_trait, params_of, subst_list, symbol_list,
+    fn_trait, fn_trait_kind, is_call_trait, params_of, subst_list, symbol_list, trait_id_list,
 };
-use flux_ty_ir::{constrains_param, impl_index, in_scope, overlap, ty, uses_param};
+use flux_ty_ir::{constrains_param, impl_index, overlap, ty, uses_param};
 pub use infer::{
     Capture, CaptureMode, CaptureProj, ClosureInfo, InferenceResult, Method, OverloadedDeref,
     c_str_ref, infer_body, infer_const,
@@ -85,15 +85,27 @@ fn duplicate_assoc_items(
     diagnostics: &mut Vec<Diagnostic>,
     from: usize,
 ) {
-    let generic: Vec<(ImplId, &Impl)> = items
-        .impls
-        .iter()
-        .filter(|(_, imp)| match imp.target {
-            Some(ImplTarget::Struct(s)) => !items.structs[s].generics.is_empty(),
-            Some(ImplTarget::Object(_)) => true,
+    let mut group_index: FxHashMap<ImplTarget, usize> = FxHashMap::default();
+    let mut groups: Vec<Vec<(ImplId, &Impl)>> = Vec::new();
+    for (id, imp) in items.impls.iter() {
+        let Some(target) = imp.target else {
+            continue;
+        };
+        let relevant = match target {
+            ImplTarget::Struct(s) => !items.structs[s].generics.is_empty(),
+            ImplTarget::Object(_) => true,
             _ => false,
-        })
-        .collect();
+        };
+        if !relevant {
+            continue;
+        }
+        let idx = *group_index.entry(target).or_insert_with(|| {
+            let idx = groups.len();
+            groups.push(Vec::new());
+            idx
+        });
+        groups[idx].push((id, imp));
+    }
     let names = |imp: &Impl| -> Vec<(Symbol, TextRange)> {
         let functions = imp.functions.iter().map(|&f| {
             let f = &items.functions[f];
@@ -105,24 +117,28 @@ fn duplicate_assoc_items(
         });
         functions.chain(consts).collect()
     };
-    for (i, &(a, first)) in generic.iter().enumerate() {
-        for &(b, second) in &generic[i + 1..] {
-            if b.index() < from
-                || first.target != second.target
-                || !overlap(sigs.impls[a], sigs.impls[b])
-                || !traits::inherent_impls_overlap(items, sigs, a, b)
-            {
-                continue;
-            }
-            let later = names(second);
-            // rustc reports the earlier definition.
-            for (name, range) in names(first) {
-                if later.iter().any(|&(n, _)| n == name) {
-                    diagnostics.push(Diagnostic {
-                        file: first.file,
-                        range,
-                        message: format!("duplicate definitions with name `{name}`"),
-                    });
+    for group in &groups {
+        if group.len() < 2 || group.last().is_none_or(|&(id, _)| id.index() < from) {
+            continue;
+        }
+        for (i, &(a, first)) in group.iter().enumerate() {
+            for &(b, second) in &group[i + 1..] {
+                if b.index() < from
+                    || !overlap(sigs.impls[a], sigs.impls[b])
+                    || !traits::inherent_impls_overlap(items, sigs, a, b)
+                {
+                    continue;
+                }
+                let later = names(second);
+                // rustc reports the earlier definition.
+                for (name, range) in names(first) {
+                    if later.iter().any(|&(n, _)| n == name) {
+                        diagnostics.push(Diagnostic {
+                            file: first.file,
+                            range,
+                            message: format!("duplicate definitions with name `{name}`"),
+                        });
+                    }
                 }
             }
         }
@@ -329,22 +345,56 @@ fn not_sync(items: &ItemTree, sigs: &Signatures, ty: Ty, seen: &mut Vec<StructId
 }
 
 /// Whether a value of `ty`, which is `strukt` itself at the top, contains
-/// another `strukt` by value; `seen` guards against cycles that do not
-/// involve `strukt`.
-fn contains(sigs: &Signatures, ty: Ty, strukt: StructId, seen: &mut Vec<StructId>) -> bool {
-    if let TyKind::Adt(adt, _) = ty.kind() {
-        if adt.strukt == strukt && !seen.is_empty() {
-            return true;
-        }
-        if seen.contains(&adt.strukt) {
+/// another `strukt` by value; tracks the active recursion path (popped on
+/// backtrack) and caches proven-safe types so generic wrappers like
+/// `struct A { x: B<i32>, y: B<A> }` and `struct A(B<B<A>>)` are detected
+/// without exponential blowup on diamond graphs.
+fn contains(sigs: &Signatures, ty: Ty, strukt: StructId) -> bool {
+    fn visit(
+        sigs: &Signatures,
+        ty: Ty,
+        strukt: StructId,
+        active: &mut Vec<Ty>,
+        safe: &mut rustc_hash::FxHashSet<Ty>,
+        hit_cycle: &mut bool,
+    ) -> bool {
+        if safe.contains(&ty) {
             return false;
         }
-        seen.push(adt.strukt);
+        let is_adt = matches!(ty.kind(), TyKind::Adt(..));
+        if let TyKind::Adt(adt, _) = ty.kind() {
+            if adt.strukt == strukt && !active.is_empty() {
+                return true;
+            }
+            if active.contains(&ty) || active.len() >= 64 {
+                *hit_cycle = true;
+                return false;
+            }
+            active.push(ty);
+        }
+        let mut child_cycle = false;
+        let fields = flux_solve::contents(sigs, ty).unwrap_or(&[]);
+        let found = fields
+            .iter()
+            .any(|&field| visit(sigs, field, strukt, active, safe, &mut child_cycle));
+        if is_adt {
+            active.pop();
+        }
+        if child_cycle {
+            *hit_cycle = true;
+        } else if !found {
+            safe.insert(ty);
+        }
+        found
     }
-    let fields = flux_solve::contents(sigs, ty).unwrap_or(&[]);
-    fields
-        .iter()
-        .any(|&field| contains(sigs, field, strukt, seen))
+    visit(
+        sigs,
+        ty,
+        strukt,
+        &mut Vec::new(),
+        &mut rustc_hash::FxHashSet::default(),
+        &mut false,
+    )
 }
 
 /// The type of enum `strukt`'s discriminant: its `repr`'s, or `isize`.
@@ -772,22 +822,55 @@ fn lens_signatures_from(
     let mut arg_tys = loaded.map_or_else(ArgTys::default, |loaded| {
         loaded.signatures().arg_tys.clone()
     });
-    let resolve = |lens: &ArrayLens<'_>| match loaded {
-        Some(loaded) => loaded.extend_source_signatures(items, Some(lens)),
-        None => signatures_checked(items, all, Some(lens)),
+    let core = items.core;
+    let (from, checked_impls) = match loaded {
+        Some(loaded) => {
+            let counts = loaded.source_counts();
+            (counts, counts.impls)
+        }
+        None if all || core == ItemCounts::default() => {
+            let checked = if all { 0 } else { core.impls };
+            (ItemCounts::default(), checked)
+        }
+        None => (core, core.impls),
+    };
+    let seed = || -> (Signatures, Vec<Diagnostic>) {
+        match loaded {
+            Some(loaded) => (loaded.signatures().fork_for_extension(), Vec::new()),
+            None if all || core == ItemCounts::default() => (Signatures::default(), Vec::new()),
+            None => {
+                let (core_sigs, core_diagnostics) = signature::core_signatures();
+                (core_sigs.fork_for_extension(), core_diagnostics.clone())
+            }
+        }
     };
     let mut failures = Vec::new();
     loop {
         let lens = ArrayLens::new(&known, &arg_tys);
-        let (mut sigs, mut diagnostics) = resolve(&lens);
-        let missing = lens.missing.into_inner();
-        let new_tys = lens.new_arg_tys.into_inner();
+        let (mut sigs, mut diagnostics) = seed();
+        let mut reported = Vec::new();
+        signature::init_signature_types(items, &mut sigs, from, Some(&lens), &mut reported);
+        let aliases = alias_cache::reuse_aliases(items, &sigs.trait_defaults);
+        signature::resolve_signature_types(items, &mut sigs, from, Some(&lens), &mut reported);
+        let missing = lens.missing.take();
+        let new_tys = lens.new_arg_tys.take();
         if missing.is_empty() && new_tys.is_empty() {
+            signature::validate_signatures(
+                items,
+                &mut sigs,
+                from,
+                checked_impls,
+                Some(&lens),
+                &mut diagnostics,
+                &mut reported,
+            );
+            drop(aliases);
             sigs.array_lens = known;
             sigs.arg_tys = arg_tys;
             diagnostics.append(&mut failures);
             return (sigs, diagnostics);
         }
+        drop(aliases);
         arg_tys.extend(new_tys);
         for (&konst, &ty) in &arg_tys {
             sigs.consts.insert(konst, ty);
@@ -1004,18 +1087,6 @@ fn check(
     let library = (!all).then(|| LibraryTypes::of(hir)).flatten();
     let origin = |owner| flib::body_origin(library, loaded, owner);
     let mut consts = ArenaMap::new();
-    for (id, (body, source_map)) in hir.const_bodies() {
-        let result = match origin(ClosureOwner::Const(id)) {
-            flib::BodyOrigin::Library => library
-                .expect("library ownership has a provider")
-                .konst(id)
-                .clone(),
-            flib::BodyOrigin::Imported => continue,
-            flib::BodyOrigin::Source => infer_const(items, &sigs, id, body, source_map),
-        };
-        reached(&result, &mut queue);
-        consts.insert(id, result);
-    }
     // `core`'s `Drop` impls, which drop glue may call, and the
     // functions code generation calls, then the program's bodies, then
     // the `core` bodies they reach.
@@ -1035,6 +1106,67 @@ fn check(
         queue.extend(items.functions.iter().map(|(id, _)| id));
     }
     let mut pending_opaque_dependencies = rustc_hash::FxHashSet::default();
+    let drain_queue = |queue: &mut Vec<FunctionId>,
+                       bodies: &mut ArenaMap<flux_hir::Function, InferenceResult>,
+                       sigs: &mut Signatures,
+                       pending_opaque_dependencies: &mut rustc_hash::FxHashSet<FunctionId>,
+                       inference: &mut Option<&mut dyn FunctionInference>,
+                       reached: &mut dyn FnMut(&InferenceResult, &mut Vec<FunctionId>),
+                       resolve_body_lengths: bool| {
+        while let Some(id) = queue.pop() {
+            if bodies.get(id).is_some() {
+                continue;
+            }
+            let result = match origin(ClosureOwner::Function(id)) {
+                flib::BodyOrigin::Library => {
+                    match library.expect("library ownership has a provider").body(id) {
+                        Some(result) => result.clone(),
+                        None => continue,
+                    }
+                }
+                flib::BodyOrigin::Imported => continue,
+                flib::BodyOrigin::Source => {
+                    let Some((body, source_map)) = hir.body(id) else {
+                        continue;
+                    };
+                    let fresh = || infer_body(items, sigs, id, body, source_map);
+                    if let Some(inference) =
+                        inference.as_deref_mut().filter(|_| !resolve_body_lengths)
+                    {
+                        inference.infer(id, sigs, &fresh)
+                    } else {
+                        fresh()
+                    }
+                }
+            };
+            let providers: Vec<_> = result
+                .calls
+                .iter()
+                .map(|(_, call)| call.function)
+                .filter(|&provider| {
+                    provider != id
+                        && bodies.get(provider).is_none()
+                        && !pending_opaque_dependencies.contains(&provider)
+                        && sigs
+                            .opaques
+                            .get(provider)
+                            .is_some_and(|types| !types.is_empty())
+                        && hir.body(provider).is_some()
+                })
+                .collect();
+            if !providers.is_empty() && pending_opaque_dependencies.insert(id) {
+                queue.push(id);
+                queue.extend(providers);
+                continue;
+            }
+            for (index, &hidden) in result.opaques.iter().enumerate() {
+                sigs.hidden.insert((id, index as u32), hidden);
+            }
+            pending_opaque_dependencies.remove(&id);
+            reached(&result, queue);
+            bodies.insert(id, result);
+        }
+    };
     for resolve_body_lengths in [false, true] {
         if resolve_body_lengths {
             // Array lengths in bodies that name constants not evaluated yet:
@@ -1068,6 +1200,20 @@ fn check(
                     sigs.array_lens.entry(konst).or_insert(None);
                 }
                 diagnostics.extend(failures);
+                let redo: Vec<FunctionId> = bodies
+                    .iter()
+                    .filter(|(_, r)| !r.missing_lens.is_empty() || !r.new_arg_tys.is_empty())
+                    .map(|(id, _)| id)
+                    .collect();
+                for id in redo {
+                    let (body, source_map) = hir.body(id).expect("inferred above");
+                    let result = infer_body(items, &sigs, id, body, source_map);
+                    for (index, &hidden) in result.opaques.iter().enumerate() {
+                        sigs.hidden.insert((id, index as u32), hidden);
+                    }
+                    reached(&result, &mut queue);
+                    bodies.insert(id, result);
+                }
                 let redo: Vec<ConstId> = consts
                     .iter()
                     .filter(|(id, r)| !r.missing_lens.is_empty() || new_tys.contains(id))
@@ -1079,71 +1225,74 @@ fn check(
                     reached(&result, &mut queue);
                     consts.insert(id, result);
                 }
-                let redo: Vec<FunctionId> = bodies
-                    .iter()
-                    .filter(|(_, r)| !r.missing_lens.is_empty() || !r.new_arg_tys.is_empty())
-                    .map(|(id, _)| id)
-                    .collect();
-                for id in redo {
-                    let (body, source_map) = hir.body(id).expect("inferred above");
-                    let result = infer_body(items, &sigs, id, body, source_map);
-                    reached(&result, &mut queue);
-                    bodies.insert(id, result);
-                }
             }
         }
-        while let Some(id) = queue.pop() {
-            if bodies.get(id).is_some() {
-                continue;
-            }
-            let result = match origin(ClosureOwner::Function(id)) {
-                flib::BodyOrigin::Library => {
-                    match library.expect("library ownership has a provider").body(id) {
-                        Some(result) => result.clone(),
-                        None => continue,
-                    }
+        drain_queue(
+            &mut queue,
+            &mut bodies,
+            &mut sigs,
+            &mut pending_opaque_dependencies,
+            &mut inference,
+            &mut reached,
+            resolve_body_lengths,
+        );
+        if !resolve_body_lengths {
+            // Infer constants and statics after source functions so calls to
+            // `const fn -> impl Trait` see populated hidden types in `sigs.hidden`.
+            let mut deferred_consts = Vec::new();
+            for (id, (body, source_map)) in hir.const_bodies() {
+                let result = match origin(ClosureOwner::Const(id)) {
+                    flib::BodyOrigin::Library => library
+                        .expect("library ownership has a provider")
+                        .konst(id)
+                        .clone(),
+                    flib::BodyOrigin::Imported => continue,
+                    flib::BodyOrigin::Source => infer_const(items, &sigs, id, body, source_map),
+                };
+                let providers: Vec<_> = result
+                    .calls
+                    .iter()
+                    .map(|(_, call)| call.function)
+                    .filter(|&provider| {
+                        bodies.get(provider).is_none()
+                            && sigs
+                                .opaques
+                                .get(provider)
+                                .is_some_and(|types| !types.is_empty())
+                            && hir.body(provider).is_some()
+                    })
+                    .collect();
+                reached(&result, &mut queue);
+                if !providers.is_empty() {
+                    queue.extend(providers);
+                    deferred_consts.push((id, body, source_map));
+                } else {
+                    consts.insert(id, result);
                 }
-                flib::BodyOrigin::Imported => continue,
-                flib::BodyOrigin::Source => {
-                    let Some((body, source_map)) = hir.body(id) else {
-                        continue;
-                    };
-                    let fresh = || infer_body(items, &sigs, id, body, source_map);
-                    if let Some(inference) =
-                        inference.as_deref_mut().filter(|_| !resolve_body_lengths)
-                    {
-                        inference.infer(id, &sigs, &fresh)
-                    } else {
-                        fresh()
-                    }
-                }
-            };
-            let providers: Vec<_> = result
-                .calls
-                .iter()
-                .map(|(_, call)| call.function)
-                .filter(|&provider| {
-                    provider != id
-                        && bodies.get(provider).is_none()
-                        && !pending_opaque_dependencies.contains(&provider)
-                        && sigs
-                            .opaques
-                            .get(provider)
-                            .is_some_and(|types| !types.is_empty())
-                        && hir.body(provider).is_some()
-                })
-                .collect();
-            if !providers.is_empty() && pending_opaque_dependencies.insert(id) {
-                queue.push(id);
-                queue.extend(providers);
-                continue;
             }
-            for (index, &hidden) in result.opaques.iter().enumerate() {
-                sigs.hidden.insert((id, index as u32), hidden);
+            drain_queue(
+                &mut queue,
+                &mut bodies,
+                &mut sigs,
+                &mut pending_opaque_dependencies,
+                &mut inference,
+                &mut reached,
+                false,
+            );
+            for (id, body, source_map) in deferred_consts {
+                let result = infer_const(items, &sigs, id, body, source_map);
+                reached(&result, &mut queue);
+                consts.insert(id, result);
             }
-            pending_opaque_dependencies.remove(&id);
-            reached(&result, &mut queue);
-            bodies.insert(id, result);
+            drain_queue(
+                &mut queue,
+                &mut bodies,
+                &mut sigs,
+                &mut pending_opaque_dependencies,
+                &mut inference,
+                &mut reached,
+                false,
+            );
         }
     }
     // What code generation sees of opaque types.
@@ -1306,6 +1455,21 @@ pub fn slice_pattern_element(ty: Ty) -> Option<Ty> {
     }
 }
 
+fn has_derived_partial_eq(items: &ItemTree, sigs: &Signatures, strukt: StructId, ty: Ty) -> bool {
+    if let Some(&eq_trait) = items.lang_traits.get(&Symbol::intern("eq")) {
+        return sigs.impl_index.impls_for(items, eq_trait, ty).any(|imp| {
+            items.impls[imp]
+                .functions
+                .iter()
+                .any(|&f| items.functions[f].derived == Some((strukt, flux_hir::Derive::PartialEq)))
+        });
+    }
+    items
+        .functions
+        .values()
+        .any(|f| f.derived == Some((strukt, flux_hir::Derive::PartialEq)))
+}
+
 /// Whether a constant of `ty` can be matched structurally. ADTs require
 /// derived PartialEq; a handwritten equality method cannot define patterns.
 /// Enum payloads are checked against the evaluated active variant. Shared
@@ -1330,10 +1494,7 @@ pub fn structural_pattern_type(items: &ItemTree, sigs: &Signatures, ty: Ty) -> b
                     return true;
                 }
                 !items.structs[adt.strukt].is_union
-                    && items
-                        .functions
-                        .values()
-                        .any(|f| f.derived == Some((adt.strukt, flux_hir::Derive::PartialEq)))
+                    && has_derived_partial_eq(items, sigs, adt.strukt, ty)
                     && (sigs.is_enum(adt.strukt)
                         || flux_solve::fields(sigs, ty).is_some_and(|fields| {
                             fields.iter().all(|&t| check(items, sigs, t, depth + 1))

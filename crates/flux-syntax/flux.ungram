@@ -178,7 +178,7 @@ Const =
   Attr* Visibility? 'const' (Name | '_') ':' Type ('=' body:Expr)? ';'
 
 Static =
-  Attr* Visibility? 'safe'? 'static' 'mut'? Name ':' Type ('=' body:Expr)? ';'
+  Attr* Visibility? 'safe'? 'unsafe'? 'static' 'mut'? Name ':' Type ('=' body:Expr)? ';'
 
 Module =
   Attr* Visibility? 'mod' Name (ItemList | ';')

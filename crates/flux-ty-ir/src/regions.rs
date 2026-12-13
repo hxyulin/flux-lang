@@ -394,6 +394,7 @@ pub fn object_own_slots(items: &ItemTree, object: crate::DynTy) -> usize {
 pub fn object_associated_range(
     items: &ItemTree,
     object: crate::DynTy,
+    trait_: flux_hir::TraitId,
     name: Symbol,
 ) -> Option<std::ops::Range<usize>> {
     if object.quantified.is_some() || object.callable.is_some() {
@@ -407,9 +408,14 @@ pub fn object_associated_range(
             .map(|&ty| slots(items, ty))
             .sum::<usize>();
     }
-    for (&associated, &ty) in object.assoc_names.iter().zip(object.assoc_tys) {
+    for ((&owner, &associated), &ty) in object
+        .assoc_traits
+        .iter()
+        .zip(object.assoc_names)
+        .zip(object.assoc_tys)
+    {
         let end = at + slots(items, ty);
-        if associated == name {
+        if owner == trait_ && associated == name {
             return Some(at..end);
         }
         at = end;

@@ -322,8 +322,9 @@ impl Collector<'_> {
                     };
                     replacement.extend_from_slice(&outer[..=open]);
                     replacement.extend(kept);
-                    let close = outer.iter().rposition(|t| t.kind == T![')']).unwrap();
-                    replacement.extend_from_slice(&outer[close..]);
+                    if let Some(close) = outer.iter().rposition(|t| t.kind == T![')']) {
+                        replacement.extend_from_slice(&outer[close..]);
+                    }
                 }
             }
             if derives.is_empty() {

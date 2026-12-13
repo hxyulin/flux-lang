@@ -96,8 +96,9 @@ impl<'a> LexedStr<'a> {
 
     /// Retains token kinds selected in the edition of their original source.
     pub(crate) fn set_token_kinds(&mut self, kinds: &[(u32, SyntaxKind)]) {
+        let token_starts = &self.starts[..self.kinds.len()];
         for &(start, kind) in kinds {
-            if let Ok(index) = self.starts.binary_search(&start) {
+            if let Ok(index) = token_starts.binary_search(&start) {
                 self.kinds[index] = kind;
             }
         }
@@ -509,8 +510,9 @@ impl Lexer<'_> {
             self.pos += 2;
             let name = self.pos;
             self.ident_continue();
-            if &self.text[name..self.pos] == "_" {
-                *error = Some("`_` cannot be a raw lifetime".to_owned());
+            let name = &self.text[name..self.pos];
+            if matches!(name, "_" | "crate" | "self" | "super" | "Self") {
+                *error = Some(format!("`{name}` cannot be a raw lifetime"));
             }
             return LIFETIME_IDENT;
         }
@@ -556,7 +558,12 @@ impl Lexer<'_> {
                     self.pos += 1;
                     return None;
                 }
-                Some(b'\\') => self.pos = (self.pos + 2).min(self.bytes.len()),
+                Some(b'\\') => {
+                    self.pos += 1;
+                    if !matches!(self.bytes.get(self.pos), None | Some(b'\n')) {
+                        self.pos += 1;
+                    }
+                }
                 Some(_) => self.pos += 1,
             }
         }
@@ -723,15 +730,15 @@ impl Lexer<'_> {
             self.decimal_digits();
         }
         if !after_field_dot && matches!(self.byte(0), b'e' | b'E') {
-            let sign = usize::from(matches!(self.byte(1), b'+' | b'-'));
-            let mut i = 1 + sign;
-            while self.byte(i) == b'_' {
-                i += 1;
+            self.pos += 1;
+            kind = FLOAT_NUMBER;
+            if matches!(self.byte(0), b'+' | b'-') {
+                self.pos += 1;
             }
-            if self.byte(i).is_ascii_digit() {
-                self.pos += 1 + sign;
-                self.decimal_digits();
-                kind = FLOAT_NUMBER;
+            let exp_start = self.pos;
+            self.decimal_digits();
+            if !self.bytes[exp_start..self.pos].iter().any(|&b| b != b'_') {
+                *error = Some("expected at least one digit in exponent".to_string());
             }
         }
         // Suffix: `1u8`, `2.0f32`.
@@ -988,5 +995,70 @@ IDENT "b"
 error at token 2: unknown character '€'
 "#,
         );
+    }
+
+    #[test]
+    fn set_token_kinds_ignores_end_sentinel() {
+        let mut lexed = LexedStr::new("fn a");
+        let end = lexed.text().len() as u32;
+        lexed.set_token_kinds(&[(end, IDENT), (0, IDENT)]);
+        assert_eq!(lexed.kind(0), IDENT);
+    }
+
+    #[test]
+    fn unterminated_escaped_char_stops_before_newline() {
+        check(
+            "'\\\nfn f() {}",
+            r#"
+CHAR "'\\"
+WHITESPACE "\n"
+FN_KW "fn"
+WHITESPACE " "
+IDENT "f"
+L_PAREN "("
+R_PAREN ")"
+WHITESPACE " "
+L_CURLY "{"
+R_CURLY "}"
+error at token 0: unterminated character literal
+"#,
+        );
+    }
+
+    #[test]
+    fn missing_exponent_digits_report_lex_error() {
+        for input in ["1e+a", "1.0e-", "1e", "1E_"] {
+            let lexed = LexedStr::new(input);
+            assert_eq!(lexed.len(), 1, "expected one token for {input:?}");
+            assert_eq!(lexed.kind(0), FLOAT_NUMBER, "{input:?}");
+            assert_eq!(
+                lexed.errors().len(),
+                1,
+                "expected one error for {input:?}: {:?}",
+                lexed.errors()
+            );
+            assert_eq!(
+                lexed.errors()[0].message,
+                "expected at least one digit in exponent"
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_raw_lifetimes_report_lex_error() {
+        for name in ["_", "crate", "self", "super", "Self"] {
+            let input = format!("'r#{name}");
+            let lexed = LexedStr::new(&input);
+            assert_eq!(lexed.len(), 1, "{input}");
+            assert_eq!(lexed.kind(0), LIFETIME_IDENT, "{input}");
+            assert_eq!(lexed.errors().len(), 1, "{input}");
+            assert_eq!(
+                lexed.errors()[0].message,
+                format!("`{name}` cannot be a raw lifetime")
+            );
+        }
+        let ok = LexedStr::new("'r#mod");
+        assert!(ok.errors().is_empty());
+        assert_eq!(ok.kind(0), LIFETIME_IDENT);
     }
 }

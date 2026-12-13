@@ -9,6 +9,7 @@ use flux_arena::ArenaMap;
 use flux_hir::{ConstId, Diagnostic, FunctionId, Hir};
 use flux_ty::flib::{BodyOrigin, LoadedTypes, body_origin};
 use flux_ty::{ClosureOwner, LibraryTypes, Signatures, TypedFile};
+use rustc_hash::FxHashSet;
 
 /// Type-checks `hir`, evaluating the constants array lengths name.
 pub fn check_file(hir: &Hir) -> TypedFile {
@@ -89,26 +90,50 @@ fn eval_lens_from(
 ) -> (Vec<(ConstId, Option<u128>)>, Vec<Diagnostic>) {
     let items = &hir.items;
     let shared = |owner| SharedMir::of(hir, imported, owner);
-    let mut sigs = sigs.clone();
+    let mut typed = TypedFile {
+        warnings: Vec::new(),
+        sigs: sigs.clone(),
+        bodies: ArenaMap::new(),
+        consts: ArenaMap::new(),
+        diagnostics: Vec::new(),
+    };
+    let incomplete_signatures = typed
+        .sigs
+        .structs
+        .iter()
+        .any(|(_, fields)| fields.iter().any(|ty| ty.has_error()))
+        || typed
+            .sigs
+            .fns
+            .iter()
+            .any(|(_, sig)| sig.ret.has_error() || sig.params.iter().any(|ty| ty.has_error()))
+        || typed.sigs.consts.iter().any(|(_, ty)| ty.has_error());
+    let mut consts = ArenaMap::new();
+    let mut bodies = ArenaMap::new();
+    let mut clean_consts = FxHashSet::default();
+    let mut clean_bodies = FxHashSet::default();
+    let mut eval_cache = crate::eval::EvalCache::default();
     let mut done: Vec<(ConstId, Option<u128>)> = Vec::new();
     let mut diagnostics = Vec::new();
     let mut pending: Vec<ConstId> = wanted.to_vec();
+    let mut first_round = true;
     while !pending.is_empty() {
-        let typed = infer_consts(hir, sigs.clone(), loaded, required_functions);
-        let incomplete_signatures =
-            typed
-                .sigs
-                .structs
-                .iter()
-                .any(|(_, fields)| fields.iter().any(|ty| ty.has_error()))
-                || typed.sigs.fns.iter().any(|(_, sig)| {
-                    sig.ret.has_error() || sig.params.iter().any(|ty| ty.has_error())
-                })
-                || typed.sigs.consts.iter().any(|(_, ty)| ty.has_error());
+        let seed_functions = if first_round { required_functions } else { &[] };
+        first_round = false;
+        infer_consts_incremental(
+            hir,
+            &mut typed,
+            loaded,
+            seed_functions,
+            &clean_consts,
+            &clean_bodies,
+        );
         let clean = typed.consts.iter().all(|(_, r)| r.diagnostics.is_empty())
             && typed.bodies.iter().all(|(_, r)| r.diagnostics.is_empty());
-        let mut consts = ArenaMap::new();
         for (id, result) in typed.consts.iter() {
+            if clean_consts.contains(&id) {
+                continue;
+            }
             if result.diagnostics.is_empty() && result.missing_lens.is_empty() {
                 let body = match shared(ClosureOwner::Const(id)) {
                     Some(provider) => {
@@ -119,11 +144,18 @@ fn eval_lens_from(
                     }
                     None => crate::build::build_const(hir, &typed, id, imported),
                 };
+                let settled =
+                    body.bugs.is_empty() && !result.expr_types.iter().any(|(_, t)| t.has_error());
                 consts.insert(id, body);
+                if settled {
+                    clean_consts.insert(id);
+                }
             }
         }
-        let mut bodies = ArenaMap::new();
         for (id, result) in typed.bodies.iter() {
+            if clean_bodies.contains(&id) {
+                continue;
+            }
             if result.diagnostics.is_empty() && result.missing_lens.is_empty() {
                 let body = match shared(ClosureOwner::Function(id)) {
                     Some(provider) => {
@@ -140,7 +172,12 @@ fn eval_lens_from(
                         imported,
                     ),
                 };
+                let settled =
+                    body.bugs.is_empty() && !result.expr_types.iter().any(|(_, t)| t.has_error());
                 bodies.insert(id, body);
+                if settled {
+                    clean_bodies.insert(id);
+                }
             }
         }
         // Code type checking should have ruled out is there for errors
@@ -150,98 +187,109 @@ fn eval_lens_from(
             && (consts.iter().map(|(_, b)| b))
                 .chain(bodies.iter().map(|(_, b)| b))
                 .all(|b| b.bugs.is_empty());
-        let names = |id: ConstId| items.const_name(id);
-        let evaluator = crate::eval::Evaluator::new(items, &typed.sigs, &bodies, &consts, &names);
-        let mut evaluator = match imported {
-            Some(imported) => evaluator.with_provider(imported),
-            None => evaluator,
-        };
-        // A constant with error types and no diagnostics of its own names
-        // an item whose type waits for another length here
-        // (`[u64; C::ALL.len()]` with `ALL: [C; [A, B].len()]`). It is left
-        // out while others are evaluated, so the signatures are resolved
-        // again with their values; alone, it fails as rustc's would.
-        let stale: Vec<ConstId> = (pending.iter().copied())
-            .filter(|&c| {
-                typed.consts.get(c).is_some_and(|r| {
-                    r.diagnostics.is_empty()
-                        && r.missing_lens.is_empty()
-                        && r.expr_types.iter().any(|(_, t)| t.has_error())
-                })
-            })
-            .collect();
-        let defer = stale.len() < pending.len();
+        let mut new_lens: Vec<(ConstId, Option<u128>)> = Vec::new();
         let mut waiting = Vec::new();
         let mut progress = false;
-        for &c in &pending {
-            if stale.contains(&c) {
-                if !defer {
-                    done.push((c, None));
-                }
-                continue;
-            }
-            let missing = typed.consts.get(c).map_or(&[][..], |r| &r.missing_lens[..]);
-            if !missing.is_empty() {
-                for &m in missing {
-                    if !pending.contains(&m) && !waiting.contains(&m) {
-                        waiting.push(m);
+        {
+            let names = |id: ConstId| items.const_name(id);
+            let evaluator =
+                crate::eval::Evaluator::new(items, &typed.sigs, &bodies, &consts, &names);
+            let mut evaluator = match imported {
+                Some(imported) => evaluator.with_provider(imported),
+                None => evaluator,
+            };
+            evaluator.seed_cache(&mut eval_cache);
+            // A constant with error types and no diagnostics of its own names
+            // an item whose type waits for another length here
+            // (`[u64; C::ALL.len()]` with `ALL: [C; [A, B].len()]`). It is left
+            // out while others are evaluated, so the signatures are resolved
+            // again with their values; alone, it fails as rustc's would.
+            let stale: Vec<ConstId> = (pending.iter().copied())
+                .filter(|&c| {
+                    typed.consts.get(c).is_some_and(|r| {
+                        r.diagnostics.is_empty()
+                            && r.missing_lens.is_empty()
+                            && r.expr_types.iter().any(|(_, t)| t.has_error())
+                    })
+                })
+                .collect();
+            let defer = stale.len() < pending.len();
+            for &c in &pending {
+                if stale.contains(&c) {
+                    if !defer {
+                        done.push((c, None));
                     }
+                    continue;
                 }
-                waiting.push(c);
-                continue;
-            }
-            let failed = evaluator.failures.len();
-            let unbuilt = evaluator.unbuilt.len();
-            let unbuilt_functions = evaluator.unbuilt_functions.len();
-            let result = evaluator.eval_const(c);
-            if result.is_err() {
-                // A length can itself depend on a body whose array types
-                // could not yet be inferred.
-                let dependencies = evaluator.unbuilt[unbuilt..]
-                    .iter()
-                    .filter_map(|&id| typed.consts.get(id))
-                    .chain(
-                        evaluator.unbuilt_functions[unbuilt_functions..]
-                            .iter()
-                            .filter_map(|&id| typed.bodies.get(id)),
-                    )
-                    .flat_map(|result| result.missing_lens.iter().copied());
-                let mut deferred = false;
-                for dependency in dependencies {
-                    deferred = true;
-                    if !pending.contains(&dependency) && !waiting.contains(&dependency) {
-                        waiting.push(dependency);
+                let missing = typed.consts.get(c).map_or(&[][..], |r| &r.missing_lens[..]);
+                if !missing.is_empty() {
+                    for &m in missing {
+                        if !pending.contains(&m) && !waiting.contains(&m) {
+                            waiting.push(m);
+                        }
                     }
-                }
-                if deferred {
-                    evaluator.failures.truncate(failed);
                     waiting.push(c);
                     continue;
                 }
+                let failed = evaluator.failures.len();
+                let unbuilt = evaluator.unbuilt.len();
+                let unbuilt_functions = evaluator.unbuilt_functions.len();
+                let result = evaluator.eval_const(c);
+                if result.is_err() {
+                    // A length can itself depend on a body whose array types
+                    // could not yet be inferred.
+                    let dependencies = evaluator.unbuilt[unbuilt..]
+                        .iter()
+                        .filter_map(|&id| typed.consts.get(id))
+                        .chain(
+                            evaluator.unbuilt_functions[unbuilt_functions..]
+                                .iter()
+                                .filter_map(|&id| typed.bodies.get(id)),
+                        )
+                        .flat_map(|result| result.missing_lens.iter().copied());
+                    let mut deferred = false;
+                    for dependency in dependencies {
+                        deferred = true;
+                        if !pending.contains(&dependency) && !waiting.contains(&dependency) {
+                            waiting.push(dependency);
+                        }
+                    }
+                    if deferred {
+                        evaluator.failures.truncate(failed);
+                        waiting.push(c);
+                        continue;
+                    }
+                }
+                progress = true;
+                let value = match result {
+                    Ok(crate::eval::Value::Int { bits, .. }) => Some(bits),
+                    Ok(crate::eval::Value::Bool(b)) => Some(u128::from(b)),
+                    _ => None,
+                };
+                done.push((c, value));
+                new_lens.push((c, value));
             }
-            progress = true;
-            let value = match result {
-                Ok(crate::eval::Value::Int { bits, .. }) => Some(bits),
-                Ok(crate::eval::Value::Bool(b)) => Some(u128::from(b)),
-                _ => None,
-            };
-            done.push((c, value));
-            sigs.array_lens.insert(c, value);
-        }
-        // A layout-dependent call can fail while another requested constant
-        // still makes its field types errors. Return successful independent
-        // values first; the caller resolves signatures before retrying the rest.
-        // Keeping a failed value here would permanently poison that next round.
-        if incomplete_signatures && done.iter().any(|(_, value)| value.is_some()) {
-            done.retain(|(_, value)| value.is_some());
-            return (done, diagnostics);
-        }
-        if clean {
-            for d in crate::build::eval_failures(items, &evaluator) {
-                if !diagnostics.contains(&d) {
-                    diagnostics.push(d);
+            // A layout-dependent call can fail while another requested constant
+            // still makes its field types errors. Return successful independent
+            // values first; the caller resolves signatures before retrying the rest.
+            // Keeping a failed value here would permanently poison that next round.
+            if incomplete_signatures && done.iter().any(|(_, value)| value.is_some()) {
+                done.retain(|(_, value)| value.is_some());
+                return (done, diagnostics);
+            }
+            if clean {
+                for d in crate::build::eval_failures(items, &evaluator) {
+                    if !diagnostics.contains(&d) {
+                        diagnostics.push(d);
+                    }
                 }
             }
+            if !incomplete_signatures {
+                evaluator.take_cache(&mut eval_cache);
+            }
+        }
+        for (c, value) in new_lens {
+            typed.sigs.array_lens.insert(c, value);
         }
         waiting.dedup();
         if !progress && waiting.iter().all(|w| pending.contains(w)) {
@@ -272,16 +320,22 @@ fn eval_lens_from(
     (done, diagnostics)
 }
 
-/// Every constant's value inferred against `sigs`, and the functions
-/// they may call.
-fn infer_consts(
+/// Infers constants and reachable `const fn`s that are not yet settled, updating `typed` in place.
+fn infer_consts_incremental(
     hir: &Hir,
-    sigs: Signatures,
+    typed: &mut TypedFile,
     loaded: Option<&LoadedTypes>,
-    required_functions: &[FunctionId],
-) -> TypedFile {
+    seed_functions: &[FunctionId],
+    clean_consts: &FxHashSet<ConstId>,
+    clean_bodies: &FxHashSet<FunctionId>,
+) {
     let items = &hir.items;
-    let mut queue: Vec<FunctionId> = required_functions.to_vec();
+    let mut queue: Vec<FunctionId> = seed_functions.to_vec();
+    for (id, _) in typed.bodies.iter() {
+        if !clean_bodies.contains(&id) {
+            queue.push(id);
+        }
+    }
     let reached = |result: &flux_ty::InferenceResult, queue: &mut Vec<FunctionId>| {
         let called = result.calls.iter().map(|(_, i)| i.function);
         let methods = result.methods.iter().map(|(_, m)| m.function);
@@ -293,22 +347,24 @@ fn infer_consts(
     // The embedded libraries' bodies are inferred once per process.
     let library = LibraryTypes::of(hir);
     let origin = |owner| body_origin(library, loaded, owner);
-    let mut consts = ArenaMap::new();
     for (id, (body, source_map)) in hir.const_bodies() {
+        if clean_consts.contains(&id) {
+            continue;
+        }
         let result = match origin(ClosureOwner::Const(id)) {
             BodyOrigin::Library => library
                 .expect("library ownership has a provider")
                 .konst(id)
                 .clone(),
             BodyOrigin::Imported => continue,
-            BodyOrigin::Source => flux_ty::infer_const(items, &sigs, id, body, source_map),
+            BodyOrigin::Source => flux_ty::infer_const(items, &typed.sigs, id, body, source_map),
         };
         reached(&result, &mut queue);
-        consts.insert(id, result);
+        typed.consts.insert(id, result);
     }
-    let mut bodies = ArenaMap::new();
+    let mut visited = FxHashSet::default();
     while let Some(id) = queue.pop() {
-        if bodies.get(id).is_some() || !items.functions[id].is_const {
+        if clean_bodies.contains(&id) || !visited.insert(id) || !items.functions[id].is_const {
             continue;
         }
         let result = match origin(ClosureOwner::Function(id)) {
@@ -323,17 +379,10 @@ fn infer_consts(
                 let Some((body, source_map)) = hir.body(id) else {
                     continue;
                 };
-                flux_ty::infer_body(items, &sigs, id, body, source_map)
+                flux_ty::infer_body(items, &typed.sigs, id, body, source_map)
             }
         };
         reached(&result, &mut queue);
-        bodies.insert(id, result);
-    }
-    TypedFile {
-        warnings: Vec::new(),
-        sigs,
-        bodies,
-        consts,
-        diagnostics: Vec::new(),
+        typed.bodies.insert(id, result);
     }
 }

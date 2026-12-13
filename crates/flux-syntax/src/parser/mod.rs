@@ -164,8 +164,8 @@ pub(crate) struct Parser<'i> {
 const STEP_LIMIT: u32 = 15_000_000;
 
 /// How deeply constructs may nest. Each level takes native stack, here and
-/// in later phases, which overflow at about this depth.
-const DEPTH_LIMIT: u32 = 4096;
+/// in later phases, so this stays safely below a default 2 MiB thread stack.
+const DEPTH_LIMIT: u32 = 768;
 
 impl<'i> Parser<'i> {
     fn new(input: &'i Input) -> Parser<'i> {

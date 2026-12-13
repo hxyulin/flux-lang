@@ -167,6 +167,8 @@ pub struct ItemTree {
     pub uses: Uses,
     /// Native libraries requested by literal foreign-block attributes.
     pub native_libraries: Vec<NativeLibrary>,
+    /// Native libraries keyed by the crate that declared them, for archive filtering.
+    pub(crate) crate_native_libraries: Vec<(CrateId, NativeLibrary)>,
     /// Global assembly collected from each source crate.
     pub global_assembly: Vec<(CrateId, String)>,
     /// What each module's names mean, imports included.
@@ -2762,7 +2764,7 @@ fn discriminant_value(expr: ast::Expr<'_>) -> Option<(bool, u128, Option<(Symbol
     Some((negative, value, suffix))
 }
 
-/// Reports `Self` and the enum's type parameters in a discriminant of a
+/// Reports `Self` and the enum's generic parameters in a discriminant of a
 /// generic enum, which rustc does not allow; whether there are any.
 fn generic_in_discriminant(
     expr: ast::Expr<'_>,
@@ -2772,20 +2774,134 @@ fn generic_in_discriminant(
     if generics.is_empty() {
         return false;
     }
-    let mut found = false;
-    for token in expr.syntax().tokens() {
-        let message = match token.kind() {
-            SyntaxKind::SELF_TYPE_KW => {
-                "generic `Self` types are not permitted in enum discriminant values"
+    fn collect_pat_names(node: SyntaxNode<'_>, out: &mut Vec<Symbol>) {
+        if let Some(ident) = ast::IdentPat::cast(node) {
+            if let Some(name) = ident.name() {
+                out.push(Symbol::intern(name.text()));
             }
-            SyntaxKind::IDENT if generics.iter().any(|g| g.as_str() == token.text()) => {
-                "generic parameters may not be used in enum discriminant values"
+            if let Some(sub) = ident.pat() {
+                collect_pat_names(sub.syntax(), out);
             }
-            _ => continue,
-        };
-        diagnostics.push(Diagnostic::new(token.text_range(), message));
-        found = true;
+            return;
+        }
+        for child in node.children() {
+            collect_pat_names(child, out);
+        }
     }
+    fn walk(
+        node: SyntaxNode<'_>,
+        generics: &[Symbol],
+        shadowed: &mut Vec<Symbol>,
+        diagnostics: &mut Vec<Diagnostic>,
+        found: &mut bool,
+    ) {
+        if let Some(block) = ast::BlockExpr::cast(node) {
+            let saved = shadowed.len();
+            for child in block.syntax().children() {
+                if let Some(let_stmt) = ast::LetStmt::cast(child) {
+                    if let Some(ty) = let_stmt.ty() {
+                        walk(ty.syntax(), generics, shadowed, diagnostics, found);
+                    }
+                    if let Some(init) = let_stmt.initializer() {
+                        walk(init.syntax(), generics, shadowed, diagnostics, found);
+                    }
+                    if let Some(else_branch) = let_stmt.let_else() {
+                        walk(else_branch.syntax(), generics, shadowed, diagnostics, found);
+                    }
+                    if let Some(pat) = let_stmt.pat() {
+                        collect_pat_names(pat.syntax(), shadowed);
+                    }
+                    continue;
+                }
+                walk(child, generics, shadowed, diagnostics, found);
+            }
+            shadowed.truncate(saved);
+            return;
+        }
+        if let Some(closure) = ast::ClosureExpr::cast(node) {
+            let saved = shadowed.len();
+            if let Some(params) = closure.param_list() {
+                for param in params.params() {
+                    if let Some(ty) = param.ty() {
+                        walk(ty.syntax(), generics, shadowed, diagnostics, found);
+                    }
+                    if let Some(pat) = param.pat() {
+                        collect_pat_names(pat.syntax(), shadowed);
+                    }
+                }
+            }
+            if let Some(ret) = closure.ret_type() {
+                walk(ret.syntax(), generics, shadowed, diagnostics, found);
+            }
+            if let Some(body) = closure.body() {
+                walk(body.syntax(), generics, shadowed, diagnostics, found);
+            }
+            shadowed.truncate(saved);
+            return;
+        }
+        if let Some(arm) = ast::MatchArm::cast(node) {
+            let saved = shadowed.len();
+            let pat_id = arm.pat().map(|pat| {
+                collect_pat_names(pat.syntax(), shadowed);
+                pat.syntax().id()
+            });
+            for child in arm.syntax().children() {
+                if Some(child.id()) != pat_id {
+                    walk(child, generics, shadowed, diagnostics, found);
+                }
+            }
+            shadowed.truncate(saved);
+            return;
+        }
+        if let Some(path) = ast::Path::cast(node) {
+            if path.qualifier().is_none()
+                && let Some(segment) = path.segment()
+                && segment.leading_colons().is_none()
+                && let Some(name_ref) = segment.name_ref()
+                && let Some(token) = name_ref.syntax().tokens().next()
+            {
+                let message = match token.kind() {
+                    SyntaxKind::SELF_TYPE_KW => {
+                        Some("generic `Self` types are not permitted in enum discriminant values")
+                    }
+                    SyntaxKind::IDENT
+                        if generics.iter().any(|g| g.as_str() == token.text())
+                            && !shadowed.iter().any(|s| s.as_str() == token.text()) =>
+                    {
+                        Some("generic parameters may not be used in enum discriminant values")
+                    }
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    diagnostics.push(Diagnostic::new(token.text_range(), message));
+                    *found = true;
+                }
+            }
+            if let Some(qualifier) = path.qualifier() {
+                walk(qualifier.syntax(), generics, shadowed, diagnostics, found);
+            }
+            if let Some(segment) = path.segment() {
+                for child in segment.syntax().children() {
+                    if child.kind() != SyntaxKind::NAME_REF {
+                        walk(child, generics, shadowed, diagnostics, found);
+                    }
+                }
+            }
+            return;
+        }
+        for child in node.children() {
+            walk(child, generics, shadowed, diagnostics, found);
+        }
+    }
+    let mut found = false;
+    let mut shadowed = Vec::new();
+    walk(
+        expr.syntax(),
+        generics,
+        &mut shadowed,
+        diagnostics,
+        &mut found,
+    );
     found
 }
 
@@ -3105,13 +3221,15 @@ fn lower_bounds(
                 Relaxed::Collect(out) => {
                     // The trait is resolved later, but only `Sized` may be
                     // relaxed, so the name is enough.
-                    let name = bound
+                    let segment = bound
                         .path_type()
                         .and_then(|p| p.path())
-                        .and_then(|p| p.segment())
-                        .and_then(|s| s.name_ref())
-                        .map(|n| n.text());
-                    if name == Some("Sized") {
+                        .and_then(|p| p.segment());
+                    let is_sized = segment.is_some_and(|s| {
+                        s.name_ref().map(|n| n.text()) == Some("Sized")
+                            && s.generic_arg_list().is_none()
+                    });
+                    if is_sized {
                         out.push(range);
                     } else {
                         diagnostics.push(Diagnostic::new(
@@ -3295,13 +3413,14 @@ fn lower_impl_trait(it: ast::ImplTraitType<'_>, diagnostics: &mut Vec<Diagnostic
             continue;
         }
         if bound.question_token().is_some() {
-            let name = bound
+            let segment = bound
                 .path_type()
                 .and_then(|p| p.path())
-                .and_then(|p| p.segment())
-                .and_then(|s| s.name_ref())
-                .map(|n| n.text());
-            if name == Some("Sized") {
+                .and_then(|p| p.segment());
+            let is_sized = segment.is_some_and(|s| {
+                s.name_ref().map(|n| n.text()) == Some("Sized") && s.generic_arg_list().is_none()
+            });
+            if is_sized {
                 if maybe_unsized {
                     diagnostics.push(Diagnostic::new(
                         bound_range,
@@ -3880,10 +3999,18 @@ fn expanded_type(node: SyntaxNode<'_>) -> Option<TypeRef> {
 /// Runs `f` with the types of macro calls expanded so far set aside, and
 /// forgets those `f` expands: their trees may not outlive it.
 pub(crate) fn with_macro_types<R>(f: impl FnOnce() -> R) -> R {
-    let saved = MACRO_TYPES.with(|m| std::mem::take(&mut *m.borrow_mut()));
-    let result = f();
-    MACRO_TYPES.with(|m| *m.borrow_mut() = saved);
-    result
+    struct Guard(Option<rustc_hash::FxHashMap<(usize, NodeId), TypeRef>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(saved) = self.0.take() {
+                MACRO_TYPES.with(|m| *m.borrow_mut() = saved);
+            }
+        }
+    }
+    let _guard = Guard(Some(
+        MACRO_TYPES.with(|m| std::mem::take(&mut *m.borrow_mut())),
+    ));
+    f()
 }
 
 // The file identity stays separate from the parse: callers may borrow or clone
@@ -3951,9 +4078,20 @@ thread_local! {
     static BODY_EXPANSIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Notes entering (`+1`) or leaving (`-1`) an expansion in a body.
-pub(crate) fn body_expansion(delta: i32) {
-    BODY_EXPANSIONS.with(|c| c.set(c.get().wrapping_add_signed(delta)));
+/// RAII guard for entering a body macro expansion, restoring `BODY_EXPANSIONS` on drop.
+pub(crate) struct BodyExpansionGuard;
+
+impl BodyExpansionGuard {
+    pub(crate) fn enter() -> Self {
+        BODY_EXPANSIONS.with(|c| c.set(c.get() + 1));
+        Self
+    }
+}
+
+impl Drop for BodyExpansionGuard {
+    fn drop(&mut self) {
+        BODY_EXPANSIONS.with(|c| c.set(c.get() - 1));
+    }
 }
 
 thread_local! {

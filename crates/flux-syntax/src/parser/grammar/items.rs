@@ -98,7 +98,8 @@ pub(super) fn opt_item(p: &mut Parser<'_>, m: Marker) -> Result<(), Marker> {
     if has_default {
         p.bump_default();
     }
-    if p.at_safe() && matches!(p.nth(1), T![fn] | T![static]) {
+    let has_safe = p.at_safe() && matches!(p.nth(1), T![fn] | T![static]);
+    if has_safe {
         if !matches!(p.item_owner, EXTERN_BLOCK | MACRO_ITEMS) {
             p.error("`safe` items are only allowed in extern blocks");
         }
@@ -116,6 +117,7 @@ pub(super) fn opt_item(p: &mut Parser<'_>, m: Marker) -> Result<(), Marker> {
     let mut has_abi = false;
     let mut has_const = false;
     let mut has_async = false;
+    let mut has_unsafe = false;
     if p.at(T![const]) && !matches!(p.nth(1), IDENT | T![_] | T!['{']) {
         p.bump(T![const]);
         has_mods = true;
@@ -129,6 +131,7 @@ pub(super) fn opt_item(p: &mut Parser<'_>, m: Marker) -> Result<(), Marker> {
     if p.at(T![unsafe]) && p.nth(1) != T!['{'] {
         p.bump(T![unsafe]);
         has_mods = true;
+        has_unsafe = true;
     }
     if p.at(T![extern]) {
         abi(p);
@@ -157,6 +160,12 @@ pub(super) fn opt_item(p: &mut Parser<'_>, m: Marker) -> Result<(), Marker> {
         T![fn] => fn_(p, m),
         T![impl] => impl_(p, m),
         T![trait] => trait_(p, m),
+        T![static] if has_unsafe && !has_const && !has_async && !has_abi && !has_safe => {
+            if !matches!(p.item_owner, EXTERN_BLOCK | MACRO_ITEMS) {
+                p.error("`unsafe` static items are only allowed in extern blocks");
+            }
+            const_or_static(p, m, T![static], STATIC);
+        }
         T!['{'] if has_abi => extern_block(p, m),
         _ if has_mods => {
             p.error("expected `fn`, `impl` or `trait`");

@@ -50,7 +50,7 @@ struct Counted {
 }
 
 fn run(f: &mut Function) -> bool {
-    let headers: Vec<_> = f
+    let mut headers: Vec<_> = f
         .blocks()
         .filter(|&block| f.entry_block() != Some(block) && tested(f, block).is_some())
         .collect();
@@ -59,6 +59,9 @@ fn run(f: &mut Function) -> bool {
     }
     let cfg = ControlFlowGraph::compute(f);
     let dominators = DominatorTree::compute(f, &cfg);
+    // Process dominating (outer) loops before inner loops so inner bounds never
+    // capture an outer header parameter that is about to be removed.
+    headers.sort_by_key(|&block| dom_depth(&dominators, block));
     let mut changed = false;
     // What some values are equal to once their loop has ended, by the block
     // it continues in.
@@ -70,7 +73,14 @@ fn run(f: &mut Function) -> bool {
         let end = end(f, &cfg, &dominators, &counted);
         let mut last = Vec::new();
         for index in (1..f.block_params(header).len()).rev() {
-            changed |= merge(f, &counted, index, end.map(|(.., bound)| bound), &mut last);
+            changed |= merge(
+                f,
+                &counted,
+                index,
+                end.map(|(.., bound)| bound),
+                &mut last,
+                &mut ends,
+            );
         }
         let Some((branch, exit, bound)) = end else {
             continue;
@@ -98,11 +108,23 @@ fn run(f: &mut Function) -> bool {
     let mut after = Vec::new();
     for (block, inst) in f.layout_insts() {
         f.inst_data(inst).for_each_operand(|value| {
-            let value = f.resolve(value);
-            if let Some(&(exit, end)) = ends.get(&value)
-                && dominators.dominates(exit, block)
-            {
-                after.push((inst, value, end));
+            let original = f.resolve(value);
+            let mut replacement = original;
+            for _ in 0..ends.len() {
+                if let Some(&(exit, end)) = ends.get(&replacement)
+                    && dominators.dominates(exit, block)
+                {
+                    let next = f.resolve(end);
+                    if next == replacement {
+                        break;
+                    }
+                    replacement = next;
+                } else {
+                    break;
+                }
+            }
+            if replacement != original {
+                after.push((inst, original, replacement));
             }
         });
     }
@@ -112,6 +134,18 @@ fn run(f: &mut Function) -> bool {
         replace(f, inst, value, end);
     }
     changed
+}
+
+fn dom_depth(dominators: &DominatorTree, mut block: Block) -> usize {
+    let mut depth = 0;
+    while let Some(idom) = dominators.idom(block) {
+        if idom == block {
+            break;
+        }
+        block = idom;
+        depth += 1;
+    }
+    depth
 }
 
 fn counted(
@@ -158,6 +192,7 @@ fn merge(
     index: usize,
     end: Option<Value>,
     last: &mut Vec<(Value, Value)>,
+    ends: &mut FxHashMap<Value, (Block, Value)>,
 ) -> bool {
     let &Counted {
         header,
@@ -209,6 +244,14 @@ fn merge(
     {
         let end = compute(f, entry.0, end);
         last.push((value, end));
+    }
+    for (_, exit_end) in ends.values_mut() {
+        if f.resolve(*exit_end) == param {
+            *exit_end = value;
+        }
+    }
+    if let Some(entry) = ends.remove(&param) {
+        ends.entry(value).or_insert(entry);
     }
     f.replace_all_uses(param, value);
     f.remove_block_param(header, index);
@@ -421,5 +464,50 @@ block3:
 ",
         );
         assert!(!changed);
+    }
+
+    #[test]
+    fn inner_loop_bound_from_removed_outer_param_stays_valid() {
+        // Place the inner loop header before the outer loop header in layout
+        // order so block iteration visits the inner loop first unless sorted.
+        let (changed, text) = apply(
+            "func @f(i64, i64, ptr) -> i64 {
+block0(v0: i64, v1: i64, v2: ptr):
+    v3 = iconst.i64 0
+    v4 = iconst.i64 1
+    jump block4(v3, v1)
+block1(v5: i64):
+    v6 = icmp.ult v5, v11
+    brif v6, block2, block3
+block2:
+    v7 = ptradd v2, v5
+    store v5, v7
+    v8 = iadd v5, v4
+    jump block1(v8)
+block3:
+    v9 = ptradd v2, v5
+    store v5, v9
+    v12 = iadd v10, v4
+    v13 = iadd v11, v4
+    jump block4(v12, v13)
+block4(v10: i64, v11: i64):
+    v14 = icmp.ult v10, v0
+    brif v14, block5, block6
+block5:
+    jump block1(v3)
+block6:
+    return v11
+}
+",
+        );
+        assert!(changed);
+        let header_line = text
+            .lines()
+            .find(|line| line.starts_with("block4("))
+            .expect("outer loop header present");
+        assert!(
+            !header_line.contains(','),
+            "outer header should have only one counter param: {header_line}\n{text}"
+        );
     }
 }

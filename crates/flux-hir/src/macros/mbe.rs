@@ -1620,6 +1620,7 @@ impl Transcriber<'_, '_> {
                     // Negations after keywords and the bang in `!=` are operators.
                     if self.rules.local_inner_macros
                         && token.kind == SyntaxKind::IDENT
+                        && token.text.as_str() != "macro_rules"
                         && matches!(tts.get(position+1),Some(Tt::Token(next)) if toks[*next as usize].kind==T![!])
                         && !matches!(tts.get(position+2),Some(Tt::Token(next)) if toks[*next as usize].kind==T![=])
                         && !matches!(position.checked_sub(1).and_then(|p|tts.get(p)),Some(Tt::Token(previous)) if matches!(toks[*previous as usize].kind,T![:] | T![::]))

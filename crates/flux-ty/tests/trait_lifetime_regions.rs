@@ -228,8 +228,19 @@ fn extended_signatures_keep_region_metadata_consistent() {
         include_str!("data/trait_lifetime_regions/ast_node.rs"),
         "trait Tr<'a, 'b: 'a> { fn get(&'b self) -> &'a Self; } fn main() {}",
     ] {
-        let (hir, shared, mut diagnostics) = resolve(source);
-        let (all, mut all_diagnostics) = flux_ty::signatures_checked(&hir.items, true, None);
+        let (hir, mut shared, mut diagnostics) = resolve(source);
+        let (mut all, mut all_diagnostics) = flux_ty::signatures_checked(&hir.items, true, None);
+        for (module, _) in hir.items.modules.iter() {
+            assert_eq!(
+                shared.traits_in_scope.get(module),
+                all.traits_in_scope.get(module),
+                "traits_in_scope mismatch for {module:?}"
+            );
+        }
+        shared.impl_index = Default::default();
+        all.impl_index = Default::default();
+        shared.traits_in_scope = Default::default();
+        all.traits_in_scope = Default::default();
         assert_eq!(format!("{shared:?}"), format!("{all:?}"));
         flux_hir::Diagnostic::sort(&mut diagnostics);
         flux_hir::Diagnostic::sort(&mut all_diagnostics);

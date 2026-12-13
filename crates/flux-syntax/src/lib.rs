@@ -84,7 +84,7 @@ impl Parse {
                 )
             })
             .collect();
-        self.tree.set_origins(
+        self.tree.set_source_origins(
             &origins,
             TextRange::new(base, base + self.tree.text().len() as u32),
         );
@@ -288,5 +288,178 @@ mod tests {
             ]
         );
         parse.tree().validate().unwrap();
+    }
+
+    #[test]
+    fn with_source_offset_is_not_an_expansion() {
+        let parse =
+            parse_included_source("fn f() {}".into(), parser::Fragment::Items, Edition::E2024)
+                .with_source_offset(100);
+        assert!(!parse.tree().is_expansion());
+        assert_eq!(parse.root().text_range(), TextRange::new(100, 109));
+
+        let expansion = parse_expansion(
+            "fn f() {}".into(),
+            &[],
+            TextRange::new(10, 20),
+            parser::Fragment::Items,
+        );
+        assert!(expansion.tree().is_expansion());
+    }
+
+    #[test]
+    fn node_ctxt_skips_leading_attached_trivia() {
+        let text = "// attached\nfn f() {}";
+        let fn_offset = text.find("fn").unwrap() as u32;
+        let origins = [(
+            fn_offset,
+            TokenOrigin {
+                range: TextRange::new(0, 2),
+                group: 1,
+                ctxt: 42,
+            },
+        )];
+        let parse = parse_expansion(
+            text.into(),
+            &origins,
+            TextRange::new(0, 2),
+            parser::Fragment::Items,
+        );
+        let fn_node = parse.root().first_child().unwrap();
+        assert_eq!(fn_node.kind(), SyntaxKind::FN);
+        assert_eq!(fn_node.tokens().next().unwrap().kind(), SyntaxKind::COMMENT);
+        assert_eq!(fn_node.ctxt(), 42);
+    }
+
+    #[test]
+    fn token_editions_ignore_sentinel_and_sort_unsorted_entries() {
+        let text = "fn f() { let a = 1; }";
+        let a_off = text.find('a').unwrap() as u32;
+        let let_off = text.find("let").unwrap() as u32;
+        let end_off = text.len() as u32;
+        let parse = parse_source_file(text).with_token_editions(&[
+            (end_off, Edition::E2015),
+            (a_off, Edition::E2018),
+            (let_off, Edition::E2015),
+        ]);
+        let let_tok = parse.root().tokens().find(|t| t.text() == "let").unwrap();
+        let a_tok = parse.root().tokens().find(|t| t.text() == "a").unwrap();
+        assert_eq!(let_tok.edition(), Edition::E2015);
+        assert_eq!(a_tok.edition(), Edition::E2018);
+    }
+
+    #[test]
+    fn trivia_attachment_handles_whitespace_blank_lines_and_doc_comments() {
+        let detached = parse_source_file("// section\n   \nfn f() {}");
+        let fn_node = detached.root().first_child().unwrap();
+        assert_eq!(fn_node.text(), "fn f() {}");
+
+        let outer_doc = parse_source_file("/// doc\n   \nfn f() {}");
+        let fn_node = outer_doc.root().first_child().unwrap();
+        assert_eq!(fn_node.text(), "/// doc\n   \nfn f() {}");
+
+        let block_doc = parse_source_file("/** block doc */\n\nfn f() {}");
+        let fn_node = block_doc.root().first_child().unwrap();
+        assert_eq!(fn_node.text(), "/** block doc */\n\nfn f() {}");
+
+        let mixed = parse_source_file("//! inner\n\n// header\n   \n/// outer\n   \nfn f() {}");
+        let fn_node = mixed.root().first_child().unwrap();
+        assert_eq!(fn_node.text(), "/// outer\n   \nfn f() {}");
+    }
+
+    #[test]
+    fn range_patterns_allow_global_path_ends() {
+        for src in [
+            "fn f(x: u8) { match x { ..::core::u8::MAX => {} _ => {} } }",
+            "fn f(x: u8) { match x { 0..::core::u8::MAX => {} _ => {} } }",
+            "fn f(x: u8) { match x { (..::core::u8::MAX) => {} _ => {} } }",
+        ] {
+            let parse = parse_source_file(src);
+            assert!(parse.errors().is_empty(), "{src}: {}", parse.debug_dump());
+            assert!(
+                parse
+                    .root()
+                    .descendants()
+                    .any(|n| n.kind() == SyntaxKind::RANGE_PAT),
+                "{src}: {}",
+                parse.debug_dump()
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_static_allowed_in_extern_and_rejected_outside() {
+        let ok = parse_source_file(
+            "unsafe extern \"C\" { unsafe static X: u32; pub unsafe static mut Y: u32; }",
+        );
+        assert!(ok.errors().is_empty(), "{}", ok.debug_dump());
+
+        let err = parse_source_file("unsafe static X: u32 = 0;");
+        assert!(!err.errors().is_empty());
+    }
+
+    #[test]
+    fn move_blocks_only_allowed_after_async() {
+        let ok = parse_source_file("fn f() { let _ = async move { 1 }; }");
+        assert!(ok.errors().is_empty(), "{}", ok.debug_dump());
+
+        for bad in [
+            "fn f() { let _ = unsafe move { 1 }; }",
+            "fn f() { let _ = const move { 1 }; }",
+        ] {
+            let parse = parse_source_file(bad);
+            assert!(!parse.errors().is_empty(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn literal_fragment_rejects_negated_non_numbers() {
+        for ok in ["1", "-1", "-1.5", "true", "\"abc\"", "'a'"] {
+            let parse = parse_expansion(
+                ok.into(),
+                &[],
+                TextRange::empty(0),
+                parser::Fragment::Literal,
+            );
+            assert!(parse.errors().is_empty(), "{ok}: {}", parse.debug_dump());
+        }
+        for bad in ["-true", "-false", "-\"abc\"", "-'a'", "-b'a'"] {
+            let parse = parse_expansion(
+                bad.into(),
+                &[],
+                TextRange::empty(0),
+                parser::Fragment::Literal,
+            );
+            assert!(!parse.errors().is_empty(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn captured_stmt_error_paths_consume_closing_paren() {
+        for text in ["() let x = 1;", "(,) let x = 1;", "(#[a]) let x = 1;"] {
+            let origins = [(
+                0u32,
+                TokenOrigin {
+                    range: TextRange::new(0, 1),
+                    group: TokenOrigin::STMT_FRAGMENT | 1,
+                    ctxt: 0,
+                },
+            )];
+            let parse = parse_expansion(
+                text.into(),
+                &origins,
+                TextRange::empty(0),
+                parser::Fragment::Stmts,
+            );
+            assert!(!parse.errors().is_empty(), "{text}");
+            assert!(
+                parse
+                    .root()
+                    .descendants()
+                    .any(|n| n.kind() == SyntaxKind::LET_STMT),
+                "subsequent statement should still parse for {text}: {}",
+                parse.debug_dump()
+            );
+        }
     }
 }

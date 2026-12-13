@@ -4,13 +4,21 @@
 //! without building the unit. Placement depends on symbol names and on who
 //! refers to whom, so a change in one function body leaves other units alone.
 
+use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use keel_ir::{DataItem, DataObject, FuncDecl, Function, Module};
+use keel_ir::{
+    DataItem, DataObject, FuncDecl, Function, FunctionAttrs, Module, OptimizationOption, Signature,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::CallHints;
+use crate::digest::ShaHasher;
+
+/// Upper bound on instructions copied for a generic or `#[inline]` template,
+/// preventing giant generic functions from being duplicated into every unit.
+const MAX_TEMPLATE_COPY_INSTRUCTIONS: usize = 512;
 
 /// How far a unit copies the functions it calls, so that they can be inlined.
 #[derive(Clone, Copy, Debug)]
@@ -62,17 +70,7 @@ impl<'a> Partition<'a> {
         copies: InlineCopies,
         salt: &str,
     ) -> Option<Self> {
-        if !module.assembly.is_empty()
-            || !module.files.is_empty()
-            || !module.debug_types.is_empty()
-            || !module.debug_globals.is_empty()
-            || module.debug_language.is_some()
-            || module.data.iter().any(|object| object.section.is_some())
-            || module
-                .functions
-                .iter()
-                .any(|f| f.attrs.constructor || f.attrs.destructor || f.attrs.section.is_some())
-        {
+        if !can_split_module(module) {
             return None;
         }
         let functions = module.functions.len();
@@ -109,7 +107,12 @@ impl<'a> Partition<'a> {
             let function = &module.functions[symbol];
             let template = groups[symbol].is_none() || function.attrs.inlinehint;
             is_small(function, copies.instructions)
-                || (copies.templates && template && is_small(function, usize::MAX / 4))
+                || (copies.templates
+                    && template
+                    && is_small(
+                        function,
+                        copies.instructions.max(MAX_TEMPLATE_COPY_INSTRUCTIONS),
+                    ))
         });
         let mut owned: Vec<Vec<usize>> = (0..count.get()).map(|_| Vec::new()).collect();
         for (symbol, &unit) in home.iter().enumerate() {
@@ -186,18 +189,17 @@ impl<'a> Partition<'a> {
             .collect();
         let hashes = parallel(symbols, |symbol| match symbol.checked_sub(functions) {
             None => hash_function(&module.functions[symbol], hints),
-            Some(data) => crate::digest::digest(module.data[data].to_string().as_bytes()),
+            Some(data) => hash_data_digest(&module.data[data]),
         });
-        let declarations = module
-            .decls
-            .iter()
-            .map(|decl| format!("{}{}{}\n", decl.name, decl.sig, decl.attrs))
-            .chain([salt.to_owned()])
-            .collect::<String>();
+        let mut decl_hasher = ShaHasher::default();
+        for decl in &module.decls {
+            hash_decl(&mut decl_hasher, decl);
+        }
+        decl_hasher.write_str(salt);
         Some(Self {
             module,
             hashes,
-            declarations: crate::digest::digest(declarations.as_bytes()),
+            declarations: decl_hasher.finish_digest(),
             units,
             exported,
             promoted,
@@ -235,28 +237,40 @@ impl<'a> Partition<'a> {
             declared,
         } = &self.units[unit];
         let functions = self.module.functions.len();
-        let mut key = self.declarations.to_vec();
+        let mut hasher = ShaHasher::default();
+        hasher.update(&self.declarations);
         for &symbol in owned {
-            key.push(u8::from(self.exported[symbol]));
-            key.extend_from_slice(&self.hashes[symbol]);
+            hasher.write_bool(self.exported[symbol]);
+            hasher.update(&self.hashes[symbol]);
         }
-        key.push(2);
+        hasher.update(&[2]);
         for &symbol in copied {
-            key.extend_from_slice(&self.hashes[symbol]);
+            hasher.update(&self.hashes[symbol]);
         }
-        key.push(3);
+        hasher.update(&[3]);
         for &symbol in declared {
-            let text = match symbol.checked_sub(functions) {
+            match symbol.checked_sub(functions) {
                 None => {
-                    let decl = declare(&self.module.functions[symbol]);
-                    format!("{}{}{}", decl.name, decl.sig, decl.attrs)
+                    hasher.update(&[0]);
+                    let function = &self.module.functions[symbol];
+                    let mut attrs = function.attrs.clone();
+                    attrs.retain = false;
+                    attrs.noninterposable |= function.local;
+                    hash_decl_parts(&mut hasher, &function.name, &function.sig, &attrs);
                 }
-                Some(data) => declare_data(&self.module.data[data]).to_string(),
-            };
-            key.extend_from_slice(text.as_bytes());
-            key.push(0);
+                Some(data) => {
+                    hasher.update(&[1]);
+                    let object = &self.module.data[data];
+                    hash_data_decl_parts(
+                        &mut hasher,
+                        &object.name,
+                        object.thread_local,
+                        object.weak,
+                    );
+                }
+            }
         }
-        crate::digest::digest(&key)
+        hasher.finish_digest()
     }
 
     /// Builds `unit` as a module of its own.
@@ -276,18 +290,15 @@ impl<'a> Partition<'a> {
             match symbol.checked_sub(functions) {
                 None => {
                     let mut function = self.module.functions[symbol].clone();
-                    if exported && function.local {
-                        function.local = false;
-                        function.hidden = true;
-                        function.attrs.noninterposable = true;
+                    if exported {
+                        promote_local_function(&mut function);
                     }
                     module.functions.push(function);
                 }
                 Some(data) => {
                     let mut object = self.module.data[data].clone();
-                    if exported && object.local {
-                        object.local = false;
-                        object.hidden = true;
+                    if exported {
+                        promote_local_data(&mut object);
                     }
                     module.data.push(object);
                 }
@@ -467,11 +478,48 @@ fn has_no_identity(object: &DataObject) -> bool {
         && object.init.as_ref().is_some_and(|init| init.constant)
 }
 
+/// Whether `module` can be split across independent compilation units.
+pub(crate) fn can_split_module(module: &Module) -> bool {
+    module.assembly.is_empty()
+        && module.files.is_empty()
+        && module.debug_types.is_empty()
+        && module.debug_globals.is_empty()
+        && module.debug_language.is_none()
+        && !module.data.iter().any(|object| object.section.is_some())
+        && !module
+            .functions
+            .iter()
+            .any(|f| f.attrs.constructor || f.attrs.destructor || f.attrs.section.is_some())
+}
+
+pub(crate) fn promote_local_function(function: &mut Function) {
+    if function.local {
+        function.local = false;
+        function.hidden = true;
+        function.attrs.noninterposable = true;
+    }
+}
+
+pub(crate) fn promote_local_data(object: &mut DataObject) {
+    if object.local {
+        object.local = false;
+        object.hidden = true;
+    }
+}
+
 fn is_small(function: &Function, limit: usize) -> bool {
     let attrs = &function.attrs;
-    let limit = if attrs.inlinehint { limit * 4 } else { limit };
-    // Another object may replace a weak definition.
-    !attrs.weak
+    let limit = if attrs.inlinehint {
+        limit.saturating_mul(4)
+    } else {
+        limit
+    };
+    // Only private or non-interposable definitions may be cloned as private
+    // copies in another unit; exported `#[no_mangle] extern "C"` and weak
+    // symbols may be interposed by another object.
+    let clonable = function.local || attrs.noninterposable || attrs.no_semantic_interposition;
+    clonable
+        && !attrs.weak
         && !attrs.noinline
         && !attrs.cold
         && !attrs.naked
@@ -481,7 +529,7 @@ fn is_small(function: &Function, limit: usize) -> bool {
         && (attrs.alwaysinline || function.layout_insts().take(limit + 1).count() <= limit)
 }
 
-fn function_references(function: &Function) -> impl Iterator<Item = &str> {
+pub(crate) fn function_references(function: &Function) -> impl Iterator<Item = &str> {
     function
         .callees()
         .map(|(_, callee)| callee.name.as_str())
@@ -489,7 +537,7 @@ fn function_references(function: &Function) -> impl Iterator<Item = &str> {
         .chain(function.personality.as_deref())
 }
 
-fn data_references(object: &DataObject) -> impl Iterator<Item = &str> {
+pub(crate) fn data_references(object: &DataObject) -> impl Iterator<Item = &str> {
     let items = object.init.as_ref().map_or(&[][..], |init| &init.items);
     items.iter().filter_map(|item| match item {
         DataItem::Ptr { symbol, .. } | DataItem::RttiName { symbol } => Some(symbol.as_str()),
@@ -508,7 +556,7 @@ fn declare(function: &Function) -> FuncDecl {
     }
 }
 
-fn declare_data(object: &DataObject) -> DataObject {
+pub(crate) fn declare_data(object: &DataObject) -> DataObject {
     DataObject {
         name: object.name.clone(),
         thread_local: object.thread_local,
@@ -517,23 +565,265 @@ fn declare_data(object: &DataObject) -> DataObject {
     }
 }
 
+fn hash_attrs(h: &mut ShaHasher, attrs: &FunctionAttrs) {
+    let FunctionAttrs {
+        fast_math,
+        target_features,
+        contract,
+        weak,
+        constructor,
+        destructor,
+        used,
+        retain,
+        section,
+        align,
+        noninterposable,
+        no_semantic_interposition,
+        inlinehint,
+        alwaysinline,
+        noinline,
+        noreturn,
+        nounwind,
+        cold,
+        hot,
+        optimize,
+        optnone,
+        flatten,
+        no_instrument_function,
+        no_profile_instrument_function,
+        frame_pointer,
+        no_sibling_calls,
+        preserve_memory_faults,
+        conserve_stack,
+        x86_no_sse,
+        x86_no_x87,
+        x86_skip_rax_setup,
+        x86_no_loop_alignment,
+        naked,
+        interrupt,
+    } = attrs;
+    let flags: u32 = [
+        *fast_math,
+        *weak,
+        *constructor,
+        *destructor,
+        *used,
+        *retain,
+        *noninterposable,
+        *no_semantic_interposition,
+        *inlinehint,
+        *alwaysinline,
+        *noinline,
+        *noreturn,
+        *nounwind,
+        *cold,
+        *hot,
+        *optnone,
+        *flatten,
+        *no_instrument_function,
+        *no_profile_instrument_function,
+        *frame_pointer,
+        *no_sibling_calls,
+        *preserve_memory_faults,
+        *conserve_stack,
+        *x86_no_sse,
+        *x86_no_x87,
+        *x86_skip_rax_setup,
+        *x86_no_loop_alignment,
+        *naked,
+        *interrupt,
+    ]
+    .into_iter()
+    .enumerate()
+    .fold(0u32, |bits, (i, flag)| bits | (u32::from(flag) << i));
+    flags.hash(h);
+    align.hash(h);
+    match section {
+        Some(section) => {
+            h.write_bool(true);
+            h.write_str(section.as_str());
+        }
+        None => h.write_bool(false),
+    }
+    let mut feature_count = 0u64;
+    for feature in target_features.iter() {
+        h.write_str(feature);
+        feature_count += 1;
+    }
+    feature_count.hash(h);
+    contract.hash(h);
+    let mut opt_count = 0u64;
+    for option in optimize.iter() {
+        match option {
+            OptimizationOption::Level(level) => {
+                h.update(&[0]);
+                level.hash(h);
+            }
+            OptimizationOption::Options(text) => {
+                h.update(&[1]);
+                h.write_str(text);
+            }
+            other => {
+                h.update(&[2]);
+                h.write_str(&format!("{other:?}"));
+            }
+        }
+        opt_count += 1;
+    }
+    opt_count.hash(h);
+}
+
+fn hash_decl_parts(h: &mut ShaHasher, name: &str, sig: &Signature, attrs: &FunctionAttrs) {
+    h.write_str(name);
+    sig.hash(h);
+    hash_attrs(h, attrs);
+}
+
+fn hash_decl(h: &mut ShaHasher, decl: &FuncDecl) {
+    hash_decl_parts(h, &decl.name, &decl.sig, &decl.attrs);
+}
+
+fn hash_data_decl_parts(h: &mut ShaHasher, name: &str, thread_local: bool, weak: bool) {
+    h.write_str(name);
+    h.write_bool(thread_local);
+    h.write_bool(weak);
+}
+
+fn hash_data_digest(object: &DataObject) -> [u8; 32] {
+    let mut h = ShaHasher::default();
+    let DataObject {
+        name,
+        thread_local,
+        local,
+        weak_odr,
+        weak,
+        hidden,
+        retain,
+        literal,
+        section,
+        init,
+    } = object;
+    h.write_str(name);
+    let flags: u8 = [
+        *thread_local,
+        *local,
+        *weak_odr,
+        *weak,
+        *hidden,
+        *retain,
+        *literal,
+    ]
+    .into_iter()
+    .enumerate()
+    .fold(0u8, |bits, (i, flag)| bits | (u8::from(flag) << i));
+    h.update(&[flags]);
+    match section {
+        Some(section) => {
+            h.write_bool(true);
+            h.write_str(section.as_str());
+        }
+        None => h.write_bool(false),
+    }
+    match init {
+        Some(init) => {
+            h.write_bool(true);
+            h.write_bool(init.constant);
+            init.align.hash(&mut h);
+            (init.items.len() as u64).hash(&mut h);
+            for item in &init.items {
+                match item {
+                    DataItem::Bytes(bytes) => {
+                        h.update(&[0]);
+                        h.write_bytes(bytes);
+                    }
+                    DataItem::Int { ty, value } => {
+                        h.update(&[1]);
+                        ty.hash(&mut h);
+                        value.hash(&mut h);
+                    }
+                    DataItem::Zero(count) => {
+                        h.update(&[2]);
+                        count.hash(&mut h);
+                    }
+                    DataItem::RttiName { symbol } => {
+                        h.update(&[3]);
+                        h.write_str(symbol);
+                    }
+                    DataItem::Ptr { symbol, addend } => {
+                        h.update(&[4]);
+                        h.write_str(symbol);
+                        addend.hash(&mut h);
+                    }
+                }
+            }
+        }
+        None => h.write_bool(false),
+    }
+    h.finish_digest()
+}
+
 fn hash_function(function: &Function, hints: &CallHints) -> [u8; 32] {
-    use std::fmt::Write;
-    let mut text = crate::digest::Writer::default();
-    write!(text, "{function}").expect("hashing text succeeds");
-    // The text shows only the signatures and callees that the body uses.
-    for (_, signature) in function.signatures() {
-        writeln!(text, "{signature:?}").expect("hashing text succeeds");
-    }
-    for (_, callee) in function.callees() {
-        if let Some(stride) = hints.last.get(&callee.name) {
-            writeln!(text, "last {} {stride}", callee.name).expect("hashing text succeeds");
+    let mut h = ShaHasher::default();
+    h.write_str(&function.name);
+    function.sig.hash(&mut h);
+    hash_attrs(&mut h, &function.attrs);
+    (function.local, function.weak_odr, function.hidden).hash(&mut h);
+    match &function.personality {
+        Some(personality) => {
+            h.write_bool(true);
+            h.write_str(personality);
         }
-        if hints.unwrap.contains(&callee.name) {
-            writeln!(text, "unwrap {}", callee.name).expect("hashing text succeeds");
+        None => h.write_bool(false),
+    }
+    function.restrict_params.hash(&mut h);
+    // Covers private function metadata (stack slots, aliases, call contracts,
+    // instruction facts, source locations, debug variables) in addition to the
+    // full SHA-256 structural walk below.
+    function.fingerprint().hash(&mut h);
+    for block in function.blocks() {
+        block.hash(&mut h);
+        let params = function.block_params(block);
+        (params.len() as u64).hash(&mut h);
+        for &param in params {
+            (param, function.value_type(param)).hash(&mut h);
+        }
+        let insts = function.block_insts(block);
+        (insts.len() as u64).hash(&mut h);
+        for &inst in insts {
+            inst.hash(&mut h);
+            function.inst_data(inst).hash(&mut h);
+            function.inst_results(inst).hash(&mut h);
         }
     }
-    text.finish()
+    let mut sig_count = 0u64;
+    for (sig_ref, signature) in function.signatures() {
+        sig_ref.hash(&mut h);
+        signature.hash(&mut h);
+        sig_count += 1;
+    }
+    sig_count.hash(&mut h);
+    let mut data_count = 0u64;
+    for (data_ref, name) in function.data_symbols() {
+        data_ref.hash(&mut h);
+        h.write_str(name);
+        data_count += 1;
+    }
+    data_count.hash(&mut h);
+    let mut callee_count = 0u64;
+    for (func_ref, callee) in function.callees() {
+        func_ref.hash(&mut h);
+        hash_decl(&mut h, callee);
+        if let Some(&stride) = hints.last.get(&callee.name) {
+            h.update(&[1]);
+            stride.hash(&mut h);
+        } else {
+            h.update(&[0]);
+        }
+        h.write_bool(hints.unwrap.contains(&callee.name));
+        callee_count += 1;
+    }
+    callee_count.hash(&mut h);
+    h.finish_digest()
 }
 
 /// Maps `0..count` in order on the current compile job's workers.
@@ -752,5 +1042,106 @@ mod tests {
         assert_eq!(source_group(&short), None);
         assert_eq!(source_group(&long), None);
         assert_eq!(source_group("_ZN4core4iter3mapE"), Some("_ZN4core4iter"));
+    }
+
+    #[test]
+    fn interposable_exported_functions_are_not_copied() {
+        // An exported `#[no_mangle] extern "C"` function has `local = false`,
+        // `noninterposable = false`, `no_semantic_interposition = false`.
+        let mut module = keel_ir::parse(
+            "func @exported_c_hook() -> i64 {\nblock0:\n v0 = iconst.i64 42\n return v0\n}\n\
+             func @_ZN1a1x3oneE() -> i64 {\nblock0:\n v0 = call @exported_c_hook()\n return v0\n}\n\
+             func @_ZN1b1y3twoE() -> i64 {\nblock0:\n v0 = call @exported_c_hook()\n return v0\n}\n",
+        )
+        .unwrap();
+        module.sync_function_attrs();
+        let copies = InlineCopies {
+            instructions: 64,
+            templates: true,
+            depth: 4,
+        };
+        let program = Partition::new(&module, &CallHints::default(), COUNT, copies, "0").unwrap();
+        let mut definitions = 0;
+        let mut local_copies = 0;
+        for unit in 0..program.len() {
+            let unit = program.module(unit);
+            keel_ir::verify_module(&unit).unwrap();
+            for function in unit
+                .functions
+                .iter()
+                .filter(|f| f.name == "exported_c_hook")
+            {
+                if function.local {
+                    local_copies += 1;
+                } else {
+                    definitions += 1;
+                }
+            }
+        }
+        assert_eq!((definitions, local_copies), (1, 0));
+    }
+
+    #[test]
+    fn oversized_templates_are_not_copied_into_caller_units() {
+        let generic = format!("_ZN1g5giant65h{}E", "d".repeat(64));
+        let body: String = (0..MAX_TEMPLATE_COPY_INSTRUCTIONS + 8)
+            .map(|i| format!(" v{} = iadd v{i}, v0\n", i + 1))
+            .collect();
+        let last = MAX_TEMPLATE_COPY_INSTRUCTIONS + 8;
+        let mut module = keel_ir::parse(&format!(
+            "func @{generic}() -> i64 cc(fast) local {{\nblock0:\n v0 = iconst.i64 1\n{body} return v{last}\n}}\n\
+             func @_ZN1a1x3oneE() -> i64 {{\nblock0:\n v0 = call @{generic}()\n return v0\n}}\n\
+             func @_ZN1b1y3twoE() -> i64 {{\nblock0:\n v0 = call @{generic}()\n return v0\n}}\n"
+        ))
+        .unwrap();
+        module.sync_function_attrs();
+        let copies = InlineCopies {
+            instructions: 4,
+            templates: true,
+            depth: 2,
+        };
+        let program = Partition::new(&module, &CallHints::default(), COUNT, copies, "0").unwrap();
+        let defs = (0..program.len())
+            .map(|unit| program.module(unit))
+            .filter(|unit| unit.functions.iter().any(|f| f.name.starts_with(&generic)))
+            .count();
+        assert_eq!(defs, 1, "oversized template must remain in a single unit");
+    }
+
+    #[test]
+    fn key_hashes_are_deterministic_and_sensitive_to_data_and_hints() {
+        let base = program(1, 2);
+        let keys_a = Partition::new(&base, &CallHints::default(), COUNT, COPIES, "s")
+            .unwrap()
+            .keys();
+        let keys_b = Partition::new(&base, &CallHints::default(), COUNT, COPIES, "s")
+            .unwrap()
+            .keys();
+        assert_eq!(keys_a, keys_b);
+
+        // Changing salt changes every unit key.
+        let keys_salt = Partition::new(&base, &CallHints::default(), COUNT, COPIES, "t")
+            .unwrap()
+            .keys();
+        assert_ne!(keys_a, keys_salt);
+
+        // Changing a constant data value changes the key of units using it.
+        let mut modified_data = base.clone();
+        modified_data.data[0].init.as_mut().unwrap().items = vec![DataItem::Int {
+            ty: keel_ir::Type::I64,
+            value: 99,
+        }];
+        let keys_data = Partition::new(&modified_data, &CallHints::default(), COUNT, COPIES, "s")
+            .unwrap()
+            .keys();
+        assert_ne!(keys_a, keys_data);
+
+        // Changing call hints changes the key of units calling that symbol.
+        let mut hints = CallHints::default();
+        hints.last.insert("_ZN1a1x4tinyE".into(), 16);
+        let keys_hints = Partition::new(&base, &hints, COUNT, COPIES, "s")
+            .unwrap()
+            .keys();
+        assert_ne!(keys_a, keys_hints);
     }
 }

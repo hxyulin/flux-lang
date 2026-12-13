@@ -362,7 +362,7 @@ pub(crate) fn glue_at(toks: &[Tok], i: usize) -> Glued {
         raw: i as u32,
         len: 1,
     };
-    if toks[i].kind.is_punct() {
+    if toks[i].joint && toks[i].kind.is_punct() {
         for &composite in COMPOSITES {
             let parts = composite.composite_parts().expect("composite");
             let fits = parts.iter().enumerate().all(|(j, &part)| {

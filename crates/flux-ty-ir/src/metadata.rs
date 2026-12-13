@@ -129,10 +129,7 @@ fn transparent_field(
         || args.len() != 1
         || !data.generics.lifetimes.is_empty()
         || (!data.repr_transparent
-            && items
-                .lang_enums
-                .get(&flux_intern::Symbol::intern("manually_drop"))
-                != Some(&adt.strukt))
+            && items.lang_enums.get(&flux_intern::sym::manually_drop) != Some(&adt.strukt))
     {
         return None;
     }

@@ -72,14 +72,19 @@ pub fn implicit_sized_predicates(
 
 /// `<self_ty as trait_ref>::name`.
 pub fn alias_of(items: &ItemTree, trait_ref: TraitRef, self_ty: Ty, name: Symbol) -> AliasTy {
-    let args: Vec<Ty> = std::iter::once(self_ty)
-        .chain(trait_ref.args.iter().copied())
-        .collect();
+    let args = if trait_ref.args.is_empty() {
+        Ty::list(&[self_ty])
+    } else {
+        let mut list = Vec::with_capacity(1 + trait_ref.args.len());
+        list.push(self_ty);
+        list.extend_from_slice(trait_ref.args);
+        Ty::list(&list)
+    };
     AliasTy {
         trait_: trait_ref.trait_,
         trait_name: trait_ref.name,
         name,
-        args: Ty::list(&args),
+        args,
         owner_lifetimes: items.traits[trait_ref.trait_].generics.lifetimes.len() as u32,
         family_lifetimes: items.traits[trait_ref.trait_]
             .types
@@ -653,6 +658,7 @@ impl<'a> RigidSolver<'a> {
             impl_proof: None,
             done: rustc_hash::FxHashMap::default(),
             active: guard.map(Ty::alias).into_iter().collect(),
+            cut: false,
         };
         normalizer.go(ty, 0)
     }
@@ -703,6 +709,7 @@ impl<'a> RigidSolver<'a> {
             impl_proof: Some(self),
             done: rustc_hash::FxHashMap::default(),
             active: guard.map(Ty::alias).into_iter().collect(),
+            cut: false,
         };
         let result = normalizer.go(ty, 0);
         self.normalizing.borrow_mut().remove(&key);
@@ -748,8 +755,12 @@ impl<'a> RigidSolver<'a> {
         Evaluation::from_proof(proven, overflowed)
     }
 
-    fn record_overflow(&self) {
+    fn record_cut(&self) {
         self.proof_cuts.set(self.proof_cuts.get().wrapping_add(1));
+    }
+
+    fn record_overflow(&self) {
+        self.record_cut();
         self.overflowed.set(true);
     }
 
@@ -1269,12 +1280,8 @@ pub fn dyn_projections(
     let bounds = dyn_bounds(sigs, ty, d);
     let mut out = Vec::new();
     for p in &bounds {
-        for (&name, &assoc) in d.assoc_names.iter().zip(d.assoc_tys) {
-            if !items.traits[p.trait_ref.trait_]
-                .types
-                .iter()
-                .any(|ty| ty.name == name)
-            {
+        for ((&owner, &name), &assoc) in d.assoc_traits.iter().zip(d.assoc_names).zip(d.assoc_tys) {
+            if owner != p.trait_ref.trait_ {
                 continue;
             }
             out.push(Projection {
@@ -1508,9 +1515,15 @@ pub fn match_ty(pattern: Ty, ty: Ty, binds: &mut [Option<Ty>]) -> bool {
         (TyKind::Dynamic(a), TyKind::Dynamic(b)) => {
             a.trait_ == b.trait_
                 && a.auto_traits == b.auto_traits
+                && a.assoc_traits == b.assoc_traits
                 && a.assoc_names == b.assoc_names
                 && a.args.len() == b.args.len()
                 && a.assoc_tys.len() == b.assoc_tys.len()
+                && match (a.quantified, b.quantified) {
+                    (Some(x), Some(y)) => match_ty(x, y, binds),
+                    (None, None) => true,
+                    _ => false,
+                }
                 && a.args
                     .iter()
                     .chain(a.assoc_tys)
@@ -1618,62 +1631,61 @@ pub fn normalize_with_memberships(
     memberships: &[Predicate],
     ty: Ty,
 ) -> Ty {
-    fn protect(
-        items: &ItemTree,
-        sigs: &Signatures,
-        memberships: &[Predicate],
-        ty: Ty,
-        env: &mut Vec<Projection>,
-        seen: &mut rustc_hash::FxHashSet<Ty>,
-        depth: u32,
-    ) {
-        if depth > 32 || !seen.insert(ty) {
-            return;
-        }
-        if let TyKind::Alias(alias) = ty.kind() {
-            let goal = alias_predicate(alias);
-            if let Some(projection) = env.iter().find(|p| p.alias == alias).copied() {
-                protect(
-                    items,
-                    sigs,
-                    memberships,
-                    projection.ty,
-                    env,
-                    seen,
-                    depth + 1,
-                );
-            } else if let Some(projection) = match alias.args[0].kind() {
-                TyKind::Alias(owner) => alias_projections(sigs, owner),
-                TyKind::Opaque(owner) => opaque_projections(sigs, owner),
-                _ => Vec::new(),
+    normalize_with_memberships_in(items, sigs, projections, memberships, &[], ty)
+}
+
+/// [`normalize_with_memberships`] with the caller's `?Sized` parameter table.
+pub fn normalize_with_memberships_in(
+    items: &ItemTree,
+    sigs: &Signatures,
+    projections: &[Projection],
+    memberships: &[Predicate],
+    unsized_params: &[bool],
+    ty: Ty,
+) -> Ty {
+    struct Protect<'a> {
+        items: &'a ItemTree,
+        sigs: &'a Signatures,
+        memberships: &'a [Predicate],
+        unsized_params: &'a [bool],
+        env: Vec<Projection>,
+        seen: rustc_hash::FxHashSet<Ty>,
+    }
+    impl Protect<'_> {
+        fn visit(&mut self, ty: Ty, depth: u32) {
+            if depth > 32 || !self.seen.insert(ty) {
+                return;
             }
-            .into_iter()
-            .find(|projection| projection.alias == alias)
-            {
-                protect(
-                    items,
-                    sigs,
-                    memberships,
-                    projection.ty,
-                    env,
-                    seen,
-                    depth + 1,
-                );
-            } else if memberships.contains(&goal)
-                && select_definite_impl(items, sigs, goal).is_none()
-            {
-                env.push(Projection { alias, ty });
-            } else if let Some((imp, args)) = select_impl(items, sigs, goal)
-                && let Some(value) = instantiate_impl_type(sigs, imp, alias, &args)
-            {
-                // A wrapper's output can forward to a caller-owned output.
-                // Discover it before the ordinary cached normalizer visits
-                // the selected RHS without this membership environment.
-                protect(items, sigs, memberships, value, env, seen, depth + 1);
+            if let TyKind::Alias(alias) = ty.kind() {
+                let goal = alias_predicate(alias);
+                if let Some(projection) = self.env.iter().find(|p| p.alias == alias).copied() {
+                    self.visit(projection.ty, depth + 1);
+                } else if let Some(projection) = match alias.args[0].kind() {
+                    TyKind::Alias(owner) => alias_projections(self.sigs, owner),
+                    TyKind::Opaque(owner) => opaque_projections(self.sigs, owner),
+                    _ => Vec::new(),
+                }
+                .into_iter()
+                .find(|projection| projection.alias == alias)
+                {
+                    self.visit(projection.ty, depth + 1);
+                } else if self.memberships.contains(&goal)
+                    && select_definite_impl_in(self.items, self.sigs, goal, self.unsized_params)
+                        .is_none()
+                {
+                    self.env.push(Projection { alias, ty });
+                } else if let Some((imp, args)) = select_impl(self.items, self.sigs, goal)
+                    && let Some(value) = instantiate_impl_type(self.sigs, imp, alias, &args)
+                {
+                    // A wrapper's output can forward to a caller-owned output.
+                    // Discover it before the ordinary cached normalizer visits
+                    // the selected RHS without this membership environment.
+                    self.visit(value, depth + 1);
+                }
             }
-        }
-        for child in ty.children() {
-            protect(items, sigs, memberships, child, env, seen, depth + 1);
+            for child in ty.children() {
+                self.visit(child, depth + 1);
+            }
         }
     }
     if !ty.has_aliases() || memberships.is_empty() {
@@ -1681,24 +1693,23 @@ pub fn normalize_with_memberships(
     }
     let memberships = elaborate(sigs, memberships);
     let memberships = memberships.as_slice();
-    let mut env = projections.to_vec();
-    let mut seen = rustc_hash::FxHashSet::default();
-    protect(items, sigs, memberships, ty, &mut env, &mut seen, 0);
+    let mut protect = Protect {
+        items,
+        sigs,
+        memberships,
+        unsized_params,
+        env: projections.to_vec(),
+        seen: rustc_hash::FxHashSet::default(),
+    };
+    protect.visit(ty, 0);
     // Normalization also visits explicit equality RHSs. Preserve the same
     // caller-owned outputs reached through those substitutions, rather than
     // selecting a stronger blanket impl only on the indirect path.
     for projection in projections {
-        protect(
-            items,
-            sigs,
-            memberships,
-            projection.ty,
-            &mut env,
-            &mut seen,
-            0,
-        );
+        protect.visit(projection.ty, 0);
     }
-    let proof = RigidSolver::new(items, sigs, memberships, &env, &[]);
+    let env = protect.env;
+    let proof = RigidSolver::new(items, sigs, memberships, &env, unsized_params);
     let mut normalizer = Normalizer {
         items,
         sigs,
@@ -1707,6 +1718,7 @@ pub fn normalize_with_memberships(
         impl_proof: Some(&proof),
         done: rustc_hash::FxHashMap::default(),
         active: Vec::new(),
+        cut: false,
     };
     normalizer.go(ty, 0)
 }
@@ -1728,6 +1740,7 @@ pub(crate) fn normalize_uncached(
         impl_proof: None,
         done: rustc_hash::FxHashMap::default(),
         active: Vec::new(),
+        cut: false,
     };
     normalizer.go(ty, 0)
 }
@@ -1749,6 +1762,7 @@ pub fn normalize_projection_rhs(
         impl_proof: None,
         done: rustc_hash::FxHashMap::default(),
         active: vec![Ty::alias(projection.alias)],
+        cut: false,
     };
     normalizer.go(projection.ty, 0)
 }
@@ -1767,6 +1781,8 @@ struct Normalizer<'a> {
     /// The aliases being normalized: one met again within its own
     /// normalization is a cycle, and stays as it is.
     active: Vec<Ty>,
+    /// Whether a cycle or depth limit cut occurred within the current frame.
+    cut: bool,
 }
 
 /// Find the implementation type at one opaque position in a trait return.
@@ -1790,19 +1806,27 @@ pub fn opaque_return_type(declared: Ty, actual: Ty, index: u32) -> Option<Ty> {
 
 impl Normalizer<'_> {
     fn go(&mut self, ty: Ty, depth: u32) -> Ty {
-        if (!ty.has_aliases() && !ty.has_opaques()) || depth > TYPE_RECURSION_LIMIT {
+        if !ty.has_aliases_or_opaques() {
+            return ty;
+        }
+        if depth > TYPE_RECURSION_LIMIT || self.active.contains(&ty) {
+            self.cut = true;
+            if let Some(proof) = self.impl_proof {
+                proof.record_cut();
+            }
             return ty;
         }
         if let Some(&done) = self.done.get(&ty) {
             return done;
         }
-        if self.active.contains(&ty) {
-            return ty;
-        }
+        let outer_cut = std::mem::replace(&mut self.cut, false);
         self.active.push(ty);
         let normalized = self.normalize(ty, depth);
         self.active.pop();
-        self.done.insert(ty, normalized);
+        if !self.cut {
+            self.done.insert(ty, normalized);
+        }
+        self.cut |= outer_cut;
         normalized
     }
 
@@ -1898,7 +1922,8 @@ impl Normalizer<'_> {
                         // Conditional impls cannot specialize a caller-owned
                         // output. Globally definite impls retain their RHS.
                         && (!in_env(sigs, &proof.env, goal)
-                            || select_definite_impl(items, sigs, goal).is_some())
+                            || select_definite_impl_in(items, sigs, goal, proof.unsized_params)
+                                .is_some())
                         && let Some((imp, args)) = proof.select_impl(goal)
                         && let Some(ty) = instantiate_impl_type(sigs, imp, alias, &args)
                     {
@@ -1916,25 +1941,8 @@ impl Normalizer<'_> {
                 }
                 Ty::alias(alias)
             }
-            TyKind::Tuple(list) => {
-                let list = crate::ty::map_list(list, |t| self.go(t, depth + 1));
-                Ty::new(TyKind::Tuple(list))
-            }
-            TyKind::Adt(adt, list) => {
-                let list = crate::ty::map_list(list, |t| self.go(t, depth + 1));
-                Ty::new(TyKind::Adt(adt, list))
-            }
-            TyKind::Closure(id, list) => {
-                let list = crate::ty::map_list(list, |t| self.go(t, depth + 1));
-                Ty::new(TyKind::Closure(id, list))
-            }
-            TyKind::Ref(m, t) => Ty::new(TyKind::Ref(m, self.go(t, depth + 1))),
-            TyKind::RawPtr(m, t) => Ty::raw_ptr(m, self.go(t, depth + 1)),
             TyKind::Array(t, len) => Ty::array_of(self.go(t, depth + 1), len),
-            TyKind::Slice(t) => Ty::slice(self.go(t, depth + 1)),
-            TyKind::FnDef(_) | TyKind::FnPtr(_) => ty.map_fn(|t| self.go(t, depth + 1)),
-            TyKind::Dynamic(d) => Ty::new(TyKind::Dynamic(d.map(|t| self.go(t, depth + 1)))),
-            _ => ty,
+            _ => ty.map_children(|t| self.go(t, depth + 1)),
         }
     }
 }
@@ -2017,6 +2025,58 @@ pub fn select_definite_impl(
     goal: Predicate,
 ) -> Option<(ImplId, Vec<Ty>)> {
     selection(items, sigs, goal)
+        .filter(|s| s.definite)
+        .map(|s| (s.implementation, s.args))
+}
+
+/// [`select_definite_impl`] with the caller's `?Sized` parameter table so
+/// implicitly-`Sized` caller parameters can satisfy a blanket impl's `Sized`
+/// bound without assuming `?Sized` parameters are `Sized`.
+pub fn select_definite_impl_in(
+    items: &ItemTree,
+    sigs: &Signatures,
+    goal: Predicate,
+    unsized_params: &[bool],
+) -> Option<(ImplId, Vec<Ty>)> {
+    if let Some(found) = select_definite_impl(items, sigs, goal) {
+        return Some(found);
+    }
+    if unsized_params.is_empty()
+        || (!goal.self_ty.has_params() && !goal.trait_ref.args.iter().any(|ty| ty.has_params()))
+    {
+        return None;
+    }
+    let entered = SELECTION.with_borrow_mut(|s| {
+        let depth = s.active.len();
+        if depth > SELECTION_RECURSION_LIMIT {
+            s.limited = true;
+            return Err(());
+        }
+        if let Some(start) = s.active.iter().position(|p| *p == goal) {
+            s.cut = s.cut.min(start);
+            return Err(());
+        }
+        Ok((
+            depth,
+            std::mem::replace(&mut s.cut, usize::MAX),
+            std::mem::take(&mut s.limited),
+        ))
+    });
+    let Ok((depth, outer_cut, outer_limited)) = entered else {
+        return None;
+    };
+    let guard = Selecting;
+    let chosen = select_uncached_in(items, sigs, goal, unsized_params);
+    std::mem::forget(guard);
+    SELECTION.with_borrow_mut(|s| {
+        s.active.pop();
+        s.cut = s.cut.min(outer_cut);
+        s.limited |= outer_limited;
+        if depth == 0 {
+            s.forget();
+        }
+    });
+    chosen
         .filter(|s| s.definite)
         .map(|s| (s.implementation, s.args))
 }
@@ -2161,6 +2221,15 @@ impl Drop for Selecting {
 }
 
 fn select_uncached(items: &ItemTree, sigs: &Signatures, goal: Predicate) -> Option<SelectedImpl> {
+    select_uncached_in(items, sigs, goal, &[])
+}
+
+fn select_uncached_in(
+    items: &ItemTree,
+    sigs: &Signatures,
+    goal: Predicate,
+    unsized_params: &[bool],
+) -> Option<SelectedImpl> {
     // Header projections can re-enter selection before any bounds are
     // checked, so protect matching with the same cycle/depth guard.
     SELECTION.with_borrow_mut(|s| s.active.push(goal));
@@ -2177,12 +2246,15 @@ fn select_uncached(items: &ItemTree, sigs: &Signatures, goal: Predicate) -> Opti
     let (mut judged_count, mut definite_count) = (0, 0);
     let (mut judged_index, mut definite_index) = (0, 0);
     for (index, (imp, args)) in found.iter().enumerate() {
-        if let Some(definite) = impl_bounds(items, sigs, *imp, args, 0) {
+        if let Some(definite) = impl_bounds_in(items, sigs, *imp, args, unsized_params, 0) {
             judged_count += 1;
             judged_index = index;
             if definite {
                 definite_count += 1;
                 definite_index = index;
+                if definite_count >= 2 {
+                    return None;
+                }
             }
         }
     }
@@ -2210,44 +2282,100 @@ pub fn is_rigid(ty: Ty) -> bool {
     )
 }
 
+/// Whether two normalized projection sides are definitely equal modulo
+/// empty callable recipes and region-free pointer shapes with matching binders.
+fn projection_equal(items: &ItemTree, actual: Ty, expected: Ty) -> bool {
+    actual == expected
+        || crate::fn_regions::same_type_with_empty_callable_recipes(items, actual, expected)
+        || (crate::fn_regions::same_shape(actual, expected)
+            && crate::fn_regions::same_binders(items, actual, expected))
+}
+
+/// Whether `ty` is definitely `Sized` (`Some(true)`), only possibly `Sized`
+/// without a caller's `?Sized` table (`Some(false)`), or definitely unsized
+/// (`None`).
+fn global_sized_status_in(
+    items: &ItemTree,
+    sigs: &Signatures,
+    ty: Ty,
+    unsized_params: &[bool],
+) -> Option<bool> {
+    let mut tail = sigs.structural_tail(ty);
+    for _ in 0..8 {
+        if !tail.has_aliases_or_opaques() {
+            break;
+        }
+        let normalized = normalize(items, sigs, &[], tail);
+        let next = sigs.structural_tail(normalized);
+        if next == tail {
+            break;
+        }
+        tail = next;
+    }
+    match sigs.metadata(tail) {
+        crate::metadata::Metadata::Thin => Some(true),
+        crate::metadata::Metadata::Length | crate::metadata::Metadata::VTable => None,
+        crate::metadata::Metadata::Generic(generic) => match generic.kind() {
+            TyKind::Param(p) => match unsized_params.get(p.index as usize) {
+                Some(&false) => Some(true),
+                Some(&true) | None => Some(false),
+            },
+            TyKind::Alias(alias)
+                if items.traits[alias.trait_]
+                    .types
+                    .iter()
+                    .any(|t| t.name == alias.name && t.maybe_unsized) =>
+            {
+                Some(false)
+            }
+            _ => Some(true),
+        },
+    }
+}
+
 /// Whether the bounds of `imp`, with generic arguments `args`, hold:
 /// `Some(true)` if they surely do, `Some(false)` if they may (where
 /// bounds in scope would say), `None` if one cannot.
-fn impl_bounds(
+fn impl_bounds_in(
     items: &ItemTree,
     sigs: &Signatures,
     imp: ImplId,
     args: &[Ty],
+    unsized_params: &[bool],
     depth: u32,
 ) -> Option<bool> {
-    let preds = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
-    let mut definite = true;
-    for p in preds {
-        definite &= may_hold(items, sigs, p.subst(args), depth + 1)?;
+    if args.iter().any(|&ty| has_error(ty)) {
+        return None;
     }
-    (!equality_refuted(items, sigs, imp, args)).then_some(definite)
-}
-
-/// Whether an associated type that the bounds of `imp`, with generic
-/// arguments `args`, fix (`T: Src<Out = u8>`) is surely another type.
-/// Bounds in scope can still decide those of open types.
-fn equality_refuted(items: &ItemTree, sigs: &Signatures, imp: ImplId, args: &[Ty]) -> bool {
-    let closed =
-        |ty: Ty| !ty.has_params() && !ty.has_infer() && !ty.has_opaques() && !has_error(ty);
-    sigs.impl_projections
-        .get(imp)
-        .into_iter()
-        .flatten()
-        .any(|p| {
-            let p = p.subst(args);
-            if p.is_tautology() || !closed(Ty::alias(p.alias)) || !closed(p.ty) {
-                return false;
-            }
-            let expected = normalize_projection_rhs(items, sigs, &[], p);
-            let actual = normalize(items, sigs, &[], Ty::alias(p.alias));
-            // Lifetimes, which the region checker compares, do not matter here.
-            !flux_ty_ir::overlap(actual, expected)
-        })
+    let mut definite = true;
+    for (param, &ty) in items.impls[imp].generics.params.iter().zip(args) {
+        if !param.is_const() && !param.maybe_unsized {
+            definite &= global_sized_status_in(items, sigs, ty, unsized_params)?;
+        }
+    }
+    let preds = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
+    for p in preds {
+        definite &= may_hold_in(items, sigs, p.subst(args), unsized_params, depth + 1)?;
+    }
+    for p in sigs.impl_projections.get(imp).into_iter().flatten() {
+        let p = p.subst(args);
+        if p.is_tautology() {
+            continue;
+        }
+        let actual = normalize(items, sigs, &[], Ty::alias(p.alias));
+        let expected = normalize(items, sigs, &[], p.ty);
+        if has_error(actual) || has_error(expected) {
+            return None;
+        }
+        if projection_equal(items, actual, expected) {
+            continue;
+        }
+        if !flux_ty_ir::overlap(actual, expected) {
+            return None;
+        }
+        definite = false;
+    }
+    Some(definite)
 }
 
 /// Whether `p` holds without the bounds in scope, as [`impl_bounds`]
@@ -2256,8 +2384,35 @@ fn equality_refuted(items: &ItemTree, sigs: &Signatures, imp: ImplId, args: &[Ty
 /// parameters in it that an `impl` block whose bounds may hold is for
 /// (`&'a Bag<T>: IntoIterator` where `impl<'a, T: Copy> IntoIterator for
 /// &'a Bag<T>`); not at all otherwise (`&Bag<T>: Iterator`).
-fn may_hold(items: &ItemTree, sigs: &Signatures, p: Predicate, depth: u32) -> Option<bool> {
-    if holds(items, sigs, &[], p) {
+fn may_hold_in(
+    items: &ItemTree,
+    sigs: &Signatures,
+    p: Predicate,
+    unsized_params: &[bool],
+    depth: u32,
+) -> Option<bool> {
+    if items.traits[p.trait_ref.trait_].lang == Some(sym::sized) {
+        return global_sized_status_in(items, sigs, p.self_ty, unsized_params);
+    }
+    // Without a caller's `?Sized` table, do not assume unknown `Param`s in `p`
+    // are `Sized` when checking whether `p` definitely holds.
+    let max_p = std::iter::once(p.self_ty)
+        .chain(p.trait_ref.args.iter().copied())
+        .map(crate::max_param)
+        .max()
+        .unwrap_or(0) as usize;
+    let holds_definitely = if max_p == 0 {
+        holds(items, sigs, &[], p)
+    } else if !unsized_params.is_empty() && max_p <= unsized_params.len() {
+        evaluate_in(items, sigs, &[], unsized_params, p) == Evaluation::Proven
+    } else {
+        let mut unsized_all = vec![true; max_p];
+        for (slot, &known) in unsized_all.iter_mut().zip(unsized_params) {
+            *slot = known;
+        }
+        evaluate_in(items, sigs, &[], &unsized_all, p) == Evaluation::Proven
+    };
+    if holds_definitely {
         return Some(true);
     }
     // A concrete header can contain associated outputs introduced by another
@@ -2290,7 +2445,7 @@ fn may_hold(items: &ItemTree, sigs: &Signatures, p: Predicate, depth: u32) -> Op
         let Some(args) = match_impl(items, sigs, imp, p) else {
             continue;
         };
-        if impl_bounds(items, sigs, imp, &args, depth).is_some() {
+        if impl_bounds_in(items, sigs, imp, &args, unsized_params, depth).is_some() {
             return Some(false);
         }
     }
@@ -2403,10 +2558,24 @@ fn match_impl_with_bindings(
     // Its parameters are `Sized` unless bounded `?Sized`.
     let params = &items.impls[imp].generics.params;
     if sized
-        && params
-            .iter()
-            .zip(binds.iter())
-            .any(|(p, b)| !p.maybe_unsized && b.is_some_and(|ty| sigs.is_unsized(ty)))
+        && params.iter().zip(binds.iter()).any(|(p, b)| {
+            !p.is_const()
+                && !p.maybe_unsized
+                && b.is_some_and(|ty| {
+                    let mut tail = sigs.structural_tail(ty);
+                    for _ in 0..8 {
+                        if !tail.has_aliases_or_opaques() {
+                            break;
+                        }
+                        let next = sigs.structural_tail(normalize(tail));
+                        if next == tail {
+                            break;
+                        }
+                        tail = next;
+                    }
+                    sigs.is_unsized(tail)
+                })
+        })
     {
         return None;
     }
@@ -2638,8 +2807,10 @@ fn evaluate_with(
         let proven = proof.holds_at(goal, &mut ProofPath::new(&mut Vec::new()));
         Evaluation::from_proof(proven, proof.overflowed)
     };
-    if unsized_params.is_empty() && matches!(bound_matching, BoundMatching::Normalized) {
-        crate::query_cache::evaluate(items, sigs, env, goal, prove)
+    if matches!(bound_matching, BoundMatching::Normalized)
+        && SELECTION.with_borrow(|s| s.active.is_empty())
+    {
+        crate::query_cache::evaluate(items, sigs, env, unsized_params, goal, prove)
     } else {
         prove()
     }
@@ -2804,6 +2975,9 @@ impl Holds<'_> {
             let Some(args) = match_impl(items, sigs, imp, goal) else {
                 return false;
             };
+            if args.iter().any(|&ty| has_error(ty)) {
+                return false;
+            }
             if items.impls[imp]
                 .generics
                 .params
@@ -2818,10 +2992,32 @@ impl Holds<'_> {
                 return false;
             }
             let nested = sigs.impl_predicates.get(imp).into_iter().flatten();
-            nested
+            if !nested
                 .copied()
                 .all(|p| self.holds_at(normalize_predicate(items, sigs, p.subst(&args)), path))
-                && !equality_refuted(items, sigs, imp, &args)
+            {
+                return false;
+            }
+            let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
+            if projections.is_empty() {
+                return true;
+            }
+            let env_projs = if env.is_empty() {
+                Vec::new()
+            } else {
+                implied_projections(sigs, env)
+            };
+            projections.iter().all(|p| {
+                let p = p.subst(&args);
+                if p.is_tautology() {
+                    return true;
+                }
+                let actual = normalize(items, sigs, &env_projs, Ty::alias(p.alias));
+                let expected = normalize(items, sigs, &env_projs, p.ty);
+                !has_error(actual)
+                    && !has_error(expected)
+                    && projection_equal(items, actual, expected)
+            })
         });
         if holds {
             return true;
@@ -2843,14 +3039,14 @@ pub fn is_auto_trait(items: &ItemTree, t: TraitId) -> bool {
     )
 }
 
-/// Whether a Send/Sync goal needs a checked coroutine storage witness.
-/// This is a deferral query, never evidence that the goal holds.
+/// Whether a Send/Sync/UnwindSafe/RefUnwindSafe goal needs a checked coroutine
+/// storage witness. This is a deferral query, never evidence that the goal holds.
 pub fn requires_coroutine_witness(items: &ItemTree, sigs: &Signatures, goal: Predicate) -> bool {
-    let send_sync = matches!(
+    let witness_auto = matches!(
         items.traits[goal.trait_ref.trait_].lang,
-        Some(sym::send | sym::sync)
+        Some(sym::send | sym::sync | sym::unwind_safe | sym::ref_unwind_safe)
     );
-    if !send_sync {
+    if !witness_auto {
         return false;
     }
     let mut ty = goal.self_ty;
@@ -2907,7 +3103,12 @@ pub fn auto_trait_requirements(
         TyKind::Dynamic(object) if object.auto_traits.iter().any(|bound| bound.trait_ == t) => {
             Vec::new()
         }
-        TyKind::Opaque(opaque) if !items.functions[opaque.function].is_async || send_sync => {
+        TyKind::Opaque(opaque)
+            if !items.functions[opaque.function].is_async
+                || send_sync
+                || unwind_safe
+                || ref_unwind_safe =>
+        {
             let hidden = sigs
                 .hidden
                 .get(&(opaque.function, opaque.index))?
@@ -2947,7 +3148,8 @@ pub fn auto_trait_requirements(
         // still be a variable, and must not look like an empty capture list.
         TyKind::Closure(_, args) => vec![ClosureArgs::split(args).upvars],
         TyKind::Adt(adt, args)
-            if send_sync && crate::is_lang(items, adt.strukt, sym::coroutine) =>
+            if (send_sync || unwind_safe || ref_unwind_safe)
+                && crate::is_lang(items, adt.strukt, sym::coroutine) =>
         {
             let TyKind::Closure(id, closure_args) = args.first()?.kind() else {
                 return None;
@@ -3039,14 +3241,41 @@ pub fn is_builtin_trait(items: &ItemTree, t: TraitId, ty: Ty) -> bool {
 /// Whether values of `ty` are copied rather than moved, given `env`, the
 /// elaborated bounds in scope: those of types that implement `Copy`.
 pub fn is_copy(items: &ItemTree, sigs: &Signatures, env: &[Predicate], ty: Ty) -> bool {
+    is_copy_in(items, sigs, env, &[], ty)
+}
+
+/// [`is_copy`] with the caller's `?Sized` parameter table.
+pub fn is_copy_in(
+    items: &ItemTree,
+    sigs: &Signatures,
+    env: &[Predicate],
+    unsized_params: &[bool],
+    ty: Ty,
+) -> bool {
+    is_copy_in_env(items, sigs, env, &[], unsized_params, ty)
+}
+
+/// [`is_copy`] with both the caller's projection equalities and `?Sized` table.
+pub fn is_copy_in_env(
+    items: &ItemTree,
+    sigs: &Signatures,
+    env: &[Predicate],
+    projections: &[Projection],
+    unsized_params: &[bool],
+    ty: Ty,
+) -> bool {
     match ty.kind() {
-        TyKind::Tuple(elements) => elements.iter().all(|&t| is_copy(items, sigs, env, t)),
-        TyKind::Array(elem, _) => is_copy(items, sigs, env, elem),
-        TyKind::Slice(_) | TyKind::Str => false,
+        TyKind::Tuple(elements) => elements
+            .iter()
+            .all(|&t| is_copy_in_env(items, sigs, env, projections, unsized_params, t)),
+        TyKind::Array(elem, _) => {
+            is_copy_in_env(items, sigs, env, projections, unsized_params, elem)
+        }
+        TyKind::Slice(_) | TyKind::Str | TyKind::CStr | TyKind::Dynamic(_) => false,
         TyKind::Closure(_, args) => ClosureArgs::split(args)
             .upvar_types()
             .iter()
-            .all(|&t| is_copy(items, sigs, env, t)),
+            .all(|&t| is_copy_in_env(items, sigs, env, projections, unsized_params, t)),
         TyKind::Ref(Mutability::Mut, _) => false,
         TyKind::Adt(..) | TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) => {
             let Some(&copy) = items.lang_traits.get(&sym::copy) else {
@@ -3060,7 +3289,14 @@ pub fn is_copy(items: &ItemTree, sigs: &Signatures, env: &[Predicate], ty: Ty) -
                     args: Ty::list(&[]),
                 },
             };
-            holds(items, sigs, env, goal)
+            if evaluate_in(items, sigs, env, unsized_params, goal) == Evaluation::Proven {
+                return true;
+            }
+            if !projections.is_empty() {
+                return RigidSolver::new(items, sigs, env, projections, unsized_params)
+                    .holds(goal, &mut Vec::new());
+            }
+            false
         }
         _ => true,
     }
@@ -3081,6 +3317,7 @@ pub fn fn_goal(items: &ItemTree, t: TraitId, ty: Ty) -> Option<ClosureGoal> {
     let sig = ty.fn_sig()?;
     let kind = crate::fn_trait_kind(items, t)?;
     if sig.is_unsafe
+        || sig.is_variadic
         || sig.abi.is_c()
         || matches!(ty.kind(),TyKind::FnDef(def) if items.functions[def.function].target_features.is_some())
     {
@@ -3115,6 +3352,7 @@ pub fn copy_trait_ref(items: &ItemTree) -> Option<TraitRef> {
 pub fn closure_output(items: &ItemTree, alias: AliasTy) -> Option<Ty> {
     if let Some(sig) = alias.args[0].fn_sig()
         && !sig.is_unsafe
+        && !sig.is_variadic
         && sig.abi == flux_hir::Abi::Rust
         && !matches!(alias.args[0].kind(),TyKind::FnDef(def) if items.functions[def.function].target_features.is_some())
         && crate::fn_trait_kind(items, alias.trait_) == Some(crate::ClosureKind::FnOnce)
@@ -3147,6 +3385,8 @@ pub fn needs_drop(items: &ItemTree, sigs: &Signatures, env: &[Predicate], ty: Ty
         env,
         structs: 0,
         memo: rustc_hash::FxHashMap::default(),
+        active: Vec::new(),
+        cut: false,
     }
     .needs_drop(ty)
 }
@@ -3162,6 +3402,10 @@ struct DropWalk<'a> {
     /// it remembers them in `memo`.
     structs: u32,
     memo: rustc_hash::FxHashMap<Ty, bool>,
+    /// Active ADTs on the current recursion path so cyclic structs do not
+    /// overflow the stack.
+    active: Vec<Ty>,
+    cut: bool,
 }
 
 impl DropWalk<'_> {
@@ -3169,6 +3413,11 @@ impl DropWalk<'_> {
 
     fn needs_drop(&mut self, ty: Ty) -> bool {
         let (items, sigs, env) = (self.items, self.sigs, self.env);
+        let ty = if ty.has_aliases() {
+            normalize(items, sigs, &[], ty)
+        } else {
+            ty
+        };
         match ty.kind() {
             TyKind::Tuple(elements) => elements.iter().any(|&e| self.needs_drop(e)),
             TyKind::Array(elem, len) => len.as_usize() != Some(0) && self.needs_drop(elem),
@@ -3182,22 +3431,36 @@ impl DropWalk<'_> {
             // Holds a value it never drops.
             TyKind::Adt(adt, _) if crate::is_lang(items, adt.strukt, sym::manually_drop) => false,
             TyKind::Adt(adt, args) => {
+                if self.active.contains(&ty) {
+                    self.cut = true;
+                    return false;
+                }
+                if self.active.len() >= GLOBAL_RECURSION_LIMIT {
+                    self.cut = true;
+                    return true;
+                }
                 self.structs += 1;
                 let remember = self.structs > Self::UNREMEMBERED;
                 if remember && let Some(&known) = self.memo.get(&ty) {
                     return known;
                 }
+                let outer_cut = std::mem::replace(&mut self.cut, false);
+                self.active.push(ty);
                 // Copy excludes destructors even when a stored associated
                 // type has not been normalized to its concrete
-                // representation yet.
+                // representation yet. Unions never drop their fields automatically.
                 let needs = !is_copy(items, sigs, env, ty)
                     && (drop_impl(items, sigs, adt.strukt).is_some()
-                        || sigs.structs[adt.strukt]
-                            .iter()
-                            .any(|f| self.needs_drop(f.subst(args))));
-                if remember {
+                        || (!sigs.unions.contains(&adt.strukt)
+                            && sigs.structs[adt.strukt].iter().any(|f| {
+                                let field = f.subst(args);
+                                self.needs_drop(field)
+                            })));
+                self.active.pop();
+                if remember && !self.cut {
                     self.memo.insert(ty, needs);
                 }
+                self.cut |= outer_cut;
                 needs
             }
             TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) => {
@@ -3340,7 +3603,12 @@ pub fn has_interior_mutability(items: &ItemTree, sigs: &Signatures, ty: Ty) -> b
             {
                 true
             }
-            TyKind::Array(elem, _) => visit(items, sigs, elem, seen),
+            TyKind::Opaque(opaque) => match sigs.hidden.get(&(opaque.function, opaque.index)) {
+                Some(&hidden) => visit(items, sigs, hidden.subst(opaque.args), seen),
+                None => true,
+            },
+            TyKind::Param(_) | TyKind::Alias(_) | TyKind::Dynamic(_) => true,
+            TyKind::Array(elem, _) | TyKind::Slice(elem) => visit(items, sigs, elem, seen),
             TyKind::Tuple(_) | TyKind::Adt(..) | TyKind::Closure(..) => crate::contents(sigs, ty)
                 .is_some_and(|fields| fields.iter().any(|&t| visit(items, sigs, t, seen))),
             _ => false,
@@ -3533,6 +3801,443 @@ mod rigid_solver_tests {
         assert_eq!(
             solver.select_impl(goal),
             Some((imp, vec![Ty::BOOL, Ty::CHAR]))
+        );
+    }
+}
+
+#[cfg(test)]
+mod review_regression_tests {
+    use super::*;
+    use flux_hir::SourceDb;
+    use flux_intern::Symbol;
+    use flux_ty_ir::{ClosureId, ClosureKind, ClosureOwner, DynTy, IntTy, OpaqueTy};
+
+    #[test]
+    fn unbound_impl_param_and_unproven_projection_do_not_hold() {
+        let mut db = SourceDb::new();
+        let file = db.add(
+            "sound.rs",
+            r#"
+            trait Source { type Out; }
+            trait Goal {}
+            trait Marker {}
+            impl<T: Source<Out = (R, R)>, R> Goal for T {}
+            impl<T: Source<Out = u8>> Marker for T {}
+            "#,
+        );
+        let items = ItemTree::new(&mut db, file, Symbol::intern("sound"), false);
+        let find_trait = |name: &str| {
+            items
+                .traits
+                .iter()
+                .find(|(_, t)| t.name.as_str() == name)
+                .unwrap()
+                .0
+        };
+        let source = find_trait("Source");
+        let goal_tr = find_trait("Goal");
+        let marker_tr = find_trait("Marker");
+        let mut impls = items.impls.iter().map(|(id, _)| id);
+        let goal_imp = impls.next().unwrap();
+        let marker_imp = impls.next().unwrap();
+
+        let t = Ty::param(0, Symbol::intern("T"));
+        let r = Ty::param(1, Symbol::intern("R"));
+        let source_ref = TraitRef {
+            trait_: source,
+            name: Symbol::intern("Source"),
+            args: &[],
+        };
+        let goal_ref = TraitRef {
+            trait_: goal_tr,
+            name: Symbol::intern("Goal"),
+            args: &[],
+        };
+        let marker_ref = TraitRef {
+            trait_: marker_tr,
+            name: Symbol::intern("Marker"),
+            args: &[],
+        };
+        let mut sigs = Signatures::default();
+        sigs.impls.insert(goal_imp, t);
+        sigs.impl_traits.insert(goal_imp, goal_ref);
+        sigs.impl_predicates
+            .insert(goal_imp, Box::new([source_ref.with_self(t)]));
+        sigs.impl_projections.insert(
+            goal_imp,
+            Box::new([Projection {
+                alias: alias_of(&items, source_ref, t, Symbol::intern("Out")),
+                ty: Ty::tuple(&[r, r]),
+            }]),
+        );
+        sigs.impls.insert(marker_imp, t);
+        sigs.impl_traits.insert(marker_imp, marker_ref);
+        sigs.impl_predicates
+            .insert(marker_imp, Box::new([source_ref.with_self(t)]));
+        sigs.impl_projections.insert(
+            marker_imp,
+            Box::new([Projection {
+                alias: alias_of(&items, source_ref, t, Symbol::intern("Out")),
+                ty: Ty::int(IntTy::U8),
+            }]),
+        );
+        sigs.impl_index = flux_ty_ir::impl_index::ImplIndex::new(&items, &sigs);
+
+        // Unbound `R` must never satisfy `holds` or `select_impl`.
+        assert!(!holds(
+            &items,
+            &sigs,
+            &[source_ref.with_self(Ty::BOOL)],
+            goal_ref.with_self(Ty::BOOL)
+        ));
+        assert!(select_impl(&items, &sigs, goal_ref.with_self(Ty::BOOL)).is_none());
+
+        // `T: Source` without `T::Out = u8` must NOT satisfy `T: Marker`!
+        let env = [source_ref.with_self(t)];
+        assert!(!holds(&items, &sigs, &env, marker_ref.with_self(t)));
+        assert!(select_definite_impl(&items, &sigs, marker_ref.with_self(t)).is_none());
+    }
+
+    #[test]
+    fn unsized_params_and_copy_and_cache_isolation_work() {
+        let mut db = SourceDb::new();
+        let file = db.add(
+            "unsized.rs",
+            r#"
+            trait FromSelf {}
+            impl<T> FromSelf for T {}
+            struct Ptr<T: ?Sized>(*const T);
+            impl<T> Copy for Ptr<T> {}
+            "#,
+        );
+        let items = ItemTree::new(&mut db, file, Symbol::intern("unsized"), true);
+        let sized = items.lang_traits[&sym::sized];
+        let copy = items.lang_traits[&sym::copy];
+        let from_self = items
+            .traits
+            .iter()
+            .skip(items.core.traits as usize)
+            .find(|(_, t)| t.name.as_str() == "FromSelf")
+            .unwrap()
+            .0;
+        let ptr_struct = items
+            .structs
+            .iter()
+            .skip(items.core.structs as usize)
+            .find(|(_, s)| s.name.as_str() == "Ptr")
+            .unwrap()
+            .0;
+        let mut impls = items
+            .impls
+            .iter()
+            .skip(items.core.impls as usize)
+            .map(|(id, _)| id);
+        let from_imp = impls.next().unwrap();
+        let copy_imp = impls.next().unwrap();
+
+        let t = Ty::param(0, Symbol::intern("T"));
+        let ptr_t = Ty::adt(ptr_struct, Symbol::intern("Ptr"), &[t]);
+        let from_ref = TraitRef {
+            trait_: from_self,
+            name: Symbol::intern("FromSelf"),
+            args: &[],
+        };
+        let copy_ref = TraitRef {
+            trait_: copy,
+            name: Symbol::intern("Copy"),
+            args: &[],
+        };
+        let mut sigs = Signatures {
+            builtins: flux_ty_ir::Builtins::of(&items),
+            ..Default::default()
+        };
+        sigs.impls.insert(from_imp, t);
+        sigs.impl_traits.insert(from_imp, from_ref);
+        sigs.impls.insert(copy_imp, ptr_t);
+        sigs.impl_traits.insert(copy_imp, copy_ref);
+        sigs.structs
+            .insert(ptr_struct, Ty::list(&[Ty::raw_ptr(Mutability::Not, t)]));
+        sigs.impl_index = flux_ty_ir::impl_index::ImplIndex::new(&items, &sigs);
+
+        let _scope = crate::remember_solver_queries(&items, &sigs);
+        // `evaluate_in` caches distinct `unsized_params` masks without conflating them.
+        assert_eq!(
+            evaluate_in(&items, &sigs, &[], &[false], from_ref.with_self(t)),
+            Evaluation::Proven
+        );
+        assert_eq!(
+            evaluate_in(&items, &sigs, &[], &[true], from_ref.with_self(t)),
+            Evaluation::Unproven
+        );
+        assert_eq!(
+            evaluate_in(&items, &sigs, &[], &[false], from_ref.with_self(t)),
+            Evaluation::Proven
+        );
+        // Without a caller's `?Sized` table, `select_definite_impl` must not assume `T: Sized`.
+        assert!(select_definite_impl(&items, &sigs, from_ref.with_self(t)).is_none());
+        // `is_copy_in` respects `?Sized` params, and `is_copy` rejects `Dynamic` and `CStr`.
+        assert!(is_copy_in(&items, &sigs, &[], &[false], ptr_t));
+        assert!(!is_copy_in(&items, &sigs, &[], &[true], ptr_t));
+        assert!(!is_copy(&items, &sigs, &[], Ty::new(TyKind::CStr)));
+        let dyn_ty = Ty::new(TyKind::Dynamic(DynTy {
+            callable: None,
+            quantified: None,
+            auto_traits: &[],
+            trait_: from_self,
+            name: Symbol::intern("FromSelf"),
+            args: &[],
+            assoc_traits: &[],
+            assoc_names: &[],
+            assoc_tys: &[],
+        }));
+        assert!(!is_copy(&items, &sigs, &[], dyn_ty));
+
+        // Active selection bypasses `SolverQueriesScope::evaluated`.
+        let sized_goal = TraitRef {
+            trait_: sized,
+            name: Symbol::intern("Sized"),
+            args: &[],
+        }
+        .with_self(Ty::BOOL);
+        assert_eq!(evaluate(&items, &sigs, &[], sized_goal), Evaluation::Proven);
+        {
+            let _reset = Selecting;
+            SELECTION.with_borrow_mut(|s| s.active.push(from_ref.with_self(Ty::BOOL)));
+            assert_eq!(
+                evaluate_in(&items, &sigs, &[], &[true], from_ref.with_self(t)),
+                Evaluation::Unproven
+            );
+        }
+    }
+
+    #[test]
+    fn needs_drop_and_interior_mutability_and_coroutine_unwind_safe() {
+        let mut db = SourceDb::new();
+        let file = db.add(
+            "drop_im.rs",
+            r#"
+            trait Tr { type Out; }
+            impl Tr for bool { type Out = u8; }
+            struct Projected(<bool as Tr>::Out);
+            union RawUnion { a: core::cell::Cell<u8> }
+            struct Loop(Loop);
+            fn opaque_owner() {}
+            "#,
+        );
+        let items = ItemTree::new(&mut db, file, Symbol::intern("drop_im"), true);
+        let find_struct = |name: &str| {
+            items
+                .structs
+                .iter()
+                .skip(items.core.structs as usize)
+                .find(|(_, s)| s.name.as_str() == name)
+                .unwrap()
+                .0
+        };
+        let cell_id = items.lang_enums[&sym::cell];
+        let coro_id = items.lang_enums[&sym::coroutine];
+        let proj_id = find_struct("Projected");
+        let union_id = find_struct("RawUnion");
+        let loop_id = find_struct("Loop");
+        let tr_id = items
+            .traits
+            .iter()
+            .skip(items.core.traits as usize)
+            .find(|(_, t)| t.name.as_str() == "Tr")
+            .unwrap()
+            .0;
+        let imp = items.impls.iter().nth(items.core.impls as usize).unwrap().0;
+        let owner_fn = items
+            .functions
+            .iter()
+            .skip(items.core.functions as usize)
+            .find(|(_, f)| f.name.as_str() == "opaque_owner")
+            .unwrap()
+            .0;
+        let tr_ref = TraitRef {
+            trait_: tr_id,
+            name: Symbol::intern("Tr"),
+            args: &[],
+        };
+        let u8_ty = Ty::int(IntTy::U8);
+        let cell_u8 = Ty::adt(cell_id, Symbol::intern("Cell"), &[u8_ty]);
+        let alias = Ty::alias(alias_of(&items, tr_ref, Ty::BOOL, Symbol::intern("Out")));
+        let proj_ty = Ty::adt(proj_id, Symbol::intern("Projected"), &[]);
+        let union_ty = Ty::adt(union_id, Symbol::intern("RawUnion"), &[]);
+        let loop_ty = Ty::adt(loop_id, Symbol::intern("Loop"), &[]);
+
+        let mut sigs = Signatures {
+            builtins: flux_ty_ir::Builtins::of(&items),
+            ..Default::default()
+        };
+        sigs.impls.insert(imp, Ty::BOOL);
+        sigs.impl_traits.insert(imp, tr_ref);
+        sigs.impl_types
+            .insert(imp, Box::new([(Symbol::intern("Out"), u8_ty)]));
+        sigs.structs
+            .insert(cell_id, Ty::list(&[Ty::param(0, Symbol::intern("T"))]));
+        sigs.structs.insert(proj_id, Ty::list(&[alias]));
+        sigs.structs.insert(union_id, Ty::list(&[cell_u8]));
+        sigs.unions.insert(union_id);
+        sigs.structs.insert(loop_id, Ty::list(&[loop_ty]));
+        sigs.impl_index = flux_ty_ir::impl_index::ImplIndex::new(&items, &sigs);
+
+        // `needs_drop`: normalizes projections, skips union fields, guards recursive structs.
+        assert!(!needs_drop(&items, &sigs, &[], proj_ty));
+        assert!(!needs_drop(&items, &sigs, &[], union_ty));
+        assert!(!needs_drop(&items, &sigs, &[], loop_ty));
+
+        // `has_interior_mutability`: slices, revealed/unrevealed opaques, params/aliases.
+        assert!(has_interior_mutability(&items, &sigs, Ty::slice(cell_u8)));
+        assert!(!has_interior_mutability(&items, &sigs, Ty::slice(u8_ty)));
+        assert!(has_interior_mutability(
+            &items,
+            &sigs,
+            Ty::param(0, Symbol::intern("T"))
+        ));
+        let opaque = Ty::opaque(OpaqueTy {
+            function: owner_fn,
+            index: 0,
+            name: Symbol::intern("impl Tr"),
+            args: &[],
+            lifetimes: 0,
+        });
+        assert!(has_interior_mutability(&items, &sigs, opaque));
+        sigs.hidden.insert((owner_fn, 0), u8_ty);
+        assert!(!has_interior_mutability(&items, &sigs, opaque));
+        sigs.hidden.insert((owner_fn, 0), cell_u8);
+        assert!(has_interior_mutability(&items, &sigs, opaque));
+
+        // Coroutine `UnwindSafe` checks `coroutine_witnesses`.
+        let unwind_safe = items.lang_traits[&sym::unwind_safe];
+        let unwind_ref = TraitRef {
+            trait_: unwind_safe,
+            name: Symbol::intern("UnwindSafe"),
+            args: &[],
+        };
+        let cid = ClosureId {
+            owner: ClosureOwner::Function(owner_fn),
+            expr: flux_hir::ExprId::from_raw(0),
+        };
+        let closure = Ty::closure(
+            cid,
+            &[
+                ClosureKind::FnOnce.as_ty(),
+                Ty::tuple(&[Ty::UNIT, Ty::UNIT]),
+                Ty::UNIT,
+            ],
+        );
+        let coro = Ty::adt(coro_id, Symbol::intern("Coroutine"), &[closure, Ty::UNIT]);
+        assert!(requires_coroutine_witness(
+            &items,
+            &sigs,
+            unwind_ref.with_self(coro)
+        ));
+        sigs.coroutine_witnesses.insert(
+            cid,
+            Ty::list(&[Ty::new(TyKind::Ref(Mutability::Mut, u8_ty))]),
+        );
+        assert!(!holds(&items, &sigs, &[], unwind_ref.with_self(coro)));
+        sigs.coroutine_witnesses.insert(cid, Ty::list(&[u8_ty]));
+        assert!(holds(&items, &sigs, &[], unwind_ref.with_self(coro)));
+    }
+
+    #[test]
+    fn normalizer_cycle_cut_does_not_poison_done_and_dyn_projections_disambiguate() {
+        let mut db = SourceDb::new();
+        let file = db.add(
+            "norm_dyn.rs",
+            r#"
+            trait Tr { type Out; }
+            trait Sup1 { type Item; }
+            trait Sup2 { type Item; }
+            trait Comb: Sup1 + Sup2 {}
+            "#,
+        );
+        let items = ItemTree::new(&mut db, file, Symbol::intern("norm_dyn"), false);
+        let find_trait = |name: &str| {
+            items
+                .traits
+                .iter()
+                .find(|(_, t)| t.name.as_str() == name)
+                .unwrap()
+                .0
+        };
+        let tr = find_trait("Tr");
+        let sup1 = find_trait("Sup1");
+        let sup2 = find_trait("Sup2");
+        let comb = find_trait("Comb");
+        let mut sigs = Signatures::default();
+        sigs.traits.insert(
+            comb,
+            flux_ty_ir::TraitSig {
+                supertraits: Box::new([
+                    TraitRef {
+                        trait_: sup1,
+                        name: Symbol::intern("Sup1"),
+                        args: &[],
+                    },
+                    TraitRef {
+                        trait_: sup2,
+                        name: Symbol::intern("Sup2"),
+                        args: &[],
+                    },
+                ]),
+                ..Default::default()
+            },
+        );
+        let tr_ref = TraitRef {
+            trait_: tr,
+            name: Symbol::intern("Tr"),
+            args: &[],
+        };
+        let a_alias = alias_of(&items, tr_ref, Ty::BOOL, Symbol::intern("Out"));
+        let b_alias = alias_of(&items, tr_ref, Ty::CHAR, Symbol::intern("Out"));
+        let a = Ty::alias(a_alias);
+        let b = Ty::alias(b_alias);
+        // `A -> (B, bool)`, `B -> A`. Normalizing `(A, B)`:
+        // When normalizing `A`, `B` hits a cycle cut at `A` and returns `A`.
+        // `done` must NOT cache `B -> A`; normalizing the sibling `B` must yield `(B, bool)`.
+        let env = [
+            Projection {
+                alias: a_alias,
+                ty: Ty::tuple(&[b, Ty::BOOL]),
+            },
+            Projection {
+                alias: b_alias,
+                ty: a,
+            },
+        ];
+        assert_eq!(
+            normalize(&items, &sigs, &env, Ty::tuple(&[a, b])),
+            Ty::tuple(&[Ty::tuple(&[a, Ty::BOOL]), Ty::tuple(&[b, Ty::BOOL])])
+        );
+
+        // `dyn_projections` distinguishes same-named associated types across supertraits.
+        let item = Symbol::intern("Item");
+        let d = DynTy {
+            callable: None,
+            quantified: None,
+            auto_traits: &[],
+            trait_: comb,
+            name: Symbol::intern("Comb"),
+            args: &[],
+            assoc_traits: flux_ty_ir::trait_id_list(&[sup1, sup2]),
+            assoc_names: flux_ty_ir::symbol_list(&[item, item]),
+            assoc_tys: Ty::list(&[Ty::BOOL, Ty::CHAR]),
+        };
+        let dyn_ty = Ty::new(TyKind::Dynamic(d));
+        let projs = dyn_projections(&items, &sigs, dyn_ty, d);
+        assert_eq!(projs.len(), 2);
+        assert!(
+            projs
+                .iter()
+                .any(|p| p.alias.trait_ == sup1 && p.ty == Ty::BOOL)
+        );
+        assert!(
+            projs
+                .iter()
+                .any(|p| p.alias.trait_ == sup2 && p.ty == Ty::CHAR)
         );
     }
 }

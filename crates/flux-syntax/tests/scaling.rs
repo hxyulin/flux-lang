@@ -44,7 +44,7 @@ fn deep_nesting() {
         let close = "] ) }".repeat(n);
         format!("fn f() -> i32 {{ {open} 1 {close} }}\n")
     };
-    assert_scales("nested expressions", 100, make, |text| parse(text));
+    assert_scales("nested expressions", 45, make, |text| parse(text));
 }
 
 #[test]

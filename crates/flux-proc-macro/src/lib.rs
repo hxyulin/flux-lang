@@ -20,9 +20,42 @@ struct SpanSource {
     path: PathBuf,
     snapshot: PathBuf,
     text: std::cell::OnceCell<Option<String>>,
+    newlines: std::cell::OnceCell<Vec<usize>>,
     range_base: u32,
     call: Span,
     mixed_context: u32,
+}
+
+impl SpanSource {
+    fn text(&self) -> Option<&str> {
+        self.text
+            .get_or_init(|| std::fs::read_to_string(&self.snapshot).ok())
+            .as_deref()
+    }
+
+    fn newlines(&self, text: &str) -> &[usize] {
+        self.newlines.get_or_init(|| {
+            text.bytes()
+                .enumerate()
+                .filter_map(|(index, byte)| (byte == b'\n').then_some(index))
+                .collect()
+        })
+    }
+}
+
+struct SpanSourceGuard(Option<SpanSource>);
+
+impl SpanSourceGuard {
+    fn enter(source: SpanSource) -> Self {
+        Self(SPAN_SOURCE.with(|slot| slot.replace(Some(source))))
+    }
+}
+
+impl Drop for SpanSourceGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        SPAN_SOURCE.with(|slot| slot.replace(previous));
+    }
 }
 
 fn span_source<T>(read: impl FnOnce(&SpanSource) -> T) -> Option<T> {
@@ -47,9 +80,16 @@ pub fn __flux_serve(
     let directory = PathBuf::from(directory);
     let mut input = std::io::stdin();
     let mut signal = [0];
-    while input.read(&mut signal).map_err(|error| error.to_string())? != 0 {
-        serve_request(&directory, &expand)?;
-        std::fs::write(directory.join("ready"), b"").map_err(|error| error.to_string())?;
+    loop {
+        match input.read(&mut signal) {
+            Ok(0) => break,
+            Ok(_) => {
+                serve_request(&directory, &expand)?;
+                std::fs::write(directory.join("ready"), b"").map_err(|error| error.to_string())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        }
     }
     Ok(())
 }
@@ -83,13 +123,15 @@ fn serve_request(
         path,
         snapshot: directory.join("source"),
         text: std::cell::OnceCell::new(),
+        newlines: std::cell::OnceCell::new(),
         range_base,
         call: Span::new(start, end),
         mixed_context,
     };
-    SPAN_SOURCE.with(|previous| previous.replace(Some(source)));
-    let output = expand(name, attributes, input);
-    SPAN_SOURCE.with(|previous| previous.replace(None));
+    let output = {
+        let _guard = SpanSourceGuard::enter(source);
+        expand(name, attributes, input)
+    };
     std::fs::write(directory.join("output"), output?.to_wire()).map_err(|error| error.to_string())
 }
 
@@ -109,11 +151,17 @@ fn read_source_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// A source byte range carried through macro expansion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     start: u32,
     end: u32,
     context: u32,
+    call_site: bool,
+}
+impl Default for Span {
+    fn default() -> Self {
+        Self::call_site()
+    }
 }
 impl Span {
     pub fn new(start: u32, end: u32) -> Self {
@@ -125,6 +173,7 @@ impl Span {
             start,
             end,
             context,
+            call_site: false,
         }
     }
     #[doc(hidden)]
@@ -132,12 +181,22 @@ impl Span {
         self.context
     }
     pub fn call_site() -> Self {
-        Self::default()
+        Self {
+            start: 0,
+            end: 0,
+            context: 0,
+            call_site: true,
+        }
     }
     pub fn mixed_site() -> Self {
         let context = span_source(|source| source.mixed_context)
             .expect("a procedural macro host is required");
-        Self::with_context(0, 0, context)
+        Self {
+            start: 0,
+            end: 0,
+            context,
+            call_site: true,
+        }
     }
     /// The byte offset used by Flux's token protocol.
     pub fn byte_start(self) -> u32 {
@@ -150,22 +209,35 @@ impl Span {
     /// An empty span immediately before this span.
     pub fn start(&self) -> Self {
         let span = self.source_span();
-        Self::with_context(span.start, span.start, self.context)
+        Self {
+            start: span.start,
+            end: span.start,
+            context: self.context,
+            call_site: span.call_site,
+        }
     }
     /// An empty span immediately after this span.
     pub fn end(&self) -> Self {
         let span = self.source_span();
-        Self::with_context(span.end, span.end, self.context)
+        Self {
+            start: span.end,
+            end: span.end,
+            context: self.context,
+            call_site: span.call_site,
+        }
     }
     /// The one-based line where this span starts.
     pub fn line(&self) -> usize {
-        self.before_start(|before| before.bytes().filter(|&byte| byte == b'\n').count() + 1)
+        self.with_line_index(|_, line_idx, _| line_idx + 1)
             .unwrap_or(1)
     }
     /// The one-based column where this span starts, in Unicode scalar values.
     pub fn column(&self) -> usize {
-        self.before_start(|before| before.rsplit('\n').next().unwrap_or("").chars().count() + 1)
-            .unwrap_or(1)
+        self.with_line_index(|text, line_idx, (line_start, offset)| {
+            let _ = line_idx;
+            text[line_start..offset].chars().count() + 1
+        })
+        .unwrap_or(1)
     }
     /// The display path of the source file.
     pub fn file(&self) -> String {
@@ -177,21 +249,23 @@ impl Span {
         span_source(|source| source.path.clone())
     }
     fn source_span(&self) -> Self {
-        if self.start == 0 && self.end == 0 {
+        if self.call_site {
             return span_source(|source| source.call).unwrap_or(*self);
         }
         *self
     }
-    fn before_start<T>(&self, read: impl FnOnce(&str) -> T) -> Option<T> {
+    fn with_line_index<T>(&self, read: impl FnOnce(&str, usize, (usize, usize)) -> T) -> Option<T> {
         let start = self.source_span().start;
         span_source(|source| {
             let offset = start.checked_sub(source.range_base)? as usize;
-            source
-                .text
-                .get_or_init(|| std::fs::read_to_string(&source.snapshot).ok())
-                .as_ref()?
-                .get(..offset)
-                .map(read)
+            let text = source.text()?;
+            if offset > text.len() || !text.is_char_boundary(offset) {
+                return None;
+            }
+            let newlines = source.newlines(text);
+            let line_idx = newlines.partition_point(|&nl| nl < offset);
+            let line_start = line_idx.checked_sub(1).map_or(0, |prev| newlines[prev] + 1);
+            Some(read(text, line_idx, (line_start, offset)))
         })
         .flatten()
     }
@@ -199,9 +273,20 @@ impl Span {
         if self.context != other.context {
             return None;
         }
+        let a = self.source_span();
+        let b = other.source_span();
+        if a.call_site != b.call_site {
+            return None;
+        }
+        if a.call_site {
+            return Some(Self {
+                context: self.context,
+                ..a
+            });
+        }
         Some(Self::with_context(
-            self.start.min(other.start),
-            self.end.max(other.end),
+            a.start.min(b.start),
+            a.end.max(b.end),
             self.context,
         ))
     }
@@ -211,10 +296,18 @@ impl Span {
     }
     /// Retains this location with the other's resolution context.
     pub fn resolved_at(self, other: Self) -> Self {
-        Self::with_context(self.start, self.end, other.context)
+        Self {
+            context: other.context,
+            ..self
+        }
     }
     pub fn located_at(self, other: Self) -> Self {
-        Self::with_context(other.start, other.end, self.context)
+        Self {
+            start: other.start,
+            end: other.end,
+            call_site: other.call_site,
+            context: self.context,
+        }
     }
 }
 /// Delimiters surrounding a token group.
@@ -256,22 +349,32 @@ impl Group {
         self.span
     }
     pub fn span_open(&self) -> Span {
-        if self.span.end == 0 {
+        if self.delimiter == Delimiter::None
+            || self.span.call_site
+            || self.span.start >= self.span.end
+        {
             self.span
         } else {
             Span::with_context(
                 self.span.start,
-                self.span.start.saturating_add(1),
+                self.span.start.saturating_add(1).min(self.span.end),
                 self.span.context,
             )
         }
     }
     pub fn span_close(&self) -> Span {
-        Span::with_context(
-            self.span.end.saturating_sub(1),
-            self.span.end,
-            self.span.context,
-        )
+        if self.delimiter == Delimiter::None
+            || self.span.call_site
+            || self.span.start >= self.span.end
+        {
+            self.span
+        } else {
+            Span::with_context(
+                self.span.end.saturating_sub(1).max(self.span.start),
+                self.span.end,
+                self.span.context,
+            )
+        }
     }
     pub fn set_span(&mut self, span: Span) {
         self.span = span;
@@ -937,6 +1040,53 @@ impl Lexer<'_> {
         Ok(())
     }
 
+    fn try_raw_string(&mut self) -> Result<bool, LexError> {
+        let rest = &self.text[self.pos..];
+        let (prefix, is_byte, is_c) = if rest.starts_with("br") {
+            (2, true, false)
+        } else if rest.starts_with("cr") {
+            (2, false, true)
+        } else if rest.starts_with('r') {
+            (1, false, false)
+        } else {
+            return Ok(false);
+        };
+        let bytes = self.text.as_bytes();
+        let mut at = self.pos + prefix;
+        while bytes.get(at) == Some(&b'#') {
+            at += 1;
+        }
+        if bytes.get(at) != Some(&b'"') {
+            return Ok(false);
+        }
+        let hashes = at - self.pos - prefix;
+        if hashes > 255 {
+            return Err(LexError);
+        }
+        let mut cursor = at + 1;
+        while cursor < bytes.len() {
+            match bytes[cursor] {
+                b'"' => {
+                    let close_start = cursor + 1;
+                    if close_start + hashes <= bytes.len()
+                        && bytes[close_start..close_start + hashes]
+                            .iter()
+                            .all(|&b| b == b'#')
+                    {
+                        self.pos = close_start + hashes;
+                        return Ok(true);
+                    }
+                    cursor += 1;
+                }
+                b'\r' => return Err(LexError),
+                b'\0' if is_c => return Err(LexError),
+                b if is_byte && !b.is_ascii() => return Err(LexError),
+                _ => cursor += 1,
+            }
+        }
+        Err(LexError)
+    }
+
     fn stream(&mut self, close: Option<char>, depth: usize) -> Result<TokenStream, LexError> {
         if depth > 128 {
             return Err(LexError);
@@ -967,75 +1117,55 @@ impl Lexer<'_> {
                 let stream = self.stream(Some(end), depth + 1)?;
                 let mut group = Group::new(delimiter, stream);
                 group.set_span(Span::new(start as u32, self.pos as u32));
-                out.extend([TokenTree::Group(group)]);
+                out.0.push(TokenTree::Group(group));
                 continue;
             }
             // Quoted literals, including byte and C strings, and raw strings.
-            let rest = &self.text[self.pos..];
-            let prefix = if rest.starts_with("br") || rest.starts_with("cr") {
-                2
-            } else if rest.starts_with('r') {
-                1
+            let literal = if self.try_raw_string()? {
+                true
             } else {
-                0
-            };
-            let mut raw_end = None;
-            if prefix > 0 {
-                let mut at = self.pos + prefix;
-                while self.text.as_bytes().get(at) == Some(&b'#') {
-                    at += 1;
-                }
-                if self.text.as_bytes().get(at) == Some(&b'"') {
-                    let hashes = at - self.pos - prefix;
-                    let ending = format!("\"{}", "#".repeat(hashes));
-                    let tail = &self.text[at + 1..];
-                    raw_end = Some(at + 1 + tail.find(&ending).ok_or(LexError)? + ending.len());
-                }
-            }
-            let quoted_prefix =
-                if rest.starts_with("b\"") || rest.starts_with("c\"") || rest.starts_with("b'") {
-                    1
-                } else {
-                    0
-                };
-            let quote = self.text[self.pos + quoted_prefix..].chars().next();
-            let is_char = quote == Some('\'') && {
-                let tail = &self.text[self.pos + quoted_prefix + 1..];
-                let n = tail.chars().next().map_or(0, char::len_utf8);
-                let mut end = 0;
-                for ch in tail.chars() {
-                    if unicode::is_continue(ch) {
-                        end += ch.len_utf8();
+                let rest = &self.text[self.pos..];
+                let quoted_prefix =
+                    if rest.starts_with("b\"") || rest.starts_with("c\"") || rest.starts_with("b'")
+                    {
+                        1
                     } else {
-                        break;
-                    }
+                        0
+                    };
+                let quote = self.text[self.pos + quoted_prefix..].chars().next();
+                let is_char = quote == Some('\'')
+                    && (quoted_prefix == 1 || {
+                        let tail = &self.text[self.pos + 1..];
+                        let n = tail.chars().next().map_or(0, char::len_utf8);
+                        let mut end = 0;
+                        for ch in tail.chars() {
+                            if unicode::is_continue(ch) {
+                                end += ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        tail.starts_with('\\')
+                            || tail.as_bytes().get(n) == Some(&b'\'')
+                            || tail.as_bytes().get(end) == Some(&b'\'')
+                    });
+                if quote == Some('"') || is_char {
+                    self.quoted(quoted_prefix, quote.ok_or(LexError)?)?;
+                    true
+                } else if c.is_ascii_digit() {
+                    self.number()?;
+                    true
+                } else {
+                    false
                 }
-                tail.starts_with('\\')
-                    || tail.as_bytes().get(n) == Some(&b'\'')
-                    || tail.as_bytes().get(end) == Some(&b'\'')
             };
-            let literal = if let Some(end) = raw_end {
-                if self.text[self.pos..end].contains('\r') {
-                    return Err(LexError);
-                }
-                self.pos = end;
-                true
-            } else if quote == Some('"') || is_char {
-                self.quoted(quoted_prefix, quote.ok_or(LexError)?)?;
-                true
-            } else if c.is_ascii_digit() {
-                self.number()?;
-                true
-            } else {
-                false
-            };
-            let span = Span::new(start as u32, self.pos as u32);
             if literal {
                 self.suffix();
-                out.extend([TokenTree::Literal(Literal {
+                let span = Span::new(start as u32, self.pos as u32);
+                out.0.push(TokenTree::Literal(Literal {
                     text: self.text[start..self.pos].into(),
                     span,
-                })]);
+                }));
                 continue;
             }
             if unicode::is_start(c) {
@@ -1053,18 +1183,27 @@ impl Lexer<'_> {
                 {
                     return Err(LexError);
                 }
-                out.extend([TokenTree::Ident(Ident {
+                out.0.push(TokenTree::Ident(Ident {
                     text: unicode::normalize(text),
                     span: Span::new(start as u32, self.pos as u32),
-                })]);
+                }));
                 continue;
             }
             if is_punct(c) {
                 self.bump();
+                if c == '\'' {
+                    if !self.ch().is_some_and(unicode::is_start) {
+                        return Err(LexError);
+                    }
+                    out.0.push(TokenTree::Punct(Punct {
+                        ch: c,
+                        spacing: Spacing::Joint,
+                        span: Span::new(start as u32, self.pos as u32),
+                    }));
+                    continue;
+                }
                 let rest = &self.text[self.pos..];
                 let joint = match self.ch() {
-                    // A quote here starts a lifetime.
-                    Some(next) if c == '\'' => unicode::is_start(next),
                     Some('/') => !rest.starts_with("//") && !rest.starts_with("/*"),
                     Some('\'') => false,
                     next => next.is_some_and(is_punct),
@@ -1074,11 +1213,11 @@ impl Lexer<'_> {
                 } else {
                     Spacing::Alone
                 };
-                out.extend([TokenTree::Punct(Punct {
+                out.0.push(TokenTree::Punct(Punct {
                     ch: c,
                     spacing,
                     span: Span::new(start as u32, self.pos as u32),
-                })]);
+                }));
                 continue;
             }
             return Err(LexError);
@@ -1094,17 +1233,22 @@ impl Lexer<'_> {
 impl TokenStream {
     /// Encodes token trees without losing spans, invisible groups, or joint punctuation.
     pub fn to_wire(&self) -> Vec<u8> {
-        fn has_context(stream: &TokenStream) -> bool {
+        fn has_context(stream: &TokenStream, depth: usize) -> bool {
+            assert!(depth <= 128, "token stream exceeds protocol nesting limit");
             stream.0.iter().any(|token| {
                 token.span().context != 0
-                    || matches!(token, TokenTree::Group(group) if has_context(&group.stream))
+                    || matches!(token, TokenTree::Group(group) if has_context(&group.stream, depth + 1))
             })
         }
         fn number(out: &mut Vec<u8>, n: u32) {
             out.extend(n.to_le_bytes());
         }
-        fn stream(value: &TokenStream, out: &mut Vec<u8>, contexts: bool) {
-            number(out, value.0.len() as u32);
+        fn count(n: usize) -> u32 {
+            u32::try_from(n).expect("token stream exceeds u32 protocol limit")
+        }
+        fn stream(value: &TokenStream, out: &mut Vec<u8>, contexts: bool, depth: usize) {
+            assert!(depth <= 128, "token stream exceeds protocol nesting limit");
+            number(out, count(value.0.len()));
             for token in &value.0 {
                 let span = token.span();
                 number(out, span.start);
@@ -1120,16 +1264,16 @@ impl TokenStream {
                             Delimiter::Bracket => 2,
                             Delimiter::None => 3,
                         });
-                        stream(&g.stream, out, contexts);
+                        stream(&g.stream, out, contexts, depth + 1);
                     }
                     TokenTree::Ident(i) => {
                         out.push(4);
-                        number(out, i.text.len() as u32);
+                        number(out, count(i.text.len()));
                         out.extend(i.text.as_bytes());
                     }
                     TokenTree::Literal(l) => {
                         out.push(5);
-                        number(out, l.text.len() as u32);
+                        number(out, count(l.text.len()));
                         out.extend(l.text.as_bytes());
                     }
                     TokenTree::Punct(p) => {
@@ -1140,9 +1284,9 @@ impl TokenStream {
                 }
             }
         }
-        let contexts = has_context(self);
+        let contexts = has_context(self, 0);
         let mut out = if contexts { b"FPM2" } else { b"FPM1" }.to_vec();
-        stream(self, &mut out, contexts);
+        stream(self, &mut out, contexts, 0);
         out
     }
     /// Decodes a bounded, versioned token message.
@@ -1180,7 +1324,7 @@ impl TokenStream {
                 if n > self.remaining.len() / (9 + usize::from(self.contexts) * 4) {
                     return Err(LexError);
                 }
-                let mut out = TokenStream::new();
+                let mut out = TokenStream(Vec::with_capacity(n));
                 for _ in 0..n {
                     let start = self.number()?;
                     let end = self.number()?;
@@ -1188,7 +1332,16 @@ impl TokenStream {
                         return Err(LexError);
                     }
                     let context = if self.contexts { self.number()? } else { 0 };
-                    let span = Span::with_context(start, end, context);
+                    let span = if start == 0 && end == 0 {
+                        Span {
+                            start: 0,
+                            end: 0,
+                            context,
+                            call_site: true,
+                        }
+                    } else {
+                        Span::with_context(start, end, context)
+                    };
                     let tag = self.byte()?;
                     let token = match tag {
                         0..=3 => TokenTree::Group(Group {
@@ -1203,15 +1356,35 @@ impl TokenStream {
                         }),
                         4 => {
                             let text = self.text()?;
-                            if !is_identifier(text.strip_prefix("r#").unwrap_or(&text)) {
-                                return Err(LexError);
-                            }
+                            let text = if let Some(raw) = text.strip_prefix("r#") {
+                                if !is_identifier(raw)
+                                    || matches!(raw, "self" | "super" | "crate" | "Self" | "_")
+                                {
+                                    return Err(LexError);
+                                }
+                                if raw.is_ascii() {
+                                    text
+                                } else {
+                                    format!("r#{}", unicode::normalize(raw))
+                                }
+                            } else {
+                                if !is_identifier(&text) {
+                                    return Err(LexError);
+                                }
+                                if text.is_ascii() {
+                                    text
+                                } else {
+                                    unicode::normalize(&text)
+                                }
+                            };
                             TokenTree::Ident(Ident { text, span })
                         }
-                        5 => TokenTree::Literal(Literal {
-                            text: self.text()?,
-                            span,
-                        }),
+                        5 => {
+                            let text = self.text()?;
+                            let mut literal: Literal = text.parse()?;
+                            literal.set_span(span);
+                            TokenTree::Literal(literal)
+                        }
                         6 => {
                             let ch = char::from_u32(self.number()?).ok_or(LexError)?;
                             if !is_punct(ch) {
@@ -1226,7 +1399,7 @@ impl TokenStream {
                         }
                         _ => return Err(LexError),
                     };
-                    out.extend([token]);
+                    out.0.push(token);
                 }
                 Ok(out)
             }
@@ -1393,5 +1566,148 @@ mod token_tests {
     fn integer_field_access_is_not_a_literal() {
         let tokens: TokenStream = "1.foo 1..2 1.25".parse().unwrap();
         assert_eq!(tokens.to_string(), "1 . foo 1 .. 2 1.25");
+    }
+
+    #[test]
+    fn group_delimiter_spans_handle_empty_and_none() {
+        let mut empty = Group::new(Delimiter::Brace, TokenStream::new());
+        empty.set_span(Span::new(10, 10));
+        assert_eq!(empty.span_open(), Span::new(10, 10));
+        assert_eq!(empty.span_close(), Span::new(10, 10));
+
+        let mut none = Group::new(Delimiter::None, TokenStream::new());
+        none.set_span(Span::new(4, 12));
+        assert_eq!(none.span_open(), Span::new(4, 12));
+        assert_eq!(none.span_close(), Span::new(4, 12));
+
+        let mut braced = Group::new(Delimiter::Brace, TokenStream::new());
+        braced.set_span(Span::new(4, 12));
+        assert_eq!(braced.span_open(), Span::new(4, 5));
+        assert_eq!(braced.span_close(), Span::new(11, 12));
+    }
+
+    #[test]
+    fn span_guard_restores_on_panic_and_distinguishes_byte_zero() {
+        let text = "ab\ncd\néf".to_owned();
+        let source = SpanSource {
+            path: PathBuf::from("test.rs"),
+            snapshot: PathBuf::new(),
+            text: std::cell::OnceCell::from(Some(text)),
+            newlines: std::cell::OnceCell::new(),
+            range_base: 100,
+            call: Span::new(106, 109),
+            mixed_context: 7,
+        };
+        assert!(!is_available());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SpanSourceGuard::enter(source);
+            assert!(is_available());
+            // call_site resolves to source.call (106..109 -> line 3, col 1).
+            assert_eq!(Span::call_site().line(), 3);
+            assert_eq!(Span::call_site().column(), 1);
+            assert_eq!(
+                Span::call_site().join(Span::new(109, 111)),
+                Some(Span::new(106, 111))
+            );
+            // Byte-0 empty span does NOT alias call_site.
+            assert_ne!(Span::new(0, 0), Span::call_site());
+            assert_eq!(Span::new(0, 5).start(), Span::new(0, 0));
+            assert_eq!(Span::new(0, 0).join(Span::new(5, 8)), Some(Span::new(0, 8)));
+            // Line/column lookup using newline offset index.
+            assert_eq!(Span::new(100, 102).line(), 1);
+            assert_eq!(Span::new(100, 102).column(), 1);
+            assert_eq!(Span::new(102, 102).line(), 1);
+            assert_eq!(Span::new(102, 102).column(), 3);
+            assert_eq!(Span::new(103, 105).line(), 2);
+            assert_eq!(Span::new(103, 105).column(), 1);
+            assert_eq!(Span::new(108, 109).line(), 3);
+            assert_eq!(Span::new(108, 109).column(), 2);
+            panic!("unwind test");
+        }));
+        assert!(panicked.is_err());
+        assert!(!is_available());
+        // Outside host: unresolved call_site does not join with concrete spans.
+        assert_eq!(Span::call_site().join(Span::new(4, 8)), None);
+        assert_eq!(
+            Span::call_site().join(Span::call_site()),
+            Some(Span::call_site())
+        );
+    }
+
+    #[test]
+    fn raw_string_edge_cases_and_char_quote_lexing() {
+        let hashes_255 = "#".repeat(255);
+        let ok_255 = format!("r{hashes_255}\"ok\"{hashes_255}");
+        assert!(ok_255.parse::<TokenStream>().is_ok());
+
+        let hashes_256 = "#".repeat(256);
+        let err_256 = format!("r{hashes_256}\"too many\"{hashes_256}");
+        assert!(err_256.parse::<TokenStream>().is_err());
+
+        assert!("br\"ascii\"".parse::<TokenStream>().is_ok());
+        assert!("br\"é\"".parse::<TokenStream>().is_err());
+        assert!("cr\"ok\"".parse::<TokenStream>().is_ok());
+        assert!("cr\"nul\0byte\"".parse::<TokenStream>().is_err());
+
+        for bad in ["b'a", "b'", "'", "' ", "'1", "'+"] {
+            assert!(bad.parse::<TokenStream>().is_err(), "{bad:?}");
+        }
+        assert!("'+'".parse::<TokenStream>().is_ok());
+
+        // Literal span covers its suffix.
+        let mut lexer = Lexer {
+            text: "\"hi\"suf",
+            pos: 0,
+        };
+        let stream = lexer.stream(None, 0).unwrap();
+        let lit = stream.into_iter().next().unwrap();
+        assert_eq!(lit.span(), Span::new(0, 7));
+    }
+
+    #[test]
+    fn wire_validates_decoded_idents_literals_and_enforces_depth() {
+        fn encode_single(tag: u8, payload: &str) -> Vec<u8> {
+            let mut out = b"FPM1".to_vec();
+            out.extend(1u32.to_le_bytes()); // count
+            out.extend(0u32.to_le_bytes()); // start
+            out.extend(0u32.to_le_bytes()); // end
+            out.push(tag);
+            out.extend((payload.len() as u32).to_le_bytes());
+            out.extend(payload.as_bytes());
+            out
+        }
+
+        // Forbidden raw idents rejected on wire.
+        for bad_raw in ["r#self", "r#super", "r#crate", "r#Self", "r#_"] {
+            assert!(
+                TokenStream::from_wire(&encode_single(4, bad_raw)).is_err(),
+                "{bad_raw}"
+            );
+        }
+        // Non-NFC ident normalized on wire.
+        let decoded = TokenStream::from_wire(&encode_single(4, "r#e\u{301}")).unwrap();
+        assert_eq!(decoded.to_string(), "r#é");
+
+        // Arbitrary/invalid literal text rejected on wire.
+        for bad_lit in ["", "not a literal", "-true", "1 + 2", " 1"] {
+            assert!(
+                TokenStream::from_wire(&encode_single(5, bad_lit)).is_err(),
+                "{bad_lit:?}"
+            );
+        }
+        let ok_lit = TokenStream::from_wire(&encode_single(5, "-42i32")).unwrap();
+        assert_eq!(ok_lit.to_string(), "-42i32");
+
+        // Nesting depth 128 round-trips; 129 panics in to_wire.
+        let mut nested = TokenStream::new();
+        for _ in 0..128 {
+            nested = TokenStream::from(TokenTree::from(Group::new(Delimiter::Parenthesis, nested)));
+        }
+        let wire = nested.to_wire();
+        assert!(TokenStream::from_wire(&wire).is_ok());
+
+        let too_deep =
+            TokenStream::from(TokenTree::from(Group::new(Delimiter::Parenthesis, nested)));
+        assert!(std::panic::catch_unwind(|| too_deep.to_wire()).is_err());
     }
 }

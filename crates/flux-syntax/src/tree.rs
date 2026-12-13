@@ -279,6 +279,7 @@ fn in_order(a: TokenOrigin, b: TokenOrigin) -> bool {
 struct Spans {
     tokens: Box<[TokenOrigin]>,
     nodes: Box<[TextRange]>,
+    expansion: bool,
 }
 
 impl SyntaxTree {
@@ -329,12 +330,13 @@ impl SyntaxTree {
     }
 
     pub(crate) fn set_token_editions(&mut self, editions: &[(u32, crate::Edition)]) {
+        let token_starts = &self.starts[..self.kinds.len()];
         self.token_editions = editions
             .iter()
             .filter_map(|&(start, edition)| {
                 (edition != self.edition)
                     .then(|| {
-                        self.starts
+                        token_starts
                             .binary_search(&start)
                             .ok()
                             .map(|i| (i as u32, edition))
@@ -342,6 +344,7 @@ impl SyntaxTree {
                     .flatten()
             })
             .collect();
+        self.token_editions.sort_by_key(|&(i, _)| i);
     }
 
     /// Makes this tree a macro expansion's: `origins` are the expander's
@@ -351,6 +354,20 @@ impl SyntaxTree {
     /// the range from its first token's to its last's if all its tokens
     /// are of one group and in order there, and `call_site` otherwise.
     pub fn set_origins(&mut self, origins: &[(u32, TokenOrigin)], call_site: TextRange) {
+        self.set_origins_with_kind(origins, call_site, true);
+    }
+
+    /// Assigns physical-file origins without marking the tree as a macro expansion.
+    pub(crate) fn set_source_origins(&mut self, origins: &[(u32, TokenOrigin)], range: TextRange) {
+        self.set_origins_with_kind(origins, range, false);
+    }
+
+    fn set_origins_with_kind(
+        &mut self,
+        origins: &[(u32, TokenOrigin)],
+        call_site: TextRange,
+        expansion: bool,
+    ) {
         let synthetic = TokenOrigin {
             range: call_site,
             group: TokenOrigin::SYNTHETIC,
@@ -455,6 +472,7 @@ impl SyntaxTree {
         self.spans = Some(Box::new(Spans {
             tokens: tokens.into(),
             nodes,
+            expansion,
         }));
     }
 
@@ -470,7 +488,7 @@ impl SyntaxTree {
 
     /// Whether this tree is a macro expansion's.
     pub fn is_expansion(&self) -> bool {
-        self.spans.is_some()
+        self.spans.as_ref().is_some_and(|s| s.expansion)
     }
 
     /// Where a syntax error at `range` of this tree's own text is in its
@@ -632,14 +650,16 @@ impl<'t> SyntaxNode<'t> {
         &self.tree.text[self.raw_range()]
     }
 
-    /// The hygiene context of the node's first token: 0 outside macro
-    /// expansions.
+    /// The hygiene context of the node's first significant token: 0 outside
+    /// macro expansions.
     pub fn ctxt(self) -> u32 {
         let data = self.data();
-        if data.first_token == data.end_token {
+        let Some(spans) = &self.tree.spans else {
             return 0;
-        }
-        self.tree.token_ctxt(data.first_token as usize)
+        };
+        let first = (data.first_token as usize..data.end_token as usize)
+            .find(|&i| !self.tree.kinds[i].is_trivia());
+        first.map_or(0, |i| spans.tokens[i].ctxt)
     }
 
     /// Child nodes, without tokens.

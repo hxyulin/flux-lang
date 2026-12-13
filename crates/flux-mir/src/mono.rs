@@ -489,6 +489,8 @@ struct Scan<'a> {
     mir: &'a FileMir,
     /// The functions in each static's value, including none.
     static_functions: FxHashMap<flux_hir::ConstId, Vec<Instance>>,
+    /// Cached `Drop::drop` instances per monomorphized type.
+    drop_calls: FxHashMap<Ty, Vec<Instance>>,
     object_layouts: crate::layout::Layouts<'a>,
     /// The types known not to be too big.
     measured: FxHashSet<Ty>,
@@ -508,6 +510,7 @@ impl<'a> Scan<'a> {
             sigs,
             mir,
             static_functions: FxHashMap::default(),
+            drop_calls: FxHashMap::default(),
             object_layouts: crate::layout::Layouts::new(&hir.items, sigs, &mir.discriminants),
             measured: FxHashSet::default(),
             evaluator: crate::eval::Evaluator::new(
@@ -537,6 +540,7 @@ impl<'a> Scan<'a> {
         let items = &hir.items;
         let Scan {
             static_functions,
+            drop_calls,
             object_layouts,
             measured,
             evaluator,
@@ -630,7 +634,7 @@ impl<'a> Scan<'a> {
                     let to = flux_solve::traits::instance_ty(&hir.items, sigs, *to, caller_args);
                     let mut vtables = Vec::new();
                     if let (Some(concrete), Some(object)) =
-                        (pointee(items, from), pointee(items, to))
+                        (pointee(items, sigs, from), pointee(items, sigs, to))
                         && let Some((concrete, object)) =
                             flux_solve::object_unsize(sigs, concrete, object)
                         && object.is_dyn()
@@ -683,7 +687,17 @@ impl<'a> Scan<'a> {
                     Operand::Const(Constant::Static { id, .. }) => {
                         if let Some(known) = static_functions.get(id) {
                             found.extend_from_slice(known);
-                        } else if let Some(value) = mir.const_values.items.get(*id) {
+                        } else if let Some(value) = mir
+                            .const_values
+                            .get_checked(*id, &[], items, sigs)
+                            .map_err(|error| {
+                                let def = &items.consts[*id];
+                                let mut diagnostic =
+                                    Diagnostic::new(def.def_range, error.to_string());
+                                diagnostic.file = def.loc.file;
+                                diagnostic
+                            })?
+                        {
                             value_functions(value, &mir.const_values, items, sigs, &mut found);
                             static_functions.insert(*id, found.clone());
                         }
@@ -700,6 +714,10 @@ impl<'a> Scan<'a> {
                             args: instance_args(items, sigs, args, caller_args),
                         };
                         let c = flux_solve::traits::resolve_const(items, sigs, c);
+                        // Deferred data tables contain only pure scalars/aggregates.
+                        if c.args.is_empty() && mir.const_values.deferred.contains(c.konst) {
+                            continue;
+                        }
                         let checked = mir
                             .const_values
                             .get_checked(c.konst, c.args, items, sigs)
@@ -729,7 +747,7 @@ impl<'a> Scan<'a> {
                     }
                     Operand::Const(Constant::Inline { index, .. }) => {
                         let value = evaluator
-                            .eval_inline_constant(
+                            .eval_inline_constant_reused(
                                 &body.inline_constants[*index as usize],
                                 caller_args,
                                 data.terminator.range,
@@ -743,24 +761,27 @@ impl<'a> Scan<'a> {
                     }
                     Operand::Const(Constant::Promoted { index, .. }) => {
                         let original = &body.promoted[*index as usize];
-                        let value = if caller_args.is_empty() {
+                        let value = if caller_args.is_empty() && !value_mentions_opaques(original) {
                             Cow::Borrowed(original)
                         } else {
-                            Cow::Owned(original.map_functions(&|instance| {
-                                flux_solve::traits::resolve_instance(
-                                    items,
-                                    sigs,
-                                    Instance {
-                                        function: instance.function,
-                                        args: instance_args(
-                                            items,
-                                            sigs,
-                                            instance.args,
-                                            caller_args,
-                                        ),
-                                    },
-                                )
-                            }))
+                            Cow::Owned(original.map_types_and_functions(
+                                &|ty| flux_solve::traits::instance_ty(items, sigs, ty, caller_args),
+                                &|instance| {
+                                    flux_solve::traits::resolve_instance(
+                                        items,
+                                        sigs,
+                                        Instance {
+                                            function: instance.function,
+                                            args: instance_args(
+                                                items,
+                                                sigs,
+                                                instance.args,
+                                                caller_args,
+                                            ),
+                                        },
+                                    )
+                                },
+                            ))
                         };
                         value_functions(&value, &mir.const_values, items, sigs, &mut found);
                     }
@@ -823,7 +844,11 @@ impl<'a> Scan<'a> {
                         TyKind::Slice(elem) => elem,
                         _ => ty,
                     };
-                    Cow::Owned(drop_instances(&hir.items, sigs, elem))
+                    Cow::Borrowed(
+                        drop_calls
+                            .entry(elem)
+                            .or_insert_with(|| drop_instances(&hir.items, sigs, elem)),
+                    )
                 }
                 TerminatorKind::Call {
                     func, generic_args, ..
@@ -849,21 +874,10 @@ impl<'a> Scan<'a> {
                 TerminatorKind::Drop { place, .. } => {
                     let ty = body.place_ty(place, sigs);
                     let ty = flux_solve::traits::instance_ty(&hir.items, sigs, ty, caller_args);
-                    let mut glue = Vec::new();
-                    drop_glue(&hir.items, sigs, place.clone(), ty, &mut glue);
-                    let mut types = Vec::new();
-                    glue_types(&glue, &mut types);
-                    let drop = drop_fn(&hir.items);
-                    Cow::Owned(
-                        types
-                            .into_iter()
-                            .filter_map(|ty| {
-                                Some(Instance {
-                                    function: drop?,
-                                    args: Ty::list(&[ty]),
-                                })
-                            })
-                            .collect(),
+                    Cow::Borrowed(
+                        drop_calls
+                            .entry(ty)
+                            .or_insert_with(|| drop_instances(&hir.items, sigs, ty)),
                     )
                 }
                 _ => continue,
@@ -969,9 +983,7 @@ impl<'a> Scan<'a> {
                         == Some(flux_hir::Intrinsic::ReadUnaligned)
                     {
                         let ty = callee.args.first().copied().unwrap_or(Ty::ERROR);
-                        let layouts =
-                            crate::layout::Layouts::new(&hir.items, sigs, &mir.discriminants);
-                        if !layouts.of(ty).exact || sigs.is_unsized(ty) {
+                        if !object_layouts.of(ty).exact || sigs.is_unsized(ty) {
                             let mut d = Diagnostic::new(
                                 data.terminator.range,
                                 "read_unaligned requires an exact sized layout",
@@ -987,14 +999,13 @@ impl<'a> Scan<'a> {
                         )
                     ) {
                         let ty = callee.args.first().copied().unwrap_or(Ty::ERROR);
-                        let layouts =
-                            crate::layout::Layouts::new(&hir.items, sigs, &mir.discriminants);
                         // Each eight bytes expands to one volatile access. Keep
                         // code size bounded while covering ordinary aggregates.
-                        let supported = (layouts.of(ty).exact && layouts.of(ty).size <= 4096)
+                        let supported = (object_layouts.of(ty).exact
+                            && object_layouts.of(ty).size <= 4096)
                             || volatile_scalar(sigs, ty).is_some_and(|scalar| {
-                                let layout = layouts.of(ty);
-                                let scalar_layout = layouts.of(scalar);
+                                let layout = object_layouts.of(ty);
+                                let scalar_layout = object_layouts.of(scalar);
                                 layout.size == scalar_layout.size
                                     && layout.align == scalar_layout.align
                             });
@@ -1011,9 +1022,7 @@ impl<'a> Scan<'a> {
                     let name = hir.items.functions[callee.function].name;
                     if matches!(name.as_str(), "size_of" | "align_of")
                         && let Some(&ty) = callee.args.first()
-                        && !crate::layout::Layouts::new(&hir.items, sigs, &mir.discriminants)
-                            .of(ty)
-                            .exact
+                        && !object_layouts.of(ty).exact
                     {
                         let mut d = Diagnostic::new(
                             data.terminator.range,
@@ -1130,16 +1139,26 @@ fn collect_roots(
     // All statics are emitted, but an ordinary constant becomes a root only
     // when reachable code uses it. Otherwise an unused pointer could trigger
     // unbounded monomorphization of a function that is never called.
-    for (id, value) in mir.const_values.items.iter() {
-        let item = &items.consts[id];
+    for (id, item) in items.consts.iter() {
         let selected = match statics {
             StaticRoots::All => true,
             StaticRoots::Crates(crates) => crates.contains(&items.modules[item.loc.module].krate),
             StaticRoots::Items(statics) => statics.contains(&id),
         };
-        if item.is_static.is_none() || !selected {
+        if item.is_static.is_none() || !selected || !mir.const_values.contains_item(id) {
             continue;
         }
+        let Some(value) = mir
+            .const_values
+            .get_checked(id, &[], items, sigs)
+            .map_err(|error| {
+                let mut diagnostic = Diagnostic::new(item.def_range, error.to_string());
+                diagnostic.file = item.loc.file;
+                diagnostic
+            })?
+        else {
+            continue;
+        };
         let mut found = Vec::new();
         value_functions(value, &mir.const_values, items, sigs, &mut found);
         scan.static_functions.insert(id, found.clone());
@@ -1167,7 +1186,7 @@ fn collect_roots(
         }
         for constant in &body.inline_constants {
             scan.evaluator
-                .eval_inline_constant(constant, &[], data.def_range)
+                .eval_inline_constant_reused(constant, &[], data.def_range)
                 .map_err(|error| Diagnostic {
                     file: data.loc.file,
                     range: error.range,
@@ -1228,16 +1247,36 @@ fn may_contain_function_address(items: &ItemTree, sigs: &Signatures, ty: Ty) -> 
     while let Some((ty, mut active)) = pending.pop() {
         let ty = flux_solve::traits::normalize(items, sigs, &[], ty);
         match ty.kind() {
-            TyKind::FnPtr(_) | TyKind::Dynamic(_) => return true,
-            TyKind::Ref(_, inner)
-            | TyKind::RawPtr(_, inner)
-            | TyKind::Array(inner, _)
-            | TyKind::Slice(inner) => pending.push((inner, active)),
+            TyKind::FnPtr(_) | TyKind::Dynamic(_) | TyKind::RawPtr(..) => return true,
+            TyKind::Opaque(_) => {
+                let revealed = flux_solve::traits::reveal(sigs, ty);
+                if revealed == ty {
+                    return true;
+                }
+                pending.push((revealed, active));
+            }
+            TyKind::Ref(_, inner) => pending.push((inner, active)),
+            TyKind::Array(inner, len) => {
+                if matches!(inner.kind(), TyKind::Int(flux_ty::IntTy::U8))
+                    && len.as_usize().is_none_or(|n| n >= 8)
+                {
+                    return true;
+                }
+                pending.push((inner, active));
+            }
+            TyKind::Slice(inner) => {
+                if matches!(inner.kind(), TyKind::Int(flux_ty::IntTy::U8)) {
+                    return true;
+                }
+                pending.push((inner, active));
+            }
             TyKind::Adt(adt, args) => {
-                // A repeated declaration can introduce function pointers via
-                // associated fields after substitution. Evaluate conservatively
-                // rather than unfold pointer-linked growing types forever.
-                if active.contains(&adt.strukt) {
+                // Unions, `MaybeUninit`, and recursive ADTs can store reinterpreted
+                // pointer/function bytes or introduce function pointers via projection.
+                if sigs.unions.contains(&adt.strukt)
+                    || flux_solve::is_lang_struct(items, adt.strukt, "maybe_uninit")
+                    || active.contains(&adt.strukt)
+                {
                     return true;
                 }
                 active.push(adt.strukt);
@@ -1269,12 +1308,16 @@ pub(crate) fn value_functions<'a>(
     sigs: &Signatures,
     out: &mut Vec<Instance>,
 ) {
-    visit_value_references([value], Some(constants), |reference| match reference {
-        ValueReference::Function(instance) => out.push(instance),
-        ValueReference::Vtable(concrete, object) => {
-            vtable_functions(items, sigs, concrete, object, out)
-        }
-    });
+    visit_value_references(
+        [value],
+        Some((constants, items, sigs)),
+        |reference| match reference {
+            ValueReference::Function(instance) => out.push(instance),
+            ValueReference::Vtable(concrete, object) => {
+                vtable_functions(items, sigs, concrete, object, out)
+            }
+        },
+    );
 }
 
 pub(crate) enum ValueReference {
@@ -1286,7 +1329,7 @@ pub(crate) enum ValueReference {
 /// static references are left for the consumer to examine.
 pub(crate) fn visit_value_references<'a>(
     roots: impl IntoIterator<Item = &'a crate::eval::Value>,
-    constants: Option<&'a crate::eval::ConstValues>,
+    constants: Option<(&'a crate::eval::ConstValues, &ItemTree, &Signatures)>,
     mut visit: impl FnMut(ValueReference),
 ) {
     use crate::eval::Value;
@@ -1329,7 +1372,9 @@ pub(crate) fn visit_value_references<'a>(
                 }
             }
             Value::Static(id) | Value::StaticPart { id, .. } if globals.insert(*id) => {
-                if let Some(value) = constants.and_then(|constants| constants.items.get(*id)) {
+                if let Some(value) = constants.and_then(|(constants, items, sigs)| {
+                    constants.get_checked(*id, &[], items, sigs).ok().flatten()
+                }) {
                     values.push(value);
                 }
             }
@@ -1366,14 +1411,41 @@ fn vtable_functions(
     }
 }
 
-/// What a pointer type points to.
-fn pointee(items: &ItemTree, ty: Ty) -> Option<Ty> {
-    match ty.kind() {
-        TyKind::Ref(_, t) | TyKind::RawPtr(_, t) => Some(t),
-        _ => flux_solve::box_pointee(ty)
-            .or_else(|| flux_ty::shared_pointee(items, ty))
-            .or_else(|| flux_ty::nonnull_pointee(items, ty)),
+/// What a pointer type (or single-pointer `CoerceUnsized` wrapper ADT such as `Pin<Box<T>>`) points to.
+fn pointee(items: &ItemTree, sigs: &Signatures, ty: Ty) -> Option<Ty> {
+    fn inner(items: &ItemTree, sigs: &Signatures, ty: Ty, depth: u32) -> Option<Ty> {
+        if depth > 32 {
+            return None;
+        }
+        match ty.kind() {
+            TyKind::Ref(_, t) | TyKind::RawPtr(_, t) => Some(t),
+            _ => flux_solve::box_pointee(ty)
+                .or_else(|| flux_ty::shared_pointee(items, ty))
+                .or_else(|| flux_ty::nonnull_pointee(items, ty))
+                .or_else(|| {
+                    let TyKind::Adt(adt, _) = ty.kind() else {
+                        return None;
+                    };
+                    if sigs.unions.contains(&adt.strukt)
+                        || items.structs[adt.strukt].variants.is_some()
+                    {
+                        return None;
+                    }
+                    let fields = flux_solve::fields(sigs, ty)?;
+                    let mut found = None;
+                    for &field in fields {
+                        if let Some(p) = inner(items, sigs, field, depth + 1) {
+                            if found.is_some() {
+                                return None;
+                            }
+                            found = Some(p);
+                        }
+                    }
+                    found
+                }),
+        }
     }
+    inner(items, sigs, ty, 0)
 }
 
 /// The `Drop::drop` instances dropping a `ty` calls.
@@ -1381,7 +1453,7 @@ fn drop_instances(items: &ItemTree, sigs: &Signatures, ty: Ty) -> Vec<Instance> 
     let mut glue = Vec::new();
     drop_glue(items, sigs, Place::from(Local::from_raw(0)), ty, &mut glue);
     let mut types = Vec::new();
-    glue_types(&glue, &mut types);
+    glue_types(items, sigs, &glue, &mut types);
     let drop = drop_fn(items);
     types
         .into_iter()
@@ -1413,18 +1485,94 @@ fn instance_args(
     Ty::list(&list)
 }
 
+fn operand_mentions_opaques(op: &Operand) -> bool {
+    match op {
+        Operand::Const(
+            Constant::Fn { args, ty, .. }
+            | Constant::Item { args, ty, .. }
+            | Constant::ItemRef { args, ty, .. },
+        ) => ty.has_opaques() || args.iter().any(|a| a.has_opaques()),
+        Operand::Const(
+            Constant::FnItem(ty)
+            | Constant::Static { ty, .. }
+            | Constant::Promoted { ty, .. }
+            | Constant::Inline { ty, .. },
+        ) => ty.has_opaques(),
+        Operand::Const(Constant::TyConst { value, ty }) => value.has_opaques() || ty.has_opaques(),
+        _ => false,
+    }
+}
+
+fn value_mentions_opaques(value: &crate::eval::Value) -> bool {
+    use crate::eval::Value;
+    match value {
+        Value::Function(instance) => instance.args.iter().any(|a| a.has_opaques()),
+        Value::Aggregate(fields) | Value::Variant { fields, .. } => {
+            fields.iter().any(value_mentions_opaques)
+        }
+        Value::Ref(inner) | Value::InteriorRef(inner) | Value::Union { value: inner, .. } => {
+            value_mentions_opaques(inner)
+        }
+        Value::PointerView {
+            pointer,
+            source,
+            target,
+        }
+        | Value::PointerOffset {
+            pointer,
+            source,
+            target,
+            ..
+        } => source.has_opaques() || target.has_opaques() || value_mentions_opaques(pointer),
+        Value::DynPointer {
+            pointer,
+            concrete,
+            object,
+            ..
+        } => concrete.has_opaques() || object.has_opaques() || value_mentions_opaques(pointer),
+        Value::Uninit(ty) | Value::ByteFill { ty, .. } => ty.has_opaques(),
+        Value::Memory { ty, bytes } => {
+            ty.has_opaques()
+                || bytes
+                    .pointers()
+                    .any(|(_, reloc_ty, val)| reloc_ty.has_opaques() || value_mentions_opaques(val))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `body` mentions opaque types, which its instances reveal.
 fn mentions_opaques(body: &Body) -> bool {
     body.locals.values().any(|l| l.ty.has_opaques())
-        || body
-            .blocks
-            .values()
-            .any(|data| match &data.terminator.kind {
-                TerminatorKind::Call { generic_args, .. } => {
-                    generic_args.iter().any(|a| a.has_opaques())
+        || body.inline_constants.iter().any(mentions_opaques)
+        || body.promoted.iter().any(value_mentions_opaques)
+        || body.blocks.values().any(|data| {
+            let stmt_opaque = data.statements.iter().any(|statement| {
+                let StatementKind::Assign(_, rvalue) = &statement.kind else {
+                    return false;
+                };
+                match rvalue {
+                    Rvalue::OffsetOf(ty, _) => ty.has_opaques(),
+                    Rvalue::Cast(op, ty) | Rvalue::Unsize(op, ty) | Rvalue::Repeat(op, ty) => {
+                        ty.has_opaques() || operand_mentions_opaques(op)
+                    }
+                    Rvalue::Aggregate(crate::AggregateKind::Array(elem), ops) => {
+                        elem.has_opaques() || ops.iter().any(operand_mentions_opaques)
+                    }
+                    _ => rvalue.operands().any(operand_mentions_opaques),
                 }
-                _ => false,
-            })
+            });
+            let term_opaque = match &data.terminator.kind {
+                TerminatorKind::Call {
+                    generic_args, args, ..
+                } => {
+                    generic_args.iter().any(|a| a.has_opaques())
+                        || args.iter().any(operand_mentions_opaques)
+                }
+                other => other.operands().any(operand_mentions_opaques),
+            };
+            stmt_opaque || term_opaque
+        })
 }
 
 /// The MIR of `instance`: its function's with its generic arguments
@@ -2008,7 +2156,18 @@ pub fn expand_intrinsics(
     discriminants: &crate::Discriminants,
     body: &mut Body,
 ) {
-    expand_selected_intrinsics(items, sigs, discriminants, body, |_| true);
+    let layouts = crate::layout::Layouts::new(items, sigs, discriminants);
+    expand_selected_intrinsics_with_layouts(items, sigs, &layouts, body, |_| true);
+}
+
+/// Expands intrinsics reusing a caller-owned layout cache.
+pub fn expand_intrinsics_with_layouts(
+    items: &ItemTree,
+    sigs: &Signatures,
+    layouts: &crate::layout::Layouts<'_>,
+    body: &mut Body,
+) {
+    expand_selected_intrinsics_with_layouts(items, sigs, layouts, body, |_| true);
 }
 
 /// Expands only the intrinsics whose execution uses the native MIR lowering.
@@ -2018,7 +2177,8 @@ pub(crate) fn expand_execution_intrinsics(
     discriminants: &crate::Discriminants,
     body: &mut Body,
 ) {
-    expand_selected_intrinsics(items, sigs, discriminants, body, |intrinsic| {
+    let layouts = crate::layout::Layouts::new(items, sigs, discriminants);
+    expand_selected_intrinsics_with_layouts(items, sigs, &layouts, body, |intrinsic| {
         matches!(
             intrinsic,
             flux_hir::Intrinsic::DropInPlace
@@ -2032,16 +2192,15 @@ pub(crate) fn expand_execution_intrinsics(
     });
 }
 
-fn expand_selected_intrinsics(
+fn expand_selected_intrinsics_with_layouts(
     items: &ItemTree,
     sigs: &Signatures,
-    discriminants: &crate::Discriminants,
+    layouts: &crate::layout::Layouts<'_>,
     body: &mut Body,
     selected: impl Fn(flux_hir::Intrinsic) -> bool,
 ) {
     let unwinding = body.has_unwind();
     let mut intrinsic_blocks = Vec::new();
-    let layouts = crate::layout::Layouts::new(items, sigs, discriminants);
     let blocks: Vec<_> = body.blocks.iter().map(|(b, _)| b).collect();
     for block in blocks {
         let range = body.blocks[block].terminator.range;
@@ -2673,7 +2832,7 @@ enum Glue {
     /// The terminal object's full destructor through its vtable.
     Dynamic(Place, Ty),
     /// Move the whole unaligned field before invoking its destructor.
-    Unaligned(Place, Ty, Vec<Glue>),
+    Unaligned(Place, Ty),
     /// For an enum at `place`, the glue of the variant it holds.
     Variants(Place, StructId, Vec<Vec<Glue>>),
     /// For an array of `len` elements, the glue of each, in order, at
@@ -2702,19 +2861,66 @@ fn element_index(depth: usize) -> Local {
     Local::from_raw(u32::MAX - depth as u32)
 }
 
+/// Whether `ty` produces any drop glue, without allocating `Vec<Glue>`.
+fn has_drop_glue(items: &ItemTree, sigs: &Signatures, ty: Ty) -> bool {
+    match ty.kind() {
+        TyKind::Dynamic(_) => true,
+        TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "manually_drop") => {
+            false
+        }
+        TyKind::Adt(adt, _) => {
+            if flux_solve::traits::drop_impl(items, sigs, adt.strukt).is_some() {
+                return true;
+            }
+            if sigs.unions.contains(&adt.strukt) {
+                return false;
+            }
+            if let Some(variants) = flux_solve::variants(sigs, ty) {
+                return variants.iter().any(|fields| {
+                    fields
+                        .iter()
+                        .any(|&field| has_drop_glue(items, sigs, field))
+                });
+            }
+            flux_solve::fields(sigs, ty)
+                .unwrap_or_default()
+                .iter()
+                .any(|&field| has_drop_glue(items, sigs, field))
+        }
+        TyKind::Tuple(_) | TyKind::Closure(..) => flux_solve::fields(sigs, ty)
+            .unwrap_or_default()
+            .iter()
+            .any(|&field| has_drop_glue(items, sigs, field)),
+        TyKind::Array(elem, len) => mono_len(len) > 0 && has_drop_glue(items, sigs, elem),
+        TyKind::Slice(elem) => has_drop_glue(items, sigs, elem),
+        _ => false,
+    }
+}
+
 /// The types whose `Drop` impls `glue` runs.
-fn glue_types(glue: &[Glue], out: &mut Vec<Ty>) {
+fn glue_types(items: &ItemTree, sigs: &Signatures, glue: &[Glue], out: &mut Vec<Ty>) {
     for part in glue {
         match part {
             Glue::Drop(_, ty) => out.push(*ty),
             Glue::Dynamic(..) => {}
             Glue::Variants(_, _, variants) => {
                 for variant in variants {
-                    glue_types(variant, out);
+                    glue_types(items, sigs, variant, out);
                 }
             }
-            Glue::Value(glue) | Glue::Elements { glue, .. } | Glue::Unaligned(_, _, glue) => {
-                glue_types(glue, out)
+            Glue::Value(glue) | Glue::Elements { glue, .. } => {
+                glue_types(items, sigs, glue, out);
+            }
+            Glue::Unaligned(_, ty) => {
+                let mut inner = Vec::new();
+                drop_glue(
+                    items,
+                    sigs,
+                    Place::from(Local::from_raw(0)),
+                    *ty,
+                    &mut inner,
+                );
+                glue_types(items, sigs, &inner, out);
             }
         }
     }
@@ -2765,6 +2971,9 @@ fn drop_glue_inner<const GROUPED: bool>(
         TyKind::Adt(adt, _) => {
             if flux_solve::traits::drop_impl(items, sigs, adt.strukt).is_some() {
                 out.push(Glue::Drop(place.clone(), ty));
+            }
+            if sigs.unions.contains(&adt.strukt) {
+                return;
             }
             if let Some(variants) = flux_solve::variants(sigs, ty) {
                 let glue: Vec<Vec<Glue>> = variants
@@ -2822,19 +3031,17 @@ fn drop_glue_inner<const GROUPED: bool>(
         }
         _ => return,
     }
+    let packed =
+        matches!(ty.kind(), TyKind::Adt(adt, _) if items.structs[adt.strukt].repr_pack.is_some());
     for (i, &field) in flux_solve::fields(sigs, ty)
         .unwrap_or_default()
         .iter()
         .enumerate()
     {
         let field_place = place.field(i as u32);
-        let packed =
-            matches!(ty.kind(),TyKind::Adt(adt,_) if items.structs[adt.strukt].repr_pack.is_some());
         if packed {
-            let mut glue = Vec::new();
-            child_glue::<GROUPED>(items, sigs, field_place.clone(), field, &mut glue);
-            if !glue.is_empty() {
-                out.push(Glue::Unaligned(field_place, field, glue));
+            if has_drop_glue(items, sigs, field) {
+                out.push(Glue::Unaligned(field_place, field));
             }
         } else {
             child_glue::<GROUPED>(items, sigs, field_place, field, out);
@@ -2848,39 +3055,7 @@ fn drop_glue_inner<const GROUPED: bool>(
 /// expands non-dynamic `drop_in_place` intrinsics and preserves value boundaries.
 pub fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body) {
     crate::drops::prune_trivial_variant_drops(items, sigs, body);
-    if body.has_unwind() {
-        unwind::expand_drops(items, sigs, body);
-        return;
-    }
-    let Some(drop) = drop_fn(items) else {
-        return;
-    };
-    let unit = body.locals.alloc(LocalDecl {
-        ty: Ty::UNIT,
-        kind: LocalKind::Temp,
-    });
-    let blocks: Vec<_> = body.blocks.iter().map(|(b, _)| b).collect();
-    for block in blocks {
-        let range = body.blocks[block].terminator.range;
-        let TerminatorKind::Drop { place, target } = body.blocks[block].terminator.kind.clone()
-        else {
-            continue;
-        };
-        let ty = body.place_ty(&place, sigs);
-        let glue = drop_place_glue::<false>(items, sigs, body, place, ty);
-        let mut expand = Expand {
-            items,
-            sigs,
-            body,
-            drop,
-            unit,
-            range,
-        };
-        let (statements, kind) = expand.glue(&glue, target);
-        let data = &mut body.blocks[block];
-        data.statements.extend(statements);
-        data.terminator.kind = kind;
-    }
+    unwind::expand_drops(items, sigs, body);
 }
 
 fn drop_place_glue<const GROUPED: bool>(
@@ -2890,211 +3065,17 @@ fn drop_place_glue<const GROUPED: bool>(
     place: Place,
     ty: Ty,
 ) -> Vec<Glue> {
-    let packed = crate::alignment::packing(items, sigs, body, &place).is_some();
+    if crate::alignment::packing(items, sigs, body, &place).is_some() {
+        // A partial move can leave an unaligned field as the root of a drop.
+        return if has_drop_glue(items, sigs, ty) {
+            vec![Glue::Unaligned(place, ty)]
+        } else {
+            Vec::new()
+        };
+    }
     let mut glue = Vec::new();
-    drop_glue_inner::<GROUPED>(items, sigs, place.clone(), ty, &mut glue);
-    // A partial move can leave an unaligned field as the root of a drop.
-    if packed && !glue.is_empty() {
-        vec![Glue::Unaligned(place, ty, glue)]
-    } else {
-        glue
-    }
-}
-
-/// Builds the blocks that run drop glue.
-struct Expand<'a> {
-    items: &'a ItemTree,
-    sigs: &'a Signatures,
-    body: &'a mut Body,
-    drop: FunctionId,
-    unit: Local,
-    range: flux_syntax::TextRange,
-}
-
-impl Expand<'_> {
-    /// The statements and terminator that run `glue`, then go to
-    /// `target`.
-    fn glue(&mut self, glue: &[Glue], target: BasicBlock) -> (Vec<Statement>, TerminatorKind) {
-        let mut next = (Vec::new(), TerminatorKind::Goto(target));
-        for (i, part) in glue.iter().enumerate().rev() {
-            let after = if i + 1 == glue.len() {
-                target
-            } else {
-                self.push(next)
-            };
-            next = self.part(part, after);
-        }
-        next
-    }
-
-    fn push(&mut self, (statements, kind): (Vec<Statement>, TerminatorKind)) -> BasicBlock {
-        self.body.blocks.alloc(BasicBlockData {
-            statements,
-            terminator: Terminator {
-                unwind: crate::UnwindAction::Unreachable,
-                kind,
-                range: self.range,
-            },
-        })
-    }
-
-    fn part(&mut self, part: &Glue, target: BasicBlock) -> (Vec<Statement>, TerminatorKind) {
-        match part {
-            Glue::Value(glue) => self.glue(glue, target),
-            Glue::Unaligned(place, ty, _) => {
-                let local = self.body.locals.alloc(LocalDecl {
-                    ty: *ty,
-                    kind: LocalKind::Temp,
-                });
-                let mut glue = Vec::new();
-                drop_glue(self.items, self.sigs, local.into(), *ty, &mut glue);
-                let (mut statements, kind) = self.glue(&glue, target);
-                statements.insert(
-                    0,
-                    Statement {
-                        kind: StatementKind::Assign(
-                            local.into(),
-                            Rvalue::Use(Operand::Move(place.clone())),
-                        ),
-                        range: self.range,
-                    },
-                );
-                (statements, kind)
-            }
-            Glue::Drop(place, ty) | Glue::Dynamic(place, ty) => {
-                let dynamic = matches!(part, Glue::Dynamic(..));
-                let pointer = self.body.locals.alloc(LocalDecl {
-                    ty: Ty::new(if dynamic {
-                        TyKind::RawPtr(Mutability::Mut, *ty)
-                    } else {
-                        TyKind::Ref(Mutability::Mut, *ty)
-                    }),
-                    kind: LocalKind::Temp,
-                });
-                let borrow = Statement {
-                    kind: StatementKind::Assign(
-                        pointer.into(),
-                        Rvalue::Ref {
-                            raw: dynamic,
-                            mutability: Mutability::Mut,
-                            place: place.clone(),
-                            two_phase: false,
-                        },
-                    ),
-                    range: self.range,
-                };
-                let call = TerminatorKind::Call {
-                    func: if dynamic {
-                        dynamic_drop_fn(self.items)
-                    } else {
-                        self.drop
-                    },
-                    generic_args: Ty::list(&[*ty]),
-                    args: vec![Operand::Move(pointer.into())],
-                    dest: self.unit.into(),
-                    target: Some(target),
-                };
-                (vec![borrow], call)
-            }
-            Glue::Variants(place, strukt, variants) => {
-                let mut targets = Vec::new();
-                for (v, glue) in variants.iter().enumerate() {
-                    if glue.is_empty() {
-                        continue;
-                    }
-                    let run = self.glue(glue, target);
-                    let block = self.push(run);
-                    targets.push((v as u128, block));
-                }
-                let discriminant = self.body.locals.alloc(LocalDecl {
-                    ty: Ty::int(flux_ty::discriminant_ty(self.items, *strukt)),
-                    kind: LocalKind::Temp,
-                });
-                let read = Statement {
-                    kind: StatementKind::Assign(
-                        discriminant.into(),
-                        Rvalue::Discriminant(place.clone()),
-                    ),
-                    range: self.range,
-                };
-                let switch = TerminatorKind::SwitchInt {
-                    discr: Operand::Copy(discriminant.into()),
-                    targets,
-                    otherwise: target,
-                    variants: Some(*strukt),
-                };
-                (vec![read], switch)
-            }
-            // `i = 0; while i < len { glue(place[i]); i += 1 }`
-            Glue::Elements { index, len, glue } => {
-                let usize = Ty::int(flux_ty::IntTy::Usize);
-                let counter = self.body.locals.alloc(LocalDecl {
-                    ty: usize,
-                    kind: LocalKind::Temp,
-                });
-                let within = self.body.locals.alloc(LocalDecl {
-                    ty: Ty::BOOL,
-                    kind: LocalKind::Temp,
-                });
-                let glue: Vec<Glue> = glue.iter().map(|g| g.reindex(*index, counter)).collect();
-                let assign = |place: Local, rvalue: Rvalue, range| Statement {
-                    kind: StatementKind::Assign(place.into(), rvalue),
-                    range,
-                };
-                let int = |value: u64| {
-                    Operand::Const(Constant::int(i128::from(value), flux_ty::IntTy::Usize))
-                };
-                let mut initial = vec![assign(counter, Rvalue::Use(int(0)), self.range)];
-                let bound = match len {
-                    GlueLen::Constant(len) => int(*len),
-                    GlueLen::Slice(place) => {
-                        let length = self.body.locals.alloc(LocalDecl {
-                            ty: usize,
-                            kind: LocalKind::Temp,
-                        });
-                        initial.push(assign(
-                            length,
-                            Rvalue::Len {
-                                place: place.clone(),
-                                borrows: false,
-                            },
-                            self.range,
-                        ));
-                        Operand::Copy(length.into())
-                    }
-                };
-                let head = self.push((Vec::new(), TerminatorKind::Unreachable));
-                let step = self.push((
-                    vec![assign(
-                        counter,
-                        Rvalue::BinaryOp(crate::BinOp::Add, Operand::Copy(counter.into()), int(1)),
-                        self.range,
-                    )],
-                    TerminatorKind::Goto(head),
-                ));
-                let run = self.glue(&glue, step);
-                let run = self.push(run);
-                self.body.blocks[head] = BasicBlockData {
-                    statements: vec![assign(
-                        within,
-                        Rvalue::BinaryOp(crate::BinOp::Lt, Operand::Copy(counter.into()), bound),
-                        self.range,
-                    )],
-                    terminator: Terminator {
-                        unwind: crate::UnwindAction::Unreachable,
-                        kind: TerminatorKind::SwitchInt {
-                            discr: Operand::Copy(within.into()),
-                            targets: vec![(0, target)],
-                            otherwise: run,
-                            variants: None,
-                        },
-                        range: self.range,
-                    },
-                };
-                (initial, TerminatorKind::Goto(head))
-            }
-        }
-    }
+    drop_glue_inner::<GROUPED>(items, sigs, place, ty, &mut glue);
+    glue
 }
 
 impl Glue {
@@ -3111,11 +3092,7 @@ impl Glue {
             Glue::Value(glue) => Glue::Value(glue.iter().map(|g| g.reindex(from, to)).collect()),
             Glue::Drop(p, ty) => Glue::Drop(place(p), *ty),
             Glue::Dynamic(p, ty) => Glue::Dynamic(place(p), *ty),
-            Glue::Unaligned(p, ty, glue) => Glue::Unaligned(
-                place(p),
-                *ty,
-                glue.iter().map(|g| g.reindex(from, to)).collect(),
-            ),
+            Glue::Unaligned(p, ty) => Glue::Unaligned(place(p), *ty),
             Glue::Variants(p, strukt, variants) => Glue::Variants(
                 place(p),
                 *strukt,
@@ -3170,26 +3147,32 @@ fn truncated(ty: Ty, depth: u32) -> String {
 /// `body`, of a generic function, with generic arguments `args`
 /// substituted for its parameters.
 pub fn subst_body(hir: &Hir, sigs: &Signatures, body: &Body, args: &[Ty]) -> Body {
-    map_body_types(body, args, &|ty| {
-        flux_solve::traits::instance_ty(&hir.items, sigs, ty, args)
-    })
+    map_body_types(
+        body,
+        &|ty| flux_solve::traits::instance_ty(&hir.items, sigs, ty, args),
+        &|instance| flux_solve::traits::resolve_instance(&hir.items, sigs, instance),
+    )
 }
 
 /// Substitutes a library template while retaining its unresolved projections.
 /// Symbolic reachability has no concrete instance with which to select impls.
 /// Concrete monomorphization must continue to use [`subst_body`].
 pub fn subst_template(body: &Body, args: &[Ty]) -> Body {
-    map_body_types(body, args, &|ty| ty.subst(args))
+    map_body_types(body, &|ty| ty.subst(args), &|instance| instance)
 }
 
-fn map_body_types(body: &Body, args: &[Ty], subst: &impl Fn(Ty) -> Ty) -> Body {
+fn map_body_types(
+    body: &Body,
+    subst: &impl Fn(Ty) -> Ty,
+    resolve: &impl Fn(Instance) -> Instance,
+) -> Body {
     let mut body = body.clone();
-    if !args.is_empty() {
-        for constant in &mut body.inline_constants {
-            *constant = map_body_types(constant, args, subst);
-        }
-        for value in &mut body.promoted {
-            *value = value.map_functions(&|instance| Instance {
+    for constant in &mut body.inline_constants {
+        *constant = map_body_types(constant, subst, resolve);
+    }
+    for value in &mut body.promoted {
+        *value = value.map_types_and_functions(subst, &|instance| {
+            resolve(Instance {
                 function: instance.function,
                 args: Ty::list(
                     &instance
@@ -3198,8 +3181,8 @@ fn map_body_types(body: &Body, args: &[Ty], subst: &impl Fn(Ty) -> Ty) -> Body {
                         .map(|&ty| subst(ty))
                         .collect::<Vec<_>>(),
                 ),
-            });
-        }
+            })
+        });
     }
     for local in body.locals.values_mut() {
         local.ty = subst(local.ty);

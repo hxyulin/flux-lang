@@ -369,13 +369,22 @@ impl<T: fmt::Debug> fmt::Debug for LayeredArena<T> {
 
 /// Extra data for some values of an [`Arena<T>`], keyed by their indices.
 /// Dense within the covered index range; leading unused indices take no space.
-#[derive(Clone)]
 pub struct ArenaMap<T, V> {
     // The vector starts at the first inserted index, avoiding library-ID
     // prefix holes in maps that contain only one program's local items.
     offset: usize,
     data: Vec<Option<V>>,
     _ty: PhantomData<fn() -> T>,
+}
+
+impl<T, V: Clone> Clone for ArenaMap<T, V> {
+    fn clone(&self) -> Self {
+        Self {
+            offset: self.offset,
+            data: self.data.clone(),
+            _ty: PhantomData,
+        }
+    }
 }
 
 // Maps with the same entries can differ in `offset` and unused slots.
@@ -592,13 +601,23 @@ mod tests {
 
 /// An arena map with shared frozen rows and private entry overrides.
 /// Mutating an inherited value clones only that value.
-#[derive(Clone)]
 pub struct LayeredArenaMap<T, V> {
     base: Arc<ArenaMap<T, V>>,
     // Dependency rows can be frozen alongside the existing built-in prefix.
     frozen_tail: Option<Arc<ArenaMap<T, V>>>,
     own: ArenaMap<T, V>,
     overrides: std::collections::BTreeMap<Idx<T>, V>,
+}
+
+impl<T, V: Clone> Clone for LayeredArenaMap<T, V> {
+    fn clone(&self) -> Self {
+        Self {
+            base: Arc::clone(&self.base),
+            frozen_tail: self.frozen_tail.clone(),
+            own: self.own.clone(),
+            overrides: self.overrides.clone(),
+        }
+    }
 }
 
 impl<T, V> Default for LayeredArenaMap<T, V> {
@@ -670,7 +689,7 @@ impl<T, V> LayeredArenaMap<T, V> {
     }
 }
 
-impl<T: Clone, V: Clone> LayeredArenaMap<T, V> {
+impl<T, V: Clone> LayeredArenaMap<T, V> {
     /// Moves entries from a newly collected map before it has been frozen.
     pub fn append_unfrozen(&mut self, other: Self) {
         assert!(
@@ -869,6 +888,29 @@ mod layered_map_tests {
         assert!(plain == holes);
         holes.insert(idx(5), 8);
         assert!(plain != holes);
+    }
+
+    #[test]
+    fn arena_maps_clone_and_freeze_without_key_clone() {
+        struct NonCloneKey;
+        let a = Idx::<NonCloneKey>::from_raw(0);
+        let b = Idx::<NonCloneKey>::from_raw(1);
+
+        let mut plain = ArenaMap::<NonCloneKey, String>::new();
+        plain.insert(a, "one".into());
+        let plain_copy = plain.clone();
+        assert_eq!(plain_copy[a], "one");
+
+        let mut layered = LayeredArenaMap::<NonCloneKey, String>::new();
+        layered.insert(a, "base".into());
+        layered.freeze();
+        let mut copy = layered.clone();
+        copy.get_mut(a).unwrap().push('!');
+        copy.insert(b, "own".into());
+        copy.freeze();
+        assert_eq!(layered[a], "base");
+        assert_eq!(copy[a], "base!");
+        assert_eq!(copy[b], "own");
     }
 }
 

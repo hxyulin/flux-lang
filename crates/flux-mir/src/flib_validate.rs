@@ -282,15 +282,33 @@ fn constant(
     items: &ItemTree,
     sigs: &Signatures,
     owner: flux_ty::ClosureOwner,
+    parameters: usize,
     validated_types: &mut rustc_hash::FxHashSet<(Ty, u32)>,
 ) -> Result<(), Error> {
     match c {
-        Constant::Fn { function, ty, .. } => {
+        Constant::Fn { function, args, ty } => {
             items.functions.get(*function).ok_or_else(invalid)?;
             sigs.fns.get(*function).ok_or_else(invalid)?;
             ty_at(*ty, items, sigs, 0, validated_types)?;
+            for &arg in *args {
+                ty_at(arg, items, sigs, 0, validated_types)?;
+                if !known_parameters(arg, parameters) {
+                    return Err(invalid());
+                }
+            }
         }
-        Constant::Item { id, ty, .. } | Constant::Static { id, ty } => {
+        Constant::Item { id, args, ty } => {
+            items.consts.get(*id).ok_or_else(invalid)?;
+            sigs.consts.get(*id).ok_or_else(invalid)?;
+            ty_at(*ty, items, sigs, 0, validated_types)?;
+            for &arg in *args {
+                ty_at(arg, items, sigs, 0, validated_types)?;
+                if !known_parameters(arg, parameters) {
+                    return Err(invalid());
+                }
+            }
+        }
+        Constant::Static { id, ty } => {
             items.consts.get(*id).ok_or_else(invalid)?;
             sigs.consts.get(*id).ok_or_else(invalid)?;
             ty_at(*ty, items, sigs, 0, validated_types)?;
@@ -301,6 +319,9 @@ fn constant(
             ty_at(*ty, items, sigs, 0, validated_types)?;
             for &arg in *args {
                 ty_at(arg, items, sigs, 0, validated_types)?;
+                if !known_parameters(arg, parameters) {
+                    return Err(invalid());
+                }
             }
             let TyKind::Ref(Mutability::Not, pointee) = ty.kind() else {
                 return Err(invalid());
@@ -377,13 +398,14 @@ fn validate_operand(
     items: &ItemTree,
     sigs: &Signatures,
     owner: flux_ty::ClosureOwner,
+    parameters: usize,
     validated_types: &mut rustc_hash::FxHashSet<(Ty, u32)>,
 ) -> Result<(), Error> {
     match o {
         Operand::Copy(p) | Operand::Move(p) => {
             place(p, body, items, sigs)?;
         }
-        Operand::Const(c) => constant(c, body, items, sigs, owner, validated_types)?,
+        Operand::Const(c) => constant(c, body, items, sigs, owner, parameters, validated_types)?,
     };
     Ok(())
 }
@@ -666,7 +688,16 @@ pub(super) fn body_for_owner(
         place(p, body, items, sigs)?;
         place(q, body, items, sigs)?;
     }
-    let mut operand = |value| validate_operand(value, body, items, sigs, owner, validated_types);
+    let check_ty = |t: Ty, validated_types: &mut rustc_hash::FxHashSet<(Ty, u32)>| {
+        ty_at(t, items, sigs, 0, validated_types)?;
+        if !known_parameters(t, parameters) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    let operand = |value, validated_types: &mut rustc_hash::FxHashSet<(Ty, u32)>| {
+        validate_operand(value, body, items, sigs, owner, parameters, validated_types)
+    };
     for block in body.blocks.values() {
         for statement in &block.statements {
             match &statement.kind {
@@ -674,8 +705,8 @@ pub(super) fn body_for_owner(
                     let dest_ty = place(dest, body, items, sigs)?;
                     match r {
                         Rvalue::WithAddr(pointer, address) => {
-                            operand(pointer)?;
-                            operand(address)?;
+                            operand(pointer, validated_types)?;
+                            operand(address, validated_types)?;
                             if body.operand_ty(pointer, sigs) != dest_ty
                                 || !matches!(dest_ty.kind(), TyKind::RawPtr(..))
                                 || body.operand_ty(address, sigs) != Ty::int(flux_ty::IntTy::Usize)
@@ -684,6 +715,7 @@ pub(super) fn body_for_owner(
                             }
                         }
                         Rvalue::OffsetOf(ty, path) => {
+                            check_ty(*ty, validated_types)?;
                             let mut ty = *ty;
                             if path.is_empty() || dest_ty != Ty::int(flux_ty::IntTy::Usize) {
                                 return Err(invalid());
@@ -696,9 +728,12 @@ pub(super) fn body_for_owner(
                         }
                         Rvalue::Aggregate(kind, ops) => {
                             for o in ops {
-                                operand(o)?;
+                                operand(o, validated_types)?;
                             }
                             match kind {
+                                AggregateKind::Array(elem) => {
+                                    check_ty(*elem, validated_types)?;
+                                }
                                 AggregateKind::Variant(s, v) => {
                                     variant(items, *s, *v)?;
                                     if fields(dest_ty, Some(*v), sigs)?.len() != ops.len() {
@@ -728,18 +763,20 @@ pub(super) fn body_for_owner(
                                 _ => {}
                             }
                         }
-                        Rvalue::Use(o)
-                        | Rvalue::UnaryOp(_, o)
-                        | Rvalue::Cast(o, _)
-                        | Rvalue::Repeat(o, _)
-                        | Rvalue::Unsize(o, _) => operand(o)?,
+                        Rvalue::Use(o) | Rvalue::UnaryOp(_, o) => operand(o, validated_types)?,
+                        Rvalue::Cast(o, target)
+                        | Rvalue::Repeat(o, target)
+                        | Rvalue::Unsize(o, target) => {
+                            operand(o, validated_types)?;
+                            check_ty(*target, validated_types)?;
+                        }
                         Rvalue::BinaryOp(_, a, b) => {
-                            operand(a)?;
-                            operand(b)?;
+                            operand(a, validated_types)?;
+                            operand(b, validated_types)?;
                         }
                         Rvalue::InlineAsm { inputs, .. } => {
                             for o in inputs {
-                                operand(o)?;
+                                operand(o, validated_types)?;
                             }
                         }
                         Rvalue::Discriminant(p) | Rvalue::DiscriminantForDrop(p) => {
@@ -753,9 +790,9 @@ pub(super) fn body_for_owner(
                             place(p, body, items, sigs)?;
                         }
                         Rvalue::Subslice { slice, start, end } => {
-                            operand(slice)?;
-                            operand(start)?;
-                            operand(end)?;
+                            operand(slice, validated_types)?;
+                            operand(start, validated_types)?;
+                            operand(end, validated_types)?;
                         }
                     }
                 }
@@ -772,7 +809,7 @@ pub(super) fn body_for_owner(
                 variants,
                 ..
             } => {
-                operand(discr)?;
+                operand(discr, validated_types)?;
                 if let Some(s) = variants {
                     for (v, _) in targets {
                         variant(items, *s, u32::try_from(*v).map_err(|_| invalid())?)?;
@@ -790,21 +827,28 @@ pub(super) fn body_for_owner(
                 }
             }
             TerminatorKind::Call {
-                func, args, dest, ..
+                func,
+                generic_args,
+                args,
+                dest,
+                ..
             } => {
                 items.functions.get(*func).ok_or_else(invalid)?;
                 sigs.fns.get(*func).ok_or_else(invalid)?;
+                for &arg in *generic_args {
+                    check_ty(arg, validated_types)?;
+                }
                 for o in args {
-                    operand(o)?;
+                    operand(o, validated_types)?;
                 }
                 place(dest, body, items, sigs)?;
             }
             TerminatorKind::CallIndirect {
                 callee, args, dest, ..
             } => {
-                operand(callee)?;
+                operand(callee, validated_types)?;
                 for o in args {
-                    operand(o)?;
+                    operand(o, validated_types)?;
                 }
                 place(dest, body, items, sigs)?;
             }
@@ -812,16 +856,16 @@ pub(super) fn body_for_owner(
                 place(p, body, items, sigs)?;
             }
             TerminatorKind::Assert { cond, msg, .. } => {
-                operand(cond)?;
+                operand(cond, validated_types)?;
                 match msg {
                     AssertMessage::DivisionByZero(a) | AssertMessage::RemainderByZero(a) => {
-                        operand(a)?
+                        operand(a, validated_types)?
                     }
                     AssertMessage::DivisionOverflow(a, b)
                     | AssertMessage::RemainderOverflow(a, b)
                     | AssertMessage::BoundsCheck { len: a, index: b } => {
-                        operand(a)?;
-                        operand(b)?;
+                        operand(a, validated_types)?;
+                        operand(b, validated_types)?;
                     }
                 }
             }
@@ -927,6 +971,9 @@ fn value_at(
         Value::Function(f) => {
             items.functions.get(f.function).ok_or_else(invalid)?;
             sigs.fns.get(f.function).ok_or_else(invalid)?;
+            for &arg in f.args {
+                ty_at(arg, items, sigs, 0, &mut memo.types)?;
+            }
         }
         Value::Static(id) => {
             items.consts.get(*id).ok_or_else(invalid)?;
@@ -1021,9 +1068,30 @@ pub(super) fn value_for(
     sigs: &Signatures,
     depth: u32,
 ) -> Result<(), Error> {
-    value_for_at(v, expected, items, sigs, depth, &mut ValueChecks::default())
+    let discriminants = crate::Discriminants::new();
+    value_for_with_discriminants(v, expected, items, sigs, &discriminants, depth)
 }
 
+pub(super) fn value_for_with_discriminants(
+    v: &Value,
+    expected: Ty,
+    items: &ItemTree,
+    sigs: &Signatures,
+    discriminants: &crate::Discriminants,
+    depth: u32,
+) -> Result<(), Error> {
+    value_for_at_with_discriminants(
+        v,
+        expected,
+        items,
+        sigs,
+        discriminants,
+        depth,
+        &mut ValueChecks::default(),
+    )
+}
+
+#[cfg(test)]
 fn value_for_at(
     v: &Value,
     expected: Ty,
@@ -1032,14 +1100,29 @@ fn value_for_at(
     depth: u32,
     memo: &mut ValueChecks,
 ) -> Result<(), Error> {
-    value_for_storage(v, expected, items, sigs, depth, memo, false)
+    let discriminants = crate::Discriminants::new();
+    value_for_at_with_discriminants(v, expected, items, sigs, &discriminants, depth, memo)
 }
 
+fn value_for_at_with_discriminants(
+    v: &Value,
+    expected: Ty,
+    items: &ItemTree,
+    sigs: &Signatures,
+    discriminants: &crate::Discriminants,
+    depth: u32,
+    memo: &mut ValueChecks,
+) -> Result<(), Error> {
+    value_for_storage(v, expected, items, sigs, discriminants, depth, memo, false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn value_for_storage(
     v: &Value,
     expected: Ty,
     items: &ItemTree,
     sigs: &Signatures,
+    discriminants: &crate::Discriminants,
     depth: u32,
     memo: &mut ValueChecks,
     storage: bool,
@@ -1083,11 +1166,19 @@ fn value_for_storage(
         {
             let types = fields(expected, None, sigs)?;
             let ty = types.get(*field as usize).copied().ok_or_else(invalid)?;
-            value_for_storage(value, ty, items, sigs, depth + 1, memo, storage)?;
+            value_for_storage(
+                value,
+                ty,
+                items,
+                sigs,
+                discriminants,
+                depth + 1,
+                memo,
+                storage,
+            )?;
         }
         (Value::UnionBytes(bytes), TyKind::Adt(adt, _)) if sigs.unions.contains(&adt.strukt) => {
-            let discriminants = crate::Discriminants::new();
-            let layout = crate::layout::Layouts::new(items, sigs, &discriminants).of(expected);
+            let layout = crate::layout::Layouts::new(items, sigs, discriminants).of(expected);
             if !layout.exact || layout.size != bytes.len() as u64 {
                 return Err(invalid());
             }
@@ -1099,8 +1190,7 @@ fn value_for_storage(
                 || expected.sequence_elem().is_some_and(|elem| matches!(elem.kind(),
                     TyKind::Adt(adt, _) if flux_solve::is_lang_struct(items, adt.strukt, "maybe_uninit"))) =>
         {
-            let discriminants = crate::Discriminants::new();
-            let layouts = crate::layout::Layouts::new(items, sigs, &discriminants);
+            let layouts = crate::layout::Layouts::new(items, sigs, discriminants);
             let layout = layouts.of(expected);
             if *ty != expected || !layout.exact || layout.size != bytes.byte_len() {
                 return Err(invalid());
@@ -1118,6 +1208,7 @@ fn value_for_storage(
                     pointer.ty,
                     items,
                     sigs,
+                    discriminants,
                     depth + 1,
                     memo,
                     false,
@@ -1129,12 +1220,30 @@ fn value_for_storage(
                 return Err(invalid());
             }
             for v in values.iter() {
-                value_for_storage(v, element, items, sigs, depth + 1, memo, storage)?;
+                value_for_storage(
+                    v,
+                    element,
+                    items,
+                    sigs,
+                    discriminants,
+                    depth + 1,
+                    memo,
+                    storage,
+                )?;
             }
         }
         (Value::Aggregate(values), TyKind::Slice(element)) => {
             for v in values.iter() {
-                value_for_storage(v, element, items, sigs, depth + 1, memo, storage)?;
+                value_for_storage(
+                    v,
+                    element,
+                    items,
+                    sigs,
+                    discriminants,
+                    depth + 1,
+                    memo,
+                    storage,
+                )?;
             }
         }
         (Value::Aggregate(values), TyKind::Str | TyKind::CStr) => {
@@ -1144,6 +1253,7 @@ fn value_for_storage(
                     Ty::int(flux_ty::IntTy::U8),
                     items,
                     sigs,
+                    discriminants,
                     depth + 1,
                     memo,
                     storage,
@@ -1156,7 +1266,16 @@ fn value_for_storage(
                 return Err(invalid());
             }
             for (v, t) in values.iter().zip(fields) {
-                value_for_storage(v, t, items, sigs, depth + 1, memo, storage)?;
+                value_for_storage(
+                    v,
+                    t,
+                    items,
+                    sigs,
+                    discriminants,
+                    depth + 1,
+                    memo,
+                    storage,
+                )?;
             }
         }
         (
@@ -1172,20 +1291,41 @@ fn value_for_storage(
                 return Err(invalid());
             }
             for (v, t) in values.iter().zip(fields) {
-                value_for_storage(v, t, items, sigs, depth + 1, memo, storage)?;
+                value_for_storage(
+                    v,
+                    t,
+                    items,
+                    sigs,
+                    discriminants,
+                    depth + 1,
+                    memo,
+                    storage,
+                )?;
             }
         }
         (Value::Ref(p) | Value::InteriorRef(p), TyKind::Ref(_, t) | TyKind::RawPtr(_, t)) => {
-            value_for_at(p, t, items, sigs, depth + 1, memo)?
+            value_for_at_with_discriminants(p, t, items, sigs, discriminants, depth + 1, memo)?
         }
         (Value::Function(_), TyKind::FnPtr(_) | TyKind::FnDef(_)) => {}
+        (
+            Value::DynPointer { object, .. },
+            TyKind::Ref(_, pointee) | TyKind::RawPtr(_, pointee),
+        ) => {
+            let pointee = if pointee.has_aliases() {
+                flux_solve::traits::normalize(items, sigs, &[], pointee)
+            } else {
+                pointee
+            };
+            if *object != pointee {
+                return Err(Error::new("constant value does not match its type"));
+            }
+        }
         (
             Value::Static(_)
             | Value::StaticPart { .. }
             | Value::RawAddr(_)
             | Value::PointerView { .. }
-            | Value::PointerOffset { .. }
-            | Value::DynPointer { .. },
+            | Value::PointerOffset { .. },
             TyKind::Ref(..) | TyKind::RawPtr(..),
         ) => {}
         (_, TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_)) => {}

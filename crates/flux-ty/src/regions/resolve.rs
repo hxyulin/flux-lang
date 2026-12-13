@@ -1773,8 +1773,11 @@ fn inherited_self_regions(
     goal: crate::Predicate,
     actual: &[Region],
     name: Symbol,
+    proof: &flux_solve::traits::RigidSolver<'_>,
 ) -> Option<Box<[Region]>> {
-    let (imp, args) = flux_solve::traits::select_impl(items, sigs, goal)?;
+    let (imp, args) = proof
+        .select_impl(goal)
+        .or_else(|| flux_solve::traits::select_impl(items, sigs, goal))?;
     let header = sigs.impls[imp];
     let regions = sigs.regions.impls.get(imp)?;
     if header.subst(&args) != goal.self_ty
@@ -2379,7 +2382,14 @@ fn inherited_self_types(
                 })
                 .map(|_| Box::default())
                 .or_else(|| {
-                    inherited_self_regions(items, sigs, *candidate, self_regions, associated.name)
+                    inherited_self_regions(
+                        items,
+                        sigs,
+                        *candidate,
+                        self_regions,
+                        associated.name,
+                        &proof,
+                    )
                 });
             match table {
                 Some(regions) => tables.push((associated.name, regions)),

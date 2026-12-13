@@ -1,20 +1,61 @@
 //! Imports in source order, indexed for lookup during item collection.
 
-use std::ops::Deref;
+use std::ops::Index;
+use std::sync::Arc;
 
 use flux_intern::Symbol;
 use rustc_hash::FxHashMap;
 
 use super::{ModuleId, Use, UseKind};
 
-/// Append-only imports with read-only access to their source order.
-/// Keeping mutation here prevents the name index from becoming stale.
 #[derive(Debug, Clone, Default)]
-pub struct Uses {
+struct UsesLayer {
     values: Vec<Use>,
     names: FxHashMap<(ModuleId, Symbol), Vec<usize>>,
     globs: FxHashMap<ModuleId, Vec<usize>>,
     glob_order: Vec<usize>,
+}
+
+impl UsesLayer {
+    fn push(&mut self, index: usize, import: Use) {
+        if let UseKind::Named(name) | UseKind::Module(name) = import.kind {
+            self.names
+                .entry((import.module, name))
+                .or_default()
+                .push(index);
+        }
+        if matches!(import.kind, UseKind::Glob) {
+            self.glob_order.push(index);
+            self.globs.entry(import.module).or_default().push(index);
+        }
+        self.values.push(import);
+    }
+
+    fn named_in(
+        &self,
+        module: ModuleId,
+        name: Symbol,
+        followed: &[usize],
+        offset: usize,
+    ) -> Option<(usize, &Use)> {
+        let &index = self
+            .names
+            .get(&(module, name))?
+            .iter()
+            .rev()
+            .find(|index| !followed.contains(index))?;
+        Some((index, &self.values[index - offset]))
+    }
+}
+
+/// Append-only imports with read-only access to their source order.
+/// Keeping mutation here prevents the name index from becoming stale.
+/// An optional shared base avoids cloning the embedded libraries' imports
+/// for every compiled crate.
+#[derive(Debug, Clone, Default)]
+pub struct Uses {
+    base: Option<Arc<UsesLayer>>,
+    local: UsesLayer,
 }
 
 impl Uses {
@@ -22,33 +63,77 @@ impl Uses {
         Self::default()
     }
 
+    /// Freezes the current imports into a shared base so future clones are O(1)
+    /// and subsequent user imports append without cloning the base.
+    pub(crate) fn freeze(&mut self) {
+        if self.base.is_none() && !self.local.values.is_empty() {
+            self.base = Some(Arc::new(std::mem::take(&mut self.local)));
+        }
+    }
+
+    fn base_len(&self) -> usize {
+        self.base.as_ref().map_or(0, |base| base.values.len())
+    }
+
+    pub fn len(&self) -> usize {
+        self.base_len() + self.local.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Use> + ExactSizeIterator {
+        (0..self.len()).map(|index| &self[index])
+    }
+
+    pub(crate) fn iter_from(&self, from: usize) -> impl Iterator<Item = &Use> {
+        let base_len = self.base_len();
+        let base_slice = match &self.base {
+            Some(base) if from < base_len => &base.values[from..],
+            _ => &[],
+        };
+        let local_start = from.saturating_sub(base_len);
+        let local_slice = self.local.values.get(local_start..).unwrap_or(&[]);
+        base_slice.iter().chain(local_slice.iter())
+    }
+
     pub fn push(&mut self, import: Use) {
-        if let UseKind::Named(name) | UseKind::Module(name) = import.kind {
-            self.names
-                .entry((import.module, name))
-                .or_default()
-                .push(self.values.len());
-        }
-        if matches!(import.kind, UseKind::Glob) {
-            self.glob_order.push(self.values.len());
-            self.globs
-                .entry(import.module)
-                .or_default()
-                .push(self.values.len());
-        }
-        self.values.push(import);
+        let index = self.len();
+        self.local.push(index, import);
     }
 
     pub(crate) fn globs(&self, module: ModuleId) -> impl Iterator<Item = (usize, &Use)> {
-        self.globs
+        let base_len = self.base_len();
+        let base = self.base.iter().flat_map(move |base| {
+            base.globs
+                .get(&module)
+                .into_iter()
+                .flatten()
+                .map(move |&index| (index, &base.values[index]))
+        });
+        let local = self
+            .local
+            .globs
             .get(&module)
             .into_iter()
             .flatten()
-            .map(|&index| (index, &self.values[index]))
+            .map(move |&index| (index, &self.local.values[index - base_len]));
+        base.chain(local)
     }
 
     pub(crate) fn all_globs(&self) -> impl Iterator<Item = &Use> {
-        self.glob_order.iter().map(|&index| &self.values[index])
+        let base_len = self.base_len();
+        let base = self
+            .base
+            .iter()
+            .flat_map(|base| base.glob_order.iter().map(|&index| &base.values[index]));
+        let local = self
+            .local
+            .glob_order
+            .iter()
+            .map(move |&index| &self.local.values[index - base_len]);
+        base.chain(local)
     }
 
     /// The most recent matching binding not already followed by this lookup.
@@ -58,13 +143,24 @@ impl Uses {
         name: Symbol,
         followed: &[usize],
     ) -> Option<(usize, &Use)> {
-        let &index = self
-            .names
-            .get(&(module, name))?
-            .iter()
-            .rev()
-            .find(|index| !followed.contains(index))?;
-        Some((index, &self.values[index]))
+        let base_len = self.base_len();
+        if let Some(found) = self.local.named_in(module, name, followed, base_len) {
+            return Some(found);
+        }
+        self.base.as_deref()?.named_in(module, name, followed, 0)
+    }
+}
+
+impl Index<usize> for Uses {
+    type Output = Use;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        let base_len = self.base_len();
+        if index < base_len {
+            &self.base.as_deref().expect("base present").values[index]
+        } else {
+            &self.local.values[index - base_len]
+        }
     }
 }
 
@@ -81,14 +177,6 @@ impl FromIterator<Use> for Uses {
         let mut uses = Self::new();
         uses.extend(imports);
         uses
-    }
-}
-
-impl Deref for Uses {
-    type Target = [Use];
-
-    fn deref(&self) -> &Self::Target {
-        &self.values
     }
 }
 
@@ -188,5 +276,38 @@ mod tests {
                 .module_children
                 .contains(&(binding.module, Symbol::intern("child")))
         );
+    }
+
+    #[test]
+    fn frozen_layered_uses_preserves_order_and_lookups() {
+        let a = ModuleId::from_raw(0);
+        let b = ModuleId::from_raw(1);
+        let x = Symbol::intern("x");
+        let y = Symbol::intern("y");
+
+        let mut base = Uses::default();
+        base.push(import(a, UseKind::Named(x)));
+        base.push(import(a, UseKind::Glob));
+        base.push(import(b, UseKind::Module(y)));
+        base.freeze();
+
+        let mut child = base.clone();
+        child.push(import(a, UseKind::Named(x)));
+        child.push(import(a, UseKind::Glob));
+
+        assert_eq!(base.len(), 3);
+        assert_eq!(child.len(), 5);
+        assert_eq!(child.named(a, x, &[]).unwrap().0, 3);
+        assert_eq!(child.named(a, x, &[3]).unwrap().0, 0);
+        assert!(child.named(a, x, &[0, 3]).is_none());
+        assert_eq!(child.named(b, y, &[]).unwrap().0, 2);
+        assert_eq!(
+            child.globs(a).map(|(i, _)| i).collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+        assert_eq!(child.all_globs().count(), 2);
+        assert_eq!(child.iter_from(2).count(), 3);
+        assert_eq!(child.iter_from(4).count(), 1);
+        assert_eq!(child.iter().count(), 5);
     }
 }

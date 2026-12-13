@@ -461,24 +461,25 @@ fn run_scoped<'scope>(
             .map(|package| package.manifest.as_path()),
         &prepared.plan.lockfile,
     );
-    let path = options.plan.clone().unwrap_or_else(|| {
-        prepared
-            .plan
-            .workspace_root
-            .join("target/flux/native-prepared-plan.json")
-    });
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if build.is_none() || options.plan.is_some() || !crate::daemon::serving() {
+        let path = options.plan.clone().unwrap_or_else(|| {
+            prepared
+                .plan
+                .workspace_root
+                .join("target/flux/native-prepared-plan.json")
+        });
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec_pretty(&prepared).map_err(|e| e.to_string())?;
+        if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+            crate::flib::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+        }
+        eprintln!(
+            "prepared native host tools without Cargo: {}",
+            path.display()
+        );
     }
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&prepared).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    eprintln!(
-        "prepared native host tools without Cargo: {}",
-        path.display()
-    );
     match build {
         Some(options) => {
             if let Some(server) = server {
@@ -618,7 +619,12 @@ fn resolve_host_rustc(rustc: &OsStr) -> Result<OsString> {
 
 /// Serializes preparations of one workspace, which share its host directory.
 fn lock_directory(root: &Path) -> Result<std::fs::File> {
-    let file = std::fs::File::create(root.join(".lock")).map_err(|e| e.to_string())?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(root.join(".lock"))
+        .map_err(|e| e.to_string())?;
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -942,8 +948,10 @@ fn flux_unit(
             started.elapsed()
         );
     }
-    std::fs::write(directory.join("stdout"), &result.stdout).map_err(|e| e.to_string())?;
-    std::fs::write(directory.join("stderr"), &result.stderr).map_err(|e| e.to_string())?;
+    crate::flib::write_atomic(&directory.join("stdout"), &result.stdout)
+        .map_err(|e| e.to_string())?;
+    crate::flib::write_atomic(&directory.join("stderr"), &result.stderr)
+        .map_err(|e| e.to_string())?;
     if !result.status.success() {
         return Err(format!(
             "build script for {} failed: {}\n{}\n{}",
@@ -1223,11 +1231,13 @@ fn fingerprint_path(artifact: &Path) -> PathBuf {
     artifact.with_extension("fingerprint")
 }
 
-/// What a fresh rustc artifact was built from: the command's key, and every
-/// source file and environment variable rustc's dep-info reported reading.
+/// What a fresh rustc artifact was built from: the command's key, the
+/// output artifact's digest, and every source file and environment variable
+/// rustc's dep-info reported reading.
 #[derive(Serialize, serde::Deserialize, PartialEq, Eq)]
 struct Fingerprint {
     key: String,
+    artifact: String,
     files: Vec<(PathBuf, String)>,
     env: Vec<(String, Option<String>)>,
 }
@@ -1243,11 +1253,8 @@ impl RustcUnit {
             let started = std::time::SystemTime::now();
             crate::cargo::output(&mut self.command, "native host compilation")?;
             let fingerprint = self.record(started)?;
-            std::fs::write(
-                &self.fingerprint,
-                serde_json::to_vec(&fingerprint).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+            let bytes = serde_json::to_vec(&fingerprint).map_err(|e| e.to_string())?;
+            crate::flib::write_atomic(&self.fingerprint, &bytes).map_err(|e| e.to_string())?;
         }
         Ok(Output {
             artifact: Some(self.artifact),
@@ -1264,7 +1271,8 @@ impl RustcUnit {
             return false;
         };
         recorded.key == self.key
-            && self.artifact.is_file()
+            && std::fs::read(&self.artifact)
+                .is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == recorded.artifact)
             && recorded.files.iter().all(|(path, hash)| {
                 std::fs::read(path).is_ok_and(|b| hex(&crate::flib::digest(&b)) == *hash)
             })
@@ -1284,9 +1292,11 @@ impl RustcUnit {
 
     fn record(&self, started: std::time::SystemTime) -> Result<Fingerprint> {
         let text = std::fs::read_to_string(&self.dep_info).map_err(|e| e.to_string())?;
+        let artifact_bytes = std::fs::read(&self.artifact).map_err(|e| e.to_string())?;
         let directory = self.command.get_current_dir().unwrap_or(Path::new("."));
         let mut fingerprint = Fingerprint {
             key: self.key.clone(),
+            artifact: blake3::hash(&artifact_bytes).to_hex().to_string(),
             files: Vec::new(),
             env: Vec::new(),
         };
@@ -1302,7 +1312,7 @@ impl RustcUnit {
                 && !path.starts_with('#')
             {
                 // Empty make rules name each input file once.
-                let path = directory.join(path.replace("\\ ", " "));
+                let path = directory.join(unescape_make_path(path));
                 let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
                 let metadata = path.metadata().map_err(|e| e.to_string())?;
                 let hash = if Stamp::of(&metadata).changed_before(started) {
@@ -1318,6 +1328,25 @@ impl RustcUnit {
         }
         Ok(fingerprint)
     }
+}
+
+fn unescape_make_path(raw: &str) -> String {
+    let mut path = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.clone().next()) {
+            ('\\', Some(escaped @ (' ' | '#' | '$' | ':' | '\\'))) => {
+                path.push(escaped);
+                chars.next();
+            }
+            ('$', Some('$')) => {
+                path.push('$');
+                chars.next();
+            }
+            _ => path.push(c),
+        }
+    }
+    path
 }
 
 fn unescape_env(value: &str) -> String {
@@ -2213,4 +2242,53 @@ fn compile_root(
         &native,
         early_libraries,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_dep_info_path_unescaping_handles_make_escapes() {
+        assert_eq!(
+            unescape_make_path(r"a\ b/c\#d/e\$f/g\:h/i\\j"),
+            "a b/c#d/e$f/g:h/i\\j"
+        );
+        assert_eq!(unescape_make_path("dir/$$var/file.rs"), "dir/$var/file.rs");
+        // An escaped backslash followed by a space stays a backslash plus space.
+        assert_eq!(unescape_make_path(r"a\\ b"), "a\\ b");
+    }
+
+    #[test]
+    fn rustc_unit_fresh_detects_corrupted_artifact_content() {
+        let dir =
+            super::super::fetch::Temporary::with_prefix(&std::env::temp_dir(), "rustc-fresh-test")
+                .unwrap();
+        let src = dir.0.join("lib.rs");
+        let artifact = dir.0.join("libdemo.rlib");
+        let dep_info = dir.0.join("dep-info.d");
+        let fingerprint = fingerprint_path(&artifact);
+        std::fs::write(&src, b"pub fn x() {}").unwrap();
+        std::fs::write(&artifact, b"valid-rlib-payload").unwrap();
+        std::fs::write(&dep_info, format!("{}:\n", src.display())).unwrap();
+        let mut command = Command::new("rustc");
+        command.current_dir(&dir.0);
+        let unit = RustcUnit {
+            command,
+            label: "demo".into(),
+            artifact: artifact.clone(),
+            dep_info,
+            fingerprint: fingerprint.clone(),
+            key: "unit-key".into(),
+        };
+        // Record with a timestamp far enough in the future so the source file looks settled.
+        let started = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let recorded = unit.record(started).unwrap();
+        crate::flib::write_atomic(&fingerprint, &serde_json::to_vec(&recorded).unwrap()).unwrap();
+        assert!(unit.fresh(), "unmodified artifact must be fresh");
+
+        // Same-size corruption of the artifact must invalidate freshness.
+        std::fs::write(&artifact, b"CORRUPTED!-payload").unwrap();
+        assert!(!unit.fresh(), "corrupted artifact must not be fresh");
+    }
 }

@@ -404,13 +404,21 @@ impl<'a> Walker<'a> {
         let mut out = Vec::new();
         self.walk(written, ty, &mut out);
         // A type that did not resolve as written (an error, reported)
-        // has its slots inferred.
+        // has its slots inferred; otherwise fail closed on a slot mismatch
+        // instead of silently truncating or erasing regions.
         let want = slots(self.items, ty);
-        debug_assert!(
-            out.len() == want || !self.errors.is_empty() || ty.has_error() || ty.has_infer(),
-            "`{ty}` has {want} region slots, not {}",
-            out.len()
-        );
+        if out.len() != want && self.errors.is_empty() && !ty.has_error() && !ty.has_infer() {
+            debug_assert_eq!(
+                out.len(),
+                want,
+                "`{ty}` has {want} region slots, not {}",
+                out.len()
+            );
+            self.errors.push((
+                TextRange::default(),
+                format!("internal lifetime mismatch for `{ty}`"),
+            ));
+        }
         out.resize(want, Region::Erased);
         out.into()
     }
@@ -785,14 +793,25 @@ impl<'a> Walker<'a> {
             &rows,
         );
         // Names follow the declaring-trait order, not written equality order.
-        for (&name, &ty) in object.assoc_names.iter().zip(object.assoc_tys) {
-            if let Some(written) =
-                arguments.and_then(|args| args.bindings.iter().find(|binding| binding.name == name))
+        for ((&owner, &name), &ty) in object
+            .assoc_traits
+            .iter()
+            .zip(object.assoc_names)
+            .zip(object.assoc_tys)
+        {
+            let unique_name = object.assoc_names.iter().filter(|&&n| n == name).count() == 1;
+            if let Some(written) = (unique_name || owner == object.trait_)
+                .then_some(())
+                .and_then(|()| {
+                    arguments
+                        .and_then(|args| args.bindings.iter().find(|binding| binding.name == name))
+                })
             {
                 self.walk(&written.ty, ty, out);
             } else if let Some((_, row)) = inherited.as_ref().and_then(|rows| {
-                rows.iter()
-                    .find(|(projection, _)| projection.alias.name == name)
+                rows.iter().find(|(projection, _)| {
+                    projection.alias.trait_ == owner && projection.alias.name == name
+                })
             }) {
                 out.extend_from_slice(row);
             } else {

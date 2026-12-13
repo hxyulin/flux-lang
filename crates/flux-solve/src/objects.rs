@@ -357,6 +357,25 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<DynIncompatib
                 return Some(GenericAssocType(family.name));
             }
         }
+        let mut self_use = MethodSelfUse {
+            items,
+            supertraits: supertraits_of(items, current),
+            aliases: Vec::new(),
+        };
+        let params: Vec<_> = data
+            .generics
+            .params
+            .iter()
+            .map(|param| (param.name, SelfUse::Absent))
+            .collect();
+        // A trait `where` clause constraining a type built from `Self` (such
+        // as `&Self: Clone` or `Box<Self>: Send`) cannot be proved for `dyn Tr`,
+        // while bounds on associated types (`Self::Item: Clone`) remain allowed.
+        for p in data.generics.predicates.iter() {
+            if !is_self(&p.ty) && self_use.type_use(module, &params, &p.ty) != SelfUse::Absent {
+                return Some(SelfInBound);
+            }
+        }
         // `trait Tr: PartialEq` is `PartialEq<Self>`, as is
         // `where Self: PartialEq`.
         let where_bounds = data.generics.predicates.iter();
@@ -365,7 +384,12 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<DynIncompatib
         for (bound, on_self) in supertraits.chain(where_bounds) {
             let last = bound.path.segments.len().saturating_sub(1);
             let args = bound.path.args(last);
-            let explicit = args.is_some_and(|a| a.types.iter().any(mentions_self));
+            let explicit = args.is_some_and(|a| {
+                a.types.iter().any(mentions_self)
+                    || a.bindings
+                        .iter()
+                        .any(|b| self_use.type_use(module, &params, &b.ty) != SelfUse::Absent)
+            });
             // A default's `Self` is the type that has the bound.
             let defaulted = match items.resolve_trait(module, bound) {
                 (Some(sup), _) if on_self => {
@@ -393,27 +417,16 @@ pub fn dyn_incompatibility(items: &ItemTree, t: TraitId) -> Option<DynIncompatib
         {
             return Some(AssocConst(items.consts[c].name.unwrap_or(kw::Underscore)));
         }
-        let mut self_use = MethodSelfUse {
-            items,
-            supertraits: supertraits_of(items, current),
-            aliases: Vec::new(),
-        };
-        let params: Vec<_> = data
-            .generics
-            .params
-            .iter()
-            .map(|param| (param.name, SelfUse::Absent))
-            .collect();
         for family in &data.types {
             let sized_only = family.generics.predicates.iter().any(|predicate| {
                 is_self(&predicate.ty) && is_sized(items, module, &predicate.bound)
             });
-            let uses_self = |bound: &Bound| {
-                let last = bound.path.segments.len().saturating_sub(1);
-                let args = bound.path.args(last).map_or(&[][..], |args| &args.types);
-                (args.iter()).any(|ty| self_use.type_use(module, &params, ty) != SelfUse::Absent)
-            };
-            if !sized_only && family.bounds.iter().any(uses_self) {
+            if !sized_only
+                && family
+                    .bounds
+                    .iter()
+                    .any(|bound| self_use.path_uses_args(module, &params, &bound.path))
+            {
                 return Some(SelfInAssocBounds(family.name));
             }
         }
@@ -479,4 +492,111 @@ pub fn is_dispatchable(items: &ItemTree, f: flux_hir::FunctionId) -> bool {
             .predicates
             .iter()
             .any(|p| is_self(&p.ty) && is_sized(items, function.loc.module, &p.bound))
+}
+
+/// Whether method `f` of a trait is dispatchable for concrete/object type
+/// `self_ty`: it is structurally dispatchable and `self_ty` satisfies any
+/// `where Self: AutoTrait` bounds on `f`.
+pub fn is_dispatchable_for(
+    items: &ItemTree,
+    sigs: &crate::Signatures,
+    f: flux_hir::FunctionId,
+    self_ty: crate::Ty,
+) -> bool {
+    if !is_dispatchable(items, f) {
+        return false;
+    }
+    let function = &items.functions[f];
+    function.generics.predicates.iter().all(|p| {
+        if !is_self(&p.ty) {
+            return true;
+        }
+        let (Some(trait_), _) = items.resolve_trait(function.loc.module, &p.bound) else {
+            return true;
+        };
+        if !crate::traits::is_auto_trait(items, trait_) {
+            return true;
+        }
+        let goal = crate::Predicate {
+            self_ty,
+            trait_ref: flux_ty_ir::TraitRef {
+                trait_,
+                name: items.traits[trait_].name,
+                args: &[],
+            },
+        };
+        crate::traits::holds(items, sigs, &[], goal)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flux_hir::SourceDb;
+
+    #[test]
+    fn dyn_incompatibility_checks_where_self_assoc_bindings_and_auto_dispatch() {
+        let mut db = SourceDb::new();
+        let root = db.add(
+            "dyn_compat.rs",
+            r#"
+            trait MyClone {}
+            trait Sup { type Item; }
+            trait RefSelfWhere where &Self: MyClone { fn m(&self); }
+            trait SelfInSuperBinding: Sup<Item = Self> { fn m(&self); }
+            trait SelfInAssocBinding { type A: Sup<Item = Self>; }
+            trait AssocProjectionWhere: Sup where Self::Item: MyClone { fn m(&self); }
+            trait SelfAssocInAssocBinding { type Item; type B: Sup<Item = Self::Item>; }
+            trait AutoBoundMethod { fn only_send(&self) where Self: Send {} }
+            "#,
+        );
+        let items = ItemTree::new(&mut db, root, Symbol::intern("dyn_compat"), true);
+        let find_trait = |name: &str| {
+            items
+                .traits
+                .iter()
+                .find(|(_, t)| t.name.as_str() == name)
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            dyn_incompatibility(&items, find_trait("RefSelfWhere")),
+            Some(DynIncompatibility::SelfInBound)
+        );
+        assert_eq!(
+            dyn_incompatibility(&items, find_trait("SelfInSuperBinding")),
+            Some(DynIncompatibility::SelfInSupertrait)
+        );
+        assert_eq!(
+            dyn_incompatibility(&items, find_trait("SelfInAssocBinding")),
+            Some(DynIncompatibility::SelfInAssocBounds(Symbol::intern("A")))
+        );
+        assert_eq!(
+            dyn_incompatibility(&items, find_trait("AssocProjectionWhere")),
+            None
+        );
+        assert_eq!(
+            dyn_incompatibility(&items, find_trait("SelfAssocInAssocBinding")),
+            None
+        );
+        assert_eq!(
+            dyn_incompatibility(&items, find_trait("AutoBoundMethod")),
+            None
+        );
+
+        let only_send = items.traits[find_trait("AutoBoundMethod")].functions[0];
+        let sigs = crate::Signatures::default();
+        assert!(is_dispatchable_for(
+            &items,
+            &sigs,
+            only_send,
+            crate::Ty::BOOL
+        ));
+        assert!(!is_dispatchable_for(
+            &items,
+            &sigs,
+            only_send,
+            crate::Ty::raw_ptr(crate::Mutability::Not, crate::Ty::BOOL)
+        ));
+    }
 }

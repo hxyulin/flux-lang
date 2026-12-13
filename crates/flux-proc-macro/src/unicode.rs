@@ -9,9 +9,15 @@ fn in_ranges(ch: char, ranges: &[(u32, u32)]) -> bool {
 }
 
 pub(super) fn is_start(ch: char) -> bool {
-    ch == '_' || in_ranges(ch, XID_START)
+    if ch.is_ascii() {
+        return ch.is_ascii_alphabetic() || ch == '_';
+    }
+    in_ranges(ch, XID_START)
 }
 pub(super) fn is_continue(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric() || ch == '_';
+    }
     in_ranges(ch, XID_CONTINUE)
 }
 

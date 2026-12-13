@@ -2083,6 +2083,9 @@ pub(crate) fn expand_alias(
     defaults: Option<&crate::traits::TraitDefaults>,
     errors: &mut Vec<(TextRange, String)>,
 ) -> Ty {
+    if let Some(ty) = alias_cache::expanded(items, alias, lens, defaults) {
+        return ty;
+    }
     let cycle = EXPANDING.with(|stack| {
         let mut stack = stack.borrow_mut();
         if stack.contains(&alias) {
@@ -2096,6 +2099,7 @@ pub(crate) fn expand_alias(
     }
     // Whether this expansion uses a constant's value.
     let used = lens.map(|lens| lens.used.replace(false));
+    let errors_start = errors.len();
     let def = &items.type_aliases[alias];
     let generics: Vec<Symbol> = def.generics.params.iter().map(|p| p.name).collect();
     let scope = TypeScope {
@@ -2115,7 +2119,8 @@ pub(crate) fn expand_alias(
     };
     let ty = resolve_type(items, def.loc.module, &def.ty, scope, def.ty_range, errors);
     EXPANDING.with(|stack| stack.borrow_mut().pop());
-    if !lens.is_some_and(|lens| lens.used.get()) && !ty.has_error() {
+    if errors.len() == errors_start && !lens.is_some_and(|lens| lens.used.get()) && !ty.has_error()
+    {
         alias_cache::insert_expanded(items, alias, lens, defaults, ty);
     }
     if let (Some(lens), Some(true)) = (lens, used) {

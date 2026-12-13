@@ -133,7 +133,7 @@ pub(crate) fn optimize(
     module: &mut Module,
     tier: OptimizationTier,
     target: Target,
-    native_darwin: bool,
+    full_abort: bool,
 ) -> Result<(), Error> {
     let context = context(target);
     let full = tier == OptimizationTier::Full;
@@ -144,7 +144,7 @@ pub(crate) fn optimize(
     let directory = std::env::var_os("FLUX_KEEL_PROFILE");
     let directory = directory.as_deref().map(Path::new);
     optimize_pipeline(module, &passes(tier), context, directory)?;
-    if native_darwin && local_indirect::run(module) {
+    if full_abort && local_indirect::run(module) {
         optimize_pipeline(
             module,
             &[
@@ -166,7 +166,7 @@ pub(crate) fn optimize(
             directory,
         )?;
     }
-    if native_darwin && widened_products::run(module) {
+    if full_abort && widened_products::run(module) {
         optimize_pipeline(
             module,
             &["dce", "instcombine", "gvn", "dce"],

@@ -5,6 +5,7 @@ pub(super) struct FrameAllocation {
     pub ty: Ty,
     pub value: Value,
     pub align: Option<u64>,
+    pub version: u64,
 }
 
 // Retain the original allocation so pointer identity cannot be reused while
@@ -44,9 +45,203 @@ impl Evaluator<'_> {
         .then_some(*origin)
     }
 
-    pub(super) fn interior_cell(&self, ty: Ty) -> bool {
+    pub(super) fn bump_frame_epoch(&mut self) -> u64 {
+        self.frame_epoch += 1;
+        self.frame_epoch
+    }
+
+    pub(super) fn direct_interior_cell(&self, ty: Ty) -> bool {
         matches!(ty.kind(), TyKind::Adt(adt, _) if ["cell", "unsafe_cell"]
             .iter().any(|name| flux_solve::is_lang_struct(self.items, adt.strukt, name)))
+    }
+
+    pub(super) fn interior_cell(&self, ty: Ty) -> bool {
+        flux_solve::traits::has_interior_mutability(self.items, self.sigs, ty)
+    }
+
+    /// Whether `[offset, offset + size)` of `ty` lies entirely within interior-mutable cells.
+    pub(super) fn within_interior_mutability(
+        &mut self,
+        ty: Ty,
+        value: Option<&Value>,
+        offset: u64,
+        size: u64,
+        range: TextRange,
+    ) -> Result<bool, EvalError> {
+        let ty = flux_solve::traits::normalize(self.items, self.sigs, &[], ty);
+        let layout = self.view_layout(ty, range)?;
+        let Some(end) = offset.checked_add(size) else {
+            return Ok(false);
+        };
+        if end > layout.size {
+            return Ok(false);
+        }
+        if matches!(ty.kind(), TyKind::Adt(adt, _) if ["unsafe_cell", "cell", "ref_cell"]
+            .iter()
+            .any(|name| flux_solve::is_lang_struct(self.items, adt.strukt, name)))
+        {
+            return Ok(true);
+        }
+        if !flux_solve::traits::has_interior_mutability(self.items, self.sigs, ty) {
+            return Ok(false);
+        }
+        match (ty.kind(), &layout.shape) {
+            (TyKind::Array(elem, _), crate::layout::Shape::Array { stride, count }) => {
+                if *stride == 0 || *count == 0 {
+                    return self.within_interior_mutability(elem, None, 0, size, range);
+                }
+                if size == 0 {
+                    let elem_offset = offset % *stride;
+                    return self.within_interior_mutability(elem, None, elem_offset, 0, range);
+                }
+                let mut cursor = offset;
+                while cursor < end {
+                    let idx = cursor / *stride;
+                    if idx >= *count {
+                        return Ok(false);
+                    }
+                    let elem_start = idx * *stride;
+                    let sub_start = cursor - elem_start;
+                    let sub_end = end.min(elem_start + *stride) - elem_start;
+                    let elem_val = match value {
+                        Some(Value::Aggregate(elems)) => elems.get(idx as usize),
+                        _ => None,
+                    };
+                    if !self.within_interior_mutability(
+                        elem,
+                        elem_val,
+                        sub_start,
+                        sub_end - sub_start,
+                        range,
+                    )? {
+                        return Ok(false);
+                    }
+                    cursor = elem_start + sub_end;
+                }
+                Ok(true)
+            }
+            (TyKind::Adt(adt, _), crate::layout::Shape::Enum { .. }) => {
+                let decoded;
+                let (variant, field_vals) = match value {
+                    Some(Value::Variant { index, fields, .. }) => {
+                        (Some(*index), Some(fields.as_ref()))
+                    }
+                    Some(Value::Memory { bytes, .. }) => {
+                        decoded = self.decode_bytes(bytes, 0, ty, range, 0).ok();
+                        match &decoded {
+                            Some(Value::Variant { index, fields, .. }) => {
+                                (Some(*index), Some(fields.as_ref()))
+                            }
+                            _ => (None, None),
+                        }
+                    }
+                    _ => {
+                        let count = self.items.structs[adt.strukt]
+                            .variants
+                            .as_ref()
+                            .map_or(0, |v| v.len());
+                        ((count == 1).then_some(0), None)
+                    }
+                };
+                let Some(variant) = variant else {
+                    return Ok(false);
+                };
+                let Some(fields) = flux_solve::variant_fields(self.sigs, ty, variant) else {
+                    return Ok(false);
+                };
+                self.fields_within_interior_mutability(
+                    &layout, variant, fields, field_vals, offset, size, range,
+                )
+            }
+            (TyKind::Adt(adt, _), _) if self.sigs.unions.contains(&adt.strukt) => {
+                let Some(fields) = flux_solve::fields(self.sigs, ty) else {
+                    return Ok(false);
+                };
+                for &field_ty in fields {
+                    let field_layout = self.view_layout(field_ty, range)?;
+                    if end <= field_layout.size
+                        && self.within_interior_mutability(field_ty, None, offset, size, range)?
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            (TyKind::Tuple(_) | TyKind::Adt(..) | TyKind::Closure(..), _) => {
+                let Some(fields) = flux_solve::fields(self.sigs, ty) else {
+                    return Ok(false);
+                };
+                let field_vals = match value {
+                    Some(Value::Aggregate(fields)) => Some(fields.as_ref()),
+                    _ => None,
+                };
+                self.fields_within_interior_mutability(
+                    &layout, 0, fields, field_vals, offset, size, range,
+                )
+            }
+            _ => Ok(false),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fields_within_interior_mutability(
+        &mut self,
+        layout: &crate::layout::Layout,
+        variant: u32,
+        fields: &[Ty],
+        field_vals: Option<&[Value]>,
+        offset: u64,
+        size: u64,
+        range: TextRange,
+    ) -> Result<bool, EvalError> {
+        let end = offset + size;
+        let mut ranges: Vec<(u64, u64, Ty, Option<&Value>)> = Vec::with_capacity(fields.len());
+        for (i, &field_ty) in fields.iter().enumerate() {
+            let start = layout.field_offset(variant, i as u32);
+            let field_layout = self.view_layout(field_ty, range)?;
+            let field_end = start.saturating_add(field_layout.size);
+            let field_val = field_vals.and_then(|vals| vals.get(i));
+            ranges.push((start, field_end, field_ty, field_val));
+        }
+        if size == 0 {
+            for (start, field_end, field_ty, field_val) in ranges {
+                if start <= offset
+                    && offset <= field_end
+                    && self.within_interior_mutability(
+                        field_ty,
+                        field_val,
+                        offset - start,
+                        0,
+                        range,
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        ranges.sort_by_key(|&(start, _, _, _)| start);
+        let mut cursor = offset;
+        while cursor < end {
+            let Some(&(start, field_end, field_ty, field_val)) = ranges
+                .iter()
+                .find(|&&(start, field_end, _, _)| start <= cursor && cursor < field_end)
+            else {
+                return Ok(false);
+            };
+            let sub_end = end.min(field_end);
+            if !self.within_interior_mutability(
+                field_ty,
+                field_val,
+                cursor - start,
+                sub_end - cursor,
+                range,
+            )? {
+                return Ok(false);
+            }
+            cursor = sub_end;
+        }
+        Ok(true)
     }
 
     pub(super) fn frame_allocation(
@@ -77,20 +272,37 @@ impl Evaluator<'_> {
         Ok(self.view_layout(ty, range)?.align)
     }
 
-    pub(super) fn sync_frame(&self, locals: &mut [Option<Value>]) {
-        if let Some(frame) = self.frame_slots.last() {
-            for &(index, token) in frame {
-                if let Some(allocation) = self.frame_memory.get(&token) {
+    pub(super) fn sync_frame(&mut self, locals: &mut [Option<Value>]) {
+        let Some(synced_epoch) = self.frame_synced_epoch.last_mut() else {
+            return;
+        };
+        if *synced_epoch == self.frame_epoch {
+            return;
+        }
+        if let Some(frame) = self.frame_slots.last_mut() {
+            for &mut (index, token, ref mut synced) in frame.iter_mut() {
+                if let Some(allocation) = self.frame_memory.get(&token)
+                    && (*synced != allocation.version || locals[index].is_none())
+                {
                     locals[index] = Some(allocation.value.clone());
+                    *synced = allocation.version;
                 }
             }
         }
+        *synced_epoch = self.frame_epoch;
     }
     /// Drop temporary snapshots before a callee mutates the canonical storage.
-    pub(super) fn release_frame(&self, locals: &mut [Option<Value>]) {
-        if let Some(frame) = self.frame_slots.last() {
-            for &(index, _) in frame {
+    pub(super) fn release_frame(&mut self, locals: &mut [Option<Value>]) {
+        if let Some(frame) = self.frame_slots.last_mut() {
+            if frame.is_empty() {
+                return;
+            }
+            for &mut (index, _, ref mut synced) in frame.iter_mut() {
                 locals[index] = None;
+                *synced = 0;
+            }
+            if let Some(synced_epoch) = self.frame_synced_epoch.last_mut() {
+                *synced_epoch = 0;
             }
         }
     }
@@ -175,6 +387,7 @@ impl Evaluator<'_> {
                 .expect("live local allocation");
             let result =
                 self.overwrite_bytes(&mut allocation.value, ty, offset, &value, target, range);
+            allocation.version = self.bump_frame_epoch();
             self.frame_memory.insert(origin.token, allocation);
             return result;
         }
@@ -192,6 +405,8 @@ impl Evaluator<'_> {
         range: TextRange,
     ) -> Result<Value, EvalError> {
         let target_ty = body.place_ty(place, self.sigs).subst(generics);
+        let direct_cell =
+            !raw && mutable == flux_ty::Mutability::Not && self.direct_interior_cell(target_ty);
         let shared_cell =
             !raw && mutable == flux_ty::Mutability::Not && self.interior_cell(target_ty);
         if mutable == flux_ty::Mutability::Mut {
@@ -243,7 +458,7 @@ impl Evaluator<'_> {
                 .clone();
             let ty = body.locals[place.local].ty.subst(generics);
             if !self.is_runtime()
-                && !shared_cell
+                && !direct_cell
                 && mutable != flux_ty::Mutability::Mut
                 && self.inline_interior(&value, ty)
             {
@@ -257,23 +472,26 @@ impl Evaluator<'_> {
                 crate::LocalKind::Param | crate::LocalKind::User { mutable: true, .. }
             ) || mutable == flux_ty::Mutability::Mut
                 || shared_cell;
-            let mut origin = self.local_origin(place.local, writable);
-            // An earlier shared address can name the same allocation as a later drop borrow.
-            origin.mutable |= self.is_runtime() && writable;
+            let origin = self.local_origin(place.local, writable);
             if !self.frame_memory.contains_key(&origin.token) {
                 let value = self.byte_storage(value, ty, range)?;
+                let version = self.bump_frame_epoch();
                 self.frame_memory.insert(
                     origin.token,
                     FrameAllocation {
                         ty,
                         value,
                         align: None,
+                        version,
                     },
                 );
                 self.frame_slots
                     .last_mut()
                     .unwrap()
-                    .push((place.local.index(), origin.token));
+                    .push((place.local.index(), origin.token, 0));
+                if let Some(synced_epoch) = self.frame_synced_epoch.last_mut() {
+                    *synced_epoch = 0;
+                }
             }
             (
                 Value::FramePointer {
@@ -313,15 +531,18 @@ impl Evaluator<'_> {
                     if flux_solve::is_lang_struct(self.items, adt.strukt, "ref_cell")
                         && self.items.structs[adt.strukt].fields[*index as usize].name.as_str() == "value");
             if self.is_runtime()
-                && (shared_cell || ref_cell_payload)
+                && (direct_cell || ref_cell_payload)
                 && !self.sigs.is_unsized(target_ty)
                 && let Some(interior) = self.runtime_cell_cast(&pointer, target, target, range)?
             {
                 pointer = interior;
             } else {
-                let bounds = if shared_cell && let Value::PointerOffset { offset, .. } = pointer {
+                let bounds = if direct_cell && let Value::PointerOffset { offset, .. } = pointer {
                     let layout = self.view_layout(target_ty, range)?;
                     layout.exact.then_some((offset, offset + layout.size))
+                } else if direct_cell && matches!(pointer, Value::FramePointer { .. }) {
+                    let layout = self.view_layout(target_ty, range)?;
+                    layout.exact.then_some((0, layout.size))
                 } else {
                     None
                 };
@@ -421,11 +642,13 @@ impl Evaluator<'_> {
     fn restrict_frame_writes(value: &mut Value, bounds: Option<(u64, u64)>) {
         match value {
             Value::FramePointer {
+                origin,
                 writable,
                 write_bounds,
                 ..
             } => {
                 if let Some((start, end)) = bounds {
+                    *writable = origin.mutable;
                     *write_bounds = Some(
                         write_bounds.map_or((start, end), |(lo, hi)| (lo.max(start), hi.min(end))),
                     );
@@ -484,11 +707,6 @@ impl Evaluator<'_> {
         {
             let id = self.runtime_linked_static(id);
             let ty = self.sigs.consts[id];
-            if !self.items.consts[id].is_static_mut()
-                && !flux_solve::traits::has_interior_mutability(self.items, self.sigs, ty)
-            {
-                return Err(error(range, "writing to read-only memory".into()));
-            }
             let mut storage = self.static_value(id, range)?;
             let layout = self.view_layout(ty, range)?;
             if offset
@@ -496,6 +714,17 @@ impl Evaluator<'_> {
                 .is_none_or(|end| end > layout.size)
             {
                 return Err(error(range, "out-of-bounds write".into()));
+            }
+            if !self.items.consts[id].is_static_mut()
+                && !self.within_interior_mutability(
+                    ty,
+                    Some(&storage),
+                    offset,
+                    target_layout.size,
+                    range,
+                )?
+            {
+                return Err(error(range, "writing to read-only memory".into()));
             }
             if layout.align < align || align_at % align != 0 {
                 return Err(error(range, "misaligned write".into()));
@@ -528,6 +757,7 @@ impl Evaluator<'_> {
         }
         let mut allocation = self.frame_memory.remove(&origin.token).unwrap();
         let result = self.overwrite_bytes(&mut allocation.value, ty, offset, &value, target, range);
+        allocation.version = self.bump_frame_epoch();
         self.frame_memory.insert(origin.token, allocation);
         result
     }

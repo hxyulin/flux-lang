@@ -163,13 +163,13 @@ fn deep_nesting_is_an_error() {
             .count()
     };
     let chain = format!("fn f() {{ if a {{}} {} }}", "else if a {} ".repeat(10_000));
-    // The stack of the program, not of a test.
+    // A default 2 MiB thread stack must never overflow on deeply nested input.
     let run = move || {
         assert!(flux_syntax::parse_source_file(&chain).errors().is_empty());
         texts.iter().map(|text| deep(text)).collect::<Vec<_>>()
     };
     let found = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(2 * 1024 * 1024)
         .spawn(run)
         .unwrap()
         .join()

@@ -7,11 +7,12 @@ use flux_ty::{Instance, IntTy, Mutability, Ty, TyKind};
 use keel_frontend::FunctionBuilder;
 use keel_ir::dominators::{ControlFlowGraph, DominatorTree};
 use keel_ir::{
-    BinaryOp, Block, CallConv, FuncRef, Function, InsertPoint, Inst, InstData, IntCC, Intrinsic,
-    MemoryFlags, Module, Purpose, Signature, StackSlot, Type, Value, ValueDef,
+    ArgExt, BinaryOp, Block, CallConv, FuncRef, Function, InsertPoint, Inst, InstData, IntCC,
+    Intrinsic, MemoryFlags, Module, Purpose, Signature, StackSlot, Type, Value, ValueDef,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::abi::is_apple;
 use super::{Ctx, instance_symbol, keel_type, popped_payload::field, sync_function_attrs};
 
 const MIN_ELEMENT_BYTES: u64 = 128;
@@ -39,9 +40,8 @@ impl VecLayout {
         let elt = ctx.layouts.of(*element);
         // A pointer in the call signature can also be the address of an
         // aggregate argument. Only scalar elements can be stored as sent.
-        let scalar = cfg!(target_os = "macos")
-            && (1..=8).contains(&elt.size)
-            && keel_type(*element).is_some();
+        let scalar =
+            is_apple(ctx.target) && (1..=8).contains(&elt.size) && keel_type(*element).is_some();
         const USIZE: Ty = Ty::int(IntTy::Usize);
         if sig.ret != Ty::UNIT
             || !elt.exact
@@ -276,6 +276,9 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
                     let callee = function.callee(push.callee);
                     let mut signature = callee.sig.clone();
                     signature.cc = CallConv::Fast;
+                    for param in signature.params.iter_mut().chain(&mut signature.returns) {
+                        param.ext = ArgExt::None;
+                    }
                     let name = scalar_helpers
                         .entry(callee.name.clone())
                         .or_insert_with(|| {
@@ -655,12 +658,14 @@ fn copy_prefix(
             }
             let last_store = block != site.push.block || function.inst_index(inst) < first_load;
             match *data {
-                InstData::Load { addr, .. } if addr == value => {
+                InstData::Load { addr, flags, .. } if addr == value && !flags.volatile => {
                     only_reads_into_push &= loads.contains_key(&function.inst_results(inst)[0]);
                 }
                 InstData::Store {
-                    addr, value: input, ..
-                } if addr == value && last_store => {
+                    addr,
+                    value: input,
+                    flags,
+                } if addr == value && last_store && !flags.volatile => {
                     snapshots.push((block, inst, addr, input));
                 }
                 InstData::Binary {
@@ -1221,5 +1226,112 @@ entry(v0: ptr, v1: i64, v2: i64):
         assert!(slow.layout_insts().any(|(_, inst)| {
             matches!(slow.inst_data(inst), InstData::Call { func, .. } if slow.callee(*func).name == "push")
         }));
+    }
+
+    #[test]
+    fn scalar_push_clears_arg_ext_when_switching_to_fast_cc() {
+        let mut module = keel_ir::parse(
+            r#"
+decl @push_u8(ptr, i8 uext) cc(c) nounwind
+func @caller(ptr, i8) nounwind {
+entry(v0: ptr, v1: i8):
+    call @push_u8(v0, v1)
+    return
+}
+"#,
+        )
+        .expect("valid scalar push module");
+        let layout = VecLayout {
+            bytes: 1,
+            align: 1,
+            len: 16,
+            cap: 8,
+            ptr: 0,
+        };
+        forward_module(
+            &mut module,
+            &FxHashMap::from_iter([("push_u8".to_owned(), layout)]),
+        );
+        keel_ir::verify_module(&module).expect("fast cc helper must clear ArgExt");
+        let helpers: Vec<_> = module
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with(HELPER_PREFIX))
+            .collect();
+        assert!(!helpers.is_empty());
+        for helper in helpers {
+            assert_eq!(helper.sig.cc, CallConv::Fast);
+            for param in helper.sig.params.iter().chain(&helper.sig.returns) {
+                assert_eq!(param.ext, ArgExt::None);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_prefix_preserves_volatile_stores_to_source_slot() {
+        // Fill ss0 with volatile stores, then copy 64 bytes from ss0 into ss1
+        // and pass ss1 to @push. The volatile stores to ss0 must not be deleted.
+        let mut ir = String::from(
+            "decl @push(ptr, ptr) cc(c) nounwind\n\
+             func @caller(ptr, i64) nounwind {\n\
+                 ss0 = stack_slot 144, align 8\n\
+                 ss1 = stack_slot 144, align 8\n\
+             entry(v0: ptr, v1: i64):\n\
+                 v2 = stack_addr ss0\n\
+                 v3 = stack_addr ss1\n",
+        );
+        let mut next = 4;
+        for i in 0..8u64 {
+            let off = i * 8;
+            ir.push_str(&format!(
+                "    v{next} = iconst.i64 {off}\n\
+                     v{} = ptradd v2, v{next}\n\
+                     store volatile align 8 v1, v{}\n",
+                next + 1,
+                next + 1
+            ));
+            next += 2;
+        }
+        for i in 0..8u64 {
+            let off = i * 8;
+            ir.push_str(&format!(
+                "    v{next} = iconst.i64 {off}\n\
+                     v{} = ptradd v2, v{next}\n\
+                     v{} = load.i64 align 8 v{}\n\
+                     v{} = ptradd v3, v{next}\n\
+                     store align 8 v{}, v{}\n",
+                next + 1,
+                next + 2,
+                next + 1,
+                next + 3,
+                next + 2,
+                next + 3,
+            ));
+            next += 4;
+        }
+        ir.push_str("    call @push(v0, v3)\n    return\n}\n");
+        let mut module = keel_ir::parse(&ir).expect("valid volatile prefix module");
+        let layout = VecLayout {
+            bytes: 144,
+            align: 8,
+            len: 16,
+            cap: 8,
+            ptr: 0,
+        };
+        forward_module(
+            &mut module,
+            &FxHashMap::from_iter([("push".to_owned(), layout)]),
+        );
+        keel_ir::verify_module(&module).expect("valid module after push forwarding");
+        let volatile_stores = module.functions[0]
+            .layout_insts()
+            .filter(|&(_, inst)| {
+                matches!(
+                    module.functions[0].inst_data(inst),
+                    InstData::Store { flags, .. } if flags.volatile
+                )
+            })
+            .count();
+        assert_eq!(volatile_stores, 8, "volatile stores must never be deleted");
     }
 }

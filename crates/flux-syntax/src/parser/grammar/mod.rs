@@ -100,8 +100,13 @@ pub(super) fn fragment(p: &mut Parser<'_>, kind: Fragment) {
             }
         }
         Fragment::Literal => {
-            p.eat(T![-]);
-            if p.at_ts(expressions::LITERAL_FIRST) {
+            if p.eat(T![-]) {
+                if matches!(p.current(), INT_NUMBER | FLOAT_NUMBER) {
+                    expressions::literal(p);
+                } else {
+                    p.error("expected a number after `-`");
+                }
+            } else if p.at_ts(expressions::LITERAL_FIRST) {
                 expressions::literal(p);
             } else {
                 p.error("expected a literal");

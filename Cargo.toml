@@ -12,6 +12,9 @@ members = [
     "crates/flux-ty",
     "crates/flux-mir",
     "crates/flux-codegen",
+    "crates/flux-metadata",
+    "crates/flux-proc-macro-host",
+    "crates/flux-driver",
     "crates/flux-cli",
     "crates/flux-difftest",
 ]
@@ -33,6 +36,9 @@ flux-solve = { path = "crates/flux-solve" }
 flux-ty = { path = "crates/flux-ty" }
 flux-mir = { path = "crates/flux-mir" }
 flux-codegen = { path = "crates/flux-codegen" }
+flux-metadata = { path = "crates/flux-metadata" }
+flux-proc-macro-host = { path = "crates/flux-proc-macro-host" }
+flux-driver = { path = "crates/flux-driver" }
 
 # keel, pinned to a commit on its main branch. To build against a local
 # checkout, add a `[patch."https://github.com/hxyulin/keel"]` section to

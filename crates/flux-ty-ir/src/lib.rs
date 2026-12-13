@@ -18,12 +18,13 @@ pub mod ty;
 pub mod type_identity;
 
 use std::ops::Index;
+use std::sync::LazyLock;
 
 use flux_arena::LayeredArenaMap;
 use flux_hir::{
     Const, ConstId, Function, FunctionId, Generics, Impl, ItemTree, Struct, StructId, Trait,
 };
-use flux_intern::Symbol;
+use flux_intern::{Symbol, sym};
 use flux_syntax::TextRange;
 
 pub use metadata::Metadata;
@@ -31,7 +32,7 @@ pub use traits::{Predicate, Projection, TraitRef, TraitSig};
 pub use ty::{
     AdtId, AliasTy, ClosureArgs, ClosureId, ClosureKind, ClosureOwner, DynTy, FloatTy, FnDefTy,
     FnProjection, FnPtrRegions, FnRegion, FnSigTy, GenericArgs, InferVar, IntTy, Mutability,
-    OpaqueTy, ParamTy, Ty, TyKind, subst_list, symbol_list,
+    OpaqueTy, ParamTy, Ty, TyKind, subst_list, symbol_list, trait_id_list,
 };
 
 /// A Send/Sync obligation that can depend on inferred coroutine storage.
@@ -66,12 +67,19 @@ pub fn fn_trait_kind(items: &ItemTree, t: flux_hir::TraitId) -> Option<ClosureKi
 
 /// The `Fn`-family trait of `kind`, if `core` has it.
 pub fn fn_trait(items: &ItemTree, kind: ClosureKind) -> Option<flux_hir::TraitId> {
+    static FN_SYMS: LazyLock<[Symbol; 3]> = LazyLock::new(|| {
+        [
+            Symbol::intern("fn"),
+            Symbol::intern("fn_mut"),
+            Symbol::intern("fn_once"),
+        ]
+    });
     let lang = match kind {
-        ClosureKind::Fn => "fn",
-        ClosureKind::FnMut => "fn_mut",
-        ClosureKind::FnOnce => "fn_once",
+        ClosureKind::Fn => FN_SYMS[0],
+        ClosureKind::FnMut => FN_SYMS[1],
+        ClosureKind::FnOnce => FN_SYMS[2],
     };
-    items.lang_traits.get(&Symbol::intern(lang)).copied()
+    items.lang_traits.get(&lang).copied()
 }
 
 /// The kind of an async call trait, if this is one of core's three traits.
@@ -86,12 +94,19 @@ pub fn async_fn_trait_kind(items: &ItemTree, t: flux_hir::TraitId) -> Option<Clo
 
 /// The async call trait that uses this receiver kind.
 pub fn async_fn_trait(items: &ItemTree, kind: ClosureKind) -> Option<flux_hir::TraitId> {
+    static ASYNC_FN_SYMS: LazyLock<[Symbol; 3]> = LazyLock::new(|| {
+        [
+            Symbol::intern("async_fn"),
+            Symbol::intern("async_fn_mut"),
+            Symbol::intern("async_fn_once"),
+        ]
+    });
     let lang = match kind {
-        ClosureKind::Fn => "async_fn",
-        ClosureKind::FnMut => "async_fn_mut",
-        ClosureKind::FnOnce => "async_fn_once",
+        ClosureKind::Fn => ASYNC_FN_SYMS[0],
+        ClosureKind::FnMut => ASYNC_FN_SYMS[1],
+        ClosureKind::FnOnce => ASYNC_FN_SYMS[2],
     };
-    items.lang_traits.get(&Symbol::intern(lang)).copied()
+    items.lang_traits.get(&lang).copied()
 }
 
 /// Whether the trait uses a parenthesized argument list with a callable binder.
@@ -251,23 +266,43 @@ pub struct Builtins {
     pub va_list: Option<StructId>,
     /// Traits that can have compiler-provided structural implementations.
     pub auto_traits: Vec<flux_hir::TraitId>,
+    /// Sorted list of functions carrying `#[target_feature]` (not `FnOnce`).
+    pub target_feature_fns: Vec<FunctionId>,
 }
 
 impl Builtins {
     pub fn of(items: &ItemTree) -> Builtins {
+        static FN_ONCE: LazyLock<Symbol> = LazyLock::new(|| Symbol::intern("fn_once"));
+        static MAYBE_UNINIT: LazyLock<Symbol> = LazyLock::new(|| Symbol::intern("maybe_uninit"));
+        static VA_LIST: LazyLock<Symbol> = LazyLock::new(|| Symbol::intern("va_list"));
+        let mut target_feature_fns: Vec<FunctionId> = items
+            .functions
+            .iter()
+            .filter_map(|(id, f)| f.target_features.is_some().then_some(id))
+            .collect();
+        target_feature_fns.sort_unstable();
         Builtins {
-            sized: items.lang_traits.get(&flux_intern::sym::sized).copied(),
-            fn_once: items.lang_traits.get(&Symbol::intern("fn_once")).copied(),
-            maybe_uninit: items
-                .lang_enums
-                .get(&Symbol::intern("maybe_uninit"))
-                .copied(),
-            va_list: items.lang_enums.get(&Symbol::intern("va_list")).copied(),
-            auto_traits: ["send", "sync", "unpin", "unwind_safe", "ref_unwind_safe"]
-                .into_iter()
-                .filter_map(|name| items.lang_traits.get(&Symbol::intern(name)).copied())
-                .collect(),
+            sized: items.lang_traits.get(&sym::sized).copied(),
+            fn_once: items.lang_traits.get(&FN_ONCE).copied(),
+            maybe_uninit: items.lang_enums.get(&MAYBE_UNINIT).copied(),
+            va_list: items.lang_enums.get(&VA_LIST).copied(),
+            auto_traits: [
+                sym::send,
+                sym::sync,
+                sym::unpin,
+                sym::unwind_safe,
+                sym::ref_unwind_safe,
+            ]
+            .into_iter()
+            .filter_map(|name| items.lang_traits.get(&name).copied())
+            .collect(),
+            target_feature_fns,
         }
+    }
+
+    pub fn has_target_features(&self, function: FunctionId) -> bool {
+        !self.target_feature_fns.is_empty()
+            && self.target_feature_fns.binary_search(&function).is_ok()
     }
 }
 
@@ -310,8 +345,8 @@ impl Signatures {
             pending_impl_return_auto_traits: self.pending_impl_return_auto_traits.clone(),
             pending_auto_trait_proofs: self.pending_auto_trait_proofs,
             trait_defaults: self.trait_defaults.clone(),
-            impl_index: Default::default(),
-            traits_in_scope: Default::default(),
+            impl_index: self.impl_index.clone(),
+            traits_in_scope: self.traits_in_scope.clone(),
             cyclic: self.cyclic,
             infinite: self.infinite,
             array_lens: self.array_lens.clone(),
@@ -345,6 +380,8 @@ impl Signatures {
         self.impl_families.freeze();
         self.opaques.freeze();
         self.trait_defaults.freeze();
+        self.impl_index.freeze();
+        self.traits_in_scope.freeze();
         self.regions.traits.freeze();
         self.regions.fns.freeze();
         self.regions.structs.freeze();
@@ -401,6 +438,7 @@ pub fn overlap(a: Ty, b: Ty) -> bool {
         (TyKind::Dynamic(x), TyKind::Dynamic(y)) => {
             x.trait_ == y.trait_
                 && x.auto_traits == y.auto_traits
+                && x.assoc_traits == y.assoc_traits
                 && x.assoc_names == y.assoc_names
                 && x.args.len() == y.args.len()
                 && (x.args.iter().zip(y.args)).all(|(&a, &b)| overlap(a, b))

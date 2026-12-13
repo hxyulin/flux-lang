@@ -282,6 +282,7 @@ fn read_records(
         exported_macros,
         macro_prelude
     );
+    items.uses.freeze();
     let files = Vec::<FileId>::decode(d)?;
     for id in files {
         if id.0 as usize >= db.files().count() {

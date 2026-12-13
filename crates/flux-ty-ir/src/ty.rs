@@ -19,7 +19,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{LazyLock, OnceLock, RwLock};
 
 use hashbrown::HashTable;
@@ -215,10 +215,20 @@ pub struct AliasTy {
 impl AliasTy {
     pub fn map_args(self, mut f: impl FnMut(Ty) -> Ty) -> Self {
         Self {
-            args: map_list(self.args, &mut f),
-            family_args: map_list(self.family_args, f),
+            args: map_interned_list(self.args, &mut f),
+            family_args: map_interned_list(self.family_args, f),
             ..self
         }
+    }
+
+    fn try_map_args(self, mut f: impl FnMut(Ty) -> Option<Ty>) -> Option<Self> {
+        let args = try_map_interned_list(self.args, &mut f)?;
+        let family_args = try_map_interned_list(self.family_args, f)?;
+        Some(Self {
+            args,
+            family_args,
+            ..self
+        })
     }
 
     pub fn template_args(self) -> Vec<Ty> {
@@ -261,6 +271,8 @@ pub struct DynTy {
     pub trait_: TraitId,
     pub name: Symbol,
     pub args: GenericArgs,
+    /// The owning trait of each associated type in `assoc_names`/`assoc_tys`.
+    pub assoc_traits: &'static [TraitId],
     /// The associated types' names, as `assoc_tys` gives them.
     pub assoc_names: &'static [Symbol],
     pub assoc_tys: GenericArgs,
@@ -324,10 +336,20 @@ impl DynTy {
         self.assoc_tys.get(i).copied()
     }
 
+    /// The type associated type `name` of owning trait `trait_` is, if present.
+    pub fn assoc_for(self, trait_: TraitId, name: Symbol) -> Option<Ty> {
+        let i = self
+            .assoc_traits
+            .iter()
+            .zip(self.assoc_names)
+            .position(|(&owner, &n)| owner == trait_ && n == name)?;
+        self.assoc_tys.get(i).copied()
+    }
+
     /// The same with each type in it replaced by `f`'s.
     pub fn map(self, mut f: impl FnMut(Ty) -> Ty) -> DynTy {
-        let args = map_list(self.args, &mut f);
-        let assoc = map_list(self.assoc_tys, &mut f);
+        let args = map_interned_list(self.args, &mut f);
+        let assoc = map_interned_list(self.assoc_tys, &mut f);
         let callable = self.callable.map(&mut f);
         let quantified = self.quantified.map(&mut f);
         DynTy {
@@ -338,6 +360,48 @@ impl DynTy {
             ..self
         }
     }
+
+    fn try_map(self, mut f: impl FnMut(Ty) -> Option<Ty>) -> Option<DynTy> {
+        let args = try_map_interned_list(self.args, &mut f)?;
+        let assoc = try_map_interned_list(self.assoc_tys, &mut f)?;
+        let callable = match self.callable {
+            Some(t) => Some(f(t)?),
+            None => None,
+        };
+        let quantified = match self.quantified {
+            Some(t) => Some(f(t)?),
+            None => None,
+        };
+        Some(DynTy {
+            callable,
+            quantified,
+            args,
+            assoc_tys: assoc,
+            ..self
+        })
+    }
+}
+
+/// `traits`, interned, for [`DynTy::assoc_traits`].
+pub fn trait_id_list(traits: &[TraitId]) -> &'static [TraitId] {
+    use std::sync::Mutex;
+    type TraitLists = (
+        HashTable<(u64, &'static [TraitId])>,
+        StaticSliceArena<TraitId>,
+    );
+    static LISTS: LazyLock<Mutex<TraitLists>> =
+        LazyLock::new(|| Mutex::new((HashTable::new(), StaticSliceArena::default())));
+    if traits.is_empty() {
+        return &[];
+    }
+    let hash = FxBuildHasher.hash_one(traits);
+    let mut lists = LISTS.lock().unwrap();
+    if let Some(&(_, list)) = lists.0.find(hash, |&(h, list)| h == hash && list == traits) {
+        return list;
+    }
+    let list = lists.1.alloc(traits);
+    lists.0.insert_unique(hash, (hash, list), |&(h, _)| h);
+    list
 }
 
 /// `names`, interned, for [`DynTy::assoc_names`].
@@ -523,22 +587,32 @@ impl FnSigTy {
 
     /// The signature with each type replaced by `f`'s.
     pub fn map(self, mut f: impl FnMut(Ty) -> Ty) -> FnSigTy {
-        let list = map_list(self.inputs_output, &mut f);
+        let list = map_interned_list(self.inputs_output, &mut f);
         let regions = self.regions.map(|r| {
-            let types = map_list(r.types, &mut f);
-            let projections: Vec<_> = r
-                .projections
-                .iter()
-                .map(|p| (p.alias.map_args(&mut f), p.inputs.to_vec()))
-                .collect();
-            if types == r.types
-                && r.projections
+            let types = map_interned_list(r.types, &mut f);
+            let mut proj_changed = false;
+            let mapped_aliases: Vec<_> = if r.projections.is_empty() {
+                Vec::new()
+            } else {
+                r.projections
                     .iter()
-                    .zip(&projections)
-                    .all(|(old, (alias, _))| old.alias == *alias)
-            {
+                    .map(|p| {
+                        let alias = p.alias.map_args(&mut f);
+                        if alias != p.alias {
+                            proj_changed = true;
+                        }
+                        alias
+                    })
+                    .collect()
+            };
+            if std::ptr::eq(types, r.types) && !proj_changed {
                 r
             } else {
+                let projections: Vec<_> = mapped_aliases
+                    .into_iter()
+                    .zip(r.projections)
+                    .map(|(alias, p)| (alias, p.inputs.to_vec()))
+                    .collect();
                 let rows: Vec<_> = r.inputs_output.iter().map(|row| row.to_vec()).collect();
                 FnPtrRegions::intern_with_projections(r.bound, r.free, &rows, types, &projections)
             }
@@ -548,6 +622,50 @@ impl FnSigTy {
             inputs_output: list,
             ..self
         }
+    }
+
+    fn try_map(self, mut f: impl FnMut(Ty) -> Option<Ty>) -> Option<FnSigTy> {
+        let list = try_map_interned_list(self.inputs_output, &mut f)?;
+        let regions = match self.regions {
+            None => None,
+            Some(r) => {
+                let types = try_map_interned_list(r.types, &mut f)?;
+                let mut proj_changed = false;
+                let mut mapped_aliases = Vec::new();
+                if !r.projections.is_empty() {
+                    mapped_aliases.reserve(r.projections.len());
+                    for p in r.projections {
+                        let alias = p.alias.try_map_args(&mut f)?;
+                        if alias != p.alias {
+                            proj_changed = true;
+                        }
+                        mapped_aliases.push(alias);
+                    }
+                }
+                if std::ptr::eq(types, r.types) && !proj_changed {
+                    Some(r)
+                } else {
+                    let projections: Vec<_> = mapped_aliases
+                        .into_iter()
+                        .zip(r.projections)
+                        .map(|(alias, p)| (alias, p.inputs.to_vec()))
+                        .collect();
+                    let rows: Vec<_> = r.inputs_output.iter().map(|row| row.to_vec()).collect();
+                    Some(FnPtrRegions::intern_with_projections(
+                        r.bound,
+                        r.free,
+                        &rows,
+                        types,
+                        &projections,
+                    ))
+                }
+            }
+        };
+        Some(FnSigTy {
+            regions,
+            inputs_output: list,
+            ..self
+        })
     }
 }
 
@@ -767,17 +885,26 @@ fn shard(hash: u64) -> usize {
     (hash >> 40) as usize % SHARDS
 }
 
-/// Each type's kind and flags ([`HAS_PARAM`], [`HAS_INFER`]), by index,
-/// written once when it is interned. Bucket `b` holds `FIRST << b`
+/// Each type's kind and dense flags ([`HAS_PARAM`], [`HAS_INFER`], ...), by
+/// index, written once when it is interned. Bucket `b` holds `FIRST << b`
 /// slots, so the table grows without moving what it holds.
 struct Kinds {
-    buckets: [OnceLock<Box<[Slot]>>; BUCKETS],
+    buckets: [OnceLock<Bucket>; BUCKETS],
 }
 
-type Slot = OnceLock<(TyKind, u8)>;
+struct Bucket {
+    kinds: Box<[OnceLock<TyKind>]>,
+    /// Bit 7 ([`FLAG_INIT`]) marks an initialized slot so flag queries avoid
+    /// copying the full [`TyKind`] while still synchronizing with predefined
+    /// type initialization.
+    flags: Box<[AtomicU8]>,
+}
 
 const FIRST: u32 = 64;
 const BUCKETS: usize = 26;
+/// Exact capacity of [`BUCKETS`] exponentially-sized buckets (`FIRST * (2^BUCKETS - 1)`).
+const MAX_TYPES: u32 = FIRST * ((1 << BUCKETS) - 1);
+const FLAG_INIT: u8 = 1 << 7;
 
 impl Kinds {
     /// The bucket and slot of index `i`.
@@ -790,16 +917,29 @@ impl Kinds {
     }
 
     #[inline]
-    fn get(&self, i: u32) -> Option<(TyKind, u8)> {
+    fn get_kind(&self, i: u32) -> Option<TyKind> {
         let (bucket, slot) = Kinds::locate(i);
-        self.buckets[bucket].get()?[slot].get().copied()
+        self.buckets[bucket].get()?.kinds[slot].get().copied()
     }
 
-    fn set(&self, i: u32, value: (TyKind, u8)) {
+    #[inline]
+    fn get_flags(&self, i: u32) -> Option<u8> {
         let (bucket, slot) = Kinds::locate(i);
-        let slots = self.buckets[bucket]
-            .get_or_init(|| (0..FIRST << bucket).map(|_| OnceLock::new()).collect());
-        slots[slot].set(value).expect("each type is written once");
+        let value = self.buckets[bucket].get()?.flags[slot].load(Ordering::Acquire);
+        (value != 0).then_some(value)
+    }
+
+    fn set(&self, i: u32, kind: TyKind, flags: u8) {
+        let (bucket, slot) = Kinds::locate(i);
+        let b = self.buckets[bucket].get_or_init(|| {
+            let len = (FIRST << bucket) as usize;
+            Bucket {
+                kinds: (0..len).map(|_| OnceLock::new()).collect(),
+                flags: (0..len).map(|_| AtomicU8::new(0)).collect(),
+            }
+        });
+        b.kinds[slot].set(kind).expect("each type is written once");
+        b.flags[slot].store(flags | FLAG_INIT, Ordering::Release);
     }
 }
 
@@ -851,7 +991,7 @@ impl Interner {
     /// The index of `kind`, whose hash is `hash`, interning it if it is new.
     fn intern(&self, kind: TyKind, hash: u64) -> u32 {
         let shard = &self.kinds[shard(hash)].0;
-        let eq = |&(h, id): &(u64, u32)| h == hash && KINDS.get(id).is_some_and(|e| e.0 == kind);
+        let eq = |&(h, id): &(u64, u32)| h == hash && KINDS.get_kind(id) == Some(kind);
         // Most calls find the kind, so look under a shared lock first.
         if let Some(&(_, id)) = shard.read().unwrap().find(hash, eq) {
             return id;
@@ -861,7 +1001,7 @@ impl Interner {
         if let Some(&(_, id)) = table.find(hash, eq) {
             return id;
         }
-        let of = |ty: Ty| KINDS.get(ty.0).map_or(0, |(_, flags)| flags);
+        let of = |ty: Ty| KINDS.get_flags(ty.0).unwrap_or(0) & !FLAG_INIT;
         let own = match kind {
             TyKind::Param(_) => HAS_PARAM,
             TyKind::Infer(_) => HAS_INFER,
@@ -872,10 +1012,10 @@ impl Interner {
         };
         let flags = kind.children().fold(own, |flags, ty| flags | of(ty));
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        assert!(id < EMPTY.0, "more than u32::MAX types interned");
+        assert!(id < MAX_TYPES, "more than {MAX_TYPES} types interned");
         // Written before the index is published, so whoever has the
         // index finds it.
-        KINDS.set(id, (kind, flags));
+        KINDS.set(id, kind, flags);
         table.insert_unique(hash, (hash, id), |&(h, _)| h);
         id
     }
@@ -943,30 +1083,38 @@ impl Ty {
     /// Resolves only a live interner handle returned by a decoder's private cache.
     pub(crate) fn from_flib_cache_key(raw: u32) -> Option<Self> {
         LazyLock::force(&INTERNER);
-        KINDS.get(raw).map(|_| Self(raw))
+        (raw < MAX_TYPES)
+            .then(|| KINDS.get_kind(raw).map(|_| Self(raw)))
+            .flatten()
     }
 
     // `kind` and the flags are read everywhere, in every crate: inlined,
     // with the slow path apart.
     #[inline]
     pub fn kind(self) -> TyKind {
-        self.entry().0
-    }
-
-    #[inline]
-    fn entry(self) -> (TyKind, u8) {
-        match KINDS.get(self.0) {
-            Some(entry) => entry,
-            None => self.first_entry(),
+        match KINDS.get_kind(self.0) {
+            Some(kind) => kind,
+            None => self.first_kind(),
         }
     }
 
     /// The predefined types exist before anything is interned.
     #[cold]
     #[inline(never)]
-    fn first_entry(self) -> (TyKind, u8) {
+    fn first_kind(self) -> TyKind {
         LazyLock::force(&INTERNER);
-        KINDS.get(self.0).expect("types are interned before use")
+        KINDS
+            .get_kind(self.0)
+            .expect("types are interned before use")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_flags(self) -> u8 {
+        LazyLock::force(&INTERNER);
+        KINDS
+            .get_flags(self.0)
+            .expect("types are interned before use")
     }
 
     pub fn infer(var: InferVar) -> Ty {
@@ -1013,7 +1161,10 @@ impl Ty {
 
     #[inline]
     fn flags(self) -> u8 {
-        self.entry().1
+        match KINDS.get_flags(self.0) {
+            Some(flags) => flags,
+            None => self.first_flags(),
+        }
     }
 
     /// Whether the type mentions a generic parameter.
@@ -1067,7 +1218,7 @@ impl Ty {
         }
         match self.kind() {
             TyKind::Opaque(opaque) => {
-                let args = map_list(opaque.args, |t| t.map_opaques(f));
+                let args = map_interned_list(opaque.args, |t| t.map_opaques(f));
                 f(OpaqueTy { args, ..opaque })
             }
             _ => self.map_children(|t| t.map_opaques(f)),
@@ -1125,8 +1276,7 @@ impl Ty {
     fn subst_compound(self, args: &[Ty]) -> Ty {
         // Most types have few nodes: walk them without heap scratch.
         let nodes = Cell::new(SUBSTITUTION_NODES);
-        let result = self.subst_small(args, &nodes);
-        if nodes.get() != 0 {
+        if let Some(result) = self.subst_small(args, &nodes) {
             return result;
         }
         // A type is an interned DAG, not a tree. Process every distinct
@@ -1137,13 +1287,23 @@ impl Ty {
     }
 
     /// Substitutes by recursion, taking one of `nodes` for each node with
-    /// parameters. The result has no meaning once there are none left.
-    fn subst_small(self, args: &[Ty], nodes: &Cell<u32>) -> Ty {
-        if !self.has_params() || nodes.get() == 0 {
-            return self;
+    /// parameters. Returns `None` on budget cutoff before interning any
+    /// half-substituted parent nodes.
+    fn subst_small(self, args: &[Ty], nodes: &Cell<u32>) -> Option<Ty> {
+        if !self.has_params() {
+            return Some(self);
         }
-        nodes.set(nodes.get() - 1);
-        self.subst_node(args, |ty| ty.subst_small(args, nodes))
+        let remaining = nodes.get();
+        if remaining == 0 {
+            return None;
+        }
+        nodes.set(remaining - 1);
+        match self.kind() {
+            TyKind::Param(param) => {
+                Some(args.get(param.index as usize).copied().unwrap_or(Ty::ERROR))
+            }
+            _ => self.try_map_children(|ty| ty.subst_small(args, nodes)),
+        }
     }
 
     fn subst_cached(self, args: &[Ty], memo: &mut FxHashMap<Ty, Ty>) -> Ty {
@@ -1234,14 +1394,22 @@ impl Ty {
     /// type unchanged.
     pub fn map_fn(self, mut f: impl FnMut(Ty) -> Ty) -> Ty {
         match self.kind() {
-            TyKind::FnPtr(sig) => Ty::new(TyKind::FnPtr(sig.map(f))),
+            TyKind::FnPtr(sig) => {
+                let mapped = sig.map(f);
+                if mapped == sig {
+                    self
+                } else {
+                    Ty::new(TyKind::FnPtr(mapped))
+                }
+            }
             TyKind::FnDef(def) => {
-                let args = map_list(def.args, &mut f);
-                Ty::new(TyKind::FnDef(FnDefTy {
-                    args,
-                    sig: def.sig.map(f),
-                    ..def
-                }))
+                let args = map_interned_list(def.args, &mut f);
+                let sig = def.sig.map(f);
+                if std::ptr::eq(args, def.args) && sig == def.sig {
+                    self
+                } else {
+                    Ty::new(TyKind::FnDef(FnDefTy { args, sig, ..def }))
+                }
             }
             _ => self,
         }
@@ -1252,20 +1420,78 @@ impl Ty {
     /// drop, layout and region-variance walks keep their own semantic policies.
     pub fn map_children(self, mut f: impl FnMut(Ty) -> Ty) -> Ty {
         let kind = match self.kind() {
-            TyKind::Tuple(list) => TyKind::Tuple(map_list(list, f)),
-            TyKind::Adt(adt, list) => TyKind::Adt(adt, map_list(list, f)),
-            TyKind::Closure(id, list) => TyKind::Closure(id, map_list(list, f)),
-            TyKind::Alias(alias) => TyKind::Alias(alias.map_args(f)),
-            TyKind::Opaque(opaque) => TyKind::Opaque(OpaqueTy {
-                args: map_list(opaque.args, f),
-                ..opaque
-            }),
-            TyKind::RawPtr(m, t) => TyKind::RawPtr(m, f(t)),
-            TyKind::Ref(m, t) => TyKind::Ref(m, f(t)),
-            TyKind::Array(t, len) => TyKind::Array(f(t), f(len)),
-            TyKind::Slice(t) => TyKind::Slice(f(t)),
+            TyKind::Tuple(list) => {
+                let mapped = map_interned_list(list, f);
+                if std::ptr::eq(mapped, list) {
+                    return self;
+                }
+                TyKind::Tuple(mapped)
+            }
+            TyKind::Adt(adt, list) => {
+                let mapped = map_interned_list(list, f);
+                if std::ptr::eq(mapped, list) {
+                    return self;
+                }
+                TyKind::Adt(adt, mapped)
+            }
+            TyKind::Closure(id, list) => {
+                let mapped = map_interned_list(list, f);
+                if std::ptr::eq(mapped, list) {
+                    return self;
+                }
+                TyKind::Closure(id, mapped)
+            }
+            TyKind::Alias(alias) => {
+                let mapped = alias.map_args(f);
+                if mapped == alias {
+                    return self;
+                }
+                TyKind::Alias(mapped)
+            }
+            TyKind::Opaque(opaque) => {
+                let args = map_interned_list(opaque.args, f);
+                if std::ptr::eq(args, opaque.args) {
+                    return self;
+                }
+                TyKind::Opaque(OpaqueTy { args, ..opaque })
+            }
+            TyKind::RawPtr(m, t) => {
+                let mapped = f(t);
+                if mapped == t {
+                    return self;
+                }
+                TyKind::RawPtr(m, mapped)
+            }
+            TyKind::Ref(m, t) => {
+                let mapped = f(t);
+                if mapped == t {
+                    return self;
+                }
+                TyKind::Ref(m, mapped)
+            }
+            TyKind::Array(t, len) => {
+                let mt = f(t);
+                let mlen = f(len);
+                if mt == t && mlen == len {
+                    return self;
+                }
+                TyKind::Array(mt, mlen)
+            }
+            TyKind::Slice(t) => {
+                let mapped = f(t);
+                if mapped == t {
+                    return self;
+                }
+                TyKind::Slice(mapped)
+            }
             TyKind::FnDef(_) | TyKind::FnPtr(_) => return self.map_fn(f),
-            TyKind::Dynamic(d) => TyKind::Dynamic(d.map(f)),
+            TyKind::Dynamic(d) => {
+                let mapped = d.map(f);
+                if mapped == d {
+                    return self;
+                }
+                TyKind::Dynamic(mapped)
+            }
             TyKind::Bool
             | TyKind::Int(_)
             | TyKind::Float(_)
@@ -1279,6 +1505,109 @@ impl Ty {
             | TyKind::Error => return self,
         };
         Ty::new(kind)
+    }
+
+    fn try_map_children(self, mut f: impl FnMut(Ty) -> Option<Ty>) -> Option<Ty> {
+        let kind = match self.kind() {
+            TyKind::Tuple(list) => {
+                let mapped = try_map_interned_list(list, f)?;
+                if std::ptr::eq(mapped, list) {
+                    return Some(self);
+                }
+                TyKind::Tuple(mapped)
+            }
+            TyKind::Adt(adt, list) => {
+                let mapped = try_map_interned_list(list, f)?;
+                if std::ptr::eq(mapped, list) {
+                    return Some(self);
+                }
+                TyKind::Adt(adt, mapped)
+            }
+            TyKind::Closure(id, list) => {
+                let mapped = try_map_interned_list(list, f)?;
+                if std::ptr::eq(mapped, list) {
+                    return Some(self);
+                }
+                TyKind::Closure(id, mapped)
+            }
+            TyKind::Alias(alias) => {
+                let mapped = alias.try_map_args(f)?;
+                if mapped == alias {
+                    return Some(self);
+                }
+                TyKind::Alias(mapped)
+            }
+            TyKind::Opaque(opaque) => {
+                let args = try_map_interned_list(opaque.args, f)?;
+                if std::ptr::eq(args, opaque.args) {
+                    return Some(self);
+                }
+                TyKind::Opaque(OpaqueTy { args, ..opaque })
+            }
+            TyKind::RawPtr(m, t) => {
+                let mapped = f(t)?;
+                if mapped == t {
+                    return Some(self);
+                }
+                TyKind::RawPtr(m, mapped)
+            }
+            TyKind::Ref(m, t) => {
+                let mapped = f(t)?;
+                if mapped == t {
+                    return Some(self);
+                }
+                TyKind::Ref(m, mapped)
+            }
+            TyKind::Array(t, len) => {
+                let mt = f(t)?;
+                let mlen = f(len)?;
+                if mt == t && mlen == len {
+                    return Some(self);
+                }
+                TyKind::Array(mt, mlen)
+            }
+            TyKind::Slice(t) => {
+                let mapped = f(t)?;
+                if mapped == t {
+                    return Some(self);
+                }
+                TyKind::Slice(mapped)
+            }
+            TyKind::FnPtr(sig) => {
+                let mapped = sig.try_map(f)?;
+                if mapped == sig {
+                    return Some(self);
+                }
+                TyKind::FnPtr(mapped)
+            }
+            TyKind::FnDef(def) => {
+                let args = try_map_interned_list(def.args, &mut f)?;
+                let sig = def.sig.try_map(f)?;
+                if std::ptr::eq(args, def.args) && sig == def.sig {
+                    return Some(self);
+                }
+                TyKind::FnDef(FnDefTy { args, sig, ..def })
+            }
+            TyKind::Dynamic(d) => {
+                let mapped = d.try_map(f)?;
+                if mapped == d {
+                    return Some(self);
+                }
+                TyKind::Dynamic(mapped)
+            }
+            TyKind::Bool
+            | TyKind::Int(_)
+            | TyKind::Float(_)
+            | TyKind::Char
+            | TyKind::Str
+            | TyKind::CStr
+            | TyKind::Param(_)
+            | TyKind::Infer(_)
+            | TyKind::Value(_)
+            | TyKind::Never
+            | TyKind::Error => return Some(self),
+        };
+        Some(Ty::new(kind))
     }
 
     /// The types directly inside this one.
@@ -1384,6 +1713,65 @@ impl TyKind {
 /// Recursive mappings get independent scratch, so no borrow or lock spans `f`.
 pub fn map_list(list: &[Ty], f: impl FnMut(Ty) -> Ty) -> &'static [Ty] {
     intern_types(list.iter().copied().map(f))
+}
+
+/// Maps an already-interned list, returning `list` directly without hashing or
+/// locking when every element maps to itself.
+fn map_interned_list(list: &'static [Ty], mut f: impl FnMut(Ty) -> Ty) -> &'static [Ty] {
+    let mut short = [Ty::ERROR; 16];
+    let mut long = Vec::new();
+    let mut changed = false;
+    for (i, &orig) in list.iter().enumerate() {
+        let mapped = f(orig);
+        changed |= mapped != orig;
+        if i < short.len() {
+            short[i] = mapped;
+        } else {
+            if long.is_empty() {
+                long.reserve(list.len());
+                long.extend_from_slice(&short);
+            }
+            long.push(mapped);
+        }
+    }
+    if !changed {
+        return list;
+    }
+    if list.len() <= short.len() {
+        Ty::list(&short[..list.len()])
+    } else {
+        Ty::list(&long)
+    }
+}
+
+fn try_map_interned_list(
+    list: &'static [Ty],
+    mut f: impl FnMut(Ty) -> Option<Ty>,
+) -> Option<&'static [Ty]> {
+    let mut short = [Ty::ERROR; 16];
+    let mut long = Vec::new();
+    let mut changed = false;
+    for (i, &orig) in list.iter().enumerate() {
+        let mapped = f(orig)?;
+        changed |= mapped != orig;
+        if i < short.len() {
+            short[i] = mapped;
+        } else {
+            if long.is_empty() {
+                long.reserve(list.len());
+                long.extend_from_slice(&short);
+            }
+            long.push(mapped);
+        }
+    }
+    if !changed {
+        return Some(list);
+    }
+    Some(if list.len() <= short.len() {
+        Ty::list(&short[..list.len()])
+    } else {
+        Ty::list(&long)
+    })
 }
 
 fn intern_types(types: impl Iterator<Item = Ty>) -> &'static [Ty] {
@@ -1602,9 +1990,10 @@ impl fmt::Display for Ty {
 /// `dyn Tr<A, Out = B>` as rustc writes it, and `dyn Fn(A) -> B` for
 /// the `Fn`-family traits, with `describe` naming the types in it.
 pub fn describe_dyn(d: DynTy, describe: &mut dyn FnMut(Ty) -> String) -> String {
+    static OUTPUT_SYM: LazyLock<Symbol> = LazyLock::new(|| Symbol::intern("Output"));
     let name = d.name.as_str();
     // The traits with call syntax are the ones that give `Output`.
-    let output = d.assoc(Symbol::intern("Output"));
+    let output = d.assoc(*OUTPUT_SYM);
     let mut text = if matches!(name, "Fn" | "FnMut" | "FnOnce")
         && let Some(output) = output
         && let [params] = d.args
@@ -1797,6 +2186,7 @@ mod tests {
                 trait_: TraitId::from_raw(0),
                 name,
                 args: Ty::list(&[p(2)]),
+                assoc_traits: trait_id_list(&[TraitId::from_raw(0)]),
                 assoc_names: symbol_list(&[name]),
                 assoc_tys: Ty::list(&[p(3)]),
             })),
@@ -1858,5 +2248,33 @@ mod tests {
         assert_eq!(pair, Ty::tuple(&[Ty::BOOL, p]));
         assert_eq!(pair.to_string(), "(bool, *const i8)");
         assert_eq!(Ty::tuple(&[Ty::BOOL]).to_string(), "(bool,)");
+    }
+
+    #[test]
+    fn identity_map_short_circuits_and_capacity_bounds_hold() {
+        let p = Ty::param(0, Symbol::intern("ShortCircuitP"));
+        let tuple = Ty::tuple(&[p, Ty::BOOL]);
+        assert!(tuple.has_params());
+        assert!(!tuple.has_infer());
+        assert!(!tuple.has_aliases());
+        assert!(!tuple.has_opaques());
+        assert!(!tuple.has_error());
+        assert_eq!(tuple.map_children(|t| t), tuple);
+        let TyKind::Tuple(orig_list) = tuple.kind() else {
+            unreachable!()
+        };
+        let mapped_sig = FnSigTy::new(&[p, Ty::BOOL], Ty::UNIT, false);
+        let same_sig = mapped_sig.map(|t| t);
+        assert!(std::ptr::eq(
+            same_sig.inputs_output,
+            mapped_sig.inputs_output
+        ));
+        assert!(std::ptr::eq(map_interned_list(orig_list, |t| t), orig_list));
+
+        // Verify bucket locator at the exact MAX_TYPES - 1 boundary never goes OOB.
+        const { assert!(MAX_TYPES < EMPTY.0) };
+        let (bucket, slot) = Kinds::locate(MAX_TYPES - 1);
+        assert_eq!(bucket, BUCKETS - 1);
+        assert_eq!(slot, ((FIRST << (BUCKETS - 1)) - 1) as usize);
     }
 }

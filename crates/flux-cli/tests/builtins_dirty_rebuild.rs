@@ -39,7 +39,7 @@ fn copy_sources(repository: &Path, fixture: &Path) {
     assert!(
         files
             .iter()
-            .any(|path| path == Path::new("crates/flux-cli/src/builtins.rs")),
+            .any(|path| path == Path::new("crates/flux-metadata/src/builtins.rs")),
         "commit the built-in suite implementation before running this fixture"
     );
     for relative in files {

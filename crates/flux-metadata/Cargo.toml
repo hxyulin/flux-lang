@@ -1,0 +1,25 @@
+[package]
+name = "flux-metadata"
+description = "Fluxlib archive framing, target metadata, diagnostics, environment, and built-in suites"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+flux-codegen.workspace = true
+flux-hir.workspace = true
+flux-intern.workspace = true
+flux-mir.workspace = true
+flux-proc-macro.workspace = true
+flux-syntax.workspace = true
+flux-ty.workspace = true
+
+object = { version = "0.36", default-features = false, features = ["read", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[lints]
+workspace = true

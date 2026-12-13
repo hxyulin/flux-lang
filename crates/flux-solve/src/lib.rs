@@ -28,9 +28,9 @@ use flux_arena::LayeredArenaMap;
 use flux_hir::{Generics, ItemTree, Owner, Struct, StructId, TypeRef};
 use flux_intern::{Symbol, kw, sym};
 use flux_ty_ir::{
-    ClosureArgs, ClosureKind, ConstInstance, DynTy, FnPtrRegions, FnRegion, FnSig, FnSigTy,
-    Instance, Mutability, OpaqueSig, Predicate, Signatures, Ty, TyKind, constrains_param,
-    fn_trait_kind, impl_index, max_param, metadata, params_of, regions, ty,
+    ClosureArgs, ClosureKind, ConstInstance, DynTy, FnSig, FnSigTy, Instance, Mutability,
+    OpaqueSig, Predicate, Signatures, Ty, TyKind, constrains_param, fn_trait_kind, impl_index,
+    max_param, metadata, params_of, regions, ty,
 };
 
 /// Which generic parameters of an item in `owner` with its own
@@ -68,8 +68,20 @@ pub fn maybe_unsized(
     {
         return false;
     }
-    let tail = metadata::tail(Some(&sigs.structs), ty, |id| items.structs[id].is_enum());
-    let tail = traits::normalize(items, sigs, &[], tail);
+    let mut tail = metadata::tail(Some(&sigs.structs), ty, |id| items.structs[id].is_enum());
+    for _ in 0..8 {
+        if !tail.has_aliases_or_opaques() {
+            break;
+        }
+        let normalized = traits::normalize(items, sigs, &[], tail);
+        let next = metadata::tail(Some(&sigs.structs), normalized, |id| {
+            items.structs[id].is_enum()
+        });
+        if next == tail {
+            break;
+        }
+        tail = next;
+    }
     maybe_unsized_with(items, Some(&sigs.structs), tail, unsized_params, bounds)
 }
 
@@ -103,24 +115,43 @@ pub fn maybe_unsized_with(
                     .iter()
                     .any(|b| b.self_ty == ty && trait_requires_sized(items, b.trait_ref.trait_))
         }
+        // Return-position `impl Trait` is implicitly `Sized` unless `?Sized`
+        // (currently rejected at lowering). Check explicit bounds if ever relaxed.
+        TyKind::Opaque(_) => false,
         _ => ty.is_unsized(),
     }
 }
 
 /// A supertrait's Self bound applies even before its signature is installed.
 pub fn trait_requires_sized(items: &ItemTree, root: flux_hir::TraitId) -> bool {
+    let data = &items.traits[root];
+    if data.lang == Some(sym::sized) {
+        return true;
+    }
+    if data.supertraits.is_empty() && data.generics.predicates.is_empty() {
+        return false;
+    }
     let mut work = vec![root];
-    let mut seen = rustc_hash::FxHashSet::default();
+    let mut seen = Vec::new();
     while let Some(id) = work.pop() {
-        if !seen.insert(id) {
+        if seen.contains(&id) {
             continue;
         }
+        seen.push(id);
         let data = &items.traits[id];
         if data.lang == Some(sym::sized) {
             return true;
         }
-        for bound in data.supertraits.iter().chain(data.generics.predicates.iter().filter(|p| matches!(&p.ty, TypeRef::Path(path) if path.as_name() == Some(kw::SelfUpper))).map(|p| &p.bound)) {
-            if let (Some(target), _) = items.resolve_trait(data.loc.module, bound) { work.push(target); }
+        for bound in data.supertraits.iter().chain(
+            data.generics
+                .predicates
+                .iter()
+                .filter(|p| matches!(&p.ty, TypeRef::Path(path) if path.as_name() == Some(kw::SelfUpper)))
+                .map(|p| &p.bound),
+        ) {
+            if let (Some(target), _) = items.resolve_trait(data.loc.module, bound) {
+                work.push(target);
+            }
         }
     }
     false

@@ -36,12 +36,12 @@ use crate::{
     PlaceTy, ProjectionElem, Rvalue, Statement, StatementKind, Terminator, TerminatorKind,
 };
 
-/// A drop to run: of `place`, if the flag of a move path says so, and if
-/// each enum place holds its variant.
+/// A drop to run: of `place`, if every move path flag in `flags` says so,
+/// and if each enum place holds its variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Step {
     place: Place,
-    flag: Option<usize>,
+    flags: Vec<usize>,
     variants: Vec<(Place, u32)>,
 }
 
@@ -158,6 +158,7 @@ pub(crate) fn elaborate(
                 needs_drop: &needs_drop,
                 steps: &mut steps,
                 variants: Vec::new(),
+                guard_flags: Vec::new(),
             };
             open.drop(path, place.clone(), ty);
             if checks_const_drop(block, place) && precise && !steps.is_empty() {
@@ -165,7 +166,7 @@ pub(crate) fn elaborate(
             }
         }
         for step in &steps {
-            if let Some(flag) = step.flag {
+            for &flag in &step.flags {
                 flagged.insert(flag, Local::from_raw(0));
             }
         }
@@ -214,7 +215,7 @@ pub(crate) fn elaborate(
             .collect();
         let whole = Step {
             place: place.clone(),
-            flag: None,
+            flags: Vec::new(),
             variants: Vec::new(),
         };
         if resets.is_empty() && steps.len() == 1 && steps[0] == whole {
@@ -230,7 +231,7 @@ pub(crate) fn elaborate(
                 target: next,
             };
             let mut statements = Vec::new();
-            if let Some(flag) = step.flag {
+            for flag in step.flags.into_iter().rev() {
                 let drop_block = push(body, Vec::new(), kind, range);
                 kind = TerminatorKind::SwitchInt {
                     discr: Operand::Copy(flagged[&flag].into()),
@@ -306,7 +307,7 @@ impl UnwindDrops<'_> {
         let range = term.range;
         let mut snapshots = BTreeMap::new();
         for step in steps {
-            if let Some(flag) = step.flag {
+            for &flag in &step.flags {
                 snapshots.entry(flag).or_insert_with(|| {
                     self.body.locals.alloc(LocalDecl {
                         ty: Ty::BOOL,
@@ -333,13 +334,13 @@ impl UnwindDrops<'_> {
         );
         let mut cleanup = match term.unwind {
             UnwindAction::Cleanup(block) => Some(block),
-            UnwindAction::Continue => Some(push(
+            UnwindAction::Continue if !steps.is_empty() => Some(push(
                 self.body,
                 Vec::new(),
                 TerminatorKind::UnwindResume,
                 range,
             )),
-            UnwindAction::Unreachable | UnwindAction::Terminate => None,
+            UnwindAction::Continue | UnwindAction::Unreachable | UnwindAction::Terminate => None,
         };
         let mut normal = target;
         for (index, step) in steps.iter().enumerate().rev() {
@@ -401,7 +402,7 @@ impl UnwindDrops<'_> {
                 range,
             );
         }
-        if let Some(flag) = step.flag {
+        for &flag in step.flags.iter().rev() {
             next = push(
                 self.body,
                 Vec::new(),
@@ -639,13 +640,21 @@ struct Open<'a> {
     steps: &'a mut Vec<Step>,
     /// The enums, and their variants, the places dropped are inside of.
     variants: Vec<(Place, u32)>,
+    /// Additional overlapping move-path flags that must all be set for a drop.
+    guard_flags: Vec<usize>,
 }
 
 impl Open<'_> {
     fn step(&mut self, place: Place, flag: Option<usize>) {
+        let mut flags = self.guard_flags.clone();
+        if let Some(flag) = flag
+            && !flags.contains(&flag)
+        {
+            flags.push(flag);
+        }
         self.steps.push(Step {
             place,
-            flag,
+            flags,
             variants: self.variants.clone(),
         });
     }
@@ -730,41 +739,53 @@ impl Open<'_> {
             if !(self.needs_drop)(elem) {
                 return;
             }
-            let n = len.as_usize().unwrap_or(0) as u32;
-            let child_of = |paths: &MovePaths, i: u32| {
+            let Some(n) = len.as_usize() else {
+                if self.state.maybe_held[path] {
+                    self.step(place, self.state.maybe_uninit[path].then_some(path));
+                }
+                return;
+            };
+            let n = n as u32;
+            let children_of = |paths: &MovePaths, i: u32| -> Vec<usize> {
                 paths
                     .children(path)
-                    .find(|&c| match paths.paths[c].fields.last() {
+                    .filter(|&c| match paths.paths[c].fields.last() {
                         Some(&ProjectionElem::ConstantIndex {
-                            offset,
-                            from_end: false,
-                            ..
-                        }) => offset == i,
+                            offset, from_end, ..
+                        }) => {
+                            if from_end {
+                                offset <= n && n - offset == i
+                            } else {
+                                offset == i
+                            }
+                        }
                         Some(&ProjectionElem::Subslice {
-                            from,
-                            to,
-                            from_end: false,
-                        }) => from <= i && i < to,
+                            from, to, from_end, ..
+                        }) => {
+                            let end = if from_end { n.saturating_sub(to) } else { to };
+                            from <= i && i < end
+                        }
                         _ => false,
                     })
+                    .collect()
             };
             enum Run {
                 Drop(u32, u32),
-                Keep(u32, usize),
+                Keep(u32, Vec<usize>),
             }
             let mut runs = Vec::new();
             let (mut dropping, mut start) = (true, 0);
             for i in 0..n {
-                let child = child_of(self.paths, i);
-                if dropping && child.is_some() {
+                let matching = children_of(self.paths, i);
+                if dropping && !matching.is_empty() {
                     runs.push(Run::Drop(start, i));
                     dropping = false;
-                } else if !dropping && child.is_none() {
+                } else if !dropping && matching.is_empty() {
                     dropping = true;
                     start = i;
                 }
-                if let Some(child) = child {
-                    runs.push(Run::Keep(i, child));
+                if !matching.is_empty() {
+                    runs.push(Run::Keep(i, matching));
                 }
             }
             if dropping {
@@ -783,7 +804,34 @@ impl Open<'_> {
             };
             for run in runs.into_iter().rev() {
                 match run {
-                    Run::Keep(i, child) => self.drop(child, element(i), elem),
+                    Run::Keep(i, matching) => {
+                        if matching.len() == 1 {
+                            self.drop(matching[0], element(i), elem);
+                        } else if matching
+                            .iter()
+                            .all(|&c| self.paths.subtree(c).any(|p| self.state.maybe_held[p]))
+                        {
+                            // Multiple overlapping paths (e.g. `ConstantIndex` and
+                            // `Subslice`) cover element `i`: it stays held only if
+                            // none of the covering paths moved it.
+                            let primary = matching
+                                .iter()
+                                .copied()
+                                .find(|&c| self.paths.children(c).next().is_some())
+                                .unwrap_or(matching[0]);
+                            let saved = self.guard_flags.len();
+                            for &c in &matching {
+                                if c != primary
+                                    && self.state.maybe_uninit[c]
+                                    && !self.guard_flags.contains(&c)
+                                {
+                                    self.guard_flags.push(c);
+                                }
+                            }
+                            self.drop(primary, element(i), elem);
+                            self.guard_flags.truncate(saved);
+                        }
+                    }
                     Run::Drop(from, to) => {
                         for i in from..to {
                             if !self.state.maybe_held[path] {

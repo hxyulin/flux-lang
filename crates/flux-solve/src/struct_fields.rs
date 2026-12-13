@@ -4,10 +4,12 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::rc::Rc;
 
 use flux_hir::{ImplId, StructId, TraitId};
 use rustc_hash::FxHashMap;
 
+use crate::metadata::Metadata;
 use crate::traits::{MAY_HOLD_RECURSION_LIMIT, TYPE_RECURSION_LIMIT};
 use crate::{ClosureArgs, Mutability, Predicate, Signatures, Ty, TyKind, max_param, traits, ty};
 
@@ -95,22 +97,30 @@ pub fn variants(sigs: &Signatures, ty: Ty) -> Option<Vec<&'static [Ty]>> {
 struct Remembered {
     /// Identifies the signatures; never dereferenced.
     sigs: *const Signatures,
-    fields: FxHashMap<Ty, &'static [Ty]>,
+    fields: RefCell<FxHashMap<Ty, &'static [Ty]>>,
+}
+
+struct ScopeEntry {
+    id: usize,
+    cache: Rc<Remembered>,
+}
+
+#[derive(Default)]
+struct Scopes {
+    next: usize,
+    entries: Vec<ScopeEntry>,
 }
 
 thread_local! {
-    static REMEMBERED: RefCell<Option<Remembered>> = const { RefCell::new(None) };
+    static SCOPES: RefCell<Scopes> = RefCell::new(Scopes::default());
 }
 
 /// Keeps the field types that [`fields`], [`variant_fields`] and
 /// [`contents`] compute for one set of signatures on this thread until
-/// dropped, then restores the scope active before. See
-/// [`remember_field_types`].
+/// dropped. Scopes are thread-local and can be dropped in any order.
 pub struct FieldTypesScope<'a> {
-    /// What to restore, unless a scope for the same signatures was
-    /// already active and this one leaves it be.
-    previous: Option<Option<Remembered>>,
-    _sigs: PhantomData<&'a Signatures>,
+    id: usize,
+    _sigs: PhantomData<(&'a Signatures, *const ())>,
 }
 
 /// Remembers the field types of the structs and enums asked for with
@@ -118,57 +128,64 @@ pub struct FieldTypesScope<'a> {
 /// whose signatures are final. The scope borrows `sigs`, so they cannot
 /// change while it is active.
 pub fn remember_field_types(sigs: &Signatures) -> FieldTypesScope<'_> {
-    let previous = REMEMBERED.with(|remembered| {
-        let mut remembered = remembered.borrow_mut();
-        if remembered
-            .as_ref()
-            .is_some_and(|r| std::ptr::eq(r.sigs, sigs))
+    let id = SCOPES.with_borrow_mut(|scopes| {
+        scopes.next = scopes
+            .next
+            .checked_add(1)
+            .expect("field types scope id overflow");
+        let id = scopes.next;
+        let cache = match scopes
+            .entries
+            .last()
+            .filter(|entry| std::ptr::eq(entry.cache.sigs, sigs))
         {
-            return None;
-        }
-        Some(remembered.replace(Remembered {
-            sigs,
-            fields: FxHashMap::default(),
-        }))
+            Some(entry) => Rc::clone(&entry.cache),
+            None => Rc::new(Remembered {
+                sigs,
+                fields: RefCell::new(FxHashMap::default()),
+            }),
+        };
+        scopes.entries.push(ScopeEntry { id, cache });
+        id
     });
     FieldTypesScope {
-        previous,
+        id,
         _sigs: PhantomData,
     }
 }
 
 impl Drop for FieldTypesScope<'_> {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            REMEMBERED.with(|remembered| *remembered.borrow_mut() = previous);
-        }
+        SCOPES.with_borrow_mut(|scopes| {
+            if let Some(index) = scopes.entries.iter().position(|entry| entry.id == self.id) {
+                scopes.entries.remove(index);
+            }
+        });
     }
 }
 
 /// [`field_types`] of `ty`, `strukt` with arguments `args`, remembered
 /// while a scope for `sigs` is active.
 fn adt_field_types(sigs: &Signatures, ty: Ty, strukt: StructId, args: &[Ty]) -> &'static [Ty] {
-    match with_remembered(sigs, |fields| fields.get(&ty).copied()) {
-        Some(Some(found)) => found,
-        Some(None) => {
-            let computed = field_types(sigs, strukt, args);
-            with_remembered(sigs, |fields| fields.insert(ty, computed));
-            computed
-        }
-        None => field_types(sigs, strukt, args),
+    let active = SCOPES.with_borrow(|scopes| {
+        scopes
+            .entries
+            .last()
+            .filter(|entry| std::ptr::eq(entry.cache.sigs, sigs))
+            .map(|entry| (entry.id, Rc::clone(&entry.cache)))
+    });
+    if let Some((_, ref cache)) = active
+        && let Some(&found) = cache.fields.borrow().get(&ty)
+    {
+        return found;
     }
-}
-
-/// Runs `f` on the field types remembered for `sigs`, if a scope for
-/// them is active.
-fn with_remembered<R>(
-    sigs: &Signatures,
-    f: impl FnOnce(&mut FxHashMap<Ty, &'static [Ty]>) -> R,
-) -> Option<R> {
-    REMEMBERED.with(|remembered| match &mut *remembered.borrow_mut() {
-        Some(r) if std::ptr::eq(r.sigs, sigs) => Some(f(&mut r.fields)),
-        _ => None,
-    })
+    let computed = field_types(sigs, strukt, args);
+    if let Some((id, cache)) = active
+        && SCOPES.with_borrow(|scopes| scopes.entries.last().is_some_and(|e| e.id == id))
+    {
+        cache.fields.borrow_mut().insert(ty, computed);
+    }
+    computed
 }
 
 /// The types of the fields of `strukt` with generic arguments `args`,
@@ -188,6 +205,7 @@ pub fn field_types(sigs: &Signatures, strukt: StructId, args: &[Ty]) -> &'static
         sigs,
         done: FxHashMap::default(),
         active: Vec::new(),
+        cut: false,
     };
     ty::map_list(fields, |f| normalizer.go(f, 0))
 }
@@ -205,7 +223,22 @@ fn match_header(
     // Every parameter of a trait's block is in its header, but those
     // only its bounds' associated types decide.
     let header = std::iter::once(sigs.impls[imp]).chain(trait_ref.args.iter().copied());
-    let count = header.clone().map(max_param).max().unwrap_or(0);
+    let mut count = header.clone().map(max_param).max().unwrap_or(0);
+    if let Some(projections) = sigs.impl_projections.get(imp) {
+        for p in projections {
+            count = count
+                .max(max_param(p.ty))
+                .max(max_param(Ty::alias(p.alias)));
+        }
+    }
+    if let Some(predicates) = sigs.impl_predicates.get(imp) {
+        for p in predicates {
+            count = count.max(max_param(p.self_ty));
+            for &a in p.trait_ref.args {
+                count = count.max(max_param(a));
+            }
+        }
+    }
     let count = count as usize;
     let mut short = [None; 8];
     let mut long = Vec::new();
@@ -234,38 +267,92 @@ struct FieldNormalizer<'a> {
     done: FxHashMap<Ty, Ty>,
     /// The types being normalized.
     active: Vec<Ty>,
+    /// Whether a cycle or depth limit cut occurred within the current frame.
+    cut: bool,
 }
 
 impl FieldNormalizer<'_> {
+    fn bind_output_params(&mut self, imp: ImplId, binds: &mut Vec<Option<Ty>>, depth: u32) {
+        let projections = self.sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
+        if projections.is_empty() || binds.iter().all(Option::is_some) {
+            return;
+        }
+        let mut progress = true;
+        while progress && binds.iter().any(Option::is_none) {
+            progress = false;
+            for p in projections {
+                let known: Vec<Ty> = binds.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
+                let projected = Ty::alias(p.alias).subst(&known);
+                if projected.has_error() || projected.has_infer() {
+                    continue;
+                }
+                let ty = self.go(projected, depth);
+                if ty.has_error() || matches!(ty.kind(), TyKind::Alias(_)) {
+                    continue;
+                }
+                let mut found = binds.clone();
+                if traits::match_ty(p.ty, ty, &mut found) && found != *binds {
+                    *binds = found;
+                    progress = true;
+                }
+            }
+        }
+    }
+
     /// Whether the bounds of `imp`, with generic arguments `binds`, hold:
     /// `Some(true)` if they surely do, `Some(false)` if they may (on
     /// parameters, or on types with the compiler's own impls, which only
     /// the items know), `None` if one does not.
     fn bounds_hold(&mut self, imp: ImplId, binds: &[Option<Ty>], depth: u32) -> Option<bool> {
         let sigs = self.sigs;
-        let preds = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
-        let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
-        if preds.is_empty() && projections.is_empty() {
-            return Some(true);
+        // Reject unbound or error-tainted impl parameters rather than letting
+        // `Ty::ERROR` silently satisfy predicates or equalities.
+        if binds.iter().any(|b| b.is_none_or(Ty::has_error)) {
+            return None;
         }
         let known: Vec<Ty> = binds.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
         let mut definite = true;
+        // Check implicit `Sized` bounds of the impl's parameters.
+        for (index, &ty) in known.iter().enumerate() {
+            if sigs.impl_index.maybe_unsized(imp, index as u32) {
+                continue;
+            }
+            let tail = self.go(sigs.structural_tail(ty), depth + 1);
+            match sigs.metadata(tail) {
+                Metadata::Thin => {}
+                Metadata::Generic(_) => definite = false,
+                Metadata::Length | Metadata::VTable => return None,
+            }
+        }
+        let preds = sigs.impl_predicates.get(imp).map_or(&[][..], |p| p);
+        let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
+        if preds.is_empty() && projections.is_empty() {
+            return Some(definite);
+        }
         for p in preds {
             let p = p.subst(&known);
             definite &= self.may_hold(p, depth + 1)?;
         }
-        // An equality that decides one of the block's own parameters rules
-        // nothing out.
         for p in projections {
             let p = p.subst(&known);
-            if p.is_tautology() || p.ty.has_error() || Ty::alias(p.alias).has_error() {
+            if p.is_tautology() {
                 continue;
+            }
+            if p.ty.has_error() || Ty::alias(p.alias).has_error() {
+                return None;
             }
             let actual = self.go(Ty::alias(p.alias), depth + 1);
             let expected = self.go(p.ty, depth + 1);
+            if actual.has_error() || expected.has_error() {
+                return None;
+            }
+            if actual == expected || crate::fn_regions::same_shape(actual, expected) {
+                continue;
+            }
             if !flux_ty_ir::overlap(actual, expected) {
                 return None;
             }
+            definite = false;
         }
         Some(definite)
     }
@@ -284,11 +371,16 @@ impl FieldNormalizer<'_> {
                 TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) | TyKind::Infer(_)
             )
         };
-        if p.self_ty == Ty::ERROR || p.trait_ref.args.contains(&Ty::ERROR) {
-            return Some(true);
+        if p.self_ty.has_error() || p.trait_ref.args.iter().any(|ty| ty.has_error()) {
+            return None;
         }
         if Some(p.trait_ref.trait_) == sigs.builtins.sized {
-            return Some(!sigs.is_unsized(p.self_ty));
+            let tail = self.go(sigs.structural_tail(p.self_ty), depth + 1);
+            return match sigs.metadata(tail) {
+                Metadata::Thin => Some(true),
+                Metadata::Generic(_) => Some(false),
+                Metadata::Length | Metadata::VTable => None,
+            };
         }
         if rigid(p.self_ty) || depth > MAY_HOLD_RECURSION_LIMIT {
             return Some(false);
@@ -315,9 +407,10 @@ impl FieldNormalizer<'_> {
         args.extend_from_slice(p.trait_ref.args);
         let mut found = None;
         for imp in sigs.impl_index.matching_of(p.trait_ref.trait_, p.self_ty) {
-            let Some(binds) = match_header(sigs, imp, p.trait_ref.trait_, &args) else {
+            let Some(mut binds) = match_header(sigs, imp, p.trait_ref.trait_, &args) else {
                 continue;
             };
+            self.bind_output_params(imp, &mut binds, depth + 1);
             match self.bounds_hold(imp, &binds, depth) {
                 Some(true) => return Some(true),
                 Some(false) => found = Some(false),
@@ -339,16 +432,24 @@ impl FieldNormalizer<'_> {
     /// `ty` with each associated type of known types replaced by what
     /// their trait's `impl` block for them says it is.
     fn go(&mut self, ty: Ty, depth: u32) -> Ty {
-        if !ty.has_aliases() || depth > TYPE_RECURSION_LIMIT || self.active.contains(&ty) {
+        if !ty.has_aliases() {
+            return ty;
+        }
+        if depth > TYPE_RECURSION_LIMIT || self.active.contains(&ty) {
+            self.cut = true;
             return ty;
         }
         if let Some(&done) = self.done.get(&ty) {
             return done;
         }
+        let outer_cut = std::mem::replace(&mut self.cut, false);
         self.active.push(ty);
         let normalized = self.normalize(ty, depth + 1);
         self.active.pop();
-        self.done.insert(ty, normalized);
+        if !self.cut {
+            self.done.insert(ty, normalized);
+        }
+        self.cut |= outer_cut;
         normalized
     }
 
@@ -362,6 +463,12 @@ impl FieldNormalizer<'_> {
                 if Some(alias.trait_) == sigs.builtins.fn_once {
                     if let Some(sig) = args[0].fn_sig()
                         && !sig.is_unsafe
+                        && !sig.is_variadic
+                        && sig.abi == flux_hir::Abi::Rust
+                        && !matches!(
+                            args[0].kind(),
+                            TyKind::FnDef(def) if sigs.builtins.has_target_features(def.function)
+                        )
                     {
                         break 'alias self.go(sig.ret(), depth);
                     }
@@ -376,7 +483,7 @@ impl FieldNormalizer<'_> {
                     let bounds = traits::dyn_bounds(sigs, args[0], d);
                     if bounds.iter().any(|p| {
                         p.trait_ref.trait_ == alias.trait_ && p.trait_ref.args == &args[1..]
-                    }) && let Some(t) = d.assoc(alias.name)
+                    }) && let Some(t) = d.assoc_for(alias.trait_, alias.name)
                     {
                         break 'alias self.go(t, depth);
                     }
@@ -387,15 +494,28 @@ impl FieldNormalizer<'_> {
                         break 'alias self.go(p.ty, depth);
                     }
                 }
+                if let TyKind::Opaque(opaque) = args[0].kind() {
+                    if let Some(p) = traits::opaque_projections(sigs, opaque)
+                        .into_iter()
+                        .find(|p| p.alias == alias)
+                    {
+                        break 'alias self.go(p.ty, depth);
+                    }
+                    if traits::opaque_bounds(sigs, opaque).contains(&traits::alias_predicate(alias))
+                    {
+                        break 'alias Ty::alias(alias);
+                    }
+                }
                 // The one block whose header matches and whose bounds can
                 // hold, as [`traits::select_impl`] picks it: one whose
                 // bounds surely hold, else, for a type whose shape picks
                 // it, the only one whose bounds may (on parameters).
                 let mut judged = Vec::new();
                 for imp in sigs.impl_index.matching_of(alias.trait_, args[0]) {
-                    let Some(binds) = match_header(sigs, imp, alias.trait_, args) else {
+                    let Some(mut binds) = match_header(sigs, imp, alias.trait_, args) else {
                         continue;
                     };
+                    self.bind_output_params(imp, &mut binds, depth);
                     let Some(definite) = self.bounds_hold(imp, &binds, 0) else {
                         continue;
                     };
@@ -425,79 +545,30 @@ impl FieldNormalizer<'_> {
                     (0, 1) if !rigid => judged.into_iter().next(),
                     _ => None,
                 };
-                if let Some((imp, binds, _)) = chosen
+                if let Some((imp, mut binds, _)) = chosen
                     && let Some(t) = traits::impl_type(sigs, imp, alias.name)
                 {
-                    let mut binds = binds;
-                    // Parameters only the block's bounds' associated
-                    // types decide (`T` in `impl<'a, T, I: Iterator<Item
-                    // = &'a T>> Iterator for Copied<I>`), from what
-                    // those are for the known ones.
-                    let projections = sigs.impl_projections.get(imp).map_or(&[][..], |p| p);
                     let rhs_owner_params = sigs
                         .impl_families
                         .get(imp)
                         .and_then(|families| families.iter().find(|(name, _)| *name == alias.name))
-                        .map_or_else(|| max_param(t), |(_, family)| family.owner_params);
-                    let needed = projections
-                        .iter()
-                        .map(|p| max_param(p.ty))
-                        .chain([rhs_owner_params])
-                        .max()
-                        .unwrap_or(0) as usize;
-                    if binds.len() < needed {
-                        binds.resize(needed, None);
+                        .map_or_else(|| max_param(t), |(_, family)| family.owner_params)
+                        as usize;
+                    if binds.len() < rhs_owner_params {
+                        binds.resize(rhs_owner_params, None);
+                        self.bind_output_params(imp, &mut binds, depth);
                     }
-                    let mut progress = true;
-                    while progress && binds.iter().any(Option::is_none) {
-                        progress = false;
-                        for p in projections {
-                            let known: Vec<Ty> =
-                                binds.iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
-                            let projected = Ty::alias(p.alias).subst(&known);
-                            // Unbound impl parameters became errors during
-                            // substitution. Caller parameters are valid inputs
-                            // to a projection, including in a closure's parent
-                            // arguments when its return determines a field type.
-                            if projected.has_error() || projected.has_infer() {
-                                continue;
-                            }
-                            let ty = self.go(projected, depth);
-                            if ty.has_error() || matches!(ty.kind(), TyKind::Alias(_)) {
-                                continue;
-                            }
-                            let mut found = binds.clone();
-                            if traits::match_ty(p.ty, ty, &mut found) && found != binds {
-                                binds = found;
-                                progress = true;
-                            }
+                    if binds.iter().all(|b| b.is_some_and(|ty| !ty.has_error())) {
+                        let binds: Vec<Ty> = binds.into_iter().flatten().collect();
+                        if let Some(t) = traits::instantiate_impl_type(sigs, imp, alias, &binds) {
+                            break 'alias self.go(t, depth);
                         }
-                    }
-                    let binds: Vec<Ty> =
-                        binds.into_iter().map(|b| b.unwrap_or(Ty::ERROR)).collect();
-                    if let Some(t) = traits::instantiate_impl_type(sigs, imp, alias, &binds) {
-                        break 'alias self.go(t, depth);
                     }
                 }
                 Ty::alias(alias)
             }
-            TyKind::Tuple(list) => {
-                Ty::new(TyKind::Tuple(ty::map_list(list, |t| self.go(t, depth))))
-            }
-            TyKind::Adt(adt, list) => {
-                let list = ty::map_list(list, |t| self.go(t, depth));
-                Ty::new(TyKind::Adt(adt, list))
-            }
-            TyKind::Closure(id, list) => {
-                let list = ty::map_list(list, |t| self.go(t, depth));
-                Ty::new(TyKind::Closure(id, list))
-            }
-            TyKind::Ref(m, t) => Ty::new(TyKind::Ref(m, self.go(t, depth))),
-            TyKind::RawPtr(m, t) => Ty::raw_ptr(m, self.go(t, depth)),
             TyKind::Array(t, len) => Ty::array_of(self.go(t, depth), len),
-            TyKind::Slice(t) => Ty::slice(self.go(t, depth)),
-            TyKind::FnDef(_) | TyKind::FnPtr(_) => ty.map_fn(|t| self.go(t, depth)),
-            _ => ty,
+            _ => ty.map_children(|t| self.go(t, depth)),
         }
     }
 }
@@ -544,4 +615,181 @@ pub fn object_unsize(sigs: &Signatures, mut from: Ty, mut to: Ty) -> Option<(Ty,
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flux_hir::{Abi, ItemTree, SourceDb};
+    use flux_intern::Symbol;
+    use flux_ty_ir::{DynTy, FnSigTy, TraitRef};
+
+    #[test]
+    fn field_types_scope_allows_non_lifo_drops() {
+        let strukt = StructId::from_raw(0);
+        let mut first = Signatures::default();
+        first.structs.insert(strukt, Ty::list(&[Ty::BOOL]));
+        let mut second = Signatures::default();
+        second.structs.insert(strukt, Ty::list(&[Ty::CHAR]));
+        let ty = Ty::adt(strukt, Symbol::intern("S"), &[]);
+
+        let outer = remember_field_types(&first);
+        assert_eq!(fields(&first, ty), Some(Ty::list(&[Ty::BOOL])));
+        let inner = remember_field_types(&second);
+        assert_eq!(fields(&second, ty), Some(Ty::list(&[Ty::CHAR])));
+        drop(outer);
+        first.structs.insert(strukt, Ty::list(&[Ty::UNIT]));
+        drop(inner);
+        assert_eq!(fields(&first, ty), Some(Ty::list(&[Ty::UNIT])));
+    }
+
+    #[test]
+    fn field_normalizer_handles_sized_dyn_opaque_and_extern_abi() {
+        let mut db = SourceDb::new();
+        let root = db.add(
+            "fnorm.rs",
+            r#"
+            #[lang = "sized"] trait Sized {}
+            #[lang = "fn_once"] trait FnOnce<Args> { type Output; }
+            trait Sup1 { type Item; }
+            trait Sup2 { type Item; }
+            trait Comb: Sup1 + Sup2 {}
+            struct Holder<T>(T);
+            "#,
+        );
+        let items = ItemTree::new(&mut db, root, Symbol::intern("fnorm"), true);
+        let sized = items.lang_traits[&flux_intern::sym::sized];
+        let fn_once = items.lang_traits[&Symbol::intern("fn_once")];
+        let sup1 = items
+            .traits
+            .iter()
+            .find(|(_, t)| t.name.as_str() == "Sup1")
+            .unwrap()
+            .0;
+        let sup2 = items
+            .traits
+            .iter()
+            .find(|(_, t)| t.name.as_str() == "Sup2")
+            .unwrap()
+            .0;
+        let comb = items
+            .traits
+            .iter()
+            .find(|(_, t)| t.name.as_str() == "Comb")
+            .unwrap()
+            .0;
+        let mut sigs = Signatures {
+            builtins: flux_ty_ir::Builtins::of(&items),
+            ..Default::default()
+        };
+        sigs.traits.insert(
+            comb,
+            flux_ty_ir::TraitSig {
+                supertraits: Box::new([
+                    TraitRef {
+                        trait_: sup1,
+                        name: Symbol::intern("Sup1"),
+                        args: &[],
+                    },
+                    TraitRef {
+                        trait_: sup2,
+                        name: Symbol::intern("Sup2"),
+                        args: &[],
+                    },
+                ]),
+                ..Default::default()
+            },
+        );
+        let sized_ref = TraitRef {
+            trait_: sized,
+            name: Symbol::intern("Sized"),
+            args: &[],
+        };
+        let mut norm = FieldNormalizer {
+            sigs: &sigs,
+            done: FxHashMap::default(),
+            active: Vec::new(),
+            cut: false,
+        };
+        // `str: Sized` is refuted (`None`), `Param: Sized` is non-definite (`Some(false)`),
+        // `bool: Sized` is definite (`Some(true)`).
+        assert_eq!(norm.may_hold(sized_ref.with_self(Ty::STR), 0), None);
+        assert_eq!(
+            norm.may_hold(sized_ref.with_self(Ty::param(0, Symbol::intern("T"))), 0),
+            Some(false)
+        );
+        assert_eq!(norm.may_hold(sized_ref.with_self(Ty::BOOL), 0), Some(true));
+
+        // Same-named associated types on supertraits are disambiguated by owning `TraitId`.
+        let item = Symbol::intern("Item");
+        let dyn_ty = Ty::new(TyKind::Dynamic(DynTy {
+            callable: None,
+            quantified: None,
+            auto_traits: &[],
+            trait_: comb,
+            name: Symbol::intern("Comb"),
+            args: &[],
+            assoc_traits: flux_ty_ir::trait_id_list(&[sup1, sup2]),
+            assoc_names: flux_ty_ir::symbol_list(&[item, item]),
+            assoc_tys: Ty::list(&[Ty::BOOL, Ty::CHAR]),
+        }));
+        let alias1 = Ty::alias(traits::alias_of(
+            &items,
+            TraitRef {
+                trait_: sup1,
+                name: Symbol::intern("Sup1"),
+                args: &[],
+            },
+            dyn_ty,
+            item,
+        ));
+        let alias2 = Ty::alias(traits::alias_of(
+            &items,
+            TraitRef {
+                trait_: sup2,
+                name: Symbol::intern("Sup2"),
+                args: &[],
+            },
+            dyn_ty,
+            item,
+        ));
+        assert_eq!(norm.go(alias1, 0), Ty::BOOL);
+        assert_eq!(norm.go(alias2, 0), Ty::CHAR);
+
+        // `extern "C" fn() -> bool` does NOT implement `FnOnce`, so its `Output` must not normalize.
+        let c_fn = Ty::new(TyKind::FnPtr(FnSigTy {
+            abi: Abi::C,
+            ..FnSigTy::new(&[], Ty::BOOL, false)
+        }));
+        let c_out = Ty::alias(traits::alias_of(
+            &items,
+            TraitRef {
+                trait_: fn_once,
+                name: Symbol::intern("FnOnce"),
+                args: Ty::list(&[Ty::UNIT]),
+            },
+            c_fn,
+            Symbol::intern("Output"),
+        ));
+        assert_eq!(norm.go(c_out, 0), c_out);
+
+        // Normalization descends into `Dynamic` and `Opaque` containers.
+        let opaque = Ty::opaque(flux_ty_ir::OpaqueTy {
+            function: flux_hir::FunctionId::from_raw(0),
+            index: 0,
+            name: Symbol::intern("impl Tr"),
+            args: Ty::list(&[alias1]),
+            lifetimes: 0,
+        });
+        assert_eq!(
+            norm.go(opaque, 0),
+            Ty::opaque(flux_ty_ir::OpaqueTy {
+                function: flux_hir::FunctionId::from_raw(0),
+                index: 0,
+                name: Symbol::intern("impl Tr"),
+                args: Ty::list(&[Ty::BOOL]),
+                lifetimes: 0,
+            })
+        );
+    }
 }

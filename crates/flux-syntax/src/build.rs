@@ -255,26 +255,43 @@ impl Builder<'_, '_> {
     }
 
     /// How many of the `n_trivia` tokens ahead belong to the item that
-    /// starts after them: its comments, unless a blank line or an inner
-    /// doc comment (`//!`) separates them.
+    /// starts after them: its outer doc comments (even across blank lines),
+    /// and ordinary comments unless a blank line or an inner doc comment
+    /// (`//!`, `/*!`) separates them.
     fn n_attached_trivia(&self, n_trivia: usize) -> usize {
         // Usually only whitespace: no need to look for blank lines.
         if !self.kinds[self.read..self.read + n_trivia].contains(&COMMENT) {
             return 0;
         }
         let mut attached = 0;
+        let mut seen_blank_line = false;
         for back in 0..n_trivia {
             let i = self.read + n_trivia - 1 - back;
             let text = &self.text[self.starts[i] as usize..self.starts[i + 1] as usize];
             match self.kinds[i] {
-                WHITESPACE if text.contains("\n\n") || text.contains("\n\r\n") => break,
-                COMMENT if text.starts_with("//!") || text.starts_with("/*!") => break,
-                COMMENT => attached = back + 1,
+                WHITESPACE if has_blank_line(text) => seen_blank_line = true,
+                COMMENT => match crate::lexer::doc_comment(text) {
+                    Some(true) => break,
+                    Some(false) => attached = back + 1,
+                    None if !seen_blank_line => attached = back + 1,
+                    None => {}
+                },
+                SHEBANG | FRONTMATTER => break,
                 _ => {}
             }
         }
         attached
     }
+}
+
+/// Whether a whitespace token spans at least one blank line (two newlines,
+/// possibly with horizontal whitespace between them).
+fn has_blank_line(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(first) = memchr::memchr(b'\n', bytes) else {
+        return false;
+    };
+    memchr::memchr(b'\n', &bytes[first + 1..]).is_some()
 }
 
 #[cfg(test)]

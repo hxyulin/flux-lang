@@ -322,7 +322,8 @@ impl Builder<'_> {
                 let item = items.impls.get(flux_arena::Idx::from_raw(raw))?;
                 let mut key = self.module(item.module, depth)?;
                 append(&mut key, b"impl-header");
-                key.extend_from_slice(self.impl_header(item.file, item.self_range)?);
+                let header = self.impl_header(item.file, item.self_range)?;
+                append(&mut key, header);
                 return Some(key);
             }
             _ => return None,
@@ -437,6 +438,30 @@ mod tests {
                 f.name
             );
         }
+    }
+
+    #[test]
+    fn duplicate_impl_header_does_not_prefix_match_unrelated_where_impl() {
+        let (items, krate) = graph(
+            "struct S; impl S { fn a() {} } impl S { fn b() {} } impl S where u8: Copy { fn c() {} }",
+        );
+        let keys = DefinitionKeys::new(&items, &[(krate, b"package")]);
+        let find = |name: &str| {
+            items
+                .functions
+                .iter()
+                .find(|(_, f)| {
+                    f.name.as_str() == name && items.modules[f.loc.module].krate == krate
+                })
+                .unwrap()
+                .0
+        };
+        assert!(keys.key(IdKind::Function, find("a").into_raw()).is_none());
+        assert!(keys.key(IdKind::Function, find("b").into_raw()).is_none());
+        assert!(
+            keys.key(IdKind::Function, find("c").into_raw()).is_some(),
+            "length-prefixed impl headers must not treat `impl S` as a raw prefix of `impl S where ...`"
+        );
     }
 
     #[test]

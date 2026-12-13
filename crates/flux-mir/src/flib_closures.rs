@@ -1,6 +1,6 @@
 //! Independently decoded closure MIR groups for large crate archives.
 
-use super::{ClosureRow, validate_closure_body};
+use super::{ClosureRow, encode_stripped_body, validate_closure_body};
 use crate::{Body, FileMir};
 use flux_hir::ItemTree;
 use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error};
@@ -20,7 +20,7 @@ pub(super) fn encode(
         e.independent_records(|record| {
             for (key, body) in group {
                 key.encode(record)?;
-                body.encode(record)?;
+                encode_stripped_body(body, record)?;
             }
             Ok(())
         })?;

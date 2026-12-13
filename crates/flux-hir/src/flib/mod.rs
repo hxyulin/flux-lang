@@ -957,6 +957,7 @@ impl<K: Encode + Eq + std::hash::Hash, V: Encode, S: std::hash::BuildHasher> Enc
             // Lend the map to the scratch encoder: cloning it per entry made
             // encoding quadratic in the number of mapped items.
             let mut wire = Encoder::with_ids(std::mem::take(&mut e.ids));
+            wire.positions = e.positions.clone();
             wire.depth = e.depth;
             let encoded = key.encode(&mut wire);
             e.ids = std::mem::take(&mut wire.ids);

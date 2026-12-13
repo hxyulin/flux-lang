@@ -194,6 +194,25 @@ impl Body {
                 )
         })
     }
+    /// Clears borrow-checking metadata no longer needed after MIR checking.
+    pub(crate) fn strip_borrowck_metadata(&mut self) {
+        self.region_annotations.clear();
+        self.region_annotations.shrink_to_fit();
+        self.region_relations.clear();
+        self.region_relations.shrink_to_fit();
+        self.call_regions = ArenaMap::new();
+        self.item_callees = ArenaMap::new();
+        self.item_reifications = ArenaMap::new();
+        self.operand_type_args = ArenaMap::new();
+        self.live_drops.clear();
+        self.live_drops.shrink_to_fit();
+        self.capture_uses.clear();
+        self.capture_uses.shrink_to_fit();
+        for constant in &mut self.inline_constants {
+            constant.strip_borrowck_metadata();
+        }
+    }
+
     /// Make unreachable blocks inert without changing block indices.
     pub(crate) fn discard_unreachable(&mut self) {
         if self.blocks.is_empty() {
