@@ -216,17 +216,6 @@ fn suggest_inlining(module: &mut Module) {
     }
 }
 
-/// How many instructions inlining may copy. keel's default, half of the
-/// module, runs out in Rust code: most of a module is small generic functions
-/// that disappear once inlined and cleaned up.
-fn inline_allowance(module: &Module) -> usize {
-    4 * module
-        .functions
-        .iter()
-        .map(|function| function.layout_insts().count())
-        .sum::<usize>()
-}
-
 fn optimize_pipeline(
     module: &mut Module,
     schedule: &[&str],
@@ -238,7 +227,6 @@ fn optimize_pipeline(
     }
     pipeline(schedule)?
         .context(context)
-        .inline_allowance(inline_allowance(module))
         .workers(workers::limit())
         .run(module)
         .map_err(Error::optimize)
@@ -293,7 +281,6 @@ fn record(
     let mut report = OptimizationReport::default();
     let result = pipeline(schedule)?
         .context(context)
-        .inline_allowance(inline_allowance(module))
         .report(&mut report)
         .run(module);
     std::fs::write(stem.with_extension("json"), report.to_json()).map_err(io)?;
