@@ -364,27 +364,36 @@ pub(super) fn run<'scope>(
         // A host job can regenerate inputs after the probe read them.
         let _ = graph.current();
     }
-    // Under the workspace lock, only schedule independent jobs together if
-    // no previous host outputs can be consumed. On a partial rebuild a script
-    // can change a sibling's inputs after its freshness check.
-    let cold_hosts = !reused_hosts
-        && serial_macro_hosts
-        && jobs > 1
-        && shared_build_scripts.is_empty()
-        && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_COLD_HOSTS").is_some()
-        && selected.iter().enumerate().all(|(index, selected)| {
-            !selected
-                || matches!(
-                    root.join(unit_name(&plan, index, &version)).try_exists(),
-                    Ok(false)
-                )
-        });
-    if cold_hosts && start.is_some() {
-        eprintln!("scheduling cold native hosts in parallel");
-    }
+    // Fresh Flux hosts are checked one at a time, in plan order, and share
+    // one observation of the link inputs. The first host that has to compile
+    // or run moves the rest to workers: from then on, independent hosts run
+    // together, as Cargo runs them, and each captures its own link inputs.
+    let mut parallel_hosts = false;
+    // A macro host compiles its entire source graph on one thread and keeps
+    // it in memory. Limit the graphs that are live at once.
+    let host_graph_limit = (jobs / 4).max(2);
+    let mut host_graphs = 0;
     // Workers can share SDK discovery, but must capture their own link inputs.
     let worker_inputs = crate::host_cache::LinkInputs::new(false);
-    std::thread::scope(|scope| -> Result<()> {
+    // Build scripts decide the configuration, generated sources and link
+    // inputs of the target crates, so the target graph waits for all of
+    // them. Macro hosts only supply the exports of their own macro crates.
+    // In a build that has to compile a macro host, the target graph starts
+    // beside the hosts and shares the job budget with them.
+    let overlap_root = build.filter(|_| {
+        native_macros
+            && jobs > 1
+            && !options.check_mode
+            && !options.test_mode
+            && plan.root_units.len() == 1
+            && plan.units[plan.root_units[0]].target.kind != "proc-macro"
+    });
+    let mut target_graph = None;
+    type HostExports = std::sync::mpsc::Sender<(usize, Vec<flux_hir::ProcMacro>)>;
+    let mut late_hosts: Option<(HostExports, Arc<std::sync::atomic::AtomicUsize>)> = None;
+    let mut host_capacity = jobs;
+    let outer = scope;
+    let hosts_result = std::thread::scope(|scope| -> Result<()> {
         let mut running = 0;
         let mut failure = None;
         let mut early_failure = None;
@@ -392,12 +401,24 @@ pub(super) fn run<'scope>(
         loop {
             for (index, result) in received.take().into_iter().chain(completions.try_iter()) {
                 running -= std::mem::take(&mut reservations[index]);
+                if native_macros && plan.units[index].target.kind == "proc-macro" {
+                    host_graphs -= 1;
+                }
                 match result {
                     Ok(output) => {
                         if let Some(output) = output {
                             outputs[index] = output;
                         }
                         done[index] = true;
+                        if let Some((hosts, host_jobs)) = &late_hosts {
+                            let remaining = (0..plan.units.len())
+                                .filter(|&index| selected[index] && !done[index])
+                                .count();
+                            host_capacity = host_capacity.min(remaining);
+                            release_host_jobs(host_jobs, host_capacity);
+                            let exports = outputs[index].macros.clone().unwrap_or_default();
+                            let _: std::result::Result<_, _> = hosts.send((index, exports));
+                        }
                     }
                     Err(error) => {
                         if early_considered.contains(&index) {
@@ -450,7 +471,7 @@ pub(super) fn run<'scope>(
                     });
                 }
                 if failure.is_none() {
-                    if serial_macro_hosts && !cold_hosts {
+                    if serial_macro_hosts && !parallel_hosts {
                         if parallel_fresh_hosts {
                             let ready: Vec<_> = (0..plan.units.len())
                                 .filter(|&index| ready(&started, index))
@@ -499,8 +520,21 @@ pub(super) fn run<'scope>(
                                 parallel_fresh_hosts = false;
                             }
                         }
-                        // Keep the Flux macro-host path in its original order.
                         if let Some(index) = (0..plan.units.len()).find(|&i| ready(&started, i)) {
+                            // A host without a directory was never built.
+                            if jobs > 1
+                                && (host.link_inputs.cleared()
+                                    || matches!(
+                                        root.join(unit_name(&plan, index, &version)).try_exists(),
+                                        Ok(false)
+                                    ))
+                            {
+                                parallel_hosts = true;
+                                if start.is_some() {
+                                    eprintln!("scheduling native hosts in parallel");
+                                }
+                                continue;
+                            }
                             started[index] = true;
                             let host = HostSettings {
                                 shared_dependencies: shared_build_scripts.contains(&index),
@@ -518,25 +552,26 @@ pub(super) fn run<'scope>(
                             continue;
                         }
                     } else {
-                        let ready_hosts: Vec<_> = (0..plan.units.len())
+                        // Macro hosts take the longest and target crates
+                        // wait for them, so they start before ready scripts.
+                        let mut ready_hosts: Vec<_> = (0..plan.units.len())
                             .filter(|&index| {
-                                (script(index) || cold_hosts) && ready(&started, index)
+                                (script(index) || parallel_hosts) && ready(&started, index)
                             })
                             .collect();
+                        ready_hosts.sort_by_key(|&index| script(index));
                         let ready_count = ready_hosts.len();
                         for (position, index) in ready_hosts.into_iter().enumerate() {
-                            if running == jobs {
+                            if running >= host_capacity {
                                 break;
                             }
                             let shared_dependencies = shared_build_scripts.contains(&index);
                             let compile_jobs = if !script(index) {
-                                // A macro host compiles its entire source graph
-                                // in one worker. Limit live graphs to two.
-                                let slots = jobs.div_ceil(2);
-                                if slots > jobs - running {
+                                if host_graphs == host_graph_limit {
                                     continue;
                                 }
-                                slots
+                                host_graphs += 1;
+                                1
                             } else if shared_dependencies {
                                 // Leave a slot for each other ready script.
                                 let other_scripts = ready_count - position - 1;
@@ -550,7 +585,7 @@ pub(super) fn run<'scope>(
                             let host = HostSettings {
                                 shared_dependencies,
                                 compile_jobs,
-                                link_inputs: if cold_hosts {
+                                link_inputs: if parallel_hosts {
                                     &worker_inputs
                                 } else {
                                     host.link_inputs
@@ -656,13 +691,89 @@ pub(super) fn run<'scope>(
                     reservations[index] = 1;
                 }
             }
+            if failure.is_none()
+                && parallel_hosts
+                && target_graph.is_none()
+                && running != 0
+                && running < jobs
+                && let Some(build) = overlap_root
+            {
+                let waiting = |index: usize| selected[index] && !done[index];
+                let pending: BTreeSet<usize> = (0..plan.units.len())
+                    .filter(|&index| waiting(index))
+                    .collect();
+                let host = |index: usize| root.join(unit_name(&plan, index, &version)).join("host");
+                if (pending.iter()).all(|&index| plan.units[index].target.kind == "proc-macro")
+                    && pending
+                        .iter()
+                        .any(|&index| matches!(host(index).try_exists(), Ok(false)))
+                {
+                    // The target graph reads finished outputs. A waiting macro
+                    // crate has its host's path, and gets the exports later.
+                    let mut inputs = outputs.clone();
+                    for &index in &pending {
+                        inputs[index] = Output {
+                            artifact: Some(host(index)),
+                            macros: Some(Vec::new()),
+                            ..Output::default()
+                        };
+                    }
+                    host_capacity = pending.len().min(host_graph_limit).clamp(running, jobs - 1);
+                    let host_jobs = Arc::new(std::sync::atomic::AtomicUsize::new(host_capacity));
+                    let (sender, hosts) = std::sync::mpsc::channel();
+                    let late = LateHosts {
+                        units: pending,
+                        hosts,
+                        host_jobs: Arc::clone(&host_jobs),
+                    };
+                    late_hosts = Some((sender, host_jobs));
+                    if start.is_some() {
+                        eprintln!("started the target graph beside the macro hosts");
+                    }
+                    let plan = Arc::clone(&plan);
+                    let rustc = version.clone();
+                    let root_unit = plan.root_units[0];
+                    target_graph = Some(
+                        std::thread::Builder::new()
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn_scoped(outer, move || {
+                                let _strategy = crate::builtins::strategy_scope(panic_strategy)?;
+                                let prepared = Prepared {
+                                    version: 1,
+                                    kind: "flux-native-prepared",
+                                    rustc,
+                                    macro_host_compiler: "flux",
+                                    plan: &plan,
+                                    outputs: inputs,
+                                };
+                                compile_root(
+                                    &prepared,
+                                    root_unit,
+                                    build,
+                                    jobs,
+                                    super::build::Mode::Build(None),
+                                    &OnceLock::new(),
+                                    &BTreeMap::new(),
+                                    Some(late),
+                                )
+                            })
+                            .map_err(|error| format!("cannot start the target graph: {error}"))?,
+                    );
+                }
+            }
             if running == 0 {
                 break;
             }
             received = Some(completions.recv().map_err(|e| e.to_string())?);
         }
         failure.or(early_failure).map_or(Ok(()), Err)
-    })?;
+    });
+    // No host job is left. A macro crate still waiting has a failed host.
+    if let Some((hosts, host_jobs)) = late_hosts {
+        release_host_jobs(&host_jobs, 0);
+        drop(hosts);
+    }
+    hosts_result?;
     if done.iter().any(|d| !d) {
         return Err("native host units depend on each other in a cycle".into());
     }
@@ -752,6 +863,16 @@ pub(super) fn run<'scope>(
                     start.elapsed()
                 );
             }
+            if let Some(graph) = target_graph {
+                let status = graph.join().expect("target graph panicked")?;
+                if status != ExitCode::SUCCESS {
+                    return Ok(status);
+                }
+                if let Some(args) = &command_options.run_args {
+                    return run_binary(&prepared, options, args);
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             if let Some(graph) = early_graph
                 && let &[root] = prepared.plan.root_units.as_slice()
             {
@@ -763,6 +884,7 @@ pub(super) fn run<'scope>(
                     super::build::Mode::Check(Some(graph)),
                     &macro_server,
                     &early_libraries,
+                    None,
                 );
             }
             compile_plan(
@@ -776,6 +898,18 @@ pub(super) fn run<'scope>(
         }
         None => Ok(ExitCode::SUCCESS),
     }
+}
+
+/// Macro hosts that are still compiling when the target graph starts.
+struct LateHosts {
+    units: BTreeSet<usize>,
+    hosts: std::sync::mpsc::Receiver<(usize, Vec<flux_hir::ProcMacro>)>,
+    host_jobs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Gives the target graph the job slots that host jobs no longer use.
+fn release_host_jobs(host_jobs: &std::sync::atomic::AtomicUsize, used: usize) {
+    host_jobs.fetch_min(used, std::sync::atomic::Ordering::AcqRel);
 }
 
 struct HostToolchain<'scope> {
@@ -2335,6 +2469,7 @@ fn compile_plan(
                 mode,
                 macro_server,
                 early_libraries,
+                None,
             )
         })?;
         if status != ExitCode::SUCCESS {
@@ -2526,6 +2661,7 @@ fn target_source(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_root(
     prepared: &Prepared<'_>,
     root_unit: usize,
@@ -2534,6 +2670,7 @@ fn compile_root(
     mode: super::build::Mode<'_>,
     macro_server: &OnceLock<Result<PathBuf>>,
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
+    late_hosts: Option<LateHosts>,
 ) -> Result<ExitCode> {
     let plan = prepared.plan;
     if plan.units[root_unit].target.kind == "proc-macro" {
@@ -2742,6 +2879,13 @@ fn compile_root(
         }
     };
     let output = directory.join(name);
+    let late_macros = late_hosts.map(|late| super::build::LateMacros {
+        sources: (late.units.iter())
+            .filter_map(|unit| Some((*unit, *indices.get(unit)?)))
+            .collect(),
+        hosts: late.hosts,
+        host_jobs: late.host_jobs,
+    });
     super::build::run_with_early_libraries(
         &sources,
         root,
@@ -2752,6 +2896,7 @@ fn compile_root(
         &native,
         early_libraries,
         graph,
+        late_macros,
     )
 }
 

@@ -313,9 +313,16 @@ Build scripts receive the `-j` limit in `NUM_JOBS`.
 Flux compiles and runs build scripts, reusing their compiled executables and
 their output when inputs match. A rustc host unit is reused when its command, its dependencies' fingerprints, and every source
 file and environment variable in its rustc dep-info are unchanged; otherwise it
-is rebuilt. Independent rustc units run in parallel within the `-j` limit,
-while Flux compiles and runs build scripts on the driver thread. Host tools use
-optimization level 0. Target builds use dev or release optimization and their
+is rebuilt. Independent rustc units run in parallel within the `-j` limit.
+Flux checks fresh build scripts and macro hosts one at a time. Once one of
+them has to compile or run, the remaining independent host jobs run together
+within the `-j` limit, each after the build scripts and macro hosts it reads.
+At most a quarter of the jobs, and at least two, compile macro hosts at once,
+because each keeps its source graph in memory. In a `flux build` or `flux run`
+of one target that has to compile a macro host, the target crates start when
+the last build script finishes. A procedural macro crate and its dependents
+wait for its host, and the host jobs keep their share of the `-j` limit.
+Host tools use optimization level 0. Target builds use dev or release optimization and their
 `debug-assertions` setting. Build scripts receive the selected profile through
 `PROFILE`, `OPT_LEVEL` and `DEBUG`. Custom profiles, arbitrary profile settings
 and rustc wrappers are not interpreted. Paths depend only on the

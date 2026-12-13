@@ -787,12 +787,6 @@ clients:
   Host executables can grow. Build scripts and target code keep their
   selected optimization settings. Changing the host setting invalidates
   its cached executable.
-- `FLUX_EXPERIMENT_PARALLEL_COLD_HOSTS=1` lets the native driver build
-  independent Flux macro hosts and scripts together on the first run with
-  multiple jobs. Each macro host reserves half the job budget, rounded up,
-  to limit memory use. Dependencies still wait for their own prerequisites.
-  Existing host directories or shared build-script libraries keep the
-  normal scheduling order.
 - `FLUX_EXPERIMENT_PARALLEL_HOST_CHECK=1` checks cached build scripts and
   Flux proc-macro hosts in parallel when their prerequisites are ready.
   A cache miss falls back to the normal host execution order.

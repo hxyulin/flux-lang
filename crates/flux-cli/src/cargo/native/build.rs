@@ -30,6 +30,48 @@ struct Macro {
     descriptor: Vec<u8>,
 }
 
+impl Macro {
+    fn exports(exports: &[ProcMacro]) -> Result<Vec<Self>, String> {
+        exports
+            .iter()
+            .map(|export| {
+                Ok(Macro {
+                    name: export.name.to_string(),
+                    kind: match export.kind {
+                        ProcMacroKind::Function => "function",
+                        ProcMacroKind::Attribute => "attribute",
+                        ProcMacroKind::Derive => "derive",
+                    }
+                    .into(),
+                    helpers: export
+                        .helpers
+                        .as_ref()
+                        .map(|h| h.iter().map(ToString::to_string).collect()),
+                    descriptor: export
+                        .expander
+                        .flib_descriptor()
+                        .ok_or("procedural macro host has no persistent descriptor")?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Procedural macro crates whose hosts are still compiling when the target
+/// graph starts. Every other crate is scheduled as usual; these become ready
+/// when their host reports its exports.
+pub(super) struct LateMacros {
+    /// The source index of each waiting macro crate, by host job.
+    pub(super) sources: BTreeMap<usize, usize>,
+    /// The exports of each host job as it finishes, with its number. The
+    /// sender closes the channel when no host job is left. A crate still
+    /// waiting then has a failed host.
+    pub(super) hosts: std::sync::mpsc::Receiver<(usize, Vec<ProcMacro>)>,
+    /// Job slots the host jobs still occupy. It only decreases, and every
+    /// decrease is followed by a message on `hosts`.
+    pub(super) host_jobs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
 /// Reports a failed job during unwinding too, so the scheduler can stop
 /// waiting before the thread scope propagates the worker's panic.
 pub(super) struct JobCompletion<T> {
@@ -150,31 +192,8 @@ impl Request {
         cfg.extend(source.cfg.values.iter().map(|(k, v)| format!("{k}={v:?}")));
         let macros = source
             .host_macros
-            .as_ref()
-            .map(|exports| {
-                exports
-                    .iter()
-                    .map(|export| {
-                        Ok(Macro {
-                            name: export.name.to_string(),
-                            kind: match export.kind {
-                                ProcMacroKind::Function => "function",
-                                ProcMacroKind::Attribute => "attribute",
-                                ProcMacroKind::Derive => "derive",
-                            }
-                            .into(),
-                            helpers: export
-                                .helpers
-                                .as_ref()
-                                .map(|h| h.iter().map(ToString::to_string).collect()),
-                            descriptor: export
-                                .expander
-                                .flib_descriptor()
-                                .ok_or("procedural macro host has no persistent descriptor")?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-            })
+            .as_deref()
+            .map(Macro::exports)
             .transpose()?;
         Ok(Self {
             file: source.file.clone(),
@@ -460,6 +479,7 @@ pub(crate) fn run(
         native,
         &BTreeMap::new(),
         None,
+        None,
     )
 }
 
@@ -474,6 +494,7 @@ pub(super) fn run_with_early_libraries(
     native: &flux_codegen::NativeLink,
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
     graph: Option<preflight::Probe<'_>>,
+    late_macros: Option<LateMacros>,
 ) -> Result<ExitCode, String> {
     let parent = output.parent().ok_or("build output has no parent")?;
     let artifacts = FreshArtifacts::for_package_outputs(parent, output);
@@ -487,6 +508,7 @@ pub(super) fn run_with_early_libraries(
             shared_outputs: false,
             optimize_root: false,
             early_libraries,
+            late_macros,
             mode: Mode::Build(graph),
         },
         options,
@@ -525,6 +547,7 @@ pub(super) fn check(
             shared_outputs: false,
             optimize_root: false,
             early_libraries: &BTreeMap::new(),
+            late_macros: None,
             mode: Mode::Check(target.graph),
         },
         options,
@@ -555,6 +578,7 @@ pub(super) fn run_script(
             shared_outputs: true,
             optimize_root: options.optimize_build_script,
             early_libraries: &BTreeMap::new(),
+            late_macros: None,
             mode: Mode::Build(None),
         },
         BuildOptions {
@@ -584,6 +608,7 @@ struct Destination<'a, 'scope> {
     shared_outputs: bool,
     optimize_root: bool,
     early_libraries: &'a BTreeMap<PathBuf, PathBuf>,
+    late_macros: Option<LateMacros>,
     mode: Mode<'scope>,
 }
 
@@ -597,6 +622,7 @@ fn run_in_directory(
         shared_outputs,
         optimize_root,
         early_libraries,
+        late_macros,
         mode,
     }: Destination<'_, '_>,
     options: BuildOptions,
@@ -608,6 +634,16 @@ fn run_in_directory(
         Mode::Check(probe) => (true, probe, None),
         Mode::Build(probe) => (false, None, probe),
     };
+    // The reuse paths below read every request before the graph starts.
+    // With hosts still compiling, only the dependency scheduler runs.
+    let hosts_ready = late_macros.is_none();
+    let (late_sources, late_hosts, host_jobs) = match late_macros {
+        Some(late) => (late.sources, Some(late.hosts), Some(late.host_jobs)),
+        None => (BTreeMap::new(), None, None),
+    };
+    if !hosts_ready && check {
+        return Err("a check cannot start before its macro hosts".into());
+    }
     let sync_cache = !library
         && !check
         && !shared_outputs
@@ -672,6 +708,7 @@ fn run_in_directory(
         );
     }
     let checked_requests: BTreeMap<_, Request> = if !check
+        && hosts_ready
         && !shared_outputs
         && !options.optimized()
         && !options.fast_build
@@ -756,6 +793,7 @@ fn run_in_directory(
         && !library
         && !shared_outputs
         && !optimize_root
+        && hosts_ready
         && std::env::var_os("FLUX_EXPERIMENT_ADDITION_RELINK").is_some()
         && !options.optimized()
         && let Some(result) = addition::build(
@@ -1057,6 +1095,9 @@ fn run_in_directory(
     enum Phase {
         Metadata(PathBuf),
         Finished(bool),
+        /// A host job finished. Its macro crate, if it has one, can start.
+        Host(Vec<ProcMacro>),
+        HostsFinished,
     }
     // An executable's dependencies can start from each other's metadata. The
     // executable itself links their objects, so it waits for them to finish.
@@ -1129,6 +1170,7 @@ fn run_in_directory(
         && jobs > 1
         && !shared_outputs
         && early_libraries.is_empty()
+        && hosts_ready
         && std::env::var_os("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS").is_some()
         && output.is_file()
     {
@@ -1213,6 +1255,7 @@ fn run_in_directory(
     } else {
         !shared_outputs
             && !optimize_root
+            && hosts_ready
             && !crate::flib_build::whole_program_native(native)
             && std::env::var_os("FLUX_EXPERIMENT_REUSE_NATIVE_PREFIX").is_some()
             // On the first build after a check the binary can import the
@@ -1249,7 +1292,41 @@ fn run_in_directory(
     let mut failure = None;
     let mut diagnosed = false;
     let _pool = crate::backend_workers::open_pool(jobs);
+    // A waiting macro crate gets its request when its host reports.
+    let late_requests: BTreeMap<usize, std::sync::OnceLock<Request>> = late_sources
+        .values()
+        .filter(|index| requests.contains_key(index))
+        .map(|&index| (index, std::sync::OnceLock::new()))
+        .collect();
+    let mut hosts_running = late_hosts.is_some();
+    let host_jobs = || {
+        host_jobs.as_ref().map_or(0, |slots| {
+            slots
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(jobs - 1)
+        })
+    };
+    // Host jobs hold their slots in the pool too, so that backends cannot
+    // borrow them.
+    let mut withheld = host_jobs();
+    crate::backend_workers::reserve(withheld);
     std::thread::scope(|scope| -> Result<(), String> {
+        if let Some(hosts) = late_hosts {
+            let finished = finished.clone();
+            let late_sources = &late_sources;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    for (host, exports) in hosts {
+                        // Other host jobs only return their slot.
+                        let index = late_sources.get(&host).copied().unwrap_or(usize::MAX);
+                        if finished.send((index, Ok(Phase::Host(exports)))).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = finished.send((usize::MAX, Ok(Phase::HostsFinished)));
+                })
+                .map_err(|error| format!("cannot wait for macro hosts: {error}"))?;
+        }
         let one_ready_library = || {
             requests
                 .keys()
@@ -1270,6 +1347,7 @@ fn run_in_directory(
             && pipeline
             && !library
             && !options.optimized()
+            && hosts_ready
             && crate::daemon::serving()
             && jobs >= 4
             && requests.len() - done.len() <= jobs
@@ -1300,9 +1378,17 @@ fn run_in_directory(
             None
         };
         loop {
+            let slots = host_jobs();
+            crate::backend_workers::unreserve(withheld.saturating_sub(slots));
+            withheld = withheld.min(slots);
+            // Host jobs still compiling keep their part of the job budget.
+            let jobs = jobs - withheld;
             if failure.is_none() && !diagnosed {
                 let ready = |index: usize, started: &BTreeSet<usize>| {
                     !started.contains(&index)
+                        && late_requests
+                            .get(&index)
+                            .is_none_or(|request| request.get().is_some())
                         && if index == root && !library {
                             done.len() + 1 == requests.len()
                         } else {
@@ -1322,6 +1408,9 @@ fn run_in_directory(
                     if !ready(index, &started) {
                         continue;
                     }
+                    let request = late_requests.get(&index).map_or(request, |request| {
+                        request.get().expect("a ready macro crate has its exports")
+                    });
                     let prefetched = if index == root
                         && let Some(reader) = relink_reads.take()
                     {
@@ -1495,10 +1584,40 @@ fn run_in_directory(
                         .map_err(|error| format!("cannot start compiler unit: {error}"))?;
                 }
             }
-            if running == 0 {
+            // An idle graph can still be waiting for a host.
+            if running == 0 && (!hosts_running || failure.is_some() || diagnosed) {
                 break;
             }
             let (index, result) = completions.recv().map_err(|e| e.to_string())?;
+            match result {
+                Ok(Phase::Host(exports)) => {
+                    if let Some(request) = late_requests.get(&index) {
+                        match Macro::exports(&exports) {
+                            Ok(macros) => {
+                                let _ = request.set(Request {
+                                    macros: Some(macros),
+                                    ..requests[&index].clone()
+                                });
+                            }
+                            Err(error) => {
+                                failure.get_or_insert(error);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Ok(Phase::HostsFinished) => {
+                    hosts_running = false;
+                    if late_requests
+                        .values()
+                        .any(|request| request.get().is_none())
+                    {
+                        failure.get_or_insert("a procedural macro host was not built".into());
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if let Ok(Phase::Metadata(path)) = result {
                 // The producer has metadata consumers can read. All of
                 // its helpers have joined before the publication callback.
@@ -1532,7 +1651,7 @@ fn run_in_directory(
                 Err(error) => {
                     failure.get_or_insert(error);
                 }
-                Ok(Phase::Metadata(_)) => unreachable!(),
+                Ok(Phase::Metadata(_) | Phase::Host(_) | Phase::HostsFinished) => unreachable!(),
             }
         }
         Ok(())

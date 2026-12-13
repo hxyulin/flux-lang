@@ -62,6 +62,7 @@ pub struct LinkInputs {
     sdk: OnceLock<Option<PathBuf>>,
     default: Option<Mutex<Option<Arc<crate::native_link::Snapshot>>>>,
     expected: Option<OnceLock<Arc<crate::native_link::Snapshot>>>,
+    stale: std::sync::atomic::AtomicBool,
 }
 
 impl LinkInputs {
@@ -71,6 +72,7 @@ impl LinkInputs {
             expected: None,
             default: (serial && cfg!(all(target_os = "macos", target_arch = "aarch64")))
                 .then(Mutex::default),
+            stale: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -120,9 +122,16 @@ impl LinkInputs {
 
     /// Forget the observation before running code that can change SDK files.
     pub fn clear(&self) {
+        self.stale.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(default) = &self.default {
             *default.lock().expect("host link inputs poisoned") = None;
         }
+    }
+
+    /// Whether a host job compiled or ran since these inputs were created.
+    /// Jobs clear the observation before they do either.
+    pub fn cleared(&self) -> bool {
+        self.stale.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn capture(

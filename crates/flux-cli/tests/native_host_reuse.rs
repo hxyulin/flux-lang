@@ -286,7 +286,6 @@ pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             .args([action, "--offline", "--timings", "-j4", "--manifest-path"])
             .arg(f.path().join("Cargo.toml"))
             .env("FLUX_DAEMON", "0")
-            .env("FLUX_EXPERIMENT_PARALLEL_COLD_HOSTS", "1")
             .env("FLUX_EXPERIMENT_COMPACT_DEBUG", "1")
             .env_remove("FLUX_EXPERIMENT_DEBUG_MACRO_HOSTS");
         if debug {
@@ -303,18 +302,19 @@ pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let first = invoke("check", true);
     support::oracle::success(&first, "check generated macro inputs");
     let log = String::from_utf8_lossy(&first.stderr);
-    assert!(
-        log.contains("scheduling cold native hosts in parallel"),
-        "{log}"
-    );
+    assert!(log.contains("scheduling native hosts in parallel"), "{log}");
     for debug in [true, false] {
         let build = invoke("build", debug);
         support::oracle::success(&build, "build with generated macro inputs");
         let log = String::from_utf8_lossy(&build.stderr);
-        assert!(
-            !log.contains("scheduling cold native hosts in parallel"),
+        // Fresh hosts are checked in order. Rebuilding the first stale host
+        // moves the second to a worker.
+        assert_eq!(
+            log.contains("scheduling native hosts in parallel"),
+            !debug,
             "{log}"
         );
+        assert!(!log.contains("started the target graph"), "{log}");
         for name in ["left", "right"] {
             assert_eq!(
                 log.contains(&format!("fresh flux host {name}")),
@@ -335,6 +335,245 @@ pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         !invalid.status.success() && log.contains("mismatched types"),
         "{log}"
     );
+}
+
+/// A workspace whose binary uses a library with a build script and a
+/// procedural macro whose crate has one too.
+fn overlap_workspace(f: &Fixture) {
+    f.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['app','plain','macros']\ndefault-members=['app']\nresolver='3'\n",
+    );
+    f.write(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nplain={path='../plain'}\nmacros={path='../macros'}\n",
+    );
+    f.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{}\", plain::value() + macros::value!()); }\n",
+    );
+    f.write(
+        "plain/Cargo.toml",
+        "[package]\nname='plain'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write(
+        "plain/build.rs",
+        "fn main() { println!(\"cargo:rustc-env=PLAIN_VALUE=30\"); println!(\"cargo:rustc-cfg=generated\"); }\n",
+    );
+    f.write(
+        "plain/src/lib.rs",
+        "#[cfg(generated)]\npub fn value() -> u32 { env!(\"PLAIN_VALUE\").parse().unwrap() }\n",
+    );
+    f.write(
+        "macros/Cargo.toml",
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n",
+    );
+    f.write(
+        "macros/build.rs",
+        "fn main() { println!(\"cargo:rustc-env=MACRO_VALUE=12\"); }\n",
+    );
+    f.write(
+        "macros/src/lib.rs",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    env!("MACRO_VALUE").parse().unwrap()
+}"#,
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['macros','plain']\n[[package]]\nname='macros'\nversion='0.1.0'\n[[package]]\nname='plain'\nversion='0.1.0'\n");
+}
+
+fn build_overlap_workspace(f: &Fixture, jobs: &str) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+    command
+        .args(["build", "--offline", "--timings", jobs, "--manifest-path"])
+        .arg(f.path().join("Cargo.toml"))
+        .env("FLUX_DAEMON", "0");
+    support::process::run(&mut command, f.path(), "overlap", Duration::from_secs(120)).completed()
+}
+
+#[test]
+fn target_crates_start_while_macro_hosts_compile() {
+    let f = Fixture::new();
+    overlap_workspace(&f);
+    let executable = f.path().join("target/flux/debug/app");
+    let run = || {
+        let output = Command::new(&executable).output().unwrap();
+        support::oracle::success(&output, "macro consumer");
+        output.stdout
+    };
+    let clean = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&clean, "clean build beside macro hosts");
+    let log = String::from_utf8_lossy(&clean.stderr);
+    assert!(
+        log.contains("started the target graph beside the macro hosts"),
+        "{log}"
+    );
+    // The library only needs its own build script. The macro crate and its
+    // consumer wait for the host.
+    let position = |text: &str| log.find(text).unwrap_or_else(|| panic!("{text}: {log}"));
+    assert!(
+        position("build script plain run") < position("Compiling plain\n"),
+        "{log}"
+    );
+    assert!(
+        position("macro host macros compile") < position("Compiling macros\n"),
+        "{log}"
+    );
+    assert!(
+        position("Compiling macros\n") < position("Compiling app\n"),
+        "{log}"
+    );
+    assert_eq!(run(), b"42\n");
+    let overlapped = std::fs::read(&executable).unwrap();
+
+    let fresh = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&fresh, "fresh build");
+    let log = String::from_utf8_lossy(&fresh.stderr);
+    assert!(!log.contains("started the target graph"), "{log}");
+    assert!(!log.contains("scheduling native hosts"), "{log}");
+    assert!(log.contains("Fresh app"), "{log}");
+
+    // One job prepares every host before the first target crate.
+    std::fs::remove_dir_all(f.path().join("target")).unwrap();
+    let serial = build_overlap_workspace(&f, "-j1");
+    support::oracle::success(&serial, "clean build with one job");
+    let log = String::from_utf8_lossy(&serial.stderr);
+    assert!(!log.contains("started the target graph"), "{log}");
+    assert_eq!(run(), b"42\n");
+    assert!(
+        overlapped == std::fs::read(&executable).unwrap(),
+        "the executable depends on the host schedule"
+    );
+}
+
+#[test]
+fn failed_macro_host_stops_a_started_target_graph() {
+    let f = Fixture::new();
+    overlap_workspace(&f);
+    f.write(
+        "macros/src/lib.rs",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let broken: u32 = "not a number";
+    env!("MACRO_VALUE").parse().unwrap()
+}"#,
+    );
+    let failed = build_overlap_workspace(&f, "-j4");
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{log}");
+    assert!(log.contains("started the target graph"), "{log}");
+    assert!(log.contains("mismatched types"), "{log}");
+    assert!(
+        log.contains("cannot compile procedural macro host with flux"),
+        "{log}"
+    );
+    assert!(!log.contains("Compiling app"), "{log}");
+    assert!(!f.path().join("target/flux/debug/app").exists());
+
+    // The corrected host builds, and the library compiled beside the failed
+    // one is reused.
+    f.write(
+        "macros/src/lib.rs",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    env!("MACRO_VALUE").parse().unwrap()
+}"#,
+    );
+    let fixed = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&fixed, "build after fixing the macro host");
+    let output = Command::new(f.path().join("target/flux/debug/app"))
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"42\n");
+}
+
+#[test]
+fn target_error_beside_macro_hosts_fails_the_build() {
+    let f = Fixture::new();
+    overlap_workspace(&f);
+    f.write(
+        "plain/src/lib.rs",
+        "pub fn value() -> u32 { let broken: u32 = \"not a number\"; broken }\n",
+    );
+    let failed = build_overlap_workspace(&f, "-j4");
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{log}");
+    assert!(log.contains("mismatched types"), "{log}");
+    assert!(log.contains("compilation of plain failed"), "{log}");
+    assert!(!log.contains("Compiling app"), "{log}");
+}
+
+#[test]
+fn shared_build_scripts_run_beside_macro_hosts() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['first','second','helper','macros']\nresolver='3'\n",
+    );
+    f.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write("helper/src/lib.rs", "pub fn value() -> u32 { 21 }\n");
+    for package in ["first", "second"] {
+        f.write(
+            &format!("{package}/Cargo.toml"),
+            &format!("[package]\nname='{package}'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmacros={{path='../macros'}}\n[build-dependencies]\nhelper={{path='../helper'}}\n"),
+        );
+        f.write(
+            &format!("{package}/src/main.rs"),
+            "fn main() { println!(\"{}\", macros::value!() + env!(\"HELPER_VALUE\").parse::<u32>().unwrap()); }\n",
+        );
+        f.write(
+            &format!("{package}/build.rs"),
+            "fn main() { println!(\"cargo:rustc-env=HELPER_VALUE={}\", helper::value()); }\n",
+        );
+    }
+    f.write(
+        "macros/Cargo.toml",
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n",
+    );
+    f.write(
+        "macros/src/lib.rs",
+        r#"extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    "21".parse().unwrap()
+}"#,
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='first'\nversion='0.1.0'\ndependencies=['helper','macros']\n[[package]]\nname='helper'\nversion='0.1.0'\n[[package]]\nname='macros'\nversion='0.1.0'\n[[package]]\nname='second'\nversion='0.1.0'\ndependencies=['helper','macros']\n");
+    let build = |jobs: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command
+            .args(["build", "--offline", "--timings", "--workspace", jobs])
+            .arg("--manifest-path")
+            .arg(f.path().join("Cargo.toml"))
+            .env("FLUX_DAEMON", "0");
+        support::process::run(&mut command, f.path(), "shared", Duration::from_secs(120))
+            .completed()
+    };
+    let clean = build("-j4");
+    support::oracle::success(&clean, "shared scripts beside a macro host");
+    let log = String::from_utf8_lossy(&clean.stderr);
+    assert!(log.contains("scheduling native hosts in parallel"), "{log}");
+    // The two scripts share one host library. The workspace also builds
+    // `helper` for the target.
+    assert_eq!(log.matches("Fresh helper\n").count(), 1, "{log}");
+    assert_eq!(log.matches("Compiling helper\n").count(), 2, "{log}");
+    for package in ["first", "second"] {
+        let output = Command::new(f.path().join("target/flux/debug").join(package))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, "shared script consumer");
+        assert_eq!(output.stdout, b"42\n");
+    }
+    let fresh = build("-j4");
+    support::oracle::success(&fresh, "fresh shared scripts");
+    let log = String::from_utf8_lossy(&fresh.stderr);
+    assert!(!log.contains("Compiling"), "{log}");
 }
 
 #[test]
