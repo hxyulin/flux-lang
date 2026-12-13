@@ -10,6 +10,7 @@ use flux_metadata::flib;
 use flux_metadata::flib::ArchiveIndex;
 
 const VARIABLE: &str = "FLUX_BACKEND_UNITS";
+const VALUES_VARIABLE: &str = "FLUX_BACKEND_UNIT_VALUES";
 /// What [`compile_program`] compiles, which decides when it splits and what
 /// each unit copies.
 #[derive(Clone, Copy)]
@@ -60,6 +61,24 @@ impl Program {
         };
         let default = NonZeroUsize::new(default).expect("nonzero");
         Ok(requested()?.unwrap_or_else(|| profile.map_or(default, |units| units.min(default))))
+    }
+
+    /// The most IR values a unit holds before it splits further. An
+    /// optimized whole program keeps each generic instance with its users,
+    /// so that they can inline it, and a few modules then fill units many
+    /// times the size of the others.
+    ///
+    /// Building `fluxc` with 64 units, one unit held 24,000 of its 288,000
+    /// functions and took 3.7 s alone, the whole rebuild after an edit in
+    /// its modules, and 8.4 s of the 8.8 s that a clean build's units took.
+    /// With this limit the 64 units become 99, that edit compiles 0.9 s of
+    /// units, and the compiler they build runs as fast and is 0.9% larger:
+    /// each unit copies the constants it reads.
+    fn unit_values(self, full: bool) -> Result<Option<usize>, String> {
+        Ok(match self {
+            Program::Whole if full => Some(requested_values()?.unwrap_or(300_000)),
+            _ => None,
+        })
     }
 
     /// Copies let units inline what a single module would. Faster builds
@@ -130,6 +149,18 @@ pub(crate) fn executable_units(
     } else {
         NonZeroUsize::MIN
     })
+}
+
+fn requested_values() -> Result<Option<usize>, String> {
+    std::env::var_os(VALUES_VARIABLE)
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .filter(|&limit: &usize| limit > 0)
+                .ok_or_else(|| format!("{VALUES_VARIABLE} must be a positive number"))
+        })
+        .transpose()
 }
 
 fn requested() -> Result<Option<NonZeroUsize>, String> {
@@ -325,6 +356,7 @@ pub(crate) fn compile_program_files(
         Program::Executable => std::env::var_os("FLUX_EXPERIMENT_ISOLATE_NATIVE_EDIT").is_some(),
         Program::Whole | Program::DependencySpecializations => false,
     };
+    let unit_values = kind.unit_values(full)?;
     let plan = || {
         let reused = edit.and_then(|edit| {
             // Every import of the edited unit becomes an export of the stable
@@ -372,6 +404,15 @@ pub(crate) fn compile_program_files(
             && count.get() > 2
         {
             flux_codegen::Partition::with_separate_entry(lowered, count, copies, salt)
+        } else if let Some(limit) = unit_values {
+            flux_codegen::Partition::balanced(
+                &lowered.module,
+                &lowered.call_hints,
+                count,
+                copies,
+                salt,
+                limit,
+            )
         } else {
             flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies, salt)
         }?;
@@ -484,6 +525,14 @@ pub(crate) fn compile_program_files(
         Borrowed(flux_codegen::Partition<'a>),
         Owned(flux_codegen::OwnedPartition),
     }
+    // A rebuild after an edit compiles a few units; name them and their sizes.
+    let counts: Vec<(usize, usize)> = if timings && missing.len() <= 8 {
+        (0..program.len())
+            .map(|unit| program.function_counts(unit))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let isolated = program.isolates_entry_of(lowered);
     let move_definitions = match kind {
         Program::DependencySpecializations => true,
@@ -516,11 +565,18 @@ pub(crate) fn compile_program_files(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(missing.len()));
     let compile = |unit: usize| {
+        let begin = timings.then(std::time::Instant::now);
         let mut module = match &units {
             Units::Borrowed(program) => program.module(unit),
             Units::Owned(program) => program.take_module(unit),
         };
         let result = flux_codegen::compile_unit(&mut module, &lowered.call_hints, target, options);
+        if let (Some(begin), Some(&(owned, copied))) = (begin, counts.get(unit)) {
+            eprintln!(
+                "backend unit {unit}: {owned} functions, {copied} copied, {:.2?}",
+                begin.elapsed()
+            );
+        }
         let file = match (&result, &entries[unit]) {
             (Ok(object), Some(entry)) => entry.record(object),
             _ => None,

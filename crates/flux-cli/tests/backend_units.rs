@@ -306,8 +306,17 @@ fn main(){
 /// Native link requests select whole-program lowering, which then splits.
 #[test]
 fn optimized_whole_programs_split_and_match_rustc() {
-    let scratch =
-        support::scratch::Scratch::new(std::env::temp_dir().join("flux-unit-whole-program"));
+    optimized_whole_programs("flux-unit-whole-program", None);
+}
+
+/// A unit over the value limit splits again, and the parts link together.
+#[test]
+fn overloaded_units_of_optimized_whole_programs_split_and_match_rustc() {
+    optimized_whole_programs("flux-unit-whole-program-parts", Some("200"));
+}
+
+fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join(directory));
     let root = scratch.path();
     std::fs::create_dir_all(root.join("src/bin")).unwrap();
     // flux unwinds only on macOS.
@@ -353,16 +362,17 @@ fn optimized_whole_programs_split_and_match_rustc() {
         std::fs::write(root.join(format!("src/bin/{name}.rs")), text).unwrap();
     }
     let build = || {
-        let output = support::process::run(
-            Command::new(env!("CARGO_BIN_EXE_flux"))
-                .args(["build", "--offline", "-O", "-j2", "--manifest-path"])
-                .arg(root.join("Cargo.toml"))
-                .env("FLUX_BACKEND_UNITS", "8"),
-            root,
-            "build",
-            Duration::from_secs(300),
-        )
-        .completed();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command
+            .args(["build", "--offline", "-O", "-j2", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .env("FLUX_BACKEND_UNITS", "8")
+            .env_remove("FLUX_BACKEND_UNIT_VALUES");
+        if let Some(limit) = unit_values {
+            command.env("FLUX_BACKEND_UNIT_VALUES", limit);
+        }
+        let output = support::process::run(&mut command, root, "build", Duration::from_secs(300))
+            .completed();
         support::oracle::success(&output, "whole programs in units");
         String::from_utf8(output.stderr).unwrap()
     };
@@ -381,9 +391,15 @@ fn optimized_whole_programs_split_and_match_rustc() {
         let actual = Command::new(&executable).output().unwrap();
         assert_eq!(actual.status.code(), expected.status.code(), "{name}");
         assert_eq!(actual.stdout, expected.stdout, "{name}");
-        // Each of the eight units has one object and one record.
+        // Each unit has one object and one record: eight units, and the
+        // parts of those over the limit.
         let units = std::fs::read_dir(executable.with_extension("backend-units")).unwrap();
-        assert_eq!(units.count(), 16, "{name}");
+        let files = units.count();
+        if unit_values.is_some() {
+            assert!(files > 16 && files % 2 == 0, "{name}: {files}");
+        } else {
+            assert_eq!(files, 16, "{name}");
+        }
     }
     let (name, text) = programs[0];
     let edited = format!("fn added() -> i32 {{ 7 }}\n{text}").replacen(
@@ -404,7 +420,18 @@ fn optimized_whole_programs_split_and_match_rustc() {
         .unwrap_or_else(|| panic!("{stderr}"))
         .parse()
         .unwrap();
-    assert!((4..8).contains(&reused), "{stderr}");
+    assert!(reused >= 4, "{stderr}");
+    let units: usize = stderr
+        .lines()
+        .find_map(|line| {
+            let counts = line.strip_prefix("backend units reused: ")?;
+            counts.split_once('/')?.1.split(',').next()
+        })
+        .unwrap_or_else(|| panic!("{stderr}"))
+        .parse()
+        .unwrap();
+    assert!(reused < units, "{stderr}");
+    assert_eq!(units > 8, unit_values.is_some(), "{stderr}");
 }
 
 /// Builds `text` as a package split into eight units, then applies each edit

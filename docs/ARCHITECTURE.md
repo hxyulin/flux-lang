@@ -150,7 +150,10 @@ library's `.flib` then carries its units' objects as a nested archive. Library
 backends borrow job slots the crate graph leaves idle, since their dependents
 start from metadata before the objects exist.
 Ordinary functions group by source module, and a generic instance joins its
-callers when they share a unit. Each unit copies the literals, vtables and small
+callers when they share a unit. In an optimized whole program those instances
+can fill one unit many times over, so a unit above a limit of IR values splits
+again: its functions by the module or type that holds them, each instance with
+the part that uses it, and what several parts use among those parts. Each unit copies the literals, vtables and small
 functions it uses; a copy of a global function is private to its unit. A whole
 program gives each unit without a cached object the definitions it owns, so
 the unit's worker frees them when its object is done; only the functions that

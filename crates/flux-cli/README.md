@@ -270,7 +270,10 @@ A program of at least 4096 functions then compiles as 64 units in parallel, and
 `<executable>.backend-units` keeps each unit's object for the next build. Units
 copy the small functions they call, so inlining still crosses crates.
 `FLUX_BACKEND_UNITS` sets the number of units for any program size; 1 restores a
-single backend module. Other builds retain their separate native dependency
+single backend module. With `-O`, a unit keeps each generic instance with the
+functions that use it, so that they can inline it, and a unit that holds more
+than 300,000 IR values splits again by module: `fluxc` builds as 99 units.
+`FLUX_BACKEND_UNIT_VALUES` sets that limit. Other builds retain their separate native dependency
 objects. A library or executable object of at least 1024 functions compiles as
 16 units, and so does the object of dependency instances an executable needs.
 A dependency starts once its dependencies have published their metadata, so

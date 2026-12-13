@@ -251,7 +251,21 @@ impl<'a> Partition<'a> {
         copies: InlineCopies,
         salt: &str,
     ) -> Option<Self> {
-        Self::with_isolated(module, hints, count, copies, salt, None, false)
+        Self::with_isolated(module, hints, count, copies, salt, None, false, None)
+    }
+
+    /// Like [`Partition::new`], and splits each unit that holds more than
+    /// `limit` values into several, so that no unit takes much longer to
+    /// compile than the others. The extra units follow the requested ones.
+    pub fn balanced(
+        module: &'a Module,
+        hints: &'a CallHints,
+        count: NonZeroUsize,
+        copies: InlineCopies,
+        salt: &str,
+        limit: usize,
+    ) -> Option<Self> {
+        Self::with_isolated(module, hints, count, copies, salt, None, false, Some(limit))
     }
 
     /// Keep the Rust entry function out of the units holding the generic
@@ -302,11 +316,13 @@ impl<'a> Partition<'a> {
             salt,
             isolated,
             lowered.edited_symbol.is_some() && lowered.edited_symbol != lowered.rust_entry,
+            None,
         )?;
         partition.plan.requested_units = count;
         Some(partition)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_isolated(
         module: &'a Module,
         hints: &'a CallHints,
@@ -315,6 +331,7 @@ impl<'a> Partition<'a> {
         salt: &str,
         isolated: Option<usize>,
         group_callees: bool,
+        limit: Option<usize>,
     ) -> Option<Self> {
         if has_debug_info(module) {
             return None;
@@ -352,7 +369,8 @@ impl<'a> Partition<'a> {
         let groups: Vec<Option<usize>> = parallel(symbols, |symbol| {
             source_group(name(symbol)).map(|group| spread(group, count))
         });
-        let (mut home, users) = place(&references, &groups, count, name, copied_data);
+        let by_name = |symbol: usize| spread(name(symbol), count);
+        let (mut home, mut users) = place(&references, &groups, copied_data, by_name);
         if copies.instructions == 0 && !copies.templates {
             // One entry point can pull thousands of generic instances into
             // the same unit. Keep balanced groups together: scattering their
@@ -369,7 +387,46 @@ impl<'a> Partition<'a> {
             }
         }
         let isolated_unit = count.get() + usize::from(pins.any);
-        let units = isolated_unit + usize::from(isolated.is_some());
+        let mut units = isolated_unit + usize::from(isolated.is_some());
+        if let Some(limit) = limit.filter(|_| isolated.is_none()) {
+            // A group's instances follow it, so a few groups can fill a unit
+            // many times the size of the others: one edit then compiles it
+            // all, and a clean build waits for it. Split such a unit by the
+            // module or type of each function. Instances again follow their
+            // users, and what several parts use stays among those parts.
+            let mut load = vec![0usize; count.get()];
+            for (function, &unit) in module.functions.iter().zip(&home) {
+                load[unit] += function.num_values();
+            }
+            let mut first = units;
+            let parts: Vec<(usize, usize)> = load
+                .iter()
+                .map(|&load| {
+                    let parts = load.div_ceil(limit.max(1)).clamp(1, MAX_UNIT_PARTS);
+                    let entry = (parts, first);
+                    first += parts - 1;
+                    entry
+                })
+                .collect();
+            if first > units {
+                let part = |unit: usize, key: &str| {
+                    let (parts, first) = parts[unit];
+                    match part_of(key, parts) {
+                        0 => unit,
+                        part => first + part - 1,
+                    }
+                };
+                let groups: Vec<Option<usize>> = parallel(symbols, |symbol| {
+                    groups[symbol].map(|unit| part(unit, module_path(name(symbol))))
+                });
+                let whole = &home;
+                let among_parts = |symbol: usize| part(whole[symbol], name(symbol));
+                let (split, split_users) = place(&references, &groups, copied_data, among_parts);
+                home = split;
+                users = split_users;
+                units = first;
+            }
+        }
         if let Some(function) = isolated {
             home[function] = isolated_unit;
             // Keep the private instances of a checked edit with their sole
@@ -538,8 +595,16 @@ impl<'a> Partition<'a> {
                 .iter()
                 .any(|unit| unit.owned.len() >= minimum && unit.owned.contains(&function))
         {
-            let mut partition =
-                Self::with_isolated(module, hints, count, copies, salt, Some(function), false)?;
+            let mut partition = Self::with_isolated(
+                module,
+                hints,
+                count,
+                copies,
+                salt,
+                Some(function),
+                false,
+                None,
+            )?;
             partition.plan.hashes = plan.hashes;
             return Some(partition);
         }
@@ -587,6 +652,14 @@ impl<'a> Partition<'a> {
             .filter_map(|&symbol| self.module.functions.get(symbol))
             .map(Function::num_values)
             .sum()
+    }
+
+    /// How many functions `unit` owns and how many it copies.
+    pub fn function_counts(&self, unit: usize) -> (usize, usize) {
+        let Unit { owned, copied, .. } = &self.plan.units[unit];
+        let functions = self.module.functions.len();
+        let count = |symbols: &[usize]| symbols.iter().filter(|&&s| s < functions).count();
+        (count(owned), count(copied))
     }
 
     /// [`Partition::key`] of every unit.
@@ -950,13 +1023,12 @@ fn rename(module: &mut Module, new: impl Fn(&str) -> Option<String>) {
 ///
 /// Ordinary functions group by source module. A generic instance, and anything
 /// else without a source module, joins its users when they share a unit, or
-/// its only user. The rest spread by name.
-fn place<'n>(
+/// its only user. `spread` places the rest.
+fn place(
     references: &[Vec<usize>],
     groups: &[Option<usize>],
-    count: NonZeroUsize,
-    name: impl Fn(usize) -> &'n str + Sync,
     copied: impl Fn(usize) -> bool + Sync,
+    spread: impl Fn(usize) -> usize + Sync,
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Users {
@@ -1005,7 +1077,7 @@ fn place<'n>(
                 _ => break,
             }
         }
-        spread(name(symbol), count)
+        spread(symbol)
     });
     (home, user)
 }
@@ -1030,6 +1102,45 @@ fn source_group(symbol: &str) -> Option<&str> {
         }
     }
     (end > 0).then(|| &symbol[..end])
+}
+
+/// The module or type that holds an ordinary function: its symbol without
+/// the function's name and identity. Never shorter than [`source_group`].
+fn module_path(symbol: &str) -> &str {
+    let Some(mut rest) = symbol.strip_prefix("_ZN") else {
+        return symbol;
+    };
+    let mut ends = Vec::new();
+    while !rest.starts_with('E') {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let Some(length) = rest[..digits].parse::<usize>().ok() else {
+            return symbol;
+        };
+        let Some(after) = rest.get(digits + length..) else {
+            return symbol;
+        };
+        rest = after;
+        ends.push(symbol.len() - rest.len());
+    }
+    match ends.len() {
+        0..=1 => symbol,
+        2..=4 => &symbol[..ends[1]],
+        segments => &symbol[..ends[segments - 3]],
+    }
+}
+
+/// How many units one overloaded unit splits into at most.
+const MAX_UNIT_PARTS: usize = 16;
+
+/// Which part of a split unit `key` belongs to. Independent of [`spread`],
+/// which chose the unit.
+fn part_of(key: &str, parts: usize) -> usize {
+    if parts <= 1 {
+        return 0;
+    }
+    let hash = crate::digest::digest(key.as_bytes());
+    let hash = u64::from_le_bytes(hash[8..16].try_into().expect("eight bytes"));
+    (hash % parts as u64) as usize
 }
 
 /// `h` and the lowercase base32 digits of a 128-bit hash (whole programs)
@@ -2245,6 +2356,91 @@ mod tests {
         };
         assert_eq!(occupied(1), 1);
         assert!(occupied(64) > 1);
+    }
+
+    #[test]
+    fn module_paths_drop_the_function_and_its_identity() {
+        assert_eq!(module_path("_ZN1a1x1p1f2idE"), "_ZN1a1x1p");
+        assert_eq!(module_path("_ZN1a1x1p1q1f2idE"), "_ZN1a1x1p1q");
+        // Never shorter than the source group.
+        assert_eq!(module_path("_ZN1a1x1f2idE"), "_ZN1a1x");
+        assert_eq!(module_path("_ZN1a1x1fE"), "_ZN1a1x");
+        assert_eq!(module_path("abort"), "abort");
+    }
+
+    #[test]
+    fn an_overloaded_unit_splits_by_module_and_instances_follow_their_users() {
+        // Twelve modules of one source group. Each has a function that calls
+        // an instance of its own and one that they all share.
+        let instance = |id: u8| {
+            let hash = crate::digest::symbol_hash(&[id; 32]);
+            format!("_ZN1g4work53h{hash}E")
+        };
+        let body: String = (0..8)
+            .map(|i| format!(" v{} = iadd v{i}, v0\n", i + 1))
+            .collect();
+        let shared = instance(200);
+        let mut ir = format!(
+            "func @{shared}() -> i64 cc(fast) local {{\nblock0:\n v0 = iconst.i64 3\n{body} return v8\n}}\n\
+             func @_ZN1b1y5other2idE() -> i64 {{\nblock0:\n v0 = iconst.i64 3\n{body} return v8\n}}\n"
+        );
+        let modules = 12u8;
+        for id in 0..modules {
+            let own = instance(id);
+            ir.push_str(&format!(
+                "func @{own}() -> i64 cc(fast) local {{\nblock0:\n v0 = iconst.i64 3\n{body} return v8\n}}\n\
+                 func @_ZN1a1x3m{id:02}1f2idE() -> i64 {{\nblock0:\n v0 = call @{own}()\n \
+                 v1 = call @{shared}()\n v2 = iadd v0, v1\n return v2\n}}\n"
+            ));
+        }
+        let mut module = keel_ir::parse(&ir).unwrap();
+        module.sync_function_attrs();
+        let hints = CallHints::default();
+        let copies = InlineCopies {
+            instructions: 2,
+            ..COPIES
+        };
+        let whole = Partition::new(&module, &hints, COUNT, copies, "0").unwrap();
+        let split = Partition::balanced(&module, &hints, COUNT, copies, "0", 40).unwrap();
+        assert_eq!(whole.len(), COUNT.get());
+        assert!(split.len() > whole.len());
+        let owner = |program: &Partition<'_>, name: &str| {
+            let owners: Vec<usize> = (0..program.len())
+                .filter(|&unit| {
+                    let unit = program.module(unit);
+                    keel_ir::verify_module(&unit).unwrap();
+                    unit.functions
+                        .iter()
+                        .any(|f| f.name.trim_end_matches(".0") == name)
+                })
+                .collect();
+            assert_eq!(owners.len(), 1, "{name} has one definition");
+            owners[0]
+        };
+        // Unsplit, the group and all its instances share one unit.
+        let group = owner(&whole, "_ZN1a1x3m001f2idE");
+        let mut parts = std::collections::BTreeSet::new();
+        for id in 0..modules {
+            let function = format!("_ZN1a1x3m{id:02}1f2idE");
+            assert_eq!(owner(&whole, &function), group);
+            assert_eq!(owner(&whole, &instance(id)), group);
+            let part = owner(&split, &function);
+            assert_eq!(
+                owner(&split, &instance(id)),
+                part,
+                "an instance follows its user"
+            );
+            assert!(part == group || part >= COUNT.get());
+            parts.insert(part);
+        }
+        assert!(parts.len() > 1, "the group's modules spread over its parts");
+        let shared_part = owner(&split, &shared);
+        assert!(shared_part == group || shared_part >= COUNT.get());
+        // A unit under the limit keeps its place and its key.
+        let other = owner(&whole, "_ZN1b1y5other2idE");
+        assert_ne!(other, group);
+        assert_eq!(owner(&split, "_ZN1b1y5other2idE"), other);
+        assert_eq!(whole.key(other), split.key(other));
     }
 
     #[test]
