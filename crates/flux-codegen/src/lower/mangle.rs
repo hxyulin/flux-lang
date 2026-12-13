@@ -328,7 +328,14 @@ pub(super) fn runtime_fallback(items: &flux_hir::ItemTree, function: &flux_hir::
 }
 
 /// Limit imported bodies to small callable Rust functions with ordinary linkage.
-pub(super) fn small_import_body(info: &flux_hir::Function, body: &Body, target: Target) -> bool {
+pub(super) fn small_import_body(
+    items: &flux_hir::ItemTree,
+    sigs: &flux_ty::Signatures,
+    info: &flux_hir::Function,
+    body: &Body,
+    args: &[Ty],
+    target: Target,
+) -> bool {
     let requested = matches!(
         info.inline,
         Some(flux_hir::InlineHint::Hint | flux_hir::InlineHint::Always)
@@ -338,47 +345,45 @@ pub(super) fn small_import_body(info: &flux_hir::Function, body: &Body, target: 
     } else {
         (16, 32, 64)
     };
-    !info.is_extern
-        && !info.abi.is_c()
-        && info.intrinsic.is_none()
-        && info.link_name.is_none()
-        && info.link_section.is_none()
+    if info.is_extern
+        || info.abi.is_c()
+        || info.intrinsic.is_some()
+        || info.link_name.is_some()
+        || info.link_section.is_some()
         // NEON is a baseline feature for native AArch64 Darwin. Other
         // feature-dependent bodies must keep their original call boundary.
-        && info.target_features.as_deref().is_none_or(|features| {
-            is_apple(target) && features.iter().all(|feature| feature.as_str() == "neon")
+        || info.target_features.as_deref().is_some_and(|features| {
+            !is_apple(target) || features.iter().any(|feature| feature.as_str() != "neon")
         })
-        && info.inline != Some(flux_hir::InlineHint::Never)
-        && (requested || body.locals[Body::RETURN].ty != Ty::NEVER)
-        && (!info.cold || empty_cold_marker(info, body))
-        // An empty block that only jumps, as `match` arms leave, costs nothing.
-        && body
-            .blocks
-            .values()
-            .filter(|block| {
-                !block.statements.is_empty() || !matches!(block.terminator.kind, TerminatorKind::Goto(_))
-            })
-            .count()
-            <= blocks
-        && body.locals.len() <= locals
-        && body
-            .blocks
-            .values()
-            .map(|block| block.statements.len())
-            .sum::<usize>()
-            <= statements
-        // Calls that only pass an unwind on to the caller need no landing
-        // pad, so `panic=unwind` builds copy them as abort builds do.
-        && body.blocks.values().all(|block| {
-            matches!(
-                block.terminator.unwind,
-                flux_mir::UnwindAction::Unreachable | flux_mir::UnwindAction::Continue
-            ) && !matches!(
-                block.terminator.kind,
-                TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate
-            )
+        || info.inline == Some(flux_hir::InlineHint::Never)
+        || (!requested && body.locals[Body::RETURN].ty == Ty::NEVER)
+        || (info.cold && !empty_cold_marker(info, body))
+        || body.locals.len() > locals
+    {
+        return false;
+    }
+    // Calls that only pass an unwind on to the caller need no landing pad,
+    // so `panic=unwind` builds copy them as abort builds do. The cleanup
+    // blocks that such a body never enters do not count toward its size.
+    let Some(straight) = super::unwind::passes_unwinds_on(items, sigs, body, args) else {
+        return false;
+    };
+    let kept = || {
+        body.blocks
+            .iter()
+            .filter(|(block, _)| straight.keeps(*block))
+            .map(|(_, data)| data)
+    };
+    // An empty block that only jumps, as `match` arms leave, costs nothing.
+    kept()
+        .filter(|block| {
+            !block.statements.is_empty()
+                || !matches!(block.terminator.kind, TerminatorKind::Goto(_))
         })
-        && body.blocks.values().all(|block| {
+        .count()
+        <= blocks
+        && kept().map(|block| block.statements.len()).sum::<usize>() <= statements
+        && kept().all(|block| {
             block.statements.iter().all(|statement| {
                 !matches!(
                     statement.kind,
@@ -451,25 +456,29 @@ pub(super) fn used_inline_copies(
     let mut scheduled = vec![false; candidates.len()];
     let mut pending = Vec::new();
 
-    let discover =
-        |function: &Function, ctx: &Ctx<'_>, scheduled: &mut [bool], pending: &mut Vec<usize>| {
-            let refs = ctx
-                .inline_refs
-                .as_ref()
-                .expect("on-demand copies record call identities");
-            for (_, inst) in function.layout_insts() {
-                let keel_ir::InstData::Call { func, .. } = function.inst_data(inst) else {
-                    continue;
-                };
-                if let Some(instance) = refs.get(function.callee(*func).name.as_str())
-                    && let Some(&index) = eligible.get(instance)
-                    && !scheduled[index]
-                {
-                    scheduled[index] = true;
-                    pending.push(index);
-                }
+    let discover = |function: &Function,
+                    ctx: &Ctx<'_>,
+                    scheduled: &mut [bool],
+                    pending: &mut Vec<usize>| {
+        let refs = ctx
+            .inline_refs
+            .as_ref()
+            .expect("on-demand copies record call identities");
+        for (_, inst) in function.layout_insts() {
+            let (keel_ir::InstData::Call { func, .. } | keel_ir::InstData::Invoke { func, .. }) =
+                function.inst_data(inst)
+            else {
+                continue;
+            };
+            if let Some(instance) = refs.get(function.callee(*func).name.as_str())
+                && let Some(&index) = eligible.get(instance)
+                && !scheduled[index]
+            {
+                scheduled[index] = true;
+                pending.push(index);
             }
-        };
+        }
+    };
     for function in roots.iter().chain(&ctx.generated_functions) {
         discover(function, ctx, &mut scheduled, &mut pending);
     }
@@ -499,20 +508,25 @@ pub(super) fn redirect_small_import_calls(module: &mut Module, copies: Vec<(Stri
     // Only direct calls use the private copy. Taking the function's address
     // still refers to the original definition.
     for function in &mut module.functions {
-        let sites: Vec<_> = function
-            .layout_insts()
-            .filter_map(|(_, inst)| {
-                let keel_ir::InstData::Call { func, .. } = function.inst_data(inst) else {
-                    return None;
-                };
-                let decl = function.callee(*func);
-                let (name, sig) = names.get(&decl.name)?;
-                (&decl.sig == sig).then_some((inst, name, sig))
-            })
-            .collect();
+        let sites: Vec<_> =
+            function
+                .layout_insts()
+                .filter_map(|(_, inst)| {
+                    let (keel_ir::InstData::Call { func, .. }
+                    | keel_ir::InstData::Invoke { func, .. }) = function.inst_data(inst)
+                    else {
+                        return None;
+                    };
+                    let decl = function.callee(*func);
+                    let (name, sig) = names.get(&decl.name)?;
+                    (&decl.sig == sig).then_some((inst, name, sig))
+                })
+                .collect();
         for (inst, name, sig) in sites {
             let callee = function.import_function(name, sig.clone());
-            if let keel_ir::InstData::Call { func, .. } = function.inst_data_mut(inst) {
+            if let keel_ir::InstData::Call { func, .. } | keel_ir::InstData::Invoke { func, .. } =
+                function.inst_data_mut(inst)
+            {
                 *func = callee;
             }
         }

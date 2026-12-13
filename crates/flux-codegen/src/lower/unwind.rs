@@ -313,6 +313,202 @@ impl Lower<'_, '_, '_> {
     }
 }
 
+/// What a body's cleanup needs from its frame.
+pub(super) struct Cleanups {
+    /// Cleanup blocks that resume without doing anything a caller can
+    /// observe. A call that unwinds into one needs no landing pad.
+    resumes_only: Vec<bool>,
+    /// Blocks still reachable when no call enters such a block.
+    live: Vec<bool>,
+}
+
+impl Cleanups {
+    /// `None` for a body in which no call has a cleanup block.
+    pub(super) fn of(body: &Body) -> Option<Cleanups> {
+        Self::with_drops(body, &|_| false)
+    }
+
+    /// [`Cleanups::of`] for a body whose drops are not expanded yet, where
+    /// `no_glue` says that a block's drop will expand to nothing.
+    fn with_drops(body: &Body, no_glue: &dyn Fn(flux_mir::BasicBlock) -> bool) -> Option<Cleanups> {
+        body.blocks
+            .values()
+            .any(|data| matches!(data.terminator.unwind, UnwindAction::Cleanup(_)))
+            .then(|| {
+                let resumes_only = resuming_blocks(body, no_glue);
+                let live = live_blocks(body, &resumes_only, no_glue);
+                Cleanups { resumes_only, live }
+            })
+    }
+
+    /// The exceptional exit to lower for `block`'s terminator.
+    pub(super) fn action(&self, body: &Body, block: flux_mir::BasicBlock) -> UnwindAction {
+        match body.blocks[block].terminator.unwind {
+            UnwindAction::Cleanup(target) if self.resumes_only[target.index()] => {
+                UnwindAction::Continue
+            }
+            action => action,
+        }
+    }
+
+    pub(super) fn is_live(&self, block: flux_mir::BasicBlock) -> bool {
+        self.live[block.index()]
+    }
+
+    /// Whether a live terminator stores the exception it lands with.
+    pub(super) fn lands(&self, body: &Body) -> bool {
+        body.blocks.iter().any(|(block, _)| {
+            self.is_live(block)
+                && matches!(
+                    self.action(body, block),
+                    UnwindAction::Cleanup(_) | UnwindAction::Terminate
+                )
+        })
+    }
+}
+
+/// The blocks of a body that lowers without a landing pad.
+pub(super) struct Straight(Option<Vec<bool>>);
+
+impl Straight {
+    /// Whether the lowered function keeps `block`. Cleanup blocks that only
+    /// resume are never entered.
+    pub(super) fn keeps(&self, block: flux_mir::BasicBlock) -> bool {
+        self.0.as_ref().is_none_or(|live| live[block.index()])
+    }
+}
+
+/// The live blocks of the instance of `body` with `args` if it lowers
+/// without a landing pad: every call that can unwind leaves the exception
+/// to the caller. `body` is the function's own MIR, before its generic
+/// arguments are substituted and its drops expanded, so the test costs no
+/// instantiation. A drop of a value with drop glue fails it, because the
+/// glue may clean up between fields.
+pub(super) fn passes_unwinds_on(
+    items: &flux_hir::ItemTree,
+    sigs: &flux_ty::Signatures,
+    body: &Body,
+    args: &[flux_ty::Ty],
+) -> Option<Straight> {
+    if !body.has_unwind() {
+        return Some(Straight(None));
+    }
+    let no_glue = |block: flux_mir::BasicBlock| match &body.blocks[block].terminator.kind {
+        TerminatorKind::Drop { place, .. } => {
+            let ty = body.place_ty(place, sigs).subst(args);
+            !flux_solve::traits::needs_drop(items, sigs, &[], ty)
+        }
+        _ => false,
+    };
+    let cleanups = Cleanups::with_drops(body, &no_glue);
+    body.blocks
+        .iter()
+        .all(|(block, data)| {
+            let (live, action) = match &cleanups {
+                Some(cleanups) => (cleanups.is_live(block), cleanups.action(body, block)),
+                None => (true, data.terminator.unwind),
+            };
+            !live
+                || match data.terminator.kind {
+                    TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate => false,
+                    TerminatorKind::Drop { .. } => no_glue(block),
+                    _ => matches!(action, UnwindAction::Unreachable | UnwindAction::Continue),
+                }
+        })
+        .then(|| Straight(cleanups.map(|cleanups| cleanups.live)))
+}
+
+/// A statement whose effect ends with the frame: it writes a local.
+fn dies_with_frame(statement: &flux_mir::Statement) -> bool {
+    match &statement.kind {
+        flux_mir::StatementKind::Assign(dest, rvalue) => {
+            !matches!(rvalue, flux_mir::Rvalue::InlineAsm { .. })
+                && !dest.projection.iter().any(|elem| {
+                    matches!(
+                        elem,
+                        flux_mir::ProjectionElem::Deref | flux_mir::ProjectionElem::BoxDeref
+                    )
+                })
+        }
+        flux_mir::StatementKind::StorageDead(_) | flux_mir::StatementKind::PlaceMention(_) => true,
+    }
+}
+
+/// The successors that `block` can reach without unwinding, where a drop
+/// without glue only continues.
+fn normal_successors<'a>(
+    body: &'a Body,
+    block: flux_mir::BasicBlock,
+) -> impl Iterator<Item = flux_mir::BasicBlock> + 'a {
+    body.blocks[block].terminator.kind.successors()
+}
+
+/// The blocks from which every path resumes, and runs nothing but branches
+/// and writes to locals on the way. Generic cleanup is like this once its
+/// drops turn out to have no glue. A cycle is excluded: it might not end.
+fn resuming_blocks(body: &Body, no_glue: &dyn Fn(flux_mir::BasicBlock) -> bool) -> Vec<bool> {
+    let count = body.blocks.len();
+    let mut resumes = vec![false; count];
+    // How many of a block's edges lead to a block not yet known to resume.
+    let mut waiting = vec![usize::MAX; count];
+    let mut predecessors: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut pending = Vec::new();
+    for (block, data) in body.blocks.iter() {
+        if !data.statements.iter().all(dies_with_frame) {
+            continue;
+        }
+        match &data.terminator.kind {
+            TerminatorKind::UnwindResume => {
+                resumes[block.index()] = true;
+                pending.push(block.index());
+            }
+            TerminatorKind::Goto(_) | TerminatorKind::SwitchInt { .. } => {}
+            TerminatorKind::Drop { .. } if no_glue(block) => {}
+            _ => continue,
+        }
+        if !resumes[block.index()] {
+            waiting[block.index()] = 0;
+            for target in normal_successors(body, block) {
+                waiting[block.index()] += 1;
+                predecessors[target.index()].push(block.index() as u32);
+            }
+        }
+    }
+    while let Some(block) = pending.pop() {
+        for &predecessor in &predecessors[block] {
+            let predecessor = predecessor as usize;
+            waiting[predecessor] -= 1;
+            if waiting[predecessor] == 0 {
+                resumes[predecessor] = true;
+                pending.push(predecessor);
+            }
+        }
+    }
+    resumes
+}
+
+fn live_blocks(
+    body: &Body,
+    resumes_only: &[bool],
+    no_glue: &dyn Fn(flux_mir::BasicBlock) -> bool,
+) -> Vec<bool> {
+    let mut live = vec![false; body.blocks.len()];
+    let mut pending = vec![Body::entry()];
+    while let Some(block) = pending.pop() {
+        if std::mem::replace(&mut live[block.index()], true) {
+            continue;
+        }
+        pending.extend(normal_successors(body, block));
+        if let UnwindAction::Cleanup(target) = body.blocks[block].terminator.unwind
+            && !resumes_only[target.index()]
+            && !no_glue(block)
+        {
+            pending.push(target);
+        }
+    }
+    live
+}
+
 /// Mark blocks that can reach a propagating exit. A terminating cleanup claims
 /// the exception during phase one, even when no outer handler exists.
 fn propagating_blocks(body: &Body) -> Vec<bool> {

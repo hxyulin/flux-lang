@@ -118,6 +118,21 @@ uses a catch-all pad so destructors run even without an outer handler. Indirect
 calls use cached typed forwarding functions because the pinned Keel lacks an
 indirect invoke instruction. Trait-object drops use this path too.
 
+A call lands only where cleanup has work to do. When the cleanup path of a call
+only writes locals and resumes, the call lowers to an ordinary call and the
+unwinder passes the exception to the caller's frame. A function whose calls all
+lower this way has no landing pad and no personality, so Keel optimizes it as
+it does under `panic = "abort"`. Before optimization, each object's module
+marks the functions that cannot unwind and turns invokes of them into calls
+(`crates/flux-codegen/src/nounwind.rs`). The inference trusts only bodies in the
+same module that the linker cannot replace, so it needs no information from
+other objects. Small imported bodies are copied into the calling unit when
+their instance needs no landing pad, as abort builds copy them.
+
+The pinned Keel inlines nothing into a function that has a landing pad and
+nothing at an invoke. A loop in a function that owns a value with a destructor
+therefore keeps its calls to functions that can panic.
+
 `compile_object_with_panic_strategy` retains unwind tables in all frames for
 `Unwind`, including forwarding functions without cleanup. It currently accepts
 only arm64 macOS. Ordinary object entry points retain abort mode and reject
@@ -236,6 +251,7 @@ probes qualify mechanisms, not Flux's runtime or its complete indirect-call ABI.
 | --- | --- |
 | `flux-mir::unwind_*` | Cleanup construction, propagation, shims, coroutines, ABI and validation. |
 | `flux-mir::panic_strategy_metadata` | Strategy/cfg round-trips and incompatible imports. |
+| `flux-codegen::unwind_optimized` | Landing pads only where cleanup runs; an optimized loop matches its abort build. |
 | `flux-codegen::unwind_native` | Native invokes, indirect calls, unwind tables and bridge oracles. |
 | `flux-codegen::unwind_runtime` | Own-runtime payloads, hooks, thread state and resource cleanup. |
 | `flux-codegen::unwind_allocations` | Exactly-once release with a leak negative control. |

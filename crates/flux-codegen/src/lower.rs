@@ -334,8 +334,7 @@ pub fn lower_with_optimization(
         optimization,
         crate::ObjectOptimization::Tier(crate::OptimizationTier::Full)
     ) && compilation
-        .is_some_and(|c| matches!(c.kind, OutputKind::Library(_)))
-        && mir.panic_strategy == flux_mir::PanicStrategy::Abort;
+        .is_some_and(|c| matches!(c.kind, OutputKind::Library(_)));
     lower_inner(
         hir,
         typed,
@@ -626,7 +625,7 @@ pub fn lower_native_object_with_ordinals(
         inline_small_builtins: matches!(
             optimization,
             crate::ObjectOptimization::Tier(crate::OptimizationTier::Full)
-        ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort,
+        ),
         ..LowerOptions::default()
     };
     if let Some(mut reuse) = native_root_reuse {
@@ -840,7 +839,9 @@ fn lower_inner(
                     // the same archive chunk before the inline copies are built.
                     Ok(_) => mir
                         .instance_body(items, instance)
-                        .is_some_and(|(body, _)| small_import_body(function, body, target)),
+                        .is_some_and(|(body, args)| {
+                            small_import_body(items, &typed.sigs, function, body, args, target)
+                        }),
                     // Let instance collection report the decode error.
                     Err(_) => true,
                 }
@@ -1491,7 +1492,9 @@ fn lower_inner(
         direct_push: (full_abort && is_aarch64(target))
             .then(|| lang_fn("vec_push"))
             .flatten(),
-        specialize_string_scans: inline_small_builtins,
+        // The scan lowering assumes that no call in the loop lands.
+        specialize_string_scans: inline_small_builtins
+            && mir.panic_strategy == flux_mir::PanicStrategy::Abort,
         defer_aggregate_copies: full_abort,
         defer_inline_copies,
         coalesce_builtins: debug_specializations,
@@ -1607,11 +1610,18 @@ fn lower_inner(
         if imported(instance) {
             if inline_small_builtins
                 && inline_body_requested(items, instance)
-                && let Some(body) = mir.instance_body(items, instance).map(|(body, _)| body)
+                && let Some((body, args)) = mir.instance_body(items, instance)
                 && (defer_inline_copies
                     || instance.args.is_empty()
                     || pointer_intrinsic_wrapper(items, body))
-                && small_import_body(&items.functions[instance.function], body, target)
+                && small_import_body(
+                    items,
+                    &typed.sigs,
+                    &items.functions[instance.function],
+                    body,
+                    args,
+                    target,
+                )
             {
                 if defer_inline_copies {
                     deferred_inline.push(instance);
@@ -2360,14 +2370,6 @@ impl<'a> Ctx<'a> {
             self.panic_strategy,
             self.hir.items.functions[instance.function].abi,
         );
-        if body.blocks.values().any(|data| {
-            matches!(
-                data.terminator.unwind,
-                flux_mir::UnwindAction::Cleanup(_) | flux_mir::UnwindAction::Terminate
-            )
-        }) {
-            function.personality = Some(unwind::PERSONALITY.into());
-        }
         if !pointer_wrapper {
             let data = &self.hir.items.functions[instance.function];
             function.attrs.section = link_section(data.link_section).unwrap_or_else(|message| {
@@ -2493,8 +2495,23 @@ impl<'a> Ctx<'a> {
             unwind_action: flux_mir::UnwindAction::Unreachable,
             exception_slot: None,
             cleanup_propagates: None,
+            cleanups: None,
         };
         self.builder_context = lower.body();
+        if body.has_unwind() {
+            // Cleanup that no call enters was lowered to traps.
+            crate::nounwind::remove_unreachable_blocks(&mut function);
+        }
+        // Only a frame with a landing pad needs the personality, and keel
+        // inlines neither into nor out of a function that has one.
+        if function.layout_insts().any(|(_, inst)| {
+            matches!(
+                function.inst_data(inst),
+                keel_ir::InstData::LandingPad { .. }
+            )
+        }) {
+            function.personality = Some(unwind::PERSONALITY.into());
+        }
         if let Some(push) = self.direct_push {
             push_slots::record_calls(self, push, body);
         }
@@ -2645,6 +2662,7 @@ struct Lower<'a, 'c, 'f> {
     unwind_action: flux_mir::UnwindAction,
     exception_slot: Option<Value>,
     cleanup_propagates: Option<Vec<bool>>,
+    cleanups: Option<unwind::Cleanups>,
 }
 
 /// The size from which array constants that are only read element by element
@@ -2689,7 +2707,12 @@ impl Lower<'_, '_, '_> {
         }
         self.return_slot_unborrowed = !borrowed[Body::RETURN.index()];
         self.b.switch_to_block(entry);
-        if body.has_unwind() {
+        self.cleanups = unwind::Cleanups::of(body);
+        let lands = match &self.cleanups {
+            Some(cleanups) => cleanups.lands(body),
+            None => body.has_unwind(),
+        };
+        if lands {
             self.exception_slot = Some(self.aligned_slot(8, 8));
         }
         // A memory return is built directly in the caller's return slot.
@@ -2819,6 +2842,15 @@ impl Lower<'_, '_, '_> {
         self.b.ins().jump(self.blocks[0], &[]);
         for (block, data) in body.blocks.iter() {
             self.b.switch_to_block(self.blocks[block.index()]);
+            if self
+                .cleanups
+                .as_ref()
+                .is_some_and(|cleanups| !cleanups.is_live(block))
+            {
+                // Cleanup that no call enters any more.
+                self.b.ins().trap();
+                continue;
+            }
             for statement in &data.statements {
                 if let StatementKind::Assign(dest, rvalue) = &statement.kind {
                     if shared_tables.contains(&dest.local) {
@@ -4934,7 +4966,10 @@ impl Lower<'_, '_, '_> {
     }
 
     fn terminator(&mut self, kind: &TerminatorKind, offset: u32, block: flux_mir::BasicBlock) {
-        self.unwind_action = self.body.blocks[block].terminator.unwind;
+        self.unwind_action = match &self.cleanups {
+            Some(cleanups) => cleanups.action(self.body, block),
+            None => self.body.blocks[block].terminator.unwind,
+        };
         match kind {
             TerminatorKind::Goto(target) => {
                 self.b.ins().jump(self.blocks[target.index()], &[]);

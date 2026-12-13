@@ -24,6 +24,7 @@ mod lifecycle;
 mod linux;
 mod lower;
 mod native;
+mod nounwind;
 mod profile;
 mod slice_last;
 mod units;
@@ -334,6 +335,11 @@ fn compile_object_inner(
             Stage::Codegen,
             "unwind MIR requires panic=unwind object emission",
         ));
+    }
+    if panic_strategy == flux_mir::PanicStrategy::Unwind {
+        measured(timings.as_deref_mut().map(|t| &mut t.optimize), || {
+            nounwind::run(module)
+        });
     }
     if let Err(errors) = measured(timings.as_deref_mut().map(|t| &mut t.verify), || {
         keel_ir::verify_module(module)
