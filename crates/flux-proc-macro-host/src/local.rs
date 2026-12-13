@@ -624,13 +624,15 @@ impl ProcMacroExpander for LocalHost {
         let body = input_tokens(&invocation.tokens)?;
         let attributes = input_tokens(invocation.attributes.as_deref().unwrap_or_default())?;
         let output = if let Some(catalog) = &self.catalog {
-            catalog.expand(
-                &self.executable,
-                &self.name,
-                &attributes,
-                &body,
-                &invocation,
-            )?
+            flux_metadata::flib::time("macro host expansion", || {
+                catalog.expand(
+                    &self.executable,
+                    &self.name,
+                    &attributes,
+                    &body,
+                    &invocation,
+                )
+            })?
         } else {
             execute(
                 &self.executable,

@@ -61,10 +61,9 @@ impl Catalog {
             .expect("local macro catalog poisoned")
             .entry(key)
             .or_insert_with(|| {
-                Arc::new(Mutex::new(Session::start(
-                    executable,
-                    invocation,
-                    self.protocol,
+                Arc::new(Mutex::new(flux_metadata::flib::time(
+                    "macro host start",
+                    || Session::start(executable, invocation, self.protocol),
                 )))
             })
             .clone();
