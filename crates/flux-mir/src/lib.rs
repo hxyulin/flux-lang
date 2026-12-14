@@ -46,6 +46,7 @@ pub mod drop_parameters;
 pub mod drops;
 pub mod eval;
 pub mod flib;
+pub mod foreign;
 pub mod imported;
 pub mod init;
 mod inline_consts;
