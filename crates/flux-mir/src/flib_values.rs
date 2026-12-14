@@ -53,18 +53,16 @@ fn count_nodes(
         return;
     }
     match value {
-        Value::Ref(value) => {
-            if seen.insert((Arc::as_ptr(value) as usize, false)) {
-                count_nodes(value, seen, count, limit);
-            }
+        Value::Ref(value) if seen.insert((Arc::as_ptr(value) as usize, false)) => {
+            count_nodes(value, seen, count, limit);
         }
-        Value::Aggregate(values) | Value::Variant { fields: values, .. } => {
-            if seen.insert((values.as_ptr() as usize, true)) {
-                for value in values.iter() {
-                    count_nodes(value, seen, count, limit);
-                    if *count >= limit {
-                        return;
-                    }
+        Value::Aggregate(values) | Value::Variant { fields: values, .. }
+            if seen.insert((values.as_ptr() as usize, true)) =>
+        {
+            for value in values.iter() {
+                count_nodes(value, seen, count, limit);
+                if *count >= limit {
+                    return;
                 }
             }
         }
@@ -252,17 +250,18 @@ impl DeferredValues {
     pub(crate) fn static_reader(&self) -> Option<impl FnOnce() + Send + 'static> {
         let pinned = |archive: &&Arc<Archive>| archive.validation.get().is_some();
         let archives: Vec<_> = self.archives.iter().filter(pinned).cloned().collect();
-        (!archives.is_empty()).then(|| {
-            move || {
-                for archive in &archives {
-                    let Some(context) = archive.validation.get() else {
-                        continue;
-                    };
-                    let is_static = |id: &ConstId| context.items.consts[*id].is_static.is_some();
-                    for group in &archive.groups {
-                        if group.values.get().is_none() && group.keys.iter().any(is_static) {
-                            archive.values(group, &context.items, &context.sigs);
-                        }
+        if archives.is_empty() {
+            return None;
+        }
+        Some(move || {
+            for archive in &archives {
+                let Some(context) = archive.validation.get() else {
+                    continue;
+                };
+                let is_static = |id: &ConstId| context.items.consts[*id].is_static.is_some();
+                for group in &archive.groups {
+                    if group.values.get().is_none() && group.keys.iter().any(is_static) {
+                        archive.values(group, &context.items, &context.sigs);
                     }
                 }
             }
