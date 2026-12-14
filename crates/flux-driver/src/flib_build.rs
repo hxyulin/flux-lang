@@ -723,6 +723,9 @@ pub fn compile_native_pipelined(
             input.name
         );
     }
+    // Every macro of this crate has run. Its hosts end with the item tree,
+    // which a process that exits first does not wait for.
+    flux_proc_macro_host::local::save_expansions();
     let body_observed_inputs =
         hir.items.crates[own.0 as usize].observation_count() != observation_count;
     // Falling back here also prevents a build with body-side observations

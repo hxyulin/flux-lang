@@ -204,6 +204,9 @@ fn generate_runner(exports: &[Export]) -> String {
         r#"
 extern crate proc_macro as __flux_proc_macro;
 fn main() {{
+    // `host_purity` does not count the entropy behind hash seeds as an
+    // input of a macro, because no macro of this process sees it.
+    ::std::hash::RandomState::__flux_seed_thread([0x666c_7578_2d68_6f73, 0x742d_6861_7368_2d31]);
     __flux_proc_macro::__flux_serve(|name, attribute, input| {{
         let output = match name {{
             {arms}

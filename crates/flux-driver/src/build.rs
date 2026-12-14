@@ -281,6 +281,7 @@ pub(crate) fn compile_macro_host(
         inputs.clear();
     }
     crate::host_cache::invalidate(request.output)?;
+    flux_proc_macro_host::local::forget_purity(request.output);
     let host = collected.items.main_crate();
     let proc_macro = Symbol::intern("proc_macro");
     let &(_, runtime) = collected.items.crates[host.0 as usize]
@@ -305,7 +306,7 @@ pub(crate) fn compile_macro_host(
         db,
         hir,
         cache.as_ref(),
-        Some(&original),
+        Some((original.as_str(), exports.as_slice())),
     )? {
         return Ok(None);
     }
@@ -491,10 +492,12 @@ fn compile_lowered(
     db: SourceDb,
     hir: flux_hir::Hir,
     cache: Option<&crate::host_cache::HostCache>,
-    macro_source: Option<&str>,
+    macro_host: Option<(&str, &[Export])>,
 ) -> Result<bool, String> {
     let options = request.options;
     let output = request.output;
+    let macro_source = macro_host.map(|(source, _)| source);
+    let mut purity = None;
     let object_options = request.object_options(macro_source.is_some());
     let mut native = options.native_link(&request.native);
     let mut linked_inputs = None;
@@ -551,6 +554,14 @@ fn compile_lowered(
         });
         errors.extend(mir.diagnostics.iter().cloned());
         flux_metadata::diagnostics::report_warnings(&db, &mir.warnings);
+        if errors.is_empty()
+            && let Some((_, exports)) = macro_host
+            && options.panic_strategy == flux_syntax::PanicStrategy::Abort
+        {
+            purity = timings.time("macro purity", || {
+                crate::host_purity::of(&hir, &typed.sigs, &mir, exports)
+            });
+        }
         if errors.is_empty() {
             let target = Target::host()
                 .ok_or("flux can only compile for arm64 macOS and x86-64 Linux hosts")?;
@@ -695,6 +706,13 @@ fn compile_lowered(
         && let Some(consumed) = &linked_inputs
     {
         cache.record(request, &hir.items, macro_source, consumed)?;
+    }
+    if errors.is_empty() && macro_host.is_some() && linked_inputs.is_some() {
+        // The record names the executable's content, so it follows the link.
+        match purity {
+            Some(purity) => flux_proc_macro_host::local::record_purity(output, purity)?,
+            None => flux_proc_macro_host::local::forget_purity(output),
+        }
     }
     Ok(errors.is_empty())
 }

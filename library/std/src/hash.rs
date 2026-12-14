@@ -19,6 +19,15 @@ impl RandomState {
         })
     }
 
+    /// Starts this thread's builders from `keys` instead of the system's
+    /// entropy. A procedural macro host does this before it serves, so that
+    /// a macro whose output follows a map's iteration order gives the same
+    /// output in every process. The compiler relies on it to reuse replies.
+    #[doc(hidden)]
+    pub fn __flux_seed_thread(keys: [u64; 2]) {
+        KEYS.with(|slot| slot.set(keys));
+    }
+
     fn entropy() -> [u64; 2] {
         unsafe extern "C" {
             fn getentropy(buffer: *mut core::ffi::c_void, length: usize) -> i32;
