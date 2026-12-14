@@ -141,6 +141,50 @@ Artifacts live under `<package>/target/flux-host` and rebuild on every package
 invocation. Target executables remain under `target/flux`. The local host
 adapter does not change Cargo's persistent host state or its toolchain ABI.
 
+### Reuse of expansions
+
+A host that Flux compiled keeps its replies in `expansions-*` files beside
+its executable, and a later build or check answers the same requests from
+them without starting the host. Three rules keep a reused reply equal to the
+one the host would give.
+
+- Only a host that cannot read anything but its requests records replies.
+  When Flux links a host it collects every function its macros can reach and
+  lists the functions among them that the operating system provides. A host
+  records replies only if all of those work on the process's own memory and
+  locks (`malloc`, `memcpy`, `pthread_getspecific`, ...). A macro that can
+  reach `open`, `read`, `write`, a clock, `pthread_create` or assembly has a
+  host that runs for every request, as before. A host that can read
+  environment variables or its working directory (`getenv`, `getcwd`) reuses
+  replies only in a process with the same variables and directory. The
+  analysis does not look past a function that never returns, because hosts
+  abort on a panic. `crates/flux-driver/src/host_purity.rs` holds the lists.
+- A reply is stored under a hash of the host executable and of every request
+  the host has received since it started, in order. A host may keep state
+  between requests, so the same request after a different history is a
+  different key. On the first request without a stored reply, Flux starts the
+  host, sends it the requests it answered from the store, compares each reply
+  with the stored one, and then lets the host answer the rest of the crate.
+  A host that gives a different reply the second time fails that build,
+  because the replies the crate already used may not agree with its later
+  ones. It loses its stored replies and records none until Flux rebuilds it,
+  so the next build runs it for every request.
+- A request does not say where it is in its file. Source positions are sent
+  relative to the lowest one in the request, and hygiene contexts are numbered
+  in the order the request uses them, so an edit that moves an invocation
+  leaves its request unchanged. `Span::line`, `column`, `file` and
+  `local_file` read the real place. The host reports each such read with its
+  reply, and nothing more is recorded for that crate's session.
+
+A Flux-built host seeds the `HashMap`s of its main thread from a constant, not
+from the system's entropy, so a macro whose output follows a map's iteration
+order gives the same output in every process.
+
+`FLUX_NO_EXPANSION_REUSE=1` makes every request run its host.
+`FLUX_METADATA_TIMINGS=1` prints, for each host and crate, how many requests
+were answered from stored replies, by the host, and sent again to a host that
+started late.
+
 ## Package execution
 
 `#![no_std]` library roots use core's type and macro preludes, without implicit
