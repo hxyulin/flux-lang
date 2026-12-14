@@ -815,6 +815,8 @@ impl<'a> Scan<'a> {
                     Constant::Static { id, .. } => {
                         if let Some(known) = static_functions.get(id) {
                             found.extend_from_slice(known);
+                        } else if mir.const_values.deferred.contains(*id) {
+                            // Deferred data holds no function or vtable.
                         } else if let Some(value) = mir
                             .const_values
                             .get_checked(*id, &[], items, sigs)
@@ -840,7 +842,7 @@ impl<'a> Scan<'a> {
                             args: instance_args(items, sigs, args, caller_args),
                         };
                         let c = flux_solve::traits::resolve_const(items, sigs, c);
-                        // Deferred data tables contain only pure scalars/aggregates.
+                        // Deferred data holds no function or vtable.
                         if c.args.is_empty() && mir.const_values.deferred.contains(c.konst) {
                             continue;
                         }
@@ -1267,6 +1269,10 @@ fn collect_roots(
         if item.is_static.is_none() || !selected || !mir.const_values.contains_item(id) {
             continue;
         }
+        // Deferred data holds no function or vtable, so it stays unread.
+        if mir.const_values.deferred.contains(id) {
+            continue;
+        }
         let Some(value) = mir
             .const_values
             .get_checked(id, &[], items, sigs)
@@ -1491,7 +1497,11 @@ pub(crate) fn visit_value_references<'a>(
                 }
             }
             Value::Static(id) | Value::StaticPart { id, .. } if globals.insert(*id) => {
+                // Deferred data holds no reference, so it stays unread.
                 if let Some(value) = constants.and_then(|(constants, items, sigs)| {
+                    if constants.deferred.contains(*id) {
+                        return None;
+                    }
                     constants.get_checked(*id, &[], items, sigs).ok().flatten()
                 }) {
                     values.push(value);

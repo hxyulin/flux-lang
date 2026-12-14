@@ -1319,6 +1319,11 @@ impl FileMir {
         self.deferred_functions.closures.counts()
     }
 
+    /// The number of decoded and indexed groups of data values.
+    pub fn deferred_value_group_counts(&self) -> (usize, usize) {
+        self.const_values.deferred.counts()
+    }
+
     /// Keys of eager and indexed closure bodies in this crate's MIR table.
     pub fn closure_keys(&self) -> impl Iterator<Item = (ClosureId, ClosureKind)> + '_ {
         self.closures

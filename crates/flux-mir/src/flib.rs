@@ -2044,9 +2044,9 @@ impl FileMir {
             .filter(|(id, _)| e.ids.contains_owned(IdKind::Const, id.into_raw()))
             .collect();
         let tables = if let Some((items, _)) = crate_context.filter(|_| index_values) {
-            values::partition(&mut values, items, values::defer_large_tables())
+            values::partition(&mut values, items)
         } else {
-            Vec::new()
+            Default::default()
         };
         if !tables.is_empty() {
             values::HEADER.encode(e)?;
@@ -2057,7 +2057,7 @@ impl FileMir {
             value.encode(e)?;
         }
         if !tables.is_empty() {
-            values::encode(&tables, e)?;
+            values::encode_groups(&tables, e)?;
         }
         // Instance caches are recomputed from serialized constant MIR, not persisted.
         let discriminants: Vec<_> = self
