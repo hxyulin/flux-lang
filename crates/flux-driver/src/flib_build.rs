@@ -2106,12 +2106,24 @@ pub fn compile_native_pipelined(
     // Large dependency graphs leave independent HIR, MIR and type tables to
     // release. Use a reserved slot once the output no longer borrows them.
     if workers > 1 && state.dependencies.len() >= 32 {
-        std::thread::scope(|scope| {
-            let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+        let db = state.db;
+        if check {
+            // Nothing after a check needs this memory, so the check does
+            // not wait for it. A build does, also for a library it only
+            // writes metadata for: its next crate would hold its own
+            // tables and these at once.
+            let _ = std::thread::Builder::new().spawn(move || {
                 drop((mir, typed, loaded));
+                drop((hir, db));
             });
-            drop((hir, state.db));
-        });
+        } else {
+            std::thread::scope(|scope| {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    drop((mir, typed, loaded));
+                });
+                drop((hir, db));
+            });
+        }
     }
     Ok(true)
 }
