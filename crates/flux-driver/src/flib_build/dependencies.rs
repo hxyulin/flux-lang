@@ -21,6 +21,7 @@ pub(super) struct CompileMode {
     pub(super) native_producer: bool,
     pub(super) defer_closures: bool,
     pub(super) defer_link_closures: bool,
+    pub(super) build_prefix: bool,
     pub(super) archive_read: semantic::ArchiveRead,
     pub(super) workers: usize,
     pub(super) overlap: bool,
@@ -80,6 +81,13 @@ impl CompileMode {
         let defer_closures =
             (defer_functions && (metadata_only || !link_dependency_objects)) || native_producer;
         let defer_link_closures = link_dependency_objects && native_deferred;
+        // An unoptimized whole program and its package library load their
+        // common dependencies the same way, so the executable can start from
+        // the library's loaded graph.
+        let build_prefix = defer_closures
+            && !check
+            && !options.optimized()
+            && (whole_program || (kind == CrateType::Lib && metadata_only));
         let split_archives = kind == CrateType::Bin
             && defer_functions
             && std::env::var_os("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES").is_some();
@@ -128,6 +136,7 @@ impl CompileMode {
             native_producer,
             defer_closures,
             defer_link_closures,
+            build_prefix,
             archive_read,
             workers,
             overlap,
@@ -182,6 +191,7 @@ pub(super) fn load_dependency_stage<'a>(
         native_producer,
         defer_closures,
         defer_link_closures,
+        build_prefix,
         archive_read,
         workers,
         overlap,
@@ -377,14 +387,20 @@ pub(super) fn load_dependency_stage<'a>(
                 }
                 (state, Some(CheckDependencies::Cached(types, mir)))
             } else {
-                let mut state = if (check || defer_link_closures)
+                let mut state = if (check || defer_link_closures || build_prefix)
                     && !defer_ir
                     && let Some((prefix, count)) = libraries
                         .cache
                         .and_then(|cache| cache.take_import_prefix(output, &dependencies))
                 {
                     if options.timings {
-                        let mode = if check { "checked" } else { "native" };
+                        let mode = if check {
+                            "checked"
+                        } else if build_prefix {
+                            "loaded"
+                        } else {
+                            "native"
+                        };
                         eprintln!(
                             "reused {count} {mode} dependency archives for {}",
                             input.name
@@ -430,8 +446,7 @@ pub(super) fn load_dependency_stage<'a>(
                         )?
                     }
                 };
-                if (check || native_producer)
-                    && key.is_some()
+                if (((check || native_producer) && key.is_some()) || (build_prefix && !defer_ir))
                     && let Some(cache) = libraries.cache
                 {
                     cache.save_import_prefix(output, &dependencies, &mut state);

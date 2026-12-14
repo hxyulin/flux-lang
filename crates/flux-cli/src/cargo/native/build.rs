@@ -1250,6 +1250,13 @@ fn run_in_directory(
             return Ok(ExitCode::FAILURE);
         }
     }
+    // An unoptimized whole program reads its dependencies as its package
+    // library does, in this process, so it starts from that library's graph.
+    let program_prefix = !check
+        && !library
+        && !optimize_root
+        && !options.optimized()
+        && crate::flib_build::whole_program_native(native);
     let share_prefix = if check {
         output.is_file() && std::env::var_os("FLUX_EXPERIMENT_REUSE_CHECK_PREFIX").is_some()
     } else {
@@ -1267,8 +1274,7 @@ fn run_in_directory(
                     .is_none_or(|request| !request.output.is_file()))
     };
     if !library
-        && share_prefix
-        && crate::daemon::serving()
+        && (program_prefix || (share_prefix && crate::daemon::serving()))
         && let Some(((_, producer), direct)) = sources[root].dependencies.split_last()
         && sources[*producer].dependencies == direct
         && !done.contains(producer)

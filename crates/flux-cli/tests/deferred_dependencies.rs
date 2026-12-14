@@ -13,7 +13,8 @@ const CLOSURES: usize = 160;
 
 /// `app` uses `base`, which uses `leaf`. A native link request in `leaf`
 /// makes `app` a whole program, so `base` and `app` both load dependency
-/// metadata without objects.
+/// metadata without objects. `app` has a library and an executable, which
+/// can start from the dependencies its library loaded.
 fn package(root: &Path) {
     for directory in ["src", "base/src", "leaf/src"] {
         std::fs::create_dir_all(root.join(directory)).unwrap();
@@ -48,9 +49,14 @@ fn package(root: &Path) {
         "fn main() {\n\
              let wide = leaf::FORMS.iter().filter(|form| form.wide).count();\n\
              let names: usize = leaf::FORMS.iter().map(|form| form.name.len()).sum();\n\
-             println!(\"{} {} {} {wide} {names}\", base::value(5), base::value(1234), base::FIRST);\n\
+             println!(\"{} {} {} {wide} {names}\", app::value(5), app::value(1234), base::FIRST);\n\
          }\n",
     );
+}
+
+fn library(root: &Path, extra: u32) {
+    let text = format!("pub fn value(index: usize) -> u32 {{ base::value(index) + {extra} }}\n");
+    std::fs::write(root.join("src/lib.rs"), text).unwrap();
 }
 
 fn base(root: &Path, extra: u32) {
@@ -144,6 +150,11 @@ fn run(root: &Path) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
+/// Whether the executable started from the dependencies its library loaded.
+fn shares_dependencies(output: &Output) -> bool {
+    String::from_utf8_lossy(&output.stderr).contains("loaded dependency archives for app")
+}
+
 /// The `read/total` counts of the last `label` line in a timings report.
 fn counts(output: &Output, label: &str) -> Option<(usize, usize)> {
     let text = String::from_utf8_lossy(&output.stderr);
@@ -162,11 +173,13 @@ fn deferred_dependency_mir_builds_the_eager_executable_and_follows_edits() {
     package(root);
     leaf(root, 2, "form5");
     base(root, 0);
+    library(root, 0);
 
     let eager = flux(root, "build", false, "eager build");
     support::oracle::success(&eager, "eager build");
     if cfg!(debug_assertions) {
         assert_eq!(counts(&eager, "dependency value groups read"), None);
+        assert!(!shares_dependencies(&eager));
     }
     let expected = run(root);
     let executable = std::fs::read(root.join("target/flux/debug/app")).unwrap();
@@ -187,6 +200,7 @@ fn deferred_dependency_mir_builds_the_eager_executable_and_follows_edits() {
     assert!(read >= 1 && groups >= 2, "{read}/{groups}");
     let (_, groups) = counts(&deferred, "dependency closure groups read").unwrap();
     assert!(groups >= 1);
+    assert!(shares_dependencies(&deferred));
     assert_eq!(run(root), expected);
     assert_eq!(
         std::fs::read(root.join("target/flux/debug/app")).unwrap(),
@@ -199,6 +213,14 @@ fn deferred_dependency_mir_builds_the_eager_executable_and_follows_edits() {
     let edited = flux(root, "build", true, "deferred consumer edit");
     support::oracle::success(&edited, "deferred consumer edit");
     assert!(run(root).starts_with(&format!("{} ", value + 100)));
+
+    // An edit of the package library gives the executable a new graph.
+    library(root, 1000);
+    let edited = flux(root, "build", true, "deferred library edit");
+    support::oracle::success(&edited, "deferred library edit");
+    assert!(shares_dependencies(&edited));
+    assert!(run(root).starts_with(&format!("{} ", value + 1100)));
+    library(root, 0);
 
     // An edited dependency is decoded again: its data and closures are current.
     leaf(root, 3, "renamed-form");
