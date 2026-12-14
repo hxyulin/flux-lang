@@ -122,7 +122,11 @@ impl FunctionSummary {
             promotions,
             coroutines,
         };
-        if cfg!(debug_assertions) {
+        // The comparison needs every body, which a graph that reads function
+        // records on first use has not decoded.
+        let deferred =
+            (functions.iter()).any(|&id| mir.deferred_functions.contains(FunctionId::from_raw(id)));
+        if cfg!(debug_assertions) && !deferred {
             // A dependency slot can be assigned different process IDs when
             // the artifact is read as part of another graph.
             summary.callees.sort_unstable();

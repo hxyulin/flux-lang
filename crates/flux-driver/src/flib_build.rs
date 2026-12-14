@@ -1265,9 +1265,7 @@ pub fn compile_native_pipelined(
         // the snapshot and have already been used by the checker.
         DependencyMir::Shared(imported) => (
             local_mir,
-            options
-                .timings
-                .then(|| imported.mir().deferred_functions.chunk_counts()),
+            options.timings.then(|| dependency_reads(imported.mir())),
         ),
     };
     // Dependents built without optimization read only a library's interface,
@@ -1743,9 +1741,7 @@ pub fn compile_native_pipelined(
                 let release_mir = kind == CrateType::Bin && body_cache.is_none();
                 let summarized = lowered.summarized() > 0;
                 if release_mir && !summarized {
-                    dependency_chunks = options
-                        .timings
-                        .then(|| mir.deferred_functions.chunk_counts());
+                    dependency_chunks = options.timings.then(|| dependency_reads(&mir));
                     flux_codegen::release(std::mem::take(&mut mir));
                 }
                 let optimization = options.object_options().optimization;
@@ -1795,9 +1791,7 @@ pub fn compile_native_pipelined(
                     )
                 })?;
                 if release_mir && summarized {
-                    dependency_chunks = options
-                        .timings
-                        .then(|| mir.deferred_functions.chunk_counts());
+                    dependency_chunks = options.timings.then(|| dependency_reads(&mir));
                     flux_codegen::release(std::mem::take(&mut mir));
                 }
                 // Freeing a whole program's functions takes about 0.2 s; the
@@ -1817,9 +1811,7 @@ pub fn compile_native_pipelined(
             } else if kind == CrateType::Bin && link_dependency_objects {
                 // The lowered executable owns its IR. Free the imported MIR
                 // before the backend allocates its code generation state.
-                dependency_chunks = options
-                    .timings
-                    .then(|| mir.deferred_functions.chunk_counts());
+                dependency_chunks = options.timings.then(|| dependency_reads(&mir));
                 drop(std::mem::take(&mut mir));
                 let (objects, files, _) =
                     compile_executable_object(&mut lowered, target, output, options, &mut timings)?;
@@ -2072,10 +2064,12 @@ pub fn compile_native_pipelined(
         save_warnings(output, &warnings);
     }
     if options.timings {
-        let (read, indexed) =
-            dependency_chunks.unwrap_or_else(|| mir.deferred_functions.chunk_counts());
-        if indexed != 0 {
-            eprintln!("dependency function chunks read {read}/{indexed}");
+        let [chunks, values] = dependency_chunks.unwrap_or_else(|| dependency_reads(&mir));
+        if chunks.1 != 0 {
+            eprintln!("dependency function chunks read {}/{}", chunks.0, chunks.1);
+        }
+        if values.1 != 0 {
+            eprintln!("dependency value groups read {}/{}", values.0, values.1);
         }
     }
     if let Some(cache) = body_cache {
@@ -2228,7 +2222,7 @@ pub fn prepare_library_specializations(
                 semantic::DependencyState::new()?.load_inputs(
                     &dependencies,
                     false,
-                    !cfg!(debug_assertions),
+                    dependencies::defers_dependency_mir(),
                     true,
                 )
             })
@@ -2839,7 +2833,12 @@ fn specialize_on_demand(
                     let mut state = if demand.defer_closures {
                         state.load_deferred_inputs(graph, false, true)?
                     } else {
-                        state.load_inputs(graph, false, !cfg!(debug_assertions), false)?
+                        state.load_inputs(
+                            graph,
+                            false,
+                            dependencies::defers_dependency_mir(),
+                            false,
+                        )?
                     };
                     let (types, imports) = prepare_semantics(&mut state)?;
                     Ok((state, types, imports))
@@ -3949,6 +3948,15 @@ fn link_native_executable(
         native: native.map(crate::artifact_cache::NativeInputs::Linked),
         output_digest: None,
     })
+}
+
+/// How many of a compilation's indexed function chunks and data value
+/// groups were read, each with their total.
+fn dependency_reads(mir: &flux_mir::FileMir) -> [(usize, usize); 2] {
+    [
+        mir.deferred_functions.chunk_counts(),
+        mir.deferred_value_group_counts(),
+    ]
 }
 
 fn prepare_semantics(

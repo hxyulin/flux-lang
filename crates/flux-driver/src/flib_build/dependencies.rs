@@ -1,5 +1,12 @@
 //! Dependency loading and retention for a single compiler request.
 use super::*;
+/// Whether managed graphs read dependency MIR on first use. A compiler built
+/// with debug assertions verifies all of it while loading, unless
+/// `FLUX_DEFER_DEPENDENCY_MIR` asks for what a release compiler does.
+pub(super) fn defers_dependency_mir() -> bool {
+    !cfg!(debug_assertions) || std::env::var_os("FLUX_DEFER_DEPENDENCY_MIR").is_some()
+}
+
 pub(super) struct CompileMode {
     pub(super) kind: CrateType,
     pub(super) options: BuildOptions,
@@ -49,7 +56,7 @@ impl CompileMode {
         };
         // Standalone inputs keep eager verification. Managed graphs decode a
         // dependency's function records when something first uses them.
-        let defer_functions = !cfg!(debug_assertions)
+        let defer_functions = defers_dependency_mir()
             && libraries.dependency_files.is_some()
             && libraries.cache.is_some();
         let retain_build_dependencies = kind == CrateType::Lib
@@ -68,7 +75,10 @@ impl CompileMode {
             && libraries
                 .cache
                 .is_some_and(|cache| cache.prefix_producer(output));
-        let defer_closures = (check && metadata_only && defer_functions) || native_producer;
+        // Closure bodies follow the functions: a job that links no dependency
+        // objects reads a dependency's closures when it first reaches one.
+        let defer_closures =
+            (defer_functions && (metadata_only || !link_dependency_objects)) || native_producer;
         let defer_link_closures = link_dependency_objects && native_deferred;
         let split_archives = kind == CrateType::Bin
             && defer_functions
