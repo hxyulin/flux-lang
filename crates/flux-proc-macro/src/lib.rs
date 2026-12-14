@@ -14,7 +14,15 @@ mod unicode_data;
 std::thread_local! {
     static SPAN_SOURCE: std::cell::RefCell<Option<SpanSource>> =
         const { std::cell::RefCell::new(None) };
+    /// The macro asked where its invocation is: which file, line or column.
+    static OBSERVED_LOCATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// Positions at or above this are source positions counted from the
+/// request's origin. A span says where its tokens are relative to the
+/// invocation, so a request is the same wherever its file puts it.
+#[doc(hidden)]
+pub const __FLUX_SOURCE_POSITIONS: u32 = 1 << 31;
 
 struct SpanSource {
     path: PathBuf,
@@ -22,6 +30,8 @@ struct SpanSource {
     text: std::cell::OnceCell<Option<String>>,
     newlines: std::cell::OnceCell<Vec<usize>>,
     range_base: u32,
+    /// The source position that [`__FLUX_SOURCE_POSITIONS`] stands for.
+    origin: Option<u32>,
     call: Span,
     mixed_context: u32,
 }
@@ -62,6 +72,13 @@ fn span_source<T>(read: impl FnOnce(&SpanSource) -> T) -> Option<T> {
     SPAN_SOURCE.with(|source| source.borrow().as_ref().map(read))
 }
 
+/// Reads where the invocation is. The reply then depends on more than the
+/// request's tokens, which the host reports with it.
+fn span_location<T>(read: impl FnOnce(&SpanSource) -> T) -> Option<T> {
+    OBSERVED_LOCATION.with(|observed| observed.set(true));
+    span_source(read)
+}
+
 /// Whether the current thread is executing a Flux procedural macro host.
 pub fn is_available() -> bool {
     SPAN_SOURCE.with(|source| source.borrow().is_some())
@@ -84,8 +101,15 @@ pub fn __flux_serve(
         match input.read(&mut signal) {
             Ok(0) => break,
             Ok(_) => {
+                OBSERVED_LOCATION.with(|observed| observed.set(false));
                 serve_request(&directory, &expand)?;
-                std::fs::write(directory.join("ready"), b"r").map_err(|error| error.to_string())?;
+                let reply: &[u8] = if OBSERVED_LOCATION.with(|observed| observed.get()) {
+                    b"l"
+                } else {
+                    b"r"
+                };
+                std::fs::write(directory.join("ready"), reply)
+                    .map_err(|error| error.to_string())?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.to_string()),
@@ -109,6 +133,8 @@ fn serve_request(
             .ok_or("invalid span coordinates")
     };
     let range_base = number()?;
+    let origin = number()?;
+    let origin = (number()? != 0).then_some(origin);
     let start = number()?;
     let end = number()?;
     let mixed_context = number()?;
@@ -125,6 +151,7 @@ fn serve_request(
         text: std::cell::OnceCell::new(),
         newlines: std::cell::OnceCell::new(),
         range_base,
+        origin,
         call: Span::new(start, end),
         mixed_context,
     };
@@ -241,12 +268,12 @@ impl Span {
     }
     /// The display path of the source file.
     pub fn file(&self) -> String {
-        span_source(|source| source.path.display().to_string())
+        span_location(|source| source.path.display().to_string())
             .unwrap_or_else(|| "<unknown>".into())
     }
     /// The actual path of the source file, when the span has a local source.
     pub fn local_file(&self) -> Option<PathBuf> {
-        span_source(|source| source.path.clone())
+        span_location(|source| source.path.clone())
     }
     fn source_span(&self) -> Self {
         if self.call_site {
@@ -256,7 +283,13 @@ impl Span {
     }
     fn with_line_index<T>(&self, read: impl FnOnce(&str, usize, (usize, usize)) -> T) -> Option<T> {
         let start = self.source_span().start;
-        span_source(|source| {
+        span_location(|source| {
+            let start = match source.origin {
+                Some(origin) if start >= __FLUX_SOURCE_POSITIONS => {
+                    start - __FLUX_SOURCE_POSITIONS + origin
+                }
+                _ => start,
+            };
             let offset = start.checked_sub(source.range_base)? as usize;
             let text = source.text()?;
             if offset > text.len() || !text.is_char_boundary(offset) {
@@ -1587,6 +1620,45 @@ mod token_tests {
     }
 
     #[test]
+    fn relative_positions_resolve_from_the_origin_and_location_reads_are_reported() {
+        let base = __FLUX_SOURCE_POSITIONS;
+        let source = SpanSource {
+            path: PathBuf::from("test.rs"),
+            snapshot: PathBuf::new(),
+            text: std::cell::OnceCell::from(Some("ab\ncd\néf".to_owned())),
+            newlines: std::cell::OnceCell::new(),
+            range_base: 100,
+            // Source position 103, the start of line 2.
+            origin: Some(103),
+            call: Span::new(base + 3, base + 6),
+            mixed_context: 7,
+        };
+        let _guard = SpanSourceGuard::enter(source);
+        let observed = || OBSERVED_LOCATION.with(|observed| observed.replace(false));
+        // Spans, their order and their context are the request's own.
+        let call = Span::call_site();
+        assert_eq!(call.start(), Span::new(base + 3, base + 3));
+        assert_eq!(
+            call.join(Span::new(base, base + 2)),
+            Some(Span::new(base, base + 6))
+        );
+        assert_eq!(Span::mixed_site().context(), 7);
+        assert!(!observed());
+        // Lines, columns and paths are where the request is in its file.
+        assert_eq!((call.line(), call.column()), (3, 1));
+        assert!(observed());
+        assert_eq!(Span::new(base, base + 2).line(), 2);
+        assert!(observed());
+        // A position below the marker is still one the macro made up.
+        assert_eq!(Span::new(100, 102).column(), 1);
+        assert!(observed());
+        assert_eq!(call.file(), "test.rs");
+        assert!(observed());
+        assert_eq!(call.local_file(), Some(PathBuf::from("test.rs")));
+        assert!(observed());
+    }
+
+    #[test]
     fn span_guard_restores_on_panic_and_distinguishes_byte_zero() {
         let text = "ab\ncd\néf".to_owned();
         let source = SpanSource {
@@ -1595,6 +1667,7 @@ mod token_tests {
             text: std::cell::OnceCell::from(Some(text)),
             newlines: std::cell::OnceCell::new(),
             range_base: 100,
+            origin: None,
             call: Span::new(106, 109),
             mixed_context: 7,
         };

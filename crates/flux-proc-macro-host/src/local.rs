@@ -1,6 +1,9 @@
 //! Builds isolated macro hosts with Flux's token API, using rustc as a bootstrap compiler.
 
+mod cache;
 mod session;
+pub use cache::{Purity, forget_purity, record_purity};
+pub use session::save_expansions;
 pub(super) use session::{Catalog, SessionProtocol};
 
 use std::collections::HashSet;
@@ -621,17 +624,30 @@ impl ProcMacroExpander for LocalHost {
         if let Some(identity) = &self.identity {
             identity.verify()?;
         }
-        let body = input_tokens(&invocation.tokens)?;
-        let attributes = input_tokens(invocation.attributes.as_deref().unwrap_or_default())?;
+        let mut frame = if self.catalog.is_some() {
+            Frame::relative(&invocation)
+        } else {
+            Frame::absolute()
+        };
+        let body = input_tokens(&invocation.tokens, &mut frame)?;
+        let attributes = input_tokens(
+            invocation.attributes.as_deref().unwrap_or_default(),
+            &mut frame,
+        )?;
         let output = if let Some(catalog) = &self.catalog {
+            let request = cache::Request {
+                name: self.name.clone(),
+                attributes: attributes.to_wire(),
+                input: body.to_wire(),
+                call: frame.call(&invocation),
+                mixed_context: frame.context(invocation.mixed_context),
+            };
+            let reuse = || {
+                let hash = self.identity.as_ref()?.local_hash();
+                Some((*hash, cache::purity(&self.executable, hash)?))
+            };
             flux_metadata::flib::time("macro host expansion", || {
-                catalog.expand(
-                    &self.executable,
-                    &self.name,
-                    &attributes,
-                    &body,
-                    &invocation,
-                )
+                catalog.expand(&self.executable, request, frame.origin, &invocation, reuse)
             })?
         } else {
             execute(
@@ -646,7 +662,7 @@ impl ProcMacroExpander for LocalHost {
         if let Some(identity) = &self.identity {
             identity.verify()?;
         }
-        output_tokens(output, &invocation)
+        output_tokens(output, &invocation, &frame)
     }
 
     /// Flux's `proc_macro` has no `tracked` API, so a host reports no inputs.
@@ -780,6 +796,10 @@ fn execute(
 }
 
 fn read_output(output: &Path) -> Result<TokenStream, String> {
+    parse_output(&read_output_bytes(output)?)
+}
+
+fn read_output_bytes(output: &Path) -> Result<Vec<u8>, String> {
     if std::fs::metadata(output)
         .map_err(|e| format!("cannot read procedural macro output: {e}"))?
         .len()
@@ -787,17 +807,124 @@ fn read_output(output: &Path) -> Result<TokenStream, String> {
     {
         return Err("procedural macro output exceeds protocol limit".into());
     }
-    let bytes =
-        std::fs::read(output).map_err(|e| format!("cannot read procedural macro output: {e}"))?;
-    TokenStream::from_wire(&bytes).map_err(|e| e.to_string())
+    std::fs::read(output).map_err(|e| format!("cannot read procedural macro output: {e}"))
 }
 
-fn token_span(token: &ProcMacroToken) -> Span {
-    Span::with_context(
-        token.origin.range.start(),
-        token.origin.range.end(),
-        token.origin.ctxt,
-    )
+fn parse_output(bytes: &[u8]) -> Result<TokenStream, String> {
+    TokenStream::from_wire(bytes).map_err(|e| e.to_string())
+}
+
+/// How one request names source positions and hygiene contexts to its host.
+///
+/// A host that serves a session sees positions counted from the lowest one
+/// in its request, and contexts numbered in the order the request first
+/// uses them. Its request is then the same bytes wherever an edit moves the
+/// invocation and whichever contexts this run allocated, which is what lets
+/// a recorded reply answer it.
+struct Frame {
+    /// The source position sent as [`flux_proc_macro::__FLUX_SOURCE_POSITIONS`].
+    origin: Option<u32>,
+    /// Contexts by the number the host sees, or the contexts themselves.
+    contexts: Option<Vec<u32>>,
+}
+
+impl Frame {
+    /// Positions and contexts as this compiler numbers them.
+    fn absolute() -> Self {
+        Self {
+            origin: None,
+            contexts: None,
+        }
+    }
+
+    fn relative(invocation: &ProcMacroInput) -> Self {
+        let marker = flux_proc_macro::__FLUX_SOURCE_POSITIONS;
+        // An end of zero is a token with no place, which stays one.
+        let ranges = std::iter::once(invocation.call)
+            .chain(
+                invocation
+                    .tokens
+                    .iter()
+                    .chain(invocation.attributes.iter().flatten())
+                    .map(|token| token.origin.range),
+            )
+            .filter(|range| range.end() != 0);
+        let (mut low, mut high) = (u32::MAX, 0);
+        for range in ranges {
+            low = low.min(range.start());
+            high = high.max(range.end());
+        }
+        Self {
+            // Positions the marker cannot hold stay absolute.
+            origin: (low <= high && high < marker).then_some(low),
+            contexts: Some(vec![0]),
+        }
+    }
+
+    fn position(&self, position: u32) -> u32 {
+        match self.origin {
+            Some(origin) if position >= origin => {
+                position - origin + flux_proc_macro::__FLUX_SOURCE_POSITIONS
+            }
+            _ => position,
+        }
+    }
+
+    fn context(&mut self, context: u32) -> u32 {
+        let Some(contexts) = &mut self.contexts else {
+            return context;
+        };
+        let known = contexts.iter().position(|&known| known == context);
+        known.unwrap_or_else(|| {
+            contexts.push(context);
+            contexts.len() - 1
+        }) as u32
+    }
+
+    fn span(&mut self, start: u32, end: u32, context: u32) -> Span {
+        let context = self.context(context);
+        if end == 0 {
+            Span::with_context(start, end, context)
+        } else {
+            Span::with_context(self.position(start), self.position(end), context)
+        }
+    }
+
+    fn token(&mut self, token: &ProcMacroToken) -> Span {
+        self.span(
+            token.origin.range.start(),
+            token.origin.range.end(),
+            token.origin.ctxt,
+        )
+    }
+
+    /// The call site as the host sees it.
+    fn call(&self, invocation: &ProcMacroInput) -> (u32, u32) {
+        let call = invocation.call;
+        if call.end() == 0 {
+            (call.start(), call.end())
+        } else {
+            (self.position(call.start()), self.position(call.end()))
+        }
+    }
+
+    /// The source range of a span the host returned with a nonzero end.
+    fn range(&self, span: Span) -> TextRange {
+        let marker = flux_proc_macro::__FLUX_SOURCE_POSITIONS;
+        let restore = |position: u32| match self.origin {
+            Some(origin) if position >= marker => position - marker + origin,
+            _ => position,
+        };
+        TextRange::new(restore(span.byte_start()), restore(span.byte_end()))
+    }
+
+    /// The context the host named, if the request gave it one.
+    fn restore_context(&self, context: u32) -> Option<u32> {
+        match &self.contexts {
+            Some(contexts) => contexts.get(context as usize).copied(),
+            None => Some(context),
+        }
+    }
 }
 fn identifier(text: &str, span: Span) -> Result<Ident, String> {
     let raw = text.strip_prefix("r#");
@@ -819,12 +946,13 @@ fn is_open(kind: SyntaxKind) -> bool {
 fn is_close(kind: SyntaxKind) -> bool {
     matches!(kind, T![')'] | T![']'] | T!['}'])
 }
-fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
+fn input_tokens(tokens: &[ProcMacroToken], frame: &mut Frame) -> Result<TokenStream, String> {
     fn read(
         tokens: &[ProcMacroToken],
         cursor: &mut usize,
         close: Option<SyntaxKind>,
         depth: usize,
+        frame: &mut Frame,
     ) -> Result<TokenStream, String> {
         if depth > 128 {
             return Err("proc-macro token nesting limit exceeded".into());
@@ -843,7 +971,7 @@ fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
                 _ => None,
             };
             if let Some((delimiter, close)) = group {
-                let stream = read(tokens, cursor, Some(close), depth + 1)?;
+                let stream = read(tokens, cursor, Some(close), depth + 1, frame)?;
                 let delimiter = if token.origin.range.is_empty()
                     && token.origin.group != TokenOrigin::SYNTHETIC
                     && delimiter == Delimiter::Parenthesis
@@ -853,7 +981,7 @@ fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
                     delimiter
                 };
                 let mut group = Group::new(delimiter, stream);
-                group.set_span(Span::with_context(
+                group.set_span(frame.span(
                     token.origin.range.start(),
                     tokens[cursor.saturating_sub(1)].origin.range.end(),
                     token.origin.ctxt,
@@ -863,15 +991,15 @@ fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
                 return Err("unexpected closing delimiter in procedural macro input".into());
             } else if token.kind == SyntaxKind::LIFETIME_IDENT {
                 let mut quote = Punct::new('\'', Spacing::Joint);
-                quote.set_span(token_span(token));
+                quote.set_span(frame.token(token));
                 output.push(TokenTree::Punct(quote));
                 output.push(TokenTree::Ident(identifier(
                     token.text.trim_start_matches('\''),
-                    token_span(token),
+                    frame.token(token),
                 )?));
             } else if token.kind.is_literal() {
                 let mut text = token.text.clone();
-                let mut span = token_span(token);
+                let mut span = frame.token(token);
                 if !matches!(
                     token.kind,
                     SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER
@@ -889,7 +1017,7 @@ fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
                         );
                     }
                     text.push_str(&next.text);
-                    span = Span::with_context(
+                    span = frame.span(
                         token.origin.range.start(),
                         next.origin.range.end(),
                         token.origin.ctxt,
@@ -915,13 +1043,13 @@ fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
                             Spacing::Alone
                         },
                     );
-                    punct.set_span(token_span(token));
+                    punct.set_span(frame.token(token));
                     output.push(TokenTree::Punct(punct));
                 }
             } else {
                 output.push(TokenTree::Ident(identifier(
                     &token.text,
-                    token_span(token),
+                    frame.token(token),
                 )?));
             }
         }
@@ -931,31 +1059,42 @@ fn input_tokens(tokens: &[ProcMacroToken]) -> Result<TokenStream, String> {
             Ok(output.into_iter().collect())
         }
     }
-    read(tokens, &mut 0, None, 0)
+    read(tokens, &mut 0, None, 0, frame)
 }
 
 fn output_tokens(
     output: TokenStream,
     invocation: &ProcMacroInput,
+    frame: &Frame,
 ) -> Result<Vec<ProcMacroToken>, String> {
+    /// What a reply needs besides its tokens: where it goes, and the kinds
+    /// of the single-token texts already lexed, which a reply repeats often.
+    struct Reply<'a> {
+        invocation: &'a ProcMacroInput,
+        frame: &'a Frame,
+        kinds: std::collections::HashMap<String, SyntaxKind>,
+    }
     fn push(
         out: &mut Vec<ProcMacroToken>,
         text: &str,
         span: Span,
         joint: bool,
-        invocation: &ProcMacroInput,
+        reply: &mut Reply<'_>,
     ) -> Result<(), String> {
+        let (invocation, frame) = (reply.invocation, reply.frame);
         if out.len() > 1_000_000 {
             return Err("host token output limit exceeded".into());
         }
         let origin = TokenOrigin {
             range: if span.byte_end() != 0 {
-                TextRange::new(span.byte_start(), span.byte_end())
+                frame.range(span)
             } else {
                 invocation.call
             },
             group: TokenOrigin::SYNTHETIC,
-            ctxt: span.context(),
+            ctxt: frame
+                .restore_context(span.context())
+                .ok_or("unknown source context from local procedural macro")?,
         };
         if text == "'" {
             out.push(ProcMacroToken {
@@ -967,9 +1106,22 @@ fn output_tokens(
             });
             return Ok(());
         }
+        if let Some(&kind) = reply.kinds.get(text) {
+            out.push(ProcMacroToken {
+                edition: invocation.source.edition,
+                kind,
+                text: text.into(),
+                joint,
+                origin,
+            });
+            return Ok(());
+        }
         let lexed = flux_syntax::LexedStr::with_edition(text, invocation.source.edition);
         if !lexed.errors().is_empty() || (0..lexed.len()).any(|i| lexed.kind(i).is_trivia()) {
             return Err("invalid token from local procedural macro".into());
+        }
+        if lexed.len() == 1 {
+            reply.kinds.insert(text.to_owned(), lexed.kind(0));
         }
         let significant: Vec<_> = (0..lexed.len())
             .filter(|&i| !lexed.kind(i).is_trivia())
@@ -992,9 +1144,10 @@ fn output_tokens(
     fn flatten(
         stream: TokenStream,
         out: &mut Vec<ProcMacroToken>,
-        invocation: &ProcMacroInput,
+        reply: &mut Reply<'_>,
         depth: usize,
     ) -> Result<(), String> {
+        let invocation = reply.invocation;
         if depth > 128 {
             return Err("host token output nesting limit exceeded".into());
         }
@@ -1016,7 +1169,7 @@ fn output_tokens(
                             group.span_open()
                         },
                         false,
-                        invocation,
+                        reply,
                     )?;
                     if group.delimiter() == Delimiter::None
                         && let Some(token) = out.last_mut()
@@ -1024,7 +1177,7 @@ fn output_tokens(
                         token.origin.range = TextRange::empty(invocation.call.start());
                         token.origin.group = 1;
                     }
-                    flatten(group.stream(), out, invocation, depth + 1)?;
+                    flatten(group.stream(), out, reply, depth + 1)?;
                     push(
                         out,
                         close,
@@ -1034,7 +1187,7 @@ fn output_tokens(
                             group.span_close()
                         },
                         false,
-                        invocation,
+                        reply,
                     )?;
                     if group.delimiter() == Delimiter::None
                         && let Some(token) = out.last_mut()
@@ -1044,24 +1197,29 @@ fn output_tokens(
                     }
                 }
                 TokenTree::Ident(token) => {
-                    push(out, &token.to_string(), token.span(), false, invocation)?
+                    push(out, &token.to_string(), token.span(), false, reply)?
                 }
                 TokenTree::Literal(token) => {
-                    push(out, &token.to_string(), token.span(), false, invocation)?
+                    push(out, &token.to_string(), token.span(), false, reply)?
                 }
                 TokenTree::Punct(token) => push(
                     out,
                     &token.as_char().to_string(),
                     token.span(),
                     token.spacing() == Spacing::Joint,
-                    invocation,
+                    reply,
                 )?,
             }
         }
         Ok(())
     }
     let mut flat = Vec::new();
-    flatten(output, &mut flat, invocation, 0)?;
+    let mut reply = Reply {
+        invocation,
+        frame,
+        kinds: std::collections::HashMap::new(),
+    };
+    flatten(output, &mut flat, &mut reply, 0)?;
     let mut joined: Vec<ProcMacroToken> = Vec::new();
     for token in flat {
         if let Some(previous) = joined.last_mut()
@@ -1173,20 +1331,118 @@ mod tests {
     fn input_roundtrip_preserves_source_provenance_and_lifetimes() {
         let fixture = Fixture::new();
         let invocation = fixture.input("r#type<'life> (value + 12)");
-        let output = output_tokens(input_tokens(&invocation.tokens).unwrap(), &invocation).unwrap();
-        assert_eq!(output.len(), invocation.tokens.len());
-        for (actual, original) in output.iter().zip(&invocation.tokens) {
-            assert_eq!(actual.text, original.text);
-            assert_eq!(actual.kind, original.kind);
-            assert_eq!(actual.origin, original.origin);
-            assert_eq!(actual.edition, original.edition);
+        for relative in [false, true] {
+            let mut frame = if relative {
+                Frame::relative(&invocation)
+            } else {
+                Frame::absolute()
+            };
+            let input = input_tokens(&invocation.tokens, &mut frame).unwrap();
+            let output = output_tokens(input, &invocation, &frame).unwrap();
+            assert_eq!(output.len(), invocation.tokens.len());
+            for (actual, original) in output.iter().zip(&invocation.tokens) {
+                assert_eq!(actual.text, original.text);
+                assert_eq!(actual.kind, original.kind);
+                assert_eq!(actual.origin, original.origin);
+                assert_eq!(actual.edition, original.edition);
+            }
         }
         let suffix = fixture.input("\"word\"custom");
-        let output = output_tokens(input_tokens(&suffix.tokens).unwrap(), &suffix).unwrap();
+        let mut frame = Frame::absolute();
+        let input = input_tokens(&suffix.tokens, &mut frame).unwrap();
+        let output = output_tokens(input, &suffix, &frame).unwrap();
         assert_eq!(output.len(), 2);
         assert_eq!(output[0].text, "\"word\"");
         assert!(output[0].joint);
         assert_eq!(output[1].text, "custom");
+    }
+
+    #[test]
+    fn a_moved_invocation_sends_the_same_request_and_gets_its_own_positions_back() {
+        let fixture = Fixture::new();
+        let text = "struct S { field: u32 }";
+        let at = |offset: u32, context: u32| {
+            let mut invocation = fixture.input(text);
+            for token in &mut invocation.tokens {
+                let range = token.origin.range;
+                token.origin.range = TextRange::new(range.start() + offset, range.end() + offset);
+                token.origin.ctxt = context;
+            }
+            invocation.call = TextRange::new(offset, offset + text.len() as u32);
+            invocation.mixed_context = context + 7;
+            invocation
+        };
+        let request = |invocation: &ProcMacroInput, mut frame: Frame| {
+            let wire = input_tokens(&invocation.tokens, &mut frame)
+                .unwrap()
+                .to_wire();
+            let call = frame.call(invocation);
+            let mixed = frame.context(invocation.mixed_context);
+            (wire, call, mixed, frame)
+        };
+        // The same item further down the file, in a run that numbered its
+        // hygiene contexts differently.
+        let (near, far) = (at(40, 3), at(9000, 81));
+        let (near_wire, near_call, near_mixed, near_frame) = request(&near, Frame::relative(&near));
+        let (far_wire, far_call, far_mixed, far_frame) = request(&far, Frame::relative(&far));
+        assert_eq!(near_wire, far_wire);
+        assert_eq!(near_call, far_call);
+        assert_eq!(near_mixed, far_mixed);
+        let marker = flux_proc_macro::__FLUX_SOURCE_POSITIONS;
+        assert_eq!(near_call, (marker, marker + text.len() as u32));
+        // One reply names each invocation's own tokens and contexts.
+        for (invocation, frame) in [(&near, &near_frame), (&far, &far_frame)] {
+            let reply = TokenStream::from_wire(&near_wire).unwrap();
+            let output = output_tokens(reply, invocation, frame).unwrap();
+            assert_eq!(output.len(), invocation.tokens.len());
+            for (actual, original) in output.iter().zip(&invocation.tokens) {
+                assert_eq!(actual.origin, original.origin);
+            }
+            let mixed = Ident::new("made", Span::with_context(0, 0, near_mixed));
+            let reply: TokenStream = [TokenTree::Ident(mixed)].into_iter().collect();
+            let output = output_tokens(reply, invocation, frame).unwrap();
+            assert_eq!(output[0].origin.range, invocation.call);
+            assert_eq!(output[0].origin.ctxt, invocation.mixed_context);
+            // A context the request never named is not one of this run's.
+            let unknown = Ident::new("made", Span::with_context(0, 0, 9));
+            let reply: TokenStream = [TokenTree::Ident(unknown)].into_iter().collect();
+            assert!(output_tokens(reply, invocation, frame).is_err());
+        }
+        // Without the frame the two requests differ, as their positions do.
+        let (near_absolute, ..) = request(&near, Frame::absolute());
+        let (far_absolute, ..) = request(&far, Frame::absolute());
+        assert_ne!(near_absolute, far_absolute);
+        assert_ne!(near_absolute, near_wire);
+    }
+
+    #[test]
+    fn a_frame_keeps_tokens_without_a_place_and_positions_it_cannot_shift() {
+        let fixture = Fixture::new();
+        let mut invocation = fixture.input("a b");
+        for token in &mut invocation.tokens {
+            let range = token.origin.range;
+            token.origin.range = TextRange::new(range.start() + 10, range.end() + 10);
+        }
+        invocation.call = TextRange::new(10, 13);
+        // A token with no place stays one, and does not move the origin.
+        invocation.tokens[1].origin.range = TextRange::new(0, 0);
+        let mut frame = Frame::relative(&invocation);
+        assert_eq!(frame.origin, Some(10));
+        let marker = flux_proc_macro::__FLUX_SOURCE_POSITIONS;
+        assert_eq!(frame.token(&invocation.tokens[0]).byte_start(), marker);
+        let placeless = frame.token(&invocation.tokens[1]);
+        assert_eq!((placeless.byte_start(), placeless.byte_end()), (0, 0));
+        // A position the macro made up comes back as it is.
+        assert_eq!(frame.range(Span::new(3, 7)), TextRange::new(3, 7));
+        assert_eq!(
+            frame.range(Span::new(marker + 1, marker + 3)),
+            TextRange::new(11, 13)
+        );
+        // Positions at or above the marker cannot be told from shifted ones.
+        invocation.call = TextRange::new(marker, marker + 3);
+        let absolute = Frame::relative(&invocation);
+        assert_eq!(absolute.origin, None);
+        assert_eq!(absolute.call(&invocation), (marker, marker + 3));
     }
 
     #[test]
@@ -1233,6 +1489,127 @@ use proc_macro::TokenStream;
     }
 
     #[test]
+    fn recorded_replies_follow_the_request_order_and_end_when_a_host_differs() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("macro.rs");
+        std::fs::write(
+            &source,
+            r#"
+use proc_macro::TokenStream;
+use std::sync::atomic::{AtomicU32, Ordering};
+static NEXT: AtomicU32 = AtomicU32::new(0);
+#[proc_macro] pub fn serial(_: TokenStream) -> TokenStream {
+    format!("{}u32", NEXT.fetch_add(1, Ordering::Relaxed)).parse().unwrap()
+}
+#[proc_macro] pub fn echo(input: TokenStream) -> TokenStream { input }
+#[proc_macro] pub fn process(_: TokenStream) -> TokenStream {
+    format!("{}u32", std::process::id()).parse().unwrap()
+}
+"#,
+        )
+        .unwrap();
+        let built = build_host(
+            &source,
+            "stateful",
+            Edition::E2024,
+            &fixture.0.join("host"),
+            &[],
+            &[],
+            &fixture.0,
+        )
+        .unwrap();
+        let exports: Vec<Export> = built
+            .iter()
+            .map(|export| Export {
+                name: export.name.as_str().to_owned(),
+                function: export.name.as_str().to_owned(),
+                kind: export.kind,
+                helpers: Vec::new(),
+            })
+            .collect();
+        drop(built);
+        let executable = fixture.0.join("host/host");
+        let hash = flux_metadata::flib::digest(&std::fs::read(&executable).unwrap());
+        let pure = Purity {
+            reads_environment: false,
+        };
+        // One compiler run: a new catalog, whose session ends with it.
+        let run = |calls: &[(&str, &str)]| -> Vec<String> {
+            let macros = descriptors(&executable, exports.clone());
+            calls
+                .iter()
+                .map(|(name, input)| {
+                    let expander = &macros
+                        .iter()
+                        .find(|export| export.name.as_str() == *name)
+                        .unwrap()
+                        .expander;
+                    let output = expander.expand(fixture.input(input)).unwrap();
+                    output.iter().map(|token| token.text.as_str()).collect()
+                })
+                .collect()
+        };
+        let recorded = || {
+            std::fs::read_dir(fixture.0.join("host"))
+                .unwrap()
+                .any(|entry| {
+                    let name = entry.unwrap().file_name();
+                    name.to_string_lossy().starts_with("expansions-")
+                })
+        };
+
+        // Without a record of what the host can read, nothing is kept.
+        assert_eq!(run(&[("serial", ""), ("serial", "")]), ["0u32", "1u32"]);
+        assert!(!recorded());
+
+        record_purity(&executable, pure).unwrap();
+        let first = [("serial", ""), ("echo", "a"), ("serial", "")];
+        assert_eq!(run(&first), ["0u32", "a", "1u32"]);
+        assert!(recorded());
+        assert_eq!(run(&first), ["0u32", "a", "1u32"]);
+        // A changed request in the middle: the host starts there, after
+        // receiving the first request again, so it counts on from it.
+        let second = [
+            ("serial", ""),
+            ("echo", "b"),
+            ("serial", ""),
+            ("serial", ""),
+        ];
+        assert_eq!(run(&second), ["0u32", "b", "1u32", "2u32"]);
+        assert_eq!(run(&second), ["0u32", "b", "1u32", "2u32"]);
+        // A request that only comes earlier changes every later reply.
+        let third = [
+            ("serial", ""),
+            ("serial", ""),
+            ("echo", "b"),
+            ("serial", ""),
+        ];
+        assert_eq!(run(&third), ["0u32", "1u32", "b", "2u32"]);
+
+        // This host names its process, which the record above denies. Its
+        // reply is reused until a later request needs the host itself.
+        let process = run(&[("process", ""), ("echo", "a")]);
+        assert_eq!(run(&[("process", ""), ("echo", "a")]), process);
+        // When it receives the request again it answers differently. The
+        // reply this run already used cannot be taken back, so the run fails.
+        let macros = descriptors(&executable, exports.clone());
+        let expander = |name: &str| {
+            let found = macros.iter().find(|export| export.name.as_str() == name);
+            &found.unwrap().expander
+        };
+        let reused = expander("process").expand(fixture.input("")).unwrap();
+        assert_eq!(reused[0].text, process[0]);
+        let error = expander("echo").expand(fixture.input("c")).unwrap_err();
+        assert!(error.contains("did not repeat its reply"), "{error}");
+        drop(macros);
+        // The host has no record and no replies any more.
+        assert_eq!(cache::purity(&executable, &hash), None);
+        let live = run(&[("process", ""), ("echo", "c")]);
+        assert_ne!(live[0], process[0]);
+        assert_ne!(run(&[("process", ""), ("echo", "c")])[0], live[0]);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn timed_out_host_is_killed_and_reaped() {
         use std::os::unix::fs::PermissionsExt;
@@ -1257,14 +1634,27 @@ use proc_macro::TokenStream;
             Some(SessionProtocol::Pipe),
         ] {
             let error = if let Some(protocol) = protocol {
-                let mut host = session::Session::start(&script, &invocation, protocol).unwrap();
-                host.expand(
-                    "hang",
-                    &TokenStream::new(),
-                    &TokenStream::new(),
-                    &invocation,
-                    timeout,
+                let mut host = session::Session::start(
+                    &script,
+                    &invocation.current_dir,
+                    &invocation.environment,
+                    protocol,
                 )
+                .unwrap();
+                let request = cache::Request {
+                    name: "hang".into(),
+                    attributes: TokenStream::new().to_wire(),
+                    input: TokenStream::new().to_wire(),
+                    call: (0, 0),
+                    mixed_context: 0,
+                };
+                let place = session::Place {
+                    source: Arc::clone(&invocation.source),
+                    range_base: 0,
+                    origin: None,
+                };
+                host.expand(&request, &place, timeout)
+                    .and_then(|(reply, _)| parse_output(&reply))
             } else {
                 execute(
                     &script,

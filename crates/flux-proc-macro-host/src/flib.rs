@@ -174,6 +174,13 @@ impl HostIdentity {
             Self::Rustc { .. } => unreachable!("local host identity"),
         }
     }
+    /// The SHA-256 of the local host executable.
+    pub(super) fn local_hash(&self) -> &[u8; 32] {
+        match self {
+            Self::Local { executable, .. } => &executable.hash,
+            Self::Rustc { .. } => unreachable!("local host identity"),
+        }
+    }
     pub(super) fn rustc_paths(&self) -> (&Path, &Path, Option<Edition>) {
         match self {
             Self::Rustc {

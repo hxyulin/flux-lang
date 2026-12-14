@@ -16,11 +16,15 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// Whether `FLUX_METADATA_TIMINGS` asks for [`time`]'s lines.
+pub fn timings_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FLUX_METADATA_TIMINGS").is_some())
+}
+
 /// Opt-in metadata timings include nested work; phases must not be summed.
 pub fn time<T>(phase: &str, f: impl FnOnce() -> T) -> T {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| std::env::var_os("FLUX_METADATA_TIMINGS").is_some());
-    let start = enabled.then(std::time::Instant::now);
+    let start = timings_enabled().then(std::time::Instant::now);
     let result = f();
     if let Some(start) = start {
         eprintln!(
