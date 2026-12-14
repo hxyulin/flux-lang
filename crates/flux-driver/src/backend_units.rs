@@ -142,12 +142,16 @@ impl Program {
     /// Building `fluxc` with 64 units, one unit held 24,000 of its 288,000
     /// functions and took 3.7 s alone, the whole rebuild after an edit in
     /// its modules, and 8.4 s of the 8.8 s that a clean build's units took.
-    /// With this limit the 64 units become 99, that edit compiles 0.9 s of
-    /// units, and the compiler they build runs as fast and is 0.9% larger:
-    /// each unit copies the constants it reads.
+    ///
+    /// A smaller limit rebuilds less after an edit and makes the executable
+    /// larger: each unit copies the constants it reads and keeps its own
+    /// symbols. Without a limit, a build of `fluxc` after an edit in
+    /// `flux-cli` took 5.0 s and the executable was 67.3 MB. A limit of
+    /// 300,000 made that 3.4 s and 70.7 MB, in 100 units instead of 65.
+    /// This limit makes it 3.7 s and 68.8 MB, in 77 units.
     fn unit_values(self, full: bool) -> Result<Option<usize>, String> {
         Ok(match self {
-            Program::Whole if full => Some(requested_values()?.unwrap_or(300_000)),
+            Program::Whole if full => Some(requested_values()?.unwrap_or(600_000)),
             _ => None,
         })
     }

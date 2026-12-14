@@ -272,7 +272,7 @@ copy the small functions they call, so inlining still crosses crates.
 `FLUX_BACKEND_UNITS` sets the number of units for any program size; 1 restores a
 single backend module. With `-O`, a unit keeps each generic instance with the
 functions that use it, so that they can inline it, and a unit that holds more
-than 300,000 IR values splits again by module: `fluxc` builds as 99 units.
+than 600,000 IR values splits again by module: `fluxc` builds as 77 units.
 `FLUX_BACKEND_UNIT_VALUES` sets that limit. Without `-O`, such a program also
 keeps `<executable>.lowering-summaries`: the next build lowers only the
 instances an edit changed and the definitions of the units that compile.
