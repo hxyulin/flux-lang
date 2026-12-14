@@ -391,6 +391,13 @@ impl ImportedMir {
             .pin_validation(&context);
     }
 
+    /// A task that reads the static data that loading left for first use,
+    /// once the tables are pinned. A whole program emits every static, so it
+    /// runs the task beside its other work.
+    pub fn static_data_reader(&self) -> Option<impl FnOnce() + Send + 'static> {
+        self.mir.const_values.deferred.static_reader()
+    }
+
     pub fn needs_closure_validation(&self) -> bool {
         !self.mir.deferred_functions.closures.is_empty()
     }

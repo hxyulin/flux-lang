@@ -180,6 +180,27 @@ struct Group {
     values: OnceLock<Result<Vec<Value>, Error>>,
 }
 
+impl Archive {
+    /// The checked values of `group`, read on the first call.
+    fn values<'a>(
+        &self,
+        group: &'a Group,
+        items: &ItemTree,
+        sigs: &Signatures,
+    ) -> &'a Result<Vec<Value>, Error> {
+        group.values.get_or_init(|| {
+            let (items, sigs) = self
+                .validation
+                .get()
+                .map_or((items, sigs), |context| (&*context.items, &*context.sigs));
+            let bytes = self.bytes.read(&group.payload)?;
+            let mut d = Decoder::with_ids(&bytes, self.ids.clone())
+                .with_allocation_budget(self.budget.clone());
+            read_values(&group.keys, &mut d, items, sigs)
+        })
+    }
+}
+
 impl DeferredValues {
     pub(crate) fn fork_imports(
         &self,
@@ -225,6 +246,29 @@ impl DeferredValues {
         })
     }
 
+    /// A task that reads the unread groups that hold a static, for a program
+    /// that emits every static. It reads with the pinned tables, and an error
+    /// stays with its group for the first reader.
+    pub(crate) fn static_reader(&self) -> Option<impl FnOnce() + Send + 'static> {
+        let pinned = |archive: &&Arc<Archive>| archive.validation.get().is_some();
+        let archives: Vec<_> = self.archives.iter().filter(pinned).cloned().collect();
+        (!archives.is_empty()).then(|| {
+            move || {
+                for archive in &archives {
+                    let Some(context) = archive.validation.get() else {
+                        continue;
+                    };
+                    let is_static = |id: &ConstId| context.items.consts[*id].is_static.is_some();
+                    for group in &archive.groups {
+                        if group.values.get().is_none() && group.keys.iter().any(is_static) {
+                            archive.values(group, &context.items, &context.sigs);
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     pub(crate) fn get(
         &self,
         id: ConstId,
@@ -235,17 +279,7 @@ impl DeferredValues {
             return Ok(None);
         };
         let archive = &self.archives[archive as usize];
-        let group = &archive.groups[group as usize];
-        let values = group.values.get_or_init(|| {
-            let (items, sigs) = archive
-                .validation
-                .get()
-                .map_or((items, sigs), |context| (&*context.items, &*context.sigs));
-            let bytes = archive.bytes.read(&group.payload)?;
-            let mut d = Decoder::with_ids(&bytes, archive.ids.clone())
-                .with_allocation_budget(archive.budget.clone());
-            read_values(&group.keys, &mut d, items, sigs)
-        });
+        let values = archive.values(&archive.groups[group as usize], items, sigs);
         values
             .as_ref()
             .map(|values| Some(&values[index as usize]))
@@ -719,6 +753,49 @@ mod tests {
             expected.sort();
             assert_eq!(eager, expected);
         }
+    }
+
+    #[test]
+    fn the_static_reader_reads_the_groups_of_statics_with_pinned_tables() {
+        let (hir, sigs, named) = data_fixture(ENUM_TABLES);
+        let byte = |ty| Value::Int { bits: 7, ty };
+        let forms = kinds(&hir, byte(IntTy::U8), 20_000);
+        let (first, second) = (named(&hir, "FORMS"), named(&hir, "SAME"));
+        let context = Arc::new(crate::imported::ValidationContext {
+            items: Arc::new(hir.items.clone()),
+            sigs: Arc::new(sigs.clone()),
+        });
+        let tables = Tables {
+            small: Vec::new(),
+            large: vec![(first, &forms), (second, &forms)],
+        };
+        let mut data = import(&tables, &hir.items, &sigs).unwrap();
+        assert!(data.deferred.static_reader().is_none());
+        data.deferred.pin_validation(&context);
+        let reader = data.deferred.static_reader().unwrap();
+        std::thread::spawn(reader).join().unwrap();
+        // The constant's group stays unread.
+        assert_eq!(data.deferred.counts(), (1, 2));
+        assert_eq!(
+            data.get_checked(first, &[], &hir.items, &sigs).unwrap(),
+            Some(&forms)
+        );
+        assert_eq!(data.deferred.counts(), (1, 2));
+
+        // What the reader rejects, the first use reports.
+        let wrong = kinds(&hir, byte(IntTy::I16), 20_000);
+        let tables = Tables {
+            small: Vec::new(),
+            large: vec![(first, &wrong)],
+        };
+        let mut data = import(&tables, &hir.items, &sigs).unwrap();
+        data.deferred.pin_validation(&context);
+        (data.deferred.static_reader().unwrap())();
+        let error = data.deferred.error().cloned().unwrap();
+        assert_eq!(
+            data.get_checked(first, &[], &hir.items, &sigs).unwrap_err(),
+            error
+        );
     }
 
     #[test]

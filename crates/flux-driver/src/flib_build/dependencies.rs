@@ -639,6 +639,14 @@ pub(super) fn prepare_eager_semantics(
         _ if !deferred => {
             let loaded = timings.time("dependency type preparation", || prepare_types(state))?;
             let imported = prepare_mir(state, Some(loaded.signatures()))?;
+            // A whole program emits every static. Their deferred data is
+            // read while the crate is checked and its instances collected.
+            if mode.whole_program
+                && crate::backend_workers::limit().get() > 1
+                && let Some(read) = imported.static_data_reader()
+            {
+                let _ = std::thread::Builder::new().spawn(read);
+            }
             Some((loaded, DependencyMir::Owned(Box::new(imported))))
         }
         _ => None,
