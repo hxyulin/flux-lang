@@ -88,6 +88,20 @@ which large programs compile as cached units; ordinary object builds retain sepa
 Native records re-resolve archives, search paths, runtime files and SDK interface
 semantics, and verify the bytes actually consumed during linking.
 
+A job in a package graph reads a dependency's items, signatures and constant
+bodies when it loads the artifact, and the rest of its MIR on first use
+(`flux-mir/src/flib_chunks.rs`, `flib_closures.rs`, `flib_values.rs`): function
+bodies in chunks, closure bodies in groups of 128, and large plain data, which
+is a constant or immutable static made of integers, booleans, floats,
+references, aggregates and enum variants. Plain data names no function, vtable
+or static, so finding what a program reaches never reads it. A job that links
+dependency objects reads the closures while loading. A whole program emits
+every static, so it reads the deferred static data on another thread while it
+checks its crate and collects instances. An unoptimized whole program starts
+from the dependency graph that its package library loaded in the same build,
+and adds only that library. A compiler built with debug assertions reads and
+verifies everything while loading, unless `FLUX_DEFER_DEPENDENCY_MIR` is set.
+
 An unoptimized executable linked with dependency objects records its own
 object files. When only dependency contents changed, with the same sources,
 configuration and published dependency hashes, it links again from those files
