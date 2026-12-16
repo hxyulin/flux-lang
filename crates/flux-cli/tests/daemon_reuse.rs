@@ -3358,8 +3358,7 @@ pub fn length(_: TokenStream) -> TokenStream {
     };
     script("original");
     let socket = std::env::temp_dir().join(format!("fxm-{}.sock", std::process::id()));
-    let environment = [
-    ];
+    let environment = [];
     let _daemon = Daemon::start_with_environment(root, socket.clone(), false, &environment);
     for value in [1, 2] {
         std::fs::write(

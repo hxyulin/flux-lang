@@ -49,13 +49,16 @@ pub fn discover_sdk() -> Option<PathBuf> {
     crate::flib::time("host SDK discovery", || flux_codegen::macos_sdk().ok())
 }
 
-/// SDK selection for a read-only probe of existing host artifacts.
+/// The SDK of the running request.
 pub fn discover_sdk_for_probe() -> Option<PathBuf> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if crate::session::daemon_serving() {
-        return sdk::discover();
-    }
-    discover_sdk()
+    crate::native_link::request_sdk().or_else(discover_sdk)
+}
+
+/// The macOS SDK, through `record` if its selection is still the one that
+/// `xcrun` confirmed.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn confirmed_sdk(record: Option<&Path>) -> Option<PathBuf> {
+    sdk::discover(record)
 }
 
 /// Link inputs shared by serial host jobs in one package preparation.

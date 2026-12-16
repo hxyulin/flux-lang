@@ -211,25 +211,31 @@ impl StoredPlan {
 }
 
 /// Plans `options`, or takes the plan of an earlier process whose inputs
-/// still match.
-pub(super) fn plan(options: &Options, timings: bool) -> Result<Plan> {
+/// still match. Calls `found` with the path of the record before it reads an
+/// existing one, or after it has planned.
+pub(super) fn plan(options: &Options, timings: bool, mut found: impl FnMut(&Path)) -> Result<Plan> {
     let Some(name) = record_name(options) else {
         return super::make_plan(options);
     };
     let manifest = std::path::absolute(&options.manifest_path).ok();
     let jobs = options.jobs.map_or(MAX_WORKERS, |jobs| jobs as usize);
-    let found = manifest.iter().flat_map(|path| path.ancestors().skip(1));
-    if let Some(plan) = (found.map(|root| directory(root).join(&name)))
-        .find_map(|path| std::fs::read(path).ok())
-        .and_then(|bytes| read(&bytes, jobs))
-    {
-        if timings {
-            eprintln!("reused recorded package plan");
+    let roots = manifest.iter().flat_map(|path| path.ancestors().skip(1));
+    let record = (roots.map(|root| directory(root).join(&name)))
+        .find_map(|path| Some((std::fs::read(&path).ok()?, path)));
+    if let Some((bytes, path)) = &record {
+        found(path);
+        if let Some(plan) = read(bytes, jobs) {
+            if timings {
+                eprintln!("reused recorded package plan");
+            }
+            return Ok(plan);
         }
-        return Ok(plan);
     }
     let (plan, inputs) = plan_inputs::trace(|| super::make_plan(options));
     let plan = plan?;
+    if record.is_none() {
+        found(&directory(&plan.workspace_root).join(&name));
+    }
     // The next process plans again if the record cannot be written.
     let _ = write(&plan, &inputs, &name);
     Ok(plan)

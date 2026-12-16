@@ -111,7 +111,13 @@ struct Observation {
     loaded: Mutex<Option<ResolvedMacosLink>>,
 }
 
-type Observations = Vec<(NativeLink, Arc<Observation>)>;
+/// What the running request knows about its native files.
+#[derive(Default)]
+struct Observations {
+    links: Vec<(NativeLink, Arc<Observation>)>,
+    sdk: Arc<OnceLock<Option<PathBuf>>>,
+    sdk_record: Option<PathBuf>,
+}
 
 /// `None` outside of a request.
 static OBSERVED: Mutex<Option<Observations>> = Mutex::new(None);
@@ -131,9 +137,17 @@ pub struct RequestScope {
 impl RequestScope {
     #[must_use]
     pub fn enter() -> Self {
-        *observed() = Some(Vec::new());
+        *observed() = Some(Observations::default());
         Self {
             _sdk: flux_codegen::SdkScope::enter(),
+        }
+    }
+
+    /// Names the file that keeps a confirmed SDK selection between requests.
+    /// Takes effect before the first link is observed.
+    pub fn keep_sdk(&self, record: PathBuf) {
+        if let Some(observed) = &mut *observed() {
+            observed.sdk_record = Some(record);
         }
     }
 
@@ -142,17 +156,7 @@ impl RequestScope {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return;
         }
-        for link in links {
-            let Some(observation) = Observation::of(&link) else {
-                return;
-            };
-            // Without a thread the first check that needs the files loads them.
-            let _ = std::thread::Builder::new()
-                .name("native link inputs".into())
-                .spawn(move || {
-                    observation.snapshot(&link);
-                });
-        }
+        links.into_iter().for_each(prefetch);
     }
 }
 
@@ -162,10 +166,22 @@ impl Drop for RequestScope {
     }
 }
 
+/// Observes the files of `link` on another thread, if a request is running.
+pub(crate) fn prefetch(link: NativeLink) {
+    if let Some(observation) = Observation::of(&link) {
+        // Without a thread the first check that needs the files loads them.
+        let _ = std::thread::Builder::new()
+            .name("native link inputs".into())
+            .spawn(move || {
+                observation.snapshot(&link);
+            });
+    }
+}
+
 /// Forgets the observed files before running code that can change them.
 pub(crate) fn forget_observations() {
     if let Some(observed) = &mut *observed() {
-        observed.clear();
+        observed.links.clear();
     }
 }
 
@@ -173,7 +189,7 @@ impl Observation {
     fn of(link: &NativeLink) -> Option<Arc<Self>> {
         let selection = link.file_selection();
         let mut observed = observed();
-        let observed = observed.as_mut()?;
+        let observed = &mut observed.as_mut()?.links;
         if let Some((_, known)) = observed.iter().find(|(known, _)| *known == selection) {
             return Some(Arc::clone(known));
         }
@@ -236,26 +252,40 @@ pub(crate) fn load(link: &NativeLink) -> Option<Prepared> {
 }
 
 fn resolve(link: &NativeLink) -> Option<ResolvedMacosLink> {
-    match daemon_sdk() {
+    match request_sdk() {
         Some(sdk) => ResolvedMacosLink::resolve_in_sdk(link, sdk),
         None => ResolvedMacosLink::resolve(link),
     }
     .ok()
 }
 
-/// Only the SDK selection can be reused. Resolve libraries and hash the
-/// selected files on every observation, including the one after linking.
-pub(crate) fn daemon_sdk() -> Option<PathBuf> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && crate::session::daemon_serving() {
-        crate::host_cache::discover_sdk_for_probe()
-    } else {
-        None
+/// The SDK of the running request. The libraries of a link are still resolved
+/// and hashed on every observation, including the one after linking.
+pub(crate) fn request_sdk() -> Option<PathBuf> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let request = observed()
+            .as_ref()
+            .map(|observed| (observed.sdk.clone(), observed.sdk_record.clone()));
+        match request {
+            Some((sdk, record)) => sdk
+                .get_or_init(|| {
+                    let sdk = crate::host_cache::confirmed_sdk(record.as_deref())?;
+                    flux_codegen::select_macos_sdk(&sdk);
+                    Some(sdk)
+                })
+                .clone(),
+            None if crate::session::daemon_serving() => crate::host_cache::confirmed_sdk(None),
+            None => None,
+        }
     }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    None
 }
 
 impl Snapshot {
     pub(crate) fn capture(link: &flux_codegen::NativeLink) -> Result<Self, String> {
-        Self::capture_in_sdk(link, daemon_sdk().as_deref())
+        Self::capture_in_sdk(link, request_sdk().as_deref())
     }
 
     pub(crate) fn capture_in_sdk(
@@ -414,7 +444,10 @@ mod tests {
             assert!(other.matches_request(&stripped) && other != recorded);
 
             write(b"B");
-            assert!(recorded.matches_request_files(), "observed files are read once");
+            assert!(
+                recorded.matches_request_files(),
+                "observed files are read once"
+            );
             // A finished link reads the files again.
             assert!(!recorded.is_fresh());
             forget_observations();

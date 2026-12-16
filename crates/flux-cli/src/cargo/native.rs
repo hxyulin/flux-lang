@@ -1505,7 +1505,11 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
                 hosts.is_some()
             })?
         } else {
-            Arc::new(plan_record::plan(options, start.is_some())?)
+            Arc::new(plan_record::plan(options, start.is_some(), |record| {
+                if let Some(directory) = record.parent().and_then(Path::parent) {
+                    native.keep_sdk(directory.join("sdk"));
+                }
+            })?)
         };
         if let Some(start) = start {
             eprintln!("{:<38}  {:>10.2?}", "planning", start.elapsed());

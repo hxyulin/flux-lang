@@ -895,6 +895,14 @@ fn selected_sdk() -> std::sync::MutexGuard<'static, Option<SelectedSdk>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Gives the current [`SdkScope`] the SDK that `xcrun` would report, unless it
+/// has asked already.
+pub fn select_macos_sdk(sdk: &Path) {
+    if let Some(selected) = &*selected_sdk() {
+        let _ = selected.set(Some(sdk.to_owned()));
+    }
+}
+
 /// The macOS SDK: `$SDKROOT`, or what `xcrun` reports.
 ///
 /// An [`SdkScope`] asks `xcrun` once.

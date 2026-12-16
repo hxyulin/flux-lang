@@ -611,6 +611,13 @@ they run side by side; `-j 1` keeps them on one thread.
 - The macOS SDK and the native libraries of a link are resolved once for each
   request. Code that can change them, such as a build script, ends that
   observation. A link reads the files again before its executable is recorded.
+- Flux asks `xcrun` for the SDK of the selected Command Line Tools once and
+  keeps a hash in `target/flux/sdk`. The hash covers what `xcrun` derives its
+  answer from: the selection links, the `xcrun` and `xcode-select` programs,
+  the SDK aliases, and the settings files of every installed SDK. A request
+  computes it from the files again and asks `xcrun` if it differs. With
+  `SDKROOT`, `DEVELOPER_DIR` or another override, or another `xcrun` on
+  `PATH`, Flux always asks.
 - `flux build` writes `native-prepared-plan.json` beside the build and leaves
   the file alone if its contents would stay the same.
 
@@ -695,10 +702,9 @@ ordinary check. With at least eight jobs, the daemon checks the hosts while it
 checks the plan. It holds the workspace lock meanwhile and drops the result if
 the plan has changed.
 
-On arm64 macOS the daemon also remembers the SDK of the selected Command Line
-Tools. It compares the selection and the SDK directory before it uses the path,
-and still resolves the libraries of each link. `DEVELOPER_DIR` and other
-overrides, or another `xcrun` on `PATH`, turn this off.
+The daemon uses the SDK record of [the checks before a build](#checks-before-a-build)
+too. It computes the hash for each request and still resolves the libraries of
+each link.
 
 With staged built-in libraries, the daemon also retains one decoded dependency
 graph for checks, up to 320 MiB of encoded dependency metadata. Each check
