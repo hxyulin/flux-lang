@@ -1222,7 +1222,10 @@ fn native_executable_reuses_current_dependency_specializations() {
         if compact_debug {
             command.env("FLUX_EXPERIMENT_COMPACT_DEBUG", "1");
         }
-        if !args.contains(&"--release") {
+        if args.contains(&"--release") {
+            // Without this, a release program has no dependency objects.
+            command.env("FLUX_EXPERIMENTAL_NATIVE_LINK", "cutoff");
+        } else {
             command.env("FLUX_BACKEND_UNITS", "4");
         }
         let built =
@@ -1371,6 +1374,120 @@ fn native_executable_reuses_current_dependency_specializations() {
         "{changed}"
     );
     assert_ne!(std::fs::read(&debug).unwrap()[..32], compact_object[..32]);
+}
+
+/// A release program is compiled from the MIR of its libraries, so nothing
+/// links their objects. What a library exports under a fixed name, and what
+/// the loader runs, must reach the program without a path that names it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_program_has_what_its_dependency_exports_in_either_profile() {
+    let f = Fixture::new();
+    let manifest = |name: &str, rest: &str| {
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n{rest}")
+    };
+    f.write(
+        "Cargo.toml",
+        &manifest("app", "[dependencies]\nhelper={path='helper'}\n"),
+    );
+    f.write("helper/Cargo.toml", &manifest("helper", ""));
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
+         [[package]]\nname='helper'\nversion='0.1.0'\n",
+    );
+    f.write(
+        "helper/src/lib.rs",
+        r#"
+use std::sync::atomic::{AtomicU32, Ordering};
+pub static STARTED: AtomicU32 = AtomicU32::new(0);
+extern "C" fn start() { STARTED.store(41, Ordering::Relaxed); }
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static START: extern "C" fn() = start;
+#[unsafe(no_mangle)]
+pub extern "C" fn helper_value(value: u32) -> u32 { twice(value) + 1 }
+fn twice(value: u32) -> u32 { value * 2 }
+#[unsafe(no_mangle)]
+pub static HELPER_TABLE: [u32; 3] = [3, 5, 8];
+"#,
+    );
+    f.write(
+        "src/main.rs",
+        r#"
+use std::sync::atomic::Ordering;
+unsafe extern "C" {
+    fn helper_value(value: u32) -> u32;
+    static HELPER_TABLE: [u32; 3];
+}
+fn main() {
+    // SAFETY: the declarations match the definitions in `helper`.
+    let (value, table) = unsafe { (helper_value(20), HELPER_TABLE) };
+    println!("{} {value} {table:?}", helper::STARTED.load(Ordering::Relaxed));
+}
+"#,
+    );
+    for (args, directory) in [(&[][..], "debug"), (&["--release"][..], "release")] {
+        f.success(args, "");
+        let program = f.path().join("target/flux").join(directory).join("app");
+        let output = Command::new(program).output().unwrap();
+        support::oracle::success(&output, directory);
+        assert_eq!(output.stdout, b"41 41 [3, 5, 8]\n", "{directory}");
+    }
+}
+
+/// Release programs read the MIR of a library and its other consumers may
+/// need its object. Neither build may undo the other.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_release_program_stays_fresh_when_its_library_is_built_too() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['helper']\ndefault-members=['.']\n\
+         [package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nhelper={path='helper'}\n",
+    );
+    f.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
+         [[package]]\nname='helper'\nversion='0.1.0'\n",
+    );
+    f.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", helper::value()); }\n",
+    );
+    f.write("helper/src/lib.rs", "pub fn value() -> u32 { 42 }\n");
+    let app = || f.success(&["--release"], "");
+    let run = |expected: &[u8]| {
+        let output = Command::new(f.path().join("target/flux/release/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, "release program");
+        assert_eq!(output.stdout, expected);
+    };
+    let first = app();
+    assert!(first.contains("Compiling helper"), "{first}");
+    run(b"42\n");
+    assert!(!app().contains("Compiling"));
+
+    let library = f.success(&["--release", "--lib", "-p", "helper"], "");
+    assert!(library.contains("Compiling helper"), "{library}");
+    let again = app();
+    assert!(!again.contains("Compiling"), "{again}");
+    let library = f.success(&["--release", "--lib", "-p", "helper"], "");
+    assert!(!library.contains("Compiling"), "{library}");
+
+    f.write("helper/src/lib.rs", "pub fn value() -> u32 { 73 }\n");
+    let edited = app();
+    assert!(edited.contains("Compiling helper"), "{edited}");
+    assert!(edited.contains("Compiling app"), "{edited}");
+    run(b"73\n");
+    assert!(!app().contains("Compiling"));
 }
 
 /// An executable in the debug profile with one path dependency, built by a

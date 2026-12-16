@@ -105,7 +105,7 @@ pub(super) fn build<'a>(
     if !requests[&edited].library
         || requests[&edited].metadata_only
         || !options.jit
-        || crate::flib_build::whole_program_native(native)
+        || crate::flib_build::whole_program(native, options)
     {
         return Ok(None);
     }

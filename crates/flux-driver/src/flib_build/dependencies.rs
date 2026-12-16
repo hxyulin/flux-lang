@@ -53,7 +53,7 @@ impl CompileMode {
         // links nothing and depends only on its dependencies' interfaces.
         let checked_only = kind == CrateType::Bin && metadata_only;
         let whole_program =
-            kind == CrateType::Bin && !metadata_only && whole_program_native(native);
+            kind == CrateType::Bin && !metadata_only && whole_program(native, options);
         let link_dependency_objects = kind == CrateType::Bin && !whole_program && !metadata_only;
         let capability = if metadata_only {
             Capability::Metadata

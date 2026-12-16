@@ -668,7 +668,7 @@ fn run_in_directory(
         // Native-linked executables keep one whole-program backend pass. The
         // DAG caches checked MIR instead of multiplying generic native objects.
         request.metadata_only = check
-            || ((index != root) && !library && crate::flib_build::whole_program_native(native));
+            || ((index != root) && !library && crate::flib_build::whole_program(native, options));
         request.check = check;
         request.externs = sources[index]
             .dependencies
@@ -690,7 +690,7 @@ fn run_in_directory(
             output.parent().expect("a package output directory"),
             directory,
             options,
-            !library && crate::flib_build::whole_program_native(native),
+            !library && crate::flib_build::whole_program(native, options),
             jobs,
         )?
     } else {
@@ -779,7 +779,7 @@ fn run_in_directory(
         && !check
         && !shared_outputs
         && !optimize_root
-        && !crate::flib_build::whole_program_native(native)
+        && !crate::flib_build::whole_program(native, options)
         && crate::flib_build::supports_dependency_specializations(options)
     {
         for (position, (_, index)) in sources[root].dependencies.iter().enumerate() {
@@ -1118,7 +1118,7 @@ fn run_in_directory(
     // An executable's dependencies can start from each other's metadata. The
     // executable itself links their objects, so it waits for them to finish.
     let pipeline = !check
-        && (library || !crate::flib_build::whole_program_native(native))
+        && (library || !crate::flib_build::whole_program(native, options))
         && jobs > 1
         && !shared_outputs
         && needed.len() > 1;
@@ -1271,14 +1271,14 @@ fn run_in_directory(
         && !library
         && !optimize_root
         && !options.optimized()
-        && crate::flib_build::whole_program_native(native);
+        && crate::flib_build::whole_program(native, options);
     let share_prefix = if check {
         output.is_file() && std::env::var_os("FLUX_EXPERIMENT_REUSE_CHECK_PREFIX").is_some()
     } else {
         !shared_outputs
             && !optimize_root
             && hosts_ready
-            && !crate::flib_build::whole_program_native(native)
+            && !crate::flib_build::whole_program(native, options)
             && std::env::var_os("FLUX_EXPERIMENT_REUSE_NATIVE_PREFIX").is_some()
             // On the first build after a check the binary can import the
             // checked graph directly. Avoid pinning a second copy through

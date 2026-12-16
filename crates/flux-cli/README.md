@@ -265,10 +265,14 @@ This cache still runs HIR, type checking, MIR and monomorphization after an
 actual source change. It does not provide per-body frontend incrementality.
 
 Native linker requests stay in the artifact graph. Binaries with build-script
-linker requests lower the whole program from checked-MIR dependency artifacts.
-A program of at least 4096 functions then compiles as 64 units in parallel, and
+linker requests, and all release binaries, lower the whole program from
+checked-MIR dependency artifacts. A program of at least 4096 functions, or 1024
+in release, then compiles as 64 units in parallel, and
 `<executable>.backend-units` keeps each unit's object for the next build. Units
-copy the small functions they call, so inlining still crosses crates.
+copy the small functions they call, so inlining still crosses crates. In
+release that is functions of up to 96 instructions, 64 calls deep. A program of
+100,000 functions or more copies less, up to 64 instructions and 8 calls deep,
+because copies made `fluxc` a third larger.
 `FLUX_BACKEND_UNITS` sets the number of units for any program size; 1 restores a
 single backend module. With `-O`, a unit keeps each generic instance with the
 functions that use it, so that they can inline it, and a unit that holds more
@@ -308,8 +312,9 @@ checked Rust libraries reusable.
 
 Single-unit executables that link separate dependency objects skip runtime MIR
 traversal when a checked object supplies the exact function instance.
-Optimized arm64 macOS package builds with staged built-ins and panic=abort
-also compile dependency-generated specializations into a reusable object. A
+An optimized library build on arm64 macOS with staged built-ins and panic=abort
+also compiles dependency-generated specializations into a reusable object, for
+optimized executables that link separate objects. A
 library build publishes this object beside its dependency archive. When one
 direct library covers the executable's full dependency graph, that library
 prepares the object before the executable compiles. Multiple executables can
@@ -319,7 +324,7 @@ Debug builds keep a similar object per executable. It also has the library and
 built-in instances that the executable itself reaches, so an edit compiles only
 what depends on the executable's crate.
 For native-link experiments, `FLUX_EXPERIMENTAL_NATIVE_LINK=cutoff` forces
-separate linking with this cutoff, and `FLUX_EXPERIMENTAL_NATIVE_LINK=separate`
+separate linking with this cutoff, also in release, and `FLUX_EXPERIMENTAL_NATIVE_LINK=separate`
 forces separate linking with ordinary MIR traversal.
 
 Build scripts receive package, feature, target cfg, and profile variables, plus

@@ -67,7 +67,7 @@ pub(crate) fn summarized_instances(units: NonZeroUsize) -> Result<usize, String>
     Ok(match (units.get(), requested()?) {
         (1, _) => usize::MAX,
         (_, Some(_)) => 0,
-        (_, None) => Program::Whole.min_functions(),
+        (_, None) => Program::Whole.min_functions(false),
     })
 }
 
@@ -106,13 +106,16 @@ pub(crate) fn reuse_library_units(options: flux_codegen::ObjectOptions) -> bool 
 }
 
 impl Program {
-    /// Smaller programs compile quickly as one module, which optimizes best.
-    /// An executable's own object is rebuilt after every edit, so splitting
-    /// it pays off sooner.
-    fn min_functions(self) -> usize {
+    /// Smaller programs compile quickly as one module. An executable's own
+    /// object is rebuilt after every edit, so splitting it pays off sooner,
+    /// and so does splitting what the optimizer spends most of its time on.
+    fn min_functions(self, full: bool) -> usize {
         match self {
-            Program::Whole => 4096,
-            Program::Executable | Program::Library | Program::DependencySpecializations => 1024,
+            Program::Whole if !full => 4096,
+            Program::Whole
+            | Program::Executable
+            | Program::Library
+            | Program::DependencySpecializations => 1024,
         }
     }
 
@@ -169,23 +172,40 @@ impl Program {
     /// There the speed comes from the size limit: 48, 64 and 96 instructions
     /// rather than 32 made `fluxc` 6.5, 9 and 11.5% faster and 11, 15 and 33%
     /// larger.
-    fn copies(self, full: bool) -> flux_codegen::InlineCopies {
-        match self {
-            Program::Whole => flux_codegen::InlineCopies {
-                instructions: if full { 64 } else { 0 },
-                templates: false,
-                depth: 8,
-            },
+    ///
+    /// Smaller whole programs repay more copies, and long chains of them
+    /// most: 64 instructions and 8 calls deep, the same kernels ran 14%
+    /// slower than 96 instructions and 64 calls deep, which made them 7%
+    /// larger. Generic functions of any size added nothing to that.
+    fn copies(self, full: bool, functions: usize) -> flux_codegen::InlineCopies {
+        let (instructions, templates, depth) = match self {
+            _ if !full => (
+                0,
+                false,
+                if matches!(self, Program::Whole) {
+                    8
+                } else {
+                    64
+                },
+            ),
+            Program::Whole if functions >= LARGE_PROGRAM_FUNCTIONS => (64, false, 8),
+            Program::Whole => (96, false, 64),
             Program::Executable | Program::Library | Program::DependencySpecializations => {
-                flux_codegen::InlineCopies {
-                    instructions: if full { 96 } else { 0 },
-                    templates: full,
-                    depth: 64,
-                }
+                (96, true, 64)
             }
+        };
+        flux_codegen::InlineCopies {
+            instructions,
+            templates,
+            depth,
         }
     }
 }
+
+/// From this size on, a whole program's units copy less. `fluxc` has 288,000
+/// functions, and the benchmark programs have 5,000 to 16,000.
+const LARGE_PROGRAM_FUNCTIONS: usize = 100_000;
+
 /// The units of a fast build, which are opt-in. The number participates in
 /// executable freshness.
 pub(crate) fn count(enabled: bool) -> Result<NonZeroUsize, String> {
@@ -219,11 +239,13 @@ pub(crate) fn executable_units(
     let split_root = lowered.has_native_roots()
         && crate::artifact_cache::native_root_enabled()
         && crate::session::daemon_serving();
-    Ok(if split_root || splits(lowered, program, units)? {
-        units
-    } else {
-        NonZeroUsize::MIN
-    })
+    Ok(
+        if split_root || splits(lowered, program, units, options.release())? {
+            units
+        } else {
+            NonZeroUsize::MIN
+        },
+    )
 }
 
 fn requested_values() -> Result<Option<usize>, String> {
@@ -363,9 +385,11 @@ pub(crate) fn splits(
     lowered: &flux_codegen::LoweredCrate,
     program: Program,
     count: NonZeroUsize,
+    full: bool,
 ) -> Result<bool, String> {
     Ok(count.get() > 1
-        && (lowered.module.functions.len() >= program.min_functions() || requested()?.is_some()))
+        && (lowered.module.functions.len() >= program.min_functions(full)
+            || requested()?.is_some()))
 }
 
 /// Compiles a program as `count` units once it is large enough, and reuses
@@ -414,14 +438,14 @@ pub(crate) fn compile_program_files(
         options.optimization,
         flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::Full)
     );
-    let copies = kind.copies(full);
     let start = std::time::Instant::now();
     let functions = lowered.module.functions.len();
+    let copies = kind.copies(full, functions);
     let split = match kind {
         // `executable_units` has already applied the executable policy.
         Program::Executable => count.get() > 1,
         Program::Whole | Program::Library | Program::DependencySpecializations => {
-            splits(lowered, kind, count)?
+            splits(lowered, kind, count, full)?
         }
     };
     let cached = match kind {
@@ -479,7 +503,7 @@ pub(crate) fn compile_program_files(
             Some(program)
         } else if isolate
             && matches!(kind, Program::Executable)
-            && functions >= kind.min_functions()
+            && functions >= kind.min_functions(full)
             && count.get() > 2
         {
             flux_codegen::Partition::with_separate_entry(lowered, count, copies, salt)
@@ -495,7 +519,7 @@ pub(crate) fn compile_program_files(
         let workers = flux_codegen::workers::limit().get();
         if matches!(kind, Program::Library)
             && cached
-            && functions >= kind.min_functions()
+            && functions >= kind.min_functions(full)
             && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_UNIT_PLAN").is_some()
         {
             // Publishing metadata returns the library's helper slots. While

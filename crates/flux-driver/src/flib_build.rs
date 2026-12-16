@@ -1820,6 +1820,7 @@ pub fn compile_native_pipelined(
                     &lowered,
                     crate::backend_units::Program::Library,
                     library_units(options)?,
+                    options.release(),
                 )?;
             let workers = crate::backend_workers::limit().get();
             let overlap_metadata = reused_interface
@@ -1894,6 +1895,15 @@ pub fn compile_native_pipelined(
                 publish(PipelineMetadata::Encoded(&metadata))?;
                 metadata_published = true;
             }
+            // A program too small to split compiles as any single object does.
+            let partitioned_program = partitioned_program
+                && (lowered.keeps_summaries()
+                    || crate::backend_units::splits(
+                        &lowered,
+                        crate::backend_units::Program::Whole,
+                        units,
+                        options.release(),
+                    )?);
             let object = if partitioned_program {
                 // The lowered program owns its IR, and only a retained
                 // build reads the imported MIR again. Free it while the
@@ -1959,7 +1969,7 @@ pub fn compile_native_pipelined(
                 // link does not need to wait for it.
                 flux_codegen::release(std::mem::take(&mut lowered.module));
                 objects
-            } else if units.get() > 1 {
+            } else if units.get() > 1 && (!whole_program || builtin_object) {
                 timings.time("backend units (parallel inclusive)", || {
                     crate::backend_units::compile(
                         lowered.module,
@@ -3643,7 +3653,7 @@ pub fn reuse_executable(
     )? {
         return Ok(Some(ExecutableReuse::Fresh));
     }
-    if options.optimized() || whole_program_native(native) {
+    if options.optimized() || whole_program(native, options) {
         return Ok(None);
     }
     if debug_specializations(options)
@@ -4340,8 +4350,19 @@ fn stable_library_symbols(
         && package(input).is_some()
 }
 
-pub fn whole_program_native(native: &flux_codegen::NativeLink) -> bool {
-    *native != Default::default()
+/// Whether an executable compiles as one program, from the MIR of its
+/// libraries and not from their objects. Release builds do, and so does a
+/// program with native link inputs.
+///
+/// The object of an optimized library holds every function that the library
+/// offers, and the executable waits for all of them. A program uses few: a
+/// clean release build of 25 benchmark kernels took 2.76 s from objects and
+/// 1.11 s as one program, and the kernels ran as fast. Six executables that
+/// share their libraries took 7.2 s and 4.0 s, so the choice does not depend
+/// on how many there are. Without optimization, objects make a build after an
+/// edit cheaper: 0.12 s and 0.18 s.
+pub fn whole_program(native: &flux_codegen::NativeLink, options: BuildOptions) -> bool {
+    (options.release() || *native != Default::default())
         && !experimental_native_mode().is_some_and(|mode| mode == "separate" || mode == "cutoff")
 }
 
@@ -4396,8 +4417,9 @@ fn configuration(
     native: &flux_codegen::NativeLink,
     macro_freshness: MacroFreshness,
 ) -> Result<Vec<u8>, String> {
-    let whole_program =
-        kind == CrateType::Bin && capability == Capability::Object && whole_program_native(native);
+    let whole_program = kind == CrateType::Bin
+        && capability == Capability::Object
+        && whole_program(native, options);
     // A checked crate links nothing, and its freshness check does not know
     // the native link request.
     let unlinked = flux_codegen::NativeLink::default();

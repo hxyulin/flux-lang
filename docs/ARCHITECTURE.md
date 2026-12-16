@@ -82,9 +82,14 @@ dependency state, forks runtime type identities and creates solver caches on
 its worker thread. Worker stacks reserve 8 MiB for recursive parsing and
 constant evaluation.
 
-Freshness records reuse complete crate artifacts and executables. Native-linked
-binaries cache checked dependency MIR, then lower one whole-program module,
-which large programs compile as cached units; ordinary object builds retain separately compiled dependency objects.
+Freshness records reuse complete crate artifacts and executables. Release
+executables, and those with native link inputs, cache checked dependency MIR,
+then lower one whole-program module, which large programs compile as cached
+units. Other builds keep the object of each dependency. An optimized object
+holds every function its library offers, and the executable waits for all of
+them, while a program uses few. A clean release build of 25 benchmark kernels
+took 2.76 s from objects and 1.11 s as one program, and the kernels ran as
+fast. Without optimization, objects make a build after an edit cheaper.
 Native records re-resolve archives, search paths, runtime files and SDK interface
 semantics, and verify the bytes actually consumed during linking.
 

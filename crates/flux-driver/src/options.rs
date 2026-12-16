@@ -37,6 +37,12 @@ impl BuildOptions {
         self.optimize || self.fast_build || self.optimize_build_script
     }
 
+    /// Whether the optimizer runs at its full tier, as in Cargo's release
+    /// profile.
+    pub fn release(&self) -> bool {
+        self.optimize && !self.fast_build && !self.optimize_build_script
+    }
+
     pub fn tier(&self) -> flux_codegen::OptimizationTier {
         if self.fast_build {
             flux_codegen::OptimizationTier::Fast

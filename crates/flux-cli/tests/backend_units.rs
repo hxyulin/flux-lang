@@ -879,8 +879,11 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
          }\n",
     )
     .unwrap();
-    let output = support::process::run(
-        Command::new(env!("CARGO_BIN_EXE_flux"))
+    // `cutoff` links the objects of the libraries, as debug builds do. A
+    // release build otherwise compiles the program from their MIR.
+    let release = |mode: Option<&str>, units: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command
             .args([
                 "build",
                 "--offline",
@@ -890,40 +893,50 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
                 "--manifest-path",
             ])
             .arg(root.join("Cargo.toml"))
-            .env("FLUX_BACKEND_UNITS", "4"),
-        root,
-        "build",
-        Duration::from_secs(120),
-    )
-    .completed();
-    support::oracle::success(&output, "library units");
+            .env_remove("FLUX_EXPERIMENTAL_NATIVE_LINK")
+            .env_remove("FLUX_BACKEND_UNITS");
+        if let Some(mode) = mode {
+            command.env("FLUX_EXPERIMENTAL_NATIVE_LINK", mode);
+        }
+        if let Some(units) = units {
+            command.env("FLUX_BACKEND_UNITS", units);
+        }
+        let output = support::process::run(&mut command, root, "build", Duration::from_secs(120))
+            .completed();
+        support::oracle::success(&output, "release build");
+        let actual = Command::new(root.join("target/flux/release/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&actual, "release executable");
+        assert_eq!(actual.stdout, b"30 2 25 n0,n1,n2\ndropped 3\n", "{mode:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let object = || {
+        let library = std::fs::read_dir(root.join("target/flux/release/deps"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension().is_some_and(|e| e == "flib")
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains("helper")
+            })
+            .expect("the library's archive");
+        let archive = flux_cli::flib::Archive::decode(&std::fs::read(library).unwrap()).unwrap();
+        archive.object
+    };
+    let whole = release(None, Some("4"));
+    assert!(whole.contains("backend units reused: 0/4"), "{whole}");
+    assert!(object().is_none(), "nothing links the library's object");
+
     // The executable's dependency starts its backend after publishing its
     // metadata, as it would for a dependent library.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Metadata ready helper"), "{stderr}");
-    let actual = Command::new(root.join("target/flux/release/app"))
-        .output()
-        .unwrap();
-    support::oracle::success(&actual, "executable linked with library units");
-    assert_eq!(actual.stdout, b"30 2 25 n0,n1,n2\ndropped 3\n");
-    let library = std::fs::read_dir(root.join("target/flux/release/deps"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.extension().is_some_and(|e| e == "flib")
-                && path
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .contains("helper")
-        })
-        .expect("the library's archive");
-    let object = || {
-        let archive = flux_cli::flib::Archive::decode(&std::fs::read(&library).unwrap()).unwrap();
-        archive.object.unwrap()
-    };
+    let separate = release(Some("cutoff"), Some("4"));
+    assert!(separate.contains("Metadata ready helper"), "{separate}");
     assert!(
-        object().starts_with(b"!<arch>\n"),
+        object().unwrap().starts_with(b"!<arch>\n"),
         "the library's units are packed as several objects"
     );
 
@@ -935,23 +948,10 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
         format!("{manifest}[profile.release]\ncodegen-units=1\n"),
     )
     .unwrap();
-    let output = support::process::run(
-        Command::new(env!("CARGO_BIN_EXE_flux"))
-            .args(["build", "--offline", "--release", "-j4", "--manifest-path"])
-            .arg(root.join("Cargo.toml")),
-        root,
-        "build",
-        Duration::from_secs(120),
-    )
-    .completed();
-    support::oracle::success(&output, "one module per crate");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Compiling helper"), "{stderr}");
-    assert!(!object().starts_with(b"!<arch>\n"));
-    let actual = Command::new(root.join("target/flux/release/app"))
-        .output()
-        .unwrap();
-    assert_eq!(actual.stdout, b"30 2 25 n0,n1,n2\ndropped 3\n");
+    let separate = release(Some("cutoff"), None);
+    assert!(separate.contains("Compiling helper"), "{separate}");
+    assert!(!object().unwrap().starts_with(b"!<arch>\n"));
+    release(None, None);
 
     let debug = |stable_symbols: bool, expected: &[u8]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
