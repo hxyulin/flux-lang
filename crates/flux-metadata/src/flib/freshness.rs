@@ -1,8 +1,10 @@
 //! Content snapshots used to decide whether a package artifact can be reused.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use flux_hir::flib::{CrateIndices, Decode, Decoder, Encode, Encoder, Error};
 
@@ -60,6 +62,16 @@ fn file_digest(path: &Path) -> Option<[u8; 32]> {
             .insert(before, hash);
     }
     Some(hash)
+}
+
+/// Threads that check the files of one snapshot.
+static WORKERS: AtomicUsize = AtomicUsize::new(1);
+/// Reading many files at once stops scaling after a few threads.
+const MAX_WORKERS: usize = 4;
+
+/// Lets large snapshots use up to `jobs` threads, within a fixed limit.
+pub fn set_jobs(jobs: usize) {
+    WORKERS.store(jobs.clamp(1, MAX_WORKERS), Ordering::Relaxed);
 }
 
 const MAGIC: &[u8; 8] = b"FLUXFRSH";
@@ -334,6 +346,92 @@ impl Input {
     }
 }
 
+/// The regular files of a directory under their exact names.
+struct Listing {
+    canonical: PathBuf,
+    files: HashSet<OsString>,
+}
+
+impl Listing {
+    fn read(directory: &Path) -> Option<Self> {
+        let canonical = directory.canonicalize().ok()?;
+        let mut files = HashSet::new();
+        for entry in std::fs::read_dir(&canonical).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_type().ok()?.is_file() {
+                files.insert(entry.file_name());
+            }
+        }
+        Some(Self { canonical, files })
+    }
+
+    /// Whether `path`, an entry of this directory, is the file `resolved`.
+    fn resolves(&self, path: &Path, resolved: &Path) -> bool {
+        path.file_name().is_some_and(|name| {
+            self.files.contains(name)
+                && resolved.file_name() == Some(name)
+                && resolved.parent() == Some(&self.canonical)
+        })
+    }
+}
+
+/// Inputs of one directory. From this many on, reading the directory once
+/// costs less than resolving each path.
+const MIN_LISTED: usize = 3;
+/// Inputs that a thread checks before it takes the next group.
+const GROUP: usize = 32;
+
+fn group_is_current(directory: &Path, inputs: &[&Input]) -> bool {
+    let files = inputs.iter().filter(|input| input.state.is_some());
+    let listing = (files.count() >= MIN_LISTED)
+        .then(|| Listing::read(directory))
+        .flatten();
+    inputs.iter().all(|input| match (&input.state, &listing) {
+        (Some((resolved, hash)), Some(listing)) if listing.resolves(&input.path, resolved) => {
+            file_digest(&input.path) == Some(*hash)
+        }
+        _ => input.current(),
+    })
+}
+
+fn inputs_are_current(inputs: &[Input]) -> bool {
+    if inputs.len() < MIN_LISTED {
+        return inputs.iter().all(Input::current);
+    }
+    let mut directories = BTreeMap::<&Path, Vec<&Input>>::new();
+    for input in inputs {
+        let directory = input.path.parent().unwrap_or(Path::new(""));
+        directories.entry(directory).or_default().push(input);
+    }
+    let groups: Vec<_> = directories
+        .iter()
+        .flat_map(|(directory, inputs)| inputs.chunks(GROUP).map(|group| (*directory, group)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let current = AtomicBool::new(true);
+    let check = || {
+        while current.load(Ordering::Relaxed)
+            && let Some((directory, group)) = groups.get(next.fetch_add(1, Ordering::Relaxed))
+        {
+            if !group_is_current(directory, group) {
+                current.store(false, Ordering::Relaxed);
+            }
+        }
+    };
+    let workers = WORKERS
+        .load(Ordering::Relaxed)
+        .min(inputs.len() / (2 * GROUP))
+        .min(groups.len());
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // The other threads take the groups of one that cannot start.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, check);
+        }
+        check();
+    });
+    current.into_inner()
+}
+
 fn missing_path(path: &Path) -> bool {
     matches!(
         std::fs::symlink_metadata(path),
@@ -601,7 +699,7 @@ impl Snapshot {
     ) -> Result<bool, String> {
         Ok(
             self.matches_request(configuration, dependencies, environment)?
-                && self.inputs.iter().all(Input::current),
+                && inputs_are_current(&self.inputs),
         )
     }
 
@@ -670,12 +768,12 @@ impl Snapshot {
     /// Every recorded file still resolves to the same path and content, and
     /// no candidate that was missing has appeared.
     pub fn inputs_current(&self) -> bool {
-        self.inputs.iter().all(Input::current)
+        inputs_are_current(&self.inputs)
     }
 
     pub fn observed_inputs_current(&self) -> bool {
         std::env::current_dir().is_ok_and(|dir| self.request_is_current(&dir))
-            && self.inputs.iter().all(Input::current)
+            && inputs_are_current(&self.inputs)
     }
 
     pub fn same_sources(&self, other: &Self, edit: Option<(&Path, [u8; 32])>) -> bool {
@@ -928,6 +1026,78 @@ impl Decode for Snapshot {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{CheckedSources, Input};
+
+    #[test]
+    fn a_listed_directory_proves_names_links_and_contents() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let scratch = crate::scratch::Scratch::new(std::env::temp_dir().join("flux-listed"));
+        let root = scratch.path().canonicalize().unwrap();
+        let actual = root.join("actual");
+        let alias = root.join("alias");
+        fs::create_dir(&actual).unwrap();
+        symlink(&actual, &alias).unwrap();
+        let mut inputs: Vec<_> = (0..200)
+            .map(|index| {
+                let name = format!("m{index}.rs");
+                let resolved = actual.join(&name);
+                fs::write(&resolved, &name).unwrap();
+                Input {
+                    path: alias.join(&name),
+                    state: Some((resolved, super::digest(name.as_bytes()))),
+                }
+            })
+            .collect();
+        let missing = alias.join("m0/mod.rs");
+        inputs.push(Input {
+            path: missing.clone(),
+            state: None,
+        });
+        inputs.sort();
+        let current = || super::inputs_are_current(&inputs);
+        for jobs in [1, 8] {
+            super::set_jobs(jobs);
+            assert!(current());
+
+            let edited = actual.join("m150.rs");
+            fs::write(&edited, "edited").unwrap();
+            assert!(!current());
+            fs::write(&edited, "m150.rs").unwrap();
+            assert!(current());
+
+            fs::create_dir(actual.join("m0")).unwrap();
+            assert!(current());
+            fs::write(&missing, "").unwrap();
+            assert!(!current());
+            fs::remove_dir_all(actual.join("m0")).unwrap();
+
+            // Equal bytes under another name or behind a link resolve to a
+            // different file.
+            let renamed = actual.join("M7.rs");
+            fs::rename(actual.join("m7.rs"), &renamed).unwrap();
+            assert!(!current());
+            fs::rename(&renamed, actual.join("m7.rs")).unwrap();
+            assert!(current());
+            let outside = root.join("m9.rs");
+            fs::rename(actual.join("m9.rs"), &outside).unwrap();
+            symlink(&outside, actual.join("m9.rs")).unwrap();
+            assert!(!current());
+            fs::remove_file(actual.join("m9.rs")).unwrap();
+            fs::rename(&outside, actual.join("m9.rs")).unwrap();
+
+            let moved = root.join("moved");
+            fs::rename(&actual, &moved).unwrap();
+            fs::remove_file(&alias).unwrap();
+            symlink(&moved, &alias).unwrap();
+            assert!(!current());
+            fs::remove_file(&alias).unwrap();
+            symlink(&actual, &alias).unwrap();
+            fs::rename(&moved, &actual).unwrap();
+            assert!(current());
+        }
+        super::set_jobs(1);
+    }
 
     #[test]
     fn files_under_an_alias_share_a_parent_proof() {
