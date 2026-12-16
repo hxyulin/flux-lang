@@ -404,7 +404,12 @@ fn compile_object_inner(
                     .with_fhm()
                     .with_dotprod()
                     .with_crc32(),
-            ),
+            )
+            // A frame with a landing pad names flux's own personality. The
+            // system assembler's rule would give each one a DWARF entry; an
+            // image has three compact personality slots, and flux, C++ and
+            // Objective-C fill at most those.
+            .with_compact_personalities(keel_asm::CompactPersonalities::Any),
         ))),
         Target::X86_64LinuxGnu => {
             let features = keel_codegen::x86_features::module_features(module, Default::default())

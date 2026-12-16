@@ -578,6 +578,12 @@ impl<'a> Partition<'a> {
                 }
             }
         }
+        // A personality is named, never called, so a copy has nothing to
+        // inline into. Each copy would also be one more personality of the
+        // image, which has three compact unwind slots for them.
+        let personalities: FxHashSet<&str> = (module.functions.iter())
+            .filter_map(|function| function.personality.as_deref())
+            .collect();
         let small: Vec<bool> = parallel(functions, |symbol| {
             if let Some(small) = has(symbol, summary::SMALL) {
                 return small && !pins.pinned[symbol];
@@ -585,6 +591,7 @@ impl<'a> Partition<'a> {
             let function = &module.functions[symbol];
             let template = groups[symbol].is_none() || function.attrs.inlinehint;
             !pins.pinned[symbol]
+                && !personalities.contains(function.name.as_str())
                 && (is_small(function, copies.instructions)
                     || (copies.templates
                         && template

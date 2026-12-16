@@ -129,9 +129,9 @@ same module that the linker cannot replace, so it needs no information from
 other objects. Small imported bodies are copied into the calling unit when
 their instance needs no landing pad, as abort builds copy them.
 
-The pinned Keel inlines nothing into a function that has a landing pad and
-nothing at an invoke. A loop in a function that owns a value with a destructor
-therefore keeps its calls to functions that can panic.
+Every frame with a landing pad names Flux's own personality in a compact unwind
+entry. An image has three slots for personalities, so units do not copy the
+personality functions as they copy other small functions.
 
 `compile_object_with_panic_strategy` retains unwind tables in all frames for
 `Unwind`, including forwarding functions without cleanup. It currently accepts
