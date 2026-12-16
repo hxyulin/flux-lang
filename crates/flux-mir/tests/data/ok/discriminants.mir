@@ -144,72 +144,10 @@ fn main() -> () {
 
 fn <E as $crate0::clone::Clone>::clone(_1: &E) -> E {
     let mut _0: E;
-    let _2: ();
-    let _3: isize;
-    let _4: isize;
-    let _5: isize;
-    let _6: isize;
 
     bb0: {
-        _3 = discriminant((*_1));
-        switchInt(copy _3) -> [4: bb3, 11: bb6, 12: bb9, 6: bb12, otherwise: bb11];
-    }
-
-    bb1: {
         _0 = copy (*_1);
         return;
-    }
-
-    bb2: {
-        unreachable;
-    }
-
-    bb3: {
-        goto -> bb4;
-    }
-
-    bb4: {
-        _2 = const ();
-        goto -> bb1;
-    }
-
-    bb5: {
-        unreachable;
-    }
-
-    bb6: {
-        goto -> bb7;
-    }
-
-    bb7: {
-        _2 = const ();
-        goto -> bb1;
-    }
-
-    bb8: {
-        unreachable;
-    }
-
-    bb9: {
-        goto -> bb10;
-    }
-
-    bb10: {
-        _2 = const ();
-        goto -> bb1;
-    }
-
-    bb11: {
-        unreachable;
-    }
-
-    bb12: {
-        goto -> bb13;
-    }
-
-    bb13: {
-        _2 = const ();
-        goto -> bb1;
     }
 }
 

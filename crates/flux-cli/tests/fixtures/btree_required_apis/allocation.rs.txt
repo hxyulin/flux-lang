@@ -1,12 +1,24 @@
 #![feature(dropck_eyepatch)]
-// Keep the actual map implementation unchanged. This allocation-only Vec
-// adapter injects safe method unwinds; GlobalAlloc itself must not unwind.
+// Keep the actual map implementation unchanged. These adapters of `Vec` and of
+// the allocation functions inject unwinds, as a hook of `handle_alloc_error`
+// may; GlobalAlloc itself must not unwind.
+mod alloc {
+    pub use std::alloc::{Layout, dealloc, handle_alloc_error};
+    pub unsafe fn alloc(layout: Layout) -> *mut u8 {
+        crate::vec::allocate();
+        unsafe { std::alloc::alloc(layout) }
+    }
+    pub unsafe fn realloc(block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        crate::vec::allocate();
+        unsafe { std::alloc::realloc(block, layout, size) }
+    }
+}
 mod vec {
     use std::cell::Cell;
     thread_local! { static REMAINING: Cell<Option<usize>> = const { Cell::new(None) }; }
     pub fn fail_after(n: usize) { REMAINING.with(|v| v.set(Some(n))); }
     pub fn clear_failure() { REMAINING.with(|v| v.set(None)); }
-    fn allocate() {
+    pub fn allocate() {
         REMAINING.with(|v| if let Some(n)=v.get() {
             if n==0 { v.set(None); panic!("allocation once"); }
             v.set(Some(n-1));

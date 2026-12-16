@@ -461,22 +461,8 @@ fn main() -> () {
 
 fn <Point as $crate0::clone::Clone>::clone(_1: &Point) -> Point {
     let mut _0: Point;
-    let _2: ();
-    let _3: &i32;
-    let _4: ();
-    let _5: &i32;
 
     bb0: {
-        _3 = &(*_1).0;
-        _2 = assert_param_is_clone::<i32>(copy _3) -> bb1;
-    }
-
-    bb1: {
-        _5 = &(*_1).1;
-        _4 = assert_param_is_clone::<i32>(copy _5) -> bb2;
-    }
-
-    bb2: {
         _0 = copy (*_1);
         return;
     }

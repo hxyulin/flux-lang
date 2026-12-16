@@ -9,6 +9,7 @@ enum Value { Nothing, Number(u32), Text(Noisy), Pair(Noisy, Noisy) }
 fn peek() -> Result<Option<u8>, Noisy> { Ok(None) }
 fn value() -> Value { Value::Nothing }
 fn touch(_: &mut Value) {}
+fn take(_: Value) {}
 fn may_panic() {}
 
 // Only `Ok`, whose value needs no drop, gets past the first `match`.
@@ -30,7 +31,7 @@ fn several_variants() -> u32 {
 fn before_and_after() { let v = value(); let Value::Number(_) = v else { loop {} }; may_panic(); }
 fn moved_or_tested(give: bool) {
     let v = value();
-    if give { drop(v); } else if let Value::Nothing = v {} else { loop {} }
+    if give { take(v); } else if let Value::Nothing = v {} else { loop {} }
     may_panic();
 }
 fn assigned() { let v = Value::Number(1); may_panic(); match v { Value::Nothing => {} _ => {} } }
