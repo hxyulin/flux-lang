@@ -393,19 +393,19 @@ stderr holds only the program's.
   build verifies the current native archives before linking. The daemon can
   reuse a verified specialization entry of up to 96 MiB while its file stamp
   and graph key match.
-- Four settings control what the daemon loads again for each build. They are
-  on in the daemon, where the value `0` turns one off.
-  `FLUX_EXPERIMENT_LAZY_DEPENDENCY_PREFIX` decodes the built-in suite for a
-  compilation only if no retained graph matches its dependencies. The other
-  three rely on the file stamps of managed archives, once those are at least
-  two seconds old. `FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES` reads an archive's
-  metadata and native objects separately.
-  `FLUX_EXPERIMENT_NATIVE_OBJECT_CACHE` keeps up to 128 MiB of verified native
-  object bytes while their file stamps and expected checksums match.
-  `FLUX_EXPERIMENT_FILE_BACKED_MIR` can keep large deferred MIR
-  sections in their archives and check their digests when read. A native
-  build can use the cached index of a managed archive while the settled
-  file stamp matches. Flux verifies the object bytes it uses. Even small
+- The daemon decodes the built-in suite for a compilation only if no retained
+  graph matches its dependencies. `FLUX_EXPERIMENT_LAZY_DEPENDENCY_PREFIX=0`
+  always decodes it.
+- Three settings let the daemon trust the file stamps of managed archives that
+  last changed at least two seconds ago, where a build otherwise reads each
+  archive again. They save 3 to 6 ms per edit of a debug executable.
+  `FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES=1` reads an archive's metadata and
+  native objects separately. `FLUX_EXPERIMENT_NATIVE_OBJECT_CACHE=1` keeps up
+  to 128 MiB of verified native object bytes while their file stamps and
+  expected checksums match. `FLUX_EXPERIMENT_FILE_BACKED_MIR=1` can keep large
+  deferred MIR sections in their archives and check their digests when read.
+  A native build can use the cached index of a managed archive while the
+  settled file stamp matches. Flux verifies the object bytes it uses. Even small
   archives can skip metadata reads on a cache hit. If the compiler later
   needs that metadata, it checks the bytes against the original digest.
   For a checked graph, Flux can read just the encoded instance requirements

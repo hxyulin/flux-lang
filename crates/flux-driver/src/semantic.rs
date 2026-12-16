@@ -4028,9 +4028,9 @@ impl FreshArtifacts {
         Self {
             output_directory: Some(directory.to_owned()),
             file_backed_mir: crate::session::daemon_serving()
-                && crate::session::daemon_cache("FLUX_EXPERIMENT_FILE_BACKED_MIR"),
+                && std::env::var_os("FLUX_EXPERIMENT_FILE_BACKED_MIR").is_some(),
             retain_native_objects: crate::session::daemon_serving()
-                && crate::session::daemon_cache("FLUX_EXPERIMENT_NATIVE_OBJECT_CACHE"),
+                && std::env::var_os("FLUX_EXPERIMENT_NATIVE_OBJECT_CACHE").is_some(),
             verify_disk_archives: flib::use_standard_build_cache_sync(),
             ..Self::default()
         }

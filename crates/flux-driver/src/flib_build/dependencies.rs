@@ -99,7 +99,7 @@ impl CompileMode {
             && (whole_program || (kind == CrateType::Lib && metadata_only));
         let split_archives = kind == CrateType::Bin
             && defer_functions
-            && crate::session::daemon_cache("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES");
+            && std::env::var_os("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES").is_some();
         let archive_read = if (kind == CrateType::Lib || checked_only) && defer_functions {
             ArchiveRead::Metadata
         } else if link_dependency_objects && split_archives {
