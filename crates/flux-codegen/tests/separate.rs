@@ -517,6 +517,22 @@ fn staged_lowered(
     library: Option<usize>,
     required_instances: &[flux_ty::Instance],
 ) -> flux_codegen::LoweredCrate {
+    staged(
+        sources,
+        library,
+        required_instances,
+        |hir, typed, mir, compilation| {
+            flux_codegen::lower_crate_with_requirements(hir, typed, mir, compilation).unwrap()
+        },
+    )
+}
+
+fn staged<T>(
+    sources: &[TestCrate<'_>],
+    library: Option<usize>,
+    required_instances: &[flux_ty::Instance],
+    lower: impl FnOnce(&Hir, &flux_ty::TypedFile, &flux_mir::FileMir, Compilation<'_>) -> T,
+) -> T {
     let mut db = SourceDb::new();
     let roots: Vec<_> = sources
         .iter()
@@ -563,22 +579,104 @@ fn staged_lowered(
         .enumerate()
         .filter_map(|(i, &id)| (i != own).then_some(id))
         .collect();
-    flux_codegen::lower_crate_with_requirements(
-        &hir,
-        &typed,
-        &mir,
-        Compilation {
-            kind: library.map_or(OutputKind::Executable, |index| {
-                OutputKind::Library(ids[index])
-            }),
-            crate_hashes: &hashes,
-            builtin_object: false,
-            imported: &imported,
-            required_instances,
-            required_functions: &[],
-        },
-    )
-    .unwrap()
+    let compilation = Compilation {
+        kind: library.map_or(OutputKind::Executable, |index| {
+            OutputKind::Library(ids[index])
+        }),
+        crate_hashes: &hashes,
+        builtin_object: false,
+        imported: &imported,
+        required_instances,
+        required_functions: &[],
+    };
+    lower(&hir, &typed, &mir, compilation)
+}
+
+#[test]
+fn optimized_objects_copy_small_bodies_of_other_crates() {
+    use flux_codegen::{ObjectOptimization, lower_with_optimization};
+
+    let library = r#"
+#[derive(Clone, PartialEq)]
+pub enum Derived { One(u32), Two(String) }
+pub fn little(x: u32) -> u32 { if x > 3 { x ^ 5 } else { x } }
+pub fn long(x: u32) -> u32 {
+    let mut x = x;
+    x ^= x << 1; x ^= x << 2; x ^= x << 3; x ^= x << 4; x ^= x << 5; x ^= x << 6;
+    x ^= x << 1; x ^= x << 2; x ^= x << 3; x ^= x << 4; x ^= x << 5; x ^= x << 6;
+    x
+}
+#[inline(never)]
+pub fn refused(x: u32) -> u32 { x }
+pub fn dropped(text: String) -> usize { text.len() }
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn registers(mut x: u64) -> u64 {
+    unsafe { core::arch::asm!("cls {0}, {0}", inout(reg) x, options(nomem, nostack, pure)) };
+    x
+}
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn labelled(mut x: u64) -> u64 {
+    unsafe {
+        core::arch::asm!("cbz {0}, 2f", "sub {0}, {0}, #1", "2:", inout(reg) x, options(nomem, nostack));
+    }
+    x
+}
+"#;
+    let user = r#"
+pub fn run() -> u64 {
+    let derived = library::Derived::Two(String::new());
+    let same = derived == library::Derived::One(library::little(1) + library::long(2));
+    let length = library::dropped(String::new()) as u32;
+    let mut n = library::refused(length + same as u32) as u64;
+    #[cfg(target_arch = "aarch64")]
+    { n += library::registers(n) + library::labelled(n); }
+    n
+}
+"#;
+    let sources = [
+        ("library", library, &[][..], 61),
+        ("user", user, &[("library", 0)][..], 62),
+    ];
+    let module = |tier| {
+        staged(&sources, Some(1), &[], |hir, typed, mir, compilation| {
+            lower_with_optimization(
+                hir,
+                typed,
+                mir,
+                Some(compilation),
+                ObjectOptimization::Tier(tier),
+                None,
+            )
+            .unwrap()
+            .module
+        })
+    };
+    let copied = |module: &keel_ir::Module, name: &str| {
+        module.functions.iter().any(|function| {
+            function.name.starts_with("__flux_small_body_copy_") && function.name.contains(name)
+        })
+    };
+    let plain = module(OptimizationTier::None);
+    let optimized = module(OptimizationTier::Full);
+    keel_ir::verify_module(&optimized).unwrap();
+    for name in ["PartialEq", "little", "dropped"] {
+        assert!(copied(&optimized, name), "{name} should be copied");
+        assert!(
+            !copied(&plain, name),
+            "{name} is copied without optimization"
+        );
+    }
+    // Too long for a function that asks for nothing, told not to, or with
+    // a label that a second copy would define again.
+    for name in ["long", "refused", "labelled"] {
+        assert!(!copied(&optimized, name), "{name} should not be copied");
+    }
+    assert_eq!(
+        copied(&optimized, "registers"),
+        cfg!(target_arch = "aarch64")
+    );
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

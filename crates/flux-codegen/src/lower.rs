@@ -62,9 +62,9 @@ use const_data::ReferencedStorage;
 use entry::build_entry_point;
 use mangle::{
     Naming, QuerySymbols, Symbols, build_inline_copy, content_symbol, data_key, definition_symbol,
-    encode_type, generic_instance, inline_body_requested, instance_symbol, link_section, mangle,
-    owns_instance, owns_static, pointer_intrinsic_wrapper, redirect_small_import_calls,
-    runtime_fallback, small_import_body, used_inline_copies,
+    encode_type, generic_instance, instance_symbol, link_section, mangle, owns_instance,
+    owns_static, pointer_intrinsic_wrapper, redirect_small_import_calls, runtime_fallback,
+    small_import_body, used_inline_copies,
 };
 use storage::{MemoryStorage, Storage, forwarded_write_parameter, memory_storage};
 use unwind::Call;
@@ -890,14 +890,13 @@ fn lower_inner(
         let function = &items.functions[instance.function];
         let expand = || {
             inline_small_builtins
-                && inline_body_requested(items, instance)
                 && match mir.function_body(items, &typed.sigs, instance.function) {
                     // A deferred body may be loaded by another instance in
                     // the same archive chunk before the inline copies are built.
                     Ok(_) => mir
                         .instance_body(items, instance)
                         .is_some_and(|(body, args)| {
-                            small_import_body(items, &typed.sigs, function, body, args, target)
+                            small_import_body(items, &typed.sigs, instance, body, args, target)
                         }),
                     // Let instance collection report the decode error.
                     Err(_) => true,
@@ -1730,19 +1729,11 @@ fn lower_inner(
         }
         if imported(instance) {
             if inline_small_builtins
-                && inline_body_requested(items, instance)
                 && let Some((body, args)) = mir.instance_body(items, instance)
                 && (defer_inline_copies
                     || instance.args.is_empty()
                     || pointer_intrinsic_wrapper(items, body))
-                && small_import_body(
-                    items,
-                    &typed.sigs,
-                    &items.functions[instance.function],
-                    body,
-                    args,
-                    target,
-                )
+                && small_import_body(items, &typed.sigs, instance, body, args, target)
             {
                 if defer_inline_copies {
                     deferred_inline.push(instance);

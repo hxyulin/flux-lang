@@ -326,12 +326,16 @@ pub(super) fn generic_instance(items: &flux_hir::ItemTree, instance: Instance) -
             .is_some_and(|g| !g.is_empty())
 }
 
-pub(super) fn inline_body_requested(items: &flux_hir::ItemTree, instance: Instance) -> bool {
-    let function = instance.function;
-    function.index() < items.core.functions as usize
+/// Whether an optimized object may copy the body of `instance`, of another
+/// crate, even if it calls other functions. As in rustc, that is true of
+/// `core`, generic functions, derived methods and `#[inline]` functions.
+fn inline_body_requested(items: &flux_hir::ItemTree, instance: Instance) -> bool {
+    let function = &items.functions[instance.function];
+    instance.function.index() < items.core.functions as usize
         || !instance.args.is_empty()
+        || function.derived.is_some()
         || matches!(
-            items.functions[function].inline,
+            function.inline,
             Some(flux_hir::InlineHint::Hint | flux_hir::InlineHint::Always)
         )
 }
@@ -363,23 +367,36 @@ pub(super) fn runtime_fallback(items: &flux_hir::ItemTree, function: &flux_hir::
         && items.is_core(function.loc.module)
 }
 
+/// Whether an object may hold several copies of the assembly in `template`: it
+/// defines no label and uses no directive.
+fn can_repeat(template: &[flux_hir::AsmTemplatePiece]) -> bool {
+    let mut text = String::new();
+    for piece in template {
+        match piece {
+            flux_hir::AsmTemplatePiece::Text(piece) => text.push_str(piece.as_str()),
+            flux_hir::AsmTemplatePiece::Operand { .. } => text.push('x'),
+        }
+    }
+    text.split(['\n', ';'])
+        .all(|line| !line.contains(':') && !line.trim_start().starts_with('.'))
+}
+
 /// Limit imported bodies to small callable Rust functions with ordinary linkage.
 pub(super) fn small_import_body(
     items: &flux_hir::ItemTree,
     sigs: &flux_ty::Signatures,
-    info: &flux_hir::Function,
+    instance: Instance,
     body: &Body,
     args: &[Ty],
     target: Target,
 ) -> bool {
-    let requested = matches!(
-        info.inline,
-        Some(flux_hir::InlineHint::Hint | flux_hir::InlineHint::Always)
-    );
-    let (blocks, locals, statements) = if requested {
-        (64, 96, 192)
+    let info = &items.functions[instance.function];
+    // A function that did not ask for it is worth a copy only where its body
+    // is about as small as the call.
+    let (blocks, locals, statements) = if inline_body_requested(items, instance) {
+        (128, 256, 1024)
     } else {
-        (16, 32, 64)
+        (20, 256, 20)
     };
     if info.is_extern
         || info.abi.is_c()
@@ -392,7 +409,7 @@ pub(super) fn small_import_body(
             !is_apple(target) || features.iter().any(|feature| feature.as_str() != "neon")
         })
         || info.inline == Some(flux_hir::InlineHint::Never)
-        || (!requested && body.locals[Body::RETURN].ty == Ty::NEVER)
+        || (info.inline.is_none() && body.locals[Body::RETURN].ty == Ty::NEVER)
         || (info.cold && !empty_cold_marker(info, body))
         || body.locals.len() > locals
     {
@@ -410,31 +427,48 @@ pub(super) fn small_import_body(
             .filter(|(block, _)| straight.keeps(*block))
             .map(|(_, data)| data)
     };
+    // A generic body drops what it does not return: `min` the greater value,
+    // `unwrap_or` the default. Without drop glue, that only continues.
+    let continues = |terminator: &TerminatorKind| match terminator {
+        TerminatorKind::Goto(_) => true,
+        TerminatorKind::Drop { place, .. } => {
+            let ty = body.place_ty(place, sigs).subst(args);
+            !flux_solve::traits::needs_drop(items, sigs, &[], ty)
+        }
+        _ => false,
+    };
     // An empty block that only jumps, as `match` arms leave, costs nothing.
     kept()
-        .filter(|block| {
-            !block.statements.is_empty()
-                || !matches!(block.terminator.kind, TerminatorKind::Goto(_))
-        })
+        .filter(|block| !block.statements.is_empty() || !continues(&block.terminator.kind))
         .count()
         <= blocks
         && kept().map(|block| block.statements.len()).sum::<usize>() <= statements
         && kept().all(|block| {
-            block.statements.iter().all(|statement| {
-                !matches!(
-                    statement.kind,
-                    StatementKind::Assign(_, Rvalue::InlineAsm { .. })
+            block
+                .statements
+                .iter()
+                .all(|statement| match &statement.kind {
+                    StatementKind::Assign(
+                        _,
+                        Rvalue::InlineAsm {
+                            template, options, ..
+                        },
+                    ) => {
+                        options.nomem && !options.noreturn && !options.naked && can_repeat(template)
+                    }
+                    _ => true,
+                })
+                && matches!(
+                    block.terminator.kind,
+                    TerminatorKind::Goto(_)
+                        | TerminatorKind::Return
+                        | TerminatorKind::SwitchInt { .. }
+                        | TerminatorKind::Call { .. }
+                        | TerminatorKind::CallIndirect { .. }
+                        | TerminatorKind::Assert { .. }
+                        | TerminatorKind::Drop { .. }
+                        | TerminatorKind::Unreachable
                 )
-            }) && matches!(
-                block.terminator.kind,
-                TerminatorKind::Goto(_)
-                    | TerminatorKind::Return
-                    | TerminatorKind::SwitchInt { .. }
-                    | TerminatorKind::Call { .. }
-                    | TerminatorKind::CallIndirect { .. }
-                    | TerminatorKind::Assert { .. }
-                    | TerminatorKind::Unreachable
-            )
         })
 }
 
@@ -471,7 +505,11 @@ pub(super) fn build_inline_copy(ctx: &mut Ctx<'_>, instance: Instance) -> (Strin
     function.local = true;
     function.weak_odr = false;
     function.hidden = false;
-    function.attrs.alwaysinline = true;
+    if function.layout_insts().take(129).count() <= 128 || function.attrs.alwaysinline {
+        function.attrs.alwaysinline = true;
+    } else {
+        function.attrs.inlinehint = true;
+    }
     function.attrs.noinline = false;
     (original, function)
 }

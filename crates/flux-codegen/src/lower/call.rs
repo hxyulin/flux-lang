@@ -416,9 +416,7 @@ impl Lower<'_, '_, '_> {
         {
             sig = canonical.clone();
         }
-        if inline_body_requested(&self.ctx.hir.items, instance)
-            && let Some(refs) = &mut self.ctx.inline_refs
-        {
+        if let Some(refs) = &mut self.ctx.inline_refs {
             refs.entry(symbol.clone()).or_insert(instance);
         }
         if let Some(stride) = stride {

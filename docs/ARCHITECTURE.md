@@ -1459,8 +1459,11 @@ Clean build times are medians of three interleaved rounds using fresh build
 directories and the same cached dependency sources.
 
 Optimized native objects on arm64 macOS can inline bounded Rust dependency
-bodies from retained MIR. Private copies preserve the original symbol for
-address-taking. Flux resolves indirect calls when the referenced local,
+bodies from retained MIR: of `core`, generic, derived and `#[inline]` functions
+up to 128 blocks, 256 locals and 1,024 statements, and of others up to 20 blocks
+and 20 statements. A body with inline assembly qualifies if the assembly only
+computes registers from registers and has no label. Private copies preserve the
+original symbol for address-taking. Flux resolves indirect calls when the referenced local,
 immutable table slot and exact call signature are known. Keel then inlines
 small callees and simplifies the resulting control flow. Flux also replaces
 truncated and shifted 128-bit products of widened 64-bit operands with the
