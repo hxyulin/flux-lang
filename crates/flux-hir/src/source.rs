@@ -314,6 +314,10 @@ const STD_FILES: &[(&str, &str)] = &[
         include_str!("../../../library/std/src/io/pipe.rs"),
     ),
     (
+        "io/repr.rs",
+        include_str!("../../../library/std/src/io/repr.rs"),
+    ),
+    (
         "io/stdio.rs",
         include_str!("../../../library/std/src/io/stdio.rs"),
     ),

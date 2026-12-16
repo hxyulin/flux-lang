@@ -1,5 +1,5 @@
 //! Buffered input and bounded/byte-at-a-time reader adapters.
-use super::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
+use super::{Error, ErrorKind, Message, Read, Result, Seek, SeekFrom};
 use crate::alloc_crate::boxed::Box;
 use crate::alloc_crate::string::String;
 use crate::alloc_crate::vec::Vec;
@@ -459,7 +459,10 @@ impl<W: ?Sized + Write> BufWriter<W> {
             self.panicked = false;
             match r {
                 Ok(0) => {
-                    ret = Err(Error::write_zero("failed to write the buffered data"));
+                    ret = Err(Error::message(&Message {
+                        kind: ErrorKind::WriteZero,
+                        text: "failed to write the buffered data",
+                    }));
                     break;
                 }
                 Ok(n) => written += n,

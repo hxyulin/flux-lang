@@ -5,6 +5,9 @@ use crate::alloc_crate::vec::Vec;
 
 mod buffered;
 pub use buffered::{BufRead, BufReader, BufWriter, Bytes, IntoInnerError, LineWriter, Lines, Split, Take, WriterPanicked};
+mod repr;
+pub(crate) use repr::Message;
+use repr::{Custom, Data, Repr};
 mod pipe;
 pub use pipe::{pipe, PipeReader, PipeWriter};
 pub(crate) use pipe::pipe_files;
@@ -60,7 +63,7 @@ impl core::ops::Deref for IoSlice<'_> {
 impl core::fmt::Debug for IoSlice<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { core::fmt::Debug::fmt(self.bytes, f) }
 }
-pub struct Error { code: i32, message: Option<&'static str>, custom_kind: Option<ErrorKind>, custom_error: Option<crate::alloc_crate::boxed::Box<dyn core::error::Error + Send + Sync>> }
+pub struct Error { repr: Repr }
 #[cfg(target_os = "macos")]
 unsafe extern "C" { fn __error() -> *mut i32; }
 #[cfg(target_os = "linux")]
@@ -77,29 +80,32 @@ impl Error {
     pub fn new<E>(kind: ErrorKind, error: E) -> Self
         where E: Into<crate::alloc_crate::boxed::Box<dyn core::error::Error + Send + Sync>>
     {
-        Self { code: 0, message: None, custom_kind: Some(kind), custom_error: Some(error.into()) }
+        let custom = crate::alloc_crate::boxed::Box::new(Custom { kind, error: error.into() });
+        Self { repr: Repr::custom(custom) }
     }
     pub fn get_ref(&self) -> Option<&(dyn core::error::Error + Send + Sync + 'static)> {
-        self.custom_error.as_ref().map(|error| &**error)
+        match self.repr.data() {
+            Data::Custom(custom) => Some(&*custom.error),
+            _ => None,
+        }
     }
     pub fn get_mut(&mut self) -> Option<&mut (dyn core::error::Error + Send + Sync + 'static)> {
-        self.custom_error.as_mut().map(|error| &mut **error)
+        self.repr.custom_mut().map(|custom| &mut *custom.error)
     }
-    pub fn into_inner(self) -> Option<crate::alloc_crate::boxed::Box<dyn core::error::Error + Send + Sync>> { self.custom_error }
+    pub fn into_inner(self) -> Option<crate::alloc_crate::boxed::Box<dyn core::error::Error + Send + Sync>> {
+        self.repr.into_custom().ok().map(|custom| custom.error)
+    }
 
     /// Extracts an error of the requested type, or returns the original I/O error.
-    pub fn downcast<E>(mut self) -> core::result::Result<E, Self>
+    pub fn downcast<E>(self) -> core::result::Result<E, Self>
     where
         E: core::error::Error + Send + Sync + 'static,
     {
-        let Some(error) = self.custom_error.take() else { return Err(self); };
-        match error.downcast::<E>() {
-            Ok(error) => Ok(*error),
-            Err(error) => {
-                self.custom_error = Some(error);
-                Err(self)
-            }
-        }
+        if !self.get_ref().is_some_and(|error| error.is::<E>()) { return Err(self); }
+        let Some(Ok(error)) = self.into_inner().map(|error| error.downcast::<E>()) else {
+            unreachable!("the error was seen to be an `E`")
+        };
+        Ok(*error)
     }
 
     pub fn last_os_error() -> Error {
@@ -110,59 +116,85 @@ impl Error {
             #[cfg(target_os = "linux")]
             { *__errno_location() }
         };
-        Error { custom_error: None, code, message: None, custom_kind: None }
+        Error::from_raw_os_error(code)
     }
-    pub fn from_raw_os_error(code: i32) -> Error { Error { custom_error: None, code, message: None, custom_kind: None } }
-    pub fn raw_os_error(&self) -> Option<i32> { if self.custom_kind.is_none() { Some(self.code) } else { None } }
+    pub fn from_raw_os_error(code: i32) -> Error { Error { repr: Repr::os(code) } }
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self.repr.data() {
+            Data::Os(code) => Some(code),
+            _ => None,
+        }
+    }
     /// A custom error of kind Other.
     pub fn other<E>(error: E) -> Error
         where E: Into<crate::alloc_crate::boxed::Box<dyn core::error::Error + Send + Sync>>
     {
         Error::new(ErrorKind::Other, error)
     }
-    pub(crate) fn write_zero(message: &'static str) -> Error { Error { custom_error: None, code: 0, message: Some(message), custom_kind: Some(ErrorKind::WriteZero) } }
-    pub(crate) fn nul_path() -> Error { Error { custom_error: None, code: 0, message: Some("file name contained an unexpected NUL byte"), custom_kind: Some(ErrorKind::InvalidInput) } }
-    pub(crate) fn invalid_utf8() -> Error { Error { custom_error: None, code: 0, message: Some("stream did not contain valid UTF-8"), custom_kind: Some(ErrorKind::InvalidData) } }
-    pub fn kind(&self) -> ErrorKind { self.custom_kind.unwrap_or_else(|| error_kind(self.code)) }
-    fn description(&self) -> String {
+    /// An error of the library's own that says `message.text`.
+    pub(crate) const fn message(message: &'static Message) -> Error { Error { repr: Repr::message(message) } }
+    pub(crate) fn nul_path() -> Error {
+        Error::message(&Message { kind: ErrorKind::InvalidInput, text: "file name contained an unexpected NUL byte" })
+    }
+    pub(crate) fn invalid_utf8() -> Error {
+        Error::message(&Message { kind: ErrorKind::InvalidData, text: "stream did not contain valid UTF-8" })
+    }
+    pub(crate) fn unfilled() -> Error {
+        Error::message(&Message { kind: ErrorKind::UnexpectedEof, text: "failed to fill whole buffer" })
+    }
+    pub(crate) fn unwritten() -> Error {
+        Error::message(&Message { kind: ErrorKind::WriteZero, text: "failed to write whole buffer" })
+    }
+    pub fn kind(&self) -> ErrorKind {
+        match self.repr.data() {
+            Data::Os(code) => error_kind(code),
+            Data::Simple(kind) => kind,
+            Data::Message(message) => message.kind,
+            Data::Custom(custom) => custom.kind,
+        }
+    }
+    fn description(code: i32) -> String {
         let mut buffer = [0u8; 1024];
         // SAFETY: libc writes at most this local buffer's supplied capacity.
         // Reentrant strerror_r avoids shared buffers during parallel errors.
-        unsafe { strerror_r(self.code, buffer.as_mut_ptr() as *mut core::ffi::c_char, buffer.len()); }
+        unsafe { strerror_r(code, buffer.as_mut_ptr() as *mut core::ffi::c_char, buffer.len()); }
         let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
         String::from_utf8_lossy(&buffer[..end]).into_owned()
     }
 }
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if let Some(error) = &self.custom_error { return core::fmt::Display::fmt(error, f); }
-        match self.message {
-            Some(message) => f.write_str(message),
-            None => match self.custom_kind {
-                Some(kind) => f.write_str(kind.description()),
-                None => core::write!(f, "{} (os error {})", self.description(), self.code),
-            },
+        match self.repr.data() {
+            Data::Os(code) => core::write!(f, "{} (os error {})", Self::description(code), code),
+            Data::Simple(kind) => f.write_str(kind.description()),
+            Data::Message(message) => f.write_str(message.text),
+            Data::Custom(custom) => core::fmt::Display::fmt(&custom.error, f),
         }
     }
 }
 impl core::fmt::Debug for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if let Some(error) = &self.custom_error {
-            return f.debug_struct("Custom").field("kind", &self.kind()).field("error", error).finish();
-        }
-        if let Some(message) = self.message {
-            core::write!(f, "Error {{ kind: {:?}, message: {:?} }}", self.kind(), message)
-        } else if let Some(kind) = self.custom_kind {
-            core::write!(f, "Kind({:?})", kind)
-        } else {
-            let kind = self.kind();
-            core::write!(f, "Os {{ code: {}, kind: {:?}, message: {:?} }}", self.code, kind, self.description())
+        match self.repr.data() {
+            Data::Os(code) => {
+                let message = Self::description(code);
+                core::write!(f, "Os {{ code: {}, kind: {:?}, message: {:?} }}", code, error_kind(code), message)
+            }
+            Data::Simple(kind) => core::write!(f, "Kind({:?})", kind),
+            Data::Message(message) => {
+                core::write!(f, "Error {{ kind: {:?}, message: {:?} }}", message.kind, message.text)
+            }
+            Data::Custom(custom) => {
+                f.debug_struct("Custom").field("kind", &custom.kind).field("error", &custom.error).finish()
+            }
         }
     }
 }
 impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        self.custom_error.as_ref().and_then(|error| error.source())
+        match self.repr.data() {
+            Data::Custom(custom) => custom.error.source(),
+            _ => None,
+        }
     }
 }
 
@@ -322,18 +354,13 @@ impl core::fmt::Display for ErrorKind {
 
 impl From<ErrorKind> for Error {
     fn from(kind: ErrorKind) -> Error {
-        Error { custom_error: None, code: 0, message: None, custom_kind: Some(kind) }
+        Error { repr: Repr::simple(kind) }
     }
 }
 
 impl From<crate::ffi::NulError> for Error {
     fn from(_: crate::ffi::NulError) -> Error {
-        Error {
-            code: 0,
-            message: Some("data provided contains a nul byte"),
-            custom_kind: Some(ErrorKind::InvalidInput),
-            custom_error: None,
-        }
+        Error::message(&Message { kind: ErrorKind::InvalidInput, text: "data provided contains a nul byte" })
     }
 }
 
@@ -449,7 +476,7 @@ pub trait Read {
     fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<()> {
         while !buf.is_empty() {
             match self.read(buf) {
-                Ok(0) => return Err(Error { custom_error: None, code: 0, message: Some("failed to fill whole buffer"), custom_kind: Some(ErrorKind::UnexpectedEof) }),
+                Ok(0) => return Err(Error::unfilled()),
                 Ok(count) => { buf = &mut buf[count..]; }
                 Err(error) => {
                     if error.kind() != ErrorKind::Interrupted { return Err(error); }
@@ -523,12 +550,7 @@ impl Read for VecDeque<u8> {
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
         if buf.len() > self.len() {
             self.clear();
-            return Err(Error {
-                custom_error: None,
-                code: 0,
-                message: Some("failed to fill whole buffer"),
-                custom_kind: Some(ErrorKind::UnexpectedEof),
-            });
+            return Err(Error::unfilled());
         }
         let (front, back) = self.as_slices();
         let first = core::cmp::min(front.len(), buf.len());
@@ -618,7 +640,7 @@ pub trait Write {
     fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
         while !buf.is_empty() {
             match self.write(buf) {
-                Ok(0) => return Err(Error { custom_error: None, code: 0, message: Some("failed to write whole buffer"), custom_kind: Some(ErrorKind::WriteZero) }),
+                Ok(0) => return Err(Error::unwritten()),
                 Ok(count) => { buf = &buf[count..]; }
                 Err(error) => {
                     if error.kind() != ErrorKind::Interrupted { return Err(error); }
@@ -754,19 +776,25 @@ impl<T: AsRef<[u8]>> Seek for Cursor<T> {
         };
         match next {
             Some(pos) => { self.pos = pos; Ok(pos) }
-            None => Err(cursor_invalid("invalid seek to a negative or overflowing position")),
+            None => Err(Error::message(&Message {
+                kind: ErrorKind::InvalidInput,
+                text: "invalid seek to a negative or overflowing position",
+            })),
         }
     }
     fn stream_position(&mut self) -> Result<u64> { Ok(self.pos) }
 }
 
-fn cursor_invalid(message: &'static str) -> Error {
-    Error { custom_error: None, code: 0, message: Some(message), custom_kind: Some(ErrorKind::InvalidInput) }
+fn past_vector() -> Error {
+    Error::message(&Message {
+        kind: ErrorKind::InvalidInput,
+        text: "cursor position exceeds maximum possible vector length",
+    })
 }
 
 fn cursor_write_vec(pos: &mut u64, bytes: &mut Vec<u8>, buf: &[u8]) -> Result<usize> {
-    let start = usize::try_from(*pos).map_err(|_| cursor_invalid("cursor position exceeds maximum possible vector length"))?;
-    let end = start.checked_add(buf.len()).ok_or_else(|| cursor_invalid("cursor position exceeds maximum possible vector length"))?;
+    let start = usize::try_from(*pos).map_err(|_| past_vector())?;
+    let end = start.checked_add(buf.len()).ok_or_else(past_vector)?;
     if end > bytes.len() { bytes.resize(end, 0); }
     bytes[start..end].copy_from_slice(buf);
     *pos += buf.len() as u64;
