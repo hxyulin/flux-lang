@@ -611,6 +611,12 @@ they run side by side; `-j 1` keeps them on one thread.
 - The macOS SDK and the native libraries of a link are resolved once for each
   request. Code that can change them, such as a build script, ends that
   observation. A link reads the files again before its executable is recorded.
+- A request notes which hosts, libraries and executables it compared with
+  their records, in a list beside the plan record for each profile. The next
+  request reads those records and hashes the files that they name on up to six
+  threads while it plans. This decides nothing. Each check still looks at its
+  files, and takes a hash only for a file with the size, times and inode
+  under which it was read, if the file had not changed for two seconds.
 - Flux asks `xcrun` for the SDK of the selected Command Line Tools once and
   keeps a hash in `target/flux/sdk`. The hash covers what `xcrun` derives its
   answer from: the selection links, the `xcrun` and `xcode-select` programs,

@@ -3566,6 +3566,23 @@ fn remember_freshness(
         );
 }
 
+/// Loads the freshness record of a settled library for [`FreshArtifacts`].
+pub(crate) fn read_ahead(path: &std::path::Path) -> Option<Snapshot> {
+    let stamp = Stamp::of(&std::fs::metadata(path).ok()?);
+    if !stamp.settled() {
+        return None;
+    }
+    if let Some(artifact) = cached_freshness(path, stamp) {
+        return artifact.snapshot.clone();
+    }
+    let artifact = std::sync::Arc::new(fresh_record::read(&fresh_record::path(path), stamp)?);
+    // Archives with native objects are verified when a check reads them.
+    if !artifact.manifest.linkable {
+        remember_freshness(path, stamp, &artifact);
+    }
+    artifact.snapshot.clone()
+}
+
 pub(crate) struct ReboundArchive {
     bytes: Vec<u8>,
     artifact: std::sync::Arc<FreshArtifact>,

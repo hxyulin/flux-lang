@@ -19,8 +19,9 @@ type Digest = [u8; 32];
 
 /// Changes whenever the layout of a record does.
 const VERSION: &[u8] = b"flux package plan 1";
-/// A directory with more records than this is emptied before the next one.
-const MAX_RECORDS: usize = 64;
+/// A directory with more files than this is emptied before the next record.
+/// Each record can have a list of files to read ahead beside it.
+const MAX_FILES: usize = 128;
 
 #[derive(Deserialize, Serialize)]
 struct Record {
@@ -320,7 +321,7 @@ fn write(plan: &Plan, inputs: &Inputs, name: &str) -> Option<()> {
     let digest: Digest = blake3::hash(&body).into();
     let directory = directory(&plan.workspace_root);
     std::fs::create_dir_all(&directory).ok()?;
-    if std::fs::read_dir(&directory).ok()?.count() > MAX_RECORDS {
+    if std::fs::read_dir(&directory).ok()?.count() > MAX_FILES {
         for entry in std::fs::read_dir(&directory).ok()?.flatten() {
             let _ = std::fs::remove_file(entry.path());
         }

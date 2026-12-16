@@ -4552,6 +4552,7 @@ pub fn is_fresh_with_capability(
     metadata_only: bool,
     artifacts: &crate::flib::semantic::FreshArtifacts,
 ) -> Result<bool, String> {
+    crate::read_ahead::note(crate::read_ahead::Artifact::Library, output);
     let Ok(artifact) = artifacts.read(output) else {
         return Ok(false);
     };

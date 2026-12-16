@@ -592,6 +592,11 @@ pub fn compiler_identity() -> Result<[u8; 32], String> {
     Ok(*COMPILER_ID.get_or_init(|| id))
 }
 
+/// Whether [`compiler_identity`] answers without reading the executable.
+pub fn compiler_is_identified() -> bool {
+    COMPILER_ID.get().is_some()
+}
+
 pub fn checked_compiler_identity(hash: [u8; 32]) -> Result<(), String> {
     if *COMPILER_ID.get_or_init(|| hash) != hash {
         return Err("compiler identity changed within one process".into());

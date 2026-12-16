@@ -64,6 +64,11 @@ fn file_digest(path: &Path) -> Option<[u8; 32]> {
     Some(hash)
 }
 
+/// Reads a file now so that a check of this process finds its digest.
+pub fn read_ahead(path: &Path) {
+    let _ = file_digest(path);
+}
+
 /// Threads that check the files of one snapshot.
 static WORKERS: AtomicUsize = AtomicUsize::new(1);
 /// Reading many files at once stops scaling after a few threads.
@@ -763,6 +768,14 @@ impl Snapshot {
             .as_mut()?;
         *prior_digest = digest;
         Some(self)
+    }
+
+    /// The files that a check of this snapshot reads.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.inputs
+            .iter()
+            .filter(|input| input.state.is_some())
+            .map(|input| input.path.as_path())
     }
 
     /// Every recorded file still resolves to the same path and content, and

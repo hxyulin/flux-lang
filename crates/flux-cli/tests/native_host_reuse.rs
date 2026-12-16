@@ -410,6 +410,92 @@ fn hosts_checked_together_rebuild_only_the_stale_one() {
     }
 }
 
+/// The files of the last request are read before they are asked for. An edit
+/// that keeps the size and the modification time still has to be seen, and a
+/// damaged list must not matter.
+#[test]
+fn files_read_ahead_never_hide_an_edit() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['app','macros','helper']\ndefault-members=['app']\nresolver='3'\n",
+    );
+    f.write(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmacros={path='../macros'}\nhelper={path='../helper'}\n",
+    );
+    f.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{} {}\", macros::value!(), helper::value()); }\n",
+    );
+    f.write(
+        "macros/Cargo.toml",
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n",
+    );
+    f.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper','macros']\n[[package]]\nname='helper'\nversion='0.1.0'\n[[package]]\nname='macros'\nversion='0.1.0'\n");
+    let time = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let write = |path: &str, content: &str| {
+        f.write(path, content);
+        let path = f.path().join(path);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    let host = |value: u32| {
+        let body = format!(
+            "extern crate proc_macro;\n#[proc_macro]\npub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{\n    \"{value}u32\".parse().unwrap()\n}}\n"
+        );
+        write("macros/src/lib.rs", &body);
+    };
+    let helper = |value: u32| {
+        let body = format!("pub fn value() -> u32 {{ {value} }}\n");
+        write("helper/src/lib.rs", &body);
+    };
+    let build = |expected: &str| {
+        let output = f.invoke("build", "", &["-j4"]);
+        support::oracle::success(&output, expected);
+        let output = Command::new(f.path().join("target/flux/debug/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, expected);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    };
+    let lists = || -> Vec<_> {
+        std::fs::read_dir(f.path().join("target/flux/plans"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|name| name == "dev"))
+            .collect()
+    };
+    host(1);
+    helper(5);
+    build("1 5\n");
+    // Only settled files can be read ahead.
+    std::thread::sleep(Duration::from_millis(2100));
+    build("1 5\n");
+    let lists = lists();
+    let [list] = &lists[..] else {
+        panic!("one list of files for one command");
+    };
+    let recorded = std::fs::read_to_string(list).unwrap();
+    for kind in ["Host", "Library", "Executable"] {
+        assert!(recorded.contains(kind), "{recorded}");
+    }
+    helper(6);
+    build("1 6\n");
+    host(2);
+    build("2 6\n");
+    for damaged in ["", "[[\"Library\"", "[[\"Library\",\"/missing.flib\"]]"] {
+        std::fs::write(list, damaged).unwrap();
+        build("2 6\n");
+    }
+    helper(7);
+    build("2 7\n");
+}
+
 /// A workspace whose binary uses a library and a procedural macro whose crate
 /// has a build script. Without `plain_script` that is the only build script,
 /// so its macro host is the last host job and always overlaps the target graph.

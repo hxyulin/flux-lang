@@ -194,6 +194,11 @@ pub(crate) fn invalidate(output: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `output` is a macro host with a recorded export list.
+pub(crate) fn is_macro_host(output: &Path) -> bool {
+    exports_path(output).is_file()
+}
+
 /// The macros that the host at `output` exports, if a build recorded them.
 /// They only describe the current sources while [`HostCache::is_fresh`] holds.
 pub(crate) fn exports(output: &Path) -> Option<Vec<Export>> {
@@ -208,6 +213,17 @@ pub(crate) fn record_exports(output: &Path, exports: &[Export]) -> Result<(), St
     let bytes = serde_json::to_vec(exports).map_err(|error| error.to_string())?;
     flux_metadata::flib::write_atomic(&exports_path(output), &bytes)
         .map_err(|error| error.to_string())
+}
+
+/// The sources that the record of a host names, one snapshot for each crate.
+pub(crate) fn recorded_snapshots(output: &Path) -> Vec<Snapshot> {
+    std::fs::read(path(output))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+        .into_iter()
+        .flat_map(|record| record.snapshots)
+        .filter_map(|bytes| Snapshot::from_bytes(&bytes.0).ok())
+        .collect()
 }
 
 impl HostCache {
@@ -315,6 +331,7 @@ impl HostCache {
     }
 
     pub(crate) fn is_fresh(&self, request: &CompileRequest<'_>) -> Result<bool, String> {
+        crate::read_ahead::note(crate::read_ahead::Artifact::Host, request.output);
         let record_path = path(request.output);
         let stamps = crate::session::daemon_serving()
             .then(|| {

@@ -411,6 +411,17 @@ pub fn refresh_checked_addition(
     Ok(true)
 }
 
+/// The sources and the link that the record of an executable names.
+pub(crate) fn recorded(output: &Path) -> Option<(Snapshot, Option<flux_codegen::NativeLink>)> {
+    let record = read(output)?;
+    let snapshot = Snapshot::from_bytes(&record.snapshot?.0).ok()?;
+    let link = match &record.native {
+        NativeInputs::Linked(native) => Some(native.link()),
+        _ => None,
+    };
+    Some((snapshot, link))
+}
+
 /// Checks the snapshot and makes its verified executable available at `output`.
 pub fn ensure_fresh(
     output: &Path,
@@ -428,6 +439,7 @@ pub fn ensure_fresh_revision(
     environment: Option<&BTreeMap<String, String>>,
     expected: Option<[u8; 32]>,
 ) -> Result<bool, String> {
+    crate::read_ahead::note(crate::read_ahead::Artifact::Executable, output);
     let Some(record) = flib::time("executable freshness record read", || read(output)) else {
         return Ok(false);
     };
@@ -525,6 +537,11 @@ pub fn hash_file(path: &Path) -> Result<[u8; 32], String> {
     hash_file_with_workers(path, artifact_workers())
 }
 
+/// Hashes a settled file now so that a check of this process finds its digest.
+pub(crate) fn read_ahead(path: &Path, workers: usize) {
+    let _ = hash_file_with_workers(path, workers.clamp(1, 8));
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn hash_split_library(path: &Path) -> Result<[u8; 32], String> {
     hash_file_with_workers(path, flux_codegen::workers::limit().get().min(8))
@@ -534,9 +551,7 @@ fn hash_file_with_workers(path: &Path, _workers: usize) -> Result<[u8; 32], Stri
     let mut input = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     // Host preparation verifies the same executable and native inputs on
     // each request. Reuse only a digest computed from the settled file.
-    let stamp = crate::session::daemon_serving()
-        .then(|| digest_stamp(&input))
-        .flatten();
+    let stamp = digest_stamp(&input);
     if let Some(digest) = stamp.and_then(cached_digest) {
         return Ok(digest);
     }

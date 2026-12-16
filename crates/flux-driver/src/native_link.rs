@@ -328,6 +328,10 @@ impl Snapshot {
         })
     }
 
+    pub(crate) fn link(&self) -> NativeLink {
+        self.request.link()
+    }
+
     pub(crate) fn matches_request(&self, link: &flux_codegen::NativeLink) -> bool {
         self.request == Request::from(link)
     }

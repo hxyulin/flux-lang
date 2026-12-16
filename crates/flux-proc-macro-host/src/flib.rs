@@ -142,6 +142,13 @@ fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
     Ok(hash)
 }
 
+/// Hashes a host now so that this process finds its identity later.
+pub fn read_ahead(path: &Path) {
+    if let Ok(path) = path.canonicalize() {
+        let _ = hash_file(&path);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum HostIdentity {
     Local {

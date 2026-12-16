@@ -12,6 +12,7 @@ pub mod native_link;
 pub mod options;
 pub mod probe;
 pub mod proc_macro_native;
+pub mod read_ahead;
 pub mod semantic;
 pub mod session;
 

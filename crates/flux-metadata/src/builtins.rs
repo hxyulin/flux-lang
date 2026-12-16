@@ -246,6 +246,27 @@ pub fn select_for_strategy(strategy: PanicStrategy) -> Result<(), String> {
         .map_err(|_| "built-in mode was selected twice".to_owned())
 }
 
+/// Takes this process's compiler identity from the stamp of a staged suite,
+/// without selecting the suite. Returns whether the identity is known, so
+/// that a caller can leave out work for which Flux would hash the compiler.
+pub fn identify_compiler() -> bool {
+    if crate::flib::compiler_is_identified() {
+        return true;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(metadata) = std::fs::metadata(&executable) else {
+        return false;
+    };
+    [PanicStrategy::Unwind, PanicStrategy::Abort]
+        .iter()
+        .filter_map(|&strategy| read_stamp(&executable.with_file_name(suite_name(strategy))))
+        .filter_map(|stamp| stamp.executable)
+        .find(|seen| seen.matches_metadata(&metadata))
+        .is_some_and(|seen| crate::flib::checked_compiler_identity(seen.hash()).is_ok())
+}
+
 fn invalid(path: &Path, message: impl std::fmt::Display) -> String {
     format!(
         "{}: {message}; run `flux build-builtins` again",

@@ -20,7 +20,7 @@ pub use driver::{compiler_main, package_main};
 use flux_codegen::workers as backend_workers;
 use flux_driver::{
     BuildOptions, CrateType, artifact_cache, build, flib_build, host_cache, native_link, probe,
-    proc_macro_native,
+    proc_macro_native, read_ahead,
 };
 use flux_metadata::target;
 

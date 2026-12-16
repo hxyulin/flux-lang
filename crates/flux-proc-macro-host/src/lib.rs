@@ -1,7 +1,7 @@
 //! Toolchain-matched, out-of-process host execution. No dylib enters Flux.
 mod flib;
 pub mod local;
-pub use flib::{CacheStats, FlibHostResolver, cache_stats, clear_caches};
+pub use flib::{CacheStats, FlibHostResolver, cache_stats, clear_caches, read_ahead};
 mod protocol;
 mod tokens;
 use flux_hir::{ProcMacro, ProcMacroExpander, ProcMacroExpansion, ProcMacroInput, ProcMacroToken};
