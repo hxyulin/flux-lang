@@ -414,6 +414,7 @@ dependencies = [
 name = "flux-proc-macro-host"
 version = "0.1.0"
 dependencies = [
+ "flux-codegen",
  "flux-hir",
  "flux-intern",
  "flux-metadata",

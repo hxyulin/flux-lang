@@ -283,7 +283,7 @@ impl HostCache {
                 $value.encode(&mut e).map_err(|error| error.to_string())?
             };
         }
-        field!("FLUX-HOST-v2");
+        field!("FLUX-HOST-v3");
         field!(request.file.to_path_buf());
         field!(request.crate_name);
         field!(request.output.to_path_buf());
@@ -291,6 +291,13 @@ impl HostCache {
         field!(request.options.optimize);
         field!(request.options.fast_build);
         field!(request.options.optimize_build_script);
+        // A JIT image names the compiler that runs it.
+        field!(
+            (request.options.jit)
+                .then(std::env::current_exe)
+                .transpose()
+                .map_err(|error| error.to_string())?
+        );
         field!(matches!(
             request.object_options(generated.is_some()).optimization,
             flux_codegen::ObjectOptimization::CompactDebug
@@ -418,9 +425,12 @@ impl HostCache {
         request: &CompileRequest<'_>,
         items: &flux_hir::ItemTree,
         generated: Option<&str>,
-        consumed: &flux_codegen::NativeLinkInputs,
+        consumed: Option<&flux_codegen::NativeLinkInputs>,
     ) -> Result<(), String> {
-        if !self.native.is_fresh() || !self.native.matches_consumed(consumed) {
+        // A JIT image is not linked and consumes nothing.
+        if !self.native.is_fresh()
+            || consumed.is_some_and(|consumed| !self.native.matches_consumed(consumed))
+        {
             return Ok(());
         }
         // Source-level #[link] declarations also bypass the supported contract.

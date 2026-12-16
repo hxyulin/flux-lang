@@ -326,7 +326,7 @@ impl Session {
             SessionProtocol::Pipe => reply_pipe(&directory.0.join("ready"))
                 .map_err(|error| format!("cannot open procedural macro reply pipe: {error}"))?,
         };
-        let mut child = Command::new(executable)
+        let mut child = flux_codegen::jit::command(executable)
             .arg(&directory.0)
             .current_dir(current_dir)
             .envs(environment)

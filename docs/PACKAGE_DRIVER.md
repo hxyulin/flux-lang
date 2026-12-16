@@ -238,6 +238,13 @@ Package builds reuse an unchanged JIT image when its compiler, inputs, and
 interpreter path match. The image resolves its native library requests when
 it runs.
 
+Build scripts and the macro hosts that Flux compiles are JIT images too. Flux
+starts them as `fluxc __jit-exec <image>`. The kernel then executes only
+`fluxc`. macOS examines each new file that the kernel executes, also an image
+started through its `#!` line, and takes about 250 ms for it the first time.
+A script with native link inputs of its own, and every script on other
+platforms, is linked to an executable.
+
 `std::env::current_exe()` names the image, so a program can start itself
 again. `fluxc build --jit FILE` writes one file's image. `fluxc run --jit FILE`
 compiles one file and runs it in the compiler's process without writing an

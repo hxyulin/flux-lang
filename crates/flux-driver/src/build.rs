@@ -514,6 +514,7 @@ fn compile_lowered(
     let object_options = request.object_options(macro_source.is_some());
     let mut native = options.native_link(&request.native);
     let mut linked_inputs = None;
+    let mut written = false;
     let suite = flux_metadata::builtins::active();
     let providers = suite.map(|s| s.providers()).transpose()?;
     let roots = providers
@@ -714,12 +715,14 @@ fn compile_lowered(
                 timings.time("jit image", || {
                     flux_codegen::jit::write_image(&inputs, &native, &interpreter, output)
                 })?;
+                written = true;
             } else {
                 let (warnings, consumed) = timings.time("link", || {
                     flux_codegen::link_objects_with_inputs(&inputs, target, output, &native)
                         .map_err(|error| error.to_string())
                 })?;
                 linked_inputs = Some(consumed);
+                written = true;
                 for warning in warnings {
                     eprintln!("warning: {warning}");
                 }
@@ -727,14 +730,11 @@ fn compile_lowered(
         }
     }
     report_all(&db, &mut errors);
-    if errors.is_empty()
-        && let Some(cache) = cache
-        && let Some(consumed) = &linked_inputs
-    {
-        cache.record(request, &hir.items, macro_source, consumed)?;
+    if written && let Some(cache) = cache {
+        cache.record(request, &hir.items, macro_source, linked_inputs.as_ref())?;
     }
-    if errors.is_empty() && macro_host.is_some() && linked_inputs.is_some() {
-        // The record names the executable's content, so it follows the link.
+    if written && macro_host.is_some() {
+        // The record names the program's content, so it follows the link.
         match purity {
             Some(purity) => flux_proc_macro_host::local::record_purity(output, purity)?,
             None => flux_proc_macro_host::local::forget_purity(output),
@@ -771,9 +771,24 @@ pub fn with_compiler_output<T>(
 static PENDING_JIT: std::sync::Mutex<Option<(JitProgram, Vec<String>)>> =
     std::sync::Mutex::new(None);
 
+/// Whether this process is a fluxc, which [`jit_exec`] makes able to run
+/// images. The test harness of a crate that compiles programs is not.
+static RUNS_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether to write build scripts and macro hosts as JIT images. Only a build
+/// starts these programs, and it starts most of them once, so they gain most
+/// from [`flux_codegen::jit::command`]. They also need no link. A program
+/// with native link inputs of its own is linked.
+pub fn host_images(native: &flux_codegen::NativeLink) -> bool {
+    RUNS_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
+        && *native == flux_codegen::NativeLink::default()
+        && std::env::current_exe().is_ok_and(|path| flux_codegen::jit::supports(&path))
+}
+
 /// Runs the JIT image that fluxc was started with, when the kernel started
 /// it for an image's `#!` line: `fluxc __jit-exec IMAGE ARGS...`.
 pub fn jit_exec() -> Option<ExitCode> {
+    RUNS_IMAGES.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut args = std::env::args_os().skip(1);
     if args.next()? != flux_codegen::jit::EXEC_ARGUMENT {
         return None;

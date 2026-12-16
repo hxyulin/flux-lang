@@ -746,7 +746,7 @@ fn execute(
         .and_then(|()| std::fs::write(&source, input.to_wire()))
         .and_then(|()| std::fs::write(&snapshot, invocation.source.text()))
         .map_err(|e| format!("cannot write procedural macro request: {e}"))?;
-    let mut child = Command::new(executable)
+    let mut child = flux_codegen::jit::command(executable)
         .arg(name)
         .arg(&attr)
         .arg(&source)

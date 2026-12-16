@@ -51,6 +51,83 @@ impl Fixture {
     }
 }
 
+/// A script that runs as a JIT image sees what an executable would.
+#[test]
+fn build_scripts_see_their_own_process() {
+    let f = Fixture::new();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+    );
+    f.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", env!(\"CHILD\")); }\n",
+    );
+    f.write(
+        "build.rs",
+        r#"
+use std::process::{Command, exit};
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    let program = std::env::current_exe().unwrap();
+    if arguments.len() == 2 {
+        // Started again by the script itself.
+        print!("{}", arguments[1]);
+        exit(7);
+    }
+    assert_eq!(arguments.len(), 1);
+    assert!(arguments[0].ends_with("/build-script"), "{}", arguments[0]);
+    assert_eq!(program.file_name().unwrap(), "build-script");
+    assert_eq!(std::env::current_dir().unwrap().join("build.rs").exists(), true);
+    assert_eq!(std::env::var("CARGO_PKG_NAME").unwrap(), "app");
+    assert!(std::env::var("CARGO_BIN_NAME").is_err());
+    assert!(std::env::var("OUT_DIR").unwrap().ends_with("/out"));
+    let child = Command::new(program).arg("again").output().unwrap();
+    assert_eq!(child.status.code(), Some(7));
+    println!("cargo:rustc-env=CHILD={}", String::from_utf8(child.stdout).unwrap());
+    let value = std::env::var("HOST_RUNTIME_VALUE").unwrap();
+    println!("cargo:rerun-if-env-changed=HOST_RUNTIME_VALUE");
+    if value == "fail" {
+        eprintln!("the script failed");
+        exit(3);
+    }
+}
+"#,
+    );
+    let output = f.invoke("build", "1", &[]);
+    support::oracle::success(&output, "build");
+    let app = Command::new(f.path().join("target/flux/debug/app"))
+        .output()
+        .unwrap();
+    assert_eq!(app.stdout, b"again\n");
+    let mut scripts = Vec::new();
+    for entry in std::fs::read_dir(f.path().join("target/flux/native-host")).unwrap() {
+        let script = entry.unwrap().path().join("build-script");
+        scripts.extend(std::fs::read(script).ok());
+    }
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(
+        scripts[0].starts_with(b"#!"),
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    );
+    // A second build finds the program and its output current.
+    let again = f.invoke("build", "1", &[]);
+    support::oracle::success(&again, "build again");
+    let log = String::from_utf8_lossy(&again.stderr);
+    assert!(log.contains("fresh build script app"), "{log}");
+    let failed = f.invoke("build", "fail", &[]);
+    assert!(!failed.status.success());
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        log.contains("fresh flux host") && log.contains("the script failed"),
+        "{log}"
+    );
+}
+
 #[test]
 fn two_build_scripts_reuse_their_shared_library() {
     let fixture = Fixture::new();

@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+flux-codegen.workspace = true
 flux-hir.workspace = true
 flux-intern.workspace = true
 flux-metadata.workspace = true

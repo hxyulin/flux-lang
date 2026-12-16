@@ -4,10 +4,11 @@
 //! __jit-exec`, makes the kernel start fluxc with the image's path, and the
 //! rest holds the program's object files. fluxc then loads them with
 //! [`run_image`]. Test runners and other programs start an image as they
-//! would an executable.
+//! would an executable. Flux starts one with [`command`].
 
-use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use flux_hir::{NativeKind, NativeLibrary};
 
@@ -25,6 +26,54 @@ fn object_padding(length: usize) -> usize {
 
 /// The argument after fluxc's path in an image's `#!` line.
 pub const EXEC_ARGUMENT: &str = "__jit-exec";
+
+/// The longest `#!` line that the kernel reads.
+const MAX_LINE: usize = 512;
+
+/// How the `#!` line can name `interpreter`. `None` for a path that the line
+/// cannot hold.
+fn line_path(interpreter: &Path) -> Option<&str> {
+    interpreter
+        .to_str()
+        .filter(|path| !path.contains(char::is_whitespace) && path.len() < 400)
+}
+
+/// Whether [`write_image`] can write images that `interpreter` runs here.
+pub fn supports(interpreter: &Path) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64")) && line_path(interpreter).is_some()
+}
+
+/// A command that starts the program at `path`, an executable or an image.
+///
+/// macOS examines every new file that the kernel is asked to execute, and
+/// takes about 250 ms for that. This starts an image as the kernel does after
+/// it has read the first line, so the kernel executes fluxc and not the image.
+pub fn command(path: &Path) -> Command {
+    let Some(interpreter) = interpreter(path) else {
+        return Command::new(path);
+    };
+    let mut command = Command::new(interpreter);
+    // The command may get another working directory.
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    command.arg(EXEC_ARGUMENT).arg(path);
+    command
+}
+
+/// The fluxc executable that the image at `path` names.
+fn interpreter(path: &Path) -> Option<PathBuf> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = Vec::new();
+    BufReader::with_capacity(MAX_LINE, file.take(MAX_LINE as u64))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    let line = std::str::from_utf8(&line).ok()?;
+    let interpreter = line
+        .strip_prefix("#!")?
+        .strip_suffix('\n')?
+        .strip_suffix(EXEC_ARGUMENT)?
+        .strip_suffix(' ')?;
+    Some(PathBuf::from(interpreter))
+}
 
 /// Libraries every program has loaded already.
 fn system(library: &NativeLibrary) -> bool {
@@ -89,15 +138,12 @@ impl<'a> Image<'a> {
         interpreter: &Path,
         padded: bool,
     ) -> Result<Self, String> {
-        let interpreter = interpreter
-            .to_str()
-            .filter(|path| !path.contains(char::is_whitespace) && path.len() < 400)
-            .ok_or_else(|| {
-                format!(
-                    "--jit needs a fluxc path without spaces, not {}",
-                    interpreter.display()
-                )
-            })?;
+        let interpreter = line_path(interpreter).ok_or_else(|| {
+            format!(
+                "--jit needs a fluxc path without spaces, not {}",
+                interpreter.display()
+            )
+        })?;
         let mut header = format!("#!{interpreter} {EXEC_ARGUMENT}\n").into_bytes();
         header.extend_from_slice(if padded { PADDED_MAGIC } else { MAGIC });
         write_native(&mut header, native).expect("writing to a vector succeeds");
@@ -430,6 +476,37 @@ fn load_and_run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_images_start_through_their_interpreter() {
+        let directory =
+            std::env::temp_dir().join(format!("flux-jit-command-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let program = directory.join("program");
+        let fluxc = std::path::Path::new("/bin/fluxc");
+        super::write_image(&[], &Default::default(), fluxc, &program).unwrap();
+        let command = super::command(&program);
+        assert_eq!(command.get_program(), fluxc);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [super::EXEC_ARGUMENT.as_ref(), program.as_os_str()]
+        );
+        let long = format!("#!/{} {}\n", "x".repeat(600), super::EXEC_ARGUMENT);
+        for other in [
+            "",
+            "#!",
+            "#!/bin/sh\necho",
+            "#!/bin/fluxc __jit-exec",
+            &long,
+        ] {
+            std::fs::write(&program, other).unwrap();
+            let command = super::command(&program);
+            assert_eq!(command.get_program(), program.as_os_str());
+            assert_eq!(command.get_args().len(), 0);
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(super::command(&program).get_program(), program.as_os_str());
+    }
+
     #[test]
     fn images_keep_their_objects() {
         let directory = std::env::temp_dir().join(format!("flux-jit-image-{}", std::process::id()));

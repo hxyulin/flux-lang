@@ -146,7 +146,7 @@ impl MacroHost {
                     debug_assertions: None,
                     codegen_units: None,
                     strip: None,
-                    jit: false,
+                    jit: crate::build::host_images(&self.native),
                 },
                 sources: &self.sources,
                 native: self.native.clone(),

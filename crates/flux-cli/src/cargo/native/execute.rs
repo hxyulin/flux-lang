@@ -1486,7 +1486,7 @@ fn flux_unit(
         debug_assertions: Some(debug_assertions),
         codegen_units: None,
         strip: None,
-        jit: false,
+        jit: crate::build::host_images(&native),
     };
     let compiled = if shared_dependencies && native == flux_codegen::NativeLink::default() {
         if fresh_only {
@@ -1569,7 +1569,7 @@ fn flux_unit(
     let started = std::time::SystemTime::now();
     let run_started = timings.then(std::time::Instant::now);
     let command = command.as_mut().expect("only a build can run a script");
-    let result = command
+    let result = start_command(command)
         .output()
         .map_err(|e| format!("cannot run build script for {}: {e}", package.name))?;
     if let Some(started) = run_started {
@@ -1599,6 +1599,23 @@ fn flux_unit(
     output.script = Some(script);
     output.artifact = Some(artifact);
     Ok(Some(output))
+}
+
+/// Starts the program of `command`, which may be a JIT image. `command` itself
+/// keeps naming the program, whose contents a record of the run covers.
+fn start_command(command: &Command) -> Command {
+    let mut start = flux_codegen::jit::command(Path::new(command.get_program()));
+    start.args(command.get_args());
+    if let Some(directory) = command.get_current_dir() {
+        start.current_dir(directory);
+    }
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => start.env(name, value),
+            None => start.env_remove(name),
+        };
+    }
+    start
 }
 
 fn script_command(
