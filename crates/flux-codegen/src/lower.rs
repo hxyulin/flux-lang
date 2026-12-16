@@ -36,6 +36,7 @@ mod call;
 mod const_data;
 mod deferred_copy;
 mod entry;
+mod enum_leaves;
 mod instances;
 mod lazy;
 mod library_collection;
@@ -72,6 +73,7 @@ pub(crate) use unwind::PERSONALITY as UNWIND_PERSONALITY;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::rc::Rc;
 
 use flux_arena::{SliceId, SlicePool};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2202,11 +2204,7 @@ fn leaves_uncached(sigs: &Signatures, ty: Ty, out: &mut TypeLeaves) {
     if let Some(variants) = flux_solve::variants(sigs, ty) {
         if !variants.is_empty() {
             out.push(Ty::int(discriminant(sigs, ty)));
-        }
-        for fields in variants {
-            for &field in fields {
-                leaves(sigs, field, out);
-            }
+            out.extend(enum_leaves::share(sigs, &variants).1);
         }
         return;
     }
@@ -2238,13 +2236,8 @@ fn leaf_count_uncached(sigs: &Signatures, ty: Ty) -> usize {
     if is_fat(sigs, ty) {
         return 2;
     }
-    if let Some(variants) = flux_solve::variants(sigs, ty) {
-        return usize::from(!variants.is_empty())
-            + variants
-                .iter()
-                .flat_map(|fields| fields.iter())
-                .map(|&f| leaf_count(sigs, f))
-                .sum::<usize>();
+    if flux_solve::variants(sigs, ty).is_some() {
+        return leaves_of(sigs, ty).len();
     }
     match flux_solve::fields(sigs, ty) {
         Some(fields) => fields.iter().map(|&f| leaf_count(sigs, f)).sum(),
@@ -2253,6 +2246,15 @@ fn leaf_count_uncached(sigs: &Signatures, ty: Ty) -> usize {
 }
 
 /// A keel layout of `size` bytes aligned to `align`, for an `sret`
+/// The first leaf of variant `variant` among those of `ty`, an enum.
+fn variant_start(sigs: &Signatures, ty: Ty, variant: u32) -> usize {
+    let starts = |sigs: &Signatures, ty: Ty| {
+        let variants = flux_solve::variants(sigs, ty).expect("variants are of enums");
+        enum_leaves::share(sigs, &variants).0
+    };
+    1 + shapes::variant_start(sigs, ty, variant, starts)
+}
+
 /// pointer to a value of a memory type: keel needs only its bytes.
 fn bytes_layout(size: u64, align: u64) -> Layout {
     for scalar in [Type::I64, Type::I32, Type::I16] {
@@ -2360,6 +2362,8 @@ struct Ctx<'a> {
     /// Trait selection and argument normalization are fixed during lowering.
     resolved_instances: FxHashMap<Instance, Instance>,
     /// Normalization reads the fixed items and signatures of this lowering.
+    /// How the leaves of each enum lie in memory.
+    enum_plans: FxHashMap<Ty, Rc<enum_leaves::Plan>>,
     normalized_signatures: FxHashMap<Instance, FnSig>,
     symbols: &'a Symbols<'a>,
     /// The data object of each static.
@@ -2436,6 +2440,7 @@ impl<'a> Ctx<'a> {
             collected: inputs.collected,
             resolved_instances: FxHashMap::default(),
             normalized_signatures: FxHashMap::default(),
+            enum_plans: FxHashMap::default(),
             symbols,
             statics: inputs.statics,
             uses_abort: false,
@@ -3109,16 +3114,12 @@ impl Lower<'_, '_, '_> {
                     Location::Memory(address)
                 }
                 (ProjectionElem::Downcast(variant), Location::Vars { local, start, .. }) => {
-                    let variants =
-                        flux_solve::variants(sigs, ty.ty).expect("downcasts are of enums");
-                    let count = |fields: &[Ty]| -> usize {
-                        fields.iter().map(|&f| leaf_count(sigs, f)).sum()
-                    };
-                    let before: usize = variants[..variant as usize].iter().map(|f| count(f)).sum();
+                    let fields = flux_solve::variant_fields(sigs, ty.ty, variant)
+                        .expect("downcasts are of enums");
                     Location::Vars {
                         local,
-                        start: start + 1 + before,
-                        len: count(variants[variant as usize]),
+                        start: start + variant_start(sigs, ty.ty, variant),
+                        len: fields.iter().map(|&f| leaf_count(sigs, f)).sum(),
                     }
                 }
                 // A variant's fields' offsets are from the enum's start.
@@ -3517,8 +3518,8 @@ impl Lower<'_, '_, '_> {
 
     /// Stores an enum's leaves: the fields of the variant its
     /// discriminant says, and its tag. Variants share their bytes, so
-    /// only that variant's are stored: where several have fields, the
-    /// discriminant picks which code runs.
+    /// where their leaves differ there, the discriminant picks which
+    /// code runs.
     fn store_enum(&mut self, address: Value, ty: Ty, variants: &[&'static [Ty]], values: &[Value]) {
         let sigs = self.sigs;
         let layout = self.ctx.layouts.of(ty);
@@ -3526,16 +3527,9 @@ impl Lower<'_, '_, '_> {
             return;
         };
         let strukt = adt.strukt;
-        // Each variant's leaves, after the discriminant.
-        let mut ranges = Vec::new();
-        let mut at = 1;
-        for fields in variants {
-            let count: usize = fields.iter().map(|&f| leaf_count(sigs, f)).sum();
-            ranges.push(at..at + count);
-            at += count;
-        }
+        let count = |fields: &[Ty]| -> usize { fields.iter().map(|&f| leaf_count(sigs, f)).sum() };
         let store_variant = |this: &mut Self, v: usize| {
-            let mut leaf = ranges[v].start;
+            let mut leaf = variant_start(sigs, ty, v as u32);
             for (i, &field) in variants[v].iter().enumerate() {
                 let count = leaf_count(sigs, field);
                 let to = this.offset(address, layout.field_offset(v as u32, i as u32));
@@ -3544,7 +3538,7 @@ impl Lower<'_, '_, '_> {
             }
         };
         let with_data: Vec<usize> = (0..variants.len())
-            .filter(|&v| !ranges[v].is_empty())
+            .filter(|&v| count(variants[v]) != 0)
             .collect();
         let tag = match &layout.shape {
             Shape::Enum { tag, present, .. } => tag.map(|t| (t, *present)),
@@ -3567,6 +3561,9 @@ impl Lower<'_, '_, '_> {
             return;
         }
         let join = self.b.create_block();
+        if self.store_leaves(address, ty, variants, tag, values) {
+            return;
+        }
         let blocks: Vec<Block> = variants.iter().map(|_| self.b.create_block()).collect();
         let cases: Vec<(u128, Block)> = (0..variants.len())
             .map(|v| (self.ctx.discriminant(strukt, v as u32), blocks[v]))
@@ -3807,14 +3804,9 @@ impl Lower<'_, '_, '_> {
             if variants.is_empty() {
                 return;
             }
-            out.push(self.load_discriminant(address, ty));
-            let layout = self.ctx.layouts.of(ty);
-            for (v, fields) in variants.iter().enumerate() {
-                for (i, &field) in fields.iter().enumerate() {
-                    let at = self.offset(address, layout.field_offset(v as u32, i as u32));
-                    self.load_into(at, field, out);
-                }
-            }
+            let discriminant = self.load_discriminant(address, ty);
+            out.push(discriminant);
+            self.load_variants(address, ty, &variants, discriminant, out);
             return;
         }
         if let Some(fields) = flux_solve::fields(sigs, ty) {
@@ -4193,22 +4185,13 @@ impl Lower<'_, '_, '_> {
                 index,
                 fields,
             } => {
-                let bits = self.ctx.discriminant(*strukt, *index);
-                let int = flux_ty::discriminant_ty(&self.ctx.hir.items, *strukt);
-                out.push(self.int_const(bits, int));
-                let variants = flux_solve::variants(self.sigs, ty).unwrap_or_default();
-                for (v, types) in variants.into_iter().enumerate() {
-                    if v as u32 == *index {
-                        for (field, &field_ty) in fields.iter().zip(types) {
-                            self.value_leaves(field, field_ty, out);
-                        }
-                    } else {
-                        for &field_ty in types {
-                            out.extend(self.zeroes(field_ty));
-                        }
-                    }
+                let types = flux_solve::variant_fields(self.sigs, ty, *index).unwrap_or_default();
+                let mut payload = Values::new();
+                for (field, &field_ty) in fields.iter().zip(types) {
+                    self.value_leaves(field, field_ty, &mut payload);
                 }
             }
+                out.extend(self.variant_leaves(ty, *strukt, *index, payload));
         }
     }
 
@@ -4323,22 +4306,8 @@ impl Lower<'_, '_, '_> {
             } => self.inline_asm(template, registers, *options, inputs, ty),
             Rvalue::Use(operand) => self.operand(operand),
             Rvalue::Aggregate(AggregateKind::Variant(strukt, index), operands) => {
-                let bits = self.ctx.discriminant(*strukt, *index);
-                let int = flux_ty::discriminant_ty(&self.ctx.hir.items, *strukt);
-                let mut leaves = smallvec![self.int_const(bits, int)];
-                let variants = flux_solve::variants(self.sigs, ty).unwrap_or_default();
-                for (v, types) in variants.into_iter().enumerate() {
-                    if v as u32 == *index {
-                        for operand in operands {
-                            leaves.extend(self.operand(operand));
-                        }
-                    } else {
-                        for &field_ty in types {
-                            leaves.extend(self.zeroes(field_ty));
-                        }
-                    }
-                }
-                leaves
+                let payload = operands.iter().flat_map(|o| self.operand(o)).collect();
+                self.variant_leaves(ty, *strukt, *index, payload)
             }
             Rvalue::Aggregate(_, operands) => {
                 operands.iter().flat_map(|o| self.operand(o)).collect()

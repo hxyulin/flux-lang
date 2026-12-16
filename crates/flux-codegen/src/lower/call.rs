@@ -36,16 +36,11 @@ pub(super) fn split_vtable_receiver(sigs: &Signatures, ty: Ty) -> Option<(usize,
             *cursor += 1;
             return;
         }
-        if let Some(variants) = flux_solve::variants(sigs, ty) {
-            if !variants.is_empty() {
-                thin.push(Ty::int(discriminant(sigs, ty)));
-                *cursor += 1;
-            }
-            for fields in variants {
-                for &field in fields {
-                    visit(sigs, field, cursor, vtable_index, thin);
-                }
-            }
+        // A receiver's pointer is in no enum.
+        if flux_solve::variants(sigs, ty).is_some() {
+            let leaves = leaves_of(sigs, ty);
+            *cursor += leaves.len();
+            thin.extend(leaves);
             return;
         }
         match flux_solve::fields(sigs, ty) {

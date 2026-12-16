@@ -1180,19 +1180,25 @@ executable. No C compiler or system linker is involved.
   and stores up to 128 bytes, else `memmove`), it is passed to a
   function as that address (the callee copies it) and returned through
   `sret` memory laid out as the value is. So does an enum of several
-  variants with more than 48 leaves, and whatever contains one: as
-  leaves it would carry every variant's fields. A temporary of a memory
+  variants whose fields and discriminant are more than 12 leaves
+  together, and whatever contains one. A temporary of a memory
   type moved whole into an aggregate is stored in that aggregate's
   field, so it is built there. An element is at its index times its
   size. A reference to a
   slice is two leaves, the address of the first element and the
   length, which an unsizing coercion adds to a reference to an array
   and `len` and bounds checks read.
-- An enum's leaves are its discriminant, of its `repr` type, then
-  every variant's fields in turn; only the variant it holds has
-  meaningful leaves. In memory its variants share their bytes, so a
-  store stores the fields of the variant the discriminant says (through
-  a `switch` where several have fields), then its tag; a load decodes
+- An enum's leaves are its discriminant, of its `repr` type, then leaves
+  that its variants share. Only the variant it holds means anything, so
+  each variant's leaves, next to each other in field order, take the
+  place of another's where their types agree
+  ([`enum_leaves`](../crates/flux-codegen/src/lower/enum_leaves.rs)): a
+  `Result<(u64, u32), u32>` is its discriminant, a `u64` and a `u32`.
+  Where variants also share a leaf's offset in memory, a load reads it
+  once, and otherwise the discriminant selects one of two. A store writes
+  each leaf at its offset whatever the variant, if each has one and none
+  overlap, since what a variant does not use is padding to it. Otherwise
+  a `switch` picks the fields to store. The tag comes last. A load decodes
   the tag, extending a direct one, and comparing a niche with the values
   the other variants have in it. `size_of::<T>()` and `align_of::<T>()`
   (`core`'s intrinsics) are constants from the layout once `T` is

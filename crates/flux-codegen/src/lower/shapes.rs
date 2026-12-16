@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 
 use flux_ty::{Signatures, Ty};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use super::TypeLeaves;
 
@@ -20,6 +21,7 @@ struct Memo {
     memory: FxHashMap<Ty, bool>,
     leaf_counts: FxHashMap<Ty, u32>,
     leaves: FxHashMap<Ty, Box<[Ty]>>,
+    variant_starts: FxHashMap<Ty, SmallVec<[usize; 4]>>,
 }
 
 struct Active {
@@ -89,6 +91,22 @@ pub(super) fn leaf_count(
         m.leaf_counts
             .insert(ty, u32::try_from(found).expect("leaf counts fit 32 bits"))
     });
+    found
+}
+
+pub(super) fn variant_start(
+    sigs: &Signatures,
+    ty: Ty,
+    variant: u32,
+    compute: impl Fn(&Signatures, Ty) -> SmallVec<[usize; 4]>,
+) -> usize {
+    let variant = variant as usize;
+    if let Some(Some(found)) = with_memo(sigs, |m| m.variant_starts.get(&ty).map(|s| s[variant])) {
+        return found;
+    }
+    let starts = compute(sigs, ty);
+    let found = starts[variant];
+    with_memo(sigs, |m| m.variant_starts.insert(ty, starts));
     found
 }
 
