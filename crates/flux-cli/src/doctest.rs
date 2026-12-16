@@ -99,7 +99,11 @@ pub(crate) fn run(
     jobs: usize,
     native: &flux_codegen::NativeLink,
 ) -> Result<ExitCode, String> {
-    let mut db = flux_hir::SourceDb::new();
+    // A staged suite forbids the library sources in this process. The crates
+    // then go on top of the suite, as in a build.
+    crate::builtins::activate_selected()?;
+    let suite = crate::builtins::active();
+    let mut db = suite.map_or_else(flux_hir::SourceDb::new, |suite| suite.db.fork());
     db.set_panic_strategy(options.panic_strategy);
     db.set_debug_assertions(options.debug_assertions());
     let mut graph = Vec::new();
@@ -128,7 +132,10 @@ pub(crate) fn run(
                 .collect(),
         });
     }
-    let hir = flux_hir::lower_sources(&mut db, &graph);
+    let hir = match suite {
+        Some(suite) => flux_hir::lower_sources_on(&mut db, (*suite.items).clone(), &graph),
+        None => flux_hir::lower_sources(&mut db, &graph),
+    };
     let krate = hir
         .items
         .crates

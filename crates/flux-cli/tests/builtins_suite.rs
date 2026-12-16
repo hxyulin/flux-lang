@@ -714,6 +714,47 @@ fn fresh_package_build_leaves_the_suite_unread() {
     assert!(edited.contains("phase=deferred-read"), "{edited}");
 }
 
+/// Tests unwind, so a staged unwinding suite also serves the examples.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn documentation_tests_run_on_a_staged_unwind_suite() {
+    let staged = Staged::new(false);
+    let mut stage = staged.command();
+    stage.args(["build-builtins", "-C", "panic=unwind"]);
+    success(&flib_support::run(&mut stage, "stage-unwind-for-docs"));
+    let manifest = staged.write(
+        "Cargo.toml",
+        "[workspace]\n[package]\nname='documented'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+    );
+    staged.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='documented'\nversion='0.1.0'\n",
+    );
+    staged.write(
+        "lib.rs",
+        r#"/// ```
+/// assert_eq!(documented::twice(2), 4);
+/// ```
+/// ```should_panic
+/// assert_eq!(documented::twice(2), 5);
+/// ```
+pub fn twice(value: u32) -> u32 { value * 2 }
+"#,
+    );
+    let mut command = staged.command();
+    command
+        .args(["package-driver", "test", "--offline", "--manifest-path"])
+        .arg(&manifest);
+    let output = flib_support::run(&mut command, "documentation-on-suite");
+    success(&output);
+    trace(&output, "flux-builtins-unwind.flib");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("doctest result: 2 passed; 0 failed; 0 ignored"),
+        "{stdout}"
+    );
+}
+
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64", not(debug_assertions)))]
 fn managed_library_uses_shared_builtin_templates() {
