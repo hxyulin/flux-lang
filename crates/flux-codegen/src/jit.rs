@@ -456,7 +456,7 @@ mod tests {
                 library("CoreFoundation", flux_hir::NativeKind::Framework),
             ],
             search_paths: vec!["/opt/lib".into()],
-            framework_paths: Vec::new(),
+            ..Default::default()
         };
         let layout =
             super::Image::new(&inputs, &native, std::path::Path::new("/bin/fluxc")).unwrap();

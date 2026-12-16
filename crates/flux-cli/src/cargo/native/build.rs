@@ -120,6 +120,8 @@ struct Request {
     #[serde(default)]
     codegen_units: Option<std::num::NonZeroUsize>,
     #[serde(default)]
+    strip: Option<bool>,
+    #[serde(default)]
     jit: bool,
     native: crate::native_link::Request,
 }
@@ -224,6 +226,7 @@ impl Request {
             panic_strategy: options.panic_strategy.as_str().into(),
             timings: options.timings,
             codegen_units: options.codegen_units,
+            strip: options.strip,
             jit: options.jit,
             native: Default::default(),
         })
@@ -335,6 +338,7 @@ fn compile_request_pipelined(
         debug_assertions: Some(request.debug_assertions),
         timings: request.timings,
         codegen_units: request.codegen_units,
+        strip: request.strip,
         jit: request.jit,
     };
     options.validate()?;
@@ -1777,6 +1781,7 @@ mod tests {
             debug_assertions: Some(true),
             panic_strategy: flux_syntax::PanicStrategy::Abort,
             codegen_units: None,
+            strip: None,
             jit: false,
         };
         let base = Request::new(&base_source, base_opts)

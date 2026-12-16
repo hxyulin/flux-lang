@@ -19,6 +19,9 @@ pub struct BuildOptions {
     /// The profile's `codegen-units`, which bounds how many backend units a
     /// crate splits into. `None` keeps flux's default.
     pub codegen_units: Option<std::num::NonZeroUsize>,
+    /// Whether the profile's `strip` removes local symbols from executables.
+    /// `None` removes them from optimized ones.
+    pub strip: Option<bool>,
     /// Write executables as JIT images, which fluxc runs under keel's JIT,
     /// instead of linking them.
     pub jit: bool,
@@ -65,6 +68,8 @@ impl BuildOptions {
 
     pub fn native_link(&self, native: &flux_codegen::NativeLink) -> flux_codegen::NativeLink {
         let mut native = native.clone();
+        native.fold_identical = self.optimize;
+        native.strip_symbols = self.strip.unwrap_or(self.optimize);
         if self.panic_strategy == PanicStrategy::Unwind {
             native.add_library(flux_hir::NativeLibrary {
                 name: flux_intern::Symbol::intern("c++"),

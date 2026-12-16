@@ -18,6 +18,8 @@ pub struct Request {
     libraries: Vec<(String, Kind)>,
     search_paths: Vec<PathBuf>,
     framework_paths: Vec<PathBuf>,
+    fold_identical: bool,
+    strip_symbols: bool,
 }
 
 impl From<&flux_codegen::NativeLink> for Request {
@@ -39,6 +41,8 @@ impl From<&flux_codegen::NativeLink> for Request {
                 .collect(),
             search_paths: link.search_paths.clone(),
             framework_paths: link.framework_paths.clone(),
+            fold_identical: link.fold_identical,
+            strip_symbols: link.strip_symbols,
         }
     }
 }
@@ -60,6 +64,8 @@ impl Request {
                 .collect(),
             search_paths: self.search_paths.clone(),
             framework_paths: self.framework_paths.clone(),
+            fold_identical: self.fold_identical,
+            strip_symbols: self.strip_symbols,
         }
     }
 

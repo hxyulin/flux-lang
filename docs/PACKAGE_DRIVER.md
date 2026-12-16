@@ -201,8 +201,9 @@ Cargo profile: `[profile.release] debug-assertions` with `-O` and
 does. `flux build` reads the same setting from the workspace manifest and also
 applies it to build scripts and their `CARGO_CFG_DEBUG_ASSERTIONS`. The
 profile's `codegen-units` bounds how many backend units a crate splits into;
-`codegen-units = 1` compiles each crate as one module. Other profile settings
-are not applied.
+`codegen-units = 1` compiles each crate as one module. `strip` selects whether
+an arm64 macOS executable keeps its local symbols; release ones lose them by
+default. Other profile settings are not applied.
 
 `flux build` also reads `[env]` and `rustflags` from Cargo configuration, and
 `RUSTFLAGS`. It applies `--cfg` flags, ignores flags for lints, linking and

@@ -765,6 +765,9 @@ pub fn probe_specialization_imports(
     candidates: &std::collections::HashSet<String>,
 ) -> Result<Vec<u8>, Error> {
     let mut resolved = native::darwin(native)?;
+    // Only the image's imports matter, and neither step changes them.
+    resolved.fold_identical = false;
+    resolved.strip_symbols = false;
     let mut symbols = keel_link::SymbolSet::default();
     for name in candidates {
         symbols.insert(name);

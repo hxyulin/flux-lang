@@ -4189,7 +4189,11 @@ fn configuration(
     } else {
         native
     };
-    let effective_native = options.native_link(native);
+    let mut effective_native = options.native_link(native);
+    if kind == CrateType::Lib || capability == Capability::Metadata {
+        // `strip` acts on an executable's link, so it must not rebuild these.
+        effective_native.strip_symbols = false;
+    }
     let native = &effective_native;
     let mut e = Encoder::new();
     let encode = |result: Result<(), flux_hir::flib::Error>| result.map_err(|e| e.to_string());
@@ -4621,6 +4625,7 @@ mod tests {
             debug_assertions: None,
             panic_strategy: flux_syntax::PanicStrategy::Unwind,
             codegen_units: None,
+            strip: None,
             jit: false,
         };
         let native = flux_codegen::NativeLink::default();

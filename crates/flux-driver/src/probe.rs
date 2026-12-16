@@ -113,6 +113,7 @@ fn compile(probe: Probe) -> Result<(), String> {
         timings: false,
         debug_assertions: None,
         codegen_units: None,
+        strip: None,
         jit: false,
     };
     // Like rustc, `-` reads the crate from standard input.

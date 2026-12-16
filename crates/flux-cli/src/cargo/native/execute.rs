@@ -160,10 +160,12 @@ pub(super) fn run<'scope>(
     }
     let _strategy = crate::builtins::strategy_scope(panic_strategy)?;
     let codegen_units = profile.codegen_units()?;
+    let strip = profile.strip()?;
     let build = build.map(|b| crate::BuildOptions {
         panic_strategy,
         debug_assertions: Some(debug_assertions),
         codegen_units,
+        strip,
         ..b
     });
     let cfg = crate::target::cfg_with_panic(debug_assertions, panic_strategy)?
@@ -1383,6 +1385,7 @@ fn flux_unit(
         timings,
         debug_assertions: Some(debug_assertions),
         codegen_units: None,
+        strip: None,
         jit: false,
     };
     let compiled = if shared_dependencies && native == flux_codegen::NativeLink::default() {

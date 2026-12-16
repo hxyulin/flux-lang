@@ -145,6 +145,7 @@ impl MacroHost {
                     timings: false,
                     debug_assertions: None,
                     codegen_units: None,
+                    strip: None,
                     jit: false,
                 },
                 sources: &self.sources,

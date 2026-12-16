@@ -51,6 +51,12 @@ pub struct NativeLink {
     pub search_paths: Vec<PathBuf>,
     /// Directories searched for frameworks: `-L framework=`.
     pub framework_paths: Vec<PathBuf>,
+    /// Keep one copy of functions, and of unnamed constants, that differ only
+    /// by address. Only the macOS linker folds.
+    pub fold_identical: bool,
+    /// Leave symbols that the executable does not export out of its symbol
+    /// table. Only the macOS linker strips.
+    pub strip_symbols: bool,
 }
 
 /// Files and resolved platform semantics consumed by a native executable link.
@@ -148,6 +154,8 @@ pub(crate) struct DarwinLibraries {
     pub archives: Vec<(PathBuf, Vec<u8>)>,
     pub files: Vec<PathBuf>,
     pub missing_candidates: Vec<PathBuf>,
+    pub fold_identical: bool,
+    pub strip_symbols: bool,
 }
 
 impl DarwinLibraries {
@@ -218,6 +226,8 @@ impl DarwinLibraries {
                 dylibs: self.dylibs,
                 sdk_version: self.sdk_version,
                 dead_strip: true,
+                icf: self.fold_identical,
+                strip_local_symbols: self.strip_symbols,
                 ..keel_link::Options::default()
             },
         )
@@ -303,6 +313,8 @@ pub(crate) fn darwin_at(native: &NativeLink, sdk: PathBuf) -> Result<DarwinLibra
         archives,
         files,
         missing_candidates,
+        fold_identical: native.fold_identical,
+        strip_symbols: native.strip_symbols,
     })
 }
 

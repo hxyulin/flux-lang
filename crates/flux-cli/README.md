@@ -289,6 +289,17 @@ arm64 benchmark kernels, a clean release build took 3.3 s rather than 5.8 s and
 an edit rebuilt in 0.4 s rather than 0.8 s; the kernels ran 4% slower with 7%
 more code. `codegen-units` in the Cargo profile bounds the number of units, and
 `codegen-units = 1` compiles each crate as one module.
+
+On arm64 macOS, a release link keeps one copy of functions, and of unnamed
+constants, that differ only by address. Two such functions then compare equal
+as function pointers, which Rust permits; statics keep their own addresses.
+Debug and `--fast-build` links do not fold. `strip` in the Cargo profile selects
+whether the executable keeps its local symbols: `"symbols"` or `true` removes
+them, and `"none"`, `"debuginfo"` or `false` keeps them. Without the setting,
+release executables lose them, unlike Cargo's, and debug ones keep them. Set
+`strip = "none"`, or pass `-C strip=none` to `fluxc`, to profile a release build
+by function name.
+
 Executable freshness re-resolves native libraries and checks their contents,
 search precedence, symlink targets, platform runtime and dynamic interfaces.
 Records are accepted only when the linker consumed the tracked inputs. A

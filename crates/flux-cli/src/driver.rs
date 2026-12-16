@@ -127,7 +127,8 @@ enum PrintKind {
 
 #[derive(clap::Args, Clone)]
 struct CodegenArgs {
-    /// Codegen options: debug-assertions[=yes|no] and panic=abort|unwind.
+    /// Codegen options: debug-assertions[=yes|no], panic=abort|unwind and
+    /// strip=none|debuginfo|symbols.
     #[arg(short = 'C', value_name = "OPT[=VALUE]", value_parser = parse_codegen_option)]
     options: Vec<CodegenOption>,
 }
@@ -135,6 +136,7 @@ struct CodegenArgs {
 enum CodegenOption {
     DebugAssertions(bool),
     Panic(PanicStrategy),
+    Strip(bool),
 }
 impl CodegenArgs {
     fn apply(&self, options: &mut BuildOptions) {
@@ -142,6 +144,7 @@ impl CodegenArgs {
             match option {
                 CodegenOption::DebugAssertions(value) => options.debug_assertions = Some(value),
                 CodegenOption::Panic(strategy) => options.panic_strategy = strategy,
+                CodegenOption::Strip(symbols) => options.strip = Some(symbols),
             }
         }
     }
@@ -170,6 +173,7 @@ impl BuildArgs {
             debug_assertions: None,
             panic_strategy: PanicStrategy::Abort,
             codegen_units: None,
+            strip: None,
             jit: false,
         };
         self.codegen.apply(&mut options);
@@ -188,6 +192,13 @@ fn parse_codegen_option(text: &str) -> Result<CodegenOption, String> {
                 "expected `abort` or `unwind` for `panic`, found `{value}`"
             )),
         };
+    }
+    if name == "strip" {
+        return crate::cargo::strip_symbols(value)
+            .map(CodegenOption::Strip)
+            .ok_or_else(|| {
+                format!("expected `none`, `debuginfo` or `symbols` for `strip`, found `{value}`")
+            });
     }
     if name != "debug-assertions" {
         return Err(format!("unsupported codegen option `{name}`"));
@@ -216,6 +227,7 @@ pub fn compiler_main() -> ExitCode {
             debug_assertions: None,
             panic_strategy: PanicStrategy::Abort,
             codegen_units: None,
+            strip: None,
             jit: false,
         };
         codegen.apply(&mut options);
@@ -388,6 +400,7 @@ fn run(command: Command) -> Result<bool, String> {
                 debug_assertions: None,
                 panic_strategy: PanicStrategy::Abort,
                 codegen_units: None,
+                strip: None,
                 jit: false,
             };
             codegen.apply(&mut options);

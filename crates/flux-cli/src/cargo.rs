@@ -322,6 +322,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: false,
                 debug_assertions: None,
                 codegen_units: None,
+                strip: None,
                 jit: *jit,
             }),
         );
@@ -349,6 +350,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: false,
                 debug_assertions: None,
                 codegen_units: None,
+                strip: None,
                 jit: *jit,
             }),
         );
@@ -381,6 +383,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: *timings,
                 debug_assertions: None,
                 codegen_units: None,
+                strip: None,
                 jit: false,
             }),
         );
@@ -419,6 +422,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: *timings,
                 debug_assertions: None,
                 codegen_units: None,
+                strip: None,
                 jit: *jit,
             }),
             _ => None,
@@ -675,6 +679,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             timings: *timings,
             debug_assertions: Some(debug_assertions),
             codegen_units: profile.codegen_units()?,
+            strip: profile.strip()?,
             jit: false,
         },
         native,
@@ -1111,6 +1116,36 @@ impl Profile {
             })
             .transpose()
     }
+
+    /// Whether `strip` removes symbols. Flux writes no debug information, so
+    /// `debuginfo` removes nothing.
+    pub(crate) fn strip(&self) -> Result<Option<bool>, String> {
+        self.settings
+            .as_ref()
+            .and_then(|p| p.get("strip"))
+            .map(|value| parse_strip(self.name, value))
+            .transpose()
+    }
+}
+
+pub(crate) fn parse_strip(profile: &str, value: &toml::Value) -> Result<bool, String> {
+    match value {
+        toml::Value::Boolean(strip) => Some(*strip),
+        toml::Value::String(strip) => strip_symbols(strip),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        format!("profile.{profile}.strip must be `none`, `debuginfo`, `symbols` or a boolean")
+    })
+}
+
+/// Whether a `strip` setting removes symbols, or `None` for an unknown one.
+pub(crate) fn strip_symbols(value: &str) -> Option<bool> {
+    match value {
+        "symbols" => Some(true),
+        "debuginfo" | "none" => Some(false),
+        _ => None,
+    }
 }
 
 pub(crate) fn parse_panic_strategy(value: &str) -> Result<flux_syntax::PanicStrategy, String> {
@@ -1336,6 +1371,29 @@ mod tests {
         assert!(check("[profile.release]\ncodegen-units=0\n", true).is_err());
         assert!(check("[profile.release]\ncodegen-units='4'\n", true).is_err());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn profile_strip_takes_cargo_values() {
+        let strip = |value: &str| {
+            let table: toml::Table = format!("[profile.release]\nstrip = {value}\n")
+                .parse()
+                .unwrap();
+            super::Profile::select(table.get("profile"), true).strip()
+        };
+        assert_eq!(super::Profile::select(None, true).strip(), Ok(None));
+        for (value, symbols) in [
+            ("true", true),
+            ("'symbols'", true),
+            ("false", false),
+            ("'none'", false),
+            ("'debuginfo'", false),
+        ] {
+            assert_eq!(strip(value), Ok(Some(symbols)), "{value}");
+        }
+        for value in ["1", "'all'"] {
+            assert!(strip(value).is_err(), "{value}");
+        }
     }
 
     #[test]
