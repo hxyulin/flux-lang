@@ -129,10 +129,11 @@ pub fn link_object(optimized: bool) -> Option<std::borrow::Cow<'static, [u8]>> {
     }
     selected()?.object_hash(optimized)?;
     let suite = selected()?;
-    let archive = suite.archive.lock().unwrap_or_else(|e| e.into_inner());
-    let archive = archive.as_ref()?;
+    let mut archive = suite.archive.lock().unwrap_or_else(|e| e.into_inner());
+    let archive = archive.as_mut()?;
+    let bytes = archive.bytes().ok()?;
     Some(std::borrow::Cow::Owned(
-        archive.index.object(&archive.bytes)?.to_vec(),
+        archive.index.object(&bytes)?.to_vec(),
     ))
 }
 
@@ -278,9 +279,40 @@ struct PreparedSuite {
 }
 
 struct SuiteArchive {
-    bytes: Arc<Vec<u8>>,
+    contents: SuiteContents,
     index: ArchiveIndex,
     stamp: Option<SuiteStamp>,
+}
+
+enum SuiteContents {
+    Read(Arc<Vec<u8>>),
+    /// The suite matched its stamp, and nothing has needed its tables yet.
+    Unread {
+        file: std::fs::File,
+        identity: ExecutableIdentity,
+    },
+}
+
+impl SuiteArchive {
+    /// The archive's bytes. A deferred read must still see the stamped file.
+    fn bytes(&mut self) -> Result<Arc<Vec<u8>>, String> {
+        let bytes = match &mut self.contents {
+            SuiteContents::Read(bytes) => return Ok(Arc::clone(bytes)),
+            SuiteContents::Unread { file, identity } => {
+                let length = file.metadata().map_err(|e| e.to_string())?.len();
+                let length = usize::try_from(length).map_err(|e| e.to_string())?;
+                let bytes = ArchiveIndex::read_member(file, &(0..length))
+                    .map_err(|error| error.to_string())?;
+                let metadata = file.metadata().map_err(|e| e.to_string())?;
+                if !identity.matches_metadata(&metadata) {
+                    return Err("built-in suite changed while the compiler was running".into());
+                }
+                Arc::new(bytes)
+            }
+        };
+        self.contents = SuiteContents::Read(Arc::clone(&bytes));
+        Ok(bytes)
+    }
 }
 
 impl PreparedSuite {
@@ -296,20 +328,22 @@ impl PreparedSuite {
         checks: BodyChecks,
         work: Option<Overlap<'_>>,
     ) -> Result<BuiltinSuite, String> {
-        let archive = self
+        let mut archive = self
             .archive
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
             .ok_or("built-in archive was already consumed")?;
+        let bytes =
+            measured("deferred-read", || archive.bytes()).map_err(|e| invalid(&self.path, e))?;
         let (_, payload, _) =
-            envelope(archive.index.metadata(&archive.bytes)).map_err(|e| invalid(&self.path, e))?;
-        let object = archive.index.object(&archive.bytes).map(<[u8]>::to_vec);
+            envelope(archive.index.metadata(&bytes)).map_err(|e| invalid(&self.path, e))?;
+        let object = archive.index.object(&bytes).map(<[u8]>::to_vec);
         // A process that compiles once keeps the whole archive instead of
         // copying its MIR records. The daemon keeps only the records.
         let shared =
             (checks == BodyChecks::Staged && object.is_none() && !crate::env::daemon_serving())
-                .then_some(&archive.bytes);
+                .then_some(&bytes);
         let mut suite = decode_payload_with(payload, object, checks, work, shared)
             .map_err(|e| invalid(&self.path, e))?;
         suite.compiler = self.compiler.hash;
@@ -346,11 +380,26 @@ pub fn load(path: &Path, executable: &Path) -> Result<Option<(BuiltinSuite, Chec
 
 fn prepare(path: &Path, executable: &Path) -> Result<Option<PreparedSuite>, String> {
     let start = Instant::now();
-    let mut file = match std::fs::File::open(path) {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(invalid(path, e)),
     };
+    let metadata = file.metadata().map_err(|e| invalid(path, e))?;
+    let stamp = read_stamp(path);
+    if let Some(stamp) = &stamp
+        && stamp.suite.matches_metadata(&metadata)
+        && let Some(suite) = prepare_stamped(path, executable, file, stamp)?
+    {
+        if std::env::var_os("FLUX_BUILTINS_TRACE").is_some() {
+            eprintln!(
+                "flux builtins: phase=stamped-framing elapsed={:.3}ms checksum=Stat",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        return Ok(Some(suite));
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| invalid(path, e))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|e| invalid(path, e))?;
     let metadata = file.metadata().map_err(|e| invalid(path, e))?;
@@ -363,7 +412,6 @@ fn prepare(path: &Path, executable: &Path) -> Result<Option<PreparedSuite>, Stri
     }
     let (identity, payload, checksum) =
         envelope(index.metadata(&bytes)).map_err(|e| invalid(path, e))?;
-    let stamp = read_stamp(path);
     let (checked, current) = measured("identity", || {
         check_executable(&identity, stamp.as_ref(), executable)
     })
@@ -418,13 +466,91 @@ fn prepare(path: &Path, executable: &Path) -> Result<Option<PreparedSuite>, Stri
             .map_err(|_| invalid(path, "invalid suite checksum length"))?,
         cached,
         archive: Mutex::new(Some(SuiteArchive {
-            bytes: Arc::new(bytes),
+            contents: SuiteContents::Read(Arc::new(bytes)),
             index,
             stamp: pending_stamp,
         })),
         decoded: OnceLock::new(),
         ordinals: OnceLock::new(),
     }))
+}
+
+/// Selects a suite that matches its stamp from its header, options and
+/// checksum alone. `None` leaves the decision to the whole archive: a changed
+/// compiler, an unusual header, or an object, whose hash every load checks.
+fn prepare_stamped(
+    path: &Path,
+    executable: &Path,
+    mut file: std::fs::File,
+    stamp: &SuiteStamp,
+) -> Result<Option<PreparedSuite>, String> {
+    let length = file.metadata().map_err(|e| invalid(path, e))?.len();
+    let index = ArchiveIndex::read_file_framing(&mut file, length).map_err(|e| invalid(path, e))?;
+    if index.has_object() {
+        return Ok(None);
+    }
+    let Some(header) = read_header(&mut file, &index.metadata_range()) else {
+        return Ok(None);
+    };
+    let compiler = stat_executable(&header.identity, Some(stamp), executable)
+        .map_err(|e| invalid(path, e))?
+        .filter(|compiler| compiler.hash == header.identity.hash());
+    let Some(compiler) = compiler else {
+        return Ok(None);
+    };
+    let options = read_payload_options(&mut Decoder::new(&header.payload_start), None)
+        .map_err(|e| invalid(path, e))?;
+    Ok(Some(PreparedSuite {
+        path: path.to_owned(),
+        compiler,
+        options,
+        payload_checksum: header.checksum,
+        cached: true,
+        archive: Mutex::new(Some(SuiteArchive {
+            contents: SuiteContents::Unread {
+                file,
+                identity: stamp.suite.clone(),
+            },
+            index,
+            stamp: None,
+        })),
+        decoded: OnceLock::new(),
+        ordinals: OnceLock::new(),
+    }))
+}
+
+/// The parts of a suite's metadata that surround its tables.
+struct SuiteHeader {
+    identity: ExecutableIdentity,
+    /// The beginning of the payload, which holds the suite's options.
+    payload_start: Vec<u8>,
+    checksum: [u8; 32],
+}
+
+fn read_header(file: &mut std::fs::File, metadata: &std::ops::Range<usize>) -> Option<SuiteHeader> {
+    const PREFIX: usize = 4096;
+    let end = metadata.end.min(metadata.start.checked_add(PREFIX)?);
+    let prefix = ArchiveIndex::read_member(file, &(metadata.start..end)).ok()?;
+    let mut d = Decoder::new(&prefix);
+    if d.read(8).ok()? != MAGIC || u32::decode(&mut d).ok()? != VERSION {
+        return None;
+    }
+    let identity = ExecutableIdentity::decode(&mut d).ok()?;
+    let length = usize::try_from(u64::decode(&mut d).ok()?).ok()?;
+    let start = prefix.len() - d.remaining();
+    let tail = metadata.start.checked_add(start)?.checked_add(length)?;
+    if tail > metadata.end || metadata.end - tail > PREFIX {
+        return None;
+    }
+    let tail = ArchiveIndex::read_member(file, &(tail..metadata.end)).ok()?;
+    let mut d = Decoder::new(&tail);
+    let checksum = Vec::<u8>::decode(&mut d).ok()?.try_into().ok()?;
+    d.finish().ok()?;
+    Some(SuiteHeader {
+        identity,
+        payload_start: prefix[start..].to_vec(),
+        checksum,
+    })
 }
 
 /// The `.flib.stamp` record: the suite file's stat fields and hash, and the
@@ -470,16 +596,7 @@ fn check_executable(
     stamp: Option<&SuiteStamp>,
     executable: &Path,
 ) -> Result<(CheckedIdentity, Option<ExecutableIdentity>), String> {
-    let metadata = std::fs::metadata(executable)
-        .map_err(|e| format!("cannot stat {}: {e}", executable.display()))?;
-    let seen = stamp
-        .and_then(|stamp| stamp.executable.as_ref())
-        .filter(|seen| seen.matches_metadata(&metadata));
-    if identity.matches_metadata(&metadata) || seen.is_some() {
-        let checked = CheckedIdentity {
-            hash: seen.unwrap_or(identity).hash(),
-            method: CheckMethod::Stat,
-        };
+    if let Some(checked) = stat_executable(identity, stamp, executable)? {
         return Ok((checked, None));
     }
     let current = ExecutableIdentity::capture(executable)?;
@@ -488,6 +605,24 @@ fn check_executable(
         method: CheckMethod::Hash,
     };
     Ok((checked, Some(current)))
+}
+
+/// The executable's identity if its stat fields match the header or the stamp.
+fn stat_executable(
+    identity: &ExecutableIdentity,
+    stamp: Option<&SuiteStamp>,
+    executable: &Path,
+) -> Result<Option<CheckedIdentity>, String> {
+    let metadata = std::fs::metadata(executable)
+        .map_err(|e| format!("cannot stat {}: {e}", executable.display()))?;
+    let seen = stamp
+        .and_then(|stamp| stamp.executable.as_ref())
+        .filter(|seen| seen.matches_metadata(&metadata));
+    let known = seen.or(identity.matches_metadata(&metadata).then_some(identity));
+    Ok(known.map(|known| CheckedIdentity {
+        hash: known.hash(),
+        method: CheckMethod::Stat,
+    }))
 }
 
 fn envelope(
@@ -1011,5 +1146,41 @@ impl BuiltinSuite {
         self.object.is_some()
             && self.optimized == optimized
             && std::env::var_os("FLUX_BUILTINS_MIR_ONLY").is_none()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deferred_read_rejects_a_file_that_changed_after_its_stamp() {
+        let path = std::env::temp_dir().join(format!("flux-suite-read-{}", std::process::id()));
+        let archive = Archive {
+            metadata: b"suite".to_vec(),
+            object: None,
+        }
+        .encode()
+        .unwrap();
+        let open = || {
+            std::fs::write(&path, &archive).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let identity =
+                ExecutableIdentity::from_metadata(&file.metadata().unwrap(), digest(&archive));
+            SuiteArchive {
+                contents: SuiteContents::Unread { file, identity },
+                index: ArchiveIndex::decode(&archive).unwrap(),
+                stamp: None,
+            }
+        };
+        let mut unchanged = open();
+        assert_eq!(*unchanged.bytes().unwrap(), archive);
+        std::fs::write(&path, b"replaced").unwrap();
+        assert_eq!(*unchanged.bytes().unwrap(), archive, "read once");
+
+        let mut changed = open();
+        std::fs::write(&path, b"a longer replacement of the suite").unwrap();
+        assert!(changed.bytes().is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }

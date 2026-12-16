@@ -332,7 +332,8 @@ impl ArchiveIndex {
             .transpose()
     }
 
-    fn read_file_framing(file: &mut std::fs::File, length: u64) -> Result<Self, Error> {
+    /// Reads only archive framing from a file.
+    pub fn read_file_framing(file: &mut std::fs::File, length: u64) -> Result<Self, Error> {
         use std::io::{Read, Seek, SeekFrom};
         let length = usize::try_from(length).map_err(|_| Error("invalid archive size"))?;
         Self::read_framing(length, |offset, out| {

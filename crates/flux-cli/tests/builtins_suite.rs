@@ -595,6 +595,38 @@ fn fresh_package_build_defers_builtin_decoding() {
 }
 
 #[test]
+#[cfg(unix)]
+fn fresh_package_build_leaves_the_suite_unread() {
+    let staged = Staged::new(false);
+    let manifest = staged.write(
+        "Cargo.toml",
+        "[workspace]\n[package]\nname='unread'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+    );
+    staged.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='unread'\nversion='0.1.0'\n",
+    );
+    let build = |source: &str, label| {
+        staged.write("lib.rs", source);
+        let mut command = staged.command();
+        command
+            .args(["package-driver", "build", "--offline", "--manifest-path"])
+            .arg(&manifest);
+        let output = flib_support::run(&mut command, label);
+        success(&output);
+        trace(&output, "checksum=Stat");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let first = build("pub fn value() -> u32 { 1 }\n", "unread-suite-first");
+    assert!(first.contains("phase=deferred-read"), "{first}");
+    let fresh = build("pub fn value() -> u32 { 1 }\n", "unread-suite-fresh");
+    assert!(fresh.contains("Fresh unread"), "{fresh}");
+    assert!(!fresh.contains("phase=deferred-read"), "{fresh}");
+    let edited = build("pub fn value() -> u32 { 2 }\n", "unread-suite-edit");
+    assert!(edited.contains("phase=deferred-read"), "{edited}");
+}
+
+#[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64", not(debug_assertions)))]
 fn managed_library_uses_shared_builtin_templates() {
     let staged = Staged::new(true);
