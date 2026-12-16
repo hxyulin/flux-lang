@@ -1144,6 +1144,9 @@ another into one switch, and skips tests whose result is known.
 `drops::share_exits` joins the ends of a function's exits that drop the
 same locals.
 
+An index that is a literal below the length of an array has no bounds check,
+which rustc also leaves out of its debug builds.
+
 ## Code generation
 
 [`flux-codegen`](../crates/flux-codegen/src/lib.rs) does everything after

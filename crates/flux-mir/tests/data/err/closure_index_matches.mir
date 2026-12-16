@@ -5,29 +5,23 @@ fn wildcard_let() -> () {
     let _3: &[i32; 2];
     let _4: ();
     let _5: usize;
-    let _6: bool;
-    let _7: ();
-    let _8: &{closure};
-    let _9: ();
+    let _6: ();
+    let _7: &{closure};
+    let _8: ();
 
     bb0: {
         _1 = [const 1_i32, const 2_i32];
         _3 = &_1;
         _2 = {closure}(move _3);
         _5 = const 1_usize;
-        _6 = Lt(copy _5, const 2_usize);
-        assert(copy _6, "index out of bounds") -> bb1;
+        _1[_5] = const 5_i32;
+        _4 = const ();
+        _7 = &_2;
+        _8 = ();
+        _6 = call::<{closure}, ()>(copy _7, move _8) -> bb1;
     }
 
     bb1: {
-        _1[_5] = const 5_i32;
-        _4 = const ();
-        _8 = &_2;
-        _9 = ();
-        _7 = call::<{closure}, ()>(copy _8, move _9) -> bb2;
-    }
-
-    bb2: {
         _0 = const ();
         StorageDead(_2);
         StorageDead(_1);
@@ -38,15 +32,9 @@ fn wildcard_let() -> () {
 fn wildcard_let::{closure#7} as Fn(_1: &{closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: usize;
-    let _4: bool;
 
     bb0: {
         _3 = const 0_usize;
-        _4 = Lt(copy _3, const 2_usize);
-        assert(copy _4, "index out of bounds") -> bb1;
-    }
-
-    bb1: {
         PlaceMention((*(*_1).0)[_3]);
         _0 = const ();
         return;
@@ -122,29 +110,23 @@ fn wildcard_match() -> () {
 fn wildcard_match::{closure#13} as Fn(_1: &{closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: usize;
-    let _4: bool;
 
     bb0: {
         _3 = const 1_usize;
-        _4 = Lt(copy _3, const 2_usize);
-        assert(copy _4, "index out of bounds") -> bb1;
+        goto -> bb3;
     }
 
     bb1: {
-        goto -> bb4;
-    }
-
-    bb2: {
         return;
     }
 
-    bb3: {
+    bb2: {
         unreachable;
     }
 
-    bb4: {
+    bb3: {
         _0 = const ();
-        goto -> bb2;
+        goto -> bb1;
     }
 }
 
@@ -187,28 +169,22 @@ fn ref_mut_binding() -> () {
     let _3: &mut [i32; 2];
     let _4: i32; // v
     let _5: usize;
-    let _6: bool;
-    let _7: ();
-    let _8: &mut {closure};
-    let _9: ();
+    let _6: ();
+    let _7: &mut {closure};
+    let _8: ();
 
     bb0: {
         _1 = [const 1_i32, const 2_i32];
         _3 = &mut _1;
         _2 = {closure}(move _3);
         _5 = const 1_usize;
-        _6 = Lt(copy _5, const 2_usize);
-        assert(copy _6, "index out of bounds") -> bb1;
+        _4 = copy _1[_5];
+        _7 = &two_phase _2;
+        _8 = ();
+        _6 = call_mut::<{closure}, ()>(move _7, move _8) -> bb1;
     }
 
     bb1: {
-        _4 = copy _1[_5];
-        _8 = &two_phase _2;
-        _9 = ();
-        _7 = call_mut::<{closure}, ()>(move _8, move _9) -> bb2;
-    }
-
-    bb2: {
         PlaceMention(_4);
         _0 = const ();
         StorageDead(_4);
@@ -221,35 +197,29 @@ fn ref_mut_binding() -> () {
 fn ref_mut_binding::{closure#11} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: usize;
-    let _4: bool;
-    let _5: &mut i32; // x
-    let _6: i32;
+    let _4: &mut i32; // x
+    let _5: i32;
 
     bb0: {
         _3 = const 0_usize;
-        _4 = Lt(copy _3, const 2_usize);
-        assert(copy _4, "index out of bounds") -> bb1;
+        _4 = &mut (*(*_1).0)[_3];
+        goto -> bb3;
     }
 
     bb1: {
-        _5 = &mut (*(*_1).0)[_3];
-        goto -> bb4;
-    }
-
-    bb2: {
         return;
     }
 
-    bb3: {
+    bb2: {
         unreachable;
     }
 
-    bb4: {
-        _6 = copy (*_5);
-        (*_5) = Add(copy _6, const 1_i32);
+    bb3: {
+        _5 = copy (*_4);
+        (*_4) = Add(copy _5, const 1_i32);
         _0 = const ();
-        StorageDead(_5);
-        goto -> bb2;
+        StorageDead(_4);
+        goto -> bb1;
     }
 }
 
@@ -309,19 +279,13 @@ fn let_ref_mut::{closure#15} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut i32; // a
     let _4: usize;
-    let _5: bool;
-    let _6: ();
+    let _5: ();
 
     bb0: {
         _4 = const 1_usize;
-        _5 = Lt(copy _4, const 2_usize);
-        assert(copy _5, "index out of bounds") -> bb1;
-    }
-
-    bb1: {
         _3 = &mut (*(*_1).0)[_4].0;
         (*_3) = const 0_i32;
-        _6 = const ();
+        _5 = const ();
         _0 = const ();
         StorageDead(_3);
         return;

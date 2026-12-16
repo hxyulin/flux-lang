@@ -35,14 +35,13 @@ fn tuples(_1: &[i32; 3]) -> usize {
     let _14: usize;
     let _15: usize;
     let _16: usize;
-    let _17: bool;
-    let _18: &[i32];
-    let _19: usize;
-    let _20: &[i32];
-    let _21: usize;
-    let _22: (i32, &[i32]);
-    let _23: Option<(i32, &[i32])>;
-    let _24: &[i32];
+    let _17: &[i32];
+    let _18: usize;
+    let _19: &[i32];
+    let _20: usize;
+    let _21: (i32, &[i32]);
+    let _22: Option<(i32, &[i32])>;
+    let _23: &[i32];
 
     bb0: {
         _5 = copy _1;
@@ -58,34 +57,29 @@ fn tuples(_1: &[i32; 3]) -> usize {
         _11 = (const 1_i32, copy _12);
         _10 = (copy _11, const 2_i32);
         _16 = const 0_usize;
-        _17 = Lt(copy _16, const 1_usize);
-        assert(copy _17, "index out of bounds") -> bb1;
+        _17 = &(*_2[_16].1);
+        _15 = len::<i32>(copy _17) -> bb1;
     }
 
     bb1: {
-        _18 = &(*_2[_16].1);
-        _15 = len::<i32>(copy _18) -> bb2;
+        _19 = &(*_10.0.1);
+        _18 = len::<i32>(copy _19) -> bb2;
     }
 
     bb2: {
-        _20 = &(*_10.0.1);
-        _19 = len::<i32>(copy _20) -> bb3;
+        _14 = Add(copy _15, copy _18);
+        _22 = copy _6;
+        _21 = unwrap::<(i32, &[i32])>(copy _22) -> bb3;
     }
 
     bb3: {
-        _14 = Add(copy _15, copy _19);
-        _23 = copy _6;
-        _22 = unwrap::<(i32, &[i32])>(copy _23) -> bb4;
+        _23 = &(*_21.1);
+        _20 = len::<i32>(copy _23) -> bb4;
     }
 
     bb4: {
-        _24 = &(*_22.1);
-        _21 = len::<i32>(copy _24) -> bb5;
-    }
-
-    bb5: {
-        _0 = Add(copy _14, copy _21);
-        StorageDead(_22);
+        _0 = Add(copy _14, copy _20);
+        StorageDead(_21);
         StorageDead(_10);
         StorageDead(_6);
         StorageDead(_2);

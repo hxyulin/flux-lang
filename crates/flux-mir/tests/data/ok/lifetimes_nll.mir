@@ -108,97 +108,91 @@ fn Counter::max_ref(_1: &Counter) -> &i32 {
     let mut _0: &i32;
     let mut _2: &i32; // best
     let _3: usize;
-    let _4: bool;
-    let mut _5: usize; // i
+    let mut _4: usize; // i
+    let _5: ();
     let _6: ();
-    let _7: ();
-    let _8: bool;
-    let _9: usize;
-    let _10: ();
-    let _11: bool;
-    let _12: i32;
-    let _13: usize;
-    let _14: bool;
-    let _15: i32;
-    let _16: ();
-    let _17: &i32;
-    let _18: usize;
-    let _19: bool;
-    let _20: ();
-    let _21: usize;
+    let _7: bool;
+    let _8: usize;
+    let _9: ();
+    let _10: bool;
+    let _11: i32;
+    let _12: usize;
+    let _13: bool;
+    let _14: i32;
+    let _15: ();
+    let _16: &i32;
+    let _17: usize;
+    let _18: bool;
+    let _19: ();
+    let _20: usize;
 
     bb0: {
         _3 = const 0_usize;
-        _4 = Lt(copy _3, const 4_usize);
-        assert(copy _4, "index out of bounds") -> bb1;
+        _2 = &(*_1).0[_3];
+        _4 = const 1_usize;
+        goto -> bb1;
     }
 
     bb1: {
-        _2 = &(*_1).0[_3];
-        _5 = const 1_usize;
-        goto -> bb2;
+        _8 = copy _4;
+        _7 = Lt(copy _8, const 4_usize);
+        switchInt(copy _7) -> [0: bb4, otherwise: bb3];
     }
 
     bb2: {
-        _9 = copy _5;
-        _8 = Lt(copy _9, const 4_usize);
-        switchInt(copy _8) -> [0: bb5, otherwise: bb4];
-    }
-
-    bb3: {
         _0 = copy _2;
-        StorageDead(_5);
+        StorageDead(_4);
         StorageDead(_2);
         return;
     }
 
+    bb3: {
+        _12 = copy _4;
+        _13 = Lt(copy _12, const 4_usize);
+        assert(copy _13, "index out of bounds") -> bb6;
+    }
+
     bb4: {
-        _13 = copy _5;
-        _14 = Lt(copy _13, const 4_usize);
-        assert(copy _14, "index out of bounds") -> bb7;
-    }
-
-    bb5: {
-        _6 = const ();
-        goto -> bb3;
-    }
-
-    bb6: {
+        _5 = const ();
         goto -> bb2;
     }
 
+    bb5: {
+        goto -> bb1;
+    }
+
+    bb6: {
+        _11 = copy (*_1).0[_12];
+        _14 = copy (*_2);
+        _10 = Gt(copy _11, copy _14);
+        switchInt(copy _10) -> [0: bb8, otherwise: bb7];
+    }
+
     bb7: {
-        _12 = copy (*_1).0[_13];
-        _15 = copy (*_2);
-        _11 = Gt(copy _12, copy _15);
-        switchInt(copy _11) -> [0: bb9, otherwise: bb8];
+        _17 = copy _4;
+        _18 = Lt(copy _17, const 4_usize);
+        assert(copy _18, "index out of bounds") -> bb10;
     }
 
     bb8: {
-        _18 = copy _5;
-        _19 = Lt(copy _18, const 4_usize);
-        assert(copy _19, "index out of bounds") -> bb11;
+        _9 = const ();
+        goto -> bb9;
     }
 
     bb9: {
-        _10 = const ();
-        goto -> bb10;
+        _20 = copy _4;
+        _4 = Add(copy _20, const 1_usize);
+        _19 = const ();
+        _6 = const ();
+        goto -> bb5;
     }
 
     bb10: {
-        _21 = copy _5;
-        _5 = Add(copy _21, const 1_usize);
-        _20 = const ();
-        _7 = const ();
-        goto -> bb6;
-    }
-
-    bb11: {
-        _17 = &(*_1).0[_18];
-        _2 = copy _17;
-        _16 = const ();
-        _10 = const ();
-        goto -> bb10;
+        _16 = &(*_1).0[_17];
+        _2 = copy _16;
+        _15 = const ();
+        _9 = const ();
+        goto -> bb9;
     }
 }
 

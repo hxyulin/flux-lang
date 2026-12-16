@@ -1043,6 +1043,14 @@ impl Builder<'_> {
                 Operand::Copy(len.into())
             }
         };
+        if let Operand::Const(len) = &len
+            && let Some(len) = len.int_bits()
+            && self
+                .assigned_integer(local)
+                .is_some_and(|index| index < len)
+        {
+            return place.index(local);
+        }
         let within = self.temp(Ty::BOOL);
         let index = Operand::Copy(local.into());
         self.assign(
@@ -1053,6 +1061,20 @@ impl Builder<'_> {
         let msg = AssertMessage::BoundsCheck { len, index };
         self.assert(Operand::Copy(within.into()), true, msg, range);
         place.index(local)
+    }
+
+    /// The integer constant that the statement just built assigns to
+    /// `local`, if it does.
+    fn assigned_integer(&self, local: Local) -> Option<u128> {
+        let (statements, _) = &self.blocks[self.current?.index()];
+        match &statements.last()?.kind {
+            StatementKind::Assign(dest, Rvalue::Use(Operand::Const(constant)))
+                if *dest == Place::from(local) =>
+            {
+                constant.int_bits()
+            }
+            _ => None,
+        }
     }
 
     /// The place `expr` denotes, dereferenced `derefs` times, as an

@@ -18,35 +18,32 @@ fn main() -> () {
     let _16: isize;
     let _17: i32; // n
     let _18: usize;
-    let _19: bool;
-    let mut _20: [i32; 3]; // b
-    let _21: ();
-    let _22: IterMut<i32>;
-    let _23: &mut [i32; 3];
-    let mut _24: IterMut<i32>; // iter
+    let mut _19: [i32; 3]; // b
+    let _20: ();
+    let _21: IterMut<i32>;
+    let _22: &mut [i32; 3];
+    let mut _23: IterMut<i32>; // iter
+    let _24: ();
     let _25: ();
-    let _26: ();
-    let _27: Option<&mut i32>;
+    let _26: Option<&mut i32>;
+    let _27: &mut IterMut<i32>;
     let _28: &mut IterMut<i32>;
-    let _29: &mut IterMut<i32>;
-    let _30: isize;
-    let _31: !;
-    let _32: &mut i32; // x
-    let _33: isize;
-    let _34: ();
-    let _35: i32;
-    let _36: usize;
-    let _37: bool;
-    let _38: i32;
-    let mut _39: [i32; 2]; // c
-    let mut _40: IterMut<i32>; // iter
-    let _41: &mut [i32; 2];
-    let _42: &mut [i32];
-    let _43: ();
-    let _44: usize;
-    let _45: bool;
-    let _46: Option<&mut i32>;
-    let _47: &mut IterMut<i32>;
+    let _29: isize;
+    let _30: !;
+    let _31: &mut i32; // x
+    let _32: isize;
+    let _33: ();
+    let _34: i32;
+    let _35: usize;
+    let _36: i32;
+    let mut _37: [i32; 2]; // c
+    let mut _38: IterMut<i32>; // iter
+    let _39: &mut [i32; 2];
+    let _40: &mut [i32];
+    let _41: ();
+    let _42: usize;
+    let _43: Option<&mut i32>;
+    let _44: &mut IterMut<i32>;
 
     bb0: {
         _2 = S(const 1_i32);
@@ -64,8 +61,10 @@ fn main() -> () {
     bb2: {
         StorageDead(_5);
         _18 = const 0_usize;
-        _19 = Lt(copy _18, const 2_usize);
-        assert(copy _19, "index out of bounds") -> bb16;
+        _17 = copy _1[_18].0;
+        _19 = [const 1_i32, const 2_i32, const 3_i32];
+        _22 = &mut _19;
+        _21 = into_iter::<&mut [i32; 3]>(move _22) -> bb16;
     }
 
     bb3: {
@@ -133,113 +132,96 @@ fn main() -> () {
     }
 
     bb16: {
-        _17 = copy _1[_18].0;
-        _20 = [const 1_i32, const 2_i32, const 3_i32];
-        _23 = &mut _20;
-        _22 = into_iter::<&mut [i32; 3]>(move _23) -> bb17;
+        _23 = move _21;
+        goto -> bb19;
     }
 
     bb17: {
-        _24 = move _22;
-        goto -> bb20;
+        StorageDead(_21);
+        _37 = [const 1_i32, const 2_i32];
+        _39 = &mut _37;
+        _40 = move _39 as &mut [i32] (unsize);
+        _38 = iter_mut::<i32>(move _40) -> bb30;
     }
 
     bb18: {
-        StorageDead(_22);
-        _39 = [const 1_i32, const 2_i32];
-        _41 = &mut _39;
-        _42 = move _41 as &mut [i32] (unsize);
-        _40 = iter_mut::<i32>(move _42) -> bb32;
+        unreachable;
     }
 
     bb19: {
-        unreachable;
+        goto -> bb20;
     }
 
     bb20: {
-        goto -> bb21;
+        _28 = &mut _23;
+        _27 = &mut (*_28);
+        _26 = next::<IterMut<i32>>(move _27) -> bb22;
     }
 
     bb21: {
-        _29 = &mut _24;
-        _28 = &mut (*_29);
-        _27 = next::<IterMut<i32>>(move _28) -> bb23;
+        StorageDead(_23);
+        goto -> bb17;
     }
 
     bb22: {
-        StorageDead(_24);
-        goto -> bb18;
+        _29 = discriminant(_26);
+        switchInt(copy _29) -> [0: bb25, 1: bb28, otherwise: bb27];
     }
 
     bb23: {
-        _30 = discriminant(_27);
-        switchInt(copy _30) -> [0: bb26, 1: bb29, otherwise: bb28];
+        StorageDead(_26);
+        _24 = const ();
+        goto -> bb20;
     }
 
     bb24: {
-        StorageDead(_27);
-        _25 = const ();
-        goto -> bb21;
+        unreachable;
     }
 
     bb25: {
-        unreachable;
+        goto -> bb26;
     }
 
     bb26: {
-        goto -> bb27;
+        _20 = const ();
+        StorageDead(_26);
+        goto -> bb21;
     }
 
     bb27: {
-        _21 = const ();
-        StorageDead(_27);
-        goto -> bb22;
-    }
-
-    bb28: {
         unreachable;
     }
 
+    bb28: {
+        _31 = move (_26 as #1).0;
+        goto -> bb29;
+    }
+
     bb29: {
-        _32 = move (_27 as #1).0;
-        goto -> bb30;
+        _35 = const 0_usize;
+        _34 = copy _19[_35];
+        _36 = copy (*_31);
+        (*_31) = Add(copy _36, copy _34);
+        _33 = const ();
+        _25 = const ();
+        StorageDead(_31);
+        goto -> bb23;
     }
 
     bb30: {
-        _36 = const 0_usize;
-        _37 = Lt(copy _36, const 3_usize);
-        assert(copy _37, "index out of bounds") -> bb31;
+        _42 = const 1_usize;
+        _37[_42] = const 5_i32;
+        _41 = const ();
+        _44 = &two_phase _38;
+        _43 = next::<IterMut<i32>>(move _44) -> bb31;
     }
 
     bb31: {
-        _35 = copy _20[_36];
-        _38 = copy (*_32);
-        (*_32) = Add(copy _38, copy _35);
-        _34 = const ();
-        _26 = const ();
-        StorageDead(_32);
-        goto -> bb24;
-    }
-
-    bb32: {
-        _44 = const 1_usize;
-        _45 = Lt(copy _44, const 2_usize);
-        assert(copy _45, "index out of bounds") -> bb33;
-    }
-
-    bb33: {
-        _39[_44] = const 5_i32;
-        _43 = const ();
-        _47 = &two_phase _40;
-        _46 = next::<IterMut<i32>>(move _47) -> bb34;
-    }
-
-    bb34: {
-        StorageDead(_46);
+        StorageDead(_43);
         _0 = const ();
-        StorageDead(_40);
-        StorageDead(_39);
-        StorageDead(_20);
+        StorageDead(_38);
+        StorageDead(_37);
+        StorageDead(_19);
         StorageDead(_17);
         StorageDead(_1);
         return;

@@ -124,7 +124,6 @@ fn generic_then_move() -> () {
     let _4: &[i32; 2];
     let _5: ();
     let _6: usize;
-    let _7: bool;
 
     bb0: {
         _1 = [const 1_i32, const 2_i32];
@@ -135,11 +134,6 @@ fn generic_then_move() -> () {
 
     bb1: {
         _6 = const 0_usize;
-        _7 = Lt(copy _6, const 2_usize);
-        assert(copy _7, "index out of bounds") -> bb2;
-    }
-
-    bb2: {
         _1[_6] = const 3_i32;
         _5 = const ();
         PlaceMention((*_2));
@@ -276,29 +270,17 @@ fn option_ref() -> () {
     let _2: Option<&i32>; // o
     let _3: &i32;
     let _4: usize;
-    let _5: bool;
-    let _6: ();
-    let _7: usize;
-    let _8: bool;
+    let _5: ();
+    let _6: usize;
 
     bb0: {
         _1 = [const 1_i32, const 2_i32, const 3_i32];
         _4 = const 0_usize;
-        _5 = Lt(copy _4, const 3_usize);
-        assert(copy _5, "index out of bounds") -> bb1;
-    }
-
-    bb1: {
         _3 = &_1[_4];
         _2 = Option::Some(copy _3);
-        _7 = const 1_usize;
-        _8 = Lt(copy _7, const 3_usize);
-        assert(copy _8, "index out of bounds") -> bb2;
-    }
-
-    bb2: {
-        _1[_7] = const 4_i32;
-        _6 = const ();
+        _6 = const 1_usize;
+        _1[_6] = const 4_i32;
+        _5 = const ();
         PlaceMention(_2);
         _0 = const ();
         StorageDead(_2);

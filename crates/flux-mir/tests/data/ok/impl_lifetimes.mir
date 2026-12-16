@@ -458,31 +458,30 @@ fn main() -> () {
     let _18: bool;
     let _19: Token;
     let _20: usize;
-    let _21: bool;
-    let _22: Token;
-    let _23: &[u8];
-    let _24: &[u8; 2];
+    let _21: Token;
+    let _22: &[u8];
+    let _23: &[u8; 2];
+    let _24: i32;
     let _25: i32;
     let _26: i32;
-    let _27: i32;
+    let _27: &i32;
     let _28: &i32;
-    let _29: &i32;
-    let _30: i32;
-    let _31: &i32;
-    let _32: Option<&i32>;
-    let _33: Iter<i32>;
-    let _34: &[i32; 2];
-    let _35: &[i32];
-    let _36: Option<&i32>;
-    let _37: i32;
-    let _38: u8;
-    let _39: &u8;
-    let _40: Option<&u8>;
-    let _41: Wrap<Iter<u8>>;
-    let _42: Iter<u8>;
-    let _43: &[u8; 2];
-    let _44: &[u8];
-    let _45: Option<&u8>;
+    let _29: i32;
+    let _30: &i32;
+    let _31: Option<&i32>;
+    let _32: Iter<i32>;
+    let _33: &[i32; 2];
+    let _34: &[i32];
+    let _35: Option<&i32>;
+    let _36: i32;
+    let _37: u8;
+    let _38: &u8;
+    let _39: Option<&u8>;
+    let _40: Wrap<Iter<u8>>;
+    let _41: Iter<u8>;
+    let _42: &[u8; 2];
+    let _43: &[u8];
+    let _44: Option<&u8>;
 
     bb0: {
         _1 = [const 1_i32, const 2_i32];
@@ -507,78 +506,73 @@ fn main() -> () {
 
     bb3: {
         _20 = const 0_usize;
-        _21 = Lt(copy _20, const 2_usize);
-        assert(copy _21, "index out of bounds") -> bb4;
+        _19 = copy _9[_20];
+        _23 = &_2;
+        _22 = copy _23 as &[u8] (unsize);
+        _21 = Token::Ident(copy _22);
+        _18 = mixed(copy _19, copy _21) -> bb4;
     }
 
     bb4: {
-        _19 = copy _9[_20];
-        _24 = &_2;
-        _23 = copy _24 as &[u8] (unsize);
-        _22 = Token::Ident(copy _23);
-        _18 = mixed(copy _19, copy _22) -> bb5;
+        _17 = copy _18 as i32;
+        _24 = add_locals() -> bb5;
     }
 
     bb5: {
-        _17 = copy _18 as i32;
-        _25 = add_locals() -> bb6;
+        _16 = Add(copy _17, copy _24);
+        _25 = from_static() -> bb6;
     }
 
     bb6: {
-        _16 = Add(copy _17, copy _25);
-        _26 = from_static() -> bb7;
+        _15 = Add(copy _16, copy _25);
+        _27 = copy _3;
+        _28 = copy _4;
+        _26 = longer(copy _27, copy _28) -> bb7;
     }
 
     bb7: {
-        _15 = Add(copy _16, copy _26);
-        _28 = copy _3;
-        _29 = copy _4;
-        _27 = longer(copy _28, copy _29) -> bb8;
+        _14 = Add(copy _15, copy _26);
+        _33 = &_1;
+        _34 = copy _33 as &[i32] (unsize);
+        _32 = iter::<i32>(copy _34) -> bb8;
     }
 
     bb8: {
-        _14 = Add(copy _15, copy _27);
-        _34 = &_1;
-        _35 = copy _34 as &[i32] (unsize);
-        _33 = iter::<i32>(copy _35) -> bb9;
+        _31 = first::<Iter<i32>>(move _32) -> bb9;
     }
 
     bb9: {
-        _32 = first::<Iter<i32>>(move _33) -> bb10;
+        _35 = copy _31;
+        _30 = unwrap::<&i32>(copy _35) -> bb10;
     }
 
     bb10: {
-        _36 = copy _32;
-        _31 = unwrap::<&i32>(copy _36) -> bb11;
+        _29 = copy (*_30);
+        _13 = Add(copy _14, copy _29);
+        _42 = &_2;
+        _43 = copy _42 as &[u8] (unsize);
+        _41 = iter::<u8>(copy _43) -> bb11;
     }
 
     bb11: {
-        _30 = copy (*_31);
-        _13 = Add(copy _14, copy _30);
-        _43 = &_2;
-        _44 = copy _43 as &[u8] (unsize);
-        _42 = iter::<u8>(copy _44) -> bb12;
+        _40 = Wrap(move _41);
+        _39 = last(move _40) -> bb12;
     }
 
     bb12: {
-        _41 = Wrap(move _42);
-        _40 = last(move _41) -> bb13;
+        _44 = copy _39;
+        _38 = unwrap::<&u8>(copy _44) -> bb13;
     }
 
     bb13: {
-        _45 = copy _40;
-        _39 = unwrap::<&u8>(copy _45) -> bb14;
-    }
-
-    bb14: {
-        _38 = copy (*_39);
-        _37 = copy _38 as i32;
-        _12 = Add(copy _13, copy _37);
+        _37 = copy (*_38);
+        _36 = copy _37 as i32;
+        _12 = Add(copy _13, copy _36);
         StorageDead(_12);
+        StorageDead(_38);
         StorageDead(_39);
-        StorageDead(_40);
+        StorageDead(_30);
         StorageDead(_31);
-        StorageDead(_32);
         _0 = const ();
         StorageDead(_9);
         StorageDead(_4);

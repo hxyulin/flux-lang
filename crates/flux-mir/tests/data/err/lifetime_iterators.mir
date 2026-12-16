@@ -16,7 +16,6 @@ fn mutate_while_iterating() -> () {
     let _14: ();
     let _15: i32;
     let _16: usize;
-    let _17: bool;
 
     bb0: {
         _1 = [const 1_i32, const 2_i32, const 3_i32];
@@ -92,11 +91,6 @@ fn mutate_while_iterating() -> () {
     bb14: {
         _15 = copy (*_12);
         _16 = const 0_usize;
-        _17 = Lt(copy _16, const 3_usize);
-        assert(copy _17, "index out of bounds") -> bb15;
-    }
-
-    bb15: {
         _1[_16] = copy _15;
         _14 = const ();
         _6 = const ();
@@ -192,9 +186,8 @@ fn kept_iterator() -> () {
     let _5: &[i32];
     let _6: ();
     let _7: usize;
-    let _8: bool;
-    let _9: Option<&i32>;
-    let _10: &mut Iter<i32>;
+    let _8: Option<&i32>;
+    let _9: &mut Iter<i32>;
 
     bb0: {
         _1 = [const 1_i32, const 2_i32];
@@ -206,19 +199,14 @@ fn kept_iterator() -> () {
 
     bb1: {
         _7 = const 1_usize;
-        _8 = Lt(copy _7, const 2_usize);
-        assert(copy _8, "index out of bounds") -> bb2;
+        _1[_7] = const 5_i32;
+        _6 = const ();
+        _9 = &two_phase _4;
+        _8 = next::<Iter<i32>>(move _9) -> bb2;
     }
 
     bb2: {
-        _1[_7] = const 5_i32;
-        _6 = const ();
-        _10 = &two_phase _4;
-        _9 = next::<Iter<i32>>(move _10) -> bb3;
-    }
-
-    bb3: {
-        StorageDead(_9);
+        StorageDead(_8);
         _0 = const ();
         StorageDead(_4);
         StorageDead(_2);

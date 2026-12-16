@@ -43,52 +43,51 @@ fn main() -> () {
     let _5: &[i32];
     let _6: ();
     let _7: usize;
-    let _8: bool;
-    let _9: usize;
-    let _10: &[i32];
-    let _11: &mut [i32]; // m
-    let _12: &mut [i32; 4];
-    let _13: RangeTo<usize>;
-    let _14: &mut [i32];
-    let _15: &[i32]; // n
-    let _16: &[i32; 4];
-    let _17: RangeFrom<usize>;
-    let _18: &[i32];
-    let _19: ();
+    let _8: usize;
+    let _9: &[i32];
+    let _10: &mut [i32]; // m
+    let _11: &mut [i32; 4];
+    let _12: RangeTo<usize>;
+    let _13: &mut [i32];
+    let _14: &[i32]; // n
+    let _15: &[i32; 4];
+    let _16: RangeFrom<usize>;
+    let _17: &[i32];
+    let _18: ();
+    let _19: usize;
     let _20: usize;
-    let _21: usize;
-    let _22: bool;
-    let _23: usize;
-    let _24: &[i32];
-    let _25: [i32; 3]; // v
-    let _26: &[i32]; // w
-    let _27: &[i32; 3];
-    let _28: RangeFrom<usize>;
-    let _29: &[i32];
-    let _30: ();
+    let _21: bool;
+    let _22: usize;
+    let _23: &[i32];
+    let _24: [i32; 3]; // v
+    let _25: &[i32]; // w
+    let _26: &[i32; 3];
+    let _27: RangeFrom<usize>;
+    let _28: &[i32];
+    let _29: ();
+    let _30: usize;
     let _31: usize;
-    let _32: usize;
-    let _33: bool;
-    let _34: &mut [i32]; // t
+    let _32: bool;
+    let _33: &mut [i32]; // t
+    let _34: &mut [i32; 4];
     let _35: &mut [i32; 4];
-    let _36: &mut [i32; 4];
-    let _37: &mut [i32]; // u
-    let _38: &mut [i32];
-    let _39: RangeTo<usize>;
+    let _36: &mut [i32]; // u
+    let _37: &mut [i32];
+    let _38: RangeTo<usize>;
+    let _39: usize;
     let _40: usize;
-    let _41: usize;
-    let _42: &[i32];
-    let _43: &mut [i32];
-    let _44: ();
+    let _41: &[i32];
+    let _42: &mut [i32];
+    let _43: ();
+    let _44: usize;
     let _45: usize;
-    let _46: usize;
-    let _47: bool;
-    let mut _48: G; // g
-    let _49: [i32; 4];
-    let _50: ();
-    let _51: &mut G;
-    let _52: usize;
-    let _53: &mut i32;
+    let _46: bool;
+    let mut _47: G; // g
+    let _48: [i32; 4];
+    let _49: ();
+    let _50: &mut G;
+    let _51: usize;
+    let _52: &mut i32;
 
     bb0: {
         _1 = [const 1_i32, const 2_i32, const 3_i32, const 4_i32];
@@ -100,108 +99,103 @@ fn main() -> () {
     bb1: {
         _2 = &(*_5);
         _7 = const 0_usize;
-        _8 = Lt(copy _7, const 4_usize);
-        assert(copy _8, "index out of bounds") -> bb2;
+        _1[_7] = const 5_i32;
+        _6 = const ();
+        _9 = &(*_2);
+        _8 = len::<i32>(copy _9) -> bb2;
     }
 
     bb2: {
-        _1[_7] = const 5_i32;
-        _6 = const ();
-        _10 = &(*_2);
-        _9 = len::<i32>(copy _10) -> bb3;
+        StorageDead(_8);
+        _11 = &mut _1;
+        _12 = RangeTo { end: const 2_usize };
+        _13 = index_mut::<[i32; 4], RangeTo<usize>>(move _11, copy _12) -> bb3;
     }
 
     bb3: {
-        StorageDead(_9);
-        _12 = &mut _1;
-        _13 = RangeTo { end: const 2_usize };
-        _14 = index_mut::<[i32; 4], RangeTo<usize>>(move _12, copy _13) -> bb4;
+        _10 = &mut (*_13);
+        _15 = &_1;
+        _16 = RangeFrom { start: const 2_usize };
+        _17 = index::<[i32; 4], RangeFrom<usize>>(move _15, move _16) -> bb4;
     }
 
     bb4: {
-        _11 = &mut (*_14);
-        _16 = &_1;
-        _17 = RangeFrom { start: const 2_usize };
-        _18 = index::<[i32; 4], RangeFrom<usize>>(move _16, move _17) -> bb5;
+        _14 = &(*_17);
+        _19 = const 0_usize;
+        _20 = Len((*_10));
+        _21 = Lt(copy _19, copy _20);
+        assert(copy _21, "index out of bounds") -> bb5;
     }
 
     bb5: {
-        _15 = &(*_18);
-        _20 = const 0_usize;
-        _21 = Len((*_11));
-        _22 = Lt(copy _20, copy _21);
-        assert(copy _22, "index out of bounds") -> bb6;
+        (*_10)[_19] = const 1_i32;
+        _18 = const ();
+        _23 = &(*_14);
+        _22 = len::<i32>(copy _23) -> bb6;
     }
 
     bb6: {
-        (*_11)[_20] = const 1_i32;
-        _19 = const ();
-        _24 = &(*_15);
-        _23 = len::<i32>(copy _24) -> bb7;
+        StorageDead(_22);
+        _24 = [const 1_i32, const 2_i32, const 3_i32];
+        _26 = &_24;
+        _27 = RangeFrom { start: const 1_usize };
+        _28 = index::<[i32; 3], RangeFrom<usize>>(move _26, move _27) -> bb7;
     }
 
     bb7: {
-        StorageDead(_23);
-        _25 = [const 1_i32, const 2_i32, const 3_i32];
-        _27 = &_25;
-        _28 = RangeFrom { start: const 1_usize };
-        _29 = index::<[i32; 3], RangeFrom<usize>>(move _27, move _28) -> bb8;
+        _25 = &(*_28);
+        _30 = const 0_usize;
+        _31 = Len((*_25));
+        _32 = Lt(copy _30, copy _31);
+        assert(copy _32, "index out of bounds") -> bb8;
     }
 
     bb8: {
-        _26 = &(*_29);
-        _31 = const 0_usize;
-        _32 = Len((*_26));
-        _33 = Lt(copy _31, copy _32);
-        assert(copy _33, "index out of bounds") -> bb9;
+        (*_25)[_30] = const 3_i32;
+        _29 = const ();
+        _35 = &mut _1;
+        _34 = &mut (*_35);
+        _33 = move _34 as &mut [i32] (unsize);
+        _37 = &mut (*_33);
+        _41 = &(*_33);
+        _40 = len::<i32>(copy _41) -> bb9;
     }
 
     bb9: {
-        (*_26)[_31] = const 3_i32;
-        _30 = const ();
-        _36 = &mut _1;
-        _35 = &mut (*_36);
-        _34 = move _35 as &mut [i32] (unsize);
-        _38 = &mut (*_34);
-        _42 = &(*_34);
-        _41 = len::<i32>(copy _42) -> bb10;
+        _39 = Sub(copy _40, const 1_usize);
+        _38 = RangeTo { end: copy _39 };
+        _42 = index_mut::<[i32], RangeTo<usize>>(move _37, copy _38) -> bb10;
     }
 
     bb10: {
-        _40 = Sub(copy _41, const 1_usize);
-        _39 = RangeTo { end: copy _40 };
-        _43 = index_mut::<[i32], RangeTo<usize>>(move _38, copy _39) -> bb11;
+        _36 = &mut (*_42);
+        _44 = const 0_usize;
+        _45 = Len((*_36));
+        _46 = Lt(copy _44, copy _45);
+        assert(copy _46, "index out of bounds") -> bb11;
     }
 
     bb11: {
-        _37 = &mut (*_43);
-        _45 = const 0_usize;
-        _46 = Len((*_37));
-        _47 = Lt(copy _45, copy _46);
-        assert(copy _47, "index out of bounds") -> bb12;
+        (*_36)[_44] = const 3_i32;
+        _43 = const ();
+        _48 = [const 0_i32; 4];
+        _47 = G { cells: copy _48, w: const 2_usize };
+        _50 = &mut _47;
+        _51 = copy _47.1;
+        _52 = index_mut::<G, usize>(move _50, copy _51) -> bb12;
     }
 
     bb12: {
-        (*_37)[_45] = const 3_i32;
-        _44 = const ();
-        _49 = [const 0_i32; 4];
-        _48 = G { cells: copy _49, w: const 2_usize };
-        _51 = &mut _48;
-        _52 = copy _48.1;
-        _53 = index_mut::<G, usize>(move _51, copy _52) -> bb13;
-    }
-
-    bb13: {
-        (*_53) = const 1_i32;
-        _50 = const ();
+        (*_52) = const 1_i32;
+        _49 = const ();
         _0 = const ();
-        StorageDead(_48);
-        StorageDead(_37);
-        StorageDead(_34);
-        StorageDead(_26);
+        StorageDead(_47);
+        StorageDead(_36);
+        StorageDead(_33);
         StorageDead(_25);
-        StorageDead(_15);
-        StorageDead(_11);
+        StorageDead(_24);
+        StorageDead(_14);
+        StorageDead(_10);
         StorageDead(_2);
         StorageDead(_1);
         return;
