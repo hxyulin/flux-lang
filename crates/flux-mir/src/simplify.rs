@@ -12,8 +12,9 @@ use flux_ty::{Signatures, Ty, TyKind};
 
 use crate::visit::{self, Use};
 use crate::{
-    BasicBlock, BinOp, Body, Constant, Local, LocalKind, Operand, Place, Projection,
-    ProjectionElem, Rvalue, StatementKind, TerminatorKind, UnOp, UnwindAction,
+    BasicBlock, BasicBlockData, BinOp, Body, Constant, Local, LocalKind, Operand, Place,
+    Projection, ProjectionElem, Rvalue, Statement, StatementKind, Terminator, TerminatorKind, UnOp,
+    UnwindAction,
 };
 
 /// What a local that is assigned once holds.
@@ -51,14 +52,46 @@ impl Locals {
         for param in body.params() {
             found.definitions[param.index()] = 1;
         }
-        let visit = &mut |place: &mut Place, how| found.record(place, how);
         for data in body.blocks.values_mut() {
-            for statement in &mut data.statements {
-                visit::statement_places(statement, visit);
-            }
-            visit::terminator_places(&mut data.terminator, visit);
+            found.add(data);
         }
         found
+    }
+
+    /// Counts what `data` uses.
+    pub(crate) fn add(&mut self, data: &mut BasicBlockData) {
+        for statement in &mut data.statements {
+            self.add_statement(statement);
+        }
+        visit::terminator_places(&mut data.terminator, &mut |place, how| {
+            self.record(place, how);
+        });
+    }
+
+    pub(crate) fn add_statement(&mut self, statement: &mut Statement) {
+        visit::statement_places(statement, &mut |place, how| self.record(place, how));
+    }
+
+    /// Counts what `terminator`, which leaves the body, used no longer. A
+    /// local that it changed still counts as changed.
+    pub(crate) fn remove(&mut self, terminator: &mut Terminator) {
+        visit::terminator_places(terminator, &mut |place, how| {
+            for local in place.index_locals() {
+                self.uses[local.index()] -= 1;
+            }
+            if how == Use::Write && place.projection.is_empty() {
+                self.definitions[place.local.index()] -= 1;
+            } else {
+                self.uses[place.local.index()] -= 1;
+            }
+        });
+    }
+
+    /// Makes room for the locals that were added to a body.
+    pub(crate) fn grow(&mut self, locals: usize) {
+        self.definitions.resize(locals, 0);
+        self.changes.resize(locals, false);
+        self.uses.resize(locals, 0);
     }
 
     fn record(&mut self, place: &Place, how: Use) {

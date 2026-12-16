@@ -36,7 +36,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     BasicBlock, Body, Constant, FileMir, Local, LocalDecl, Operand, Place, Rvalue, Statement,
-    StatementKind, TerminatorKind, UnwindAction, simplify, visit,
+    StatementKind, Terminator, TerminatorKind, UnwindAction, simplify, visit,
 };
 
 /// The sizes up to which functions are inlined, in the units of
@@ -453,6 +453,7 @@ impl Inliner<'_> {
         let caller = Caller::new(self.rules.items, self.sigs, owner);
         let solver = caller.solver(self.rules.items, self.sigs);
         let track_caller = self.rules.items.functions[owner].track_caller;
+        let mut usage = simplify::Locals::of(body);
         let mut calls = 0;
         let mut grown = 0;
         // Each block with a call, after the functions it was inlined from.
@@ -494,7 +495,7 @@ impl Inliner<'_> {
                 },
                 &|instance| instance,
             );
-            let added = splice(body, block, callee);
+            let added = splice(body, &mut usage, block, callee);
             calls += 1;
             grown += candidate.cost;
             let mut from = from;
@@ -564,6 +565,10 @@ impl<'a> InstanceInliner<'a> {
         {
             return None;
         }
+        // Loads the body, so that the answer is the same whenever it is asked.
+        (self.mir)
+            .function_body(items, self.sigs, instance.function)
+            .ok()?;
         let (template, _) = self.mir.instance_body(items, instance)?;
         // Types can decide tests in the body, which shrinks it.
         let doubled = Limits {
@@ -601,6 +606,7 @@ impl<'a> InstanceInliner<'a> {
             .map(|(block, _)| (block, vec![instance.function]))
             .collect();
         let mut body = body;
+        let mut usage = None;
         let mut grown = 0;
         while let Some((block, mut from)) = pending.pop() {
             let TerminatorKind::Call {
@@ -627,7 +633,9 @@ impl<'a> InstanceInliner<'a> {
                 continue;
             }
             grown += candidate.cost.max(1);
-            let added = splice(body.to_mut(), block, small.clone());
+            let body = body.to_mut();
+            let usage = usage.get_or_insert_with(|| simplify::Locals::of(body));
+            let added = splice(body, usage, block, small.clone());
             from.push(callee.function);
             for block in added.rev().map(BasicBlock::from_raw) {
                 if is_call(&body.blocks[block]) {
@@ -652,19 +660,24 @@ fn has_closure(ty: Ty) -> bool {
 
 /// Replaces the call that ends `block` by `callee`, whose types are in the
 /// caller's terms. The indices of the blocks added.
-fn splice(body: &mut Body, block: BasicBlock, mut callee: Body) -> std::ops::Range<u32> {
-    let usage = simplify::Locals::of(body);
+///
+/// `usage` is how `body` uses its locals, before and after.
+fn splice(
+    body: &mut Body,
+    usage: &mut simplify::Locals,
+    block: BasicBlock,
+    mut callee: Body,
+) -> std::ops::Range<u32> {
     let first = body.blocks.len() as u32;
-    let call = &mut body.blocks[block].terminator;
-    let range = call.range;
-    let unwind = std::mem::take(&mut call.unwind);
-    let TerminatorKind::Call {
-        args, dest, target, ..
-    } = std::mem::replace(
-        &mut call.kind,
-        TerminatorKind::Goto(BasicBlock::from_raw(first)),
-    )
-    else {
+    let terminator = &mut body.blocks[block].terminator;
+    let range = terminator.range;
+    let goto = Terminator {
+        kind: TerminatorKind::Goto(BasicBlock::from_raw(first)),
+        unwind: UnwindAction::Unreachable,
+        range,
+    };
+    let mut call = std::mem::replace(terminator, goto);
+    let TerminatorKind::Call { args, dest, .. } = &call.kind else {
         unreachable!("the block ends in a call");
     };
     let span = body.fn_spans.remove(&block);
@@ -672,7 +685,7 @@ fn splice(body: &mut Body, block: BasicBlock, mut callee: Body) -> std::ops::Ran
     // Where each of its locals is in the caller. A temporary made for the
     // call serves as the parameter or the result itself.
     let mut names: Vec<Option<Local>> = vec![None; callee.locals.len()];
-    for (param, arg) in callee.params().zip(&args) {
+    for (param, arg) in callee.params().zip(args) {
         if let Operand::Move(place) = arg
             && place.projection.is_empty()
             && usage.is_single_use(place.local)
@@ -689,6 +702,14 @@ fn splice(body: &mut Body, block: BasicBlock, mut callee: Body) -> std::ops::Ran
     if direct {
         names[Body::RETURN.index()] = Some(dest.local);
     }
+    usage.remove(&mut call);
+    let unwind = call.unwind;
+    let TerminatorKind::Call {
+        args, dest, target, ..
+    } = call.kind
+    else {
+        unreachable!("the block ends in a call");
+    };
     let names: Vec<Local> = (callee.locals.values().zip(names))
         .map(|(local, name)| {
             name.unwrap_or_else(|| {
@@ -699,13 +720,16 @@ fn splice(body: &mut Body, block: BasicBlock, mut callee: Body) -> std::ops::Ran
             })
         })
         .collect();
+    usage.grow(body.locals.len());
     for (param, arg) in callee.params().zip(args) {
         let param = names[param.index()];
         if !matches!(&arg, Operand::Move(place) if *place == Place::from(param)) {
-            body.blocks[block].statements.push(Statement {
+            let mut assign = Statement {
                 kind: StatementKind::Assign(param.into(), Rvalue::Use(arg)),
                 range,
-            });
+            };
+            usage.add_statement(&mut assign);
+            body.blocks[block].statements.push(assign);
         }
     }
 
@@ -769,6 +793,7 @@ fn splice(body: &mut Body, block: BasicBlock, mut callee: Body) -> std::ops::Ran
             terminator.kind,
             TerminatorKind::Call { .. } | TerminatorKind::CallIndirect { .. }
         );
+        usage.add(&mut data);
         let added = body.blocks.alloc(data);
         if is_call && let Some(span) = span {
             body.fn_spans.insert(added, span);
