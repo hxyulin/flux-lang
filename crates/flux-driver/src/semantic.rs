@@ -4670,9 +4670,7 @@ impl FreshArtifacts {
         let metadata = file.metadata().map_err(read_error)?;
         let before = Stamp::of(&metadata);
         let cacheable = metadata.is_file() && before.settled();
-        let moment = Some(before)
-            .filter(|_| metadata.is_file())
-            .and_then(Moment::of);
+        let moment = metadata.is_file().then_some(before).and_then(Moment::of);
         if cacheable && let Some(artifact) = cached_freshness(path, before) {
             self.remember_validation(path, before, true, &artifact);
             return Ok(artifact);
