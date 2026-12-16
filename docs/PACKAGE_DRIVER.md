@@ -325,10 +325,25 @@ stderr holds only the program's.
   Flux can also reuse the library after adding an unused public function
   when the isolated object is the only native object that changes.
   Unsupported layouts use the JIT image path.
-- On arm64 macOS, `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=1` lets separately
-  linked native debug executables with `panic = "abort"` cache compiled
-  dependency specializations. The first build prepares the cache, which can
-  take longer and use more memory. For large graphs Flux can discover which
+- On arm64 macOS, a separately linked debug executable with
+  `panic = "abort"` keeps an object of shared instances beside it, in
+  `<executable>.dependency-specializations`. A shared instance is a function
+  of a library or of the built-ins whose type arguments name nothing of the
+  executable's crate. Trait coherence makes it the same in every program with
+  the same libraries. Flux lowers the object without loading the executable's
+  crate, and its key covers the libraries, the compiler, the built-ins and the
+  code generation options. After an edit of the executable Flux compiles the
+  functions that depend on the edited crate and links the kept object. An
+  instance that the object lacks is compiled with the executable. When more
+  than 256 of them repeat, the next build makes a new object. If a link finds
+  a symbol missing, for example after an edit calls a library function whose
+  instances no earlier link reached, Flux builds the object again.
+  `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=0` compiles everything with the
+  executable.
+- `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=1` selects an earlier form that keeps
+  only the instances the libraries' objects need. Options below that ask for
+  debug specializations refer to it. The first build prepares the cache, which
+  can take longer and use more memory. For large graphs Flux can discover which
   instances a link needs. It excludes libraries used only by the executable
   from this pass if they supply native code and have no outstanding instances.
   The executable still checks their interfaces and links their current code.
@@ -362,9 +377,10 @@ stderr holds only the program's.
   the interface, requested instances, native symbols, relocations and earlier
   archives still match. The linker uses the edited library's current object.
   A callback that makes the compiler read a body prevents this reuse.
-- With native debug specializations enabled,
-  `FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES=1` lets package builds read indexed
-  dependency closure MIR when checking or code generation reaches it.
+- Package builds read the closure MIR of a dependency when checking or code
+  generation reaches it. `FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES=0` reads all of
+  it while loading. With native debug specializations enabled, the value `1`
+  also lets an executable continue the graph that its package library loaded.
 - `FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES=1` lets a daemon retain one
   validated dependency graph for separate native builds that have a matching
   demand specialization cache entry. It needs deferred native closures and

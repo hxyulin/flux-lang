@@ -51,6 +51,7 @@ mod popped_payload;
 mod push_slots;
 mod reachability;
 mod shapes;
+mod shared;
 mod string_membership;
 mod unwind;
 use abi::{
@@ -216,6 +217,8 @@ pub struct LoweredCrate {
     pub(crate) rust_entry: Option<String>,
     pub(crate) edited_symbol: Option<String>,
     pub required_instances: Vec<Instance>,
+    /// See [`LoweredCrate::repeated_instances`].
+    repeated_instances: usize,
     pub call_hints: crate::slice_last::CallHints,
     pub(crate) library: Option<library_ir::LibraryLowering>,
     native_roots: Option<NativeRootPlan>,
@@ -248,6 +251,12 @@ pub struct NativeRootReuse<'a> {
 }
 
 impl LoweredCrate {
+    /// How many instances an unoptimized executable defines although they do
+    /// not depend on its crate, because the linked objects lack them.
+    pub fn repeated_instances(&self) -> usize {
+        self.repeated_instances
+    }
+
     pub fn has_native_roots(&self) -> bool {
         self.native_roots.is_some()
     }
@@ -566,6 +575,7 @@ pub fn lower_linked_executable(
             dependencies: symbols,
             specializations: None,
             specialization_roots: None,
+            defer_shared: false,
         },
         timings,
     )
@@ -577,6 +587,9 @@ pub struct NativeDefinitions<'a> {
     pub specializations: Option<&'a std::collections::HashSet<String>>,
     /// Linker-visible roots for dependency specialization lowering.
     pub specialization_roots: Option<&'a std::collections::HashSet<String>>,
+    /// Leaves the instances that do not depend on the executable's crate to
+    /// another object and lists them as requirements.
+    pub defer_shared: bool,
 }
 
 /// Lowers a dependency closure or an executable that links compiled specializations.
@@ -688,6 +701,7 @@ pub fn lower_native_entry(
             dependencies: &empty,
             specializations: Some(&empty),
             specialization_roots: None,
+            defer_shared: false,
         }),
         optimization: Some(optimization),
         ..LowerOptions::default()
@@ -847,6 +861,9 @@ fn lower_inner(
     let known_instances;
     let mut symbols = Symbols::new(naming, keys);
     let admitted = std::cell::RefCell::new(FxHashSet::default());
+    let shared = (provided_symbols.as_ref())
+        .filter(|definitions| definitions.defer_shared)
+        .map(|_| shared::SharedInstances::new(items));
     let native_leaf = |instance: Instance| {
         let Some(provided) = &provided_symbols else {
             return false;
@@ -905,9 +922,14 @@ fn lower_inner(
             }
             || cached.is_some_and(|names| {
                 let name = instance_symbol(hir, &symbols, instance);
-                names.contains(&name)
-                    && (!function.track_caller || names.contains(&format!("{name}.__flux_reify")))
-            });
+                let reified = (function.track_caller).then(|| format!("{name}.__flux_reify"));
+                let defined = |names: &std::collections::HashSet<String>| {
+                    names.contains(&name) && reified.as_ref().is_none_or(|it| names.contains(it))
+                };
+                // Unoptimized code gains nothing from a copy of its own.
+                defined(names) || debug_optimization && defined(provided.dependencies)
+            })
+            || shared.as_ref().is_some_and(|shared| shared.admit(instance));
         if present {
             admitted.borrow_mut().insert(instance);
         }
@@ -1301,6 +1323,19 @@ fn lower_inner(
             admitted.len()
         );
     }
+    let repeated_instances = if debug_optimization
+        && shared.is_none()
+        && entry_only.is_none()
+        && compilation.is_some_and(|c| matches!(c.kind, OutputKind::Executable))
+        && (provided_symbols.as_ref()).is_some_and(|symbols| symbols.specializations.is_some())
+    {
+        let shared = shared::SharedInstances::new(items);
+        (collected.instances.iter())
+            .filter(|&&instance| !admitted.contains(&instance) && shared.admit(instance))
+            .count()
+    } else {
+        0
+    };
     let retain_native = library_reachability.is_some_and(|library| library.retain_code)
         && provided_symbols.is_none()
         && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_NATIVE_REUSE").is_some();
@@ -1623,6 +1658,7 @@ fn lower_inner(
             rust_entry: None,
             edited_symbol,
             required_instances,
+            repeated_instances: 0,
             call_hints: crate::CallHints::default(),
             library,
             native_roots,
@@ -1660,6 +1696,7 @@ fn lower_inner(
             rust_entry: None,
             edited_symbol: None,
             required_instances: Vec::new(),
+            repeated_instances: 0,
             call_hints: crate::CallHints::default(),
             library: None,
             native_roots: None,
@@ -1844,7 +1881,10 @@ fn lower_inner(
         ctx.data_errors.dedup();
         return Err(ctx.data_errors);
     }
-    let mut required_instances = requirements();
+    let mut required_instances = match &shared {
+        Some(shared) => shared.select(instances),
+        None => requirements(),
+    };
     if defer_imports {
         // The final collector follows calls inside the built-in templates.
         // Record a concrete built-in as a root only when this library's
@@ -1945,6 +1985,7 @@ fn lower_inner(
         rust_entry,
         edited_symbol,
         required_instances,
+        repeated_instances,
         call_hints: ctx.call_hints,
         library,
         native_roots,
@@ -5995,6 +6036,7 @@ mod partition_identity_tests {
                     dependencies: &Default::default(),
                     specializations: None,
                     specialization_roots: None,
+                    defer_shared: false,
                 },
                 crate::ObjectOptimization::Tier(crate::OptimizationTier::None),
                 None,
@@ -6068,6 +6110,7 @@ mod partition_identity_tests {
                         dependencies: &Default::default(),
                         specializations: None,
                         specialization_roots: None,
+                        defer_shared: false,
                     },
                     None,
                     edit,

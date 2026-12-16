@@ -1,0 +1,160 @@
+//! The instances that an unoptimized executable shares with any program
+//! that has the same dependencies, compiled into an object of their own.
+//!
+//! The object holds what the dependencies' objects require and what the
+//! executable uses without naming its own crate. An edit of the executable
+//! links it again and compiles only what depends on the executable's crate.
+
+use std::collections::HashSet;
+
+use super::{
+    DependencyState, ExecutableLink, LinkedExecutable, compile_executable_object, dependencies,
+    library_units, link_executable, native_function_symbols, prepare_semantics,
+    probe_specialization_imports, semantic, specialization_crates, specialization_object,
+    undefined_symbols, with_executable_inputs,
+};
+
+/// An executable that compiles this many shared instances again and again is
+/// due for an object that has them.
+const MAX_REPEATED_INSTANCES: usize = 256;
+
+/// Whether the kept object lacks so much that the next build replaces it.
+pub(super) fn outgrown(module: &flux_codegen::LoweredCrate) -> bool {
+    module.repeated_instances() > MAX_REPEATED_INSTANCES
+}
+
+pub(super) struct Inputs<'a> {
+    pub cache: specialization_object::Cache,
+    pub dependencies: &'a semantic::DependencyInputs,
+    /// The items before the executable's own: the instances name them.
+    pub dependency_counts: flux_hir::ItemCounts,
+    /// Compiles only what the linked executable reaches.
+    pub live_only: bool,
+    pub defer_closures: bool,
+    pub compilation: flux_codegen::Compilation<'a>,
+    pub codegen: (
+        &'a flux_hir::Hir,
+        &'a flux_ty::TypedFile,
+        &'a flux_mir::FileMir,
+    ),
+}
+
+/// Builds the executable and the object of its shared instances.
+pub(super) fn build(
+    inputs: Inputs<'_>,
+    link: ExecutableLink<'_, impl AsRef<[u8]>>,
+    timings: &mut crate::build::Timings,
+) -> Result<LinkedExecutable, String> {
+    let native = native_function_symbols(link.dependencies)?;
+    let optimization = link.options.object_options().optimization;
+    let (hir, typed, mir) = inputs.codegen;
+    let none = HashSet::new();
+    let mut module = timings
+        .time_lowering(|parts| {
+            flux_codegen::lower_native_object(
+                hir,
+                typed,
+                mir,
+                flux_codegen::Compilation {
+                    required_instances: &[],
+                    ..inputs.compilation
+                },
+                flux_codegen::NativeDefinitions {
+                    dependencies: &native,
+                    specializations: Some(&none),
+                    specialization_roots: None,
+                    defer_shared: true,
+                },
+                optimization,
+                Some(parts),
+            )
+        })
+        .map_err(|_| "cannot lower executable")?;
+    let shared = std::mem::take(&mut module.required_instances);
+    let (objects, _, _) =
+        compile_executable_object(&mut module, link.target, link.output, link.options, timings)?;
+    drop(module);
+    let link = ExecutableLink {
+        objects: &objects,
+        ..link
+    };
+    let live = (inputs.live_only)
+        .then(|| {
+            let mut live = timings.time("specialization probe link", || {
+                with_executable_inputs(&link, |inputs| {
+                    probe_specialization_imports(inputs, link.native)
+                })
+            })?;
+            // The probe leaves out what only the deferred instances reach, and
+            // they can call back into the executable's own objects.
+            let own = undefined_symbols(objects.iter().map(AsRef::as_ref))?;
+            live.extend(
+                own.iter()
+                    .filter_map(|name| name.strip_prefix('_'))
+                    .map(str::to_owned),
+            );
+            Ok::<_, String>(live)
+        })
+        .transpose()?;
+
+    // The instances are lowered without the executable's crate, so that
+    // nothing of it can reach an object that outlives an edit.
+    let (state, types, mut imported) = timings.time("shared instance dependency IR", || {
+        let state = DependencyState::new()?;
+        let mut state = if inputs.defer_closures {
+            state.load_deferred_inputs(inputs.dependencies, false, true)?
+        } else {
+            let defer = dependencies::defers_dependency_mir();
+            state.load_inputs(inputs.dependencies, false, defer, false)?
+        };
+        if state.items.counts() != inputs.dependency_counts {
+            return Err("the dependency graph changed during the build".to_owned());
+        }
+        state.required_instances.extend(shared);
+        let (types, imported) = prepare_semantics(&mut state)?;
+        Ok((state, types, imported))
+    })?;
+    if imported.required_instances().is_empty() {
+        return link_executable(link, timings);
+    }
+    let (hashes, crates) = specialization_crates(&state);
+    let lowered = specialization_object::lower_dependencies(
+        (state.items, &types, &mut imported),
+        &native,
+        live.as_ref(),
+        flux_codegen::Compilation {
+            kind: flux_codegen::OutputKind::DependencySpecializations,
+            crate_hashes: &hashes,
+            imported: &crates,
+            required_functions: &[],
+            required_instances: &[],
+            ..inputs.compilation
+        },
+        optimization,
+        timings,
+    )
+    .ok_or("cannot lower shared instances")?;
+    drop((imported, types));
+    let mut object = (inputs.cache)
+        .compile_lowered(
+            lowered,
+            link.output,
+            (
+                link.target,
+                link.options.object_options(),
+                library_units(link.options)?,
+            ),
+            timings,
+        )
+        .ok_or("cannot compile shared instances")?;
+    let output = link.output;
+    let result = link_executable(
+        ExecutableLink {
+            specialization: Some(&object),
+            ..link
+        },
+        timings,
+    )?;
+    object.publish(output, timings);
+    Ok(result)
+}

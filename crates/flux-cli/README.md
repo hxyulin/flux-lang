@@ -315,6 +315,9 @@ direct library covers the executable's full dependency graph, that library
 prepares the object before the executable compiles. Multiple executables can
 reuse it. Other dependency graphs keep one object per executable. Changes to
 checked dependencies or compiler identity replace the corresponding object.
+Debug builds keep a similar object per executable. It also has the library and
+built-in instances that the executable itself reaches, so an edit compiles only
+what depends on the executable's crate.
 For native-link experiments, `FLUX_EXPERIMENTAL_NATIVE_LINK=cutoff` forces
 separate linking with this cutoff, and `FLUX_EXPERIMENTAL_NATIVE_LINK=separate`
 forces separate linking with ordinary MIR traversal.

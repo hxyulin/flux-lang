@@ -1285,29 +1285,88 @@ fn native_executable_reuses_current_dependency_specializations() {
     assert_ne!(std::fs::read(&debug).unwrap()[..32], compact_object[..32]);
 }
 
+/// An executable in the debug profile with one path dependency, built by a
+/// compiler that has its own built-in suite.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct DebugApp {
+    f: Fixture,
+    wrapper: std::path::PathBuf,
+    _staged: scratch::Scratch,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl DebugApp {
+    const WRITTEN: &str = "dependency specialization cache write";
+    const REUSED: &str = "reused compiled dependency specializations";
+
+    fn new(helper: &str) -> Self {
+        let (staged, wrapper) = staged_compiler();
+        let f = Fixture::new();
+        f.write(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+             [dependencies]\nhelper={path='helper'}\n\
+             [profile.dev]\npanic='abort'\n",
+        );
+        f.write(
+            "Cargo.lock",
+            "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
+             [[package]]\nname='helper'\nversion='0.1.0'\n",
+        );
+        f.write(
+            "helper/Cargo.toml",
+            "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        f.write("helper/src/lib.rs", helper);
+        Self {
+            f,
+            wrapper,
+            _staged: staged,
+        }
+    }
+
+    /// Builds `main` and compares the program's output.
+    fn build(&self, main: &str, expected: &str) -> String {
+        self.f.write("src/main.rs", main);
+        let mut command = self.f.command_from(&self.wrapper, &["--timings"], "");
+        command
+            .env_remove("FLUX_BUILTINS_SOURCE")
+            .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
+            .env("FLUX_DAEMON", "0");
+        let built = support::process::run(
+            &mut command,
+            self.f.path(),
+            "build",
+            Duration::from_secs(120),
+        )
+        .completed();
+        support::oracle::success(&built, "debug build");
+        self.f.run(expected.as_bytes());
+        String::from_utf8(built.stderr).unwrap()
+    }
+
+    fn writes(&self, main: &str, expected: &str) {
+        let log = self.build(main, expected);
+        assert!(log.contains(Self::WRITTEN), "{log}");
+        assert!(!log.contains(Self::REUSED), "{log}");
+    }
+
+    /// Reuses the kept object and returns how many instances it lacked.
+    fn reuses(&self, main: &str, expected: &str) -> usize {
+        let log = self.build(main, expected);
+        assert!(log.contains(Self::REUSED), "{log}");
+        assert!(!log.contains(Self::WRITTEN), "{log}");
+        let (count, _) = (log.split_once("the kept object lacks "))
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .unwrap_or_else(|| panic!("{log}"));
+        count.parse().unwrap()
+    }
+}
+
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn a_debug_edit_that_reaches_new_dependency_code_rebuilds_its_instances() {
-    let f = Fixture::new();
-    let (_staged, wrapper) = staged_compiler();
-    f.write(
-        "Cargo.toml",
-        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
-         [dependencies]\nhelper={path='helper'}\n\
-         [profile.dev]\npanic='abort'\n",
-    );
-    f.write(
-        "Cargo.lock",
-        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
-         [[package]]\nname='helper'\nversion='0.1.0'\n",
-    );
-    f.write(
-        "helper/Cargo.toml",
-        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
-    );
-    f.write(
-        "helper/src/lib.rs",
-        "use std::collections::{BTreeMap, VecDeque};\n\
+fn debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate() {
+    let helper = "use std::collections::{BTreeMap, VecDeque};\n\
          pub struct Row(pub u8, pub u64);\n\
          pub fn queue() -> u64 {\n\
              let mut rows = VecDeque::new();\n\
@@ -1318,39 +1377,152 @@ fn a_debug_edit_that_reaches_new_dependency_code_rebuilds_its_instances() {
              let mut rows = BTreeMap::new();\n\
              for i in 0..50 { rows.insert(i, Row(i, 3)); }\n\
              rows.values().map(|row| row.1).sum()\n\
-         }\n",
+         }\n\
+         pub fn show<T: std::fmt::Debug>(value: &T) -> String { format!(\"<{value:?}>\") }\n";
+    let app = DebugApp::new(helper);
+    let main = |body: &str| format!("fn main() {{ {body} }}\n");
+    app.writes(&main("println!(\"{}\", helper::queue());"), "80\n");
+    // Nothing is left to compile but the edited function.
+    let lacked = app.reuses(&main("println!(\"sum {}\", helper::queue());"), "sum 80\n");
+    assert_eq!(lacked, 0);
+    // The object serves what the dependency's own object needs, also where
+    // nothing called it before.
+    app.reuses(&main("println!(\"{}\", helper::map());"), "150\n");
+    // A new shared instance is compiled with the crate until the object is
+    // built again.
+    let lacked = app.reuses(
+        &main(
+            "let mut v = std::collections::VecDeque::new(); v.push_back([7u16; 3]); \
+             println!(\"{} {}\", helper::show(&v), helper::queue());",
+        ),
+        "<[[7, 7, 7]]> 80\n",
     );
-    let build = |body: &str, expected: &str| {
-        f.write("src/main.rs", &format!("fn main() {{ {body} }}\n"));
-        let mut command = f.command_from(&wrapper, &["--timings"], "");
-        command
-            .env_remove("FLUX_BUILTINS_SOURCE")
-            .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
-            .env("FLUX_DAEMON", "0");
-        let built =
-            support::process::run(&mut command, f.path(), "build", Duration::from_secs(120))
-                .completed();
-        support::oracle::success(&built, "debug build");
-        f.run(expected.as_bytes());
-        String::from_utf8(built.stderr).unwrap()
+    assert!(lacked > 0);
+    // The dependency's code is part of the object's key.
+    app.f.write(
+        "helper/src/lib.rs",
+        &helper
+            .replace("Row(i, 2)", "Row(i, 5)")
+            .replace("<{value:?}>", "({value:?})"),
+    );
+    app.writes(
+        &main("println!(\"{} {}\", helper::show(&[1u8, 2]), helper::queue());"),
+        "([1, 2]) 200\n",
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn kept_instances_never_hold_code_of_the_edited_crate() {
+    let app = DebugApp::new(
+        "pub trait Name { const SIZE: usize; fn name(&self) -> String; }\n\
+         impl Name for u8 { const SIZE: usize = 1; fn name(&self) -> String { \"u8\".into() } }\n\
+         pub fn twice<T: Name>(value: &T) -> String {\n\
+             format!(\"{}{}{}\", value.name(), T::SIZE, value.name())\n\
+         }\n\
+         pub fn call(f: &dyn Fn(u32) -> u32) -> u32 { f(1) + f(2) }\n\
+         pub fn make<T: Default + std::fmt::Debug>() -> String { format!(\"{:?}\", T::default()) }\n",
+    );
+    // Every part that an edit changes below reaches the program through a
+    // generic function or a vtable of the dependency or of `std`.
+    let main = |field: &str, size: usize, name: &str, factor: u32, hash: &str| {
+        format!(
+            "use std::collections::HashMap;\n\
+             use std::hash::{{Hash, Hasher}};\n\
+             #[derive(Debug, Default, Clone, PartialEq, Eq)]\n\
+             struct Own {{ {field}: u16 }}\n\
+             impl Hash for Own {{ fn hash<H: Hasher>(&self, h: &mut H) {{ {hash} }} }}\n\
+             impl helper::Name for Own {{\n\
+                 const SIZE: usize = {size};\n\
+                 fn name(&self) -> String {{ \"{name}\".into() }}\n\
+             }}\n\
+             static HASHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);\n\
+             fn seen() {{ HASHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }}\n\
+             fn main() {{\n\
+                 let mut map = HashMap::new();\n\
+                 map.insert(Own {{ {field}: 3 }}, vec![1u8]);\n\
+                 map.entry(Own {{ {field}: 3 }}).or_default().push(2);\n\
+                 println!(\"{{map:?}} {{}}\", HASHED.load(std::sync::atomic::Ordering::Relaxed) > 0);\n\
+                 println!(\"{{}} {{}}\", helper::twice(&Own::default()), helper::twice(&7u8));\n\
+                 println!(\"{{}}\", helper::call(&|x| x * {factor}));\n\
+                 println!(\"{{}} {{}}\", helper::make::<Own>(), helper::make::<Vec<Own>>());\n\
+                 let mut items = vec![Own {{ {field}: 2 }}, Own {{ {field}: 1 }}];\n\
+                 items.sort_by_key(|own| own.{field} * {factor});\n\
+                 println!(\"{{items:?}}\");\n\
+             }}\n"
+        )
     };
-    let written = "dependency specialization cache write";
-    let reused = "reused compiled dependency specializations";
-    let first = build("println!(\"{}\", helper::queue());", "80\n");
-    assert!(first.contains(written), "{first}");
-    let edited = build("println!(\"sum {}\", helper::queue());", "sum 80\n");
-    assert!(
-        edited.contains(reused) && !edited.contains(written),
-        "{edited}"
+    let count = "seen(); h.write_u8(1)";
+    app.writes(
+        &main("a", 2, "x", 10, count),
+        "{Own { a: 3 }: [1, 2]} true\nx2x u81u8\n30\nOwn { a: 0 } []\n\
+         [Own { a: 1 }, Own { a: 2 }]\n",
     );
-    // Nothing called `map`, so the kept object lacks its instances.
-    let extended = build("println!(\"{}\", helper::map());", "150\n");
-    assert!(extended.contains(written), "{extended}");
-    let again = build("println!(\"sum {}\", helper::map());", "sum 150\n");
-    assert!(
-        again.contains(reused) && !again.contains(written),
-        "{again}"
+    app.reuses(
+        &main("b", 44, "yy", 7, "h.write_u16(self.b)"),
+        "{Own { b: 3 }: [1, 2]} false\nyy44yy u81u8\n21\nOwn { b: 0 } []\n\
+         [Own { b: 1 }, Own { b: 2 }]\n",
     );
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn kept_instances_use_the_global_allocator_of_the_executable() {
+    let app = DebugApp::new("pub fn list() -> Vec<u32> { (0..10).collect() }\n");
+    let main = |count: &str, allocator: &str| {
+        format!(
+            "use std::alloc::{{GlobalAlloc, Layout, System}};\n\
+             use std::sync::atomic::{{AtomicUsize, Ordering}};\n\
+             static CALLS: AtomicUsize = AtomicUsize::new(0);\n\
+             struct Counting;\n\
+             unsafe impl GlobalAlloc for Counting {{\n\
+                 unsafe fn alloc(&self, layout: Layout) -> *mut u8 {{\n\
+                     CALLS.fetch_add({count}, Ordering::Relaxed);\n\
+                     unsafe {{ System.alloc(layout) }}\n\
+                 }}\n\
+                 unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {{\n\
+                     unsafe {{ System.dealloc(at, layout) }}\n\
+                 }}\n\
+             }}\n\
+             {allocator}\n\
+             fn main() {{\n\
+                 let before = CALLS.load(Ordering::Relaxed);\n\
+                 let boxed = Box::new(5u64);\n\
+                 let used = CALLS.load(Ordering::Relaxed) - before;\n\
+                 println!(\"{{boxed}} {{}} {{used}}\", helper::list().len());\n\
+             }}\n"
+        )
+    };
+    app.writes(
+        &main("1", "#[global_allocator] static A: Counting = Counting;"),
+        "5 10 1\n",
+    );
+    app.reuses(
+        &main("100", "#[global_allocator] static A: Counting = Counting;"),
+        "5 10 100\n",
+    );
+    // Without an allocator of its own the program uses the system's.
+    app.reuses(&main("1", "static A: Counting = Counting;"), "5 10 0\n");
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn an_edit_that_repeats_many_instances_renews_the_kept_object() {
+    let app = DebugApp::new("pub fn one() -> usize { 1 }\n");
+    let main = |sizes: std::ops::Range<usize>, first: usize| {
+        let lists: String = sizes
+            .map(|size| format!("total += std::hint::black_box(vec![[1u8; {size}]; 2]).len();"))
+            .collect();
+        format!(
+            "fn main() {{ let mut total = helper::one() * {first}; {lists} println!(\"{{total}}\"); }}\n"
+        )
+    };
+    app.writes(&main(1..2, 1), "3\n");
+    let lacked = app.reuses(&main(1..120, 1), "239\n");
+    assert!(lacked > 256, "{lacked}");
+    // The next build compiles those instances once more, to keep them.
+    app.writes(&main(1..120, 2), "240\n");
+    assert_eq!(app.reuses(&main(1..120, 3), "241\n"), 0);
 }
 
 #[test]

@@ -1000,6 +1000,7 @@ fn load_checked_with_resolver(
                 SignatureInput::Standalone
             },
             None,
+            false,
         ),
     )?;
     Ok(Loaded {
@@ -1143,6 +1144,7 @@ impl DecodedHir<'_> {
 
 struct LoadedIr {
     required_instances: Vec<flux_ty::Instance>,
+    requirement_count: usize,
     function_summary: Option<flux_mir::imported::FunctionSummary>,
 }
 
@@ -1158,7 +1160,7 @@ fn load_ir(
     mir: &mut FileMir,
     dependency: &Dependency,
     ids: IdMap,
-    (signature_input, defer): (SignatureInput, Option<(&Resolved, bool)>),
+    (signature_input, defer, count_requirements): (SignatureInput, Option<(&Resolved, bool)>, bool),
 ) -> Result<LoadedIr, String> {
     let ids = match signature_input {
         SignatureInput::Append(Some(rows)) => {
@@ -1178,7 +1180,13 @@ fn load_ir(
             types.ids
         }
     };
-    let (required_instances, ids) = decode_requirements(items, artifact.requirements(), ids)?;
+    let requirements = artifact.requirements();
+    let requirement_count = requirement_count(requirements)?;
+    let (required_instances, ids) = if count_requirements {
+        (Vec::new(), ids)
+    } else {
+        decode_requirements(items, requirements, ids)?
+    };
     let records = artifact.section(6)?;
     let mir_bytes = artifact.section(8)?;
     let source = defer
@@ -1257,6 +1265,7 @@ fn load_ir(
     };
     Ok(LoadedIr {
         required_instances,
+        requirement_count,
         function_summary,
     })
 }
@@ -1584,7 +1593,7 @@ impl Resolved {
             &mut mir,
             &dependency,
             ids,
-            (SignatureInput::Standalone, None),
+            (SignatureInput::Standalone, None, false),
         )?;
         Ok((
             flux_ty::TypedFile {
@@ -1638,6 +1647,33 @@ impl Resolved {
                 range: 0..object.len(),
             })
             .collect())
+    }
+
+    /// What this archive's object requires, decoded with the items of the
+    /// loaded crate and of the crates before it.
+    fn required_instances(
+        &self,
+        items: &ItemTree,
+        loaded: &Dependency,
+        prior: &[Dependency],
+    ) -> Result<Vec<flux_ty::Instance>, String> {
+        let requirements = self.requirements()?;
+        if requirements.as_ref() == 0u32.to_le_bytes() {
+            return Ok(Vec::new());
+        }
+        let hashes = &self.manifest.dependencies;
+        let mut ids = IdMap::for_dependencies(hashes.len()).map_err(|e| e.to_string())?;
+        (loaded.indices)
+            .add_decode_mapping(&mut ids, loaded.krate, 0)
+            .map_err(|e| e.to_string())?;
+        for (index, hash) in hashes.iter().enumerate() {
+            let imported = (prior.iter().find(|d| &d.hash == hash))
+                .ok_or("an object requirement names an unknown dependency")?;
+            (imported.indices)
+                .add_decode_mapping(&mut ids, imported.krate, (index + 1) as u32)
+                .map_err(|e| e.to_string())?;
+        }
+        decode_requirements(items, &requirements, ids).map(|(instances, _)| instances)
     }
 
     fn append_native_objects(
@@ -2316,6 +2352,11 @@ pub struct DependencyState {
     pub dependencies: Vec<Dependency>,
     pub objects: Vec<(std::path::PathBuf, ObjectBytes)>,
     pub required_instances: Vec<flux_ty::Instance>,
+    /// How many instances the loaded objects require.
+    pub(crate) requirement_count: usize,
+    /// Counts the required instances without decoding them.
+    /// [`DependencyInputs::required_instances`] can do that later.
+    pub(crate) count_requirements: bool,
     pub function_summaries: flux_mir::imported::ImportedFunctionSummaries,
     /// Exact identities in the order of the explicit paths passed to `load`.
     pub roots: Vec<[u8; 32]>,
@@ -2446,27 +2487,30 @@ impl DependencyInputs {
             dep.hash = artifact.manifest.hash;
             dep.content = artifact.manifest.content;
             dep.native_namespace = artifact.native_namespace();
-            let requirements = artifact.requirements().ok()?;
-            if requirements.as_ref() == 0u32.to_le_bytes() {
-                continue;
-            }
-            let hashes = &artifact.manifest.dependencies;
-            let mut ids = IdMap::for_dependencies(hashes.len()).ok()?;
-            dep.indices
-                .add_decode_mapping(&mut ids, dep.krate, 0)
-                .ok()?;
-            for (index, hash) in hashes.iter().enumerate() {
-                let imported = prior.iter().find(|d| &d.hash == hash)?;
-                imported
-                    .indices
-                    .add_decode_mapping(&mut ids, imported.krate, (index + 1) as u32)
-                    .ok()?;
-            }
-            let (instances, _) = decode_requirements(&state.items, &requirements, ids).ok()?;
+            let instances = artifact.required_instances(&state.items, dep, prior).ok()?;
+            state.requirement_count += instances.len();
             state.required_instances.extend(instances);
         }
         state.objects = self.native_objects().ok()?;
         Some(())
+    }
+
+    /// Decodes what the objects require. `dependencies` are the loaded
+    /// counterparts of these inputs, after the built-in crates.
+    pub(crate) fn required_instances(
+        &self,
+        items: &ItemTree,
+        dependencies: &[Dependency],
+    ) -> Result<Vec<flux_ty::Instance>, String> {
+        let prefix = (dependencies.len())
+            .checked_sub(self.artifacts.len())
+            .ok_or("dependency inputs do not match the loaded graph")?;
+        let mut instances = Vec::new();
+        for (i, artifact) in self.artifacts.iter().enumerate() {
+            let (prior, rest) = dependencies.split_at(prefix + i);
+            instances.extend(artifact.required_instances(items, &rest[0], prior)?);
+        }
+        Ok(instances)
     }
 
     /// Each validated metadata checksum binds all sections, including the
@@ -2825,25 +2869,24 @@ impl DependencyState {
             dependencies,
             objects: Vec::new(),
             required_instances: Vec::new(),
+            requirement_count: 0,
+            count_requirements: false,
             function_summaries: Default::default(),
             roots: Vec::new(),
         })
     }
 
     fn prefix_dependencies(items: &ItemTree, compiler: &[u8; 32]) -> Vec<Dependency> {
-        items
-            .crates
-            .iter()
+        (items.crates.iter().zip(CrateIndices::collect_all(items)))
             .enumerate()
-            .map(|(i, data)| {
-                let krate = CrateId(i as u32);
+            .map(|(i, (data, indices))| {
                 let hash = embedded_hash(compiler, data.name.as_str());
                 Dependency {
-                    krate,
+                    krate: CrateId(i as u32),
                     hash,
                     content: hash,
                     native_namespace: None,
-                    indices: CrateIndices::collect(items, krate),
+                    indices,
                 }
             })
             .collect()
@@ -2952,6 +2995,8 @@ impl DependencyState {
                 dependencies: self.dependencies.clone(),
                 objects: Vec::new(),
                 required_instances: self.required_instances.clone(),
+                requirement_count: self.requirement_count,
+                count_requirements: self.count_requirements,
                 function_summaries: self.function_summaries.clone(),
                 roots: Vec::new(),
             })
@@ -3074,7 +3119,7 @@ impl DependencyState {
         self.roots.clone_from(&inputs.roots);
         let artifacts = &inputs.artifacts[range];
         let total = flux_codegen::workers::limit().get();
-        let workers = total.min(artifacts.len() / 4);
+        let workers = total.min(artifacts.len() / 2);
         if workers <= 1 {
             for artifact in artifacts {
                 self.append_dependency(artifact, None, &resolver, flags)?;
@@ -3238,10 +3283,12 @@ impl DependencyState {
                 (
                     SignatureInput::Append(signatures),
                     defer_functions.then_some((artifact, defer_closures)),
+                    self.count_requirements,
                 ),
             )
             .map_err(context)?;
             self.required_instances.extend(ir.required_instances);
+            self.requirement_count += ir.requirement_count;
             self.function_summaries
                 .append(ir.function_summary, &dependency.indices.functions);
             if link_dependency_objects {
@@ -4644,6 +4691,14 @@ fn validate_linkage(
         requirements: end - requirements.len()..end,
         requirements_digest: *blake3::hash(requirements).as_bytes(),
     })
+}
+
+/// The length of an encoded instance list.
+fn requirement_count(bytes: &[u8]) -> Result<usize, String> {
+    let count = bytes
+        .first_chunk()
+        .ok_or("invalid object requirement list")?;
+    Ok(u32::from_le_bytes(*count) as usize)
 }
 
 fn decode_requirements(

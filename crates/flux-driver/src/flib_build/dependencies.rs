@@ -20,6 +20,8 @@ pub(super) struct CompileMode {
     pub(super) retain_build_dependencies: bool,
     pub(super) native_producer: bool,
     pub(super) defer_closures: bool,
+    /// An executable can continue the graph that its package library loaded.
+    pub(super) native_prefix: bool,
     pub(super) defer_link_closures: bool,
     pub(super) build_prefix: bool,
     pub(super) archive_read: semantic::ArchiveRead,
@@ -27,6 +29,8 @@ pub(super) struct CompileMode {
     pub(super) overlap: bool,
     pub(super) units: std::num::NonZeroUsize,
     pub(super) cache_specializations: bool,
+    /// The kept object also has the instances that the executable shares.
+    pub(super) keep_shared: bool,
     pub(super) native_snapshot: bool,
     pub(super) retain_native_dependencies: bool,
     pub(super) retain_checked_build: bool,
@@ -80,7 +84,11 @@ impl CompileMode {
         // objects reads a dependency's closures when it first reaches one.
         let defer_closures =
             (defer_functions && (metadata_only || !link_dependency_objects)) || native_producer;
-        let defer_link_closures = link_dependency_objects && native_deferred;
+        let native_prefix = link_dependency_objects && native_deferred;
+        let defer_link_closures = link_dependency_objects
+            && defer_functions
+            && std::env::var_os("FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES")
+                .is_none_or(|value| value != "0");
         // An unoptimized whole program and its package library load their
         // common dependencies the same way, so the executable can start from
         // the library's loaded graph.
@@ -109,6 +117,7 @@ impl CompileMode {
             && link_dependency_objects
             && units.get() == 1
             && native_cutoff_enabled();
+        let keep_shared = cache_specializations && keeps_shared_instances(options);
         let native_snapshot = native_deferred
             && split_archives
             && units.get() == 1
@@ -135,6 +144,7 @@ impl CompileMode {
             retain_build_dependencies,
             native_producer,
             defer_closures,
+            native_prefix,
             defer_link_closures,
             build_prefix,
             archive_read,
@@ -142,6 +152,7 @@ impl CompileMode {
             overlap,
             units,
             cache_specializations,
+            keep_shared,
             native_snapshot,
             retain_native_dependencies,
             retain_checked_build,
@@ -159,6 +170,8 @@ pub(super) struct LoadedDependencies<'a> {
     pub(super) prior_content: Option<[u8; 32]>,
     pub(super) specialization_checksums: Option<Vec<u8>>,
     pub(super) demand_inputs: Option<semantic::DependencyInputs>,
+    /// What an object of shared instances is built from.
+    pub(super) shared_inputs: Option<semantic::DependencyInputs>,
     pub(super) check_dependencies: Option<CheckDependencies>,
     pub(super) body_checksums: Option<Vec<u8>>,
     pub(super) delta_checksum: Option<Vec<u8>>,
@@ -190,12 +203,14 @@ pub(super) fn load_dependency_stage<'a>(
         retain_build_dependencies,
         native_producer,
         defer_closures,
+        native_prefix,
         defer_link_closures,
         build_prefix,
         archive_read,
         workers,
         overlap,
         cache_specializations,
+        keep_shared,
         native_snapshot,
         retain_native_dependencies,
         retain_checked_build,
@@ -251,8 +266,14 @@ pub(super) fn load_dependency_stage<'a>(
                     |(manifest, recheck, exact)| (recheck, exact, Some(manifest.content)),
                 )
             };
-            let specialization_checksums =
-                (cache_specializations && all_linkable).then(|| dependencies.checksums());
+            let specialization_checksums = (cache_specializations && all_linkable).then(|| {
+                let checksums = dependencies.checksums();
+                // Without dependencies the instances come from the built-ins.
+                match crate::builtins::payload_checksum() {
+                    Some(builtins) if keep_shared && checksums.is_empty() => builtins.to_vec(),
+                    _ => checksums,
+                }
+            });
             // Changed dependency metadata is loaded, and so validated, up
             // front, even when its interface leaves this crate's check valid.
             let defer_ir = recheck != Recheck::Full && exact;
@@ -387,7 +408,7 @@ pub(super) fn load_dependency_stage<'a>(
                 }
                 (state, Some(CheckDependencies::Cached(types, mir)))
             } else {
-                let mut state = if (check || defer_link_closures || build_prefix)
+                let mut state = if (check || native_prefix || build_prefix)
                     && !defer_ir
                     && let Some((prefix, count)) = libraries
                         .cache
@@ -419,13 +440,15 @@ pub(super) fn load_dependency_stage<'a>(
                     }
                     extended
                 } else {
-                    let state = match state {
+                    let mut state = match state {
                         Some(state) => state,
                         None => crate::flib::time(
                             "dependency state initialization",
                             DependencyState::new,
                         )?,
                     };
+                    // An object of shared instances covers the requirements.
+                    state.count_requirements = keep_shared;
                     if checked_only
                         && defer_closures
                         && !defer_ir
@@ -483,8 +506,11 @@ pub(super) fn load_dependency_stage<'a>(
                     .experimental_front_end_checksums()
                     .unwrap_or(exact)
             });
-            let (deferred, demand_inputs) = if defer_ir {
-                (Some(dependencies), None)
+            let (deferred, demand_inputs, shared_inputs) = if defer_ir {
+                (Some(dependencies), None, None)
+            } else if keep_shared {
+                let shared = specialization_checksums.is_some().then_some(dependencies);
+                (None, None, shared)
             } else {
                 // A daemon retaining native inputs can also relink smaller
                 // graphs when a library edit leaves the requirements intact.
@@ -492,7 +518,7 @@ pub(super) fn load_dependency_stage<'a>(
                     && (native_graph
                         || large_specialization_graph(&state)
                         || retain_native_dependencies && !state.required_instances.is_empty());
-                (None, demand.then_some(dependencies))
+                (None, demand.then_some(dependencies), None)
             };
             Ok::<_, String>(LoadedDependencies {
                 state,
@@ -504,6 +530,7 @@ pub(super) fn load_dependency_stage<'a>(
                 prior_content,
                 specialization_checksums,
                 demand_inputs,
+                shared_inputs,
                 check_dependencies,
                 body_checksums,
                 delta_checksum,

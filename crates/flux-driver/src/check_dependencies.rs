@@ -147,6 +147,8 @@ impl Key {
                     dependencies: snapshot.dependencies.clone(),
                     objects: Vec::new(),
                     required_instances: Vec::new(),
+                    requirement_count: 0,
+                    count_requirements: false,
                     function_summaries: Default::default(),
                     roots: roots.to_vec(),
                 },

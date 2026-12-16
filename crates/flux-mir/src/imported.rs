@@ -369,6 +369,10 @@ impl ImportedMir {
         Ok(self)
     }
 
+    pub fn required_instances(&self) -> &[flux_ty::Instance] {
+        &self.required_instances
+    }
+
     /// Uses the per-archive summaries when collecting dependency roots.
     pub fn with_function_summaries(mut self, summaries: ImportedFunctionSummaries) -> Self {
         self.function_summaries = Some(summaries);

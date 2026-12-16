@@ -239,6 +239,12 @@ impl Cache {
         Some(Self { key, object })
     }
 
+    /// A cache whose object is to be built.
+    pub(super) fn empty(checksums: &[u8], options: crate::BuildOptions) -> Option<Self> {
+        let key = Self::key(checksums, options)?;
+        Some(Self { key, object: None })
+    }
+
     pub(super) fn key(checksums: &[u8], options: crate::BuildOptions) -> Option<[u8; 32]> {
         if checksums.is_empty() {
             return None;
@@ -468,6 +474,7 @@ pub(super) fn lower_dependencies(
                         dependencies: native,
                         specializations: None,
                         specialization_roots: roots,
+                        defer_shared: false,
                     },
                     optimization,
                     None,
@@ -630,6 +637,12 @@ impl Specializations {
             remember(&self.payload, None);
         }
         self.publish(&demand_path(output), timings);
+    }
+
+    /// Removes the kept object, so that the next build makes a new one.
+    pub(super) fn discard(&mut self, output: &Path) {
+        let _ = std::fs::remove_file(cache_path(output));
+        self.publish = false;
     }
 
     pub(super) fn publish(&mut self, output: &Path, timings: &mut Timings) {

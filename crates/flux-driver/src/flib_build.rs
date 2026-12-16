@@ -289,6 +289,7 @@ enum CheckDependencies {
 mod dependencies;
 mod native;
 mod publication;
+mod shared_instances;
 use dependencies::{CompileMode, LoadedDependencies, load_dependency_stage};
 use semantic::{ArchiveRead, Recheck};
 
@@ -449,6 +450,7 @@ pub fn compile_native_pipelined(
         units,
         retain_native_dependencies,
         retain_checked_build,
+        keep_shared,
         ..
     } = mode;
     let native_ahead = (kind == CrateType::Bin && !metadata_only && !checked_only)
@@ -508,6 +510,7 @@ pub fn compile_native_pipelined(
         prior_content,
         specialization_checksums,
         demand_inputs,
+        shared_inputs,
         check_dependencies,
         body_checksums,
         delta_checksum,
@@ -541,7 +544,7 @@ pub fn compile_native_pipelined(
     if capability == Capability::Object && !whole_program && !all_linkable {
         return Err("a dependency Fluxlib has no native object".into());
     }
-    let specialization_cache = specialization_checksums.as_deref().and_then(|checksums| {
+    let mut specialization_cache = specialization_checksums.as_deref().and_then(|checksums| {
         timings.time("dependency specialization cache read", || {
             specialization_object::Cache::open(output, checksums, specializations, options)
         })
@@ -560,6 +563,11 @@ pub fn compile_native_pipelined(
             )
         })
     });
+    let live_instances_only = large_specialization_graph(&state);
+    let shared_cache = (specialization_cache.as_ref())
+        .is_some_and(|cache| keep_shared && cache.needs_build())
+        .then(|| specialization_cache.take())
+        .flatten();
     let dependency_items = (demand_cache.is_none()
         && specialization_cache
             .as_ref()
@@ -1175,7 +1183,7 @@ pub fn compile_native_pipelined(
         crate::builtins::active().is_some_and(|suite| suite.use_object(options.optimized()));
     let specialization_inputs = specialization_cache
         .filter(|_| demand_cache.is_none())
-        .filter(|_| !roots.instances.is_empty())
+        .filter(|_| keep_shared || !roots.instances.is_empty())
         .and_then(|cache| {
             let inputs = match &mut imported {
                 DependencyMir::Owned(imported) => {
@@ -1416,12 +1424,13 @@ pub fn compile_native_pipelined(
             required_instances,
             builtin_object,
         });
+        let mut outgrown = false;
         if let Some((native_symbols, mut specializations)) = specialization_inputs {
             let result = (|| {
                 let mut compilation =
                     compilation.expect("separate executable uses checked dependencies");
                 let roots;
-                if demand_cache.is_some() && !options.optimized() {
+                if (keep_shared || demand_cache.is_some()) && !options.optimized() {
                     roots =
                         executable_roots(compilation.required_functions, hir.items.core.functions);
                     compilation.required_functions = &roots;
@@ -1451,6 +1460,7 @@ pub fn compile_native_pipelined(
                                 dependencies: &native_symbols,
                                 specializations: Some(specializations.symbols()),
                                 specialization_roots: None,
+                                defer_shared: false,
                             },
                             dependency_ordinals.as_deref(),
                             build_configuration.map(|_| flux_codegen::NativeRootReuse {
@@ -1472,6 +1482,11 @@ pub fn compile_native_pipelined(
                     lower(None)
                 }
                 .ok()?;
+                outgrown = keep_shared && shared_instances::outgrown(&module);
+                if keep_shared && options.timings {
+                    let count = module.repeated_instances();
+                    eprintln!("the kept object lacks {count} shared instances");
+                }
                 let root_bridge = module.native_edit_bridge();
                 let (objects, _, _) =
                     compile_executable_object(&mut module, target, output, options, &mut timings)
@@ -1503,8 +1518,55 @@ pub fn compile_native_pipelined(
                 if options.timings && specializations.reused() {
                     eprintln!("reused compiled dependency specializations");
                 }
+                if outgrown {
+                    // Collecting the instances again is cheaper than
+                    // compiling them after each edit.
+                    specializations.discard(output);
+                }
                 specializations.publish(output, &mut timings);
                 linked = Some(result);
+            }
+        }
+        // An edit can reach code that no object has. Build a new one then.
+        if linked.is_none()
+            && let Some(dependencies) = &shared_inputs
+            && let Some(compilation) = compilation
+            && let Some(cache) = shared_cache.or_else(|| {
+                specialization_object::Cache::empty(specialization_checksums.as_deref()?, options)
+            })
+        {
+            let required =
+                executable_roots(compilation.required_functions, hir.items.core.functions);
+            let inputs = shared_instances::Inputs {
+                cache,
+                dependencies,
+                dependency_counts,
+                live_only: live_instances_only,
+                defer_closures: defer_link_closures,
+                compilation: flux_codegen::Compilation {
+                    required_functions: &required,
+                    ..compilation
+                },
+                codegen: (&hir, &typed, &mir),
+            };
+            let link = ExecutableLink {
+                output,
+                target,
+                name: &input.name,
+                options,
+                native: &effective_native,
+                dependencies: &state.objects,
+                objects: &[] as &[Vec<u8>],
+                specialization: None,
+                image_revisions: None,
+                native_ahead: native_ahead.as_ref(),
+            };
+            match shared_instances::build(inputs, link, &mut timings) {
+                Ok(result) => linked = Some(result),
+                Err(error) if options.timings => {
+                    eprintln!("cannot keep shared instances: {error}");
+                }
+                Err(_) => {}
             }
         }
         if linked.is_none()
@@ -1592,6 +1654,18 @@ pub fn compile_native_pipelined(
         if linked.is_some() {
             None
         } else {
+            let required_instances;
+            let compilation = match (&shared_inputs, compilation) {
+                (Some(dependencies), Some(compilation)) => {
+                    required_instances =
+                        dependencies.required_instances(&hir.items, &state.dependencies)?;
+                    Some(flux_codegen::Compilation {
+                        required_instances: &required_instances,
+                        ..compilation
+                    })
+                }
+                (_, compilation) => compilation,
+            };
             let context = native::NativeCodegenContext {
                 mode: &mode,
                 output,
@@ -2114,16 +2188,17 @@ pub fn compile_native_pipelined(
     }
     // Large dependency graphs leave independent HIR, MIR and type tables to
     // release. Use a reserved slot once the output no longer borrows them.
-    if workers > 1 && state.dependencies.len() >= 32 {
+    if workers > 1 && (kind == CrateType::Bin || state.dependencies.len() >= 32) {
         let db = state.db;
-        if check {
-            // Nothing after a check needs this memory, so the check does
-            // not wait for it. A build does, also for a library it only
-            // writes metadata for: its next crate would hold its own
+        if check || kind == CrateType::Bin {
+            // Nothing after a check or an executable needs this memory, so
+            // the job does not wait for it. A library does, also one that
+            // only writes metadata: the next crate would hold its own
             // tables and these at once.
+            let inputs = (state.objects, shared_inputs, roots);
             let _ = std::thread::Builder::new().spawn(move || {
                 drop((mir, typed, loaded));
-                drop((hir, db));
+                drop((hir, db, inputs));
             });
         } else {
             std::thread::scope(|scope| {
@@ -2169,6 +2244,13 @@ fn debug_specializations(options: BuildOptions) -> bool {
             .is_none_or(|value| value != "0")
 }
 
+/// Whether the kept object also has the instances that the executable itself
+/// reaches. Asking for the experiment by name selects its demand probe.
+fn keeps_shared_instances(options: BuildOptions) -> bool {
+    debug_specializations(options)
+        && std::env::var_os("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS").is_none()
+}
+
 fn specialization_target(options: BuildOptions) -> bool {
     cfg!(all(target_arch = "aarch64", target_os = "macos"))
         && options.panic_strategy == flux_mir::PanicStrategy::Abort
@@ -2178,7 +2260,7 @@ fn specialization_target(options: BuildOptions) -> bool {
 fn large_specialization_graph(state: &DependencyState) -> bool {
     // Small graphs are cheaper to complete directly. Larger graphs can
     // provide many requirements from exports the link will discard.
-    state.required_instances.len() >= 4096
+    state.requirement_count >= 4096
 }
 
 // The specialization graph can omit libraries that precede other crates
@@ -2532,6 +2614,7 @@ fn specialize_on_demand(
                 dependencies: &native,
                 specializations: Some(symbols),
                 specialization_roots: None,
+                defer_shared: false,
             },
             link.options.object_options().optimization,
             parts,

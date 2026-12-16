@@ -913,6 +913,7 @@ fn supplied_runtime_hooks_are_declared() {
             dependencies: &Default::default(),
             specializations: Some(&supplied),
             specialization_roots: None,
+            defer_shared: false,
         },
         flux_codegen::ObjectOptimization::Tier(OptimizationTier::None),
         None,
