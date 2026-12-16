@@ -300,10 +300,13 @@ finds what it reaches from those rows and borrows the suite's bodies. Closures,
 constants, values, signatures and the item tree are decoded when the suite loads.
 The item tree and the signatures are split into parts of at most 1,024 and
 2,048 rows. Each part is a record of its own, and the item parts share one name
-table that comes before them. The loader decodes the parts on as many threads as
-the compilation may use, then joins them in order and builds the signature
-indexes. For a suite without a native object, a process other than the daemon
-keeps the archive buffer as the storage of the bodies it has not decoded yet.
+table that comes before them. The suite also stores the number of rows of every
+table, so a compilation can decode the rows of its dependencies, which refer to
+positions after the suite's, while the suite itself decodes. The loader decodes
+the parts on as many threads as the compilation may use, then joins them in
+order and builds the signature indexes. For a suite without a native object, a
+process other than the daemon keeps the archive buffer as the storage of the
+bodies it has not decoded yet.
 
 An atomically written `flux-builtins.flib.stamp` caches the suite file's own stat
 fields after staging, and the stat fields and hash of the executable that last

@@ -391,9 +391,15 @@ fn load_deferred_semantics(
     let mut checked = timings.time("deferred dependency IR", || {
         let state = DependencyState::new()?;
         if defer_closures {
-            state.load_deferred_inputs(&inputs, false, defer_functions)
+            state.load_deferred_inputs(&inputs, false, defer_functions, None)
         } else {
-            state.load_inputs(&inputs, false, defer_functions, link_dependency_objects)
+            state.load_inputs(
+                &inputs,
+                false,
+                defer_functions,
+                link_dependency_objects,
+                None,
+            )
         }
     })?;
     if checked.items.counts() != dependency_counts || checked.dependencies != dependencies {
@@ -2331,6 +2337,7 @@ pub fn prepare_library_specializations(
                     false,
                     dependencies::defers_dependency_mir(),
                     true,
+                    None,
                 )
             })
             .ok()?;
@@ -2931,13 +2938,14 @@ fn specialize_on_demand(
                     }
                     let state = DependencyState::new()?;
                     let mut state = if demand.defer_closures {
-                        state.load_deferred_inputs(graph, false, true)?
+                        state.load_deferred_inputs(graph, false, true, None)?
                     } else {
                         state.load_inputs(
                             graph,
                             false,
                             dependencies::defers_dependency_mir(),
                             false,
+                            None,
                         )?
                     };
                     let (types, imports) = prepare_semantics(&mut state)?;

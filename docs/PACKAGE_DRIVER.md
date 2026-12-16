@@ -250,8 +250,6 @@ stderr holds only the program's.
 - `FLUX_EXPERIMENT_SMALL_EXECUTABLE_UNITS=1` uses four backend units when
   an unoptimized, separately linked JIT executable has 512 to 2,047 lowered
   functions. An explicit `codegen-units` or `FLUX_BACKEND_UNITS` takes precedence.
-- `FLUX_EXPERIMENT_BUILTIN_OWNERSHIP=1` lets the daemon reuse the crate ownership
-  tables of its authenticated built-in suite when preparing a package check or build.
 - `FLUX_EXPERIMENT_LIBRARY_UNITS=1` reuses unchanged object files from a
   split debug library while its published interface stays the same.
 - With library units enabled, `FLUX_EXPERIMENT_STABLE_LIBRARY_SYMBOLS=1`

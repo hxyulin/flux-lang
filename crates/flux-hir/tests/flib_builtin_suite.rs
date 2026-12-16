@@ -1,7 +1,7 @@
 //! Trusted suites preserve the complete compiler prefix without source lowering.
 use flux_hir::flib::{
-    Decode, Decoder, Encode, Encoder, read_builtin_suite, read_items, write_builtin_suite,
-    write_items,
+    CrateIndices, Decode, Decoder, Encode, Encoder, ItemArchiveLayout, read_builtin_sources,
+    read_builtin_suite, read_items, write_builtin_suite, write_items,
 };
 use flux_hir::{Core, CrateId, SourceCrate, SourceDb};
 use flux_intern::Symbol;
@@ -17,6 +17,11 @@ fn trusted_prefix_preserves_ids_roles_files_and_source_graph_resolution() {
     let mut decoder = Decoder::new(&bytes);
     let (mut loaded_db, loaded) = read_builtin_suite(&mut decoder).unwrap();
     decoder.finish().unwrap();
+    // What a load knows before it decodes the rows must match the rows.
+    let sources = read_builtin_sources(&mut Decoder::new(&bytes)).unwrap();
+    assert_eq!(**sources.indices(), CrateIndices::collect_all(&loaded));
+    assert!(sources.layout() == ItemArchiveLayout::new(&loaded));
+    assert_eq!(sources.db().files().count(), loaded_db.files().count());
     let mut fork = loaded_db.fork();
     let before = loaded_db.files().count();
     fork.add("fork-only.rs", "fn detached() {}");

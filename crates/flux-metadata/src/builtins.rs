@@ -70,6 +70,8 @@ pub fn compilation_scope(strategy: PanicStrategy) -> Result<StrategyGuard, Strin
 pub struct BuiltinSuite {
     pub compiler: [u8; 32],
     pub db: SourceDb,
+    /// The rows that each built-in crate owns, in crate order.
+    pub indices: Arc<[flux_hir::flib::CrateIndices]>,
     pub items: Arc<ItemTree>,
     pub sigs: Signatures,
     pub mir: Arc<FileMir>,
@@ -100,7 +102,7 @@ pub fn activate_selected() -> Result<(), String> {
 
 /// Runs work against the checked interface before the suite's MIR is ready.
 /// A cached activation leaves the work to the caller.
-pub fn activate_selected_while(work: InterfaceWork<'_>) -> Result<(), String> {
+pub fn activate_selected_while(work: Overlap<'_>) -> Result<(), String> {
     selected().map_or(Ok(()), |suite| suite.activate_with(Some(work)))
 }
 
@@ -285,7 +287,7 @@ impl PreparedSuite {
     fn decode(
         &self,
         checks: BodyChecks,
-        work: Option<InterfaceWork<'_>>,
+        work: Option<Overlap<'_>>,
     ) -> Result<BuiltinSuite, String> {
         let archive = self
             .archive
@@ -314,7 +316,7 @@ impl PreparedSuite {
         self.activate_with(None)
     }
 
-    fn activate_with(&self, work: Option<InterfaceWork<'_>>) -> Result<(), String> {
+    fn activate_with(&self, work: Option<Overlap<'_>>) -> Result<(), String> {
         self.decoded
             .get_or_init(|| self.decode(BodyChecks::Staged, work).map(Arc::new))
             .as_ref()
@@ -656,13 +658,28 @@ fn decode_parts<T: Send>(
     done.into_iter().map(|(_, result)| result).collect()
 }
 
-pub type InterfaceWork<'a> = &'a mut dyn FnMut(&SourceDb, &ItemTree, &Signatures);
+/// What a caller does while the suite is still being decoded.
+pub struct Overlap<'a> {
+    /// Gets the suite's layout before its rows are decoded, and returns at once.
+    pub layout: &'a mut dyn FnMut(SuiteLayout),
+    /// Runs when the interface is complete and the MIR is not.
+    pub interface:
+        &'a mut dyn FnMut(&SourceDb, &ItemTree, &Signatures, &[flux_hir::flib::CrateIndices]),
+}
+
+/// Everything that decoding another crate's rows needs to know about the suite.
+pub struct SuiteLayout {
+    pub db: SourceDb,
+    pub items: flux_hir::flib::ItemArchiveLayout,
+    /// The rows that each built-in crate owns, in crate order.
+    pub indices: Arc<[flux_hir::flib::CrateIndices]>,
+}
 
 fn decode_payload_with(
     payload: &[u8],
     object: Option<Vec<u8>>,
     checks: BodyChecks,
-    work: Option<InterfaceWork<'_>>,
+    work: Option<Overlap<'_>>,
     archive: Option<&Arc<Vec<u8>>>,
 ) -> Result<BuiltinSuite, String> {
     let mut d = Decoder::new(payload);
@@ -687,6 +704,15 @@ fn decode_payload_with(
     let mut types = Decoder::with_ids(signatures, d.ids.clone());
     let types_parts = DecodedSignatureRows::parts(&mut types).map_err(|e| e.to_string())?;
     types.finish().map_err(|e| e.to_string())?;
+    let mut work = work;
+    if let Some(work) = &mut work {
+        (work.layout)(SuiteLayout {
+            db: sources.db().fork(),
+            items: sources.layout(),
+            indices: sources.indices().clone(),
+        });
+    }
+    let indices = sources.indices().clone();
     enum Rows {
         Items(flux_hir::flib::BuiltinRows),
         Types(DecodedSignatureRows),
@@ -711,12 +737,27 @@ fn decode_payload_with(
             Rows::Types(rows) => type_rows.push(rows),
         }
     }
-    let (db, items) = measured("join-items", || {
-        sources.assemble(item_rows).map_err(|e| e.to_string())
-    })?;
-    let mut sigs = measured("join-signatures", || {
-        Ok(DecodedSignatureRows::join(type_rows).finish(&items))
-    })?;
+    // The signatures join on their own; only their indexes need the items.
+    let type_rows = Mutex::new(type_rows);
+    let join = || {
+        let rows = std::mem::take(&mut *type_rows.lock().unwrap_or_else(|e| e.into_inner()));
+        measured("join-signatures", || Ok(DecodedSignatureRows::join(rows)))
+    };
+    let (assembled, joined) = std::thread::scope(|scope| {
+        let helper = (flux_codegen::workers::limit().get() > 1)
+            .then(|| std::thread::Builder::new().spawn_scoped(scope, join).ok())
+            .flatten();
+        let assembled = measured("join-items", || {
+            sources.assemble(item_rows).map_err(|e| e.to_string())
+        });
+        let joined = match helper {
+            Some(helper) => helper.join().expect("built-in signature join panicked"),
+            None => join(),
+        };
+        (assembled, joined)
+    });
+    let (db, items) = assembled?;
+    let mut sigs = measured("index-signatures", || Ok(joined?.finish(&items)))?;
     sigs.freeze();
     let decode_mir = |d: &mut Decoder<'_>| {
         let mut mir = empty_mir();
@@ -733,7 +774,7 @@ fn decode_payload_with(
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, || decode_mir(&mut d))
                 .ok()?;
-            work(&db, &items, &sigs);
+            (work.interface)(&db, &items, &sigs, &indices);
             Some(worker.join().expect("built-in MIR worker panicked"))
         })
     });
@@ -742,6 +783,7 @@ fn decode_payload_with(
     Ok(BuiltinSuite {
         compiler: [0; 32],
         db,
+        indices,
         items: Arc::new(items),
         sigs,
         mir: Arc::new(mir),

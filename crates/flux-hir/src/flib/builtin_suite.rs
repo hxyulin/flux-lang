@@ -5,7 +5,10 @@
 //! decoded checked MIR, and its HIR bodies cannot be lowered again.
 use std::sync::Arc;
 
-use super::{AllocationBudget, Decode, Decoder, Encode, Encoder, Error, IdMap, SymbolTable};
+use super::{
+    AllocationBudget, CrateIndices, Decode, Decoder, Encode, Encoder, Error, IdMap,
+    ItemArchiveLayout, SymbolTable,
+};
 use crate::def_map::Scope;
 use crate::item_tree::{
     AssocItem, Const, Function, Impl, ImplTarget, Module, Struct, Trait, TypeAlias, Uses,
@@ -17,7 +20,7 @@ use flux_intern::Symbol;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 
-const MAGIC: &str = "FLUX-BUILTIN-HIR-9";
+const MAGIC: &str = "FLUX-BUILTIN-HIR-10";
 
 /// How many rows of one table a part holds at most. The loader decodes parts
 /// on several threads, so a part should take a fraction of a millisecond.
@@ -214,6 +217,12 @@ pub fn write_builtin_suite(items: &ItemTree, db: &SourceDb, e: &mut Encoder) -> 
         file.range_base.encode(e)?;
         file.expansion_of.encode(e)?;
     }
+    // Loaded items have no expansions of bodies, which can own files.
+    let mut loaded = items.clone();
+    loaded.body_expansions = Default::default();
+    for indices in CrateIndices::collect_all(&loaded) {
+        indices.encode_runs(e)?;
+    }
     let parts = Part::all(&counts);
     // The first pass only finds the names, so that every part can refer to
     // one table.
@@ -307,6 +316,7 @@ pub fn read_builtin_suite(d: &mut Decoder<'_>) -> Result<(SourceDb, ItemTree), E
 pub struct BuiltinSources<'a> {
     counts: [usize; 11],
     db: SourceDb,
+    indices: Arc<[CrateIndices]>,
     ids: IdMap,
     budget: AllocationBudget,
     symbols: Arc<[Symbol]>,
@@ -351,6 +361,9 @@ pub fn read_builtin_sources<'a>(d: &mut Decoder<'a>) -> Result<BuiltinSources<'a
             d.ids.add_source_range(id.0, base, end);
         }
     }
+    let indices = (0..counts[0])
+        .map(|_| CrateIndices::decode_runs(&counts[1..], d))
+        .collect::<Result<_, _>>()?;
     let symbols = Vec::<Symbol>::decode(d)?.into();
     let parts = Part::all(&counts)
         .into_iter()
@@ -358,7 +371,8 @@ pub fn read_builtin_sources<'a>(d: &mut Decoder<'a>) -> Result<BuiltinSources<'a
         .collect::<Result<_, Error>>()?;
     Ok(BuiltinSources {
         counts,
-        db,
+        db: SourceDb::with_files(db.all_files()),
+        indices,
         ids: d.ids.clone(),
         budget: d.share_allocation_budget(),
         symbols,
@@ -367,6 +381,21 @@ pub fn read_builtin_sources<'a>(d: &mut Decoder<'a>) -> Result<BuiltinSources<'a
 }
 
 impl BuiltinSources<'_> {
+    /// The database that [`Self::assemble`] returns.
+    pub fn db(&self) -> &SourceDb {
+        &self.db
+    }
+
+    /// Where the rows of another crate start once these are assembled.
+    pub fn layout(&self) -> ItemArchiveLayout {
+        ItemArchiveLayout::from_counts(self.counts[0], std::array::from_fn(|i| self.counts[i + 1]))
+    }
+
+    /// The rows that each crate owns, in crate order.
+    pub fn indices(&self) -> &Arc<[CrateIndices]> {
+        &self.indices
+    }
+
     /// How many parts the item records have. They decode in any order.
     pub fn parts(&self) -> usize {
         self.parts.len()
@@ -451,7 +480,7 @@ impl BuiltinSources<'_> {
             macros,
             macro_scopes
         );
-        Ok((SourceDb::with_files(self.db.all_files()), items))
+        Ok((self.db, items))
     }
 }
 fn read_tables(

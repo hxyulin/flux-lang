@@ -1,6 +1,6 @@
 //! Ownership scans and reference-table construction.
 
-use super::{Error, IdKind, IdMap};
+use super::{Decode, Decoder, Encode, Encoder, Error, IdKind, IdMap};
 use crate::{CrateId, ItemTree};
 
 pub(super) const ITEM_KINDS: [IdKind; 10] = [
@@ -158,6 +158,49 @@ impl CrateIndices {
                 ));
             }
         }
+    }
+
+    /// Writes process indices as they are. Only the built-in suite, whose
+    /// rows keep their indices, can be read back with them.
+    pub(super) fn encode_runs(&self, e: &mut Encoder) -> Result<(), Error> {
+        for rows in self.rows() {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for &row in rows {
+                match runs.last_mut() {
+                    Some((start, length)) if *start + *length == row => *length += 1,
+                    _ => runs.push((row, 1)),
+                }
+            }
+            runs.encode(e)?;
+        }
+        self.source_ranges.encode(e)
+    }
+
+    /// Reads indices into tables of these lengths.
+    pub(super) fn decode_runs(counts: &[usize], d: &mut Decoder<'_>) -> Result<Self, Error> {
+        let mut indices = Self::default();
+        let tables = [
+            &mut indices.modules,
+            &mut indices.functions,
+            &mut indices.structs,
+            &mut indices.traits,
+            &mut indices.impls,
+            &mut indices.consts,
+            &mut indices.type_aliases,
+            &mut indices.macros,
+            &mut indices.macro_scopes,
+            &mut indices.files,
+        ];
+        for (table, &count) in tables.into_iter().zip(counts) {
+            for (start, length) in Vec::<(u32, u32)>::decode(d)? {
+                let end = (start.checked_add(length))
+                    .filter(|&end| end as usize <= count)
+                    .ok_or(Error("invalid builtin crate index"))?;
+                table.extend(start..end);
+            }
+        }
+        indices.source_ranges = Decode::decode(d)?;
+        Ok(indices)
     }
 
     /// Visits each independently indexed ownership table.

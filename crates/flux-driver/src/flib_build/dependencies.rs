@@ -226,7 +226,9 @@ pub(super) fn load_dependency_stage<'a>(
         "dependency artifact load"
     };
     timings.time(dependency_phase, || {
-        let load = |state: Option<DependencyState>, dependencies: semantic::DependencyInputs| {
+        let load = |state: Option<DependencyState>,
+                    dependencies: semantic::DependencyInputs,
+                    early: Option<semantic::EarlyBatch<'_>>| {
             let all_linkable = dependencies.all_linkable(pipeline_directory);
             let mut checked_dependencies = Vec::new();
             let mut identities = 0;
@@ -457,15 +459,21 @@ pub(super) fn load_dependency_stage<'a>(
                     {
                         state.load_incremental_check(&dependencies, options.timings)?
                     } else if defer_closures {
-                        state.load_deferred_inputs(&dependencies, defer_ir, defer_functions)?
+                        state.load_deferred_inputs(
+                            &dependencies,
+                            defer_ir,
+                            defer_functions,
+                            early,
+                        )?
                     } else if defer_link_closures && !defer_ir {
-                        state.load_link_inputs(&dependencies)?
+                        state.load_link_inputs(&dependencies, early)?
                     } else {
                         state.load_inputs(
                             &dependencies,
                             defer_ir,
                             defer_functions,
                             link_dependency_objects,
+                            early,
                         )?
                     }
                 };
@@ -538,56 +546,8 @@ pub(super) fn load_dependency_stage<'a>(
                 deferred_probe: probe.is_some(),
             })
         };
-        std::thread::scope(|scope| {
-            // Discovery only needs identities, which are known before
-            // decoding the compiler-owned prefix.
-            let mut pending = if overlap {
-                let known = semantic::embedded_hashes()?;
-                let paths = &paths;
-                let files = libraries.dependency_files;
-                let cache = libraries.cache;
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || {
-                        crate::backend_workers::with_limit(workers - 1, || {
-                            semantic::DependencyInputs::resolve(
-                                paths,
-                                &known,
-                                files,
-                                cache,
-                                archive_read,
-                            )
-                        })
-                    })
-                    .ok()
-            } else {
-                None
-            };
-            let mut resolve = |state: &DependencyState| match pending.take() {
-                Some(worker) => worker.join().expect("dependency discovery panicked"),
-                None => state.resolve(
-                    &paths,
-                    libraries.dependency_files,
-                    libraries.cache,
-                    archive_read,
-                ),
-            };
-            if overlap {
-                let mut loaded = None;
-                crate::builtins::activate_selected_while(&mut |db, items, sigs| {
-                    loaded = Some(crate::backend_workers::with_limit(workers - 1, || {
-                        let state = crate::flib::time("dependency state initialization", || {
-                            DependencyState::from_interface(db, items, sigs)
-                        })?;
-                        let dependencies = resolve(&state)?;
-                        load(Some(state), dependencies)
-                    }));
-                })?;
-                if let Some(loaded) = loaded {
-                    return loaded;
-                }
-            }
-            if !overlap
-                && (check || retain_build_dependencies || retain_native_dependencies)
+        if !overlap {
+            if (check || retain_build_dependencies || retain_native_dependencies)
                 && crate::builtins::has_staged_libraries()
                 && std::env::var_os("FLUX_EXPERIMENT_LAZY_DEPENDENCY_PREFIX").is_some()
             {
@@ -601,11 +561,81 @@ pub(super) fn load_dependency_stage<'a>(
                     libraries.cache,
                     archive_read,
                 )?;
-                return load(None, dependencies);
+                return load(None, dependencies, None);
             }
             let state = crate::flib::time("dependency state initialization", DependencyState::new)?;
-            let dependencies = resolve(&state)?;
-            load(Some(state), dependencies)
+            let dependencies = state.resolve(
+                &paths,
+                libraries.dependency_files,
+                libraries.cache,
+                archive_read,
+            )?;
+            return load(Some(state), dependencies, None);
+        }
+
+        // Discovery only needs identities, which are known before decoding
+        // the compiler-owned prefix. The dependencies' rows then need only
+        // the prefix's layout, so they decode beside its own rows.
+        let known = semantic::embedded_hashes()?;
+        let files = libraries.dependency_files;
+        let cache = libraries.cache;
+        let discover = || {
+            crate::backend_workers::with_limit(workers - 1, || {
+                semantic::DependencyInputs::resolve(&paths, &known, files, cache, archive_read)
+            })
+        };
+        // An unchanged source may need only the dependencies' items.
+        let decode_early = stale_source || !(kind == CrateType::Lib || checked_only);
+        let strategy = crate::builtins::selected_strategy();
+        let early_inputs = std::sync::OnceLock::new();
+        std::thread::scope(|scope| {
+            let (layouts, layout) = std::sync::mpsc::channel();
+            let (inputs, resolved) = std::sync::mpsc::channel();
+            let (batches, batch) = std::sync::mpsc::channel();
+            // Without this thread the channels close, and the caller does the work.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || {
+                let (inputs, batches, layout) = (inputs, batches, layout);
+                let _strategy = crate::builtins::strategy_scope(strategy);
+                let found = discover();
+                let early = (found.as_ref().ok())
+                    .filter(|_| decode_early)
+                    .map(|found| early_inputs.get_or_init(|| found.clone()));
+                let _ = inputs.send(found);
+                if let Some(early) = early
+                    && let Ok(layout) = layout.recv()
+                    && let Ok(Some(batch)) = crate::backend_workers::with_limit(workers - 1, || {
+                        semantic::decode_early(scope, layout, early)
+                    })
+                {
+                    let _ = batches.send(batch);
+                }
+            });
+            let resolve = || resolved.recv().unwrap_or_else(|_| discover());
+            let mut batch = Some(semantic::EarlyBatch(batch));
+            let mut layouts = Some(layouts);
+            let mut loaded = None;
+            crate::builtins::activate_selected_while(crate::builtins::Overlap {
+                layout: &mut |layout| {
+                    if let Some(layouts) = layouts.take() {
+                        let _ = layouts.send(layout);
+                    }
+                },
+                interface: &mut |db, items, sigs, indices| {
+                    loaded = Some(crate::backend_workers::with_limit(workers - 1, || {
+                        let state = crate::flib::time("dependency state initialization", || {
+                            DependencyState::from_interface(db, items, sigs, indices)
+                        })?;
+                        load(Some(state), resolve()?, batch.take())
+                    }));
+                },
+            })?;
+            drop(layouts);
+            if let Some(loaded) = loaded {
+                return loaded;
+            }
+            // Another compilation activated the suite in the meantime.
+            let state = crate::flib::time("dependency state initialization", DependencyState::new)?;
+            load(Some(state), resolve()?, None)
         })
     })
 }

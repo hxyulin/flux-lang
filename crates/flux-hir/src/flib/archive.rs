@@ -279,6 +279,11 @@ pub struct ItemArchiveLayout {
 }
 
 impl ItemArchiveLayout {
+    /// `arenas` holds the table lengths in the order of [`super::CrateIndices`].
+    pub(super) fn from_counts(crates: usize, arenas: [usize; 9]) -> Self {
+        Self { crates, arenas }
+    }
+
     pub fn new(items: &ItemTree) -> Self {
         Self {
             crates: items.crates.len(),

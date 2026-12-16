@@ -102,10 +102,10 @@ pub(super) fn build(
     let (state, types, mut imported) = timings.time("shared instance dependency IR", || {
         let state = DependencyState::new()?;
         let mut state = if inputs.defer_closures {
-            state.load_deferred_inputs(inputs.dependencies, false, true)?
+            state.load_deferred_inputs(inputs.dependencies, false, true, None)?
         } else {
             let defer = dependencies::defers_dependency_mir();
-            state.load_inputs(inputs.dependencies, false, defer, false)?
+            state.load_inputs(inputs.dependencies, false, defer, false, None)?
         };
         if state.items.counts() != inputs.dependency_counts {
             return Err("the dependency graph changed during the build".to_owned());

@@ -201,6 +201,17 @@ pub struct Dependency {
 }
 
 impl Dependency {
+    /// A library that the compiler provides.
+    fn embedded(index: usize, hash: [u8; 32], indices: CrateIndices) -> Self {
+        Self {
+            krate: CrateId(index as u32),
+            hash,
+            content: hash,
+            native_namespace: None,
+            indices,
+        }
+    }
+
     pub(crate) fn native_identity(&self) -> (CrateId, [u8; 32]) {
         (self.krate, self.native_namespace.unwrap_or(self.hash))
     }
@@ -1270,29 +1281,78 @@ fn load_ir(
     })
 }
 
+/// One dependency's records of one kind, which decode on any thread.
 struct DependencyWork<'a> {
     index: usize,
     weight: usize,
-    hir: PreparedHir<'a>,
-    signature_bytes: Option<Result<&'a [u8], String>>,
+    records: Records<'a>,
+}
+
+enum Records<'a> {
+    Items(Box<PreparedHir<'a>>),
+    Signatures(Result<&'a [u8], String>, IdMap),
 }
 
 impl<'a> DependencyWork<'a> {
-    fn decode(self) -> Result<DecodedDependency<'a>, String> {
-        self.hir.decode().map(|hir| {
-            let signatures = self.signature_bytes.map(|bytes| {
-                let mut types = Decoder::with_ids(bytes?, hir.names.ids.clone());
-                DecodedSignatureRows::decode(&mut types)
-                    .map_err(|error| located(&error, &types, "signature"))
-            });
-            DecodedDependency { hir, signatures }
-        })
+    fn new(index: usize, records: Records<'a>) -> Self {
+        let weight = match &records {
+            Records::Items(hir) => hir.names.remaining(),
+            Records::Signatures(bytes, _) => bytes.as_ref().map_or(0, |bytes| bytes.len()),
+        };
+        Self {
+            index,
+            weight,
+            records,
+        }
     }
+
+    fn decode(self) -> DecodedRecords<'a> {
+        match self.records {
+            Records::Items(hir) => DecodedRecords::Items(hir.decode().map(Box::new)),
+            Records::Signatures(bytes, ids) => {
+                DecodedRecords::Signatures(bytes.and_then(|bytes| {
+                    let mut types = Decoder::with_ids(bytes, ids);
+                    DecodedSignatureRows::decode(&mut types)
+                        .map_err(|error| located(&error, &types, "signature"))
+                }))
+            }
+        }
+    }
+}
+
+enum DecodedRecords<'a> {
+    Items(Result<Box<DecodedHir<'a>>, String>),
+    Signatures(Result<DecodedSignatureRows, String>),
 }
 
 struct DecodedDependency<'a> {
     hir: DecodedHir<'a>,
     signatures: Option<Result<DecodedSignatureRows, String>>,
+}
+
+/// What other threads have decoded of one dependency so far.
+#[derive(Default)]
+struct DecodedSlot<'a> {
+    items: Option<Result<Box<DecodedHir<'a>>, String>>,
+    signatures: Option<Result<DecodedSignatureRows, String>>,
+}
+
+impl<'a> DecodedSlot<'a> {
+    fn add(&mut self, records: DecodedRecords<'a>) {
+        match records {
+            DecodedRecords::Items(items) => self.items = Some(items),
+            DecodedRecords::Signatures(rows) => self.signatures = Some(rows),
+        }
+    }
+
+    /// Whether the dependency can be appended, or its items cannot be read.
+    fn is_ready(&self, decode_signatures: bool) -> bool {
+        match &self.items {
+            Some(Ok(_)) => !decode_signatures || self.signatures.is_some(),
+            Some(Err(_)) => true,
+            None => false,
+        }
+    }
 }
 
 fn decode_hash(d: &mut Decoder<'_>) -> Result<[u8; 32], String> {
@@ -2386,6 +2446,7 @@ pub(crate) fn embedded_hashes() -> Result<Vec<[u8; 32]>, String> {
 }
 
 /// Immutable, integrity-checked inputs retained across HIR and semantic loading.
+#[derive(Clone)]
 pub(crate) struct DependencyInputs {
     artifacts: Vec<Resolved>,
     pub(crate) roots: Vec<[u8; 32]>,
@@ -2798,59 +2859,254 @@ pub(crate) fn reusable_library(
     Ok((artifact.manifest, recheck, exact))
 }
 
+/// Reserves the identifiers and sources of `artifacts`, in order, until the
+/// first one that cannot be read.
+fn prepare_batch<'a>(
+    layout: &mut ItemArchiveLayout,
+    db: &mut SourceDb,
+    dependencies: &[Dependency],
+    artifacts: &'a [Resolved],
+    resolver: &std::sync::Arc<dyn flux_hir::ProcMacroResolver>,
+) -> (Vec<PreparedHir<'a>>, Option<String>) {
+    let mut prepared: Vec<PreparedHir<'a>> = Vec::with_capacity(artifacts.len());
+    for artifact in artifacts {
+        let result = artifact.view().and_then(|view| {
+            prepare_hir(
+                view,
+                |hash| {
+                    dependencies
+                        .iter()
+                        .find(|dep| &dep.hash == hash)
+                        .map(|dep| (dep.krate, &dep.indices))
+                        .or_else(|| {
+                            prepared
+                                .iter()
+                                .find(|hir| &hir.hash == hash)
+                                .map(|hir| hir.prepared.identity())
+                        })
+                },
+                resolver.clone(),
+                layout,
+                db,
+            )
+        });
+        match result {
+            Ok(hir) => prepared.push(hir),
+            Err(error) => return (prepared, Some(error)),
+        }
+    }
+    (prepared, None)
+}
+
+type DecodedRow<'a> = (usize, DecodedRecords<'a>);
+
+/// The rows of a run of dependencies, which other threads decode while the
+/// owner of the staging state appends them in order.
+pub(crate) struct DecodedBatch<'a> {
+    /// The tables that the first dependency's rows follow.
+    start: ItemArchiveLayout,
+    /// The staging sources with those of the whole batch.
+    db: SourceDb,
+    decode_signatures: bool,
+    decoded: Vec<DecodedSlot<'a>>,
+    receiver: std::sync::mpsc::Receiver<DecodedRow<'a>>,
+    running: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Decodes `artifacts` on up to `workers` threads of `scope`, of the `total`
+/// that the job has.
+fn decode_batch<'scope, 'a: 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    (mut db, start): (SourceDb, ItemArchiveLayout),
+    dependencies: &[Dependency],
+    artifacts: &'a [Resolved],
+    resolver: &std::sync::Arc<dyn flux_hir::ProcMacroResolver>,
+    decode_signatures: bool,
+    (workers, total): (usize, usize),
+) -> DecodedBatch<'a> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A cached graph needs only the validated identities. Read the bytes
+    // in parallel when we have to decode a graph.
+    if artifacts
+        .iter()
+        .any(|artifact| artifact.bytes.get().is_none())
+    {
+        let read = |group: &[Resolved]| {
+            for artifact in group {
+                // Ordered decoding reports any errors stored by these reads.
+                let _ = artifact.read_bytes();
+            }
+        };
+        std::thread::scope(|scope| {
+            let mut groups = artifacts.chunks(artifacts.len().div_ceil(workers));
+            let first = groups.next().unwrap_or_default();
+            for group in groups {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, move || read(group))
+                    .is_err()
+                {
+                    read(group);
+                }
+            }
+            read(first);
+        });
+    }
+    let mut layout = start;
+    let (prepared, first_error) = flib::time("prepare dependency layouts", || {
+        prepare_batch(&mut layout, &mut db, dependencies, artifacts, resolver)
+    });
+    let mut decoded: Vec<_> = artifacts.iter().map(|_| DecodedSlot::default()).collect();
+    if let Some(error) = first_error {
+        decoded[prepared.len()].items = Some(Err(error));
+    }
+    let mut work = Vec::with_capacity(prepared.len() * 2);
+    for (index, (hir, artifact)) in prepared.into_iter().zip(artifacts).enumerate() {
+        if decode_signatures {
+            let bytes = artifact.view().and_then(|view| view.section(5));
+            let records = Records::Signatures(bytes, hir.names.ids.clone());
+            work.push(DependencyWork::new(index, records));
+        }
+        work.push(DependencyWork::new(index, Records::Items(Box::new(hir))));
+    }
+    // Small batches finish quickly with all slots decoding. With a
+    // larger batch, leave a slot for ordered append and prioritize its
+    // first inputs while giving larger archives a head start.
+    let streaming = workers >= 4;
+    let helpers = if streaming {
+        workers.min(total - 1)
+    } else {
+        workers - 1
+    };
+    work.sort_unstable_by_key(|row| {
+        (
+            streaming && row.index >= helpers * 2,
+            std::cmp::Reverse(row.weight),
+        )
+    });
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(work.into_iter()));
+    let running = std::sync::Arc::new(AtomicUsize::new(0));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let drain = |sender: std::sync::mpsc::Sender<DecodedRow<'a>>| {
+        let (pending, running) = (pending.clone(), running.clone());
+        move || {
+            loop {
+                let next = pending
+                    .lock()
+                    .expect("dependency HIR queue poisoned")
+                    .next();
+                let Some(work) = next else { break };
+                let index = work.index;
+                if sender.send((index, work.decode())).is_err() {
+                    break;
+                }
+            }
+            running.fetch_sub(1, Ordering::Release);
+        }
+    };
+    for _ in 0..helpers {
+        running.fetch_add(1, Ordering::Relaxed);
+        if std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, drain(sender.clone()))
+            .is_err()
+        {
+            running.fetch_sub(1, Ordering::Relaxed);
+            break;
+        }
+    }
+    if !streaming || running.load(Ordering::Acquire) == 0 {
+        running.fetch_add(1, Ordering::Relaxed);
+        drain(sender)();
+    }
+    DecodedBatch {
+        start,
+        db,
+        decode_signatures,
+        decoded,
+        receiver,
+        running,
+    }
+}
+
+/// A batch that starts decoding as soon as the suite's layout is known, for
+/// the load that later appends it to the suite's tables.
+pub(crate) struct EarlyBatch<'a>(pub(crate) std::sync::mpsc::Receiver<DecodedBatch<'a>>);
+
+/// Decodes every dependency in `inputs` before the suite's own rows exist.
+pub(crate) fn decode_early<'scope, 'a: 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    suite: flux_metadata::builtins::SuiteLayout,
+    inputs: &'a DependencyInputs,
+) -> Result<Option<DecodedBatch<'a>>, String> {
+    let total = flux_codegen::workers::limit().get();
+    let workers = total.min(inputs.artifacts.len() / 2);
+    if workers <= 1 {
+        return Ok(None);
+    }
+    let resolver: std::sync::Arc<dyn flux_hir::ProcMacroResolver> =
+        std::sync::Arc::new(flux_proc_macro_host::FlibHostResolver::default());
+    Ok(Some(decode_batch(
+        scope,
+        (suite.db, suite.items),
+        &suite_dependencies(&suite.indices)?,
+        &inputs.artifacts,
+        &resolver,
+        true,
+        (workers, total),
+    )))
+}
+
+fn suite_dependencies(indices: &[CrateIndices]) -> Result<Vec<Dependency>, String> {
+    let hashes = embedded_hashes()?;
+    if hashes.len() != indices.len() {
+        return Err("the built-in suite has other crates than this compiler".into());
+    }
+    Ok((hashes.into_iter().zip(indices).enumerate())
+        .map(|(i, (hash, indices))| Dependency::embedded(i, hash, indices.clone()))
+        .collect())
+}
+
 impl DependencyState {
     /// Starts with the compiler-owned embedded libraries and their signature tables.
     pub fn new() -> Result<Self, String> {
         if let Some(suite) = flux_metadata::builtins::active() {
-            let dependencies = (crate::session::daemon_serving()
-                && std::env::var_os("FLUX_EXPERIMENT_BUILTIN_OWNERSHIP").is_some())
-            .then(|| {
-                static ABORT: OnceLock<Vec<Dependency>> = OnceLock::new();
-                static UNWIND: OnceLock<Vec<Dependency>> = OnceLock::new();
-                let dependencies = match flux_metadata::builtins::selected_strategy() {
-                    flux_mir::PanicStrategy::Abort => &ABORT,
-                    flux_mir::PanicStrategy::Unwind => &UNWIND,
-                };
-                dependencies
-                    .get_or_init(|| Self::prefix_dependencies(&suite.items, &suite.compiler))
-                    .clone()
-            });
-            Self::with_prefix(
-                suite.db.fork(),
-                (*suite.items).clone(),
-                suite.sigs.fork_for_extension(),
-                dependencies,
-            )
+            Self::from_interface(&suite.db, &suite.items, &suite.sigs, &suite.indices)
         } else {
-            Self::with_prefix(
+            let items = flux_hir::Core::get().items.clone();
+            let dependencies = Self::prefix_dependencies(&items, &compiler_identity()?);
+            let sigs = &flux_ty::LibraryTypes::get().sigs;
+            Ok(Self::with_prefix(
                 SourceDb::new(),
-                flux_hir::Core::get().items.clone(),
-                flux_ty::LibraryTypes::get().sigs.fork_for_extension(),
-                None,
-            )
+                items,
+                sigs.fork_for_extension(),
+                dependencies,
+            ))
         }
     }
 
+    /// Starts from the staged suite, whose crates own the rows in `indices`.
     pub(crate) fn from_interface(
         db: &SourceDb,
         items: &ItemTree,
         sigs: &Signatures,
+        indices: &[CrateIndices],
     ) -> Result<Self, String> {
-        Self::with_prefix(db.fork(), items.clone(), sigs.fork_for_extension(), None)
+        Ok(Self::with_prefix(
+            db.fork(),
+            items.clone(),
+            sigs.fork_for_extension(),
+            suite_dependencies(indices)?,
+        ))
     }
 
     fn with_prefix(
         db: SourceDb,
         mut items: ItemTree,
         sigs: Signatures,
-        dependencies: Option<Vec<Dependency>>,
-    ) -> Result<Self, String> {
+        dependencies: Vec<Dependency>,
+    ) -> Self {
         items.core = items.counts();
-        let dependencies = match dependencies {
-            Some(known) => known,
-            None => Self::prefix_dependencies(&items, &compiler_identity()?),
-        };
-        Ok(Self {
+        Self {
             db,
             items,
             sigs,
@@ -2873,7 +3129,7 @@ impl DependencyState {
             count_requirements: false,
             function_summaries: Default::default(),
             roots: Vec::new(),
-        })
+        }
     }
 
     fn prefix_dependencies(items: &ItemTree, compiler: &[u8; 32]) -> Vec<Dependency> {
@@ -2881,13 +3137,7 @@ impl DependencyState {
             .enumerate()
             .map(|(i, (data, indices))| {
                 let hash = embedded_hash(compiler, data.name.as_str());
-                Dependency {
-                    krate: CrateId(i as u32),
-                    hash,
-                    content: hash,
-                    native_namespace: None,
-                    indices,
-                }
+                Dependency::embedded(i, hash, indices)
             })
             .collect()
     }
@@ -2903,7 +3153,7 @@ impl DependencyState {
         dependency_files: Option<&[&std::path::Path]>,
     ) -> Result<Self, String> {
         let inputs = self.resolve(paths, dependency_files, None, ArchiveRead::Full)?;
-        self.load_inputs(&inputs, false, false, true)
+        self.load_inputs(&inputs, false, false, true, None)
     }
 
     pub(crate) fn resolve(
@@ -2915,65 +3165,6 @@ impl DependencyState {
     ) -> Result<DependencyInputs, String> {
         let known: Vec<_> = self.dependencies.iter().map(|dep| dep.hash).collect();
         DependencyInputs::resolve(paths, &known, dependency_files, cache, read)
-    }
-
-    fn prepare_dependency_batch<'a>(
-        &mut self,
-        artifacts: &'a [Resolved],
-        resolver: &std::sync::Arc<dyn flux_hir::ProcMacroResolver>,
-        decode_signatures: bool,
-    ) -> (Vec<DependencyWork<'a>>, Option<String>) {
-        let mut layout = ItemArchiveLayout::new(&self.items);
-        let mut prepared: Vec<DependencyWork<'a>> = Vec::new();
-        let mut first_error = None;
-        for (index, artifact) in artifacts.iter().enumerate() {
-            let view = match artifact.view() {
-                Ok(view) => view,
-                Err(error) => {
-                    first_error = Some(error);
-                    break;
-                }
-            };
-            let result = prepare_hir(
-                view,
-                |hash| {
-                    self.dependencies
-                        .iter()
-                        .find(|dep| &dep.hash == hash)
-                        .map(|dep| (dep.krate, &dep.indices))
-                        .or_else(|| {
-                            prepared
-                                .iter()
-                                .find(|work| &work.hir.hash == hash)
-                                .map(|work| work.hir.prepared.identity())
-                        })
-                },
-                resolver.clone(),
-                &mut layout,
-                &mut self.db,
-            );
-            match result {
-                Ok(row) => {
-                    let signature_bytes = decode_signatures.then(|| view.section(5));
-                    let weight = row.names.remaining()
-                        + signature_bytes
-                            .as_ref()
-                            .and_then(|bytes| bytes.as_ref().ok())
-                            .map_or(0, |bytes| bytes.len());
-                    prepared.push(DependencyWork {
-                        index,
-                        weight,
-                        hir: row,
-                        signature_bytes,
-                    });
-                }
-                Err(error) => {
-                    first_error = Some(error);
-                    break;
-                }
-            }
-        }
-        (prepared, first_error)
     }
 
     fn fork_prefix(&mut self) -> Option<Self> {
@@ -3015,7 +3206,7 @@ impl DependencyState {
             || !incremental_check_enabled()
             || !inputs.metadata_fits(32 * 1024 * 1024, false)
         {
-            return self.load_deferred_inputs(inputs, false, true);
+            return self.load_deferred_inputs(inputs, false, true, None);
         }
         let count = inputs.artifacts.len() - 1;
         let checksums = DependencyInputs::graph_checksums(
@@ -3037,7 +3228,7 @@ impl DependencyState {
             }
             saved.state
         } else {
-            self.load_range(inputs, 0..count, (false, true, false, true))?
+            self.load_range(inputs, 0..count, (false, true, false, true), None)?
         };
         if let Some(prefix) = state.fork_prefix() {
             let saved = SavedImportPrefix {
@@ -3060,11 +3251,13 @@ impl DependencyState {
         hir_only: bool,
         defer_functions: bool,
         link_dependency_objects: bool,
+        early: Option<EarlyBatch<'_>>,
     ) -> Result<Self, String> {
         self.load_range(
             inputs,
             0..inputs.artifacts.len(),
             (hir_only, defer_functions, link_dependency_objects, false),
+            early,
         )
     }
 
@@ -3073,18 +3266,29 @@ impl DependencyState {
         inputs: &DependencyInputs,
         hir_only: bool,
         defer_functions: bool,
+        early: Option<EarlyBatch<'_>>,
     ) -> Result<Self, String> {
         self.load_range(
             inputs,
             0..inputs.artifacts.len(),
             (hir_only, defer_functions, false, true),
+            early,
         )
     }
 
     /// Read native objects while leaving indexed function and closure MIR
     /// to the consumers that reach those bodies.
-    pub(crate) fn load_link_inputs(self, inputs: &DependencyInputs) -> Result<Self, String> {
-        self.load_range(inputs, 0..inputs.artifacts.len(), (false, true, true, true))
+    pub(crate) fn load_link_inputs(
+        self,
+        inputs: &DependencyInputs,
+        early: Option<EarlyBatch<'_>>,
+    ) -> Result<Self, String> {
+        self.load_range(
+            inputs,
+            0..inputs.artifacts.len(),
+            (false, true, true, true),
+            early,
+        )
     }
 
     pub(crate) fn load_import_suffix(
@@ -3098,6 +3302,7 @@ impl DependencyState {
             inputs,
             prefix..inputs.artifacts.len(),
             (false, defer_functions, false, defer_closures),
+            None,
         )
     }
 
@@ -3106,6 +3311,7 @@ impl DependencyState {
         inputs: &DependencyInputs,
         range: std::ops::Range<usize>,
         flags: (bool, bool, bool, bool),
+        early: Option<EarlyBatch<'_>>,
     ) -> Result<Self, String> {
         let resolver = std::sync::Arc::new(flux_proc_macro_host::FlibHostResolver::default());
         if range.start != 0 && self.db.has_proc_macros() {
@@ -3118,7 +3324,16 @@ impl DependencyState {
         let resolver: std::sync::Arc<dyn flux_hir::ProcMacroResolver> = resolver;
         self.roots.clone_from(&inputs.roots);
         let artifacts = &inputs.artifacts[range];
+        let early = (early.filter(|_| !flags.0))
+            .and_then(|early| early.0.recv().ok())
+            .filter(|batch| {
+                batch.start == ItemArchiveLayout::new(&self.items)
+                    && batch.decoded.len() == artifacts.len()
+            });
         let total = flux_codegen::workers::limit().get();
+        if let Some(batch) = early {
+            return self.append_batch(artifacts, batch, &resolver, flags, total);
+        }
         let workers = total.min(artifacts.len() / 2);
         if workers <= 1 {
             for artifact in artifacts {
@@ -3126,115 +3341,56 @@ impl DependencyState {
             }
             return Ok(self);
         }
-
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        // A cached graph needs only the validated identities. Read the bytes
-        // in parallel when we have to decode a graph.
-        if artifacts
-            .iter()
-            .any(|artifact| artifact.bytes.get().is_none())
-        {
-            let read = |group: &[Resolved]| {
-                for artifact in group {
-                    // Ordered decoding reports any errors stored by these reads.
-                    let _ = artifact.read_bytes();
-                }
-            };
-            std::thread::scope(|scope| {
-                let mut groups = artifacts.chunks(artifacts.len().div_ceil(workers));
-                let first = groups.next().unwrap_or_default();
-                for group in groups {
-                    if std::thread::Builder::new()
-                        .spawn_scoped(scope, move || read(group))
-                        .is_err()
-                    {
-                        read(group);
-                    }
-                }
-                read(first);
-            });
-        }
-        let (mut work, first_error) = flib::time("prepare dependency layouts", || {
-            self.prepare_dependency_batch(artifacts, &resolver, !flags.0)
-        });
-        let mut decoded = (0..artifacts.len()).map(|_| None).collect::<Vec<_>>();
-        if let Some(error) = first_error {
-            decoded[work.len()] = Some(Err(error));
-        }
-        // Small batches finish quickly with all slots decoding. With a
-        // larger batch, leave a slot for ordered append and prioritize its
-        // first inputs while giving larger archives a head start.
-        let streaming = workers >= 4;
-        let helpers = if streaming {
-            workers.min(total - 1)
-        } else {
-            workers - 1
-        };
-        work.sort_unstable_by_key(|row| {
-            (
-                streaming && row.index >= helpers * 2,
-                std::cmp::Reverse(row.weight),
-            )
-        });
-        let pending = std::sync::Mutex::new(work.into_iter());
-        let running = AtomicUsize::new(0);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let drain = |sender: std::sync::mpsc::Sender<_>| {
-            loop {
-                let next = pending
-                    .lock()
-                    .expect("dependency HIR queue poisoned")
-                    .next();
-                let Some(work) = next else { break };
-                let index = work.index;
-                if sender.send((index, work.decode())).is_err() {
-                    break;
-                }
-            }
-            running.fetch_sub(1, Ordering::Release);
-        };
         std::thread::scope(|scope| {
-            for _ in 0..helpers {
-                let tx = sender.clone();
-                running.fetch_add(1, Ordering::Relaxed);
-                if std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(scope, move || drain(tx))
-                    .is_err()
-                {
-                    running.fetch_sub(1, Ordering::Relaxed);
-                    break;
-                }
+            let batch = decode_batch(
+                scope,
+                (self.db.fork(), ItemArchiveLayout::new(&self.items)),
+                &self.dependencies,
+                artifacts,
+                &resolver,
+                !flags.0,
+                (workers, total),
+            );
+            self.append_batch(artifacts, batch, &resolver, flags, total)
+        })
+    }
+
+    fn append_batch(
+        mut self,
+        artifacts: &[Resolved],
+        batch: DecodedBatch<'_>,
+        resolver: &std::sync::Arc<dyn flux_hir::ProcMacroResolver>,
+        flags: (bool, bool, bool, bool),
+        total: usize,
+    ) -> Result<Self, String> {
+        let DecodedBatch {
+            db,
+            decode_signatures,
+            mut decoded,
+            receiver,
+            running,
+            ..
+        } = batch;
+        self.db = db;
+        for (index, artifact) in artifacts.iter().enumerate() {
+            while !decoded[index].is_ready(decode_signatures) {
+                let (ready, records) = receiver.recv().expect("dependency decoder stopped");
+                decoded[ready].add(records);
             }
-            if !streaming || running.load(Ordering::Acquire) == 0 {
-                running.fetch_add(1, Ordering::Relaxed);
-                drain(sender);
-            } else {
-                drop(sender);
-            }
-            if !streaming {
-                for (index, result) in &receiver {
-                    decoded[index] = Some(result);
-                }
-            }
-            for (index, artifact) in artifacts.iter().enumerate() {
-                while decoded[index].is_none() {
-                    let (ready, result): (usize, _) =
-                        receiver.recv().expect("dependency decoder stopped");
-                    decoded[ready] = Some(result);
-                }
-                let result = decoded[index].take().expect("dependency decoded");
-                let result =
-                    result.map_err(|error| format!("{}: {error}", artifact.path.display()))?;
-                // A decoder that has exited can lend its slot to the append
-                // stage, which also parallelizes large MIR sections.
-                let idle = total - running.load(Ordering::Acquire);
-                flux_codegen::workers::with_limit(idle, || {
-                    self.append_dependency(artifact, Some(result), &resolver, flags)
-                })?;
-            }
-            Ok::<_, String>(())
-        })?;
+            let DecodedSlot { items, signatures } = std::mem::take(&mut decoded[index]);
+            let hir = (items.expect("dependency decoded"))
+                .map_err(|error| format!("{}: {error}", artifact.path.display()))?;
+            let result = DecodedDependency {
+                hir: *hir,
+                signatures,
+            };
+            // A decoder that has exited can lend its slot to the append
+            // stage, which also parallelizes large MIR sections.
+            let idle = total.saturating_sub(running.load(std::sync::atomic::Ordering::Acquire));
+            flux_codegen::workers::with_limit(idle.max(1), || {
+                self.append_dependency(artifact, Some(result), resolver, flags)
+            })?;
+        }
         Ok(self)
     }
 
