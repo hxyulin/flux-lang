@@ -683,6 +683,19 @@ fn run_in_directory(
         request.library = index != root || library;
         requests.insert(index, request);
     }
+    let built = if check && cfg!(unix) {
+        take_built_libraries(
+            &mut requests,
+            sources,
+            output.parent().expect("a package output directory"),
+            directory,
+            options,
+            !library && crate::flib_build::whole_program_native(native),
+            jobs,
+        )?
+    } else {
+        BTreeSet::new()
+    };
     if check
         && !requests[&root].output.is_file()
         && crate::daemon::serving()
@@ -879,7 +892,7 @@ fn run_in_directory(
                         cache: Some(&validation),
                     },
                     kind(index),
-                    true,
+                    request.metadata_only,
                     &validation,
                 )
                 .unwrap_or(false)
@@ -1167,7 +1180,11 @@ fn run_in_directory(
             )
         })
     };
-    let mut done: BTreeSet<_> = staged.keys().copied().collect();
+    let mut done: BTreeSet<_> = staged
+        .keys()
+        .copied()
+        .chain(built.iter().copied())
+        .collect();
     if cfg!(unix)
         && jobs > 1
         && !shared_outputs
@@ -1183,6 +1200,7 @@ fn run_in_directory(
             options,
             jobs,
             &dependency_files,
+            &built,
             build_probe,
         );
         if let Some(started) = started {
@@ -1192,13 +1210,7 @@ fn run_in_directory(
                 started.elapsed()
             );
         }
-        let mut status = String::new();
-        for index in &done {
-            requests[index].append_fresh_status(&mut status);
-        }
-        if !status.is_empty() {
-            eprint!("{status}");
-        }
+        print_fresh(&requests, &done);
         // Preflight only marks a library fresh after all its dependencies.
         // With just one library left, the binary is its only consumer.
         if !library
@@ -1250,6 +1262,8 @@ fn run_in_directory(
             eprintln!("compilation of {} failed", sources[root].name);
             return Ok(ExitCode::FAILURE);
         }
+    } else {
+        print_fresh(&requests, &built);
     }
     // An unoptimized whole program reads its dependencies as its package
     // library does, in this process, so it starts from that library's graph.
@@ -1711,6 +1725,81 @@ fn run_in_directory(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Reports libraries that need no work, and repeats their warnings.
+fn print_fresh(requests: &BTreeMap<usize, Request>, libraries: &BTreeSet<usize>) {
+    let mut status = String::new();
+    for index in libraries {
+        requests[index].append_fresh_status(&mut status);
+    }
+    if !status.is_empty() {
+        eprint!("{status}");
+    }
+}
+
+/// Gives each library that has no checked archive the archive of an earlier
+/// build, which checked the same source on the way to its object. Returns
+/// those libraries.
+///
+/// A library takes the archive only if the build itself would find it fresh
+/// and if all dependencies of the library took theirs, because an archive
+/// names the exact dependency archives that it was checked against. A library
+/// with a checked archive keeps using that one, so that its dependents do not
+/// see another interface each time a check follows a build.
+fn take_built_libraries(
+    requests: &mut BTreeMap<usize, Request>,
+    sources: &[SourceInput],
+    outputs: &Path,
+    directory: &Path,
+    options: BuildOptions,
+    whole_program: bool,
+    jobs: usize,
+) -> Result<BTreeSet<usize>, String> {
+    let mut built = BTreeMap::<usize, Request>::new();
+    for (&index, request) in requests.iter() {
+        if !request.library || request.output.is_file() {
+            continue;
+        }
+        let externs = (sources[index].dependencies.iter())
+            .map(|(name, id)| Some((name.clone(), built.get(id)?.output.clone())))
+            .collect::<Option<_>>();
+        let Some(externs) = externs else { continue };
+        let mut candidate = Request {
+            check: false,
+            metadata_only: whole_program,
+            externs,
+            ..request.clone()
+        };
+        candidate.output = candidate.library_output(directory, None)?;
+        if candidate.output.is_file() {
+            built.insert(index, candidate);
+        }
+    }
+    if built.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let files = |index| -> Result<Vec<&Path>, String> {
+        Ok(needed_units(sources, index)?
+            .into_iter()
+            .filter(|&dependency| dependency != index)
+            .map(|dependency| built[&dependency].output.as_path())
+            .collect())
+    };
+    let none = BTreeSet::new();
+    let fresh = preflight::libraries(&built, sources, outputs, options, jobs, &files, &none, None);
+    for &index in &fresh {
+        requests.insert(index, built[&index].clone());
+    }
+    let outputs: BTreeMap<_, _> = (requests.iter())
+        .map(|(&index, request)| (index, request.output.clone()))
+        .collect();
+    for (&index, request) in requests.iter_mut() {
+        for ((_, path), (_, id)) in request.externs.iter_mut().zip(&sources[index].dependencies) {
+            path.clone_from(&outputs[id]);
+        }
+    }
+    Ok(fresh)
 }
 
 fn needed_units(sources: &[SourceInput], root: usize) -> Result<BTreeSet<usize>, String> {

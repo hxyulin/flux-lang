@@ -1828,3 +1828,106 @@ fn check_reports_errors_without_generating_code_and_keeps_build_outputs() {
     let log = f.success(&[], "");
     assert!(!log.contains("Compiling"), "{log}");
 }
+
+/// A build checks what it compiles, so the first check after it reads only
+/// the root. The archives must pass the build's own freshness rules.
+#[test]
+fn a_first_check_takes_the_libraries_of_an_earlier_build() {
+    let f = Fixture::new();
+    f.write("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmiddle={path='middle'}\n");
+    f.write("middle/Cargo.toml", "[package]\nname='middle'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nleaf={path='../leaf'}\n");
+    f.write(
+        "leaf/Cargo.toml",
+        "[package]\nname='leaf'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['middle']\n[[package]]\nname='leaf'\nversion='0.1.0'\n[[package]]\nname='middle'\nversion='0.1.0'\ndependencies=['leaf']\n");
+    let leaf = "pub fn value() -> u32 { let half = || 10; half() + half() }\n";
+    f.write("leaf/src/lib.rs", leaf);
+    f.write(
+        "middle/src/lib.rs",
+        "pub fn twice() -> u32 { leaf::value() * 2 }\n",
+    );
+    f.write(
+        "src/lib.rs",
+        "#![warn(arithmetic_overflow)]\npub fn f() -> u8 { let x: u8 = 255; x + 1 }\n",
+    );
+    f.write(
+        "src/main.rs",
+        "fn main() { let _ = app::f; println!(\"{}\", middle::twice()); }\n",
+    );
+    let checked = |log: &str| {
+        let mut names: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("Checking "))
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        // The library and the binary of `app` share a name.
+        names.dedup();
+        names.join(" ")
+    };
+    let target = || f.path().join("target");
+
+    f.success(&[], "");
+    let (ok, log) = f.check(&[]);
+    assert!(ok, "{log}");
+    assert_eq!(checked(&log), "app", "{log}");
+    for name in ["leaf", "middle", "app"] {
+        assert!(log.contains(&format!("Fresh {name}\n")), "{log}");
+    }
+    let warning = "warning: this arithmetic operation";
+    assert_eq!(log.matches(warning).count(), 1, "{log}");
+    let (ok, log) = f.check(&[]);
+    assert!(ok && checked(&log).is_empty(), "{log}");
+    assert_eq!(log.matches(warning).count(), 1, "{log}");
+
+    // An edited library and what depends on it are checked.
+    f.write(
+        "leaf/src/lib.rs",
+        &leaf.replace("half() + half()", "half() + \"\""),
+    );
+    let (ok, log) = f.check(&[]);
+    assert!(!ok && log.contains("cannot add"), "{log}");
+    f.write("leaf/src/lib.rs", "pub fn value() -> u64 { 20 }\n");
+    let (ok, log) = f.check(&[]);
+    assert!(!ok && log.contains("mismatched types"), "{log}");
+    assert_eq!(checked(&log), "leaf middle", "{log}");
+    f.write("leaf/src/lib.rs", &leaf.replace("|| 10", "|| 5 + 5"));
+    let (ok, log) = f.check(&[]);
+    assert!(ok, "{log}");
+    assert_eq!(checked(&log), "app leaf middle", "{log}");
+    // From here the checked archives serve every check.
+    f.success(&[], "");
+    f.run(b"40\n");
+    f.write("leaf/src/lib.rs", &leaf.replace("|| 10", "|| 6 + 4"));
+    let (ok, log) = f.check(&[]);
+    assert!(ok, "{log}");
+    assert_eq!(checked(&log), "leaf", "{log}");
+
+    // A damaged archive, and one that the edited source outlived, are not used.
+    for damage in [true, false] {
+        std::fs::remove_dir_all(target()).unwrap();
+        f.write("leaf/src/lib.rs", leaf);
+        f.success(&[], "");
+        if damage {
+            let deps = target().join("flux/debug/deps");
+            let archive = std::fs::read_dir(deps)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    name.starts_with("leaf-") && name.ends_with(".flib")
+                })
+                .unwrap();
+            let mut bytes = std::fs::read(&archive).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 1;
+            std::fs::write(&archive, bytes).unwrap();
+        } else {
+            f.write("leaf/src/lib.rs", &leaf.replace("|| 10", "|| 7 + 3"));
+        }
+        let (ok, log) = f.check(&[]);
+        assert!(ok, "{log}");
+        assert_eq!(checked(&log), "app leaf middle", "{log}");
+    }
+}

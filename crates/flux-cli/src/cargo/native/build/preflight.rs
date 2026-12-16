@@ -19,7 +19,14 @@ struct Proof {
     artifacts: CheckedArtifacts,
 }
 
-static LAST: Mutex<Option<Arc<Proof>>> = Mutex::new(None);
+/// The proofs of the last two graphs. A check can validate the libraries of
+/// an earlier build and then its own.
+static LAST: Mutex<[Option<Arc<Proof>>; 2]> = Mutex::new([None, None]);
+
+fn last(matches: impl Fn(&Proof) -> bool) -> Option<Arc<Proof>> {
+    let last = LAST.lock().expect("library freshness cache poisoned");
+    last.iter().flatten().find(|proof| matches(proof)).cloned()
+}
 
 pub(in crate::cargo::native) struct Probe<'scope> {
     proof: Arc<Proof>,
@@ -36,17 +43,12 @@ pub(in crate::cargo::native) fn prefetch<'scope>(
     if !cfg!(unix) || jobs < 2 || !crate::daemon::serving() {
         return None;
     }
-    let proof = LAST
-        .lock()
-        .expect("library freshness cache poisoned")
-        .clone()?;
-    if proof.fresh.len() < 8
-        || !proof.requests.last_key_value().is_some_and(|(_, request)| {
-            !request.check && !request.library && request.output == output
-        })
-    {
-        return None;
-    }
+    let proof = last(|proof| {
+        proof.fresh.len() >= 8
+            && proof.requests.last_key_value().is_some_and(|(_, request)| {
+                !request.check && !request.library && request.output == output
+            })
+    })?;
     let workers = (jobs - 1).min(proof.fresh.len().div_ceil(8));
     let previous = proof.clone();
     let current = std::thread::Builder::new()
@@ -55,6 +57,9 @@ pub(in crate::cargo::native) fn prefetch<'scope>(
     Some(Probe { proof, current })
 }
 
+/// The libraries that need no work. The caller has already validated `known`
+/// and all its dependencies in this request.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn libraries<'a>(
     requests: &BTreeMap<usize, Request>,
     sources: &[SourceInput],
@@ -62,8 +67,17 @@ pub(super) fn libraries<'a>(
     options: BuildOptions,
     jobs: usize,
     dependency_files: &(impl Fn(usize) -> Result<Vec<&'a Path>, String> + Sync),
+    known: &BTreeSet<usize>,
     probe: Option<Probe<'_>>,
 ) -> BTreeSet<usize> {
+    let candidates: Vec<_> = requests
+        .iter()
+        .filter_map(|(&index, request)| request.library.then_some(index))
+        .filter(|index| !known.contains(index))
+        .collect();
+    if candidates.is_empty() {
+        return known.clone();
+    }
     let builtins = crate::builtins::strategy_scope(options.panic_strategy)
         .ok()
         .and_then(|_strategy| crate::builtins::payload_checksum());
@@ -77,12 +91,7 @@ pub(super) fn libraries<'a>(
                     .expect("library validation worker panicked"),
             ),
         ),
-        None => (
-            LAST.lock()
-                .expect("library freshness cache poisoned")
-                .clone(),
-            None,
-        ),
+        None => (last(|proof| proof.requests == *requests), None),
     };
     if let Some(previous) = previous
         && Some(previous.builtins) == builtins
@@ -108,10 +117,6 @@ pub(super) fn libraries<'a>(
         }
         return previous.fresh.clone();
     }
-    let candidates: Vec<_> = requests
-        .iter()
-        .filter_map(|(&index, request)| request.library.then_some(index))
-        .collect();
     let validation = FreshArtifacts::for_check_validation(directory);
     let fresh = |index| {
         let request: &Request = &requests[&index];
@@ -154,12 +159,12 @@ pub(super) fn libraries<'a>(
     });
     verified.sort_unstable();
     if !validation.validation_is_current() {
-        return BTreeSet::new();
+        return known.clone();
     }
 
     // The resolver read the old graph. In dependency order, accept only
     // libraries whose own archive and every dependency can stay in place.
-    let mut done = BTreeSet::new();
+    let mut done = known.clone();
     for index in verified {
         if validation.has_validated_artifact(&requests[&index].output)
             && sources[index]
@@ -176,15 +181,23 @@ pub(super) fn libraries<'a>(
         && let Some(artifacts) =
             validation.library_proof(done.iter().map(|index| requests[index].output.as_path()))
     {
-        let previous = LAST
-            .lock()
-            .expect("library freshness cache poisoned")
-            .replace(Arc::new(Proof {
-                builtins,
-                requests: requests.clone(),
-                fresh: done.clone(),
-                artifacts,
-            }));
+        let proof = Arc::new(Proof {
+            builtins,
+            requests: requests.clone(),
+            fresh: done.clone(),
+            artifacts,
+        });
+        let previous = {
+            let mut last = LAST.lock().expect("library freshness cache poisoned");
+            let same = |known: &Option<Arc<Proof>>| {
+                known
+                    .as_ref()
+                    .is_some_and(|known| known.requests == *requests)
+            };
+            let slot = last.iter().position(same).unwrap_or(1);
+            last[..=slot].rotate_right(1);
+            last[0].replace(proof)
+        };
         drop(previous);
     }
     done

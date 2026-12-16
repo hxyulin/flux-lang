@@ -194,9 +194,10 @@ pub(super) fn for_build(
         let checked = graph.requests.get(index)?;
         let mut projected = request.clone();
         projected.output = checked.output.clone();
-        projected.check = true;
+        // A library of the check can use the archive of an earlier build.
+        projected.check = checked.check;
         projected.jit = checked.jit;
-        projected.metadata_only = true;
+        projected.metadata_only = checked.metadata_only;
         projected.timings = checked.timings;
         projected.native = checked.native.clone();
         projected.backend_jobs = checked.backend_jobs;

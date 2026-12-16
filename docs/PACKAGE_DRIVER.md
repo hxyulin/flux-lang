@@ -664,6 +664,12 @@ Libraries are checked into metadata-only artifacts in `target/flux/<profile>/dep
 They sit beside a build's artifacts, so `flux check` and `flux build` don't
 replace each other's outputs. Whole-program builds use their own metadata-only
 artifacts, which retain the closure bodies that their code generation reads.
+A build checks what it compiles, so a library without a checked artifact uses
+the archive of an earlier build. Flux applies the freshness rules of the build
+to it, and takes it only if every dependency of the library uses the build's
+archive too. The first check after a build therefore checks only the crates
+that changed since. A library gets its own checked artifact once its source is
+edited, and then keeps using it.
 A checked binary or test records its result in
 `target/flux/<profile>/check-<panic strategy>-<target>`. A library whose
 interface is unchanged leaves its dependents fresh, as in builds. A checked
