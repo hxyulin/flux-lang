@@ -1068,10 +1068,9 @@ fn native_cutoff_reuses_dependency_objects_and_tracks_edits() {
     f.run(b"73\n");
 }
 
+/// The compiler beside a built-in suite of its own.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn native_executable_reuses_current_dependency_specializations() {
-    let f = Fixture::new();
+fn staged_compiler() -> (scratch::Scratch, std::path::PathBuf) {
     let staged = scratch::Scratch::new(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/native-build-staging"),
     );
@@ -1085,6 +1084,14 @@ fn native_executable_reuses_current_dependency_specializations() {
         .output()
         .unwrap();
     support::oracle::success(&stage, "stage built-ins for the native fixture");
+    (staged, wrapper)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_executable_reuses_current_dependency_specializations() {
+    let f = Fixture::new();
+    let (_staged, wrapper) = staged_compiler();
     f.write(
         "Cargo.toml",
         "[workspace]\nmembers=['helper']\ndefault-members=['.']\n\
@@ -1134,8 +1141,8 @@ fn native_executable_reuses_current_dependency_specializations() {
             .env_remove("FLUX_BUILTINS_SOURCE")
             .env_remove("FLUX_EXPERIMENTAL_NATIVE_LINK")
             .env_remove("FLUX_EXPERIMENT_COMPACT_DEBUG")
-            .env("FLUX_DAEMON", "0")
-            .env("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "1");
+            .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
+            .env("FLUX_DAEMON", "0");
         if compact_debug {
             command.env("FLUX_EXPERIMENT_COMPACT_DEBUG", "1");
         }
@@ -1276,6 +1283,74 @@ fn native_executable_reuses_current_dependency_specializations() {
         "{changed}"
     );
     assert_ne!(std::fs::read(&debug).unwrap()[..32], compact_object[..32]);
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn a_debug_edit_that_reaches_new_dependency_code_rebuilds_its_instances() {
+    let f = Fixture::new();
+    let (_staged, wrapper) = staged_compiler();
+    f.write(
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nhelper={path='helper'}\n\
+         [profile.dev]\npanic='abort'\n",
+    );
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
+         [[package]]\nname='helper'\nversion='0.1.0'\n",
+    );
+    f.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write(
+        "helper/src/lib.rs",
+        "use std::collections::{BTreeMap, VecDeque};\n\
+         pub struct Row(pub u8, pub u64);\n\
+         pub fn queue() -> u64 {\n\
+             let mut rows = VecDeque::new();\n\
+             for i in 0..40 { rows.push_back(Row(i, 2)); }\n\
+             rows.iter().map(|row| row.1).sum()\n\
+         }\n\
+         pub fn map() -> u64 {\n\
+             let mut rows = BTreeMap::new();\n\
+             for i in 0..50 { rows.insert(i, Row(i, 3)); }\n\
+             rows.values().map(|row| row.1).sum()\n\
+         }\n",
+    );
+    let build = |body: &str, expected: &str| {
+        f.write("src/main.rs", &format!("fn main() {{ {body} }}\n"));
+        let mut command = f.command_from(&wrapper, &["--timings"], "");
+        command
+            .env_remove("FLUX_BUILTINS_SOURCE")
+            .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
+            .env("FLUX_DAEMON", "0");
+        let built =
+            support::process::run(&mut command, f.path(), "build", Duration::from_secs(120))
+                .completed();
+        support::oracle::success(&built, "debug build");
+        f.run(expected.as_bytes());
+        String::from_utf8(built.stderr).unwrap()
+    };
+    let written = "dependency specialization cache write";
+    let reused = "reused compiled dependency specializations";
+    let first = build("println!(\"{}\", helper::queue());", "80\n");
+    assert!(first.contains(written), "{first}");
+    let edited = build("println!(\"sum {}\", helper::queue());", "sum 80\n");
+    assert!(
+        edited.contains(reused) && !edited.contains(written),
+        "{edited}"
+    );
+    // Nothing called `map`, so the kept object lacks its instances.
+    let extended = build("println!(\"{}\", helper::map());", "150\n");
+    assert!(extended.contains(written), "{extended}");
+    let again = build("println!(\"sum {}\", helper::map());", "sum 150\n");
+    assert!(
+        again.contains(reused) && !again.contains(written),
+        "{again}"
+    );
 }
 
 #[test]

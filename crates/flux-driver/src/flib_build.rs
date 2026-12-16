@@ -2156,13 +2156,17 @@ pub fn supports_dependency_specializations(options: BuildOptions) -> bool {
         && !options.optimize_build_script
 }
 
+/// Whether an unoptimized executable keeps the instances that its
+/// dependencies need in an object of their own, so that an edit of the
+/// executable compiles only its own code.
 fn debug_specializations(options: BuildOptions) -> bool {
     // The executable already loads the dependency graph. Avoid loading it
     // again to look for a shared library companion on the debug build path.
     specialization_target(options)
         && !options.optimized()
         && !options.jit
-        && std::env::var_os("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS").is_some()
+        && std::env::var_os("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
+            .is_none_or(|value| value != "0")
 }
 
 fn specialization_target(options: BuildOptions) -> bool {
