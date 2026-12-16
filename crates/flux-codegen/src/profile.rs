@@ -24,12 +24,15 @@ mod private_returns;
 mod terminal_regions;
 #[path = "thread_jumps.rs"]
 mod thread_jumps;
+#[path = "vector_slots.rs"]
+mod vector_slots;
 
 /// Flux's own function passes, scheduled by name among keel's.
-static PASSES: [&dyn Pass; 3] = [
+static PASSES: [&dyn Pass; 4] = [
     &thread_jumps::ThreadJumps,
     &thread_jumps::CounterFirst,
     &loop_counters::LoopCounters,
+    &vector_slots::VectorSlots,
 ];
 
 /// keel's passes by name, and flux's own.
@@ -70,7 +73,7 @@ const PROLOGUE: [&str; 6] = [
 /// many small functions deep, and their state lives in stack slots until
 /// "stack-promote-large" moves it to registers; only then do the next calls
 /// look cheap enough to inline.
-const INLINE_ROUND: [&str; 20] = [
+const INLINE_ROUND: [&str; 21] = [
     "inline-cheap-reserve",
     "compact-unused-functions",
     "simplify-cfg",
@@ -81,6 +84,7 @@ const INLINE_ROUND: [&str; 20] = [
     "simplify-cfg",
     "gvn",
     "small-memory",
+    "vector-slots",
     "constant-data",
     "stack-forward",
     "stack-notrap",

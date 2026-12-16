@@ -384,12 +384,17 @@ impl Lower<'_, '_, '_> {
                 };
                 let input = self.b.ins().load(Type::Vector(VectorType::I16x8), first);
                 let shift = self.b.ins().iconst(Type::I32, shift.bits() as i64);
-                // A D-vector result keeps the store at exactly eight bytes.
-                self.b.ins().neon(
+                let half = self.b.ins().neon(
                     NeonIntrinsic::Shrn,
                     Type::Vector(VectorType::I8x8),
                     &[input, shift],
-                )
+                );
+                // Eight bytes in memory are a word, as every other intrinsic
+                // reads and writes them. Searches take the mask as a `u64`
+                // next, and get it without going through memory.
+                let word = Type::Vector(VectorType::I64x1);
+                let half = self.b.ins().convert(ConvertOp::Bitcast, word, half);
+                self.b.ins().vextract(half, 0)
             }
             "vpmaxq_u8" => {
                 let second = self.operand(&args[1])[0];

@@ -357,7 +357,8 @@ fn main() {
             }
         }
         assert_eq!(loads, [Type::Vector(VectorType::I16x8)]);
-        assert_eq!(stores, [Type::Vector(VectorType::I8x8)]);
+        // The narrowed half is eight bytes, stored as one word.
+        assert_eq!(stores, [Type::I64]);
         assert_eq!(shifts, [NeonIntrinsic::Shrn]);
         let pair = module
             .functions
@@ -418,17 +419,23 @@ fn main() {
             let narrow_asm = function_body(&asm, &narrow_name);
             let pair_asm = function_body(&asm, &pair_name);
             for (body, operation, store) in [
-                (narrow_asm, "shrn\tv", "str\td"),
-                (pair_asm, "umaxp\tv", "str\tq"),
+                (narrow_asm, "shrn\tv", &["str\td", "str\tx"][..]),
+                (pair_asm, "umaxp\tv", &["str\tq"][..]),
             ] {
                 let load = body.find("ldr\tq").expect("vector load");
                 let operation = body.find(operation).expect("packed NEON operation");
-                let store = body
-                    .find(store)
-                    .expect("vector store of the required width");
+                assert!(load < operation, "expected load, then operation:\n{body}");
+                let stores: Vec<_> = body[operation..]
+                    .lines()
+                    .filter(|line| line.trim_start().starts_with("st"))
+                    .collect();
+                // Without optimization the value also goes through the frame.
                 assert!(
-                    load < operation && operation < store,
-                    "expected load, operation, then store:\n{body}"
+                    stores
+                        .iter()
+                        .all(|line| store.iter().any(|store| line.contains(store)))
+                        && stores.iter().filter(|line| !line.contains("[sp")).count() == 1,
+                    "expected one store of the required width to the result:\n{body}"
                 );
                 for instruction in ["ldrh\tw", "strb\tw", "cmhi\tv", "bsl\tv", "mrs\t", "msr\t"] {
                     assert!(
