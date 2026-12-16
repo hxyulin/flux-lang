@@ -667,7 +667,9 @@ mod tests {
 
     fn check_indexed_function_rows(generated: usize, size: GroupSize) {
         let mut source = String::from(
-            "fn main() {} fn leaf(x: u32) -> u32 { x } fn promoted() {} async fn future() -> u32 { 3 }",
+            "trait Object { fn method(&self); } struct Unit; impl Object for Unit { fn method(&self) {} }\
+             fn object(x: &Unit) -> &dyn Object { x }\
+             fn main() {} fn leaf(x: u32) -> u32 { x } fn promoted() {} async fn future() -> u32 { 3 }",
         );
         for index in 0..generated {
             writeln!(
@@ -696,14 +698,24 @@ mod tests {
                 .find(|&id| hir.items.functions[id].name.as_str() == name)
                 .unwrap()
         };
-        mir.bodies
-            .get_mut(owned("main"))
-            .unwrap()
-            .promoted
-            .push(crate::eval::Value::Function(flux_ty::Instance {
+        let signature = &typed.sigs.fns[owned("object")];
+        let pointee = |ty: Ty| match ty.kind() {
+            flux_ty::TyKind::Ref(_, pointee) => pointee,
+            _ => panic!("the fixture uses references"),
+        };
+        let vtable = crate::eval::Value::DynPointer {
+            pointer: Arc::new(crate::eval::Value::Aggregate(Default::default())),
+            concrete: pointee(signature.params[0]),
+            object: pointee(signature.ret),
+            mutable: flux_ty::Mutability::Not,
+        };
+        mir.bodies.get_mut(owned("main")).unwrap().promoted.extend([
+            crate::eval::Value::Function(flux_ty::Instance {
                 function: owned("promoted"),
                 args: &[],
-            }));
+            }),
+            vtable,
+        ]);
         let mut summary = Encoder::with_ids(ids.clone());
         FunctionSummary::collect(&mir, &hir.items, &functions)
             .unwrap()
@@ -745,6 +757,7 @@ mod tests {
             let roots = eager.required_functions(&hir.items, &typed.sigs).functions;
             assert!(roots.contains(&owned("leaf")));
             assert!(roots.contains(&owned("promoted")));
+            assert!(roots.contains(&owned("method")));
             let coroutines = eager.coroutine_owners(&hir.items);
             assert!(coroutines.contains(&flux_ty::ClosureOwner::Function(owned("future"))));
             let mut indexed = eager.with_function_summaries(summaries);
@@ -831,6 +844,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(body.owner, Some(last));
+
+        // Neither the facts nor the functions they require read a record.
+        let deferred = load_deferred(bytes.clone());
+        let mut facts = Decoder::with_ids(&summary, ids.clone());
+        let facts =
+            FunctionSummary::decode(&mut facts, &hir.items, &deferred, &typed.sigs, &functions)
+                .unwrap();
+        let mut summaries = ImportedFunctionSummaries::default();
+        summaries.append(Some(facts), &functions);
+        let mut unread = ImportedMir::new(deferred, hir.items.counts())
+            .unwrap()
+            .with_function_summaries(summaries);
+        unread.pin_validation(Arc::new(hir.items.clone()), Arc::new(typed.sigs.clone()));
+        let roots = unread.required_functions(&hir.items, &typed.sigs).functions;
+        for name in ["leaf", "promoted", "method"] {
+            assert!(roots.contains(&owned(name)), "{name}");
+        }
+        assert!(
+            unread
+                .coroutine_owners(&hir.items)
+                .contains(&flux_ty::ClosureOwner::Function(owned("future")))
+        );
+        assert!(unread.mir().deferred_functions.archive_unread(&functions));
+
+        // A pair whose second type has no vtable is not a trait object.
+        let mut invalid = Encoder::with_ids(ids.clone());
+        Vec::<FunctionId>::new().encode(&mut invalid).unwrap();
+        vec![(Ty::UNIT, Ty::UNIT)].encode(&mut invalid).unwrap();
+        Vec::<FunctionId>::new().encode(&mut invalid).unwrap();
+        let invalid = invalid.into_bytes();
+        let mut facts = Decoder::with_ids(&invalid, ids.clone());
+        assert!(
+            FunctionSummary::decode(
+                &mut facts,
+                &hir.items,
+                unread.mir(),
+                &typed.sigs,
+                &functions
+            )
+            .is_err()
+        );
 
         let mut damaged_payload = bytes.clone();
         let first = u32::from_le_bytes(bytes[index_offset..index_offset + 4].try_into().unwrap());

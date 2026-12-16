@@ -35,7 +35,8 @@ struct RequiredReferences {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionSummary {
     callees: Vec<FunctionId>,
-    promotions: Vec<FunctionId>,
+    /// The vtables of promoted values, as concrete and object types.
+    vtables: Vec<(Ty, Ty)>,
     coroutines: Vec<FunctionId>,
 }
 
@@ -56,21 +57,21 @@ impl FunctionSummary {
         }
         let mut summary = Self::default();
         let mut callees = FxHashSet::default();
+        let mut vtables = FxHashSet::default();
         for (id, body) in bodies {
             callees.extend(body.callees());
             callees.extend(body.object_methods(items));
-            let mut has_vtable = false;
+            // The consumer processes every stored static value already.
             visit_value_references(&body.promoted, None, |reference| match reference {
                 ValueReference::Function(instance) => {
                     callees.insert(instance.function);
                 }
-                ValueReference::Vtable(..) => has_vtable = true,
+                ValueReference::Vtable(concrete, object) => {
+                    if vtables.insert((concrete, object)) {
+                        summary.vtables.push((concrete, object));
+                    }
+                }
             });
-            // The consumer processes every stored static value already. Only
-            // vtable promotions still need the original value and its types.
-            if has_vtable {
-                summary.promotions.push(id);
-            }
             if crate::auto_traits::constructs_coroutine(items, body) {
                 summary.coroutines.push(id);
             }
@@ -83,7 +84,7 @@ impl FunctionSummary {
     /// Writes crate-local references with the artifact's item mapping.
     pub fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
         self.callees.encode(e)?;
-        self.promotions.encode(e)?;
+        self.vtables.encode(e)?;
         self.coroutines.encode(e)
     }
 
@@ -96,30 +97,34 @@ impl FunctionSummary {
         functions: &[u32],
     ) -> Result<Self, Error> {
         let callees = Vec::<FunctionId>::decode(d)?;
-        let promotions = Vec::<FunctionId>::decode(d)?;
+        let vtables = Vec::<(Ty, Ty)>::decode(d)?;
         let coroutines = Vec::<FunctionId>::decode(d)?;
         if callees.iter().any(|&id| items.functions.get(id).is_none()) {
             return Err(Error::new("invalid imported function summary"));
         }
-        for &id in promotions.iter().chain(&coroutines) {
+        for &(concrete, object) in &vtables {
+            crate::flib::validate_vtable(concrete, object, items, sigs)?;
+        }
+        for &id in &coroutines {
             if !d.ids.contains_owned(IdKind::Function, id.into_raw()) {
                 return Err(Error::new("invalid imported function summary owner"));
             }
-            // The summary is read after closure and constant records, so a
-            // demanded function can check its closure shims here.
+            // Reading one body decodes its whole record group. A function
+            // without a coroutine adds no facts to the consumer, so a wrong
+            // row cannot prove anything.
+            if mir.deferred_functions.contains(id) {
+                continue;
+            }
             let Some(body) = mir.function_body(items, sigs, id)? else {
                 return Err(Error::new("invalid imported function summary owner"));
             };
-            if (promotions.contains(&id) && body.promoted.is_empty())
-                || (coroutines.contains(&id)
-                    && !crate::auto_traits::constructs_coroutine(items, body))
-            {
+            if !crate::auto_traits::constructs_coroutine(items, body) {
                 return Err(Error::new("invalid imported function summary"));
             }
         }
         let mut summary = Self {
             callees,
-            promotions,
+            vtables,
             coroutines,
         };
         // The comparison needs every body, which a graph that reads function
@@ -150,7 +155,7 @@ impl ImportedFunctionSummaries {
     pub fn append(&mut self, summary: Option<FunctionSummary>, functions: &[u32]) {
         if let Some(summary) = summary {
             self.summarized.callees.extend(summary.callees);
-            self.summarized.promotions.extend(summary.promotions);
+            self.summarized.vtables.extend(summary.vtables);
             self.summarized.coroutines.extend(summary.coroutines);
         } else {
             self.legacy
@@ -628,14 +633,12 @@ impl ImportedMir {
             .map(|instance| instance.function)
             .collect();
         let mut values = Vec::new();
+        let mut vtables = FxHashSet::default();
         referenced.extend(self.mir.deferred_functions.closures.callees());
+        vtables.extend(self.mir.deferred_functions.closures.vtables());
         if let Some(summaries) = &self.function_summaries {
             referenced.extend(summaries.summarized.callees.iter().copied());
-            for &id in &summaries.summarized.promotions {
-                if let Ok(Some(body)) = self.mir.function_body(items, sigs, id) {
-                    values.extend(body.promoted.iter());
-                }
-            }
+            vtables.extend(summaries.summarized.vtables.iter().copied());
         }
         for body in self
             .unsummarized_functions()
@@ -649,7 +652,6 @@ impl ImportedMir {
         }
         values.extend(self.mir.const_values.items.iter().map(|(_, value)| value));
         values.extend(self.mir.const_values.instances.values());
-        let mut vtables = FxHashSet::default();
         visit_value_references(
             values,
             Some((&self.mir.const_values, items, sigs)),

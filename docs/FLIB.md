@@ -412,10 +412,11 @@ provider decides whether a visited body is already checked.
 For indexed MIR, the writer groups closure records in batches of 128 once
 there is a full batch. Smaller tables use the serial encoding. Managed checks
 and debug builds with deferred native closures read the index, recorded
-callees and coroutine owners. They decode and validate a group when a consumer
-requests one of its bodies. Groups with promoted vtables are decoded with
-the other runtime roots. Standalone imports and ordinary native builds
-validate closure bodies when they load the archive.
+callees, promoted vtables and coroutine owners. They decode and validate a
+group when a consumer requests one of its bodies. The summary of a large
+function table records the same facts, so finding the runtime roots reads no
+function body either. Standalone imports and ordinary native builds validate
+closure bodies when they load the archive.
 
 The in-memory function table holds a shared pointer for each present body.
 Deferred functions leave empty pointer slots. Forking an import graph shares

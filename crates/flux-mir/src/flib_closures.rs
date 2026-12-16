@@ -1,7 +1,10 @@
 //! Independently decoded closure MIR groups for large crate archives.
 
 use super::storage::{DeferredBytes, DeferredSpan};
-use super::{ClosureRow, DeferredFunctionSource, encode_stripped_body, validate_closure_body};
+use super::{
+    ClosureRow, DeferredFunctionSource, encode_stripped_body, validate_closure_body,
+    validate_vtable,
+};
 use crate::imported::ValidationContext;
 use crate::mono::{ValueReference, visit_value_references};
 use crate::{Body, FileMir};
@@ -9,7 +12,7 @@ use flux_hir::flib::{
     AllocationBudget, Decode, Decoder, Encode, EncodedRecordGroup, Encoder, Error, IdKind, IdMap,
 };
 use flux_hir::{FunctionId, ItemTree};
-use flux_ty::{ClosureId, ClosureKind, ClosureOwner, Signatures};
+use flux_ty::{ClosureId, ClosureKind, ClosureOwner, Signatures, Ty};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -181,7 +184,8 @@ pub(super) fn decode(
 struct Summary {
     callees: Vec<FunctionId>,
     coroutines: Vec<ClosureOwner>,
-    has_promoted_vtable: bool,
+    /// The vtables of promoted values, as concrete and object types.
+    vtables: Vec<(Ty, Ty)>,
 }
 
 fn owner_index(owner: ClosureOwner) -> (u8, u32) {
@@ -195,7 +199,7 @@ impl Summary {
     fn collect<'a>(items: &ItemTree, rows: impl Iterator<Item = ClosureRef<'a>>) -> Self {
         let mut callees = FxHashSet::default();
         let mut coroutines = Vec::new();
-        let mut has_promoted_vtable = false;
+        let mut vtables = Vec::new();
         for (key, body) in rows {
             callees.extend(body.callees());
             callees.extend(body.object_methods(items));
@@ -206,7 +210,11 @@ impl Summary {
                 ValueReference::Function(instance) => {
                     callees.insert(instance.function);
                 }
-                ValueReference::Vtable(..) => has_promoted_vtable = true,
+                ValueReference::Vtable(concrete, object) => {
+                    if !vtables.contains(&(concrete, object)) {
+                        vtables.push((concrete, object));
+                    }
+                }
             });
         }
         let mut callees: Vec<_> = callees.into_iter().collect();
@@ -216,20 +224,30 @@ impl Summary {
         Self {
             callees,
             coroutines,
-            has_promoted_vtable,
+            vtables,
         }
     }
 
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
         self.callees.encode(e)?;
         self.coroutines.encode(e)?;
-        self.has_promoted_vtable.encode(e)
+        // The bodies start with their own type table, so these types cannot
+        // share the group's.
+        e.independent_records(|e| self.vtables.encode(e))
     }
 
-    fn decode(d: &mut Decoder<'_>, items: &ItemTree, keys: &[Key]) -> Result<Self, Error> {
+    fn decode(
+        d: &mut Decoder<'_>,
+        items: &ItemTree,
+        sigs: &Signatures,
+        keys: &[Key],
+    ) -> Result<Self, Error> {
         let mut callees = Vec::<FunctionId>::decode(d)?;
         let mut coroutines = Vec::<ClosureOwner>::decode(d)?;
-        let has_promoted_vtable = bool::decode(d)?;
+        let budget = d.share_allocation_budget();
+        let mut types = Decoder::with_ids(d.blob()?, d.ids.clone()).with_allocation_budget(budget);
+        let vtables = Vec::<(Ty, Ty)>::decode(&mut types)?;
+        types.finish()?;
         if callees.iter().any(|&id| items.functions.get(id).is_none())
             || coroutines
                 .iter()
@@ -237,12 +255,15 @@ impl Summary {
         {
             return Err(Error::new("invalid imported closure summary"));
         }
+        for &(concrete, object) in &vtables {
+            validate_vtable(concrete, object, items, sigs)?;
+        }
         callees.sort_unstable();
         coroutines.sort_unstable_by_key(|&owner| owner_index(owner));
         Ok(Self {
             callees,
             coroutines,
-            has_promoted_vtable,
+            vtables,
         })
     }
 }
@@ -305,6 +326,13 @@ impl DeferredClosures {
             .iter()
             .flat_map(|archive| &archive.groups)
             .flat_map(|group| group.summary.coroutines.iter().copied())
+    }
+
+    pub(crate) fn vtables(&self) -> impl Iterator<Item = (Ty, Ty)> + '_ {
+        self.archives
+            .iter()
+            .flat_map(|archive| &archive.groups)
+            .flat_map(|group| group.summary.vtables.iter().copied())
     }
 
     pub(crate) fn pin_validation(&self, context: &Arc<ValidationContext>) {
@@ -455,8 +483,8 @@ pub(super) fn decode_indexed(
             }
             keys.push(key);
         }
-        let summary = Summary::decode(&mut reader, items, &keys)?;
-        if let Some(source) = source.filter(|_| !summary.has_promoted_vtable) {
+        let summary = Summary::decode(&mut reader, items, sigs, &keys)?;
+        if let Some(source) = source {
             let end = source
                 .section_end
                 .checked_sub(d.remaining())
@@ -544,7 +572,10 @@ mod tests {
     fn indexed_closures_preserve_records_and_reject_duplicates() {
         // Keep enough rows for parallel decoding and for groups unaffected by the edit.
         const PARALLEL_ROWS: usize = 512;
-        let mut source = String::new();
+        let mut source = String::from(
+            "pub trait Object {} pub struct Unit; impl Object for Unit {}\
+             pub fn object(x: &Unit) -> &dyn Object { x }",
+        );
         for index in 0..=PARALLEL_ROWS / 3 {
             writeln!(
                 source,
@@ -673,6 +704,35 @@ mod tests {
         actual.encode(&mut encoded).unwrap();
         assert_eq!(encoded.into_bytes(), expected.into_bytes());
         assert_eq!(deferred.deferred_functions.closures.counts().0, 1);
+
+        // A vtable in a promoted value is known without reading the group.
+        let object = &typed.sigs.fns[hir
+            .items
+            .functions
+            .iter()
+            .find(|(id, function)| hir.is_program(*id) && function.name.as_str() == "object")
+            .unwrap()
+            .0];
+        let pointee = |ty: Ty| match ty.kind() {
+            flux_ty::TyKind::Ref(_, pointee) => pointee,
+            _ => panic!("the fixture uses references"),
+        };
+        let (concrete, object) = (pointee(object.params[0]), pointee(object.ret));
+        let mut with_vtable = first_body.clone();
+        with_vtable.promoted.push(crate::eval::Value::DynPointer {
+            pointer: Arc::new(crate::eval::Value::Aggregate(Default::default())),
+            concrete,
+            object,
+            mutable: flux_ty::Mutability::Not,
+        });
+        let mut objects = rows.clone();
+        objects[0].1 = &with_vtable;
+        let deferred = decode_deferred(&objects);
+        let closures = &deferred.deferred_functions.closures;
+        assert_eq!(closures.vtables().collect::<Vec<_>>(), [(concrete, object)]);
+        assert_eq!(closures.counts().0, 0);
+        let restored = deferred.closure_body(first.0, first.1).unwrap();
+        assert_eq!(restored.promoted.len(), with_vtable.promoted.len());
 
         let mut bad = first_body.clone();
         bad.param_count = 1;

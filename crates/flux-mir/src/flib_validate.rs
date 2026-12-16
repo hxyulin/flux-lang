@@ -915,6 +915,38 @@ pub(super) fn value(
 }
 
 // Scalar leaves have no children or artifact-local references to validate.
+/// Checks the types of a trait object's vtable.
+pub(crate) fn vtable(
+    concrete: Ty,
+    object: Ty,
+    items: &ItemTree,
+    sigs: &Signatures,
+) -> Result<(), Error> {
+    vtable_at(
+        concrete,
+        object,
+        items,
+        sigs,
+        &mut rustc_hash::FxHashSet::default(),
+    )
+}
+
+fn vtable_at(
+    concrete: Ty,
+    object: Ty,
+    items: &ItemTree,
+    sigs: &Signatures,
+    validated: &mut rustc_hash::FxHashSet<(Ty, u32)>,
+) -> Result<(), Error> {
+    ty_at(concrete, items, sigs, 0, validated)?;
+    ty_at(object, items, sigs, 0, validated)?;
+    // A trait object, or a struct whose tail is one.
+    if sigs.metadata(object) != flux_ty::Metadata::VTable {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn scalar_leaf(value: &Value) -> bool {
     matches!(
         value,
@@ -1024,12 +1056,7 @@ fn value_at(
             object,
             ..
         } => {
-            ty_at(*concrete, items, sigs, 0, &mut memo.types)?;
-            ty_at(*object, items, sigs, 0, &mut memo.types)?;
-            // A trait object, or a struct whose tail is one.
-            if sigs.metadata(*object) != flux_ty::Metadata::VTable {
-                return Err(invalid());
-            }
+            vtable_at(*concrete, *object, items, sigs, &mut memo.types)?;
             value_at(pointer, items, sigs, depth + 1, memo)?;
         }
         Value::PointerView {

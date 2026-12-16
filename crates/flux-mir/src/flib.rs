@@ -20,6 +20,7 @@ mod storage;
 mod suite;
 #[path = "flib_values.rs"]
 mod values;
+pub(crate) use boundary::vtable as validate_vtable;
 pub(crate) use chunks::MIN_INDEXED_FUNCTIONS;
 pub use chunks::{
     DeferredFunctionSource, DeferredFunctions, EncodedFunctionGroups, FunctionGroupReuse,
