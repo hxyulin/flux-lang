@@ -212,6 +212,21 @@ pub(super) fn library(hir: &Hir, sigs: &Signatures, mir: &FileMir, krate: CrateI
     Ty::with_substitution_cache(|| reach.finish())
 }
 
+/// Collection finds the functions of an executable from its entry point. Only
+/// the statics are roots of their own, and as in rustc they all are.
+pub(super) fn executable_statics(items: &ItemTree) -> Roots {
+    let krate = items.main_crate();
+    Roots {
+        functions: Vec::new(),
+        statics: items
+            .consts
+            .iter()
+            .filter(|(_, c)| c.is_static.is_some() && items.modules[c.loc.module].krate == krate)
+            .map(|(id, _)| id)
+            .collect(),
+    }
+}
+
 pub(super) fn executable(
     hir: &Hir,
     sigs: &Signatures,

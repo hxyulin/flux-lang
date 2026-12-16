@@ -1052,7 +1052,10 @@ fn lower_inner(
                             .borrow_mut()
                             .extend(checked.admitted.iter().copied());
                         checked.roots.clone()
+                    } else if entry_only.is_none() {
+                        reachability::executable_statics(&hir.items)
                     } else {
+                        // Another object holds what the entry does not reach.
                         reachability::executable(
                             hir,
                             &typed.sigs,

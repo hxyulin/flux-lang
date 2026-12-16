@@ -193,6 +193,13 @@ package identities and definition paths, which survive source edits. Two builds
 of one package with the same version, root, edition and `cfg` would share those
 names, so linking both is an error.
 
+An unoptimized executable whose libraries have their own objects is compiled in
+two parts. The instances whose types and functions name nothing of the
+executable's crate go to an object that later builds link again
+([`shared`](../crates/flux-codegen/src/lower/shared.rs) decides which). The
+rest is lowered for each edit, and stops at what the libraries' objects and the
+kept object define.
+
 Compiled Flux build scripts and macro hosts have separate whole-graph freshness
 records, including generated-wrapper contents and original physical roots.
 Reusing their executable does not skip build-script execution. As with Cargo,
@@ -1490,6 +1497,8 @@ implementations without enumerating every generic adapter combination. Closed
 instances keep precise dispatch. A finite ownership-effect summary propagates
 which generic parameters can be dropped across direct call edges; type-only
 arguments and borrowed parameters do not become unconditional drop roots.
+An executable needs no such walk. Its roots are `main` and the statics, and
+mono collection finds the rest.
 
 Callable trait objects may carry a function-pointer region recipe beside their
 principal type arguments and output equality. The recipe distinguishes bound
