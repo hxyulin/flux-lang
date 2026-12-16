@@ -636,6 +636,25 @@ pub fn use_standard_build_cache_sync() -> bool {
         && std::env::var_os("FLUX_EXPERIMENT_SYNC_BUILD_CACHE").is_some()
 }
 
+/// Puts the contents of `file` on the device before any later write.
+///
+/// A power loss can then undo the rename that publishes an artifact or the
+/// record that calls it fresh, but it cannot keep either of them and lose the
+/// contents. Apple's `fsync` does not order writes. Its full flush does, and
+/// also waits for the whole device, which takes four times as long as the
+/// barrier used here.
+pub(crate) fn sync_before_later_writes(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use nix::fcntl::{FcntlArg, fcntl};
+        if fcntl(file, FcntlArg::F_BARRIERFSYNC).is_ok() {
+            return Ok(());
+        }
+        // Not every file system has the barrier.
+    }
+    file.sync_all()
+}
+
 fn replace_file(
     path: &std::path::Path,
     durable: bool,
@@ -673,7 +692,7 @@ fn replace_file(
     let guard = Remove(temporary);
     time("artifact write", || write(&mut file))?;
     if durable {
-        time("artifact sync", || file.sync_all())?;
+        time("artifact sync", || sync_before_later_writes(&file))?;
     }
     drop(file);
     std::fs::rename(&guard.0, path)

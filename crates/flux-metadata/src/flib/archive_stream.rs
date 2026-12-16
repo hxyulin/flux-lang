@@ -159,7 +159,7 @@ pub fn write_overlapping(
                 rustix::io::retry_on_intr(|| rustix::fs::fsync(&file))
             })?;
         } else {
-            super::time("artifact sync", || file.sync_all())?;
+            super::time("artifact sync", || super::sync_before_later_writes(&file))?;
         }
     }
     Ok(())

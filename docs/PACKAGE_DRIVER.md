@@ -698,9 +698,13 @@ clients:
   whose checksum differs from the final archive, the binary loads its
   dependencies normally. On a first build with a checked executable
   available for promotion, Flux skips the extra copy of the imports.
+- On Apple platforms Flux writes an archive, issues `F_BARRIERFSYNC` and then
+  renames the file. A power loss can undo the rename, but it cannot keep the
+  new name or a freshness record and lose the contents. On other platforms,
+  and on file systems without the barrier, Flux waits for a full sync.
 - On macOS, `FLUX_EXPERIMENT_SYNC_CHECK_CACHE=1` uses ordinary file sync
   before atomically replacing each regenerable package check archive.
-  This skips the stronger device flush per crate. A power loss may require
+  This skips the barrier per crate. A power loss may require
   rebuilding these caches. Build outputs keep their usual sync policy.
 - With debug specializations enabled, `FLUX_EXPERIMENT_SINGLE_PROBE=1` saves
   the probe object even when the executable fits in one backend unit.
