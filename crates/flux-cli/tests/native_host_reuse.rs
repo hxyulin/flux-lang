@@ -413,9 +413,8 @@ fn hosts_checked_together_rebuild_only_the_stale_one() {
 /// The files of the last request are read before they are asked for. An edit
 /// that keeps the size and the modification time still has to be seen, and a
 /// damaged list must not matter.
-#[test]
-fn files_read_ahead_never_hide_an_edit() {
-    let f = Fixture::new();
+/// A workspace whose binary prints what a procedural macro and a library give.
+fn macro_and_library_workspace(f: &Fixture) {
     f.write(
         "Cargo.toml",
         "[workspace]\nmembers=['app','macros','helper']\ndefault-members=['app']\nresolver='3'\n",
@@ -437,6 +436,83 @@ fn files_read_ahead_never_hide_an_edit() {
         "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
     );
     f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper','macros']\n[[package]]\nname='helper'\nversion='0.1.0'\n[[package]]\nname='macros'\nversion='0.1.0'\n");
+}
+
+/// The files with one extension that the last builds of `f` left.
+fn outputs(f: &Fixture, extension: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut directories = vec![f.path().join("target/flux")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(entry.path());
+            } else if entry
+                .path()
+                .extension()
+                .is_some_and(|name| name == extension)
+            {
+                found.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Nothing in these requests is two seconds old, so each has to read all
+/// outputs, and may do so once.
+#[test]
+fn requests_right_after_a_build_see_replaced_outputs() {
+    let f = Fixture::new();
+    macro_and_library_workspace(&f);
+    let sources = |host: u32, helper: u32| {
+        f.write("macros/src/lib.rs", &format!("extern crate proc_macro;\n#[proc_macro]\npub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"{host}u32\".parse().unwrap() }}\n"));
+        f.write(
+            "helper/src/lib.rs",
+            &format!("pub fn value() -> u32 {{ {helper} }}\n"),
+        );
+    };
+    let build = |expected: &str| {
+        let output = f.invoke("build", "", &["-j4"]);
+        support::oracle::success(&output, expected);
+        let output = Command::new(f.path().join("target/flux/debug/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, expected);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    };
+    sources(1, 5);
+    build("1 5\n");
+    build("1 5\n");
+    let libraries = outputs(&f, "flib");
+    assert!(!libraries.is_empty());
+    let executable = f.path().join("target/flux/debug/app");
+    for path in libraries.iter().chain([&executable]) {
+        let bytes = std::fs::read(path).unwrap();
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        for position in [bytes.len() / 4, bytes.len() / 2, bytes.len() - 1] {
+            let mut damaged = bytes.clone();
+            damaged[position] ^= 0x55;
+            std::fs::write(path, &damaged).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(modified).unwrap();
+            build("1 5\n");
+            assert_ne!(std::fs::read(path).unwrap(), damaged, "{}", path.display());
+        }
+    }
+    sources(2, 6);
+    build("2 6\n");
+    sources(3, 6);
+    build("3 6\n");
+    sources(3, 7);
+    build("3 7\n");
+}
+
+#[test]
+fn files_read_ahead_never_hide_an_edit() {
+    let f = Fixture::new();
+    macro_and_library_workspace(&f);
     let time = std::time::SystemTime::now() - Duration::from_secs(3600);
     let write = |path: &str, content: &str| {
         f.write(path, content);

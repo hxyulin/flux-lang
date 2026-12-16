@@ -1208,6 +1208,43 @@ fn independent_libraries(root: &Path) {
     std::fs::write(root.join("Cargo.lock"), "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['base','extra']\n[[package]]\nname='base'\nversion='0.1.0'\n[[package]]\nname='extra'\nversion='0.1.0'\n").unwrap();
 }
 
+/// No file is two seconds old here, so nothing from an earlier request may
+/// stand for one.
+#[test]
+fn daemon_sees_damaged_outputs_right_after_a_build() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-daemon-damage"));
+    let root = scratch.path();
+    independent_libraries(root);
+    std::fs::write(root.join("base/src/lib.rs"), "pub fn value() -> u32 { 7 }").unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { println!("{}", base::value() + extra::sum()); }"#,
+    )
+    .unwrap();
+    let socket = std::env::temp_dir().join(format!("fxdamage-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone(), false);
+    for _ in 0..2 {
+        assert_eq!(build(root, &socket, false).1, "10\n");
+    }
+    let mut outputs: Vec<_> = std::fs::read_dir(root.join("target/flux/debug/deps"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|name| name == "flib"))
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    outputs.push(executable(root));
+    for path in outputs {
+        let bytes = std::fs::read(&path).unwrap();
+        for position in [bytes.len() / 3, bytes.len() - 1] {
+            let mut damaged = bytes.clone();
+            damaged[position] ^= 0x55;
+            std::fs::write(&path, &damaged).unwrap();
+            assert_eq!(build(root, &socket, false).1, "10\n");
+            assert_ne!(std::fs::read(&path).unwrap(), damaged, "{}", path.display());
+        }
+    }
+}
+
 #[test]
 fn daemon_reuses_only_unchanged_dependency_archives() {
     let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-check-leaf"));

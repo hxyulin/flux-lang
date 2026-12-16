@@ -23,6 +23,7 @@ use flux_metadata::flib::{
     compiler_identity,
     executable::Stamp,
     freshness::{self, Snapshot},
+    observation::{Moment, Observed, Readers},
 };
 
 pub(crate) use flux_metadata::flib::archive_stream::ArchivePublication;
@@ -3555,6 +3556,9 @@ fn stamped_artifacts() -> &'static StampedArtifacts {
 #[cfg(test)]
 pub(crate) static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Artifacts that the running request has read and that have not settled.
+static OBSERVED: Observed<std::sync::Arc<FreshArtifact>> = Observed::new();
+
 /// Clears process-wide caches of previously read dependency archives.
 pub fn clear_cache() {
     let stamped = {
@@ -3601,6 +3605,7 @@ fn remember_freshness(
             path.to_owned(),
             StampedArtifact {
                 stamp,
+                settled: true,
                 artifact: artifact.clone(),
             },
         );
@@ -3672,6 +3677,8 @@ struct SavedImportPrefix {
 
 struct StampedArtifact {
     stamp: Stamp,
+    /// Whether the stamp still describes the file in a later request.
+    settled: bool,
     artifact: std::sync::Arc<FreshArtifact>,
 }
 
@@ -4252,7 +4259,7 @@ impl FreshArtifacts {
         let mut files = Vec::new();
         let mut sources = Vec::new();
         for path in outputs {
-            let entry = validation.get(path)?;
+            let entry = validation.get(path).filter(|entry| entry.settled)?;
             entry.artifact.snapshot.as_ref()?;
             files.push(entry.checked_file(path));
             sources.push(entry.artifact.clone());
@@ -4276,6 +4283,7 @@ impl FreshArtifacts {
         if !all_outputs
             .into_iter()
             .all(|path| validation.contains_key(path))
+            || validation.values().any(|entry| !entry.settled)
         {
             return None;
         }
@@ -4637,24 +4645,36 @@ impl FreshArtifacts {
         {
             return Ok(cached.artifact.clone());
         }
-        if let Ok(metadata) = std::fs::metadata(path)
-            && metadata.is_file()
-        {
-            let stamp = Stamp::of(&metadata);
-            if stamp.settled()
-                && let Some(artifact) = cached_freshness(path, stamp)
-            {
-                self.remember_validation(path, stamp, &artifact);
-                return Ok(artifact);
-            }
+        let known = || {
+            let metadata = std::fs::metadata(path).ok()?;
+            let stamp = metadata.is_file().then(|| Stamp::of(&metadata))?;
+            let settled = stamp.settled();
+            let artifact = if settled {
+                cached_freshness(path, stamp)
+            } else {
+                Moment::of(stamp).and_then(|moment| OBSERVED.get(moment))
+            }?;
+            self.remember_validation(path, stamp, settled, &artifact);
+            Some(artifact)
+        };
+        if let Some(artifact) = known() {
+            return Ok(artifact);
+        }
+        static READERS: Readers = Readers::new();
+        let _reader = READERS.enter(path);
+        if let Some(artifact) = known() {
+            return Ok(artifact);
         }
         let read_error = |error| format!("cannot read {}: {error}", path.display());
         let mut file = std::fs::File::open(path).map_err(read_error)?;
         let metadata = file.metadata().map_err(read_error)?;
         let before = Stamp::of(&metadata);
         let cacheable = metadata.is_file() && before.settled();
+        let moment = Some(before)
+            .filter(|_| metadata.is_file())
+            .and_then(Moment::of);
         if cacheable && let Some(artifact) = cached_freshness(path, before) {
-            self.remember_validation(path, before, &artifact);
+            self.remember_validation(path, before, true, &artifact);
             return Ok(artifact);
         }
         let record = self
@@ -4770,8 +4790,11 @@ impl FreshArtifacts {
         {
             archive.remember(path, &artifact, bytes, object);
         }
-        if cacheable {
-            self.remember_validation(path, before, &artifact);
+        if let Some(moment) = moment {
+            OBSERVED.insert(moment, artifact.clone());
+        }
+        if cacheable || moment.is_some() {
+            self.remember_validation(path, before, cacheable, &artifact);
         }
         Ok(artifact)
     }
@@ -4780,6 +4803,7 @@ impl FreshArtifacts {
         &self,
         path: &std::path::Path,
         stamp: Stamp,
+        settled: bool,
         artifact: &std::sync::Arc<FreshArtifact>,
     ) {
         if let Some(validation) = &self.validation {
@@ -4790,6 +4814,7 @@ impl FreshArtifacts {
                     path.to_owned(),
                     StampedArtifact {
                         stamp,
+                        settled,
                         artifact: artifact.clone(),
                     },
                 );

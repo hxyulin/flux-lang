@@ -13,6 +13,7 @@
 //! ordinary checks, which still look at every file and take a digest only for
 //! the exact stamp under which a settled file was read.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::compile_ahead;
+use crate::flib::executable::Stamp;
 use crate::flib::freshness::{self, Snapshot};
 use crate::semantic::ArchiveRead;
 
@@ -71,7 +73,10 @@ impl ReadAhead {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         *lock(&NOTED) = Some(Reads::new());
-        compile_ahead::begin(jobs);
+        // A daemon keeps the decoded built-in libraries.
+        if !crate::session::daemon_serving() {
+            compile_ahead::begin(jobs);
+        }
         // Library records name the compiler. Each thread would hash it
         // without a stamp.
         let libraries = !previous.is_empty() && flux_metadata::builtins::identify_compiler();
@@ -86,7 +91,7 @@ impl ReadAhead {
                 .map(|(_, path)| path.clone())
                 .collect(),
             work: Mutex::new(Work {
-                artifacts: previous
+                unordered: previous
                     .iter()
                     .filter(|(kind, _)| libraries || *kind != Artifact::Library)
                     .cloned()
@@ -165,6 +170,8 @@ struct Queue {
 
 #[derive(Default)]
 struct Work {
+    /// The artifacts of the list, before their sizes are known.
+    unordered: Vec<(Artifact, PathBuf)>,
     artifacts: VecDeque<(Artifact, PathBuf)>,
     macro_hosts: Vec<PathBuf>,
     files: VecDeque<File>,
@@ -184,6 +191,7 @@ struct File {
 }
 
 enum Task {
+    Order(Vec<(Artifact, PathBuf)>),
     Artifact(Artifact, PathBuf),
     MacroHost(PathBuf),
     Archive(Artifact, PathBuf),
@@ -214,6 +222,7 @@ impl Queue {
     fn work(&self) {
         while let Some(task) = self.next() {
             match task {
+                Task::Order(artifacts) => self.order(artifacts),
                 Task::Artifact(kind, path) => self.read_artifact(kind, path),
                 Task::MacroHost(path) => flux_proc_macro_host::read_ahead(&path),
                 Task::Archive(kind, path) => {
@@ -238,6 +247,25 @@ impl Queue {
             lock(&self.work).working -= 1;
             self.ready.notify_all();
         }
+    }
+
+    /// Queues the artifacts. An executable tells first whether there is an
+    /// edit, hosts are checked before libraries, and a large archive takes
+    /// longest to verify.
+    fn order(&self, mut artifacts: Vec<(Artifact, PathBuf)>) {
+        if crate::session::daemon_serving() {
+            // The process has read the settled ones for an earlier request.
+            artifacts.retain(|(_, path)| Stamp::settled_file(path).is_none());
+        }
+        artifacts.sort_by_cached_key(|(kind, path)| {
+            let rank = match kind {
+                Artifact::Executable => 0,
+                Artifact::Host => 1,
+                Artifact::Library => 2,
+            };
+            (rank, Reverse(file_len(path)))
+        });
+        lock(&self.work).artifacts = artifacts.into();
     }
 
     /// Reads the record of an artifact, and an artifact that is compared
@@ -290,17 +318,23 @@ impl Queue {
         if !compile_ahead::edited() {
             return;
         }
-        let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |metadata| metadata.len());
         let mut archives = self.libraries.clone();
-        archives.sort_by_cached_key(|path| std::cmp::Reverse(size(path)));
+        archives.sort_by_cached_key(|path| Reverse(file_len(path)));
         let mut work = lock(&self.work);
         work.archives
             .extend(archives.into_iter().map(|path| (kind, path)));
     }
 }
 
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |metadata| metadata.len())
+}
+
 impl Work {
     fn next(&mut self) -> Option<Task> {
+        if !self.unordered.is_empty() {
+            return Some(Task::Order(std::mem::take(&mut self.unordered)));
+        }
         if let Some((kind, path)) = self.artifacts.pop_front() {
             return Some(Task::Artifact(kind, path));
         }

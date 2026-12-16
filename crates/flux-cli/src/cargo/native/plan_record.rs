@@ -242,6 +242,11 @@ pub(super) fn plan(options: &Options, timings: bool, mut found: impl FnMut(&Path
     Ok(plan)
 }
 
+/// The record of `plan` as a process without a daemon names it.
+pub(super) fn path(options: &Options, plan: &Plan) -> Option<PathBuf> {
+    Some(directory(&plan.workspace_root).join(record_name(options)?))
+}
+
 fn directory(workspace: &Path) -> PathBuf {
     workspace.join("target/flux/plans")
 }

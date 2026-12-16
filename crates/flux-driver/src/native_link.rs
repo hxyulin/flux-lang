@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use flux_codegen::{NativeLink, ResolvedMacosLink};
 use flux_hir::{NativeKind, NativeLibrary};
 use flux_intern::Symbol;
+use flux_metadata::flib::observation;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -126,12 +127,13 @@ fn observed() -> MutexGuard<'static, Option<Observations>> {
     OBSERVED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The native files of one package request.
+/// The files that one package request has read.
 ///
 /// Checks that decide about reuse share one observation of each selection of
 /// files. A link verifies the files it used once more before it is recorded.
 pub struct RequestScope {
     _sdk: flux_codegen::SdkScope,
+    _files: observation::RequestScope,
 }
 
 impl RequestScope {
@@ -140,6 +142,7 @@ impl RequestScope {
         *observed() = Some(Observations::default());
         Self {
             _sdk: flux_codegen::SdkScope::enter(),
+            _files: observation::RequestScope::enter(),
         }
     }
 
@@ -183,6 +186,7 @@ pub(crate) fn forget_observations() {
     if let Some(observed) = &mut *observed() {
         observed.links.clear();
     }
+    observation::forget();
 }
 
 impl Observation {

@@ -789,6 +789,7 @@ impl<K: Ord, V> BoundedCache<K, V> {
 
 pub mod executable;
 pub mod freshness;
+pub mod observation;
 
 #[cfg(test)]
 mod tests {

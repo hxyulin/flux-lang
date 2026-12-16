@@ -11,6 +11,7 @@ use flux_syntax::Edition;
 use flux_hir::{ProcMacroExpander, ProcMacroResolver};
 use flux_metadata::flib::digest;
 use flux_metadata::flib::executable::Stamp;
+use flux_metadata::flib::observation::{Moment, Observed};
 
 use super::local::SessionProtocol;
 use super::{Catalog, CatalogState, Host, Reply, SUPPORTED_COMMIT, Service, TIMEOUT, Task};
@@ -118,7 +119,11 @@ pub fn cache_stats() -> CacheStats {
 /// The SHA-256 of `path`, reusing this process's earlier hash while every stat
 /// field (device, inode, size, modification and change times) is unchanged.
 fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    static OBSERVED: Observed<[u8; 32]> = Observed::new();
     let stamp = Stamp::of(&std::fs::metadata(path)?);
+    if let Some(hash) = Moment::of(stamp).and_then(|moment| OBSERVED.get(moment)) {
+        return Ok(hash);
+    }
     let mut hashed = HASHED.lock().expect("host hash cache poisoned");
     if let Some((seen, hash)) = hashed.get(path)
         && *seen == stamp
@@ -128,16 +133,22 @@ fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
     drop(hashed);
     let mut file = std::fs::File::open(path)?;
     let before = Stamp::of(&file.metadata()?);
+    let (settled, moment) = (before.settled(), Moment::of(before));
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let hash = digest(&bytes);
-    // A file written while it was read, or so recently that another write
-    // could keep its stamp, is hashed again on the next check.
-    if before.settled() && Stamp::of(&file.metadata()?) == before {
-        HASHED
-            .lock()
-            .expect("host hash cache poisoned")
-            .insert(path.to_owned(), (before, hash));
+    // A file written while it was read is hashed again on the next check. One
+    // written so recently that another write could keep its stamp is hashed
+    // again by the next request.
+    if Stamp::of(&file.metadata()?) == before {
+        if let Some(moment) = moment {
+            OBSERVED.insert(moment, hash);
+        } else if settled {
+            HASHED
+                .lock()
+                .expect("host hash cache poisoned")
+                .insert(path.to_owned(), (before, hash));
+        }
     }
     Ok(hash)
 }

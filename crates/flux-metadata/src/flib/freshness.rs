@@ -10,6 +10,7 @@ use flux_hir::flib::{CrateIndices, Decode, Decoder, Encode, Encoder, Error};
 
 use flux_hir::{CrateId, ItemTree};
 
+use super::observation::{Moment, Observed};
 use super::{BoundedCache, digest, executable::Stamp};
 
 const MAX_FILE_DIGESTS: usize = 16384;
@@ -36,30 +37,36 @@ pub fn cache_len() -> usize {
 /// every request, so the hash of a settled file is kept for its stamp.
 fn file_digest(path: &Path) -> Option<[u8; 32]> {
     use std::io::Read;
-    let cached_stamp = |metadata: &std::fs::Metadata| {
-        let stamp = Stamp::of(metadata);
-        (metadata.is_file() && stamp.settled()).then_some(stamp)
-    };
-    if let Some(stamp) = std::fs::metadata(path).ok().as_ref().and_then(cached_stamp)
-        && let Some(&hash) = DIGESTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&stamp)
-    {
-        return Some(hash);
+    static OBSERVED: Observed<[u8; 32]> = Observed::new();
+    let digests = || DIGESTS.lock().unwrap_or_else(|error| error.into_inner());
+    let file_stamp = |metadata: &std::fs::Metadata| metadata.is_file().then(|| Stamp::of(metadata));
+    if let Some(stamp) = std::fs::metadata(path).ok().as_ref().and_then(file_stamp) {
+        let known = match Moment::of(stamp) {
+            Some(moment) => OBSERVED.get(moment),
+            None if stamp.settled() => digests().get(&stamp).copied(),
+            None => None,
+        };
+        if known.is_some() {
+            return known;
+        }
     }
     let mut file = std::fs::File::open(path).ok()?;
-    let before = cached_stamp(&file.metadata().ok()?);
+    let before = file_stamp(&file.metadata().ok()?);
+    let settled = before.is_some_and(|stamp| stamp.settled());
+    let moment = before.and_then(Moment::of);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     let hash = digest(&bytes);
     if let Some(before) = before
+        && (settled || moment.is_some())
         && Stamp::of(&file.metadata().ok()?) == before
     {
-        DIGESTS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(before, hash);
+        match moment {
+            Some(moment) => OBSERVED.insert(moment, hash),
+            None => {
+                digests().insert(before, hash);
+            }
+        }
     }
     Some(hash)
 }

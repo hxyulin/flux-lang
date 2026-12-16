@@ -11,6 +11,7 @@ use crate::hex_bytes::HexBytes;
 use flux_metadata::flib;
 use flux_metadata::flib::executable::Stamp;
 use flux_metadata::flib::freshness::Snapshot;
+use flux_metadata::flib::observation::{Moment, Observed};
 
 #[cfg(unix)]
 mod parallel_hash;
@@ -549,10 +550,16 @@ fn hash_split_library(path: &Path) -> Result<[u8; 32], String> {
 
 fn hash_file_with_workers(path: &Path, _workers: usize) -> Result<[u8; 32], String> {
     let mut input = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    static OBSERVED: Observed<[u8; 32]> = Observed::new();
     // Host preparation verifies the same executable and native inputs on
-    // each request. Reuse only a digest computed from the settled file.
+    // each request. Reuse only a digest computed from the settled file, or
+    // one that this request computed.
     let stamp = digest_stamp(&input);
     if let Some(digest) = stamp.and_then(cached_digest) {
+        return Ok(digest);
+    }
+    let moment = file_stamp(&input).and_then(Moment::of);
+    if let Some(digest) = moment.and_then(|moment| OBSERVED.get(moment)) {
         return Ok(digest);
     }
     let read_error = |error| format!("cannot read {}: {error}", path.display());
@@ -576,16 +583,19 @@ fn hash_file_with_workers(path: &Path, _workers: usize) -> Result<[u8; 32], Stri
         }
     };
     remember_digest(&input, stamp, digest);
+    if let Some(moment) = moment.filter(|moment| file_stamp(&input) == Some(moment.stamp())) {
+        OBSERVED.insert(moment, digest);
+    }
     Ok(digest)
 }
 
+fn file_stamp(input: &File) -> Option<Stamp> {
+    let metadata = input.metadata().ok()?;
+    (metadata.is_file() && metadata.len() >= 4096).then(|| Stamp::of(&metadata))
+}
+
 fn digest_stamp(input: &File) -> Option<Stamp> {
-    input
-        .metadata()
-        .ok()
-        .filter(|metadata| metadata.is_file() && metadata.len() >= 4096)
-        .map(|metadata| Stamp::of(&metadata))
-        .filter(Stamp::settled)
+    file_stamp(input).filter(Stamp::settled)
 }
 
 fn cached_digest(stamp: Stamp) -> Option<[u8; 32]> {

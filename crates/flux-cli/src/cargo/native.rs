@@ -1498,30 +1498,24 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
         let mut hosts = None;
         let mut read_ahead = None;
         let plan = if crate::daemon::serving() {
-            warm_plan(options, start.is_some(), |previous| {
+            let record = |plan: &Plan| plan_record::path(options, plan);
+            let plan = warm_plan(options, start.is_some(), |previous| {
+                read_ahead = record(previous)
+                    .and_then(|record| start_read_ahead(&native, &record, options, build));
                 hosts = execute::prefetch_hosts(scope, previous, options, build);
                 if hosts.is_none() {
                     sdk = execute::prefetch_host_sdk(scope, previous, options);
                 }
                 hosts.is_some()
-            })?
+            })?;
+            if read_ahead.is_none() {
+                read_ahead = record(&plan)
+                    .and_then(|record| start_read_ahead(&native, &record, options, build));
+            }
+            plan
         } else {
             Arc::new(plan_record::plan(options, start.is_some(), |record| {
-                if let Some(directory) = record.parent().and_then(Path::parent) {
-                    native.keep_sdk(directory.join("sdk"));
-                }
-                let jobs = options.jobs.map_or(usize::MAX, |jobs| jobs as usize);
-                if jobs > 1 {
-                    // Both profiles have the same plan and other artifacts.
-                    let release = build.is_some_and(|build| build.optimized());
-                    let reads = record.with_extension(if release { "release" } else { "dev" });
-                    let started =
-                        crate::read_ahead::ReadAhead::start(reads, jobs, options.check_mode);
-                    if started.has_hosts() {
-                        native.prefetch([flux_codegen::NativeLink::default()]);
-                    }
-                    read_ahead = Some(started);
-                }
+                read_ahead = start_read_ahead(&native, record, options, build);
             })?)
         };
         if let Some(start) = start {
@@ -1541,6 +1535,30 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
         }
         Ok(code)
     })
+}
+
+/// Starts reading what the last request with the plan of `record` read.
+fn start_read_ahead(
+    native: &crate::native_link::RequestScope,
+    record: &Path,
+    options: &Options,
+    build: Option<crate::BuildOptions>,
+) -> Option<crate::read_ahead::ReadAhead> {
+    if let Some(directory) = record.parent().and_then(Path::parent) {
+        native.keep_sdk(directory.join("sdk"));
+    }
+    let jobs = options.jobs.map_or(usize::MAX, |jobs| jobs as usize);
+    if jobs == 1 {
+        return None;
+    }
+    // Both profiles have the same plan and other artifacts.
+    let release = build.is_some_and(|build| build.optimized());
+    let reads = record.with_extension(if release { "release" } else { "dev" });
+    let started = crate::read_ahead::ReadAhead::start(reads, jobs, options.check_mode);
+    if started.has_hosts() {
+        native.prefetch([flux_codegen::NativeLink::default()]);
+    }
+    Some(started)
 }
 
 struct WarmPlan {

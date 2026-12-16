@@ -608,6 +608,13 @@ they run side by side; `-j 1` keeps them on one thread.
 - Libraries are checked together when the package has an executable from an
   earlier build. A library skips the scheduler if its own sources and archive
   and those of all its dependencies are current.
+- A hash, or a verified archive, is kept for later requests only under the
+  stamp of a file that had not changed for two seconds. A request right after
+  a build finds no such file and reads each output once. It keeps the result
+  until it ends if the file last changed 20 ms or more before the request
+  began, so that any later write gives the file another stamp. It keeps
+  nothing for a file whose change time has no fraction of a second, and starts
+  over when a build script runs.
 - The macOS SDK and the native libraries of a link are resolved once for each
   request. Code that can change them, such as a build script, ends that
   observation. A link reads the files again before its executable is recorded.
@@ -616,7 +623,8 @@ they run side by side; `-j 1` keeps them on one thread.
   request reads those records and hashes the files that they name on up to six
   threads while it plans. This decides nothing. Each check still looks at its
   files, and takes a hash only for a file with the size, times and inode
-  under which it was read, if the file had not changed for two seconds.
+  under which it was read. The daemon reads only the outputs that its earlier
+  requests could not keep.
 - If one of these hashes differs from its record, a crate is going to compile.
   With at least four jobs, Flux then starts two things its compiler job begins
   with: it decodes the built-in libraries, and it reads and verifies the

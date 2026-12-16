@@ -60,6 +60,12 @@ impl Stamp {
         cfg!(unix) && now - self.changed >= 2
     }
 
+    /// Whether the file system kept the change time in parts of a second. One
+    /// that counts whole seconds always gives zero.
+    pub fn has_fraction(&self) -> bool {
+        self.changed_ns != 0
+    }
+
     pub fn changed_before(&self, time: std::time::SystemTime) -> bool {
         time.duration_since(std::time::UNIX_EPOCH)
             .is_ok_and(|elapsed| {
