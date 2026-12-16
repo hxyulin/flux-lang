@@ -999,7 +999,7 @@ impl str {
     pub fn trim_start(&self) -> &str {
         let bytes = self.as_bytes();
         let mut start = 0;
-        while start < bytes.len() {
+        while start < bytes.len() && !bytes[start].is_ascii_graphic() {
             let space = whitespace_len(bytes, start);
             if space == 0 {
                 break;
@@ -2279,7 +2279,14 @@ impl<'a> Iterator for SplitWhitespace<'a> {
         // No whitespace is left at the start.
         let mut end = !bytes.is_empty() as usize;
         let mut space = 0;
-        while end < bytes.len() {
+        loop {
+            // One comparison says of most bytes of a text that they are none.
+            while end < bytes.len() && bytes[end].is_ascii_graphic() {
+                end += 1;
+            }
+            if end >= bytes.len() {
+                break;
+            }
             space = whitespace_len(bytes, end);
             if space != 0 {
                 break;
