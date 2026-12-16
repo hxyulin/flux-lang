@@ -558,7 +558,7 @@ pub fn compile_native_pipelined(
     if capability == Capability::Object && !whole_program && !all_linkable {
         return Err("a dependency Fluxlib has no native object".into());
     }
-    let kept_checksums = shared_inputs.as_ref().and_then(shared_instances::checksums);
+    let kept_checksums = (shared_inputs.as_deref()).and_then(shared_instances::checksums);
     let object_checksums = if keep_shared {
         kept_checksums.as_deref()
     } else {
@@ -594,6 +594,14 @@ pub fn compile_native_pipelined(
         .is_some_and(|cache| keep_shared && cache.needs_build())
         .then(|| specialization_cache.take())
         .flatten();
+    // The instances are lowered from a graph of their own. Load it beside
+    // the compile of this crate.
+    let shared_graph = (shared_cache.is_some() && !checked_only)
+        .then_some(shared_inputs.as_ref())
+        .flatten()
+        .and_then(|inputs| {
+            shared_instances::Graph::start(inputs, options.panic_strategy, defer_link_closures)
+        });
     let dependency_items = (demand_cache.is_none()
         && specialization_cache
             .as_ref()
@@ -1571,6 +1579,7 @@ pub fn compile_native_pipelined(
             let inputs = shared_instances::Inputs {
                 cache,
                 dependencies,
+                graph: shared_graph,
                 dependency_counts,
                 live_only: live_instances_only,
                 defer_closures: defer_link_closures,

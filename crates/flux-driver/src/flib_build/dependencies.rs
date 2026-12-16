@@ -175,7 +175,7 @@ pub(super) struct LoadedDependencies<'a> {
     pub(super) specialization_checksums: Option<Vec<u8>>,
     pub(super) demand_inputs: Option<semantic::DependencyInputs>,
     /// What an object of shared instances is built from.
-    pub(super) shared_inputs: Option<semantic::DependencyInputs>,
+    pub(super) shared_inputs: Option<std::sync::Arc<semantic::DependencyInputs>>,
     pub(super) check_dependencies: Option<CheckDependencies>,
     pub(super) body_checksums: Option<Vec<u8>>,
     pub(super) delta_checksum: Option<Vec<u8>>,
@@ -526,7 +526,7 @@ pub(super) fn load_dependency_stage<'a>(
                 (Some(dependencies), None, None)
             } else if keep_shared {
                 let shared = specialization_checksums.is_some().then_some(dependencies);
-                (None, None, shared)
+                (None, None, shared.map(std::sync::Arc::new))
             } else {
                 // A daemon retaining native inputs can also relink smaller
                 // graphs when a library edit leaves the requirements intact.
