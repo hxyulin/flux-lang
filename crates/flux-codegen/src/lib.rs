@@ -280,6 +280,32 @@ enum Assembler {
     Elf(Box<keel_asm::ObjectAssembler>),
 }
 
+/// One piece of a module's program on its way to the assembler.
+enum Chunk {
+    Plain(keel_asm_ir::Program),
+    /// Encoded by the codegen worker that compiled it.
+    Encoded(Box<keel_asm::EncodedProgram>),
+}
+
+/// Jobs from which codegen workers encode their own chunks. Measured on an
+/// 18-core machine: encoding on workers costs up to 7% of code generation
+/// with 2 to 12 jobs and saves 6% to 17% with 18.
+const ENCODING_WORKER_JOBS: usize = 16;
+
+/// Permit explicit assembly in functions whose callers establish the CPU
+/// feature preconditions.
+fn darwin_features() -> keel_asm::TargetFeatures {
+    keel_asm::TargetFeatures::default()
+        .with_fp16()
+        .with_pmull()
+        .with_aes()
+        .with_rdm()
+        .with_jscvt()
+        .with_fhm()
+        .with_dotprod()
+        .with_crc32()
+}
+
 const SPIN_LOOP_TEMPLATE: &str = "/* spin_loop */";
 
 fn select_spin_loops(module: &mut Module, target: Target) {
@@ -392,24 +418,12 @@ fn compile_object_inner(
     };
     let mut assembler = match target {
         Target::Aarch64AppleDarwin => Some(Assembler::Darwin(Box::new(
-            keel_asm::ProgramAssembler::new(
-                // Permit explicit assembly in functions whose callers
-                // establish the CPU feature preconditions.
-                keel_asm::TargetFeatures::default()
-                    .with_fp16()
-                    .with_pmull()
-                    .with_aes()
-                    .with_rdm()
-                    .with_jscvt()
-                    .with_fhm()
-                    .with_dotprod()
-                    .with_crc32(),
-            )
-            // A frame with a landing pad names flux's own personality. The
-            // system assembler's rule would give each one a DWARF entry; an
-            // image has three compact personality slots, and flux, C++ and
-            // Objective-C fill at most those.
-            .with_compact_personalities(keel_asm::CompactPersonalities::Any),
+            keel_asm::ProgramAssembler::new(darwin_features())
+                // A frame with a landing pad names flux's own personality. The
+                // system assembler's rule would give each one a DWARF entry; an
+                // image has three compact personality slots, and flux, C++ and
+                // Objective-C fill at most those.
+                .with_compact_personalities(keel_asm::CompactPersonalities::Any),
         ))),
         Target::X86_64LinuxGnu => {
             let features = keel_codegen::x86_features::module_features(module, Default::default())
@@ -446,27 +460,36 @@ fn compile_object_inner(
     } else {
         Default::default()
     };
-    let mut sink = |mut chunk: keel_asm_ir::Program| {
+    let mut sink = |chunk: Chunk| {
         if let Some(assembler) = &mut assembler {
             let start = timed.then(std::time::Instant::now);
-            if target == Target::Aarch64AppleDarwin {
-                for item in &mut chunk.items {
-                    if let keel_asm_ir::Item::Text(text) = item {
-                        if let std::borrow::Cow::Owned(rewritten) = asm_labels.rewrite(text) {
-                            *text = rewritten;
-                        }
-                        if let std::borrow::Cow::Owned(rewritten) =
-                            aarch64_asm::compatible_source(text)
-                        {
-                            *text = rewritten;
+            match chunk {
+                Chunk::Encoded(chunk) => match assembler {
+                    Assembler::Darwin(assembler) => assembler.push_encoded(*chunk),
+                    Assembler::Elf(_) => unreachable!("only Darwin chunks are encoded apart"),
+                },
+                Chunk::Plain(mut chunk) => {
+                    if target == Target::Aarch64AppleDarwin {
+                        for item in &mut chunk.items {
+                            if let keel_asm_ir::Item::Text(text) = item {
+                                if let std::borrow::Cow::Owned(rewritten) = asm_labels.rewrite(text)
+                                {
+                                    *text = rewritten;
+                                }
+                                if let std::borrow::Cow::Owned(rewritten) =
+                                    aarch64_asm::compatible_source(text)
+                                {
+                                    *text = rewritten;
+                                }
+                            }
                         }
                     }
+                    lifecycle.rewrite(&mut chunk);
+                    match assembler {
+                        Assembler::Darwin(assembler) => assembler.push(chunk),
+                        Assembler::Elf(assembler) => assembler.push(chunk),
+                    }
                 }
-            }
-            lifecycle.rewrite(&mut chunk);
-            match assembler {
-                Assembler::Darwin(assembler) => assembler.push(chunk),
-                Assembler::Elf(assembler) => assembler.push(chunk),
             }
             emitted = true;
             if let Some(start) = start {
@@ -482,13 +505,13 @@ fn compile_object_inner(
         Vec::new()
     };
     if !darwin_assembly.is_empty() {
-        sink(keel_asm_ir::Program {
+        sink(Chunk::Plain(keel_asm_ir::Program {
             items: darwin_assembly
                 .iter()
                 .cloned()
                 .map(keel_asm_ir::Item::Text)
                 .collect(),
-        });
+        }));
     }
     let jobs = workers::limit().get();
     let parallel = jobs > 1
@@ -497,31 +520,79 @@ fn compile_object_inner(
     let result = if parallel {
         // Keep one slot for the coordinator, which assembles chunks in order.
         let workers = std::num::NonZeroUsize::new(jobs - 1).unwrap();
-        let budget = std::num::NonZeroUsize::new(jobs.saturating_mul(2)).unwrap();
-        std::thread::scope(|scope| {
-            keel_codegen::parallel::program_chunks(
-                module,
-                keel_codegen::parallel::Options {
-                    target,
-                    pipeline: keel_codegen::parallel::Pipeline {
-                        selector: &selector,
-                        allocator,
+        // The budget bounds the finished chunks that wait for this thread.
+        // On Darwin, workers encode their chunks once more wait than there
+        // are workers, and the assembler keeps the encoded form anyway. No
+        // bound is needed there, and a small one makes every worker wait
+        // behind each large function.
+        let budget = if target == Target::Aarch64AppleDarwin {
+            module.functions.len()
+        } else {
+            jobs.saturating_mul(2)
+        };
+        let budget = std::num::NonZeroUsize::new(budget).unwrap();
+        let options = keel_codegen::parallel::Options {
+            target,
+            pipeline: keel_codegen::parallel::Pipeline {
+                selector: &selector,
+                allocator,
+            },
+            emission,
+            pools: None,
+            workers,
+            budget,
+        };
+        // With many workers this thread falls behind, and workers then
+        // encode the Darwin chunks that hold no assembly text. Text stays in
+        // order on this thread: numeric labels carry state from one chunk to
+        // the next. With fewer workers this thread keeps up, and encoding on
+        // a worker only takes time from code generation.
+        let encode_on_workers =
+            target == Target::Aarch64AppleDarwin && jobs >= ENCODING_WORKER_JOBS;
+        let features = darwin_features();
+        let lifecycle = &lifecycle;
+        let encode = move |mut chunk: keel_asm_ir::Program| {
+            let text = |item: &keel_asm_ir::Item| matches!(item, keel_asm_ir::Item::Text(_));
+            if target != Target::Aarch64AppleDarwin || chunk.items.iter().any(text) {
+                return Chunk::Plain(chunk);
+            }
+            lifecycle.rewrite(&mut chunk);
+            Chunk::Encoded(Box::new(keel_asm::EncodedProgram::encode(chunk, features)))
+        };
+        if !encode_on_workers {
+            std::thread::scope(|scope| {
+                keel_codegen::parallel::program_chunks(
+                    module,
+                    options,
+                    &|job| {
+                        scope.spawn(move || job.run());
                     },
-                    emission,
-                    pools: None,
-                    workers,
-                    budget,
-                },
-                &|job| {
-                    scope.spawn(move || job.run());
-                },
-                &mut sink,
-            )
-        })
+                    &mut |chunk| sink(Chunk::Plain(chunk)),
+                )
+            })
+        } else {
+            std::thread::scope(|scope| {
+                keel_codegen::parallel::program_chunks_mapped(
+                    module,
+                    options,
+                    &|job| {
+                        scope.spawn(move || job.run());
+                    },
+                    None,
+                    &encode,
+                    &mut |chunk| {
+                        sink(match chunk {
+                            keel_codegen::parallel::Chunk::Program(chunk) => Chunk::Plain(chunk),
+                            keel_codegen::parallel::Chunk::Mapped(chunk) => chunk,
+                        })
+                    },
+                )
+            })
+        }
     } else {
         keel_codegen::Request::new(target, pipeline)
             .emission(emission)
-            .program_chunks(module, &mut sink)
+            .program_chunks(module, &mut |chunk| sink(Chunk::Plain(chunk)))
     };
     darwin_symbols.restore(module);
     darwin_sections.restore(module);
