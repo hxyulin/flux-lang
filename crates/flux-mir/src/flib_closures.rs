@@ -19,8 +19,9 @@ use std::sync::{Arc, OnceLock};
 
 pub(super) const HEADER: u32 = u32::MAX;
 pub(super) const INDEXED_HEADER: u32 = u32::MAX - 1;
-pub(super) const MIN_INDEXED_CLOSURES: usize = GROUP_SIZE;
-const GROUP_SIZE: usize = 128;
+pub(super) const MIN_INDEXED_CLOSURES: usize = 128;
+// A consumer of one async function decodes the groups of its closures.
+const GROUP_SIZE: usize = 32;
 
 type Key = (ClosureId, ClosureKind);
 pub(super) type ClosureRef<'a> = (&'a Key, &'a Body);
@@ -675,7 +676,7 @@ mod tests {
                 ids.mark_owned(IdKind::Function, owner.into_raw());
             }
         }
-        for count in [GROUP_SIZE - 1, GROUP_SIZE] {
+        for count in [MIN_INDEXED_CLOSURES - 1, MIN_INDEXED_CLOSURES] {
             let mut subset = FileMir::default();
             for &(key, body) in &rows[..count] {
                 subset.closures.insert(*key, body.clone());
@@ -685,15 +686,18 @@ mod tests {
                 .encode_after_functions(&mut encoder, true, Some((&hir.items, &typed.sigs)), None)
                 .unwrap();
             let bytes = encoder.into_bytes();
-            let header = if count == GROUP_SIZE {
+            let header = if count == MIN_INDEXED_CLOSURES {
                 INDEXED_HEADER
             } else {
                 count as u32
             };
             assert_eq!(u32::decode(&mut Decoder::new(&bytes)), Ok(header));
         }
-        let single = decode_deferred(&rows[..GROUP_SIZE]);
-        assert_eq!(single.deferred_closure_group_counts(), (0, 1));
+        let smallest = decode_deferred(&rows[..MIN_INDEXED_CLOSURES]);
+        assert_eq!(
+            smallest.deferred_closure_group_counts(),
+            (0, MIN_INDEXED_CLOSURES / GROUP_SIZE)
+        );
 
         let (&first, first_body) = rows[0];
         let deferred = decode_deferred(&rows);
