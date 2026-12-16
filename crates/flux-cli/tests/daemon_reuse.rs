@@ -3802,7 +3802,7 @@ fn daemon_rebinds_an_independent_check_archive_with_a_host_macro() {
     };
     let middle = "macros::define!();\npub fn value() -> u64 { base::other() + generated() }\n";
     let unrelated = "fn generated() -> u64 { 1 }";
-    write("middle/src/lib.rs", middle);
+    write("middle/src/lib.rs", &format!("{middle}\n"));
     expand_to(unrelated);
     producer("", "1");
     caller("");
@@ -3842,6 +3842,11 @@ fn daemon_rebinds_an_independent_check_archive_with_a_host_macro() {
         assert_eq!(output, expected);
         assert_eq!(log.contains(archive_hit), reuse, "{log}");
     };
+    // `middle` can start from the early metadata of a dependency that still
+    // compiles. Its archive then records a checksum that no later build sees,
+    // so build it again from the complete archives.
+    build(false, "4\n");
+    write("middle/src/lib.rs", middle);
     accept(false);
     build(false, "4\n");
     producer("n: u64", "n");
