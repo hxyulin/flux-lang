@@ -873,19 +873,25 @@ fn lower_inner(
     let kept = (provided_symbols.as_ref())
         .filter(|definitions| definitions.shared == SharedDefinitions::Kept)
         .map(|_| shared::SharedInstances::new(items));
+    // The object of the built-in functions keeps their statics to itself,
+    // so a function that names one has to run there.
+    let inline_library = debug_optimization && !compilation.is_some_and(|c| c.builtin_object);
+    let leaf_inliner = (inline_library && provided_symbols.is_some()).then(|| {
+        std::cell::RefCell::new(flux_mir::inline::InstanceInliner::new(
+            hir,
+            &typed.sigs,
+            mir,
+        ))
+    });
     let native_leaf = |instance: Instance| {
         let Some(provided) = &provided_symbols else {
             return false;
         };
-        if let Some(entry) = entry_only {
-            if instance.function == entry {
-                return false;
-            }
-            admitted.borrow_mut().insert(instance);
-            return true;
-        }
-        let function = &items.functions[instance.function];
+        // Callers can get the body of a function that another object defines.
         let expand = || {
+            if let Some(inliner) = &leaf_inliner {
+                return inliner.borrow_mut().may_inline(instance);
+            }
             inline_small_builtins
                 && match mir.function_body(items, &typed.sigs, instance.function) {
                     // A deferred body may be loaded by another instance in
@@ -899,6 +905,14 @@ fn lower_inner(
                     Err(_) => true,
                 }
         };
+        if let Some(entry) = entry_only {
+            if instance.function == entry {
+                return false;
+            }
+            admitted.borrow_mut().insert(instance);
+            return !expand();
+        }
+        let function = &items.functions[instance.function];
         if admitted.borrow().contains(&instance) {
             return !expand();
         }
@@ -1581,9 +1595,7 @@ fn lower_inner(
         defer_aggregate_copies: full_abort,
         defer_inline_copies,
         debug_optimization,
-        // The object of the built-in functions keeps their statics to itself,
-        // so a function that names one has to run there.
-        inline_library: debug_optimization && !compilation.is_some_and(|c| c.builtin_object),
+        inline_library,
         coalesce_builtins: debug_specializations,
         collected: &collected,
         external_signatures: &external_signatures,
@@ -1682,6 +1694,10 @@ fn lower_inner(
         });
     }
     let mut ctx = Ctx::new(inputs, &symbols, &names);
+    if let Some(inliner) = leaf_inliner {
+        // It already knows the functions that the collection asked about.
+        ctx.inliner = Some(inliner.into_inner());
+    }
     ctx.pending_statics = if compilation.is_some() {
         static_roots
     } else {

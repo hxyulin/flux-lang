@@ -549,6 +549,13 @@ impl<'a> InstanceInliner<'a> {
         found
     }
 
+    /// Whether a caller can get the body of `instance` instead of a call. The
+    /// caller then needs everything that this body calls, also if another
+    /// object defines `instance`.
+    pub fn may_inline(&mut self, instance: Instance) -> bool {
+        self.small(instance).is_some()
+    }
+
     fn prepare(&self, instance: Instance) -> Option<(Candidate, Body)> {
         let items = &self.hir.items;
         if instance.function.index() >= items.core.functions as usize
