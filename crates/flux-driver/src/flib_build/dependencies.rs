@@ -554,6 +554,22 @@ pub(super) fn load_dependency_stage<'a>(
                 deferred_probe: probe.is_some(),
             })
         };
+        if defer_functions && let Some(state) = crate::compile_ahead::take_state() {
+            if options.timings {
+                eprintln!("used built-ins loaded ahead for {}", input.name);
+            }
+            let loaded = crate::backend_workers::with_limit(workers.max(2) - 1, || {
+                let dependencies = state.resolve(
+                    &paths,
+                    libraries.dependency_files,
+                    libraries.cache,
+                    archive_read,
+                )?;
+                load(Some(state), dependencies, None)
+            });
+            crate::builtins::activate_selected()?;
+            return loaded;
+        }
         if !overlap {
             if (check || retain_build_dependencies || retain_native_dependencies || retain_shared)
                 && crate::builtins::has_staged_libraries()

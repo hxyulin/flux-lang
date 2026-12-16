@@ -65,8 +65,9 @@ fn file_digest(path: &Path) -> Option<[u8; 32]> {
 }
 
 /// Reads a file now so that a check of this process finds its digest.
-pub fn read_ahead(path: &Path) {
-    let _ = file_digest(path);
+/// Returns whether the file has the recorded content.
+pub fn read_ahead(path: &Path, recorded: &[u8; 32]) -> bool {
+    file_digest(path).as_ref() == Some(recorded)
 }
 
 /// Threads that check the files of one snapshot.
@@ -770,12 +771,12 @@ impl Snapshot {
         Some(self)
     }
 
-    /// The files that a check of this snapshot reads.
-    pub fn files(&self) -> impl Iterator<Item = &Path> {
-        self.inputs
-            .iter()
-            .filter(|input| input.state.is_some())
-            .map(|input| input.path.as_path())
+    /// The files that a check of this snapshot reads, with their digests.
+    pub fn files(&self) -> impl Iterator<Item = (&Path, &[u8; 32])> {
+        self.inputs.iter().filter_map(|input| {
+            let (_, digest) = input.state.as_ref()?;
+            Some((input.path.as_path(), digest))
+        })
     }
 
     /// Every recorded file still resolves to the same path and content, and

@@ -1515,7 +1515,8 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
                     // Both profiles have the same plan and other artifacts.
                     let release = build.is_some_and(|build| build.optimized());
                     let reads = record.with_extension(if release { "release" } else { "dev" });
-                    let started = crate::read_ahead::ReadAhead::start(reads, jobs);
+                    let started =
+                        crate::read_ahead::ReadAhead::start(reads, jobs, options.check_mode);
                     if started.has_hosts() {
                         native.prefetch([flux_codegen::NativeLink::default()]);
                     }

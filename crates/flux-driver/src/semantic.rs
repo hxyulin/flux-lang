@@ -2189,6 +2189,46 @@ mod dependency_tests {
 
     #[cfg(unix)]
     #[test]
+    fn an_archive_read_ahead_stands_only_for_the_file_that_was_read() {
+        use crate::compile_ahead::{begin, end, read_archive, take_archive};
+
+        let scratch = Scratch::new(std::env::temp_dir().join("flux-archives-ahead"));
+        let path = scratch.path().join("dep.flib");
+        let mut archive = archive_fixture(8, 8);
+        std::fs::write(&path, archive.encode().unwrap()).unwrap();
+        begin(8);
+        // Another write could still get the same times.
+        read_archive(&path, ArchiveRead::Full);
+        let stamp = || Stamp::of(&std::fs::metadata(&path).unwrap());
+        assert!(take_archive(&path, stamp(), ArchiveRead::Full).is_none());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        read_archive(&path, ArchiveRead::Full);
+        assert!(take_archive(&path, stamp(), ArchiveRead::Metadata).is_none());
+        let cache = FreshArtifacts::for_outputs(scratch.path());
+        let read = cache.read_resolved(&path, ArchiveRead::Full).unwrap();
+        assert_eq!(read.bytes(), std::fs::read(&path).unwrap());
+        // The job took the archive, so nothing keeps it in memory.
+        assert!(take_archive(&path, stamp(), ArchiveRead::Full).is_none());
+
+        for read in [ArchiveRead::Full, ArchiveRead::Metadata] {
+            read_archive(&path, read);
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            archive.metadata[0] ^= 1;
+            std::fs::write(&path, archive.encode().unwrap()).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(modified).unwrap();
+            let cache = FreshArtifacts::for_outputs(scratch.path());
+            assert!(cache.read_resolved(&path, read).is_err());
+            archive.metadata[0] ^= 1;
+            std::fs::write(&path, archive.encode().unwrap()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        assert!(!end(), "no job was prepared");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn retained_archive_identity_loads_bytes_only_on_demand() {
         use std::io::{Seek, SeekFrom, Write};
         use std::sync::Arc;
@@ -3566,21 +3606,11 @@ fn remember_freshness(
         );
 }
 
-/// Loads the freshness record of a settled library for [`FreshArtifacts`].
+/// Reads and verifies a library as a check does, which then finds the result
+/// if the file has settled. Returns the sources that it was compiled from.
 pub(crate) fn read_ahead(path: &std::path::Path) -> Option<Snapshot> {
-    let stamp = Stamp::of(&std::fs::metadata(path).ok()?);
-    if !stamp.settled() {
-        return None;
-    }
-    if let Some(artifact) = cached_freshness(path, stamp) {
-        return artifact.snapshot.clone();
-    }
-    let artifact = std::sync::Arc::new(fresh_record::read(&fresh_record::path(path), stamp)?);
-    // Archives with native objects are verified when a check reads them.
-    if !artifact.manifest.linkable {
-        remember_freshness(path, stamp, &artifact);
-    }
-    artifact.snapshot.clone()
+    let artifacts = FreshArtifacts::for_check_validation(path.parent()?);
+    artifacts.read(path).ok()?.snapshot.clone()
 }
 
 pub(crate) struct ReboundArchive {
@@ -4343,6 +4373,7 @@ impl FreshArtifacts {
         {
             return Err(format!("{} changed since validation", path.display()));
         }
+        let ahead = crate::compile_ahead::take_archive(path, before, read);
         let managed = self
             .output_directory
             .as_ref()
@@ -4515,6 +4546,9 @@ impl FreshArtifacts {
             return Ok(artifact);
         }
         let cacheable = before.settled() && managed;
+        if let Some(artifact) = ahead.filter(|_| cacheable) {
+            return Ok(artifact);
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(io_error)?;
         if Stamp::of(&file.metadata().map_err(io_error)?) != before {

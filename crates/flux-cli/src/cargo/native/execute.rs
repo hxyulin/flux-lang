@@ -196,6 +196,7 @@ pub(super) fn run<'scope>(
         crate::builtins::select_for_strategy(flux_syntax::PanicStrategy::Abort)?;
     }
     let _strategy = crate::builtins::strategy_scope(panic_strategy)?;
+    crate::compile_ahead::built_ins_selected(panic_strategy);
     let codegen_units = profile.codegen_units()?;
     let strip = profile.strip()?;
     let build = build.map(|b| crate::BuildOptions {

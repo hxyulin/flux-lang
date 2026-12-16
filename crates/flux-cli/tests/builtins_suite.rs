@@ -594,6 +594,94 @@ fn fresh_package_build_defers_builtin_decoding() {
     trace(&corrupt, "checksum mismatch");
 }
 
+/// The second request knows which files to look at. It finds an edit before
+/// the checks end, and only then decodes the suite beside them.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn an_edit_decodes_the_suite_beside_the_checks() {
+    const AHEAD: &str = "used built-ins loaded ahead for ";
+    let staged = Staged::new(true);
+    let manifest = staged.write(
+        "Cargo.toml",
+        "[workspace]\nexclude=['helper']\n[package]\nname='ahead'\nversion='0.1.0'\nedition='2024'\n[[bin]]\nname='ahead'\npath='main.rs'\n[dependencies]\nhelper={path='helper'}\n",
+    );
+    staged.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='ahead'\nversion='0.1.0'\ndependencies=['helper']\n[[package]]\nname='helper'\nversion='0.1.0'\n",
+    );
+    std::fs::create_dir(staged.scratch.path().join("helper")).unwrap();
+    staged.write(
+        "helper/Cargo.toml",
+        "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+    );
+    let helper = |value: u32| {
+        staged.write(
+            "helper/lib.rs",
+            &format!("pub fn value<T: From<u8>>() -> (T, u32) {{ (T::from(1), {value}) }}\n"),
+        );
+    };
+    let main = |value: u32| {
+        staged.write(
+            "main.rs",
+            &format!("fn main() {{ println!(\"{{:?}} {value}\", helper::value::<u64>()); }}\n"),
+        );
+    };
+    let request = |command: &str, jobs: &str, label| {
+        let mut process = staged.command();
+        process
+            .args(["package-driver", command, "--offline", "--timings", jobs])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            // A test compiler verifies every dependency body otherwise.
+            .env("FLUX_DEFER_DEPENDENCY_MIR", "1");
+        let output = flib_support::run(&mut process, label);
+        success(&output);
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let run = |expected: &str| {
+        let executable = staged.scratch.path().join("target/flux/debug/ahead");
+        let output = flib_support::run(&mut Command::new(executable), "ahead-execute");
+        success(&output);
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    };
+    helper(2);
+    main(3);
+    for command in ["build", "check"] {
+        let first = request(command, "-j8", "ahead-first");
+        assert!(!first.contains(AHEAD), "{first}");
+    }
+    run("(1, 2) 3\n");
+    // Archives are only read ahead once they have settled.
+    std::thread::sleep(Duration::from_millis(2100));
+
+    let fresh = request("build", "-j8", "ahead-fresh");
+    assert!(!fresh.contains("phase=deferred-read"), "{fresh}");
+    main(4);
+    let edited = request("check", "-j8", "ahead-check");
+    assert!(edited.contains(&format!("{AHEAD}ahead")), "{edited}");
+    let edited = request("build", "-j8", "ahead-edit");
+    assert!(edited.contains(&format!("{AHEAD}ahead")), "{edited}");
+    run("(1, 2) 4\n");
+
+    // The library that was read ahead is replaced before the executable
+    // compiles.
+    helper(5);
+    let edited = request("build", "-j8", "ahead-library");
+    assert!(edited.contains(&format!("{AHEAD}helper")), "{edited}");
+    run("(1, 5) 4\n");
+    helper(6);
+    main(6);
+    request("build", "-j8", "ahead-both");
+    run("(1, 6) 6\n");
+
+    main(7);
+    let serial = request("build", "-j1", "ahead-serial");
+    assert!(!serial.contains(AHEAD), "{serial}");
+    run("(1, 6) 7\n");
+    let fresh = request("build", "-j8", "ahead-unchanged");
+    assert!(!fresh.contains("phase=deferred-read"), "{fresh}");
+}
+
 #[test]
 #[cfg(unix)]
 fn fresh_package_build_leaves_the_suite_unread() {

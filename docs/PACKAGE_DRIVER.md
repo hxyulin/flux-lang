@@ -617,6 +617,11 @@ they run side by side; `-j 1` keeps them on one thread.
   threads while it plans. This decides nothing. Each check still looks at its
   files, and takes a hash only for a file with the size, times and inode
   under which it was read, if the file had not changed for two seconds.
+- If one of these hashes differs from its record, a crate is going to compile.
+  With at least four jobs, Flux then starts two things its compiler job begins
+  with: it decodes the built-in libraries, and it reads and verifies the
+  dependency archives, up to 128 MiB of them. The job takes an archive only if
+  the file still has the stamp under which it was read, and reads it otherwise.
 - Flux asks `xcrun` for the SDK of the selected Command Line Tools once and
   keeps a hash in `target/flux/sdk`. The hash covers what `xcrun` derives its
   answer from: the selection links, the `xcrun` and `xcode-select` programs,

@@ -4,6 +4,7 @@
 pub mod artifact_cache;
 pub mod backend_units;
 pub mod build;
+pub mod compile_ahead;
 pub mod flib_build;
 mod hex_bytes;
 pub mod host_cache;
