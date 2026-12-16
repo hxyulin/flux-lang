@@ -63,16 +63,53 @@ pub(super) fn prefetch_host_sdk<'scope>(
             options.macro_host_compiler,
             crate::package::MacroHostCompiler::Flux
         )
-        && check_hosts::enabled(options.check_mode)
-        && (!options.check_mode
-            || std::env::var_os("FLUX_EXPERIMENT_PREFETCH_CHECK_SDK").is_some()
-            || std::env::var_os("FLUX_EXPERIMENT_CACHED_HOST_SDK").is_some())
+        && crate::daemon::serving()
         && std::env::var_os("SDKROOT").is_none_or(|root| root.is_empty())
         && plan.units.iter().any(|unit| {
             unit.domain == Domain::Host
                 && matches!(unit.target.kind.as_str(), "build-script" | "proc-macro")
         }))
     .then(|| scope.spawn(crate::host_cache::discover_sdk_for_probe))
+}
+
+/// The links whose files this request is going to check: the one of its host
+/// tools, unless `hosts_checked`, and the one of its executables.
+pub(super) fn native_links(
+    plan: &Plan,
+    options: &Options,
+    build: Option<crate::BuildOptions>,
+    hosts_checked: bool,
+) -> Vec<flux_codegen::NativeLink> {
+    let flux_hosts = matches!(
+        options.macro_host_compiler,
+        crate::package::MacroHostCompiler::Flux
+    );
+    let hosts = !hosts_checked
+        && plan.units.iter().any(|unit| {
+            unit.target.kind == "build-script"
+                || (flux_hosts && unit.domain == Domain::Host && unit.target.kind == "proc-macro")
+        });
+    let default = flux_codegen::NativeLink::default;
+    let mut links: Vec<_> = hosts.then(default).into_iter().collect();
+    let executable = !options.check_mode
+        && (plan.root_units.iter()).any(|&root| plan.units[root].target.kind != "lib");
+    if let Some(build) = build.filter(|_| executable) {
+        let profile = crate::cargo::Profile::select(plan.profiles.as_ref(), build.optimized());
+        // The build reports an invalid profile itself.
+        let panic_strategy = if options.test_mode {
+            Some(flux_syntax::PanicStrategy::Unwind)
+        } else {
+            profile.panic_strategy().ok()
+        };
+        links.extend(panic_strategy.map(|panic_strategy| {
+            crate::BuildOptions {
+                panic_strategy,
+                ..build
+            }
+            .native_link(&default())
+        }));
+    }
+    links
 }
 
 /// Prepares host tools, then builds the plan's binary when `build` is given.
@@ -257,11 +294,7 @@ pub(super) fn run<'scope>(
     let host_artifacts = FreshArtifacts::for_outputs(&root);
     let host_link_inputs =
         crate::host_cache::LinkInputs::new(serial_macro_hosts && early_root.is_none());
-    let mut parallel_fresh_hosts = serial_macro_hosts
-        && options.check_mode
-        && jobs > 1
-        && crate::daemon::serving()
-        && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_HOST_CHECK").is_some();
+    let mut parallel_fresh_hosts = serial_macro_hosts && jobs > 1;
     let (finished, completions) = std::sync::mpsc::channel::<(usize, Result<Option<Output>>)>();
     let host = HostSettings {
         version: &version,
@@ -281,7 +314,7 @@ pub(super) fn run<'scope>(
     let batch_hosts = native_macros
         && jobs > 1
         && shared_build_scripts.is_empty()
-        && check_hosts::enabled(options.check_mode)
+        && crate::daemon::serving()
         && selected.iter().any(|&selected| selected)
         && selected.iter().enumerate().all(|(index, selected)| {
             !*selected
@@ -348,13 +381,7 @@ pub(super) fn run<'scope>(
         let mut status = String::new();
         for (index, &selected) in selected.iter().enumerate() {
             if selected {
-                status.push_str(&outputs[index].pending_warnings);
-                writeln!(
-                    status,
-                    "fresh {} host {}",
-                    plan.units[index].target.kind, plan.packages[plan.units[index].package].name,
-                )
-                .expect("writing to a string");
+                append_fresh_host(&mut status, &plan, index, &outputs[index]);
             }
         }
         eprint!("{status}");
@@ -474,54 +501,6 @@ pub(super) fn run<'scope>(
                 }
                 if failure.is_none() {
                     if serial_macro_hosts && !parallel_hosts {
-                        if parallel_fresh_hosts {
-                            let ready: Vec<_> = (0..plan.units.len())
-                                .filter(|&index| ready(&started, index))
-                                .take(jobs)
-                                .collect();
-                            if let [first, rest @ ..] = ready.as_slice()
-                                && !rest.is_empty()
-                            {
-                                let probe = |index| {
-                                    let host = HostSettings {
-                                        shared_dependencies: shared_build_scripts.contains(&index),
-                                        ..host
-                                    };
-                                    flux_unit(&plan, &outputs, index, &root, &host, HostJob::Probe)
-                                        .ok()
-                                        .flatten()
-                                };
-                                let fresh = std::thread::scope(|scope| {
-                                    let workers: Vec<_> = rest
-                                        .iter()
-                                        .map(|&index| scope.spawn(move || probe(index)))
-                                        .collect();
-                                    let first = probe(*first);
-                                    std::iter::once(first)
-                                        .chain(workers.into_iter().map(|worker| {
-                                            worker.join().expect("host freshness worker panicked")
-                                        }))
-                                        .collect::<Option<Vec<_>>>()
-                                });
-                                if let Some(fresh) = fresh {
-                                    for (index, output) in ready.into_iter().zip(fresh) {
-                                        eprintln!(
-                                            "{}fresh {} host {}",
-                                            output.pending_warnings,
-                                            plan.units[index].target.kind,
-                                            plan.packages[plan.units[index].package].name,
-                                        );
-                                        outputs[index] = output;
-                                        started[index] = true;
-                                        done[index] = true;
-                                    }
-                                    continue;
-                                }
-                                // Execute misses in the ordinary order. A
-                                // running script can change sibling inputs.
-                                parallel_fresh_hosts = false;
-                            }
-                        }
                         if let Some(index) = (0..plan.units.len()).find(|&i| ready(&started, i)) {
                             // A host without a directory was never built.
                             if jobs > 1
@@ -536,6 +515,64 @@ pub(super) fn run<'scope>(
                                     eprintln!("scheduling native hosts in parallel");
                                 }
                                 continue;
+                            }
+                            if parallel_fresh_hosts {
+                                let ready: Vec<_> = (0..plan.units.len())
+                                    .filter(|&index| ready(&started, index))
+                                    .take(jobs)
+                                    .collect();
+                                if let [first, rest @ ..] = ready.as_slice()
+                                    && !rest.is_empty()
+                                {
+                                    let probe = |index| {
+                                        let host = HostSettings {
+                                            shared_dependencies: shared_build_scripts
+                                                .contains(&index),
+                                            ..host
+                                        };
+                                        flux_unit(
+                                            &plan,
+                                            &outputs,
+                                            index,
+                                            &root,
+                                            &host,
+                                            HostJob::Probe,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                    };
+                                    let fresh = std::thread::scope(|scope| {
+                                        let workers: Vec<_> = rest
+                                            .iter()
+                                            .map(|&index| scope.spawn(move || probe(index)))
+                                            .collect();
+                                        let first = probe(*first);
+                                        std::iter::once(first)
+                                            .chain(workers.into_iter().map(|worker| {
+                                                worker
+                                                    .join()
+                                                    .expect("host freshness worker panicked")
+                                            }))
+                                            .collect::<Vec<_>>()
+                                    });
+                                    // Accept the hosts before the first miss. The
+                                    // miss and the rest run in the ordinary order,
+                                    // because a running script can change the
+                                    // inputs of the hosts after it.
+                                    parallel_fresh_hosts = fresh.iter().all(Option::is_some);
+                                    let mut status = String::new();
+                                    for (index, output) in ready
+                                        .into_iter()
+                                        .zip(fresh.into_iter().map_while(|host| host))
+                                    {
+                                        append_checked_host(&mut status, &plan, index, &output);
+                                        outputs[index] = output;
+                                        started[index] = true;
+                                        done[index] = true;
+                                    }
+                                    eprint!("{status}");
+                                    continue;
+                                }
                             }
                             started[index] = true;
                             let host = HostSettings {
@@ -822,33 +859,33 @@ pub(super) fn run<'scope>(
             .map(|package| package.manifest.as_path()),
         &prepared.plan.lockfile,
     );
-    if build.is_none() || options.plan.is_some() || !crate::daemon::serving() {
-        let path = options.plan.clone().unwrap_or_else(|| {
-            prepared
-                .plan
-                .workspace_root
-                .join("target/flux/native-prepared-plan.json")
+    let plan_path =
+        (build.is_none() || options.plan.is_some() || !crate::daemon::serving()).then(|| {
+            options.plan.clone().unwrap_or_else(|| {
+                prepared
+                    .plan
+                    .workspace_root
+                    .join("target/flux/native-prepared-plan.json")
+            })
         });
+    let publish = |path: &Path| -> Result<()> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let bytes = serde_json::to_vec_pretty(&prepared).map_err(|e| e.to_string())?;
-        if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
-            crate::flib::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
+        if std::fs::read(path).ok().as_deref() != Some(bytes.as_slice()) {
+            crate::flib::write_atomic(path, &bytes).map_err(|e| e.to_string())?;
         }
-        eprintln!(
-            "prepared native host tools without Cargo: {}",
-            path.display()
-        );
-    }
-    if let Some(started) = plan_started {
-        eprintln!(
-            "{:<38}  {:>10.2?}",
-            "prepared plan publication",
-            started.elapsed()
-        );
-    }
-    match build {
+        if let Some(started) = plan_started {
+            eprintln!(
+                "{:<38}  {:>10.2?}",
+                "prepared plan publication",
+                started.elapsed()
+            );
+        }
+        Ok(())
+    };
+    let compile = || match build {
         Some(options) => {
             if let Some(server) = server {
                 // The sysroot query can outlast -vV and run alongside host
@@ -907,7 +944,63 @@ pub(super) fn run<'scope>(
             )
         }
         None => Ok(ExitCode::SUCCESS),
+    };
+    let Some(path) = plan_path else {
+        return compile();
+    };
+    let report = || {
+        eprintln!(
+            "prepared native host tools without Cargo: {}",
+            path.display()
+        );
+    };
+    if build.is_none() || jobs == 1 {
+        publish(&path)?;
+        report();
+        return compile();
     }
+    // Nothing in a build reads the plan file, so it is written beside it.
+    report();
+    std::thread::scope(|scope| {
+        let published = scope.spawn(|| publish(&path));
+        let status = compile()?;
+        published.join().expect("plan publication panicked")?;
+        Ok(status)
+    })
+}
+
+/// Reports a host that a probe found fresh as [`flux_unit`] reports one that
+/// it checked itself.
+fn append_checked_host(status: &mut String, plan: &Plan, index: usize, output: &Output) {
+    let unit = &plan.units[index];
+    let package = &plan.packages[unit.package].name;
+    let kind = &unit.target.kind;
+    let stem = unit.target.name.replace('-', "_");
+    writeln!(
+        status,
+        "flux host {package} {kind} ({index})\nfresh flux host {stem}"
+    )
+    .expect("writing to a string");
+    if output.script.is_some() {
+        writeln!(
+            status,
+            "{}fresh build script {package}",
+            output.pending_warnings
+        )
+        .expect("writing to a string");
+    }
+}
+
+/// Reports a host of a batch that kept all of its hosts.
+fn append_fresh_host(status: &mut String, plan: &Plan, index: usize, output: &Output) {
+    let unit = &plan.units[index];
+    status.push_str(&output.pending_warnings);
+    writeln!(
+        status,
+        "fresh {} host {}",
+        unit.target.kind, plan.packages[unit.package].name,
+    )
+    .expect("writing to a string");
 }
 
 /// Macro hosts that are still compiling when the target graph starts.
@@ -1049,9 +1142,7 @@ type StageDirectory = (PathBuf, crate::flib::executable::Stamp);
 fn clean_stages(target: &Path) -> bool {
     static LAST: std::sync::Mutex<Option<(PathBuf, Vec<StageDirectory>)>> =
         std::sync::Mutex::new(None);
-    if !crate::daemon::serving()
-        || std::env::var_os("FLUX_EXPERIMENT_STAGE_CLEANUP_PROOF").is_none()
-    {
+    if !crate::daemon::serving() {
         return remove_stale_stages(target).0;
     }
     let mut last = LAST.lock().expect("stage cleanup cache poisoned");

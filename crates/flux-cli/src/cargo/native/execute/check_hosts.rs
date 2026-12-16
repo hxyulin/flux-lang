@@ -163,7 +163,7 @@ pub(super) fn remember(
     host: &HostSettings<'_>,
     serial: bool,
 ) {
-    if host.jobs < 8 || std::env::var_os("FLUX_EXPERIMENT_WARM_PLAN").is_none() {
+    if host.jobs < 8 || !crate::daemon::serving() {
         return;
     }
     let plan = Arc::downgrade(plan);
@@ -215,15 +215,6 @@ pub(super) fn remember(
         hosts,
         prepared,
     }));
-}
-
-pub(super) fn enabled(check: bool) -> bool {
-    let flag = if check {
-        "FLUX_EXPERIMENT_BATCH_CHECK_HOSTS"
-    } else {
-        "FLUX_EXPERIMENT_BATCH_BUILD_HOSTS"
-    };
-    crate::daemon::serving() && std::env::var_os(flag).is_some()
 }
 
 pub(super) fn reuse(

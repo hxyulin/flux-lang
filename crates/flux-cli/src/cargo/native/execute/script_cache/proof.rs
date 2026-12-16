@@ -95,7 +95,7 @@ struct Script {
 static SCRIPTS: Mutex<BTreeMap<PathBuf, Arc<Script>>> = Mutex::new(BTreeMap::new());
 
 pub(super) fn enabled() -> bool {
-    crate::daemon::serving() && std::env::var_os("FLUX_EXPERIMENT_HOST_FRESHNESS").is_some()
+    crate::daemon::serving()
 }
 
 pub(super) fn reuse(record: &Path, out: &Path, command: &Command) -> Option<Arc<str>> {

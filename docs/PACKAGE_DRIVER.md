@@ -281,18 +281,11 @@ stderr holds only the program's.
 - `FLUX_EXPERIMENT_BUILD_DEPENDENCIES=1` retains the decoded dependencies
   of one library between daemon rebuilds. This trades memory for less
   dependency loading and decoding.
-- `FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS=1` checks library freshness
-  in parallel before scheduling a warm package request. A library can skip
-  the scheduler when its own archive and the archives and sources of all
-  its dependencies are current. The daemon keeps the proof for one request
-  and revalidates its files on later builds of the same graph.
 - With build dependency reuse enabled, `FLUX_EXPERIMENT_CHECKED_DECLARATIONS=1`
   reuses a debug library's resolved source signatures.
   Its declarations, constant inputs, and retained dependency graph must match.
 - With build dependency reuse enabled, `FLUX_EXPERIMENT_CHECKED_BUILD=1`
   retains a checked library for edits confined to one private function body.
-- `FLUX_EXPERIMENT_PARALLEL_ARTIFACT_IO=1` uses up to four available build
-  workers to verify cached executable objects and hash large outputs on Unix.
 - `FLUX_EXPERIMENT_RELINK_SYMBOLS=1` reuses the last relink's symbol checks
   for unchanged dependency archives in the daemon. If a dependency's
   defined or required symbols change, Flux checks the whole graph before
@@ -301,9 +294,9 @@ stderr holds only the program's.
   native objects directly during a relink, skipping the metadata members.
 - `FLUX_EXPERIMENT_RELINK_OBJECT_DIGESTS=1` lets the daemon reuse the digest of
   an executable's own object if its file stamp still matches after reading.
-- With parallel artifact I/O enabled, `FLUX_EXPERIMENT_JIT_PARALLEL_DIGEST=1`
-  hashes a large package JIT image in parallel with writing it. The resulting
-  digest is saved in the executable freshness record.
+- On Unix, `FLUX_EXPERIMENT_JIT_PARALLEL_DIGEST=1` hashes a large package JIT
+  image in parallel with writing it. The resulting digest is saved in the
+  executable freshness record.
 - With parallel JIT hashing enabled on arm64 macOS,
   `FLUX_EXPERIMENT_JIT_CLONE_IMAGE=1` retains a private copy-on-write clone
   of the last large JIT image in the daemon. It pads object payloads to
@@ -595,6 +588,32 @@ The script compares all three outputs. For each edit kind, it shuffles the
 six possible tool orders and uses each once before repeating any. Use
 `--samples 12` for two complete rounds with the baseline compiler.
 
+## Checks before a build
+
+A request checks what earlier requests left in `target/flux` before it starts
+a compiler job. These checks read files by content. With more than one job
+they run side by side; `-j 1` keeps them on one thread.
+
+- The package plan is kept in `target/flux/plans`. The record holds hashes of
+  the manifests, the lock file, the configuration files and the directory
+  listings that the planner read, and the paths that were missing. A request
+  takes the plan if all of them match and if its options, directory,
+  environment and compiler are the same. It plans again otherwise. A plan is
+  recorded only if its inputs last changed two seconds before planning began,
+  so a file cannot change again with the same stamp while Flux reads it.
+- Build scripts and macro hosts whose prerequisites are ready are checked
+  together. Flux accepts the ones before the first that has to run. It checks
+  the others again in the ordinary order, because a running script can change
+  their inputs.
+- Libraries are checked together when the package has an executable from an
+  earlier build. A library skips the scheduler if its own sources and archive
+  and those of all its dependencies are current.
+- The macOS SDK and the native libraries of a link are resolved once for each
+  request. Code that can change them, such as a build script, ends that
+  observation. A link reads the files again before its executable is recorded.
+- `flux build` writes `native-prepared-plan.json` beside the build and leaves
+  the file alone if its contents would stay the same.
+
 ## Checking
 
 `flux check` runs the same plan as `flux build`, but stops each crate after
@@ -666,6 +685,21 @@ changed for two seconds: source and executable hashes, artifact identities and
 freshness records. Each entry is reused only while the file's device, inode,
 size, and modification and change times stay the same.
 
+The same rule covers what the daemon remembers about a whole request. It keeps
+the last package plan, the last check of each build script and macro host, the
+libraries that the last build found fresh and the last scan for abandoned
+staging directories. A request compares the stamps of the files and
+directories behind each of them, the environment and the command. A plan also
+keeps canonical paths and missing paths. If any of them differ, Flux runs the
+ordinary check. With at least eight jobs, the daemon checks the hosts while it
+checks the plan. It holds the workspace lock meanwhile and drops the result if
+the plan has changed.
+
+On arm64 macOS the daemon also remembers the SDK of the selected Command Line
+Tools. It compares the selection and the SDK directory before it uses the path,
+and still resolves the libraries of each link. `DEVELOPER_DIR` and other
+overrides, or another `xcrun` on `PATH`, turn this off.
+
 With staged built-in libraries, the daemon also retains one decoded dependency
 graph for checks, up to 320 MiB of encoded dependency metadata. Each check
 verifies the current artifacts and reuses the graph only when their exact
@@ -692,11 +726,6 @@ metadata. Pass `--timings` to see how many functions reused each result.
 For daemon experiments, set these variables on both the daemon and its
 clients:
 
-- `FLUX_EXPERIMENT_WARM_PLAN=1` reuses the last native package plan when
-  its filesystem reads and environment still match. When the plan already
-  tracks a directory's contents, its settled stamp can also confirm that
-  missing entries are still absent. Dangling symlinks keep their own checks.
-  Host tools and build script outputs go through their normal freshness checks.
 - `FLUX_EXPERIMENT_WARM_PARSE=1` reuses physical-file syntax trees when
   the edition and source bytes match. The cache budgets 32 MiB for source
   text and the primary token and node arrays. This excludes lazy indexes
@@ -706,10 +735,10 @@ clients:
   semantic sections and have the same dependency graph.
 - `FLUX_EXPERIMENT_CHECK_PREFIX_CACHE=1` loads larger dependency trees first
   without changing the order of direct import slots. On a warm executable
-  check with deferred MIR, the daemon keeps one decoded graph up to the
-  last archive. It can append a changed last archive if every earlier
-  checksum, the built-ins and the panic strategy still match. The cache
-  admits graphs with at most 32 MiB of encoded metadata.
+  check with deferred MIR, the daemon keeps one decoded graph up to the last
+  archive. It can append a changed last archive if every earlier checksum,
+  the built-ins and the panic strategy still match. The cache admits graphs
+  with at most 32 MiB of encoded metadata.
 - `FLUX_EXPERIMENT_REUSE_CHECK_PREFIX=1` shares decoded dependencies
   within one warm daemon check. When a binary imports the same crates
   as its package library in the same order, then adds that library last,
@@ -754,7 +783,7 @@ clients:
   the remaining objects. Reuse requires unchanged object digests outside
   the pair and the same link interface. A reference from a retained object
   to a definition in the changed dependency object prevents the split.
-- With batch library freshness enabled, `FLUX_EXPERIMENT_UNUSED_EXPORTS=1`
+- `FLUX_EXPERIMENT_UNUSED_EXPORTS=1`
   can skip an executable after one public function changes in a direct
   dependency. The library must consist of ordinary functions in one file.
   The edited name must stay the same and appear nowhere else in the library
@@ -868,41 +897,6 @@ clients:
   Host executables can grow. Build scripts and target code keep their
   selected optimization settings. Changing the host setting invalidates
   its cached executable.
-- `FLUX_EXPERIMENT_PARALLEL_HOST_CHECK=1` checks cached build scripts and
-  Flux proc-macro hosts in parallel when their prerequisites are ready.
-  A cache miss falls back to the normal host execution order.
-- `FLUX_EXPERIMENT_HOST_FRESHNESS=1` lets the daemon reuse a successful
-  host freshness check after revalidating the recorded files, directories,
-  command and environment. When a script watches several files by their
-  canonical names in one settled directory, Flux resolves the directory
-  once and checks each file's stamp. Changed inputs go through the regular
-  checks.
-- With warm planning enabled, `FLUX_EXPERIMENT_BATCH_CHECK_HOSTS=1`
-  validates the last check's native host outputs in a single worker batch.
-  If any output changes, the scheduler prepares hosts in dependency order.
-- `FLUX_EXPERIMENT_BATCH_BUILD_HOSTS=1` uses that batch for builds too.
-  A build can validate host outputs prepared by the last check or build
-  of the same plan before compiling the target crates.
-- With warm planning and native host batching enabled, requests with at
-  least eight jobs use up to three jobs to revalidate the package plan and
-  the rest to validate native hosts. The host batch holds the workspace lock.
-  Flux accepts its results only for the same validated plan and workspace
-  output directory.
-  On arm64 macOS, prepared hosts can check source files while another
-  worker resolves the default link inputs. All hosts sharing that check
-  must agree on the previous inputs and match the new observation,
-  including SDK reexports. A mismatch discards the batch.
-- With warm planning and host batching enabled on arm64 macOS,
-  `FLUX_EXPERIMENT_PREFETCH_CHECK_SDK=1` discovers the SDK while the daemon
-  validates the last plan. The host batch uses that observation for its
-  read-only checks. If a host needs to run, the scheduler resolves its inputs.
-- `FLUX_EXPERIMENT_CACHED_HOST_SDK=1` lets the daemon reuse a confirmed SDK
-  path for the explicitly selected macOS Command Line Tools during host
-  checks, native input validation and relinks. It revalidates the selection
-  and SDK catalog and still resolves the libraries for each link. Developer
-  directory overrides and custom `xcrun` commands use normal discovery.
-- `FLUX_EXPERIMENT_DIRECT_BUILD_CLIENT=1` lets `flux build` connect directly
-  to a listening daemon.
 - With isolated body checking enabled, `FLUX_EXPERIMENT_CHECK_GRAPH=1`
   retains the last validated check graph. Each request revalidates the
   other crates' source inputs and archive stamps. If one has changed,
@@ -912,13 +906,6 @@ clients:
   background for the retained graph. Missing byte sequences can prove
   that a new name is absent. Flux revalidates the graph and scans the
   archives when the index cannot prove absence.
-- `FLUX_EXPERIMENT_STAGE_CLEANUP_PROOF=1` lets the daemon reuse the last
-  complete scan for abandoned staging directories while their parent
-  directory stamps match. It checks those stamps under the workspace lock.
-- `FLUX_EXPERIMENT_PARALLEL_CHECK_INPUTS=1` revalidates larger retained plans
-  in parallel. With graph reuse enabled, it can also revalidate the other
-  crates' sources and archives while checking the edited crate, within the
-  request's worker budget.
 
 The isolated body and new-function experiments run with
 `cargo test -p flux-mir --test body_edit_probe -- --ignored --nocapture`.

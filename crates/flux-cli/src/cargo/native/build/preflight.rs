@@ -33,11 +33,7 @@ pub(in crate::cargo::native) fn prefetch<'scope>(
     output: &Path,
     jobs: usize,
 ) -> Option<Probe<'scope>> {
-    if !cfg!(unix)
-        || jobs < 2
-        || !crate::daemon::serving()
-        || std::env::var_os("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS").is_none()
-    {
+    if !cfg!(unix) || jobs < 2 || !crate::daemon::serving() {
         return None;
     }
     let proof = LAST
@@ -137,26 +133,26 @@ pub(super) fn libraries<'a>(
         )
         .unwrap_or(false)
     };
-    let workers = jobs.min(candidates.len().div_ceil(8)).max(1);
-    let probe = |chunk: &[usize]| {
-        chunk
-            .iter()
-            .copied()
-            .filter(|&index| fresh(index))
-            .collect::<Vec<_>>()
+    // Reading many files at once stops scaling after a few threads.
+    let workers = jobs.min(candidates.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let probe = || {
+        std::iter::from_fn(|| {
+            candidates.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        })
+        .copied()
+        .filter(|&index| fresh(index))
+        .collect::<Vec<_>>()
     };
-    let verified = std::thread::scope(|scope| {
-        let mut chunks = candidates.chunks(candidates.len().div_ceil(workers).max(1));
-        let first = chunks.next().unwrap_or_default();
-        let helpers: Vec<_> = chunks
-            .map(|chunk| scope.spawn(move || probe(chunk)))
-            .collect();
-        let mut verified = probe(first);
+    let mut verified = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..workers).map(|_| scope.spawn(probe)).collect();
+        let mut verified = probe();
         for helper in helpers {
             verified.extend(helper.join().expect("library freshness worker panicked"));
         }
         verified
     });
+    verified.sort_unstable();
     if !validation.validation_is_current() {
         return BTreeSet::new();
     }
@@ -174,7 +170,8 @@ pub(super) fn libraries<'a>(
             done.insert(index);
         }
     }
-    if !done.is_empty()
+    if crate::daemon::serving()
+        && !done.is_empty()
         && let Some(builtins) = builtins
         && let Some(artifacts) =
             validation.library_proof(done.iter().map(|index| requests[index].output.as_path()))

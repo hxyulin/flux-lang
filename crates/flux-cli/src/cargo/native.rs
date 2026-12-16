@@ -1491,6 +1491,8 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
     let start = build
         .is_some_and(|b| b.timings)
         .then(std::time::Instant::now);
+    let native = crate::native_link::RequestScope::enter();
+    crate::flib::freshness::set_jobs(options.jobs.map_or(usize::MAX, |jobs| jobs as usize));
     std::thread::scope(|scope| {
         let mut sdk = None;
         let mut hosts = None;
@@ -1507,6 +1509,14 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
         };
         if let Some(start) = start {
             eprintln!("{:<38}  {:>10.2?}", "planning", start.elapsed());
+        }
+        if options.jobs != Some(1) {
+            native.prefetch(execute::native_links(
+                &plan,
+                options,
+                build,
+                hosts.is_some(),
+            ));
         }
         execute::run(scope, plan, options, build, start, sdk, hosts)
     })

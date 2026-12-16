@@ -660,10 +660,7 @@ pub fn package_main() -> ExitCode {
     let mut driver = std::process::Command::new(&compiler);
     driver.arg("package-driver");
     let direct = match cli.command {
-        cargo::Command::Check { .. } => true,
-        cargo::Command::Build { .. } => {
-            std::env::var_os("FLUX_EXPERIMENT_DIRECT_BUILD_CLIENT").is_some()
-        }
+        cargo::Command::Check { .. } | cargo::Command::Build { .. } => true,
         _ => false,
     };
     if direct && std::env::var_os("FLUX_COMPILER_PROBE").is_none() {
@@ -675,16 +672,29 @@ pub fn package_main() -> ExitCode {
             None => {}
         }
     }
-    match driver.args(args).status() {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
-        Err(error) => {
-            eprintln!(
-                "error: cannot run {}: {error}; install flux and fluxc together",
-                compiler.display()
-            );
-            ExitCode::from(2)
-        }
-    }
+    let error = match run_driver(driver.args(args)) {
+        Ok(code) => return code,
+        Err(error) => error,
+    };
+    eprintln!(
+        "error: cannot run {}: {error}; install flux and fluxc together",
+        compiler.display()
+    );
+    ExitCode::from(2)
+}
+
+/// Replaces this process, so that it neither forks nor waits for the driver.
+#[cfg(unix)]
+fn run_driver(driver: &mut std::process::Command) -> std::io::Result<ExitCode> {
+    use std::os::unix::process::CommandExt;
+
+    Err(driver.exec())
+}
+
+#[cfg(not(unix))]
+fn run_driver(driver: &mut std::process::Command) -> std::io::Result<ExitCode> {
+    let status = driver.status()?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
 /// Runs the package command `args`, which follow `package-driver`, in this

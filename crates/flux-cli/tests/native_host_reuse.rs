@@ -337,6 +337,79 @@ pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
     );
 }
 
+/// Hosts are checked together, and a stale one keeps its place in plan order:
+/// only the hosts before it are accepted without being looked at again.
+#[test]
+fn hosts_checked_together_rebuild_only_the_stale_one() {
+    let f = Fixture::new();
+    let names = ["first", "second", "third"];
+    f.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['app','first','second','third']\ndefault-members=['app']\nresolver='3'\n",
+    );
+    f.write(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nfirst={path='../first'}\nsecond={path='../second'}\nthird={path='../third'}\n",
+    );
+    f.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{} {} {}\", first::value!(), second::value!(), third::value!()); }\n",
+    );
+    let mut lock = String::from(
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['first','second','third']\n",
+    );
+    let host = |name: &str, value: u32| {
+        f.write(
+            &format!("{name}/src/lib.rs"),
+            &format!(
+                "extern crate proc_macro;\n#[proc_macro]\npub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{\n    \"{value}u32\".parse().unwrap()\n}}\n"
+            ),
+        );
+    };
+    for (index, name) in names.iter().enumerate() {
+        f.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n"),
+        );
+        host(name, index as u32 + 1);
+        lock.push_str(&format!("[[package]]\nname='{name}'\nversion='0.1.0'\n"));
+    }
+    f.write("Cargo.lock", &lock);
+    let build = |stale: Option<&str>, expected: &str| {
+        let output = f.invoke("build", "", &["-j4"]);
+        support::oracle::success(&output, expected);
+        let log = String::from_utf8(output.stderr).unwrap();
+        for name in names {
+            assert_eq!(
+                log.contains(&format!("fresh flux host {name}")),
+                stale != Some(name),
+                "{expected}: {log}"
+            );
+        }
+        let output = Command::new(f.path().join("target/flux/debug/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, expected);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    };
+    support::oracle::success(&f.invoke("build", "", &["-j4"]), "first build");
+    build(None, "1 2 3\n");
+    for (stale, expected) in [
+        ("second", "1 20 3\n"),
+        ("first", "10 20 3\n"),
+        ("third", "10 20 30\n"),
+    ] {
+        let value = match stale {
+            "first" => 10,
+            "second" => 20,
+            _ => 30,
+        };
+        host(stale, value);
+        build(Some(stale), expected);
+        build(None, expected);
+    }
+}
+
 /// A workspace whose binary uses a library and a procedural macro whose crate
 /// has a build script. Without `plain_script` that is the only build script,
 /// so its macro host is the last host job and always overlaps the target graph.

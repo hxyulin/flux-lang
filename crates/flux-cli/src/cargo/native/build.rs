@@ -925,7 +925,6 @@ fn run_in_directory(
             (body, valid, valid && current)
         } else if let Some(payload) = graph
             && workers > 1
-            && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_CHECK_INPUTS").is_some()
         {
             // The retained proof covers the other crates. It can read their
             // inputs while this thread checks the edited crate.
@@ -1170,12 +1169,10 @@ fn run_in_directory(
     };
     let mut done: BTreeSet<_> = staged.keys().copied().collect();
     if cfg!(unix)
-        && crate::daemon::serving()
         && jobs > 1
         && !shared_outputs
         && early_libraries.is_empty()
         && hosts_ready
-        && std::env::var_os("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS").is_some()
         && output.is_file()
     {
         let started = options.timings.then(std::time::Instant::now);

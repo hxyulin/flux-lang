@@ -150,7 +150,6 @@ fn daemon_reuses_a_native_library_across_root_unit_edits() {
     let environment = [
         ("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "1"),
         ("FLUX_EXPERIMENT_NATIVE_ROOT_SPLIT", "1"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_BACKEND_UNITS", "8"),
         ("CARGO_PROFILE_DEV_PANIC", "abort"),
     ];
@@ -297,14 +296,12 @@ fn daemon_validates_prefetched_build_dependencies_after_a_library_edit() {
     )
     .unwrap();
     let socket = std::env::temp_dir().join(format!("fxbp-{}.sock", std::process::id()));
-    let environment = [("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1")];
-    let _daemon = Daemon::start_with_environment(root, socket.clone(), false, &environment);
+    let _daemon = Daemon::start(root, socket.clone(), false);
     let build = || {
         support::process::run(
             Command::new(env!("CARGO_BIN_EXE_flux"))
                 .args(["build", "--offline", "-j2", "--timings"])
                 .current_dir(root)
-                .envs(environment)
                 .env("FLUX_DAEMON_SOCKET", &socket),
             root,
             "prefetched dependency build",
@@ -370,8 +367,7 @@ fn daemon_check_refreshes_the_workspace_profile() {
     )
     .unwrap();
     let socket = std::env::temp_dir().join(format!("fxpf-{}.sock", std::process::id()));
-    let environment = [("FLUX_EXPERIMENT_WARM_PLAN", "1")];
-    let _daemon = Daemon::start_with_environment(root, socket.clone(), false, &environment);
+    let _daemon = Daemon::start(root, socket.clone(), false);
     let check = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
         command
@@ -383,7 +379,6 @@ fn daemon_check_refreshes_the_workspace_profile() {
                 "app/Cargo.toml",
             ])
             .current_dir(root)
-            .envs(environment)
             .env("FLUX_DAEMON_SOCKET", &socket);
         let output = support::process::run(&mut command, root, "check", Duration::from_secs(120))
             .completed();
@@ -1126,7 +1121,6 @@ fn daemon_reuses_only_unused_exports() {
     let environment = [
         ("FLUX_EXPERIMENTAL_NATIVE_LINK", "cutoff"),
         ("CARGO_PROFILE_DEV_PANIC", "abort"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_EXPERIMENT_UNUSED_EXPORTS", "1"),
     ];
     let _daemon = Daemon::start_with_environment(root, socket.clone(), false, &environment);
@@ -1279,7 +1273,6 @@ fn daemon_checks_public_bodies_and_reuses_single_probes() {
         ("FLUX_EXPERIMENT_PUBLIC_BODY_CHECK", "1"),
         ("FLUX_EXPERIMENT_SYNC_CHECK_CACHE", "1"),
         ("FLUX_EXPERIMENT_KEEP_EDITED_DEPENDENCIES", "1"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_EXPERIMENT_PROMOTE_CHECKED_LIBRARIES", "1"),
         ("FLUX_EXPERIMENT_PROMOTE_EDITED_LIBRARIES", "1"),
         ("FLUX_EXPERIMENT_CHECKED_EXECUTABLE", "1"),
@@ -1487,7 +1480,6 @@ fn daemon_rebuilds_only_the_isolated_entry() {
         ("CARGO_PROFILE_DEV_PANIC", "abort"),
         ("FLUX_BACKEND_UNITS", "4"),
         ("FLUX_EXPERIMENT_PROMOTE_CHECKED_LIBRARIES", "1"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_EXPERIMENT_CHECKED_EXECUTABLE", "1"),
         ("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "1"),
         ("FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES", "1"),
@@ -1643,7 +1635,6 @@ fn daemon_prepares_the_native_library_on_the_first_checked_edit() {
         ("FLUX_BACKEND_UNITS", "4"),
         ("FLUX_EXPERIMENTAL_NATIVE_LINK", "cutoff"),
         ("FLUX_EXPERIMENT_BODY_DELTA", "1"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_EXPERIMENT_PROMOTE_CHECKED_LIBRARIES", "1"),
         ("FLUX_EXPERIMENT_CHECKED_EXECUTABLE", "1"),
         ("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "1"),
@@ -1814,7 +1805,6 @@ fn daemon_reuses_only_in_range_runtime_arguments() {
         ("CARGO_PROFILE_DEV_PANIC", "abort"),
         ("FLUX_EXPERIMENT_BODY_DELTA", "1"),
         ("FLUX_EXPERIMENT_PROMOTE_CHECKED_LIBRARIES", "1"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_EXPERIMENT_CHECKED_EXECUTABLE", "1"),
         ("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "1"),
         ("FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES", "1"),
@@ -2383,7 +2373,6 @@ fn daemon_reuses_checked_library_for_a_private_body_edit() {
         ("FLUX_EXPERIMENT_LIBRARY_COLLECTION", "1"),
         ("FLUX_EXPERIMENT_LIBRARY_IR_REUSE", "1"),
         ("FLUX_EXPERIMENT_REUSE_LIBRARY_ANALYSIS", "1"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_EXPERIMENT_LIBRARY_INTERFACE_REUSE", "1"),
         ("FLUX_EXPERIMENT_RELOCATED_INTERFACE", "1"),
         ("FLUX_EXPERIMENT_LIBRARY_NATIVE_REUSE", "1"),
@@ -3239,16 +3228,13 @@ fn daemon_rechecks_sources_regenerated_by_a_host() {
 
     let socket = std::env::temp_dir().join(format!("fxg-{}.sock", std::process::id()));
     let environment = [
-        ("FLUX_EXPERIMENT_WARM_PLAN", "1"),
         ("FLUX_EXPERIMENT_BODY_DELTA", "1"),
         ("FLUX_EXPERIMENT_CHECK_GRAPH", "1"),
         ("FLUX_EXPERIMENT_PREFETCH_CHECK_GRAPH", "1"),
         ("FLUX_EXPERIMENT_CHECK_EDIT_STAMPS", "1"),
         ("FLUX_EXPERIMENT_CHECK_DEPENDENCY_PROOF", "1"),
         ("FLUX_EXPERIMENT_KEEP_EDITED_DEPENDENCIES", "1"),
-        ("FLUX_EXPERIMENT_BATCH_CHECK_HOSTS", "1"),
         ("FLUX_EXPERIMENT_OVERLAP_CHECK_HOSTS", "1"),
-        ("FLUX_EXPERIMENT_BATCH_BUILD_HOSTS", "1"),
     ];
     let _daemon = Daemon::start_with_environment(root, socket.clone(), false, &environment);
     let check = || check_with_args(root, &socket, false, &environment, 4, &[]);
@@ -3373,13 +3359,6 @@ pub fn length(_: TokenStream) -> TokenStream {
     script("original");
     let socket = std::env::temp_dir().join(format!("fxm-{}.sock", std::process::id()));
     let environment = [
-        ("FLUX_EXPERIMENT_WARM_PLAN", "1"),
-        ("FLUX_EXPERIMENT_PARALLEL_HOST_CHECK", "1"),
-        ("FLUX_EXPERIMENT_BATCH_CHECK_HOSTS", "1"),
-        ("FLUX_EXPERIMENT_BATCH_BUILD_HOSTS", "1"),
-        ("FLUX_EXPERIMENT_DIRECT_BUILD_CLIENT", "1"),
-        ("FLUX_EXPERIMENT_PREFETCH_CHECK_SDK", "1"),
-        ("FLUX_EXPERIMENT_CACHED_HOST_SDK", "1"),
     ];
     let _daemon = Daemon::start_with_environment(root, socket.clone(), false, &environment);
     for value in [1, 2] {
@@ -3607,7 +3586,6 @@ fn daemon_reuses_a_library_independent_of_an_edited_export() {
     let environment = [
         ("CARGO_PROFILE_DEV_PANIC", "abort"),
         ("FLUX_EXPERIMENTAL_NATIVE_LINK", "cutoff"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_EXPERIMENT_INDEPENDENT_LIBRARIES", "1"),
         ("FLUX_EXPERIMENT_LIBRARY_UNITS", "1"),
         ("FLUX_EXPERIMENT_REUSE_LIBRARY_ARCHIVES", "1"),
@@ -3810,7 +3788,6 @@ fn daemon_rebinds_an_independent_check_archive_with_a_host_macro() {
     let socket = std::env::temp_dir().join(format!("fxind-macro-{}.sock", std::process::id()));
     let environment = [
         ("FLUX_EXPERIMENTAL_NATIVE_LINK", "cutoff"),
-        ("FLUX_EXPERIMENT_BATCH_LIBRARY_FRESHNESS", "1"),
         ("FLUX_EXPERIMENT_INDEPENDENT_LIBRARIES", "1"),
         ("FLUX_EXPERIMENT_LIBRARY_UNITS", "1"),
         ("FLUX_EXPERIMENT_REUSE_LIBRARY_ARCHIVES", "1"),
