@@ -42,6 +42,7 @@ mod lazy;
 mod library_collection;
 mod library_ir;
 mod mangle;
+mod neon_asm;
 mod reuse;
 mod simd;
 mod storage;
@@ -72,8 +73,8 @@ use unwind::Call;
 pub(crate) use unwind::PERSONALITY as UNWIND_PERSONALITY;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use flux_arena::{SliceId, SlicePool};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2245,7 +2246,6 @@ fn leaf_count_uncached(sigs: &Signatures, ty: Ty) -> usize {
     }
 }
 
-/// A keel layout of `size` bytes aligned to `align`, for an `sret`
 /// The first leaf of variant `variant` among those of `ty`, an enum.
 fn variant_start(sigs: &Signatures, ty: Ty, variant: u32) -> usize {
     let starts = |sigs: &Signatures, ty: Ty| {
@@ -2255,6 +2255,7 @@ fn variant_start(sigs: &Signatures, ty: Ty, variant: u32) -> usize {
     1 + shapes::variant_start(sigs, ty, variant, starts)
 }
 
+/// A keel layout of `size` bytes aligned to `align`, for an `sret`
 /// pointer to a value of a memory type: keel needs only its bytes.
 fn bytes_layout(size: u64, align: u64) -> Layout {
     for scalar in [Type::I64, Type::I32, Type::I16] {
@@ -2361,9 +2362,9 @@ struct Ctx<'a> {
     collected: &'a flux_mir::mono::Collected,
     /// Trait selection and argument normalization are fixed during lowering.
     resolved_instances: FxHashMap<Instance, Instance>,
-    /// Normalization reads the fixed items and signatures of this lowering.
     /// How the leaves of each enum lie in memory.
     enum_plans: FxHashMap<Ty, Rc<enum_leaves::Plan>>,
+    /// Normalization reads the fixed items and signatures of this lowering.
     normalized_signatures: FxHashMap<Instance, FnSig>,
     symbols: &'a Symbols<'a>,
     /// The data object of each static.
@@ -2439,8 +2440,8 @@ impl<'a> Ctx<'a> {
             instance_values: FxHashMap::default(),
             collected: inputs.collected,
             resolved_instances: FxHashMap::default(),
-            normalized_signatures: FxHashMap::default(),
             enum_plans: FxHashMap::default(),
+            normalized_signatures: FxHashMap::default(),
             symbols,
             statics: inputs.statics,
             uses_abort: false,
@@ -3560,10 +3561,10 @@ impl Lower<'_, '_, '_> {
             self.store_tag_of(address, ty, values[0]);
             return;
         }
-        let join = self.b.create_block();
         if self.store_leaves(address, ty, variants, tag, values) {
             return;
         }
+        let join = self.b.create_block();
         let blocks: Vec<Block> = variants.iter().map(|_| self.b.create_block()).collect();
         let cases: Vec<(u128, Block)> = (0..variants.len())
             .map(|v| (self.ctx.discriminant(strukt, v as u32), blocks[v]))
@@ -4190,8 +4191,8 @@ impl Lower<'_, '_, '_> {
                 for (field, &field_ty) in fields.iter().zip(types) {
                     self.value_leaves(field, field_ty, &mut payload);
                 }
-            }
                 out.extend(self.variant_leaves(ty, *strukt, *index, payload));
+            }
         }
     }
 
@@ -4503,9 +4504,12 @@ impl Lower<'_, '_, '_> {
             .count();
         let mut input_constraints = Vec::new();
         let mut template_indices = Vec::new();
+        // The value of each operand but the constants.
+        let mut operand_values: SmallVec<[Option<Value>; 4]> = SmallVec::new();
         for (operand, register) in inputs.iter().zip(registers) {
             if *register == AsmRegister::Const {
                 template_indices.push(usize::MAX);
+                operand_values.push(None);
                 continue;
             }
             let ty = self.body.operand_ty(operand, self.sigs);
@@ -4547,6 +4551,7 @@ impl Lower<'_, '_, '_> {
                 }
                 value = self.b.ins().convert(ConvertOp::Bitcast, float, value);
             }
+            operand_values.push(Some(value));
             let late_output = matches!(register, AsmRegister::LateOutputFixed(_));
             if !late_output {
                 arguments.push(value);
@@ -4634,10 +4639,19 @@ impl Lower<'_, '_, '_> {
                 }
             }
         }
-        let asm = keel_ir::InlineAsm::new(&text, &constraints.join(","), &types)
-            .expect("checked assembly operands");
-        let instruction = self.b.ins().inline_asm(asm, &arguments);
-        let results = self.b.function().inst_results(instruction).to_vec();
+        let results = if options.nomem
+            && output_count == 1
+            && is_aarch64(self.ctx.target)
+            && let Some(operation) = neon_asm::operation(template, registers)
+            && let Some(result) = self.neon_operation(&operation, inputs, &operand_values)
+        {
+            vec![result]
+        } else {
+            let asm = keel_ir::InlineAsm::new(&text, &constraints.join(","), &types)
+                .expect("checked assembly operands");
+            let instruction = self.b.ins().inline_asm(asm, &arguments);
+            self.b.function().inst_results(instruction).to_vec()
+        };
         // Any vector makes the whole result tuple memory-resident. Build one
         // tuple allocation, rather than returning separate vector addresses
         // that could be mistaken for the address of that entire tuple.

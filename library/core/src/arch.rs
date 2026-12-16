@@ -345,30 +345,6 @@ pub mod aarch64 {
     #[derive(Clone, Copy)]
     pub struct uint32x2_t(pub(crate) [u32; 2]);
 
-    /// Adds halfword lanes modulo 2^16.
-    #[target_feature(enable = "neon")]
-    pub fn vaddq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
-        let mut result = [0u16; 8];
-        let mut i = 0;
-        while i < 8 {
-            result[i] = a.0[i].wrapping_add(b.0[i]);
-            i += 1;
-        }
-        uint16x8_t(result)
-    }
-
-    /// Compares signed byte lanes with zero, returning all-bit masks.
-    #[target_feature(enable = "neon")]
-    pub fn vcgtzq_s8(a: int8x16_t) -> uint8x16_t {
-        let mut result = [0u8; 16];
-        let mut i = 0;
-        while i < 16 {
-            result[i] = if a.0[i] > 0 { 255 } else { 0 };
-            i += 1;
-        }
-        uint8x16_t(result)
-    }
-
     /// Concatenates the low and high pairs of signed words.
     #[target_feature(enable = "neon")]
     pub fn vcombine_s32(low: int32x2_t, high: int32x2_t) -> int32x4_t {
@@ -399,90 +375,6 @@ pub mod aarch64 {
         uint8x8_t([
             a.0[0], a.0[1], a.0[2], a.0[3], a.0[4], a.0[5], a.0[6], a.0[7],
         ])
-    }
-
-    /// Multiplies lanes by a scalar and adds modulo the lane width.
-    #[target_feature(enable = "neon")]
-    pub fn vmla_n_s32(a: int32x2_t, b: int32x2_t, value: i32) -> int32x2_t {
-        let mut result = [0i32; 2];
-        let mut i = 0;
-        while i < 2 {
-            result[i] = a.0[i].wrapping_add(b.0[i].wrapping_mul(value));
-            i += 1;
-        }
-        int32x2_t(result)
-    }
-
-    /// Multiplies lanes by a scalar and adds modulo the lane width.
-    #[target_feature(enable = "neon")]
-    pub fn vmlaq_n_s16(a: int16x8_t, b: int16x8_t, value: i16) -> int16x8_t {
-        let mut result = [0i16; 8];
-        let mut i = 0;
-        while i < 8 {
-            result[i] = a.0[i].wrapping_add(b.0[i].wrapping_mul(value));
-            i += 1;
-        }
-        int16x8_t(result)
-    }
-
-    /// Multiplies lanes by a scalar and adds modulo the lane width.
-    #[target_feature(enable = "neon")]
-    pub fn vmlaq_n_s32(a: int32x4_t, b: int32x4_t, value: i32) -> int32x4_t {
-        let mut result = [0i32; 4];
-        let mut i = 0;
-        while i < 4 {
-            result[i] = a.0[i].wrapping_add(b.0[i].wrapping_mul(value));
-            i += 1;
-        }
-        int32x4_t(result)
-    }
-
-    /// Returns the saturated high half of signed doubled products.
-    #[target_feature(enable = "neon")]
-    pub fn vqdmulh_n_s32(a: int32x2_t, value: i32) -> int32x2_t {
-        let mut result = [0i32; 2];
-        let mut i = 0;
-        while i < 2 {
-            result[i] = if a.0[i] == i32::MIN && value == i32::MIN {
-                i32::MAX
-            } else {
-                ((a.0[i] as i64 * value as i64) >> 31) as i32
-            };
-            i += 1;
-        }
-        int32x2_t(result)
-    }
-
-    /// Returns the saturated high half of signed doubled products.
-    #[target_feature(enable = "neon")]
-    pub fn vqdmulhq_n_s16(a: int16x8_t, value: i16) -> int16x8_t {
-        let mut result = [0i16; 8];
-        let mut i = 0;
-        while i < 8 {
-            result[i] = if a.0[i] == i16::MIN && value == i16::MIN {
-                i16::MAX
-            } else {
-                ((a.0[i] as i32 * value as i32) >> 15) as i16
-            };
-            i += 1;
-        }
-        int16x8_t(result)
-    }
-
-    /// Returns the saturated high half of signed doubled products.
-    #[target_feature(enable = "neon")]
-    pub fn vqdmulhq_n_s32(a: int32x4_t, value: i32) -> int32x4_t {
-        let mut result = [0i32; 4];
-        let mut i = 0;
-        while i < 4 {
-            result[i] = if a.0[i] == i32::MIN && value == i32::MIN {
-                i32::MAX
-            } else {
-                ((a.0[i] as i64 * value as i64) >> 31) as i32
-            };
-            i += 1;
-        }
-        int32x4_t(result)
     }
 
     /// Reinterprets lane bits without changing them.
@@ -596,40 +488,6 @@ pub mod aarch64 {
         }
     }
 
-    /// Stores sixteen bytes without an alignment requirement.
-    ///
-    /// # Safety
-    /// `ptr` must address sixteen writable bytes.
-    #[target_feature(enable = "neon")]
-    pub unsafe fn vst1q_u8(ptr: *mut u8, a: uint8x16_t) {
-        let mut i = 0;
-        while i < 16 {
-            // SAFETY: each byte lies in the caller-provided writable region.
-            unsafe {
-                crate::ptr::write(ptr.add(i), a.0[i]);
-            }
-            i += 1;
-        }
-    }
-
-    /// Accumulates one byte with the reflected IEEE CRC-32 polynomial.
-    ///
-    /// This scalar implementation preserves the instruction's uncomplemented
-    /// state. It does not provide hardware acceleration.
-    ///
-    /// # Safety
-    /// The caller must run on an AArch64 target with the CRC feature enabled.
-    #[target_feature(enable = "crc")]
-    pub fn __crc32b(crc: u32, byte: u8) -> u32 {
-        let mut crc = crc ^ byte as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = (crc >> 1) ^ (0xedb8_8320u32 & 0u32.wrapping_sub(crc & 1));
-            bit += 1;
-        }
-        crc
-    }
-
     /// Accumulates a halfword, starting with its least significant byte.
     #[target_feature(enable = "crc")]
     pub fn __crc32h(crc: u32, value: u16) -> u32 {
@@ -642,24 +500,6 @@ pub mod aarch64 {
     pub fn __crc32w(crc: u32, value: u32) -> u32 {
         let crc = __crc32h(crc, value as u16);
         __crc32h(crc, (value >> 16) as u16)
-    }
-
-    /// Accumulates a doubleword, starting with its least significant byte.
-    ///
-    /// # Safety
-    /// The caller must run on an AArch64 target with the CRC feature enabled.
-    #[target_feature(enable = "crc")]
-    pub fn __crc32d(crc: u32, value: u64) -> u32 {
-        let mut crc = crc;
-        let mut value = value;
-        let mut byte = 0;
-        while byte < 8 {
-            // SAFETY: the caller establishes the same CRC feature requirement.
-            crc = unsafe { __crc32b(crc, value as u8) };
-            value >>= 8;
-            byte += 1;
-        }
-        crc
     }
 
     /// Sixteen unsigned byte lanes, with Rust's NEON size and alignment.
@@ -879,60 +719,6 @@ pub mod aarch64 {
         }
     }
 
-    /// Writes four words without requiring pointer alignment.
-    ///
-    /// # Safety
-    /// `ptr` must address sixteen writable bytes.
-    pub unsafe fn vst1q_u32(ptr: *mut u32, a: uint32x4_t) {
-        let mut i = 0;
-        while i < 4 {
-            // SAFETY: every unaligned word is in the caller's writable region.
-            unsafe {
-                crate::ptr::write_unaligned(ptr.add(i), a.0[i]);
-            }
-            i += 1;
-        }
-    }
-
-    /// Writes two doublewords without requiring pointer alignment.
-    ///
-    /// # Safety
-    /// `ptr` must address sixteen writable bytes.
-    pub unsafe fn vst1q_u64(ptr: *mut u64, a: uint64x2_t) {
-        let mut i = 0;
-        while i < 2 {
-            // SAFETY: every unaligned word is in the caller's writable region.
-            unsafe {
-                crate::ptr::write_unaligned(ptr.add(i), a.0[i]);
-            }
-            i += 1;
-        }
-    }
-
-    /// Reverses bytes independently inside each word.
-    #[target_feature(enable = "neon")]
-    pub fn vrev32q_u8(a: uint8x16_t) -> uint8x16_t {
-        let mut result = [0u8; 16];
-        let mut i = 0;
-        while i < 16 {
-            result[i] = a.0[(i & !3usize) | (3 - (i & 3))];
-            i += 1;
-        }
-        uint8x16_t(result)
-    }
-
-    /// Reverses bytes independently inside each doubleword.
-    #[target_feature(enable = "neon")]
-    pub fn vrev64q_u8(a: uint8x16_t) -> uint8x16_t {
-        let mut result = [0u8; 16];
-        let mut i = 0;
-        while i < 16 {
-            result[i] = a.0[(i & !7usize) | (7 - (i & 7))];
-            i += 1;
-        }
-        uint8x16_t(result)
-    }
-
     /// Reinterprets the same sixteen bytes as four words.
     #[target_feature(enable = "neon")]
     pub fn vreinterpretq_u32_u8(a: uint8x16_t) -> uint32x4_t {
@@ -963,53 +749,6 @@ pub mod aarch64 {
     neon_reinterpret!(vreinterpretq_s32_s16, int16x8_t, int32x4_t);
     neon_reinterpret!(vreinterpretq_u64_s64, int64x2_t, uint64x2_t);
 
-    /// Reverses halfword lanes within each word.
-    #[target_feature(enable = "neon")]
-    pub fn vrev32q_u16(a: uint16x8_t) -> uint16x8_t {
-        let mut lanes = a.0;
-        let mut i = 0;
-        while i < 8 { lanes[i] = a.0[i ^ 1]; i += 1; }
-        uint16x8_t(lanes)
-    }
-
-    /// Takes the bitwise OR of corresponding words.
-    #[target_feature(enable = "neon")]
-    pub fn vorrq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-        let mut lanes = a.0;
-        let mut i = 0;
-        while i < 4 { lanes[i] |= b.0[i]; i += 1; }
-        uint32x4_t(lanes)
-    }
-
-    /// Takes the bitwise XOR of corresponding words.
-    #[target_feature(enable = "neon")]
-    pub fn veorq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-        let mut lanes = a.0;
-        let mut i = 0;
-        while i < 4 { lanes[i] ^= b.0[i]; i += 1; }
-        uint32x4_t(lanes)
-    }
-
-    /// Shifts word lanes left; N must be in 0..=31.
-    #[rustc_legacy_const_generics(1)]
-    #[target_feature(enable = "neon")]
-    pub fn vshlq_n_u32<const N: i32>(a: uint32x4_t) -> uint32x4_t {
-        let mut lanes = a.0;
-        let mut i = 0;
-        while i < 4 { lanes[i] <<= N; i += 1; }
-        uint32x4_t(lanes)
-    }
-
-    /// Shifts word lanes right; N must be in 1..=32.
-    #[rustc_legacy_const_generics(1)]
-    #[target_feature(enable = "neon")]
-    pub fn vshrq_n_u32<const N: i32>(a: uint32x4_t) -> uint32x4_t {
-        let mut lanes = [0; 4];
-        let mut i = 0;
-        if N != 32 { while i < 4 { lanes[i] = a.0[i] >> N; i += 1; } }
-        uint32x4_t(lanes)
-    }
-
     /// Shifts both doubleword lanes right by an immediate in 1..=64.
     #[rustc_legacy_const_generics(1)]
     #[target_feature(enable = "neon")]
@@ -1021,127 +760,10 @@ pub mod aarch64 {
         }
     }
 
-    /// Sums all sixteen bytes after widening them to halfwords.
-    #[target_feature(enable = "neon")]
-    pub fn vaddlvq_u8(a: uint8x16_t) -> u16 {
-        let mut total = 0u16;
-        for lane in a.0 {
-            total += lane as u16;
-        }
-        total
-    }
-
-    /// Shifts byte lanes right; N must be in 1..=8.
-    #[rustc_legacy_const_generics(1)]
-    #[target_feature(enable = "neon")]
-    pub fn vshrq_n_u8<const N: i32>(a: uint8x16_t) -> uint8x16_t {
-        let mut lanes = [0; 16];
-        let mut i = 0;
-        if N != 8 { while i < 16 { lanes[i] = a.0[i] >> N; i += 1; } }
-        uint8x16_t(lanes)
-    }
-
-    /// Shifts halfword lanes left; N must be in 0..=15.
-    #[rustc_legacy_const_generics(1)]
-    #[target_feature(enable = "neon")]
-    pub fn vshlq_n_u16<const N:i32>(a:uint16x8_t)->uint16x8_t {
-        let mut lanes=a.0;let mut i=0;
-        while i<8{lanes[i]=lanes[i].wrapping_shl(N as u32);i+=1;}
-        uint16x8_t(lanes)
-    }
-    /// Shifts halfword lanes right; N must be in 1..=16.
-    #[rustc_legacy_const_generics(1)]
-    #[target_feature(enable = "neon")]
-    pub fn vshrq_n_u16<const N:i32>(a:uint16x8_t)->uint16x8_t {
-        let mut lanes=[0;8];let mut i=0;
-        if N!=16{while i<8{lanes[i]=a.0[i]>>N;i+=1;}}
-        uint16x8_t(lanes)
-    }
-    /// Takes the bitwise union of halfword lanes.
-    #[target_feature(enable = "neon")]
-    pub fn vorrq_u16(a:uint16x8_t,b:uint16x8_t)->uint16x8_t{
-        let mut lanes=a.0;let mut i=0;
-        while i<8{lanes[i]|=b.0[i];i+=1;}
-        uint16x8_t(lanes)
-    }
     /// Extracts a word lane. The compiler checks the immediate index.
     #[rustc_legacy_const_generics(1)]
     #[target_feature(enable = "neon")]
     pub fn vgetq_lane_u32<const N:i32>(a:uint32x4_t)->u32{a.0[N as usize]}
-
-    macro_rules! byte_binary {
-        ($name:ident,$left:ident,$right:ident,$value:expr)=>{
-            #[target_feature(enable = "neon")]
-            pub fn $name(a:uint8x16_t,b:uint8x16_t)->uint8x16_t{
-                let mut lanes=[0;16];let mut i=0;
-                while i<16{let $left=a.0[i];let $right=b.0[i];lanes[i]=$value;i+=1;}
-                uint8x16_t(lanes)
-            }
-        };
-    }
-    byte_binary!(vaddq_u8,a,b,a.wrapping_add(b));
-    byte_binary!(vsubq_u8,a,b,a.wrapping_sub(b));
-    byte_binary!(vqsubq_u8,a,b,a.saturating_sub(b));
-    byte_binary!(vbicq_u8,a,b,a & !b);
-    byte_binary!(vcleq_u8,a,b,if a<=b{255}else{0});
-    /// Compares signed bytes, producing an all-ones or all-zeroes mask.
-    #[target_feature(enable = "neon")]
-    pub fn vcgtq_s8(a:int8x16_t,b:int8x16_t)->uint8x16_t{
-        let mut lanes=[0;16];let mut i=0;
-        while i<16{lanes[i]=if a.0[i]>b.0[i]{255}else{0};i+=1;}
-        uint8x16_t(lanes)
-    }
-    /// Complements every vector bit.
-    #[target_feature(enable = "neon")]
-    pub fn vmvnq_u8(a:uint8x16_t)->uint8x16_t{
-        let mut lanes=a.0;let mut i=0;
-        while i<16{lanes[i]=!lanes[i];i+=1;}
-        uint8x16_t(lanes)
-    }
-    /// Selects each bit from a when mask is one, and from b otherwise.
-    #[target_feature(enable = "neon")]
-    pub fn vbslq_u8(mask:uint8x16_t,a:uint8x16_t,b:uint8x16_t)->uint8x16_t{
-        let mut lanes=[0;16];let mut i=0;
-        while i<16{lanes[i]=(mask.0[i]&a.0[i])|(!mask.0[i]&b.0[i]);i+=1;}
-        uint8x16_t(lanes)
-    }
-    /// Returns the largest unsigned byte lane.
-    #[target_feature(enable = "neon")]
-    pub fn vmaxvq_u8(a:uint8x16_t)->u8{
-        let mut maximum=0;let mut i=0;
-        while i<16{maximum=maximum.max(a.0[i]);i+=1;}
-        maximum
-    }
-
-    /// Extracts sixteen bytes starting at N in the concatenated vectors.
-    #[rustc_legacy_const_generics(2)]
-    #[target_feature(enable = "neon")]
-    pub fn vextq_u8<const N: i32>(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-        const { assert!(N >= 0 && N < 16); }
-        let mut lanes = [0; 16];
-        let mut i = 0;
-        while i < 16 {
-            let index = i + N as usize;
-            lanes[i] = if index < 16 { a.0[index] } else { b.0[index - 16] };
-            i += 1;
-        }
-        uint8x16_t(lanes)
-    }
-
-    /// Extracts four words starting at N in the concatenated vectors.
-    #[rustc_legacy_const_generics(2)]
-    #[target_feature(enable = "neon")]
-    pub fn vextq_u32<const N: i32>(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-        const { assert!(N >= 0 && N < 4); }
-        let mut lanes = [0; 4];
-        let mut i = 0;
-        while i < 4 {
-            let index = i + N as usize;
-            lanes[i] = if index < 4 { a.0[index] } else { b.0[index - 4] };
-            i += 1;
-        }
-        uint32x4_t(lanes)
-    }
 
     /// Extracts two lanes from the concatenation of `a` and `b`.
     #[rustc_legacy_const_generics(2)]
@@ -1679,125 +1301,13 @@ pub mod aarch64 {
     fn __neon_vget_lane_u64<const LANE: i32>(a: uint64x1_t) -> u64 {
         loop {}
     }
-    // These operations share the same lane-wise mask and wrapping arithmetic
-    // contracts. The wrappers retain the native vector sizes and alignments.
-    macro_rules! unsigned_lanes {
-        ($vector:ident, $lane:ty, $count:expr, $dup:ident, $greater:ident, $equal:ident, $and:ident, $sub:ident, $sum:ident) => {
-            #[target_feature(enable = "neon")]
-            pub fn $dup(value: $lane) -> $vector { $vector([value; $count]) }
-            #[target_feature(enable = "neon")]
-            pub fn $greater(a: $vector, b: $vector) -> $vector {
-                let mut lanes = [0; $count];
-                for i in 0..$count { lanes[i] = if a.0[i] > b.0[i] { <$lane>::MAX } else { 0 }; }
-                $vector(lanes)
-            }
-            #[target_feature(enable = "neon")]
-            pub fn $equal(a: $vector, b: $vector) -> $vector {
-                let mut lanes = [0; $count];
-                for i in 0..$count { lanes[i] = if a.0[i] == b.0[i] { <$lane>::MAX } else { 0 }; }
-                $vector(lanes)
-            }
-            #[target_feature(enable = "neon")]
-            pub fn $and(a: $vector, b: $vector) -> $vector {
-                let mut lanes = [0; $count];
-                for i in 0..$count { lanes[i] = a.0[i] & b.0[i]; }
-                $vector(lanes)
-            }
-            #[target_feature(enable = "neon")]
-            pub fn $sub(a: $vector, b: $vector) -> $vector {
-                let mut lanes = [0; $count];
-                for i in 0..$count { lanes[i] = a.0[i].wrapping_sub(b.0[i]); }
-                $vector(lanes)
-            }
-            #[target_feature(enable = "neon")]
-            pub fn $sum(value: $vector) -> $lane {
-                let mut total: $lane = 0;
-                for i in 0..$count { total = total.wrapping_add(value.0[i]); }
-                total
-            }
-        };
-    }
-    unsigned_lanes!(uint16x8_t, u16, 8, vdupq_n_u16, vcgtq_u16, vceqq_u16, vandq_u16, vsubq_u16, vaddvq_u16);
-    unsigned_lanes!(uint32x4_t, u32, 4, vdupq_n_u32, vcgtq_u32, vceqq_u32, vandq_u32, vsubq_u32, vaddvq_u32);
-    unsigned_lanes!(uint64x2_t, u64, 2, vdupq_n_u64, vcgtq_u64, vceqq_u64, vandq_u64, vsubq_u64, vaddvq_u64);
 
-    macro_rules! signed_vector_binary {
-        ($name:ident, $vector:ident, $count:expr, $left:ident, $right:ident, $value:expr) => {
-            #[target_feature(enable = "neon")]
-            pub fn $name(a: $vector, b: $vector) -> $vector {
-                let mut lanes = a.0;
-                for i in 0..$count {
-                    let $left = lanes[i];
-                    let $right = b.0[i];
-                    lanes[i] = $value;
-                }
-                $vector(lanes)
-            }
-        };
-    }
-    signed_vector_binary!(vaddq_s8, int8x16_t, 16, a, b, a.wrapping_add(b));
-    signed_vector_binary!(vsubq_s8, int8x16_t, 16, a, b, a.wrapping_sub(b));
-    signed_vector_binary!(vaddq_s64, int64x2_t, 2, a, b, a.wrapping_add(b));
-    signed_vector_binary!(vsubq_s64, int64x2_t, 2, a, b, a.wrapping_sub(b));
-    signed_vector_binary!(vandq_s8, int8x16_t, 16, a, b, a & b);
-    signed_vector_binary!(vandq_s16, int16x8_t, 8, a, b, a & b);
-    signed_vector_binary!(vandq_s32, int32x4_t, 4, a, b, a & b);
-    signed_vector_binary!(vandq_s64, int64x2_t, 2, a, b, a & b);
-    signed_vector_binary!(vorrq_s8, int8x16_t, 16, a, b, a | b);
-    signed_vector_binary!(vorrq_s16, int16x8_t, 8, a, b, a | b);
-    signed_vector_binary!(vorrq_s64, int64x2_t, 2, a, b, a | b);
-    signed_vector_binary!(veorq_s8, int8x16_t, 16, a, b, a ^ b);
-    signed_vector_binary!(veorq_s16, int16x8_t, 8, a, b, a ^ b);
-    signed_vector_binary!(veorq_s32, int32x4_t, 4, a, b, a ^ b);
-    signed_vector_binary!(veorq_s64, int64x2_t, 2, a, b, a ^ b);
 
-    macro_rules! signed_vector_select {
-        ($name:ident, $mask:ident, $vector:ident, $lane:ty, $count:expr) => {
-            /// Selects each bit from a when the mask bit is one, and from b otherwise.
-            #[target_feature(enable = "neon")]
-            pub fn $name(mask: $mask, a: $vector, b: $vector) -> $vector {
-                let mut lanes = a.0;
-                for i in 0..$count {
-                    let mask = mask.0[i] as $lane;
-                    lanes[i] = (mask & lanes[i]) | (!mask & b.0[i]);
-                }
-                $vector(lanes)
-            }
-        };
-    }
-    signed_vector_select!(vbslq_s8, uint8x16_t, int8x16_t, i8, 16);
-    signed_vector_select!(vbslq_s16, uint16x8_t, int16x8_t, i16, 8);
-    signed_vector_select!(vbslq_s32, uint32x4_t, int32x4_t, i32, 4);
-    signed_vector_select!(vbslq_s64, uint64x2_t, int64x2_t, i64, 2);
 
     /// Compares each lane for equality and returns the corresponding mask.
     #[target_feature(enable = "neon")]
     pub fn vceqq_s64(a: int64x2_t, b: int64x2_t) -> uint64x2_t {
         vceqq_u64(vreinterpretq_u64_s64(a), vreinterpretq_u64_s64(b))
-    }
-
-    /// Adds the halfword lanes with wrapping arithmetic.
-    #[target_feature(enable = "neon")]
-    pub fn vaddvq_s16(value: int16x8_t) -> i16 {
-        let mut total = 0i16;
-        for lane in value.0 {
-            total = total.wrapping_add(lane);
-        }
-        total
-    }
-
-    /// Interleaves the even and odd halfword lanes into separate vectors.
-    #[target_feature(enable = "neon")]
-    pub fn vtrnq_s16(a: int16x8_t, b: int16x8_t) -> int16x8x2_t {
-        let mut even = [0; 8];
-        let mut odd = [0; 8];
-        for i in 0..4 {
-            even[2 * i] = a.0[2 * i];
-            even[2 * i + 1] = b.0[2 * i];
-            odd[2 * i] = a.0[2 * i + 1];
-            odd[2 * i + 1] = b.0[2 * i + 1];
-        }
-        int16x8x2_t(int16x8_t(even), int16x8_t(odd))
     }
 
     /// Reads four halfwords without requiring pointer alignment.
@@ -1832,62 +1342,6 @@ pub mod aarch64 {
                 vld1q_u8(pointer.add(48)),
             )
         }
-    }
-
-    /// Reads 16 groups of four interleaved bytes and separates the channels.
-    ///
-    /// # Safety
-    /// The pointer must provide 64 readable initialized bytes.
-    #[target_feature(enable = "neon")]
-    pub unsafe fn vld4q_u8(pointer: *const u8) -> uint8x16x4_t {
-        // SAFETY: the caller provides all 64 bytes.
-        let bytes = unsafe { crate::ptr::read_unaligned(pointer.cast::<[[u8; 4]; 16]>()) };
-        let mut lanes = [[0; 16]; 4];
-        for i in 0..16 {
-            for channel in 0..4 {
-                lanes[channel][i] = bytes[i][channel];
-            }
-        }
-        uint8x16x4_t(
-            uint8x16_t(lanes[0]),
-            uint8x16_t(lanes[1]),
-            uint8x16_t(lanes[2]),
-            uint8x16_t(lanes[3]),
-        )
-    }
-
-    /// Reads four groups of three interleaved words and separates the channels.
-    ///
-    /// # Safety
-    /// The pointer must provide 48 readable initialized bytes.
-    #[target_feature(enable = "neon")]
-    pub unsafe fn vld3q_u32(pointer: *const u32) -> uint32x4x3_t {
-        // SAFETY: the caller provides all 48 bytes, with no alignment requirement.
-        let words = unsafe { crate::ptr::read_unaligned(pointer.cast::<[[u32; 3]; 4]>()) };
-        let mut lanes = [[0; 4]; 3];
-        for lane in 0..4 {
-            for channel in 0..3 {
-                lanes[channel][lane] = words[lane][channel];
-            }
-        }
-        uint32x4x3_t(
-            uint32x4_t(lanes[0]),
-            uint32x4_t(lanes[1]),
-            uint32x4_t(lanes[2]),
-        )
-    }
-
-    /// Reads eight halfwords without requiring pointer alignment.
-    ///
-    /// # Safety
-    /// `pointer` must address sixteen readable initialized bytes.
-    pub unsafe fn vld1q_u16(pointer: *const u16) -> uint16x8_t {
-        let mut lanes = [0u16; 8];
-        for i in 0..8 {
-            // SAFETY: each unaligned halfword lies within the caller's region.
-            lanes[i] = unsafe { crate::ptr::read_unaligned(pointer.add(i)) };
-        }
-        uint16x8_t(lanes)
     }
 
     // Keep the instruction and operand types visible at each definition. The
@@ -1946,6 +1400,489 @@ pub mod aarch64 {
                  "uzp1 {0:v}.4s, {1:v}.4s, {2:v}.4s");
     neon_binary!(vuzp2q_u32, uint32x4_t, uint32x4_t, uint32x4_t,
                  "uzp2 {0:v}.4s, {1:v}.4s, {2:v}.4s");
+
+    /// Adds halfword lanes modulo 2^16.
+    neon_binary!(vaddq_u16, uint16x8_t, uint16x8_t, uint16x8_t,
+                 "add {0:v}.8h, {1:v}.8h, {2:v}.8h");
+
+    /// Compares signed byte lanes with zero, returning all-bit masks.
+    neon_unary!(vcgtzq_s8, int8x16_t, uint8x16_t, "cmgt {0:v}.16b, {1:v}.16b, #0");
+
+    /// Reverses bytes independently inside each word.
+    neon_unary!(vrev32q_u8, uint8x16_t, uint8x16_t, "rev32 {0:v}.16b, {1:v}.16b");
+
+    /// Reverses bytes independently inside each doubleword.
+    neon_unary!(vrev64q_u8, uint8x16_t, uint8x16_t, "rev64 {0:v}.16b, {1:v}.16b");
+
+    /// Reverses halfword lanes within each word.
+    neon_unary!(vrev32q_u16, uint16x8_t, uint16x8_t, "rev32 {0:v}.8h, {1:v}.8h");
+
+    /// Takes the bitwise OR of corresponding words.
+    neon_binary!(vorrq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
+                 "orr {0:v}.16b, {1:v}.16b, {2:v}.16b");
+
+    /// Takes the bitwise XOR of corresponding words.
+    neon_binary!(veorq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
+                 "eor {0:v}.16b, {1:v}.16b, {2:v}.16b");
+
+    /// Takes the bitwise union of halfword lanes.
+    neon_binary!(vorrq_u16, uint16x8_t, uint16x8_t, uint16x8_t,
+                 "orr {0:v}.16b, {1:v}.16b, {2:v}.16b");
+
+    /// Sums all sixteen bytes after widening them to halfwords.
+    neon_unary!(vaddlvq_u8, uint8x16_t, u16, "uaddlv {0:h}, {1:v}.16b");
+
+    /// Compares signed bytes, producing an all-ones or all-zeroes mask.
+    neon_binary!(vcgtq_s8, int8x16_t, int8x16_t, uint8x16_t,
+                 "cmgt {0:v}.16b, {1:v}.16b, {2:v}.16b");
+
+    /// Complements every vector bit.
+    neon_unary!(vmvnq_u8, uint8x16_t, uint8x16_t, "mvn {0:v}.16b, {1:v}.16b");
+
+    /// Returns the largest unsigned byte lane.
+    neon_unary!(vmaxvq_u8, uint8x16_t, u8, "umaxv {0:b}, {1:v}.16b");
+
+    /// Adds the halfword lanes with wrapping arithmetic.
+    neon_unary!(vaddvq_s16, int16x8_t, i16, "addv {0:h}, {1:v}.8h");
+    neon_binary!(vaddq_u8, uint8x16_t, uint8x16_t, uint8x16_t,
+                 "add {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vsubq_u8, uint8x16_t, uint8x16_t, uint8x16_t,
+                 "sub {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vqsubq_u8, uint8x16_t, uint8x16_t, uint8x16_t,
+                 "uqsub {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vbicq_u8, uint8x16_t, uint8x16_t, uint8x16_t,
+                 "bic {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vcleq_u8, uint8x16_t, uint8x16_t, uint8x16_t,
+                 "cmhs {0:v}.16b, {2:v}.16b, {1:v}.16b");
+    neon_binary!(vaddq_s8, int8x16_t, int8x16_t, int8x16_t,
+                 "add {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vsubq_s8, int8x16_t, int8x16_t, int8x16_t,
+                 "sub {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vaddq_s64, int64x2_t, int64x2_t, int64x2_t,
+                 "add {0:v}.2d, {1:v}.2d, {2:v}.2d");
+    neon_binary!(vsubq_s64, int64x2_t, int64x2_t, int64x2_t,
+                 "sub {0:v}.2d, {1:v}.2d, {2:v}.2d");
+    neon_binary!(vandq_s8, int8x16_t, int8x16_t, int8x16_t,
+                 "and {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vandq_s16, int16x8_t, int16x8_t, int16x8_t,
+                 "and {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vandq_s32, int32x4_t, int32x4_t, int32x4_t,
+                 "and {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vandq_s64, int64x2_t, int64x2_t, int64x2_t,
+                 "and {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vorrq_s8, int8x16_t, int8x16_t, int8x16_t,
+                 "orr {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vorrq_s16, int16x8_t, int16x8_t, int16x8_t,
+                 "orr {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vorrq_s64, int64x2_t, int64x2_t, int64x2_t,
+                 "orr {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(veorq_s8, int8x16_t, int8x16_t, int8x16_t,
+                 "eor {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(veorq_s16, int16x8_t, int16x8_t, int16x8_t,
+                 "eor {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(veorq_s32, int32x4_t, int32x4_t, int32x4_t,
+                 "eor {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(veorq_s64, int64x2_t, int64x2_t, int64x2_t,
+                 "eor {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vcgtq_u16, uint16x8_t, uint16x8_t, uint16x8_t,
+                 "cmhi {0:v}.8h, {1:v}.8h, {2:v}.8h");
+    neon_binary!(vceqq_u16, uint16x8_t, uint16x8_t, uint16x8_t,
+                 "cmeq {0:v}.8h, {1:v}.8h, {2:v}.8h");
+    neon_binary!(vandq_u16, uint16x8_t, uint16x8_t, uint16x8_t,
+                 "and {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vsubq_u16, uint16x8_t, uint16x8_t, uint16x8_t,
+                 "sub {0:v}.8h, {1:v}.8h, {2:v}.8h");
+    neon_unary!(vaddvq_u16, uint16x8_t, u16, "addv {0:h}, {1:v}.8h");
+
+    /// Repeats a scalar in every lane.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vdupq_n_u16(value: u16) -> uint16x8_t {
+        uint16x8_t([value; 8])
+    }
+
+    neon_binary!(vcgtq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
+                 "cmhi {0:v}.4s, {1:v}.4s, {2:v}.4s");
+    neon_binary!(vceqq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
+                 "cmeq {0:v}.4s, {1:v}.4s, {2:v}.4s");
+    neon_binary!(vandq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
+                 "and {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vsubq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
+                 "sub {0:v}.4s, {1:v}.4s, {2:v}.4s");
+    neon_unary!(vaddvq_u32, uint32x4_t, u32, "addv {0:s}, {1:v}.4s");
+
+    /// Repeats a scalar in every lane.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vdupq_n_u32(value: u32) -> uint32x4_t {
+        uint32x4_t([value; 4])
+    }
+
+    neon_binary!(vcgtq_u64, uint64x2_t, uint64x2_t, uint64x2_t,
+                 "cmhi {0:v}.2d, {1:v}.2d, {2:v}.2d");
+    neon_binary!(vceqq_u64, uint64x2_t, uint64x2_t, uint64x2_t,
+                 "cmeq {0:v}.2d, {1:v}.2d, {2:v}.2d");
+    neon_binary!(vandq_u64, uint64x2_t, uint64x2_t, uint64x2_t,
+                 "and {0:v}.16b, {1:v}.16b, {2:v}.16b");
+    neon_binary!(vsubq_u64, uint64x2_t, uint64x2_t, uint64x2_t,
+                 "sub {0:v}.2d, {1:v}.2d, {2:v}.2d");
+    neon_unary!(vaddvq_u64, uint64x2_t, u64, "addp {0:d}, {1:v}.2d");
+
+    /// Repeats a scalar in every lane.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vdupq_n_u64(value: u64) -> uint64x2_t {
+        uint64x2_t([value; 2])
+    }
+
+    macro_rules! neon_select {
+        ($name:ident, $mask:ident, $vector:ident) => {
+            /// Selects each bit from a when the mask bit is one, and from b otherwise.
+            #[inline]
+            #[target_feature(enable = "neon")]
+            pub fn $name(mask: $mask, a: $vector, b: $vector) -> $vector {
+                let result;
+                // SAFETY: both vector types have the same size and no invalid
+                // bit patterns. The instruction updates only the mask.
+                unsafe {
+                    let mask = crate::mem::transmute::<$mask, $vector>(mask);
+                    crate::arch::asm!("bsl {0:v}.16b, {1:v}.16b, {2:v}.16b",
+                                     inout(vreg) mask => result, in(vreg) a, in(vreg) b,
+                                     options(nomem, nostack));
+                }
+                result
+            }
+        };
+    }
+    neon_select!(vbslq_u8, uint8x16_t, uint8x16_t);
+    neon_select!(vbslq_s8, uint8x16_t, int8x16_t);
+    neon_select!(vbslq_s16, uint16x8_t, int16x8_t);
+    neon_select!(vbslq_s32, uint32x4_t, int32x4_t);
+    neon_select!(vbslq_s64, uint64x2_t, int64x2_t);
+
+    /// Multiplies lanes by a scalar and adds modulo the lane width.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vmla_n_s32(mut a: int32x2_t, b: int32x2_t, value: i32) -> int32x2_t {
+        // SAFETY: the instruction updates only the accumulator register.
+        unsafe {
+            crate::arch::asm!("mla {0:v}.2s, {1:v}.2s, {2:v}.2s", inout(vreg) a,
+                             in(vreg) b, in(vreg) int32x2_t([value; 2]), options(nomem, nostack));
+        }
+        a
+    }
+
+    /// Multiplies lanes by a scalar and adds modulo the lane width.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vmlaq_n_s16(mut a: int16x8_t, b: int16x8_t, value: i16) -> int16x8_t {
+        // SAFETY: the instruction updates only the accumulator register.
+        unsafe {
+            crate::arch::asm!("mla {0:v}.8h, {1:v}.8h, {2:v}.8h", inout(vreg) a,
+                             in(vreg) b, in(vreg) int16x8_t([value; 8]), options(nomem, nostack));
+        }
+        a
+    }
+
+    /// Multiplies lanes by a scalar and adds modulo the lane width.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vmlaq_n_s32(mut a: int32x4_t, b: int32x4_t, value: i32) -> int32x4_t {
+        // SAFETY: the instruction updates only the accumulator register.
+        unsafe {
+            crate::arch::asm!("mla {0:v}.4s, {1:v}.4s, {2:v}.4s", inout(vreg) a,
+                             in(vreg) b, in(vreg) int32x4_t([value; 4]), options(nomem, nostack));
+        }
+        a
+    }
+
+    /// Returns the saturated high half of signed doubled products.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vqdmulh_n_s32(a: int32x2_t, value: i32) -> int32x2_t {
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("sqdmulh {0:v}.2s, {1:v}.2s, {2:v}.2s",
+                             lateout(vreg) result, in(vreg) a, in(vreg) int32x2_t([value; 2]),
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Returns the saturated high half of signed doubled products.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vqdmulhq_n_s16(a: int16x8_t, value: i16) -> int16x8_t {
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("sqdmulh {0:v}.8h, {1:v}.8h, {2:v}.8h",
+                             lateout(vreg) result, in(vreg) a, in(vreg) int16x8_t([value; 8]),
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Returns the saturated high half of signed doubled products.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vqdmulhq_n_s32(a: int32x4_t, value: i32) -> int32x4_t {
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("sqdmulh {0:v}.4s, {1:v}.4s, {2:v}.4s",
+                             lateout(vreg) result, in(vreg) a, in(vreg) int32x4_t([value; 4]),
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Stores sixteen bytes without an alignment requirement.
+    ///
+    /// # Safety
+    /// `ptr` must address sixteen writable bytes.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn vst1q_u8(ptr: *mut u8, a: uint8x16_t) {
+        // SAFETY: the caller provides sixteen writable bytes.
+        unsafe { crate::ptr::write_unaligned(ptr.cast::<uint8x16_t>(), a) }
+    }
+
+    /// Writes four words without requiring pointer alignment.
+    ///
+    /// # Safety
+    /// `ptr` must address sixteen writable bytes.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn vst1q_u32(ptr: *mut u32, a: uint32x4_t) {
+        // SAFETY: the caller provides sixteen writable bytes.
+        unsafe { crate::ptr::write_unaligned(ptr.cast::<uint32x4_t>(), a) }
+    }
+
+    /// Writes two doublewords without requiring pointer alignment.
+    ///
+    /// # Safety
+    /// `ptr` must address sixteen writable bytes.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn vst1q_u64(ptr: *mut u64, a: uint64x2_t) {
+        // SAFETY: the caller provides sixteen writable bytes.
+        unsafe { crate::ptr::write_unaligned(ptr.cast::<uint64x2_t>(), a) }
+    }
+
+    /// Reads eight halfwords without requiring pointer alignment.
+    ///
+    /// # Safety
+    /// `pointer` must address sixteen readable initialized bytes.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn vld1q_u16(pointer: *const u16) -> uint16x8_t {
+        // SAFETY: the caller provides sixteen readable initialized bytes.
+        unsafe { crate::ptr::read_unaligned(pointer.cast::<uint16x8_t>()) }
+    }
+
+    /// Accumulates one byte with the reflected IEEE CRC-32 polynomial.
+    /// The state is not complemented.
+    ///
+    /// # Safety
+    /// The caller must run on an AArch64 target with the CRC feature enabled.
+    #[inline]
+    #[target_feature(enable = "crc")]
+    pub fn __crc32b(crc: u32, value: u8) -> u32 {
+        let result;
+        // SAFETY: the instruction uses only the given general registers.
+        unsafe {
+            crate::arch::asm!("crc32b {0:w}, {1:w}, {2:w}", lateout(reg) result, in(reg) crc, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Accumulates a doubleword, starting with its least significant byte, with the reflected IEEE CRC-32 polynomial.
+    /// The state is not complemented.
+    ///
+    /// # Safety
+    /// The caller must run on an AArch64 target with the CRC feature enabled.
+    #[inline]
+    #[target_feature(enable = "crc")]
+    pub fn __crc32d(crc: u32, value: u64) -> u32 {
+        let result;
+        // SAFETY: the instruction uses only the given general registers.
+        unsafe {
+            crate::arch::asm!("crc32x {0:w}, {1:w}, {2:x}", lateout(reg) result, in(reg) crc, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Shifts word lanes left; N must be in 0..=31.
+    #[rustc_legacy_const_generics(1)]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vshlq_n_u32<const N: i32>(a: uint32x4_t) -> uint32x4_t {
+        let result;
+        // SAFETY: monomorphization checks the immediate for this operation.
+        unsafe {
+            crate::arch::asm!("shl {0:v}.4s, {1:v}.4s, #{2}", lateout(vreg) result, in(vreg) a, const N,
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Shifts word lanes right; N must be in 1..=32.
+    #[rustc_legacy_const_generics(1)]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vshrq_n_u32<const N: i32>(a: uint32x4_t) -> uint32x4_t {
+        let result;
+        // SAFETY: monomorphization checks the immediate for this operation.
+        unsafe {
+            crate::arch::asm!("ushr {0:v}.4s, {1:v}.4s, #{2}", lateout(vreg) result, in(vreg) a, const N,
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Shifts byte lanes right; N must be in 1..=8.
+    #[rustc_legacy_const_generics(1)]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vshrq_n_u8<const N: i32>(a: uint8x16_t) -> uint8x16_t {
+        let result;
+        // SAFETY: monomorphization checks the immediate for this operation.
+        unsafe {
+            crate::arch::asm!("ushr {0:v}.16b, {1:v}.16b, #{2}", lateout(vreg) result, in(vreg) a, const N,
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Shifts halfword lanes left; N must be in 0..=15.
+    #[rustc_legacy_const_generics(1)]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vshlq_n_u16<const N: i32>(a: uint16x8_t) -> uint16x8_t {
+        let result;
+        // SAFETY: monomorphization checks the immediate for this operation.
+        unsafe {
+            crate::arch::asm!("shl {0:v}.8h, {1:v}.8h, #{2}", lateout(vreg) result, in(vreg) a, const N,
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Shifts halfword lanes right; N must be in 1..=16.
+    #[rustc_legacy_const_generics(1)]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vshrq_n_u16<const N: i32>(a: uint16x8_t) -> uint16x8_t {
+        let result;
+        // SAFETY: monomorphization checks the immediate for this operation.
+        unsafe {
+            crate::arch::asm!("ushr {0:v}.8h, {1:v}.8h, #{2}", lateout(vreg) result, in(vreg) a, const N,
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Extracts sixteen bytes starting at N in the concatenated vectors.
+    #[rustc_legacy_const_generics(2)]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vextq_u8<const N: i32>(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+        const { assert!(N >= 0 && N < 16); }
+        let result;
+        // SAFETY: the byte offset lies within the first vector.
+        unsafe {
+            crate::arch::asm!("ext {0:v}.16b, {1:v}.16b, {2:v}.16b, #{3}",
+                             lateout(vreg) result, in(vreg) a, in(vreg) b, const N,
+                             options(nomem, nostack));
+        }
+        result
+    }
+
+    /// Extracts four words starting at N in the concatenated vectors.
+    #[rustc_legacy_const_generics(2)]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vextq_u32<const N: i32>(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        const { assert!(N >= 0 && N < 4); }
+        macro_rules! extract {
+            ($bytes:literal) => {{
+                let result;
+                // SAFETY: the byte offset lies within the first vector.
+                unsafe {
+                    crate::arch::asm!(concat!("ext {0:v}.16b, {1:v}.16b, {2:v}.16b, #", $bytes),
+                                     lateout(vreg) result, in(vreg) a, in(vreg) b,
+                                     options(nomem, nostack));
+                }
+                result
+            }};
+        }
+        match N {
+            0 => a,
+            1 => extract!("4"),
+            2 => extract!("8"),
+            _ => extract!("12"),
+        }
+    }
+
+    /// Interleaves the even and odd halfword lanes into separate vectors.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn vtrnq_s16(a: int16x8_t, b: int16x8_t) -> int16x8x2_t {
+        let even;
+        let odd;
+        // SAFETY: the distinct outputs cannot overlap the two inputs,
+        // which both instructions read.
+        unsafe {
+            crate::arch::asm!("trn1 {0:v}.8h, {2:v}.8h, {3:v}.8h",
+                             "trn2 {1:v}.8h, {2:v}.8h, {3:v}.8h",
+                             out(vreg) even, out(vreg) odd, in(vreg) a, in(vreg) b,
+                             options(nomem, nostack));
+        }
+        int16x8x2_t(even, odd)
+    }
+
+    /// Reads 16 groups of four interleaved bytes and separates the channels.
+    ///
+    /// # Safety
+    /// The pointer must provide 64 readable initialized bytes.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn vld4q_u8(pointer: *const u8) -> uint8x16x4_t {
+        let a;
+        let b;
+        let c;
+        let d;
+        // SAFETY: the caller provides every byte that the instruction reads.
+        unsafe {
+            crate::arch::asm!("ld4 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{0}]", in(reg) pointer,
+                             lateout("v0") a, lateout("v1") b, lateout("v2") c, lateout("v3") d,
+                             options(nostack, readonly));
+        }
+        uint8x16x4_t(a, b, c, d)
+    }
+
+    /// Reads four groups of three interleaved words and separates the channels.
+    ///
+    /// # Safety
+    /// The pointer must provide 48 readable initialized bytes.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub unsafe fn vld3q_u32(pointer: *const u32) -> uint32x4x3_t {
+        let a;
+        let b;
+        let c;
+        // SAFETY: the caller provides every byte that the instruction reads.
+        unsafe {
+            crate::arch::asm!("ld3 {{v0.4s, v1.4s, v2.4s}}, [{0}]", in(reg) pointer,
+                             lateout("v0") a, lateout("v1") b, lateout("v2") c,
+                             options(nostack, readonly));
+        }
+        uint32x4x3_t(a, b, c)
+    }
 
     neon_tuple!(int16x8x2_t, int16x8_t, int16x8_t);
     neon_tuple!(int32x4x2_t, int32x4_t, int32x4_t);
