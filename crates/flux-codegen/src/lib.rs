@@ -30,7 +30,7 @@ mod slice_last;
 mod summary;
 mod units;
 mod wide_dispatch;
-pub mod workers;
+pub use flux_hir::workers;
 
 use std::path::{Path, PathBuf};
 

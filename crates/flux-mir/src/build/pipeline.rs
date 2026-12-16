@@ -322,7 +322,7 @@ fn build_and_check_file(
     // workers build ahead the bodies it would build itself, after the driver
     // has answered for those it supplies.
     let mut supplied = rustc_hash::FxHashMap::default();
-    let mut ahead = if workers > 1 {
+    let mut ahead = if flux_hir::workers::can_share(workers) {
         let source: Vec<FunctionId> = hir
             .bodies
             .iter()
@@ -422,11 +422,7 @@ fn build_and_check_file(
     diagnostics.extend(bugs.iter().cloned());
     // Patterns that name constants are checked with their values; rustc
     // does not borrow-check the bodies whose patterns have errors.
-    diagnostics.extend(crate::borrowck::check_impl_methods_from(
-        &hir.items,
-        &typed.sigs,
-        source.impls,
-    ));
+    diagnostics.extend(check_impl_methods(hir, typed, source.impls, workers));
     diagnostics.extend(crate::borrowck::check_signature_projection_requirements(
         &hir.items,
         &typed.sigs,
@@ -501,7 +497,9 @@ fn build_and_check_file(
     };
     let parallel_threshold = 2 * MIN_BODY_CHECKS_PER_WORKER;
     let pending = || bodies.iter().filter(|(id, _)| !reused.contains(id));
-    if workers > 1 && pending().take(parallel_threshold).count() == parallel_threshold {
+    if flux_hir::workers::can_share(workers)
+        && pending().take(parallel_threshold).count() == parallel_threshold
+    {
         diagnostics.extend(check_functions_in_parallel(
             hir,
             typed,
@@ -629,8 +627,8 @@ fn build_and_check_file(
     mir
 }
 
-/// Builds the MIR of `functions` and their closures on up to `workers`
-/// threads, this one included. Each result is what [`Built::function`]
+/// Builds the MIR of `functions` and their closures on `workers` threads, this
+/// one included, and on idle slots. Each result is what [`Built::function`]
 /// returns for the function, whichever thread builds it.
 fn build_functions_ahead(
     hir: &Hir,
@@ -640,10 +638,7 @@ fn build_functions_ahead(
     functions: &[FunctionId],
     workers: usize,
 ) -> rustc_hash::FxHashMap<FunctionId, Built> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let workers = workers.min(functions.len() / MIN_BODY_CHECKS_PER_WORKER);
-    if workers < 2 {
+    if functions.len() < 2 * MIN_BODY_CHECKS_PER_WORKER {
         return Default::default();
     }
     // Start large bodies first, so that no worker ends with one alone.
@@ -651,42 +646,67 @@ fn build_functions_ahead(
     queue.sort_by_cached_key(|&id| {
         std::cmp::Reverse(hir.body(id).map_or(0, |(body, _)| body.exprs.len()))
     });
-    let next = AtomicUsize::new(0);
-    let drain = || {
+    let (own, helpers) = share_checks(hir, typed, queue.len(), workers, |next| {
         let mut built = Vec::new();
-        while let Some(&id) = queue.get(next.fetch_add(1, Ordering::Relaxed)) {
+        while let Some(job) = next() {
+            let id = queue[job];
             built.push((id, Built::function(hir, typed, id, strategy, imported)));
         }
         built
-    };
-    std::thread::scope(|scope| {
-        let helpers: Vec<_> = (1..workers)
-            .filter_map(|_| {
-                std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(scope, || {
-                        let _queries = flux_solve::remember_solver_queries(&hir.items, &typed.sigs);
-                        let _fields = flux_solve::remember_field_types(&typed.sigs);
-                        let _headers = flux_solve::remember_impl_headers(&hir.items, &typed.sigs);
-                        flux_ty::regions::with_projection_outlives_cache(
-                            &hir.items,
-                            &typed.sigs,
-                            drain,
-                        )
-                    })
-                    .ok()
-            })
-            .collect();
-        let mut built: rustc_hash::FxHashMap<_, _> = drain().into_iter().collect();
-        for helper in helpers {
-            // A body whose building panicked is built again in its turn,
-            // where the panic reaches the caller as it always did.
-            if let Ok(more) = helper.join() {
-                built.extend(more);
+    });
+    let mut built: rustc_hash::FxHashMap<_, _> = own.into_iter().collect();
+    // A body whose building panicked is built again in its turn, where the
+    // panic reaches the caller as it always did.
+    built.extend(helpers.into_iter().flatten().flatten());
+    built
+}
+
+/// Shares jobs that query the types of one crate. This thread has the caches
+/// for that already, and each helper makes its own.
+fn share_checks<T: Send>(
+    hir: &Hir,
+    typed: &TypedFile,
+    jobs: usize,
+    workers: usize,
+    work: impl Fn(&mut dyn FnMut() -> Option<usize>) -> T + Sync,
+) -> (T, Vec<std::thread::Result<T>>) {
+    let per_thread = MIN_BODY_CHECKS_PER_WORKER;
+    flux_hir::workers::share(jobs, workers, per_thread, |next, helps| {
+        if !helps {
+            return work(next);
+        }
+        let _queries = flux_solve::remember_solver_queries(&hir.items, &typed.sigs);
+        let _fields = flux_solve::remember_field_types(&typed.sigs);
+        let _headers = flux_solve::remember_impl_headers(&hir.items, &typed.sigs);
+        flux_ty::regions::with_projection_outlives_cache(&hir.items, &typed.sigs, || work(next))
+    })
+}
+
+/// Checks the methods of trait `impl` blocks against their traits' methods.
+fn check_impl_methods(
+    hir: &Hir,
+    typed: &TypedFile,
+    first: u32,
+    workers: usize,
+) -> Vec<flux_hir::Diagnostic> {
+    let methods = crate::borrowck::impl_methods(&hir.items, first);
+    let (mut failed, helpers) = share_checks(hir, typed, methods.len(), workers, |next| {
+        let mut failed = Vec::new();
+        while let Some(job) = next() {
+            if let Some(diagnostic) = methods[job].check(&hir.items, &typed.sigs) {
+                failed.push((job, diagnostic));
             }
         }
-        built
-    })
+        failed
+    });
+    for helper in helpers {
+        failed.extend(helper.expect("impl method checker panicked"));
+    }
+    failed.sort_unstable_by_key(|&(job, _)| job);
+    failed
+        .into_iter()
+        .map(|(_, diagnostic)| diagnostic)
+        .collect()
 }
 
 /// Checks functions in parallel and returns their diagnostics in arena order.
@@ -697,48 +717,24 @@ fn check_functions_in_parallel<'a>(
     workers: usize,
     check: impl Fn(FunctionId, &Body) -> Vec<flux_hir::Diagnostic> + Sync,
 ) -> Vec<flux_hir::Diagnostic> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let mut queue: Vec<_> = bodies.collect();
-    let workers = workers.min(queue.len() / MIN_BODY_CHECKS_PER_WORKER);
     // Start large bodies early so one worker does not inherit them all near
     // the end. Merge diagnostics independently of the work queue order.
     queue.sort_unstable_by_key(|(_, body)| std::cmp::Reverse(body.locals.len()));
-    let next = AtomicUsize::new(0);
-    let drain = || {
+    let (mut failed, helpers) = share_checks(hir, typed, queue.len(), workers, |next| {
         let mut failed = Vec::new();
-        while let Some(&(id, body)) = queue.get(next.fetch_add(1, Ordering::Relaxed)) {
+        while let Some(job) = next() {
+            let (id, body) = queue[job];
             let diagnostics = check(id, body);
             if !diagnostics.is_empty() {
                 failed.push((id, diagnostics));
             }
         }
         failed
-    };
-    let mut failed = std::thread::scope(|scope| {
-        let mut helpers = Vec::new();
-        for _ in 1..workers {
-            let helper = std::thread::Builder::new()
-                .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, || {
-                    let _queries = flux_solve::remember_solver_queries(&hir.items, &typed.sigs);
-                    let _fields = flux_solve::remember_field_types(&typed.sigs);
-                    let _headers = flux_solve::remember_impl_headers(&hir.items, &typed.sigs);
-                    flux_ty::regions::with_projection_outlives_cache(&hir.items, &typed.sigs, drain)
-                });
-            if let Ok(helper) = helper {
-                helpers.push(helper);
-            } else {
-                // The calling worker can finish all remaining jobs.
-                break;
-            }
-        }
-        let mut failed = drain();
-        for helper in helpers {
-            failed.extend(helper.join().expect("MIR body checker panicked"));
-        }
-        failed
     });
+    for helper in helpers {
+        failed.extend(helper.expect("MIR body checker panicked"));
+    }
     failed.sort_unstable_by_key(|(id, _)| id.into_raw());
     failed
         .into_iter()

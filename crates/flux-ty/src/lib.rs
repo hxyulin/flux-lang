@@ -1156,7 +1156,7 @@ fn check(
     let mut pending_opaque_dependencies = rustc_hash::FxHashSet::default();
     // The queue below decides the order of the results and of what each
     // body reaches. The workers only supply results early.
-    let ahead = if workers > 1 {
+    let ahead = if flux_hir::workers::can_share(workers) {
         let source = hir
             .bodies
             .iter()

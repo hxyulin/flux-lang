@@ -46,6 +46,7 @@ pub use proc_macro::{
     ProcMacroResolver, ProcMacroToken, expanded_proc_macro_declarations, proc_macro_declarations,
 };
 mod source;
+pub mod workers;
 
 pub use body::{
     AsmOptions, AsmRegister, AsmTemplatePiece, Binding, BindingId, Body, BodyLists, BodySourceMap,

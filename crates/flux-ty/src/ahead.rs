@@ -8,9 +8,8 @@
 //! each of those lookups still finds the same type.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use flux_hir::{FunctionId, Hir};
+use flux_hir::{FunctionId, Hir, workers};
 use flux_ty_ir::{HiddenRead, record_hidden_reads};
 use rustc_hash::FxHashMap;
 
@@ -25,54 +24,44 @@ pub(crate) struct Ahead {
 }
 
 impl Ahead {
-    /// Infers `functions` with up to `workers` threads, this one included.
+    /// Infers `functions` with `reserved` threads, this one included, and
+    /// with idle slots of the crate graph.
     pub(crate) fn infer(
         hir: &Hir,
         sigs: &Signatures,
         mut functions: Vec<FunctionId>,
-        workers: usize,
+        reserved: usize,
     ) -> Self {
-        let workers = workers.min(functions.len() / MIN_BODIES_PER_WORKER);
-        if workers < 2 {
+        if functions.len() < 2 * MIN_BODIES_PER_WORKER {
             return Self::default();
         }
         // Start large bodies first, so that no worker ends with one alone.
         functions.sort_by_cached_key(|&id| {
             std::cmp::Reverse(hir.body(id).map_or(0, |(body, _)| body.exprs.len()))
         });
-        let next = AtomicUsize::new(0);
-        let drain = || {
-            let _aliases = alias_cache::reuse_aliases(&hir.items, &sigs.trait_defaults);
-            let mut inferred = Vec::new();
-            while let Some(&id) = functions.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let Some((body, source_map)) = hir.body(id) else {
-                    continue;
-                };
-                let (result, reads) =
-                    record_hidden_reads(|| infer_body(&hir.items, sigs, id, body, source_map));
-                inferred.push((id, (result, reads)));
-            }
-            inferred
-        };
-        let results = std::thread::scope(|scope| {
-            let helpers: Vec<_> = (1..workers)
-                .filter_map(|_| {
-                    std::thread::Builder::new()
-                        .stack_size(8 * 1024 * 1024)
-                        .spawn_scoped(scope, drain)
-                        .ok()
-                })
-                .collect();
-            let mut results: FxHashMap<_, _> = drain().into_iter().collect();
-            for helper in helpers {
-                // A body whose inference panicked is inferred again in its
-                // turn, where the panic reaches the caller as it always did.
-                if let Ok(inferred) = helper.join() {
-                    results.extend(inferred);
+        let (own, helpers) = workers::share(
+            functions.len(),
+            reserved,
+            MIN_BODIES_PER_WORKER,
+            |next, _| {
+                let _aliases = alias_cache::reuse_aliases(&hir.items, &sigs.trait_defaults);
+                let mut inferred = Vec::new();
+                while let Some(job) = next() {
+                    let id = functions[job];
+                    let Some((body, source_map)) = hir.body(id) else {
+                        continue;
+                    };
+                    let (result, reads) =
+                        record_hidden_reads(|| infer_body(&hir.items, sigs, id, body, source_map));
+                    inferred.push((id, (result, reads)));
                 }
-            }
-            results
-        });
+                inferred
+            },
+        );
+        let mut results: FxHashMap<_, _> = own.into_iter().collect();
+        // A body whose inference panicked is inferred again in its turn, where
+        // the panic reaches the caller as it always did.
+        results.extend(helpers.into_iter().flatten().flatten());
         Self {
             results: RefCell::new(results),
         }

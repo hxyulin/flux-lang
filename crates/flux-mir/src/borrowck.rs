@@ -27,7 +27,7 @@
 
 mod regions;
 
-use flux_hir::{Diagnostic, ItemTree};
+use flux_hir::{Diagnostic, FunctionId, ImplId, ItemTree};
 use flux_syntax::TextRange;
 use flux_ty::{Mutability, Signatures, Ty, TyKind};
 
@@ -141,36 +141,53 @@ pub(crate) fn check_with_enclosing(
 /// could not know: rustc's "`impl` item signature doesn't match `trait`
 /// item signature".
 pub fn check_impl_methods(items: &ItemTree, sigs: &Signatures) -> Vec<Diagnostic> {
-    check_impl_methods_from(items, sigs, items.core.impls)
+    impl_methods(items, items.core.impls)
+        .iter()
+        .filter_map(|method| method.check(items, sigs))
+        .collect()
 }
 
-pub(crate) fn check_impl_methods_from(
-    items: &ItemTree,
-    sigs: &Signatures,
-    first: u32,
-) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
+/// A method of a trait `impl` with the trait's method.
+pub(crate) struct ImplMethod {
+    imp: ImplId,
+    method: FunctionId,
+    trait_fn: FunctionId,
+}
+
+impl ImplMethod {
+    pub(crate) fn check(&self, items: &ItemTree, sigs: &Signatures) -> Option<Diagnostic> {
+        if regions::impl_method_matches(items, sigs, self.imp, self.method, self.trait_fn) {
+            return None;
+        }
+        let function = &items.functions[self.method];
+        let mut d = Diagnostic::new(
+            function.def_range,
+            "`impl` item signature doesn't match `trait` item signature",
+        );
+        d.file = function.loc.file;
+        Some(d)
+    }
+}
+
+/// The methods that [`check_impl_methods`] checks, from the `first` `impl` on.
+pub(crate) fn impl_methods(items: &ItemTree, first: u32) -> Vec<ImplMethod> {
+    let mut methods = Vec::new();
     for (imp, data) in items.impls.iter().skip(first as usize) {
         let Some(t) = data.trait_ else { continue };
         for &method in &data.functions {
             let function = &items.functions[method];
-            if function.derived.is_some() {
-                continue;
-            }
-            let Some(trait_fn) = items.traits[t].function(items, function.name) else {
-                continue;
-            };
-            if !regions::impl_method_matches(items, sigs, imp, method, trait_fn) {
-                let mut d = Diagnostic::new(
-                    function.def_range,
-                    "`impl` item signature doesn't match `trait` item signature",
-                );
-                d.file = function.loc.file;
-                diagnostics.push(d);
+            if function.derived.is_none()
+                && let Some(trait_fn) = items.traits[t].function(items, function.name)
+            {
+                methods.push(ImplMethod {
+                    imp,
+                    method,
+                    trait_fn,
+                });
             }
         }
     }
-    diagnostics
+    methods
 }
 
 /// Supertraits must hold for every lifetime allowed by the impl header,
