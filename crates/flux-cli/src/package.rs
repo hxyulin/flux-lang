@@ -46,7 +46,7 @@ pub(crate) struct Options {
     macro_host_compiler: MacroHostCompiler,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum MacroHostCompiler {
     Rustc,
     Flux,

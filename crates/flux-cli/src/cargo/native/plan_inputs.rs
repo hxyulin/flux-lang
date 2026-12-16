@@ -1,10 +1,12 @@
-//! Filesystem reads made by the experimental daemon plan cache.
+//! The filesystem reads of the package planner.
 
 use crate::flib::executable::Stamp;
 use crate::flib::freshness::regular_parents;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 thread_local! {
     static READS: RefCell<Option<Trace>> = const { RefCell::new(None) };
@@ -20,6 +22,50 @@ pub(super) struct Inputs {
     files: Vec<(PathBuf, Observation)>,
     canonical_parents: Vec<CanonicalParent>,
     incomplete: bool,
+    /// Files that changed later may have changed while they were read.
+    settled_before: Option<std::time::SystemTime>,
+}
+
+/// A read that a later process can repeat and compare.
+#[derive(Deserialize, Serialize)]
+pub(super) struct StoredInput {
+    /// The contents, or `None` for a path that could not be read.
+    contents: Option<Option<[u8; 32]>>,
+    kind: Option<(bool, bool, bool)>,
+    canonical: Option<Option<PathBuf>>,
+}
+
+impl StoredInput {
+    pub(super) fn matches(&self, path: &Path) -> bool {
+        self.contents.is_none_or(|old| contents(path) == old)
+            && (self.kind).is_none_or(|old| old == kind(std::fs::metadata(path).ok().as_ref()))
+            && (self.canonical.as_ref()).is_none_or(|old| path.canonicalize().ok() == *old)
+    }
+}
+
+/// Hashes a file, or the names and kinds of a directory's entries.
+fn contents(path: &Path) -> Option<[u8; 32]> {
+    if !std::fs::metadata(path).ok()?.is_dir() {
+        return Some(blake3::hash(&std::fs::read(path).ok()?).into());
+    }
+    let mut entries = std::fs::read_dir(path)
+        .ok()?
+        .map(|entry| {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            Ok((entry.file_name(), kind.is_dir(), kind.is_symlink()))
+        })
+        .collect::<std::io::Result<Vec<_>>>()
+        .ok()?;
+    entries.sort_unstable();
+    let mut hash = blake3::Hasher::new_derive_key("flux package plan directory");
+    for (name, directory, symlink) in entries {
+        let name = name.as_encoded_bytes();
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name);
+        hash.update(&[u8::from(directory), u8::from(symlink)]);
+    }
+    Some(hash.finalize().into())
 }
 
 struct CanonicalParent {
@@ -44,6 +90,44 @@ struct Observation {
 }
 
 impl Inputs {
+    /// The reads with hashes of what they returned. `None` if a read cannot
+    /// be repeated, or if a file may have changed since the planner read it.
+    pub(super) fn store(&self) -> Option<Vec<(PathBuf, StoredInput)>> {
+        let settled_before = self.settled_before.filter(|_| cfg!(unix))?;
+        if self.incomplete {
+            return None;
+        }
+        self.files
+            .iter()
+            .map(|(path, input)| {
+                let contents = match input.stamp {
+                    None => None,
+                    Some(before) => {
+                        let contents = contents(path);
+                        if before.is_some() != contents.is_some()
+                            || before.is_some_and(|stamp| !stamp.changed_before(settled_before))
+                            || stamp(path) != before
+                        {
+                            return None;
+                        }
+                        Some(contents)
+                    }
+                };
+                let canonical = if input.direct {
+                    Some(Some(path.clone()))
+                } else {
+                    input.canonical.clone()
+                };
+                let stored = StoredInput {
+                    contents,
+                    kind: input.kind,
+                    canonical,
+                };
+                Some((path.clone(), stored))
+            })
+            .collect()
+    }
+
     pub(super) fn current(&mut self, jobs: Option<usize>) -> bool {
         if !cfg!(unix) || self.incomplete {
             return false;
@@ -51,9 +135,7 @@ impl Inputs {
         let check =
             |files: &[(PathBuf, Observation)]| files.iter().all(|(path, old)| old.is_current(path));
         const MIN_FILES_PER_WORKER: usize = 64;
-        if self.files.len() < 2 * MIN_FILES_PER_WORKER
-            || std::env::var_os("FLUX_EXPERIMENT_PARALLEL_CHECK_INPUTS").is_none()
-        {
+        if self.files.len() < 2 * MIN_FILES_PER_WORKER {
             return check(&self.files) && self.canonical_is_current();
         }
         let jobs =
@@ -225,6 +307,7 @@ pub(super) fn trace<T>(f: impl FnOnce() -> T) -> (T, Inputs) {
                 })
                 .collect(),
             incomplete: trace.incomplete,
+            settled_before,
         },
     )
 }

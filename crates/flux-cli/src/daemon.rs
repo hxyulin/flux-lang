@@ -67,6 +67,11 @@ const IGNORED_VARIABLES: [&str; 13] = [
     "STY",
 ];
 
+/// The variables that reach a build.
+pub(crate) fn build_environment() -> impl Iterator<Item = (OsString, OsString)> {
+    std::env::vars_os().filter(|(name, _)| !IGNORED_VARIABLES.iter().any(|ignored| name == ignored))
+}
+
 /// How often an idle watching daemon looks at its sources.
 const WATCH_INTERVAL: Timespec = Timespec {
     tv_sec: 0,

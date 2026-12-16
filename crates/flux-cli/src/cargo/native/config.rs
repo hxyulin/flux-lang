@@ -1,9 +1,10 @@
 //! Cargo configuration and environment settings that change the compiled program.
 use super::{Result, boolean, condition_matches, configuration_paths, read_table};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Configuration {
     /// The `[env]` variables, for compilation, build scripts and tests.
     pub(super) environment: BTreeMap<String, String>,

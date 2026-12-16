@@ -13,6 +13,7 @@ mod config;
 mod execute;
 mod fetch;
 pub(crate) mod plan_inputs;
+mod plan_record;
 mod resolve;
 mod targets;
 pub(crate) use fetch::FetchOptions;
@@ -73,7 +74,7 @@ impl Package {
     }
 }
 // Resolver 2/3 unify normal library and binary features, but not host/target features.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Domain {
     Host,
@@ -87,6 +88,8 @@ struct Features {
     optional: BTreeSet<String>,
     forwarded: BTreeMap<String, BTreeSet<String>>,
 }
+const PLAN_KIND: &str = "flux-native-offline";
+
 #[derive(Clone, Serialize)]
 struct Plan {
     version: u32,
@@ -391,7 +394,7 @@ fn make_plan(options: &Options) -> Result<Plan> {
     }
     let plan = Plan {
         version: 1,
-        kind: "flux-native-offline",
+        kind: PLAN_KIND,
         host: host.clone(),
         target: host,
         workspace_root: workspace.clone(),
@@ -1491,9 +1494,7 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
     std::thread::scope(|scope| {
         let mut sdk = None;
         let mut hosts = None;
-        let plan = if crate::daemon::serving()
-            && std::env::var_os("FLUX_EXPERIMENT_WARM_PLAN").is_some()
-        {
+        let plan = if crate::daemon::serving() {
             warm_plan(options, start.is_some(), |previous| {
                 hosts = execute::prefetch_hosts(scope, previous, options, build);
                 if hosts.is_none() {
@@ -1502,7 +1503,7 @@ pub(super) fn prepare(options: &Options, build: Option<crate::BuildOptions>) -> 
                 hosts.is_some()
             })?
         } else {
-            Arc::new(make_plan(options)?)
+            Arc::new(plan_record::plan(options, start.is_some())?)
         };
         if let Some(start) = start {
             eprintln!("{:<38}  {:>10.2?}", "planning", start.elapsed());

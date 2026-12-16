@@ -103,7 +103,7 @@ pub(crate) enum Command {
     },
 }
 
-#[derive(clap::Args, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Options {
     #[arg(skip)]
     pub(crate) test_mode: bool,

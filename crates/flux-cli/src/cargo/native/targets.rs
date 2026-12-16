@@ -22,7 +22,48 @@ pub(super) struct Target {
     pub(super) proc_macro: bool,
 }
 
+/// The fields of a [`Target`] in a plan record. The audit plan leaves the
+/// flags out.
+pub(super) type Stored = (
+    (String, PathBuf, String, String, Vec<String>),
+    (bool, bool, bool, bool),
+);
+
 impl Target {
+    pub(super) fn store(&self) -> Stored {
+        let Self {
+            name,
+            root,
+            edition,
+            kind,
+            required_features,
+            test,
+            doctest,
+            harness,
+            proc_macro,
+        } = self.clone();
+        (
+            (name, root, edition, kind, required_features),
+            (test, doctest, harness, proc_macro),
+        )
+    }
+
+    pub(super) fn load(stored: Stored) -> Self {
+        let ((name, root, edition, kind, required_features), (test, doctest, harness, proc_macro)) =
+            stored;
+        Self {
+            name,
+            root,
+            edition,
+            kind,
+            required_features,
+            test,
+            doctest,
+            harness,
+            proc_macro,
+        }
+    }
+
     pub(super) fn build_script(root: PathBuf, edition: &str) -> Self {
         Self {
             name: "build_script_build".into(),

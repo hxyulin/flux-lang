@@ -149,6 +149,78 @@ fn compact_debug_rebuilds_native_artifacts_when_the_policy_changes() {
     }
 }
 
+#[test]
+fn a_recorded_plan_follows_manifests_targets_configuration_and_environment() {
+    let f = Fixture::new();
+    let manifest = |features: &str| {
+        format!(
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+             [features]\ndefault=[{features}]\nloud=[]\n"
+        )
+    };
+    f.write("Cargo.toml", &manifest(""));
+    f.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+    );
+    let main = |text: &str| {
+        format!(
+            "fn main() {{ println!(\"{text} {{}} {{:?}}\", cfg!(feature = \"loud\"), \
+             option_env!(\"SETTING\")); }}\n"
+        )
+    };
+    f.write("src/main.rs", &main("first"));
+    let build = |value: &str, output: &str| {
+        let mut command = f.command(&["--timings"], value);
+        let result = support::process::run(
+            command.env("FLUX_DAEMON", "0"),
+            f.path(),
+            "build",
+            Duration::from_secs(120),
+        )
+        .completed();
+        support::oracle::success(&result, "recorded plan build");
+        f.run(format!("{output}\n").as_bytes());
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("reused recorded package plan")
+    };
+    // A plan is recorded only if its inputs had settled when planning began.
+    let settle = || std::thread::sleep(Duration::from_millis(2100));
+
+    settle();
+    assert!(!build("a", "first false None"));
+    assert!(build("a", "first false None"));
+    f.write("src/main.rs", &main("second"));
+    assert!(build("a", "second false None"));
+    assert!(!build("b", "second false None"), "the environment changed");
+
+    f.write("Cargo.toml", &manifest("'loud'"));
+    assert!(!build("a", "second true None"), "the manifest changed");
+    f.write("Cargo.toml", &manifest(""));
+    assert!(build("a", "second false None"), "the contents match again");
+
+    f.write(".cargo/config.toml", "[env]\nSETTING='set'\n");
+    assert!(!build("a", "second false Some(\"set\")"));
+    f.write("src/bin/tool.rs", "fn main() {}\n");
+    assert!(!build("a", "second false Some(\"set\")"));
+    assert!(f.path().join("target/flux/debug/tool").is_file());
+    settle();
+    assert!(!build("a", "second false Some(\"set\")"));
+    assert!(build("a", "second false Some(\"set\")"));
+
+    for record in std::fs::read_dir(f.path().join("target/flux/plans")).unwrap() {
+        let path = record.unwrap().path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(path, bytes).unwrap();
+    }
+    assert!(
+        !build("a", "second false Some(\"set\")"),
+        "a damaged record"
+    );
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn streamed_native_link_matches_buffered_output_and_preserves_failed_links() {
