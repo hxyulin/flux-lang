@@ -190,7 +190,7 @@ fn target(kind: &TerminatorKind, value: u128) -> BasicBlock {
 }
 
 /// Counts reads of each local across all statements and terminators.
-fn local_reads(body: &Body) -> Vec<u32> {
+pub(crate) fn local_reads(body: &Body) -> Vec<u32> {
     fn record_place(reads: &mut [u32], place: &Place) {
         reads[place.local.index()] += 1;
         for index in place.index_locals() {

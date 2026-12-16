@@ -266,6 +266,6 @@ pub fn is_lang_struct(items: &ItemTree, strukt: StructId, lang: &str) -> bool {
     is_lang(items, strukt, Symbol::intern(lang))
 }
 
-pub(crate) fn is_lang(items: &ItemTree, strukt: StructId, lang: Symbol) -> bool {
+pub fn is_lang(items: &ItemTree, strukt: StructId, lang: Symbol) -> bool {
     items.lang_enums.get(&lang) == Some(&strukt)
 }

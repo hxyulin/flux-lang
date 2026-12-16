@@ -62,6 +62,7 @@ mod switches;
 mod transmute;
 pub use projection::Projection;
 pub mod validate;
+mod variants;
 pub mod vtable;
 
 use std::sync::Arc;
