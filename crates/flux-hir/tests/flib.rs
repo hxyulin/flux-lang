@@ -1367,3 +1367,72 @@ fn contextual_safe_token_round_trips_with_existing_kinds() {
     }
     decoder.finish().unwrap();
 }
+
+/// One pass over the tables must give every row to the crate that owns it.
+#[test]
+fn one_pass_gives_each_crate_the_rows_it_owns() {
+    let mut source = SourceDb::new();
+    let a = source.add(
+        "a.rs",
+        "pub struct Record(pub u32);
+         pub trait Read { const SIZE: usize; type Out; fn read(&self) -> u32; }
+         impl Read for Record { const SIZE: usize = 4; type Out = u32; fn read(&self) -> u32 { self.0 } }
+         macro_rules! make { ($name:ident) => { pub fn $name() -> u32 { 1 } } }
+         make!(one);
+         make!(two);
+         pub mod inner { pub type Alias = u32; pub const N: Alias = 3; }",
+    );
+    let a = flux_hir::lower(&mut source, a, Symbol::intern("a"));
+    let a_id = a.items.main_crate();
+    let b = source.add(
+        "b.rs",
+        "macro_rules! local { ($name:ident) => { mod $name { pub fn get() -> u32 { a::one() } } } }
+         local!(first);
+         pub fn both() -> u32 { first::get() + a::two() }",
+    );
+    let b = flux_hir::lower_source_on(
+        &mut source,
+        a.items,
+        b,
+        Symbol::intern("b"),
+        vec![(Symbol::intern("a"), a_id)],
+    );
+    assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
+    let items = &b.items;
+
+    let all = CrateIndices::collect_all(items);
+    assert_eq!(all.len(), items.crates.len());
+    for (index, indices) in all.iter().enumerate() {
+        assert_eq!(
+            *indices,
+            CrateIndices::collect(items, CrateId(index as u32))
+        );
+        let owned = |row: u32, modules: &[u32]| modules.binary_search(&row).is_ok();
+        for &row in &indices.functions {
+            let module = items.functions[flux_arena::Idx::from_raw(row)].loc.module;
+            assert!(owned(module.into_raw(), &indices.modules));
+        }
+        for &row in &indices.impls {
+            let module = items.impls[flux_arena::Idx::from_raw(row)].module;
+            assert!(owned(module.into_raw(), &indices.modules));
+        }
+        for (_, rows) in indices.tables() {
+            assert!(rows.is_sorted());
+        }
+    }
+    let total = |rows: fn(&CrateIndices) -> usize| all.iter().map(rows).sum::<usize>();
+    assert_eq!(total(|crates| crates.modules.len()), items.modules.len());
+    assert_eq!(
+        total(|crates| crates.functions.len()),
+        items.functions.len()
+    );
+    assert_eq!(total(|crates| crates.structs.len()), items.structs.len());
+    assert_eq!(total(|crates| crates.traits.len()), items.traits.len());
+    assert_eq!(total(|crates| crates.impls.len()), items.impls.len());
+    assert_eq!(total(|crates| crates.consts.len()), items.consts.len());
+    assert_eq!(
+        total(|crates| crates.type_aliases.len()),
+        items.type_aliases.len()
+    );
+    assert_eq!(total(|crates| crates.macros.len()), items.macros.len());
+}

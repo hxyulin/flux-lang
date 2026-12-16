@@ -35,119 +35,131 @@ pub struct CrateIndices {
 impl CrateIndices {
     /// Finds crate ownership without assuming contiguous process arena slices.
     pub fn collect(items: &ItemTree, krate: CrateId) -> Self {
-        let owns = |module| items.modules[module].krate == krate;
-        let mut result = Self {
-            modules: items
-                .modules
-                .iter()
-                .filter(|(_, x)| x.krate == krate)
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            functions: items
-                .functions
-                .iter()
-                .filter(|(_, x)| owns(x.loc.module))
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            structs: items
-                .structs
-                .iter()
-                .filter(|(_, x)| owns(x.loc.module))
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            traits: items
-                .traits
-                .iter()
-                .filter(|(_, x)| owns(x.loc.module))
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            impls: items
-                .impls
-                .iter()
-                .filter(|(_, x)| owns(x.module))
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            consts: items
-                .consts
-                .iter()
-                .filter(|(_, x)| owns(x.loc.module))
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            type_aliases: items
-                .type_aliases
-                .iter()
-                .filter(|(_, x)| owns(x.loc.module))
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            macros: items
-                .macros
-                .iter()
-                .filter(|(_, x)| x.krate == krate)
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            macro_scopes: items
-                .macro_scopes
-                .iter()
-                .filter(|(_, x)| x.def.is_some_and(|def| items.macros[def].krate == krate))
-                .map(|(id, _)| id.into_raw())
-                .collect(),
-            files: Vec::new(),
-            source_ranges: Vec::new(),
+        let first = krate.0 as usize;
+        (Self::collect_range(items, first..first + 1).pop()).expect("one crate was asked for")
+    }
+
+    /// The indices of every crate, in crate order, from one pass over the tables.
+    pub fn collect_all(items: &ItemTree) -> Vec<Self> {
+        Self::collect_range(items, 0..items.crates.len())
+    }
+
+    fn collect_range(items: &ItemTree, crates: std::ops::Range<usize>) -> Vec<Self> {
+        let mut all = vec![Self::default(); crates.len()];
+        // Neighbouring rows mostly belong to one module.
+        let mut last = None;
+        let mut owner = |module: crate::ModuleId| match last {
+            Some((known, krate)) if known == module => krate,
+            _ => {
+                let krate = items.modules[module].krate;
+                last = Some((module, krate));
+                krate
+            }
         };
+        let slot = |krate: CrateId| {
+            let index = (krate.0 as usize).checked_sub(crates.start)?;
+            (index < crates.len()).then_some(index)
+        };
+        macro_rules! rows {
+            ($table:ident, $row:ident => $krate:expr) => {
+                for (id, $row) in items.$table.iter() {
+                    if let Some(index) = $krate.and_then(slot) {
+                        all[index].$table.push(id.into_raw());
+                    }
+                }
+            };
+        }
+        rows!(modules, row => Some(row.krate));
+        rows!(functions, row => Some(owner(row.loc.module)));
+        rows!(structs, row => Some(owner(row.loc.module)));
+        rows!(traits, row => Some(owner(row.loc.module)));
+        rows!(impls, row => Some(owner(row.module)));
+        rows!(consts, row => Some(owner(row.loc.module)));
+        rows!(type_aliases, row => Some(owner(row.loc.module)));
+        rows!(macros, row => Some(row.krate));
+        rows!(macro_scopes, row => row.def.map(|def| items.macros[def].krate));
+
+        // Several item expansions can share one source file. The source
+        // records retain every expansion, including ones with only imports.
+        let parents: Vec<_> = (items.files.iter())
+            .filter_map(|(&file, source)| Some((file.0, source.expansion_of?.0)))
+            .collect();
+        let mut expansions: Vec<_> = (items.body_expansions.iter())
+            .map(|(&(from, _), expansion)| (from.0, expansion.file.0))
+            .collect();
+        expansions.sort_unstable();
+        expansions.dedup();
+        for (index, result) in all.iter_mut().enumerate() {
+            let krate = CrateId((crates.start + index) as u32);
+            result.collect_files(items, krate, &parents, &expansions);
+        }
+        all
+    }
+
+    fn collect_files(
+        &mut self,
+        items: &ItemTree,
+        krate: CrateId,
+        parents: &[(u32, u32)],
+        expansions: &[(u32, u32)],
+    ) {
+        use flux_arena::Idx;
         let mut files = std::collections::BTreeSet::new();
-        for &index in &result.modules {
-            files.insert(items.modules[flux_arena::Idx::from_raw(index)].file.0);
+        let mut last = None;
+        let mut add = |file: crate::FileId| {
+            if last != Some(file) {
+                files.insert(file.0);
+                last = Some(file);
+            }
+        };
+        for &index in &self.modules {
+            add(items.modules[Idx::from_raw(index)].file);
         }
-        for &index in &result.functions {
-            files.insert(items.functions[flux_arena::Idx::from_raw(index)].loc.file.0);
+        for &index in &self.functions {
+            add(items.functions[Idx::from_raw(index)].loc.file);
         }
-        for &index in &result.consts {
-            files.insert(items.consts[flux_arena::Idx::from_raw(index)].loc.file.0);
+        for &index in &self.consts {
+            add(items.consts[Idx::from_raw(index)].loc.file);
         }
-        for &index in &result.macros {
-            files.insert(items.macros[flux_arena::Idx::from_raw(index)].file.0);
+        for &index in &self.macros {
+            add(items.macros[Idx::from_raw(index)].file);
         }
         if let Some(retained) = items.artifact_files.get(&krate) {
             files.extend(retained.iter().map(|id| id.0));
         }
         loop {
             let old = files.len();
-            // Several item expansions can share one source file. The source
-            // records retain every expansion, including ones with only imports.
-            for (&file, source) in &items.files {
-                let Some(parent) = source.expansion_of else {
-                    continue;
-                };
-                if files.contains(&parent.0) {
-                    files.insert(file.0);
+            for &(file, parent) in parents {
+                if files.contains(&parent) {
+                    files.insert(file);
                 }
-                if files.contains(&file.0) {
-                    files.insert(parent.0);
+                if files.contains(&file) {
+                    files.insert(parent);
                 }
             }
-            for (&(from, _), expansion) in &items.body_expansions {
-                if files.contains(&from.0) {
-                    files.insert(expansion.file.0);
+            for &(from, file) in expansions {
+                if files.contains(&from) {
+                    files.insert(file);
                 }
             }
             if files.len() == old {
                 break;
             }
         }
-        result.files = files.into_iter().collect();
-        for &index in &result.files {
+        self.files = files.into_iter().collect();
+        for &index in &self.files {
             if let Some(source) = items.files.get(&crate::FileId(index))
                 && source.range_base != 0
             {
-                result.source_ranges.push((
+                self.source_ranges.push((
                     index,
                     source.range_base,
                     source.range_base + source.text().len() as u32,
                 ));
             }
         }
-        result
     }
+
     /// Visits each independently indexed ownership table.
     pub fn tables(&self) -> [(IdKind, &[u32]); 10] {
         let rows = self.rows();
