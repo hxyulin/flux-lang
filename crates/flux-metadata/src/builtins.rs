@@ -658,13 +658,15 @@ fn decode_parts<T: Send>(
     done.into_iter().map(|(_, result)| result).collect()
 }
 
+type WithInterface<'a> =
+    dyn FnMut(&SourceDb, &ItemTree, &Signatures, &[flux_hir::flib::CrateIndices]) + 'a;
+
 /// What a caller does while the suite is still being decoded.
 pub struct Overlap<'a> {
     /// Gets the suite's layout before its rows are decoded, and returns at once.
     pub layout: &'a mut dyn FnMut(SuiteLayout),
     /// Runs when the interface is complete and the MIR is not.
-    pub interface:
-        &'a mut dyn FnMut(&SourceDb, &ItemTree, &Signatures, &[flux_hir::flib::CrateIndices]),
+    pub interface: &'a mut WithInterface<'a>,
 }
 
 /// Everything that decoding another crate's rows needs to know about the suite.
