@@ -16,6 +16,8 @@ mod local_indirect;
 #[path = "widened_products.rs"]
 mod widened_products;
 
+#[path = "dead_stores.rs"]
+mod dead_stores;
 #[path = "loop_counters.rs"]
 mod loop_counters;
 #[path = "private_returns.rs"]
@@ -28,7 +30,8 @@ mod thread_jumps;
 mod vector_slots;
 
 /// Flux's own function passes, scheduled by name among keel's.
-static PASSES: [&dyn Pass; 4] = [
+static PASSES: [&dyn Pass; 5] = [
+    &dead_stores::DeadStores,
     &thread_jumps::ThreadJumps,
     &thread_jumps::CounterFirst,
     &loop_counters::LoopCounters,
@@ -73,7 +76,7 @@ const PROLOGUE: [&str; 6] = [
 /// many small functions deep, and their state lives in stack slots until
 /// "stack-promote-large" moves it to registers; only then do the next calls
 /// look cheap enough to inline.
-const INLINE_ROUND: [&str; 21] = [
+const INLINE_ROUND: [&str; 22] = [
     "inline-cheap-reserve",
     "compact-unused-functions",
     "simplify-cfg",
@@ -90,6 +93,7 @@ const INLINE_ROUND: [&str; 21] = [
     "stack-notrap",
     "load-reuse",
     "stack-promote-large",
+    "dead-stores",
     "phi-simplify",
     "canonicalize",
     "instcombine",
@@ -120,7 +124,8 @@ const KEEL_EPILOGUE: &str = "stack-promote-large";
 
 /// Runs after every pass that can still change a loop's shape, because
 /// rotation only accepts a simplified loop.
-const LATE_LOOPS: [&str; 10] = [
+const LATE_LOOPS: [&str; 11] = [
+    "dead-stores",
     "dce",
     "counter-first",
     "loop-vectorize",
