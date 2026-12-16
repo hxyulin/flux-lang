@@ -115,6 +115,23 @@ impl NativeLink {
         link
     }
 
+    /// The part of the request that selects files. Two macOS links with equal
+    /// parts resolve to the same inputs.
+    #[must_use]
+    pub fn file_selection(&self) -> Self {
+        let mut selection = Self {
+            fold_identical: false,
+            strip_symbols: false,
+            ..self.clone()
+        };
+        if cfg!(target_os = "macos") {
+            selection
+                .libraries
+                .retain(|library| !is_system_alias(library));
+        }
+        selection
+    }
+
     pub fn add_library(&mut self, library: NativeLibrary) {
         if !self.libraries.contains(&library) {
             self.libraries.push(library);
@@ -235,6 +252,12 @@ impl DarwinLibraries {
     }
 }
 
+/// Darwin's libc and libm are umbrella aliases of libSystem, already included
+/// for the executable's runtime entry point.
+fn is_system_alias(library: &NativeLibrary) -> bool {
+    library.kind == NativeKind::Dylib && matches!(library.name.as_str(), "c" | "m" | "System")
+}
+
 /// Resolve once with the same ordering for linking and freshness inspection.
 pub(crate) fn darwin(native: &NativeLink) -> Result<DarwinLibraries, Error> {
     darwin_at(native, crate::macos_sdk()?)
@@ -250,11 +273,7 @@ pub(crate) fn darwin_at(native: &NativeLink, sdk: PathBuf) -> Result<DarwinLibra
     let libraries = [sdk.join("usr/lib")];
     let frameworks = [sdk.join("System/Library/Frameworks")];
     for library in &native.libraries {
-        // Darwin's libc and libm are umbrella aliases of libSystem,
-        // already included for the executable's runtime entry point.
-        if library.kind == flux_hir::NativeKind::Dylib
-            && matches!(library.name.as_str(), "c" | "m" | "System")
-        {
+        if is_system_alias(library) {
             continue;
         }
         // ld64's default `-search_paths_first` order.

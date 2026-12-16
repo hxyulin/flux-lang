@@ -716,6 +716,15 @@ impl ResolvedMacosLink {
         &self.0.sdk
     }
 
+    /// Uses the loaded files for a link with the same
+    /// [`file_selection`](NativeLink::file_selection) and its own settings.
+    #[must_use]
+    pub fn for_link(mut self, native: &NativeLink) -> Self {
+        self.0.fold_identical = native.fold_identical;
+        self.0.strip_symbols = native.strip_symbols;
+        self
+    }
+
     /// Describes the loaded inputs, including the resolved exports and archives.
     pub fn inputs(&self) -> NativeLinkInputs {
         self.0.inputs()
@@ -847,11 +856,62 @@ fn parse_version(text: &str) -> Option<u32> {
         .then_some(major << 16 | minor << 8 | patch)
 }
 
+/// The SDK that `xcrun` selected for the running package request.
+type SelectedSdk = std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>;
+static SELECTED_SDK: std::sync::Mutex<Option<SelectedSdk>> = std::sync::Mutex::new(None);
+
+/// Keeps one SDK selection until it is dropped.
+///
+/// Every link in the scope uses the same SDK. Records of those links name the
+/// SDK's path, so a selection that changes meanwhile makes them stale in the
+/// next scope.
+pub struct SdkScope(SelectedSdk);
+
+impl SdkScope {
+    /// Starts a scope, which replaces the selection of an earlier one.
+    #[must_use]
+    pub fn enter() -> Self {
+        let selected = SelectedSdk::default();
+        *selected_sdk() = Some(selected.clone());
+        Self(selected)
+    }
+}
+
+impl Drop for SdkScope {
+    fn drop(&mut self) {
+        let mut current = selected_sdk();
+        if current
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.0))
+        {
+            *current = None;
+        }
+    }
+}
+
+fn selected_sdk() -> std::sync::MutexGuard<'static, Option<SelectedSdk>> {
+    SELECTED_SDK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The macOS SDK: `$SDKROOT`, or what `xcrun` reports.
+///
+/// An [`SdkScope`] asks `xcrun` once.
 pub fn macos_sdk() -> Result<PathBuf, Error> {
     if let Some(root) = std::env::var_os("SDKROOT").filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(root));
     }
+    let selected = selected_sdk().clone();
+    if let Some(selected) = selected
+        && let Some(sdk) = selected.get_or_init(|| query_macos_sdk().ok())
+    {
+        return Ok(sdk.clone());
+    }
+    query_macos_sdk()
+}
+
+fn query_macos_sdk() -> Result<PathBuf, Error> {
     let output = std::process::Command::new("xcrun")
         .args(["--sdk", "macosx", "--show-sdk-path"])
         .output()
@@ -870,6 +930,26 @@ pub fn macos_sdk() -> Result<PathBuf, Error> {
 #[cfg(test)]
 mod tests {
     use super::parse_version;
+
+    #[test]
+    fn an_sdk_scope_replaces_and_ends_the_selection() {
+        let selected = || super::selected_sdk().clone();
+        let first = super::SdkScope::enter();
+        first.0.set(Some("/first.sdk".into())).unwrap();
+        if std::env::var_os("SDKROOT").is_none_or(|root| root.is_empty()) {
+            assert_eq!(
+                super::macos_sdk().unwrap(),
+                std::path::Path::new("/first.sdk")
+            );
+        }
+        let second = super::SdkScope::enter();
+        assert!(selected().is_some_and(|current| current.get().is_none()));
+        // An ended scope leaves the one that replaced it alone.
+        drop(first);
+        assert!(selected().is_some());
+        drop(second);
+        assert!(selected().is_none());
+    }
 
     #[test]
     fn sdk_versions_encode_as_nibbles() {

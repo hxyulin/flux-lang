@@ -3827,8 +3827,7 @@ impl CheckedArtifacts {
     pub fn is_current(&self, workers: usize) -> bool {
         use freshness::validation_chunk;
 
-        let parallel =
-            workers > 1 && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_CHECK_INPUTS").is_some();
+        let parallel = workers > 1;
         let Ok(directory) = std::env::current_dir() else {
             return false;
         };

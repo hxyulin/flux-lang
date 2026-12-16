@@ -7,6 +7,7 @@ use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hex_bytes::HexBytes;
 use flux_metadata::flib;
 use flux_metadata::flib::executable::Stamp;
 use flux_metadata::flib::freshness::Snapshot;
@@ -54,13 +55,9 @@ pub(crate) fn clear_cache() {
     native_split::clear_cache();
 }
 
+/// Threads that read and hash one artifact within the job's worker limit.
 fn artifact_workers() -> usize {
-    let workers = flux_codegen::workers::limit().get().min(4);
-    if workers > 1 && std::env::var_os("FLUX_EXPERIMENT_PARALLEL_ARTIFACT_IO").is_some() {
-        workers
-    } else {
-        1
-    }
+    flux_codegen::workers::limit().get().min(8)
 }
 
 /// Identifies an object's bytes from a completed read or the selected builtins.
@@ -124,7 +121,7 @@ pub(crate) fn write_jit_image(
 struct Record {
     version: u32,
     output: [u8; 32],
-    snapshot: Option<Vec<u8>>,
+    snapshot: Option<HexBytes>,
     semantic: [u8; 32],
     native: NativeInputs,
     #[serde(default)]
@@ -148,7 +145,7 @@ pub(crate) enum NativeInputs {
 impl NativeInputs {
     fn is_fresh(&self) -> bool {
         match self {
-            Self::Linked(snapshot) => snapshot.is_fresh(),
+            Self::Linked(snapshot) => snapshot.matches_request_files(),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::NativeSplit(published) => published.current(),
             Self::Image { interpreter, .. } => {
@@ -232,7 +229,7 @@ pub(crate) fn reusable_demand_objects(
 ) -> Option<DemandCandidate> {
     let record = read(output)?;
     let demand = record.demand?;
-    let mut snapshot = Snapshot::from_bytes(&record.snapshot?).ok()?;
+    let mut snapshot = Snapshot::from_bytes(&record.snapshot?.0).ok()?;
     (snapshot.relink_dependencies(published, dependencies)
         && snapshot
             .is_fresh(configuration, dependencies, environment)
@@ -347,7 +344,9 @@ pub(crate) fn record(
             Some(digest) => digest,
             None => hash_file(output)?,
         },
-        snapshot: snapshot.map(Snapshot::to_bytes).transpose()?,
+        snapshot: snapshot
+            .map(|snapshot| snapshot.to_bytes().map(HexBytes))
+            .transpose()?,
         semantic,
         native,
         relink,
@@ -384,8 +383,8 @@ pub fn refresh_checked_addition(
     };
     let Some(snapshot) = record
         .snapshot
-        .as_deref()
-        .and_then(|bytes| Snapshot::from_bytes(bytes).ok())
+        .as_ref()
+        .and_then(|bytes| Snapshot::from_bytes(&bytes.0).ok())
     else {
         return Ok(false);
     };
@@ -401,7 +400,7 @@ pub fn refresh_checked_addition(
     {
         return Ok(false);
     }
-    record.snapshot = Some(snapshot.to_bytes()?);
+    record.snapshot = Some(HexBytes(snapshot.to_bytes()?));
     // The probe and executable objects were compiled from the old snapshot.
     record.demand = None;
     flib::write_cache(
@@ -438,7 +437,7 @@ pub fn ensure_fresh_revision(
     let Some(bytes) = &record.snapshot else {
         return Ok(false);
     };
-    let Ok(snapshot) = Snapshot::from_bytes(bytes) else {
+    let Ok(snapshot) = Snapshot::from_bytes(&bytes.0) else {
         return Ok(false);
     };
     if !flib::time("executable source validation", || {
@@ -491,7 +490,7 @@ pub fn relinkable(
     else {
         return Ok(None);
     };
-    let Ok(mut snapshot) = Snapshot::from_bytes(&bytes) else {
+    let Ok(mut snapshot) = Snapshot::from_bytes(&bytes.0) else {
         return Ok(None);
     };
     if !snapshot.relink_dependencies(published, dependencies)

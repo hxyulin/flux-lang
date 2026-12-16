@@ -37,7 +37,8 @@ pub(super) fn patch_image(
     Some(result.digest.into())
 }
 
-const MIN_BYTES: u64 = 16 << 20;
+/// BLAKE3 hashes about 2 MiB in the time that starting a few threads takes.
+const MIN_BYTES: u64 = 2 << 20;
 const BUFFER_BYTES: usize = 1 << 20;
 
 pub(super) fn try_hash(file: &File, workers: usize) -> io::Result<Option<blake3::Hash>> {

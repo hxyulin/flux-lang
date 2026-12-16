@@ -1,7 +1,8 @@
 //! Native link requests and the resolved inputs of a reusable executable.
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use flux_codegen::{NativeLink, ResolvedMacosLink};
 use flux_hir::{NativeKind, NativeLibrary};
 use flux_intern::Symbol;
 use serde::{Deserialize, Serialize};
@@ -89,13 +90,163 @@ pub(crate) struct Snapshot {
     context: [u8; 32],
 }
 
+/// The loaded native inputs of one link, and their snapshot.
+pub(crate) struct Prepared {
+    pub(crate) resolved: ResolvedMacosLink,
+    pub(crate) snapshot: Snapshot,
+}
+
+impl Prepared {
+    fn of(link: &NativeLink, resolved: ResolvedMacosLink) -> Option<Self> {
+        let snapshot = Snapshot::from_resolved(link, resolved.inputs()).ok()?;
+        Some(Self { resolved, snapshot })
+    }
+}
+
+/// The inputs of one file selection, as the running request observed them.
+#[derive(Default)]
+struct Observation {
+    snapshot: OnceLock<Option<Snapshot>>,
+    /// The files a link can still take instead of loading them again.
+    loaded: Mutex<Option<ResolvedMacosLink>>,
+}
+
+type Observations = Vec<(NativeLink, Arc<Observation>)>;
+
+/// `None` outside of a request.
+static OBSERVED: Mutex<Option<Observations>> = Mutex::new(None);
+
+fn observed() -> MutexGuard<'static, Option<Observations>> {
+    OBSERVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The native files of one package request.
+///
+/// Checks that decide about reuse share one observation of each selection of
+/// files. A link verifies the files it used once more before it is recorded.
+pub struct RequestScope {
+    _sdk: flux_codegen::SdkScope,
+}
+
+impl RequestScope {
+    #[must_use]
+    pub fn enter() -> Self {
+        *observed() = Some(Vec::new());
+        Self {
+            _sdk: flux_codegen::SdkScope::enter(),
+        }
+    }
+
+    /// Starts observing the files of `links` beside the rest of the request.
+    pub fn prefetch(&self, links: impl IntoIterator<Item = NativeLink>) {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return;
+        }
+        for link in links {
+            let Some(observation) = Observation::of(&link) else {
+                return;
+            };
+            // Without a thread the first check that needs the files loads them.
+            let _ = std::thread::Builder::new()
+                .name("native link inputs".into())
+                .spawn(move || {
+                    observation.snapshot(&link);
+                });
+        }
+    }
+}
+
+impl Drop for RequestScope {
+    fn drop(&mut self) {
+        *observed() = None;
+    }
+}
+
+/// Forgets the observed files before running code that can change them.
+pub(crate) fn forget_observations() {
+    if let Some(observed) = &mut *observed() {
+        observed.clear();
+    }
+}
+
+impl Observation {
+    fn of(link: &NativeLink) -> Option<Arc<Self>> {
+        let selection = link.file_selection();
+        let mut observed = observed();
+        let observed = observed.as_mut()?;
+        if let Some((_, known)) = observed.iter().find(|(known, _)| *known == selection) {
+            return Some(Arc::clone(known));
+        }
+        let observation = Arc::new(Self::default());
+        observed.push((selection, Arc::clone(&observation)));
+        Some(observation)
+    }
+
+    fn snapshot(&self, link: &NativeLink) -> Option<&Snapshot> {
+        self.snapshot
+            .get_or_init(|| {
+                if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                    return Snapshot::capture(link).ok();
+                }
+                let resolved = resolve(link)?;
+                let snapshot = Snapshot::from_resolved(link, resolved.inputs()).ok()?;
+                *self.loaded.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolved);
+                Some(snapshot)
+            })
+            .as_ref()
+    }
+}
+
+/// The inputs `link` resolves to in the running request.
+pub(crate) fn observe(link: &NativeLink) -> Result<Snapshot, String> {
+    match Observation::of(link)
+        .as_deref()
+        .and_then(|o| o.snapshot(link))
+    {
+        Some(snapshot) => Ok(Snapshot {
+            request: Request::from(link),
+            ..snapshot.clone()
+        }),
+        None => Snapshot::capture(link),
+    }
+}
+
+/// The loaded files of a macOS link, with a description of them from before
+/// the link. The caller compares it with the files again afterwards.
+pub(crate) fn load(link: &NativeLink) -> Option<Prepared> {
+    if let Some(observation) = Observation::of(link) {
+        let snapshot = observation.snapshot(link)?;
+        let loaded = observation
+            .loaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(loaded) = loaded {
+            let snapshot = Snapshot {
+                request: Request::from(link),
+                ..snapshot.clone()
+            };
+            return Some(Prepared {
+                resolved: loaded.for_link(link),
+                snapshot,
+            });
+        }
+    }
+    Prepared::of(link, resolve(link)?)
+}
+
+fn resolve(link: &NativeLink) -> Option<ResolvedMacosLink> {
+    match daemon_sdk() {
+        Some(sdk) => ResolvedMacosLink::resolve_in_sdk(link, sdk),
+        None => ResolvedMacosLink::resolve(link),
+    }
+    .ok()
+}
+
 /// Only the SDK selection can be reused. Resolve libraries and hash the
 /// selected files on every observation, including the one after linking.
 pub(crate) fn daemon_sdk() -> Option<PathBuf> {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && crate::session::daemon_serving()
-        && std::env::var_os("FLUX_EXPERIMENT_CACHED_HOST_SDK").is_some()
-    {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) && crate::session::daemon_serving() {
         crate::host_cache::discover_sdk_for_probe()
     } else {
         None
@@ -160,6 +311,7 @@ impl Snapshot {
                 .eq(inputs.files.iter())
     }
 
+    /// Resolves and reads the files again, as a finished link has to.
     pub(crate) fn is_fresh(&self) -> bool {
         Self::capture(&self.request.link()).is_ok_and(|current| current == *self)
     }
@@ -170,23 +322,10 @@ impl Snapshot {
     pub(crate) fn is_fresh_in(&self, sdk: &Path) -> bool {
         Self::capture_in_sdk(&self.request.link(), Some(sdk)).is_ok_and(|current| current == *self)
     }
-}
 
-/// The loaded native inputs of one link, and their snapshot.
-pub(crate) struct Prepared {
-    pub(crate) resolved: flux_codegen::ResolvedMacosLink,
-    pub(crate) snapshot: Snapshot,
-}
-
-impl Prepared {
-    pub(crate) fn load(link: &flux_codegen::NativeLink, sdk: Option<PathBuf>) -> Option<Self> {
-        let resolved = match sdk {
-            Some(sdk) => flux_codegen::ResolvedMacosLink::resolve_in_sdk(link, sdk),
-            None => flux_codegen::ResolvedMacosLink::resolve(link),
-        }
-        .ok()?;
-        let snapshot = Snapshot::from_resolved(link, resolved.inputs()).ok()?;
-        Some(Self { resolved, snapshot })
+    /// Compares with the files as the running request observed them.
+    pub(crate) fn matches_request_files(&self) -> bool {
+        observe(&self.request.link()).is_ok_and(|current| current == *self)
     }
 }
 
@@ -203,7 +342,7 @@ enum Progress {
 impl Ahead {
     /// Starts loading what `link` requests, or returns `None` where the link
     /// does not use a macOS SDK or the job may use only one thread.
-    pub(crate) fn start(link: &flux_codegen::NativeLink) -> Option<Self> {
+    pub(crate) fn start(link: &NativeLink) -> Option<Self> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
             || crate::backend_workers::limit().get() < 2
         {
@@ -211,7 +350,7 @@ impl Ahead {
         }
         let link = link.clone();
         let worker = std::thread::Builder::new()
-            .spawn(move || Prepared::load(&link, None))
+            .spawn(move || load(&link))
             .ok()?;
         Some(Self(Mutex::new(Progress::Running(worker))))
     }
@@ -219,7 +358,7 @@ impl Ahead {
     /// The inputs of `link`. A dependency can add libraries to the request
     /// after the load started. Such a link, and each later one, loads its
     /// inputs here with the SDK that the first load selected.
-    pub(crate) fn inputs(&self, link: &flux_codegen::NativeLink) -> Option<Prepared> {
+    pub(crate) fn inputs(&self, link: &NativeLink) -> Option<Prepared> {
         let mut progress = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let sdk = match std::mem::replace(&mut *progress, Progress::Failed) {
             Progress::Running(worker) => {
@@ -235,13 +374,57 @@ impl Ahead {
             Progress::Failed => return None,
         };
         *progress = Progress::Selected(sdk.clone());
-        Prepared::load(link, Some(sdk))
+        Prepared::of(link, ResolvedMacosLink::resolve_in_sdk(link, sdk).ok()?)
     }
 }
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
+
+    /// The scope belongs to the process, so one test covers all of it.
+    #[test]
+    fn observations_last_until_they_are_forgotten_or_the_request_ends() {
+        let scratch = Scratch::new(std::env::temp_dir().join("flux-observed-link"));
+        let archive = scratch.path().join("libprobe.a");
+        let write = |tail: &[u8]| std::fs::write(&archive, [b"!<arch>\n", tail].concat()).unwrap();
+        let link = NativeLink {
+            libraries: vec![NativeLibrary {
+                name: Symbol::intern("probe"),
+                kind: NativeKind::Static,
+            }],
+            search_paths: vec![scratch.path().to_owned()],
+            ..NativeLink::default()
+        };
+        let stripped = NativeLink {
+            strip_symbols: true,
+            ..link.clone()
+        };
+        write(b"A");
+        let recorded = Snapshot::capture(&link).unwrap();
+        {
+            let scope = RequestScope::enter();
+            scope.prefetch([link.clone()]);
+            assert!(recorded.matches_request_files());
+            // Options that select no files share the observation, and the
+            // answer still belongs to the link that asked.
+            let other = observe(&stripped).unwrap();
+            assert_eq!(other.inputs, recorded.inputs);
+            assert!(other.matches_request(&stripped) && other != recorded);
+
+            write(b"B");
+            assert!(recorded.matches_request_files(), "observed files are read once");
+            // A finished link reads the files again.
+            assert!(!recorded.is_fresh());
+            forget_observations();
+            assert!(!recorded.matches_request_files());
+        }
+        write(b"A");
+        assert!(recorded.matches_request_files());
+        write(b"B");
+        assert!(!recorded.matches_request_files(), "outside of a request");
+    }
 
     #[test]
     fn inputs_loaded_ahead_match_a_direct_load() {

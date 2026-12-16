@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::build::CompileRequest;
 use crate::flib::executable::Stamp;
 use crate::flib::freshness::{CheckedSources, Snapshot};
+use crate::hex_bytes::HexBytes;
 use crate::proc_macro::local::Export;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -19,7 +20,7 @@ struct Record {
     version: u32,
     key: Vec<u8>,
     output: [u8; 32],
-    snapshots: Vec<Vec<u8>>,
+    snapshots: Vec<HexBytes>,
 }
 
 pub struct HostCache {
@@ -51,7 +52,7 @@ pub fn discover_sdk() -> Option<PathBuf> {
 /// SDK selection for a read-only probe of existing host artifacts.
 pub fn discover_sdk_for_probe() -> Option<PathBuf> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if std::env::var_os("FLUX_EXPERIMENT_CACHED_HOST_SDK").is_some() {
+    if crate::session::daemon_serving() {
         return sdk::discover();
     }
     discover_sdk()
@@ -59,7 +60,8 @@ pub fn discover_sdk_for_probe() -> Option<PathBuf> {
 
 /// Link inputs shared by serial host jobs in one package preparation.
 pub struct LinkInputs {
-    sdk: OnceLock<Option<PathBuf>>,
+    /// An SDK that the caller resolved. The request resolves it otherwise.
+    sdk: Option<PathBuf>,
     default: Option<Mutex<Option<Arc<crate::native_link::Snapshot>>>>,
     expected: Option<OnceLock<Arc<crate::native_link::Snapshot>>>,
     stale: std::sync::atomic::AtomicBool,
@@ -68,7 +70,7 @@ pub struct LinkInputs {
 impl LinkInputs {
     pub fn new(serial: bool) -> Self {
         Self {
-            sdk: OnceLock::new(),
+            sdk: None,
             expected: None,
             default: (serial && cfg!(all(target_os = "macos", target_arch = "aarch64")))
                 .then(Mutex::default),
@@ -77,7 +79,7 @@ impl LinkInputs {
     }
 
     pub fn set_sdk(&mut self, sdk: PathBuf) {
-        self.sdk = OnceLock::from(Some(sdk));
+        self.sdk = Some(sdk);
     }
 
     /// Validate the shared default link in parallel with a read-only batch.
@@ -88,7 +90,7 @@ impl LinkInputs {
         workers: usize,
         probe: impl FnOnce(&Self, usize) -> Option<T>,
     ) -> Option<T> {
-        if workers < 2 || self.default.is_none() || !matches!(self.sdk.get(), Some(Some(_))) {
+        if workers < 2 || self.default.is_none() || self.sdk.is_none() {
             return probe(&self, workers);
         }
         self.expected = Some(OnceLock::new());
@@ -122,6 +124,7 @@ impl LinkInputs {
 
     /// Forget the observation before running code that can change SDK files.
     pub fn clear(&self) {
+        crate::native_link::forget_observations();
         self.stale.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(default) = &self.default {
             *default.lock().expect("host link inputs poisoned") = None;
@@ -138,25 +141,27 @@ impl LinkInputs {
         &self,
         link: &flux_codegen::NativeLink,
     ) -> Result<Arc<crate::native_link::Snapshot>, String> {
-        let sdk = cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            .then(|| self.sdk.get_or_init(discover_sdk))
-            .and_then(Option::as_deref);
-        if let Some(default) = &self.default
-            && let Some(sdk) = sdk
-            && *link == flux_codegen::NativeLink::default()
-        {
-            let mut cached = default.lock().expect("host link inputs poisoned");
-            if let Some(snapshot) = cached.as_ref() {
-                return Ok(Arc::clone(snapshot));
+        let observe = || {
+            match &self.sdk {
+                Some(sdk) => crate::native_link::Snapshot::capture_in_sdk(link, Some(sdk)),
+                None => crate::native_link::observe(link),
             }
-            let snapshot = Arc::new(crate::native_link::Snapshot::capture_in_sdk(
-                link,
-                Some(sdk),
-            )?);
-            *cached = Some(Arc::clone(&snapshot));
-            return Ok(snapshot);
+            .map(Arc::new)
+        };
+        let Some(default) = self
+            .default
+            .as_ref()
+            .filter(|_| *link == flux_codegen::NativeLink::default())
+        else {
+            return observe();
+        };
+        let mut cached = default.lock().expect("host link inputs poisoned");
+        if let Some(snapshot) = cached.as_ref() {
+            return Ok(Arc::clone(snapshot));
         }
-        crate::native_link::Snapshot::capture_in_sdk(link, sdk).map(Arc::new)
+        let snapshot = observe()?;
+        *cached = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
     }
 }
 
@@ -308,15 +313,14 @@ impl HostCache {
 
     pub(crate) fn is_fresh(&self, request: &CompileRequest<'_>) -> Result<bool, String> {
         let record_path = path(request.output);
-        let stamps = (crate::session::daemon_serving()
-            && std::env::var_os("FLUX_EXPERIMENT_HOST_FRESHNESS").is_some())
-        .then(|| {
-            Some((
-                Stamp::settled_file(&record_path)?,
-                Stamp::settled_file(request.output)?,
-            ))
-        })
-        .flatten();
+        let stamps = crate::session::daemon_serving()
+            .then(|| {
+                Some((
+                    Stamp::settled_file(&record_path)?,
+                    Stamp::settled_file(request.output)?,
+                ))
+            })
+            .flatten();
         if let Some((record, output)) = stamps {
             let previous = FRESH_HOSTS
                 .lock()
@@ -353,7 +357,7 @@ impl HostCache {
         }
         let mut snapshots = (stamps.is_some() && bytes.len() <= MAX_HOST_RECORD).then(Vec::new);
         for (bytes, source) in record.snapshots.iter().zip(request.sources) {
-            let Ok(snapshot) = Snapshot::from_bytes(bytes) else {
+            let Ok(snapshot) = Snapshot::from_bytes(&bytes.0) else {
                 return Ok(false);
             };
             if !snapshot.is_fresh(&self.key, &[], source.environment.as_ref())? {
@@ -431,7 +435,7 @@ impl HostCache {
             else {
                 return Ok(());
             };
-            snapshots.push(snapshot.to_bytes()?);
+            snapshots.push(HexBytes(snapshot.to_bytes()?));
         }
         let record = Record {
             version: 1,
