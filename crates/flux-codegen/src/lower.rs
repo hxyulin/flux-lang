@@ -87,7 +87,9 @@ use flux_mir::{
     AggregateKind, AssertMessage, BinOp, Body, Constant, FileMir, Local, Operand, Place, PlaceTy,
     ProjectionElem, Rvalue, StatementKind, TerminatorKind, UnOp,
 };
-use flux_ty::{FnSig, GenericArgs, IntTy, Mutability, Signatures, Ty, TyKind, TypedFile};
+use flux_ty::{
+    FnSig, GenericArgs, IntTy, Mutability, Predicate, Signatures, TraitRef, Ty, TyKind, TypedFile,
+};
 use flux_ty_ir::query_identity;
 use flux_ty_ir::type_identity::{DefinitionKeys, DefinitionOrdinalPrefix};
 use keel_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -1605,6 +1607,7 @@ fn lower_inner(
         debug_optimization,
         inline_library,
         coalesce_builtins: debug_specializations,
+        restrict_references: full,
         collected: &collected,
         external_signatures: &external_signatures,
         statics: &statics,
@@ -2344,6 +2347,7 @@ struct Inputs<'a> {
     debug_optimization: bool,
     inline_library: bool,
     coalesce_builtins: bool,
+    restrict_references: bool,
     collected: &'a flux_mir::mono::Collected,
     external_signatures: &'a FxHashMap<String, Signature>,
     statics: &'a FxHashMap<flux_hir::ConstId, String>,
@@ -2369,6 +2373,7 @@ struct Ctx<'a> {
     specialize_string_scans: bool,
     defer_aggregate_copies: bool,
     coalesce_builtins: bool,
+    restrict_references: bool,
     indirect_thunks: FxHashMap<(Signature, Vec<Type>), String>,
     generated_functions: Vec<Function>,
     /// Reuse SSA construction tables across functions without retaining their state.
@@ -2394,6 +2399,9 @@ struct Ctx<'a> {
     enum_plans: FxHashMap<Ty, Rc<enum_leaves::Plan>>,
     /// Normalization reads the fixed items and signatures of this lowering.
     normalized_signatures: FxHashMap<Instance, FnSig>,
+    /// The reference types found to be, or not to be, the only way to what
+    /// they refer to while a function that takes them runs.
+    exclusive_references: FxHashMap<Ty, bool>,
     symbols: &'a Symbols<'a>,
     /// The data object of each static.
     statics: &'a FxHashMap<flux_hir::ConstId, String>,
@@ -2451,6 +2459,7 @@ impl<'a> Ctx<'a> {
             specialize_string_scans: inputs.specialize_string_scans,
             defer_aggregate_copies: inputs.defer_aggregate_copies,
             coalesce_builtins: inputs.coalesce_builtins,
+            restrict_references: inputs.restrict_references,
             indirect_thunks: FxHashMap::default(),
             generated_functions: Vec::new(),
             builder_context: FunctionBuilderContext::new(),
@@ -2474,6 +2483,7 @@ impl<'a> Ctx<'a> {
             resolved_instances: FxHashMap::default(),
             enum_plans: FxHashMap::default(),
             normalized_signatures: FxHashMap::default(),
+            exclusive_references: FxHashMap::default(),
             symbols,
             statics: inputs.statics,
             uses_abort: false,
@@ -2556,6 +2566,9 @@ impl<'a> Ctx<'a> {
             },
             signature,
         );
+        if self.restrict_references {
+            function.restrict_params = self.restricted_params(instance, sig);
+        }
         function.local = self.compilation.is_none()
             && self.hir.items.functions[instance.function]
                 .link_name
@@ -2789,6 +2802,47 @@ impl<'a> Ctx<'a> {
             signature.params.push(AbiParam::new(Type::Ptr));
         }
         signature
+    }
+
+    /// The parameters of `instance` that rustc marks `noalias`: a unique
+    /// reference, unless something may hold pointers into its pinned target,
+    /// and a shared one whose target has no interior mutability.
+    fn restricted_params(&mut self, instance: Instance, sig: &FnSig) -> Vec<u32> {
+        let items = &self.hir.items;
+        let sigs = &self.typed.sigs;
+        let convention = self.convention(instance);
+        let exclusive = &mut self.exclusive_references;
+        convention.restricted_params(
+            sigs,
+            &self.layouts,
+            sig,
+            self.target,
+            |reference| {
+                *exclusive.entry(reference).or_insert_with(|| {
+                    let TyKind::Ref(mutability, target) = reference.kind() else {
+                        unreachable!("only references are asked for");
+                    };
+                    match mutability {
+                        Mutability::Mut => {
+                            items.lang_traits.get(&flux_intern::sym::unpin).is_some_and(|&unpin| {
+                                let goal = Predicate {
+                                    self_ty: target,
+                                    trait_ref: TraitRef {
+                                        trait_: unpin,
+                                        name: items.traits[unpin].name,
+                                        args: Ty::list(&[]),
+                                    },
+                                };
+                                flux_solve::traits::holds(items, sigs, &[], goal)
+                            })
+                        }
+                        Mutability::Not => {
+                            !flux_solve::traits::has_interior_mutability(items, sigs, target)
+                        }
+                    }
+                })
+            },
+        )
     }
 
     /// Whether `instance` takes where it is called from, as a pointer
@@ -6893,6 +6947,61 @@ mod regression_tests {
             x86.is_err(),
             "x86-64 rejects #[repr(C)] union regardless of host architecture"
         );
+    }
+
+    #[test]
+    fn references_to_memory_that_nothing_else_reaches_are_restricted() {
+        let source = r#"
+            use std::cell::Cell;
+            use std::marker::PhantomPinned;
+
+            struct Pinned {
+                value: u64,
+                _pin: PhantomPinned,
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn mixed(
+                number: u64,
+                unique: &mut u64,
+                shared: &u64,
+                cell: &Cell<u64>,
+                pinned: &mut Pinned,
+                raw: *mut u64,
+                slice: &mut [u64],
+                last: &u64,
+            ) -> [u64; 40] {
+                *unique += number + *shared + *last;
+                cell.set(*unique);
+                pinned.value += 1;
+                unsafe { *raw += 1 };
+                slice[0] += 1;
+                [*unique; 40]
+            }
+
+            fn main() {
+                let (mut unique, mut raw) = (1, 2);
+                let mut pinned = Pinned { value: 3, _pin: PhantomPinned };
+                let cell = Cell::new(4);
+                mixed(5, &mut unique, &6, &cell, &mut pinned, &mut raw, &mut [7], &8);
+            }
+        "#;
+        let (hir, typed, mir) = compile_hir(source, flux_mir::PanicStrategy::Abort);
+        let restricted = |optimization| {
+            let options = LowerOptions {
+                optimization,
+                ..LowerOptions::default()
+            };
+            let module = lower_inner(&hir, &typed, &mir, options).unwrap().module;
+            let mut mixed = module.functions.iter().filter(|f| f.name.contains("mixed"));
+            let function = mixed.next().expect("the function is lowered");
+            assert!(mixed.next().is_none());
+            function.restrict_params.clone()
+        };
+        let full = crate::ObjectOptimization::Tier(crate::OptimizationTier::Full);
+        // The result pointer comes first, and the slice takes two parameters.
+        assert_eq!(restricted(Some(full)), [2, 3, 7, 9]);
+        assert!(restricted(None).is_empty());
     }
 
     #[test]

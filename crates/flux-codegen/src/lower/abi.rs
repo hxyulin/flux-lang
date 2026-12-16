@@ -148,6 +148,41 @@ impl Convention {
         }
         signature
     }
+
+    /// The parameters of [`Self::signature`] that are references for which
+    /// `exclusive` holds. While the function runs, memory that is written and
+    /// accessed through one of them is accessed through nothing else.
+    pub fn restricted_params(
+        self,
+        sigs: &Signatures,
+        layouts: &Layouts,
+        sig: &FnSig,
+        target: Target,
+        mut exclusive: impl FnMut(Ty) -> bool,
+    ) -> Vec<u32> {
+        let mut restricted = Vec::new();
+        if self.is_c() {
+            return restricted;
+        }
+        let mut index = match self.result(sigs, layouts, sig.ret, target) {
+            Return::Values(_) => 0,
+            Return::Sret(_) | Return::Memory(_) => 1,
+        };
+        for &ty in &sig.params {
+            match self.argument(sigs, layouts, ty, target) {
+                Argument::Ignore => {}
+                Argument::Direct => {
+                    if matches!(ty.kind(), TyKind::Ref(..)) && exclusive(ty) {
+                        restricted.push(index);
+                    }
+                    let scalars = leaves_of(sigs, ty).into_iter().filter_map(abi_param);
+                    index += scalars.count() as u32;
+                }
+                Argument::Scalar(_) | Argument::Indirect | Argument::ByVal(_) => index += 1,
+            }
+        }
+        restricted
+    }
 }
 
 /// C aggregate contracts describe physical fields, not Rust's flattened leaves.

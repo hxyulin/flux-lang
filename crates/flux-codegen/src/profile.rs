@@ -180,6 +180,11 @@ pub(crate) fn optimize(
     if full {
         optimize_pipeline(module, &LATE_LOOPS, context, directory)?;
     }
+    // Only the passes above use what references promise. keel's code
+    // generation gives a function that still says so a fixed signature.
+    for function in &mut module.functions {
+        function.restrict_params.clear();
+    }
     Ok(())
 }
 
