@@ -630,6 +630,15 @@ impl<A: ?Sized + Ord> Ord for &mut A {
     }
 }
 
+/// Whether `T` is a number, `bool` or `char`, so that comparing two reads them
+/// and does nothing else. Pairs and triples of these compare every element at
+/// once and then choose a result, which leaves no branch to mispredict.
+const fn is_plain<T>() -> bool {
+    crate::slice::__is_scalar::<T>()
+        || crate::slice::__is_same::<T, f32>()
+        || crate::slice::__is_same::<T, f64>()
+}
+
 // Tuples of up to twelve elements compare element by element, the first
 // unequal pair deciding, as rustc's `core` has them: `ne` with `!=` of
 // each pair, and `lt` and the others through each pair's `partial_cmp`
@@ -680,6 +689,10 @@ impl<A: PartialEq, B: PartialEq> PartialEq for (A, B) {
 impl<A: Eq, B: Eq> Eq for (A, B) {}
 impl<A: PartialOrd, B: PartialOrd> PartialOrd for (A, B) {
     fn partial_cmp(&self, other: &(A, B)) -> Option<Ordering> {
+        if is_plain::<A>() && is_plain::<B>() {
+            let (first, last) = (self.0.partial_cmp(&other.0), self.1.partial_cmp(&other.1));
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             ordering => return ordering,
@@ -688,6 +701,10 @@ impl<A: PartialOrd, B: PartialOrd> PartialOrd for (A, B) {
     }
 
     fn lt(&self, other: &(A, B)) -> bool {
+        if is_plain::<A>() && is_plain::<B>() {
+            let (first, last) = (self.0 < other.0, self.1 < other.1);
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             Some(ordering) => return ordering == Less,
@@ -697,6 +714,10 @@ impl<A: PartialOrd, B: PartialOrd> PartialOrd for (A, B) {
     }
 
     fn le(&self, other: &(A, B)) -> bool {
+        if is_plain::<A>() && is_plain::<B>() {
+            let (first, last) = (self.0 < other.0, self.1 <= other.1);
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             Some(ordering) => return ordering == Less,
@@ -706,6 +727,10 @@ impl<A: PartialOrd, B: PartialOrd> PartialOrd for (A, B) {
     }
 
     fn gt(&self, other: &(A, B)) -> bool {
+        if is_plain::<A>() && is_plain::<B>() {
+            let (first, last) = (self.0 > other.0, self.1 > other.1);
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             Some(ordering) => return ordering == Greater,
@@ -715,6 +740,10 @@ impl<A: PartialOrd, B: PartialOrd> PartialOrd for (A, B) {
     }
 
     fn ge(&self, other: &(A, B)) -> bool {
+        if is_plain::<A>() && is_plain::<B>() {
+            let (first, last) = (self.0 > other.0, self.1 >= other.1);
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             Some(ordering) => return ordering == Greater,
@@ -725,6 +754,10 @@ impl<A: PartialOrd, B: PartialOrd> PartialOrd for (A, B) {
 }
 impl<A: Ord, B: Ord> Ord for (A, B) {
     fn cmp(&self, other: &(A, B)) -> Ordering {
+        if is_plain::<A>() && is_plain::<B>() {
+            let (first, last) = (self.0.cmp(&other.0), self.1.cmp(&other.1));
+            return if self.0 == other.0 { last } else { first };
+        }
         match Ord::cmp(&self.0, &other.0) {
             Equal => {}
             ordering => return ordering,
@@ -743,6 +776,11 @@ impl<A: PartialEq, B: PartialEq, C: PartialEq> PartialEq for (A, B, C) {
 impl<A: Eq, B: Eq, C: Eq> Eq for (A, B, C) {}
 impl<A: PartialOrd, B: PartialOrd, C: PartialOrd> PartialOrd for (A, B, C) {
     fn partial_cmp(&self, other: &(A, B, C)) -> Option<Ordering> {
+        if is_plain::<A>() && is_plain::<B>() && is_plain::<C>() {
+            let (first, second, last) = (self.0.partial_cmp(&other.0), self.1.partial_cmp(&other.1), self.2.partial_cmp(&other.2));
+            let last = if self.1 == other.1 { last } else { second };
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             ordering => return ordering,
@@ -755,6 +793,11 @@ impl<A: PartialOrd, B: PartialOrd, C: PartialOrd> PartialOrd for (A, B, C) {
     }
 
     fn lt(&self, other: &(A, B, C)) -> bool {
+        if is_plain::<A>() && is_plain::<B>() && is_plain::<C>() {
+            let (first, second, last) = (self.0 < other.0, self.1 < other.1, self.2 < other.2);
+            let last = if self.1 == other.1 { last } else { second };
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             Some(ordering) => return ordering == Less,
@@ -769,6 +812,11 @@ impl<A: PartialOrd, B: PartialOrd, C: PartialOrd> PartialOrd for (A, B, C) {
     }
 
     fn le(&self, other: &(A, B, C)) -> bool {
+        if is_plain::<A>() && is_plain::<B>() && is_plain::<C>() {
+            let (first, second, last) = (self.0 < other.0, self.1 < other.1, self.2 <= other.2);
+            let last = if self.1 == other.1 { last } else { second };
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             Some(ordering) => return ordering == Less,
@@ -783,6 +831,11 @@ impl<A: PartialOrd, B: PartialOrd, C: PartialOrd> PartialOrd for (A, B, C) {
     }
 
     fn gt(&self, other: &(A, B, C)) -> bool {
+        if is_plain::<A>() && is_plain::<B>() && is_plain::<C>() {
+            let (first, second, last) = (self.0 > other.0, self.1 > other.1, self.2 > other.2);
+            let last = if self.1 == other.1 { last } else { second };
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             Some(ordering) => return ordering == Greater,
@@ -797,6 +850,11 @@ impl<A: PartialOrd, B: PartialOrd, C: PartialOrd> PartialOrd for (A, B, C) {
     }
 
     fn ge(&self, other: &(A, B, C)) -> bool {
+        if is_plain::<A>() && is_plain::<B>() && is_plain::<C>() {
+            let (first, second, last) = (self.0 > other.0, self.1 > other.1, self.2 >= other.2);
+            let last = if self.1 == other.1 { last } else { second };
+            return if self.0 == other.0 { last } else { first };
+        }
         match PartialOrd::partial_cmp(&self.0, &other.0) {
             Some(Equal) => {}
             Some(ordering) => return ordering == Greater,
@@ -812,6 +870,11 @@ impl<A: PartialOrd, B: PartialOrd, C: PartialOrd> PartialOrd for (A, B, C) {
 }
 impl<A: Ord, B: Ord, C: Ord> Ord for (A, B, C) {
     fn cmp(&self, other: &(A, B, C)) -> Ordering {
+        if is_plain::<A>() && is_plain::<B>() && is_plain::<C>() {
+            let (first, second, last) = (self.0.cmp(&other.0), self.1.cmp(&other.1), self.2.cmp(&other.2));
+            let last = if self.1 == other.1 { last } else { second };
+            return if self.0 == other.0 { last } else { first };
+        }
         match Ord::cmp(&self.0, &other.0) {
             Equal => {}
             ordering => return ordering,

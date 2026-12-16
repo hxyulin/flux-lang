@@ -126,8 +126,13 @@ macro_rules! float_impl {
         }
         impl crate::cmp::PartialOrd for $t {
             fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                if *self < *other { Some(Ordering::Less) } else if *self > *other { Some(Ordering::Greater) }
-                else if *self == *other { Some(Ordering::Equal) } else { None }
+                // Only the test for a NaN is a branch: which number is greater is
+                // often impossible to predict.
+                let (at_most, at_least) = (*self <= *other, *self >= *other);
+                if !(at_most | at_least) {
+                    return None;
+                }
+                Some(if !at_least { Ordering::Less } else if !at_most { Ordering::Greater } else { Ordering::Equal })
             }
             fn lt(&self, other: &Self) -> bool { *self < *other }
             fn le(&self, other: &Self) -> bool { *self <= *other }

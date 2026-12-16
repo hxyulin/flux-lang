@@ -20,6 +20,7 @@ pub use bytes::is_zero as __is_zero;
 #[doc(hidden)]
 pub use bytes::fill_scalar as __fill_scalar;
 #[doc(hidden)]
+pub(crate) use bytes::is_same as __is_same;
 pub use bytes::is_scalar as __is_scalar;
 mod sort;
 #[doc(hidden)]
