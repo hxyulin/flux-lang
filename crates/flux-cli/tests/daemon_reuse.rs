@@ -3925,6 +3925,9 @@ fn daemon_rebinds_an_independent_check_archive_with_a_host_macro() {
         assert_eq!(output, expected);
         assert_eq!(log.contains(archive_hit), reuse, "{log}");
     };
+    // A check after a build takes the libraries of the build, and has no
+    // archive of its own to compare an edited dependency with.
+    accept(false);
     // `middle` can start from the early metadata of a dependency that still
     // compiles. Its archive then records a checksum that no later build sees,
     // so build it again from the complete archives.
