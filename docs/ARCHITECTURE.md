@@ -214,8 +214,8 @@ The Cargo compatibility path (`--cargo`) prepares host tools with Cargo, then
 compiles the source graph together. It does not use the native per-crate reuse
 scheduler. Clean-build and edit-build measurements must identify the path.
 
-`--fast-build` selects Keel's short optimizer pipeline with full native
-instruction selection. `-O` retains the full optimizer pipeline. Fast mode
+`--fast-build` selects Keel's short optimizer pipeline. `-O` retains the full
+optimizer pipeline. Every tier uses full native instruction selection. Fast mode
 participates in artifact freshness and has its own native output directory.
 
 ## Parsing

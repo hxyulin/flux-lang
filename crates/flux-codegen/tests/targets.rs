@@ -48,7 +48,7 @@ fn main() { println!("{}", unsafe { call(5) }); }
 }
 
 #[test]
-fn full_tier_uses_target_selection_for_offset_loads() {
+fn every_tier_uses_target_selection_for_offset_loads() {
     let source = "func @probe(ptr) -> i64 {\nblock0(v0: ptr):\n v1 = iconst.i64 8\n v2 = ptradd v0, v1\n v3 = load.i64 v2\n return v3\n}\n";
     for tier in [
         OptimizationTier::None,
@@ -59,37 +59,21 @@ fn full_tier_uses_target_selection_for_offset_loads() {
         let mut module = keel_ir::parse(source).unwrap();
         let actual =
             flux_codegen::compile_object(&mut module, Target::Aarch64AppleDarwin, tier).unwrap();
-        let baseline = batch_program(
-            &module,
-            Target::Aarch64AppleDarwin,
-            keel_codegen::SelectionTier::Baseline,
-            tier,
+        let assembled = |selection| {
+            let program = batch_program(&module, Target::Aarch64AppleDarwin, selection, tier);
+            keel_asm::assemble_program(&program, Default::default()).unwrap()
+        };
+        let baseline = assembled(keel_codegen::SelectionTier::Baseline);
+        let selected = assembled(keel_codegen::SelectionTier::Full);
+        assert!(
+            selected.text.len() < baseline.text.len(),
+            "the offset load must fold into one memory instruction"
         );
-        let baseline = keel_asm::assemble_program(&baseline, Default::default()).unwrap();
-        if tier == OptimizationTier::Full {
-            let selected = batch_program(
-                &module,
-                Target::Aarch64AppleDarwin,
-                keel_codegen::SelectionTier::Full,
-                tier,
-            );
-            let selected = keel_asm::assemble_program(&selected, Default::default()).unwrap();
-            assert!(
-                selected.text.len() < baseline.text.len(),
-                "the offset load must fold into one memory instruction"
-            );
-            assert_eq!(
-                actual,
-                selected.to_macho().unwrap(),
-                "Full must use Keel's target selector"
-            );
-        } else {
-            assert_eq!(
-                actual,
-                baseline.to_macho().unwrap(),
-                "{tier:?} must retain baseline selection"
-            );
-        }
+        assert_eq!(
+            actual,
+            selected.to_macho().unwrap(),
+            "{tier:?} must use Keel's target selector"
+        );
     }
 }
 
@@ -559,12 +543,7 @@ fn hide_constant_names(assembly: &mut keel_asm::Assembly) {
 
 /// Keep the batch API as an independent reference for chunk layout and metadata.
 fn batch_object(module: &keel_ir::Module, target: Target, tier: OptimizationTier) -> Vec<u8> {
-    let selector = if tier == OptimizationTier::Full {
-        keel_codegen::SelectionTier::Full
-    } else {
-        keel_codegen::SelectionTier::Baseline
-    };
-    let program = batch_program(module, target, selector, tier);
+    let program = batch_program(module, target, keel_codegen::SelectionTier::Full, tier);
     match target {
         Target::Aarch64AppleDarwin => {
             let mut assembly = keel_asm::assemble_program(&program, Default::default()).unwrap();

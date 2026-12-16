@@ -68,7 +68,6 @@ pub fn compile_object(
         flux_mir::PanicStrategy::Abort,
         None,
         None,
-        None,
     )
 }
 
@@ -88,17 +87,18 @@ pub fn compile_object_with_panic_strategy(
     tier: OptimizationTier,
     panic_strategy: flux_mir::PanicStrategy,
 ) -> Result<Vec<u8>, Error> {
-    compile_object_inner(module, target, tier, panic_strategy, None, None, None)
+    compile_object_inner(module, target, tier, panic_strategy, None, None)
 }
 
-/// The IR and native selection policy of an object build.
+/// The optimization policy of an object build. Every policy selects native
+/// instructions the same way.
 #[derive(Clone, Copy, Debug)]
 pub enum ObjectOptimization {
-    /// The existing tier-based selection policy.
+    /// One of keel's pipelines, with flux's changes to it.
     Tier(OptimizationTier),
     /// Size-focused optimization for objects built with the debug profile.
     CompactDebug,
-    /// Short IR optimization with full native instruction selection.
+    /// Short IR optimization.
     FastBuild,
     /// Optimize the startup and execution of a native build-script executable.
     BuildScript,
@@ -170,35 +170,23 @@ fn compile_options(
     call_hints: Option<&slice_last::CallHints>,
     timings: Option<&mut ObjectTimings>,
 ) -> Result<Vec<u8>, Error> {
-    let (tier, selection) = match options.optimization {
-        ObjectOptimization::Tier(tier) => (tier, None),
-        ObjectOptimization::CompactDebug => (
-            OptimizationTier::Size,
-            Some(keel_codegen::SelectionTier::Full),
-        ),
-        ObjectOptimization::FastBuild => (
-            OptimizationTier::Fast,
-            Some(keel_codegen::SelectionTier::Full),
-        ),
-        ObjectOptimization::BuildScript => (
-            OptimizationTier::Balanced,
-            Some(keel_codegen::SelectionTier::Full),
-        ),
+    let tier = match options.optimization {
+        ObjectOptimization::Tier(tier) => tier,
+        ObjectOptimization::CompactDebug => OptimizationTier::Size,
+        ObjectOptimization::FastBuild => OptimizationTier::Fast,
+        ObjectOptimization::BuildScript => OptimizationTier::Balanced,
     };
     compile_object_inner(
         module,
         target,
         tier,
         options.panic_strategy,
-        selection,
         call_hints,
         timings,
     )
 }
 
-/// Uses the short IR pipeline with full native instruction selection.
-/// This is the compiler's opt-in fast-build policy; the ordinary tier-based
-/// entry point retains its existing selection policy.
+/// Uses the short IR pipeline, the compiler's opt-in fast-build policy.
 ///
 /// # Errors
 /// Returns a staged backend error for invalid IR or failed optimization,
@@ -209,7 +197,6 @@ pub fn compile_fast_object(module: &mut keel_ir::Module, target: Target) -> Resu
         target,
         OptimizationTier::Fast,
         flux_mir::PanicStrategy::Abort,
-        Some(keel_codegen::SelectionTier::Full),
         None,
         None,
     )
@@ -243,7 +230,6 @@ pub fn compile_object_with_timings(
         tier,
         flux_mir::PanicStrategy::Abort,
         None,
-        None,
         Some(&mut timings),
     );
     (result, timings)
@@ -261,7 +247,6 @@ pub fn compile_fast_object_with_timings(
         target,
         OptimizationTier::Fast,
         flux_mir::PanicStrategy::Abort,
-        Some(keel_codegen::SelectionTier::Full),
         None,
         Some(&mut timings),
     );
@@ -339,7 +324,6 @@ fn compile_object_inner(
     target: Target,
     tier: OptimizationTier,
     panic_strategy: flux_mir::PanicStrategy,
-    selection: Option<keel_codegen::SelectionTier>,
     call_hints: Option<&slice_last::CallHints>,
     mut timings: Option<&mut ObjectTimings>,
 ) -> Result<Vec<u8>, Error> {
@@ -416,13 +400,10 @@ fn compile_object_inner(
     } else {
         &dispatch_allocator
     };
-    let selector = selection.unwrap_or(if tier == OptimizationTier::Full {
-        keel_codegen::SelectionTier::Full
-    } else {
-        keel_codegen::SelectionTier::Baseline
-    });
+    // Folding addresses and comparisons into the instructions that use them
+    // leaves so much less to allocate and encode that it costs no build time.
     let pipeline = keel_codegen::CodegenPipeline {
-        selector: &selector,
+        selector: &keel_codegen::SelectionTier::Full,
         allocator,
     };
     let mut assembler = match target {
@@ -542,7 +523,7 @@ fn compile_object_inner(
         let options = keel_codegen::parallel::Options {
             target,
             pipeline: keel_codegen::parallel::Pipeline {
-                selector: &selector,
+                selector: &keel_codegen::SelectionTier::Full,
                 allocator,
             },
             emission,
