@@ -172,9 +172,12 @@ its latest cached object.
 A large whole program splits after lowering (`flux-codegen/src/partition.rs`),
 and so do large library objects, the own object of an executable linked with
 dependency objects, and that executable's object of dependency instances. A
-library's `.flib` then carries its units' objects as a nested archive. Library
-backends borrow job slots the crate graph leaves idle, since their dependents
-start from metadata before the objects exist.
+library's `.flib` then carries its units' objects as a nested archive.
+A crate announces its metadata to dependent libraries before it lowers its own
+functions. Inference, MIR building, the body checks, lowering and the backend
+borrow job slots that the crate graph leaves idle
+([`workers`](../crates/flux-hir/src/workers.rs)). The first three can add a
+thread whenever another crate returns a slot.
 Ordinary functions group by source module, and a generic instance joins its
 callers when they share a unit. In an optimized whole program those instances
 can fill one unit many times over, so a unit above a limit of IR values splits
