@@ -406,11 +406,19 @@ fn load_sources(
     // `core`'s files are parsed with the database.
     let (mut db, root) = timings.time("database + root load/parse", || {
         let mut db = suite.map_or_else(SourceDb::new, |s| s.db.fork());
-        db.set_debug_assertions(options.debug_assertions());
-        db.set_panic_strategy(options.panic_strategy);
         let edition = sources
             .last()
             .map_or(flux_syntax::Edition::E2024, |s| s.edition);
+        let files = (sources.iter())
+            .filter(|source| source.host_macros.is_none())
+            .map(|source| (source.file.clone(), source.edition));
+        db.read_ahead(if sources.is_empty() {
+            flux_hir::ReadAhead::start([(file.to_owned(), edition)], None)
+        } else {
+            flux_hir::ReadAhead::start(files, None)
+        });
+        db.set_debug_assertions(options.debug_assertions());
+        db.set_panic_strategy(options.panic_strategy);
         let root = db.load_with_edition(file, edition);
         (db, root)
     });

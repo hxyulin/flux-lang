@@ -45,6 +45,7 @@ pub use proc_macro::{
     ProcMacro, ProcMacroExpander, ProcMacroExpansion, ProcMacroInput, ProcMacroKind,
     ProcMacroResolver, ProcMacroToken, expanded_proc_macro_declarations, proc_macro_declarations,
 };
+mod read_ahead;
 mod source;
 pub mod workers;
 
@@ -68,6 +69,7 @@ pub use item_tree::{
 pub use library::{Core, has_default_global, is_atomic_storage, owned_box};
 pub use lower::{LoweredBody, lower_body, lower_const, lower_function_body};
 pub use macros::{Builtin, MacroDef, MacroId, MacroKind, MacroScope, MacroScopeId};
+pub use read_ahead::ReadAhead;
 pub use source::{CORE_ROOT, CrateCfg, FileId, SourceDb, SourceFile, SourceParseCache};
 
 use flux_arena::ArenaMap;
@@ -168,6 +170,7 @@ pub fn collect_sources(db: &mut SourceDb, sources: &[SourceCrate]) -> CollectedS
     assert!(!sources.is_empty(), "expected an executable source crate");
     let items = ItemTree::from_sources(db, sources);
     let from = items.core;
+    db.read_ahead(None);
     CollectedSource { items, from }
 }
 
@@ -194,6 +197,7 @@ pub fn collect_sources_on(
             .collect();
         items.add_source_crate(db, source.root, source.name, false, dependencies);
     }
+    db.read_ahead(None);
     CollectedSource { items, from }
 }
 
@@ -291,6 +295,7 @@ pub fn collect_source_on(
 ) -> CollectedSource {
     let from = items.counts();
     items.add_source_crate(db, root, name, false, dependencies);
+    db.read_ahead(None);
     CollectedSource { items, from }
 }
 

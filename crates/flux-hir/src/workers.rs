@@ -177,12 +177,13 @@ pub fn share<T: Send>(
     })
 }
 
+/// The pool belongs to the process, and tests run on several threads.
+#[cfg(test)]
+pub(crate) static GRAPH: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The pool belongs to the process, and tests run on several threads.
-    static GRAPH: Mutex<()> = Mutex::new(());
 
     #[test]
     fn reservations_restore_and_do_not_leak_into_other_threads() {

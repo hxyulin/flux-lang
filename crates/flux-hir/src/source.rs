@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::read_ahead::ReadAhead;
 use flux_syntax::Parse;
 
 /// Extra predicates for one source crate. Features use ordinary key/value
@@ -60,6 +61,13 @@ pub struct SourceFile {
     lines: OnceLock<LineIndex>,
 }
 
+/// A file read from disk, or its parse from an earlier compilation.
+#[derive(Debug)]
+pub(crate) struct ParsedSource {
+    pub file: Arc<SourceFile>,
+    reused: bool,
+}
+
 /// Finds the line and column of a byte offset without reading the line. The
 /// text of a macro expansion is one line, which can be a megabyte long.
 #[derive(Debug, Clone)]
@@ -96,6 +104,45 @@ impl LineIndex {
 }
 
 impl SourceFile {
+    fn parse(path: PathBuf, text: String, edition: flux_syntax::Edition) -> Self {
+        Self {
+            diagnostic_text: None,
+            body_syntax: None,
+            path,
+            parse: flux_syntax::parse_source_text_with_edition(text.into_boxed_str(), edition),
+            edition,
+            expansion_of: None,
+            range_base: 0,
+            lines: OnceLock::new(),
+        }
+    }
+
+    /// Reads a file from disk, and parses it unless `cache` has its text.
+    pub(crate) fn read(
+        path: &Path,
+        edition: flux_syntax::Edition,
+        cache: Option<&SourceParseCache>,
+    ) -> Result<ParsedSource, String> {
+        let mut text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        // Like rustc, ignore a leading byte order mark. Diagnostics take
+        // their offsets from the stored text, which no longer has it.
+        if text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
+        if let Some(file) = cache.and_then(|cache| cache.get(path, edition, &text)) {
+            return Ok(ParsedSource { file, reused: true });
+        }
+        let mut file = Self::parse(path.to_owned(), text, edition);
+        if cache.is_some_and(|cache| cache.index_bodies) {
+            file.body_syntax = Some(Arc::default());
+        }
+        Ok(ParsedSource {
+            file: Arc::new(file),
+            reused: false,
+        })
+    }
+
     /// Checks that source offsets, node IDs and cfg-dependent syntax agree.
     pub fn shares_physical_parse(&self, other: &Self) -> bool {
         self.expansion_of.is_none()
@@ -211,6 +258,7 @@ impl SourceParseCache {
 pub struct SourceDb {
     files: Vec<Arc<SourceFile>>,
     parse_cache: Option<&'static SourceParseCache>,
+    ahead: Option<ReadAhead>,
     reused_parses: usize,
     /// The first file at each path: crates can have thousands of files.
     by_path: rustc_hash::FxHashMap<PathBuf, FileId>,
@@ -1006,6 +1054,7 @@ impl SourceDb {
         SourceDb {
             files: self.files.clone(),
             parse_cache: self.parse_cache,
+            ahead: None,
             reused_parses: 0,
             by_path: self.by_path.clone(),
             next_include_offset: self.next_include_offset,
@@ -1062,6 +1111,7 @@ impl SourceDb {
         SourceDb {
             files,
             parse_cache: None,
+            ahead: None,
             reused_parses: 0,
             by_path,
             next_include_offset,
@@ -1374,20 +1424,10 @@ impl SourceDb {
         edition: flux_syntax::Edition,
     ) -> FileId {
         let text: String = text.into();
-        let parse = flux_syntax::parse_source_text_with_edition(text.into_boxed_str(), edition);
         let id = FileId(self.files.len() as u32);
         let path = path.into();
         self.by_path.entry(path.clone()).or_insert(id);
-        self.files.push(Arc::new(SourceFile {
-            diagnostic_text: None,
-            body_syntax: None,
-            path,
-            parse,
-            edition,
-            expansion_of: None,
-            range_base: 0,
-            lines: OnceLock::new(),
-        }));
+        (self.files).push(Arc::new(SourceFile::parse(path, text, edition)));
         id
     }
 
@@ -1473,36 +1513,33 @@ impl SourceDb {
                 path.display()
             ));
         }
-        let mut text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        // Like rustc, ignore a leading byte order mark. Diagnostics take
-        // their offsets from the stored text, which no longer has it.
-        if text.starts_with('\u{feff}') {
-            text.remove(0);
-        }
-        if let Some(file) = self
-            .parse_cache
-            .and_then(|cache| cache.get(path, edition, &text))
-        {
-            let id = FileId(self.files.len() as u32);
-            self.by_path.insert(path.to_owned(), id);
-            self.files.push(file);
-            self.reused_parses += 1;
-            return Ok(id);
-        }
-        let id = self.add_with_edition(path, text, edition);
-        if let Some(cache) = self.parse_cache {
-            let file = &mut self.files[id.0 as usize];
-            if cache.index_bodies {
-                Arc::get_mut(file)
-                    .expect("newly parsed source is owned by this database")
-                    .body_syntax = Some(Arc::default());
+        let ahead = self.ahead.as_ref();
+        let source = match ahead.and_then(|ahead| ahead.take(path, edition)) {
+            Some(source) => source,
+            None => {
+                let source = SourceFile::read(path, edition, self.parse_cache)?;
+                if let Some(ahead) = ahead {
+                    ahead.follow(&source.file);
+                }
+                source
             }
+        };
+        if source.reused {
+            self.reused_parses += 1;
+        } else if let Some(cache) = self.parse_cache {
             // Include the token and node arrays. They can dwarf the source text.
             const MAX_TREE_BYTES: usize = 32 * 1024 * 1024;
-            cache.insert(file.clone(), MAX_TREE_BYTES);
+            cache.insert(source.file.clone(), MAX_TREE_BYTES);
         }
+        let id = FileId(self.files.len() as u32);
+        self.by_path.insert(path.to_owned(), id);
+        self.files.push(source.file);
         Ok(id)
+    }
+
+    /// Takes files from readers that have already started on them.
+    pub fn read_ahead(&mut self, ahead: Option<ReadAhead>) {
+        self.ahead = ahead;
     }
 
     /// Resolves data and source includes against their physical containing file.

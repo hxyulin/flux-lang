@@ -507,6 +507,13 @@ pub fn compile_native_pipelined(
         }
     }
     let mut timings = crate::build::Timings::new(options.timings, "compile scoped elapsed");
+    let parses = (crate::session::daemon_serving()
+        && std::env::var_os("FLUX_EXPERIMENT_WARM_PARSE").is_some())
+    .then(|| &*PARSES);
+    // Reads the crate's own files while its dependencies load.
+    let sources = (input.host_macros.is_none() && projected_source.is_none())
+        .then(|| flux_hir::ReadAhead::start([(input.file.clone(), input.edition)], parses))
+        .flatten();
     let LoadedDependencies {
         mut state,
         deferred,
@@ -606,10 +613,10 @@ pub fn compile_native_pipelined(
         &mut timings,
     )?;
     let dependency_counts = state.items.counts();
-    if crate::session::daemon_serving() && std::env::var_os("FLUX_EXPERIMENT_WARM_PARSE").is_some()
-    {
-        state.db.cache_source_parses(&PARSES);
+    if let Some(parses) = parses {
+        state.db.cache_source_parses(parses);
     }
+    state.db.read_ahead(sources);
     let root = configure_root_source(&mut state, input, options, projected_source)?;
     let collected = timings.time("hir (includes module load/parse)", || {
         flux_hir::collect_source_on(
