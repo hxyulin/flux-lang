@@ -329,7 +329,8 @@ stderr holds only the program's.
   of a library or of the built-ins whose type arguments name nothing of the
   executable's crate. Trait coherence makes it the same in every program with
   the same libraries. Flux lowers the object without loading the executable's
-  crate. Its key covers the libraries' published hashes, the compiler, the
+  crate, from a copy of the dependency graph that a second thread loads while
+  the executable compiles. Its key covers the libraries' published hashes, the compiler, the
   built-ins and the code generation options. A published hash covers every
   body that another crate can compile, so an edit of a private library
   function leaves the object valid. The executable's freshness record names

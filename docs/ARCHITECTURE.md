@@ -425,8 +425,10 @@ A program has three crates: flux's own `core`
 ([`library/alloc`](../library/alloc/src/lib.rs)), built into the
 compiler and compiled with every program, and the program itself, whose
 files are read as its `mod` declarations name them (`m.rs` or
-`m/mod.rs`). The crates' items share one item tree, with each module
-knowing its crate. Only `core` and `alloc` (`CrateData::is_core`) may
+`m/mod.rs`). In a build of a crate graph, readers on idle slots follow
+those declarations ahead of the collector
+([`read_ahead`](../crates/flux-hir/src/read_ahead.rs)). The crates' items
+share one item tree, with each module knowing its crate. Only `core` and `alloc` (`CrateData::is_core`) may
 write `impl` blocks for primitive types, which is how `i32::MAX` and
 `x.abs()` exist. `core`'s and `alloc`'s modules see `core`'s prelude;
 the program's see `alloc::prelude::rust_2024` (`DefMap::std_prelude`),
