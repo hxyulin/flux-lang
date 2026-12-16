@@ -1477,6 +1477,10 @@ corresponding low- and high-half multiplies, so the default hasher avoids
 materializing the wide intermediates. The regression suite covers integer
 boundary values, native ABI, and hash-table collisions, growth and removal.
 
+Optimized arm64 code lets values live in x0 to x7 between calls
+(`CallSiteAllocator`) and orders instructions by register pressure, as keel's own
+`-O3` does. Elsewhere the allocator is keel's `Full` tier.
+
 ## Testing
 
 | Test | Checks |

@@ -402,12 +402,20 @@ fn compile_object_inner(
     })?;
     select_spin_loops(module, target);
     let dispatch_allocator = wide_dispatch::Allocator(&dispatches);
-    let allocator: &(dyn keel_codegen::regalloc::RegisterAllocator + Sync) =
-        if dispatches.is_empty() {
-            &keel_codegen::regalloc::AllocationTier::Full
-        } else {
-            &dispatch_allocator
-        };
+    let optimized_arm = tier == OptimizationTier::Full
+        && matches!(target, Target::Aarch64AppleDarwin | Target::Aarch64LinuxGnu);
+    let allocator: &(dyn keel_codegen::regalloc::RegisterAllocator + Sync) = if optimized_arm {
+        // Values may also live in x0 to x7 between calls. The plain tiers
+        // leave those free, copy every parameter out of them, and give a leaf
+        // with eight values a frame to save x19 in.
+        &keel_codegen::regalloc::CallSiteAllocator {
+            base: keel_codegen::regalloc::AllocationTier::Bounded,
+        }
+    } else if dispatches.is_empty() {
+        &keel_codegen::regalloc::AllocationTier::Full
+    } else {
+        &dispatch_allocator
+    };
     let selector = selection.unwrap_or(if tier == OptimizationTier::Full {
         keel_codegen::SelectionTier::Full
     } else {
@@ -446,9 +454,8 @@ fn compile_object_inner(
     let mut asm_labels = aarch64_asm::NumericLabels::default();
     let start = timed.then(std::time::Instant::now);
     let mut emission = keel_codegen::EmissionOptions::default();
-    if full_abort && target == Target::Aarch64AppleDarwin {
-        emission.goal = keel_codegen::CodegenGoal::Size;
-    }
+    // As keel's own -O3 does. It also pairs loads and stores.
+    emission.pressure_schedule = optimized_arm;
     if panic_strategy == flux_mir::PanicStrategy::Unwind {
         emission.unwind_tables = keel_codegen::UnwindTables::All;
     }
