@@ -21,6 +21,207 @@ use crate::ptr;
 /// sorts slices of up to 20 elements.
 const INSERTION: usize = 20;
 
+/// Where the unstable quicksort stops splitting numbers: a sorting network
+/// and a merge without branches sort this many, as in rustc.
+const NETWORK: usize = 32;
+
+/// How many elements the unstable quicksort leaves to [`small`].
+const fn small_len<T>() -> usize {
+    if super::bytes::is_scalar::<T>() { NETWORK } else { INSERTION }
+}
+
+/// Sorts what the unstable quicksort leaves, at most [`small_len`] elements.
+fn small<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
+    if super::bytes::is_scalar::<T>() && v.len() >= 9 {
+        network(v, is_less);
+    } else {
+        insertion(v, 1, is_less);
+    }
+}
+
+/// Sorts the first 9 elements at `v` by the network with the fewest
+/// comparisons.
+///
+/// # Safety
+/// `v` points to 9 elements of a type of [`super::bytes::is_scalar`].
+#[inline(never)]
+unsafe fn sort_nine<T, F: FnMut(&T, &T) -> bool>(v: *mut T, is_less: &mut F) {
+    // SAFETY: the positions are below 9.
+    unsafe {
+        order(v, 0, 3, is_less);
+        order(v, 1, 7, is_less);
+        order(v, 2, 5, is_less);
+        order(v, 4, 8, is_less);
+        order(v, 0, 7, is_less);
+        order(v, 2, 4, is_less);
+        order(v, 3, 8, is_less);
+        order(v, 5, 6, is_less);
+        order(v, 0, 2, is_less);
+        order(v, 1, 3, is_less);
+        order(v, 4, 5, is_less);
+        order(v, 7, 8, is_less);
+        order(v, 1, 4, is_less);
+        order(v, 3, 6, is_less);
+        order(v, 5, 7, is_less);
+        order(v, 0, 1, is_less);
+        order(v, 2, 4, is_less);
+        order(v, 3, 5, is_less);
+        order(v, 6, 8, is_less);
+        order(v, 2, 3, is_less);
+        order(v, 4, 5, is_less);
+        order(v, 6, 7, is_less);
+        order(v, 1, 2, is_less);
+        order(v, 3, 4, is_less);
+        order(v, 5, 6, is_less);
+    }
+}
+
+/// Sorts the first 13 elements at `v` by the network with the fewest
+/// comparisons.
+///
+/// # Safety
+/// `v` points to 13 elements of a type of [`super::bytes::is_scalar`].
+#[inline(never)]
+unsafe fn sort_thirteen<T, F: FnMut(&T, &T) -> bool>(v: *mut T, is_less: &mut F) {
+    // SAFETY: the positions are below 13.
+    unsafe {
+        order(v, 0, 12, is_less);
+        order(v, 1, 10, is_less);
+        order(v, 2, 9, is_less);
+        order(v, 3, 7, is_less);
+        order(v, 5, 11, is_less);
+        order(v, 6, 8, is_less);
+        order(v, 1, 6, is_less);
+        order(v, 2, 3, is_less);
+        order(v, 4, 11, is_less);
+        order(v, 7, 9, is_less);
+        order(v, 8, 10, is_less);
+        order(v, 0, 4, is_less);
+        order(v, 1, 2, is_less);
+        order(v, 3, 6, is_less);
+        order(v, 7, 8, is_less);
+        order(v, 9, 10, is_less);
+        order(v, 11, 12, is_less);
+        order(v, 4, 6, is_less);
+        order(v, 5, 9, is_less);
+        order(v, 8, 11, is_less);
+        order(v, 10, 12, is_less);
+        order(v, 0, 5, is_less);
+        order(v, 3, 8, is_less);
+        order(v, 4, 7, is_less);
+        order(v, 6, 11, is_less);
+        order(v, 9, 10, is_less);
+        order(v, 0, 1, is_less);
+        order(v, 2, 5, is_less);
+        order(v, 6, 9, is_less);
+        order(v, 7, 8, is_less);
+        order(v, 10, 11, is_less);
+        order(v, 1, 3, is_less);
+        order(v, 2, 4, is_less);
+        order(v, 5, 6, is_less);
+        order(v, 9, 10, is_less);
+        order(v, 1, 2, is_less);
+        order(v, 3, 4, is_less);
+        order(v, 5, 7, is_less);
+        order(v, 6, 8, is_less);
+        order(v, 2, 3, is_less);
+        order(v, 4, 5, is_less);
+        order(v, 6, 7, is_less);
+        order(v, 8, 9, is_less);
+        order(v, 3, 4, is_less);
+        order(v, 5, 6, is_less);
+    }
+}
+
+/// Puts the numbers at `a` and `b` in order, without a branch.
+///
+/// # Safety
+/// Both positions are elements at `v`, of a type of
+/// [`super::bytes::is_scalar`].
+#[inline(always)]
+unsafe fn order<T, F: FnMut(&T, &T) -> bool>(v: *mut T, a: usize, b: usize, is_less: &mut F) {
+    // SAFETY: the caller's positions. A number can be read twice, and
+    // nothing is lost if `is_less` panics.
+    unsafe {
+        let (x, y) = (ptr::read(v.add(a)), ptr::read(v.add(b)));
+        let swap = is_less(&y, &x);
+        let (low, high) = if swap { (y, x) } else { (x, y) };
+        ptr::write(v.add(a), low);
+        ptr::write(v.add(b), high);
+    }
+}
+
+/// Sorts 9 to [`NETWORK`] numbers: each half by a network and insertion, or
+/// all of them if they are few, then both halves by a merge from both ends.
+fn network<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
+    let len = v.len();
+    assert!(len <= NETWORK);
+    if len < 18 {
+        presorted(v, is_less);
+        return;
+    }
+    let half = len / 2;
+    let (left, right) = v.split_at_mut(half);
+    presorted(left, is_less);
+    presorted(right, is_less);
+    let mut buffer = MaybeUninit::<[T; NETWORK]>::uninit();
+    let buffer = buffer.as_mut_ptr() as *mut T;
+    let base = v.as_mut_ptr();
+    // SAFETY: each half has at least `half` numbers, so every position
+    // compared is in the slice, and the buffer has room for all. The slice
+    // doesn't change before the buffer holds its elements, also if `is_less`
+    // panics.
+    unsafe {
+        let (mut left, mut right, mut low) = (base as *const T, base.add(half) as *const T, buffer);
+        let (mut left_last, mut right_last) = (right.sub(1), base.add(len - 1) as *const T);
+        let mut high = buffer.add(len - 1);
+        let mut i = 0;
+        while i < half {
+            let from_right = is_less(&*right, &*left);
+            ptr::copy_nonoverlapping(if from_right { right } else { left }, low, 1);
+            right = right.add(from_right as usize);
+            left = left.add(!from_right as usize);
+            low = low.add(1);
+            let from_left = is_less(&*right_last, &*left_last);
+            ptr::copy_nonoverlapping(if from_left { left_last } else { right_last }, high, 1);
+            left_last = left_last.wrapping_sub(from_left as usize);
+            right_last = right_last.wrapping_sub(!from_left as usize);
+            high = high.sub(1);
+            i += 1;
+        }
+        let left_end = left_last.wrapping_add(1);
+        let right_end = right_last.wrapping_add(1);
+        if len % 2 != 0 {
+            let from_left = left < left_end;
+            ptr::copy_nonoverlapping(if from_left { left } else { right }, low, 1);
+            left = left.wrapping_add(from_left as usize);
+            right = right.wrapping_add(!from_left as usize);
+        }
+        // Without a total order, the two ends may not meet. The slice then
+        // stays as it is, which keeps its elements.
+        if left == left_end && right == right_end {
+            ptr::copy_nonoverlapping(buffer, base, len);
+        }
+    }
+}
+
+/// Sorts at least 9 numbers by a network for the first of them and
+/// insertion for the others.
+fn presorted<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
+    // SAFETY: the slice is as long as the networks need.
+    let sorted = unsafe {
+        if v.len() >= 13 {
+            sort_thirteen(v.as_mut_ptr(), is_less);
+            13
+        } else {
+            assert!(v.len() >= 9);
+            sort_nine(v.as_mut_ptr(), is_less);
+            9
+        }
+    };
+    insertion(v, sorted, is_less);
+}
+
 /// Elements taken out of a slice: `start..end` go back to `dst`, where
 /// there is a gap as long, when this is dropped.
 struct Gap<T> {
@@ -410,7 +611,7 @@ fn quicksort<'a, T, F: FnMut(&T, &T) -> bool>(
     mut limit: u32,
     is_less: &mut F,
 ) {
-    while v.len() > INSERTION {
+    while v.len() > small_len::<T>() {
         if limit == 0 {
             heapsort(v, is_less);
             return;
@@ -433,7 +634,7 @@ fn quicksort<'a, T, F: FnMut(&T, &T) -> bool>(
         v = right;
         before = Some(pivot);
     }
-    insertion(v, 1, is_less);
+    small(v, is_less);
 }
 
 /// Moves the element at `pivot` to its place, after the elements that
@@ -441,21 +642,47 @@ fn quicksort<'a, T, F: FnMut(&T, &T) -> bool>(
 fn partition<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], pivot: usize, is_less: &mut F) -> usize {
     v.swap(0, pivot);
     let (pivot, rest) = v.split_first_mut().unwrap();
-    let len = rest.len();
-    let base = rest.as_mut_ptr();
-    let mut less = 0;
-    let mut i = 0;
-    while i < len {
-        // SAFETY: `less` is at most `i`, which is in the slice.
-        unsafe {
-            let is_less = is_less(&*base.add(i), pivot);
-            ptr::swap(base.add(i), base.add(less));
-            less += is_less as usize;
-        }
-        i += 1;
-    }
+    let less = if rest.is_empty() { 0 } else { partition_around(rest, pivot, is_less) };
     v.swap(0, less);
     less
+}
+
+/// Moves the elements less than `pivot` before the others and returns how
+/// many there are. The first element is taken out, which leaves a gap. Each
+/// step then moves two elements: the first of the greater ones into the gap,
+/// and the next one into its place.
+fn partition_around<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], pivot: &T, is_less: &mut F) -> usize {
+    let len = v.len();
+    let base = v.as_mut_ptr();
+    // SAFETY: `less` is below `i`, which is in the slice. The element taken
+    // out goes back into the gap, also if `is_less` panics.
+    unsafe {
+        let first = ManuallyDrop::new(ptr::read(base));
+        let first: *const T = &*first;
+        let mut hole = Hole { element: first, dst: base };
+        let mut gap = base;
+        let mut less = 0;
+        let mut i = 1;
+        while i < len {
+            let next = base.add(i);
+            let goes_left = is_less(&*next, pivot);
+            let greater = base.add(less);
+            ptr::copy(greater, gap, 1);
+            ptr::copy_nonoverlapping(next, greater, 1);
+            gap = next;
+            if __panic_unwind_enabled() {
+                hole.dst = gap;
+            }
+            less += goes_left as usize;
+            i += 1;
+        }
+        hole.dst = gap;
+        let goes_left = is_less(&*first, pivot);
+        let greater = base.add(less);
+        ptr::copy(greater, gap, 1);
+        hole.dst = greater;
+        less + goes_left as usize
+    }
 }
 
 /// Where a likely median of more than 20 elements is.
