@@ -1323,9 +1323,7 @@ fn dead<T>() { dead::<(T, T)>(); }
     );
     let b = staged_lowered(&sources, None, &a.required_instances);
     for declaration in &a.module.decls {
-        if declaration.name.contains("assert_param_is_clone")
-            || declaration.name.contains("once_lock")
-        {
+        if declaration.name.contains("once_lock") {
             assert!(
                 b.module
                     .functions

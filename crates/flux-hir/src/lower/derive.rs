@@ -158,6 +158,48 @@ impl Ctx<'_> {
         id
     }
 
+    /// `let _: AssertParamIsTr<T>;`, for the check `path` in `core` and the type
+    /// of `field`: the field must implement `Tr`. It makes no code.
+    fn assert_param(&mut self, path: [&str; 2], field: &crate::Field) -> Stmt {
+        let at = field.def_range;
+        let ty = self.alloc_type(TypeRef::Path(Path {
+            edition: None,
+            bare_trait_object: None,
+            anchor: PathAnchor::DefinitionCrate(crate::CrateId(0)),
+            qself: None,
+            segments: path.map(Symbol::intern).into(),
+            ranges: Box::default(),
+            anchor_ranges: Box::default(),
+            args: Box::new([
+                None,
+                Some(crate::GenericArgs {
+                    range: at,
+                    types: Box::new([field.ty.clone()]),
+                    ranges: Box::new([at]),
+                    bounds: Box::default(),
+                    lifetimes: Box::default(),
+                    bindings: Box::default(),
+                    parenthesized: false,
+                    bound_lifetimes: Box::default(),
+                }),
+            ]),
+        }));
+        self.source_map.types.insert(ty, at);
+        Stmt::Let {
+            pat: self.alloc_pat(Pat::Wild, at),
+            ty: Some(ty),
+            init: None,
+            else_branch: None,
+        }
+    }
+
+    /// What a `clone` that copies the whole value says first: that each of its
+    /// fields is `Clone`.
+    fn assert_clone(&mut self, fields: &[crate::Field]) -> Vec<Stmt> {
+        let check = |f| self.assert_param(["clone", "AssertParamIsClone"], f);
+        fields.iter().map(check).collect()
+    }
+
     /// `binding.field`, at the field. Rust's derives for `packed` structs
     /// copy each field into aligned temporary storage.
     fn field_of(&mut self, binding: BindingId, field: &crate::Field, packed: bool) -> ExprId {
@@ -248,42 +290,11 @@ pub(super) fn derived_body(
         }
         Derive::Eq if s.is_union => {
             // Prove the field bounds without reading an inactive field.
-            let stmts = s
+            let checks = s
                 .fields
                 .iter()
-                .map(|field| {
-                    let at = field.def_range;
-                    let ty = ctx.alloc_type(TypeRef::Path(Path {
-                        edition: None,
-                        bare_trait_object: None,
-                        anchor: PathAnchor::DefinitionCrate(crate::CrateId(0)),
-                        qself: None,
-                        segments: ["cmp", "AssertParamIsEq"].map(Symbol::intern).into(),
-                        ranges: Box::default(),
-                        anchor_ranges: Box::default(),
-                        args: Box::new([
-                            None,
-                            Some(crate::GenericArgs {
-                                range: at,
-                                types: Box::new([field.ty.clone()]),
-                                ranges: Box::new([at]),
-                                bounds: Box::default(),
-                                lifetimes: Box::default(),
-                                bindings: Box::default(),
-                                parenthesized: false,
-                                bound_lifetimes: Box::default(),
-                            }),
-                        ]),
-                    }));
-                    ctx.source_map.types.insert(ty, at);
-                    Stmt::Let {
-                        pat: ctx.alloc_pat(Pat::Wild, at),
-                        ty: Some(ty),
-                        init: None,
-                        else_branch: None,
-                    }
-                })
-                .collect();
+                .map(|f| ctx.assert_param(["cmp", "AssertParamIsEq"], f));
+            let stmts = checks.collect();
             (stmts, None)
         }
         Derive::Eq => {
@@ -302,21 +313,9 @@ pub(super) fn derived_body(
         Derive::Debug => unreachable!("made by `derived_debug_body`"),
         Derive::Hash => unreachable!("made by `derived_hash_body`"),
         Derive::Copy => {
-            // `{ assert_param_is_clone(&self.a); ..; *self }`
-            let res = assert_param_is_clone(items, data.loc.module);
-            let mut stmts = Vec::new();
-            // Copy the union as a whole so no inactive field is borrowed.
-            for f in s.fields.iter().filter(|_| !s.is_union) {
-                let at = f.def_range;
-                let place = ctx.field_of(bindings[0], f, packed);
-                let arg = ctx.borrow(place, at);
-                let callee = ctx.alloc_expr(Expr::Path(res), at);
-                let call = ctx.call(callee, [arg], at);
-                stmts.push(Stmt::Expr {
-                    expr: call,
-                    has_semicolon: true,
-                });
-            }
+            // That a union's fields are `Copy`, so `Clone`, is checked with it.
+            let fields = if s.is_union { &[] } else { &s.fields[..] };
+            let stmts = ctx.assert_clone(fields);
             let this = ctx.local(bindings[0], whole);
             let copy = ctx.deref(this, whole);
             (stmts, Some(copy))
@@ -324,29 +323,6 @@ pub(super) fn derived_body(
     };
     let root = ctx.block(stmts, tail, whole);
     ctx.finish(params, root)
-}
-
-/// The physical core helper used to check every field of a derived `Clone`.
-fn assert_param_is_clone(items: &ItemTree, module: ModuleId) -> Res {
-    let anchor = PathAnchor::DefinitionCrate(crate::CrateId(0));
-    let segments = ["clone", "assert_param_is_clone"]
-        .map(Symbol::intern)
-        .into();
-
-    let path = Path {
-        edition: None,
-        bare_trait_object: None,
-        anchor,
-        qself: None,
-        segments,
-        ranges: Box::default(),
-        anchor_ranges: Box::default(),
-        args: Box::default(),
-    };
-    match items.resolve(module, &path, Ns::Values) {
-        Ok(Resolved::Def(Def::Function(f))) => Res::Function(f),
-        _ => Res::Err,
-    }
 }
 
 /// `core::intrinsics::discriminant_value`, which derived code calls from
@@ -777,8 +753,17 @@ fn derived_enum_body(
         ctx.call(callee, [arg], at)
     };
 
-    let assert_clone = assert_param_is_clone(items, data.loc.module);
-    let copies = derive == Derive::Copy;
+    if derive == Derive::Copy {
+        // `{ let _: AssertParamIsClone<T>; ..; *self }`
+        let fields = variants
+            .iter()
+            .map(|variant| ctx.assert_clone(&variant.fields));
+        let stmts: Vec<Stmt> = fields.flatten().collect();
+        let this = ctx.local(receivers[0], whole);
+        let copy = ctx.deref(this, whole);
+        let root = ctx.block(stmts, Some(copy), whole);
+        return ctx.finish(params, root);
+    }
     let mut arms = Vec::new();
     for (v, variant) in variants.iter().enumerate() {
         let v = v as u32;
@@ -838,12 +823,9 @@ fn derived_enum_body(
             Derive::Default => unreachable!("made by `derived_default_body`"),
             Derive::Debug => unreachable!("made by `derived_debug_body`"),
             Derive::Hash => unreachable!("made by `derived_hash_body`"),
-            Derive::Eq | Derive::Copy => {
-                let check = if copies {
-                    assert_clone
-                } else {
-                    lang_method(items, "total_eq", "assert_receiver_is_total_eq")
-                };
+            Derive::Copy => unreachable!("made above"),
+            Derive::Eq => {
+                let check = lang_method(items, "total_eq", "assert_receiver_is_total_eq");
                 let stmts: Vec<Stmt> = variant
                     .fields
                     .iter()
@@ -866,25 +848,7 @@ fn derived_enum_body(
         });
     }
     let matched = ctx.match_self(receivers[0], arms, whole);
-    let root = if copies {
-        // `{ match self { .. }; *self }`
-        let this = ctx.local(receivers[0], whole);
-        let copy = ctx.deref(this, whole);
-        alloc_expr!(
-            ctx,
-            Expr::Block {
-                stmts: ctx.lists.alloc([Stmt::Expr {
-                    expr: matched,
-                    has_semicolon: true,
-                }]),
-                tail: Some(copy),
-                is_unsafe: false,
-            },
-            whole,
-        )
-    } else {
-        ctx.block([], Some(matched), whole)
-    };
+    let root = ctx.block([], Some(matched), whole);
     ctx.finish(params, root)
 }
 

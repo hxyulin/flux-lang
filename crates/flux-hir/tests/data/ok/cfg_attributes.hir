@@ -54,7 +54,7 @@ fn main() -> () /* items */ {
 }
 
 fn <Value as $crate0::clone::Clone>::clone(self@0: &Self) -> Self {
-    assert_param_is_clone((&self@0.value));
+    let _: $crate0::clone::AssertParamIsClone<i32>;
     (*self@0)
 }
 

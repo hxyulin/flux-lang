@@ -16,10 +16,10 @@ pub trait Clone: Sized {
     }
 }
 
-/// What `#[derive(Clone, Copy)]` calls for each field, whose `clone`
-/// copies the struct: each field must still be `Clone`.
+/// What `#[derive(Clone, Copy)]` names for each field, as its `clone` copies
+/// the whole value: each field must still be `Clone`.
 #[doc(hidden)]
-pub fn assert_param_is_clone<T: Clone>(_param: &T) {}
+pub struct AssertParamIsClone<T: Clone + ?Sized>(crate::marker::PhantomData<T>);
 
 // The primitive types and raw pointers are `Copy`: cloning them copies
 // them. Shared references duplicate the reference, regardless of

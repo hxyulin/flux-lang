@@ -89,11 +89,6 @@ fn main() -> () {
 }
 
 fn <Level as $crate0::clone::Clone>::clone(self@0: &Self) -> Self {
-    match self@0 {
-        Level::Low => {},
-        Level::Mid => {},
-        Level::High => {},
-    };
     (*self@0)
 }
 
