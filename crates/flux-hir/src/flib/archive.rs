@@ -378,7 +378,7 @@ impl PreparedItems {
 
     /// Decodes the item records without accessing the staging item tree.
     pub fn decode(self, d: &mut Decoder<'_>) -> Result<DecodedItems, Error> {
-        d.symbols = Some(Vec::new());
+        d.symbols = Some(super::SymbolTable::Seen(Vec::new()));
         let result: Result<_, Error> = (|| {
             Ok(DecodedItems {
                 data: Decode::decode(d)?,

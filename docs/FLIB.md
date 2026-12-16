@@ -298,11 +298,12 @@ compilation needs to know about every function: the functions it names, whether
 it constructs a coroutine, and which type parameters it can drop. A compilation
 finds what it reaches from those rows and borrows the suite's bodies. Closures,
 constants, values, signatures and the item tree are decoded when the suite loads.
-The item tree and signature rows have separate records.
-`FLUX_EXPERIMENT_PARALLEL_BUILTIN_PREFIX=1` decodes those records concurrently
-before building the signature indexes. For a metadata-only suite outside the
-daemon, `FLUX_EXPERIMENT_SHARED_BUILTIN_MIR=1` keeps the verified archive buffer
-as the backing storage for deferred MIR bodies.
+The item tree and the signatures are split into parts of at most 1,024 and
+2,048 rows. Each part is a record of its own, and the item parts share one name
+table that comes before them. The loader decodes the parts on as many threads as
+the compilation may use, then joins them in order and builds the signature
+indexes. For a suite without a native object, a process other than the daemon
+keeps the archive buffer as the storage of the bodies it has not decoded yet.
 
 An atomically written `flux-builtins.flib.stamp` caches the suite file's own stat
 fields after staging, and the stat fields and hash of the executable that last

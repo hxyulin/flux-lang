@@ -1289,7 +1289,6 @@ fn daemon_checks_public_bodies_and_reuses_single_probes() {
         ("FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES", "1"),
         ("FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES", "1"),
         ("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES", "1"),
-        ("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR", "1"),
         ("FLUX_EXPERIMENT_SINGLE_PROBE", "1"),
     ];
     let _daemon = Daemon::start_with_environment(root, socket.clone(), false, &environment);
@@ -1412,7 +1411,6 @@ fn daemon_relinks_only_when_specialization_skipped_dependency_bodies() {
         ("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "1"),
         ("FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES", "1"),
         ("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES", "1"),
-        ("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR", "1"),
         ("FLUX_EXPERIMENT_SINGLE_PROBE", "1"),
         ("FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES", "1"),
         ("FLUX_EXPERIMENT_UNREAD_SPECIALIZATIONS", "1"),
@@ -1496,7 +1494,6 @@ fn daemon_rebuilds_only_the_isolated_entry() {
         ("FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES", "1"),
         ("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES", "1"),
         ("FLUX_EXPERIMENT_NATIVE_ROOT_SPLIT", "1"),
-        ("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR", "1"),
         ("FLUX_EXPERIMENT_ISOLATE_NATIVE_EDIT", "1"),
         ("FLUX_EXPERIMENT_ENTRY_PROBE", "1"),
         ("FLUX_EXPERIMENT_CHECK_PREFIX_CACHE", "1"),
@@ -1656,7 +1653,6 @@ fn daemon_prepares_the_native_library_on_the_first_checked_edit() {
         ("FLUX_EXPERIMENT_NATIVE_ROOT_SPLIT", "1"),
         ("FLUX_EXPERIMENT_ISOLATE_NATIVE_EDIT", "1"),
         ("FLUX_EXPERIMENT_EARLY_ROOT_SPLIT", "1"),
-        ("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR", "1"),
         ("FLUX_EXPERIMENT_LIBRARY_ROOTS", "1"),
         ("FLUX_EXPERIMENT_DIRECT_BUILTIN_ROOTS", "1"),
         ("FLUX_EXPERIMENT_REUSE_SPECIALIZATION_GRAPH", "1"),
@@ -1825,7 +1821,6 @@ fn daemon_reuses_only_in_range_runtime_arguments() {
         ("FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES", "1"),
         ("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES", "1"),
         ("FLUX_EXPERIMENT_NATIVE_ROOT_SPLIT", "1"),
-        ("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR", "1"),
     ];
     let _daemon = Daemon::start_with_environment(root, socket.clone(), false, &environment);
     let write = |arg: &str, other: &str| {
@@ -2258,7 +2253,6 @@ fn daemon_reuses_a_checked_library_with_only_builtins() {
         ("FLUX_EXPERIMENT_BUILD_DEPENDENCIES", "1"),
         ("FLUX_EXPERIMENT_CHECKED_BUILD", "1"),
         ("FLUX_EXPERIMENT_CHECKED_DECLARATIONS", "1"),
-        ("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR", "1"),
         ("FLUX_EXPERIMENT_LIBRARY_INTERFACE_REUSE", "1"),
         ("FLUX_EXPERIMENT_LIBRARY_ROOTS", "1"),
         ("FLUX_EXPERIMENT_DIRECT_BUILTIN_ROOTS", "1"),
@@ -3948,7 +3942,6 @@ fn daemon_reuses_specializations_across_independent_library_edits() {
         ("FLUX_EXPERIMENT_LIBRARY_UNITS", "1"),
         ("FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES", "1"),
         ("FLUX_EXPERIMENT_REUSE_LIBRARY_ARCHIVES", "1"),
-        ("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR", "1"),
         ("FLUX_EXPERIMENT_SINGLE_PROBE", "1"),
         ("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES", "1"),
         ("FLUX_EXPERIMENT_STABLE_LIBRARY_SYMBOLS", "1"),

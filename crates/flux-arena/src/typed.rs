@@ -241,6 +241,20 @@ impl<T> LayeredArena<T> {
         Idx::from_raw(raw)
     }
 
+    /// Adds `values` in order, after every value the arena has.
+    ///
+    /// # Panics
+    ///
+    /// If the arena would hold more than `u32::MAX` values.
+    pub fn append(&mut self, values: Vec<T>) {
+        u32::try_from(self.len() + values.len()).expect("arena holds more than u32::MAX values");
+        if self.data.is_empty() {
+            self.data = values;
+        } else {
+            self.data.extend(values);
+        }
+    }
+
     /// Freezes every value: from now on they are shared by copies.
     pub fn freeze(&mut self)
     where

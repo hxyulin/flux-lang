@@ -789,10 +789,12 @@ fn encoding_type_depth(ty: Ty, e: &mut Encoder, nesting: u32) -> Result<u32, Err
 
 fn encode_map<T: flux_hir::flib::FlibItem, V: Encode>(
     map: &flux_arena::LayeredArenaMap<T, V>,
+    rows: &std::ops::Range<usize>,
     e: &mut Encoder,
 ) -> Result<(), Error> {
     let entries: Vec<_> = map
         .iter()
+        .filter(|(id, _)| rows.contains(&id.index()))
         .filter(|(id, _)| e.ids.contains_owned(T::KIND, id.into_raw()))
         .collect();
     entries.len().encode(e)?;
@@ -819,6 +821,114 @@ fn decode_map<T: flux_hir::flib::FlibItem + Clone, V: Decode + Clone>(
     Ok(())
 }
 
+fn encode_fields(
+    map: &flux_arena::LayeredArenaMap<flux_hir::Struct, &'static [Ty]>,
+    rows: &std::ops::Range<usize>,
+    e: &mut Encoder,
+) -> Result<(), Error> {
+    let fields: Vec<_> = map
+        .iter()
+        .filter(|(id, _)| rows.contains(&id.index()))
+        .filter(|(id, _)| {
+            e.ids
+                .contains_owned(flux_hir::flib::IdKind::Struct, id.into_raw())
+        })
+        .collect();
+    fields.len().encode(e)?;
+    for (id, tys) in fields {
+        id.encode(e)?;
+        tys.encode(e)?;
+    }
+    Ok(())
+}
+fn decode_fields(
+    map: &mut flux_arena::LayeredArenaMap<flux_hir::Struct, &'static [Ty]>,
+    d: &mut Decoder<'_>,
+) -> Result<(), Error> {
+    for _ in 0..d.length()? {
+        let id = StructId::decode(d)?;
+        if d.ids.is_strict()
+            && !d
+                .ids
+                .contains_owned(flux_hir::flib::IdKind::Struct, id.into_raw())
+        {
+            return Err(Error::new("struct signature belongs to another crate"));
+        }
+        let fields = Vec::<Ty>::decode(d)?;
+        if map.insert(id, Ty::list(&fields)).is_some() {
+            return Err(Error::new("duplicate struct signature"));
+        }
+    }
+    Ok(())
+}
+
+// Every table with one row per item, in file order.
+macro_rules! signature_tables {
+    ($($number:literal => $codec:ident / $decoder:ident $($field:ident).+),+ $(,)?) => {
+        const SIGNATURE_TABLES: u8 = [$($number),+].len() as u8;
+
+        impl Signatures {
+            /// Writes the rows of one table whose item index is in `rows`.
+            fn encode_table(
+                &self,
+                table: u8,
+                rows: &std::ops::Range<usize>,
+                e: &mut Encoder,
+            ) -> Result<(), Error> {
+                match table {
+                    $($number => $codec(&self.$($field).+, rows, e),)+
+                    _ => Err(Error::new("unknown signature table")),
+                }
+            }
+
+            fn decode_table(&mut self, table: u8, d: &mut Decoder<'_>) -> Result<(), Error> {
+                match table {
+                    $($number => $decoder(&mut self.$($field).+, d),)+
+                    _ => Err(Error::new("unknown signature table")),
+                }
+            }
+
+            /// Moves the tables of records that were decoded on their own.
+            fn append_tables(&mut self, rows: &mut Signatures) {
+                $(self.$($field).+.append_unfrozen(std::mem::take(&mut rows.$($field).+));)+
+            }
+        }
+    };
+}
+signature_tables!(
+    0 => encode_map / decode_map fns,
+    1 => encode_map / decode_map variant_starts,
+    2 => encode_map / decode_map discriminants,
+    3 => encode_map / decode_map impls,
+    4 => encode_map / decode_map consts,
+    5 => encode_map / decode_map traits,
+    6 => encode_map / decode_map impl_traits,
+    7 => encode_map / decode_map impl_predicates,
+    8 => encode_map / decode_map struct_predicates,
+    9 => encode_map / decode_map trait_predicates,
+    10 => encode_map / decode_map fn_predicates,
+    11 => encode_map / decode_map impl_projections,
+    12 => encode_map / decode_map struct_projections,
+    13 => encode_map / decode_map trait_projections,
+    14 => encode_map / decode_map fn_projections,
+    15 => encode_map / decode_map impl_types,
+    16 => encode_map / decode_map impl_families,
+    17 => encode_map / decode_map opaques,
+    18 => encode_map / decode_map trait_defaults,
+    19 => encode_fields / decode_fields structs,
+    20 => encode_map / decode_map regions.traits,
+    21 => encode_map / decode_map regions.fns,
+    22 => encode_map / decode_map regions.structs,
+    23 => encode_map / decode_map regions.impls,
+    24 => encode_map / decode_map regions.consts,
+);
+
+/// How many items one part of a table covers at most.
+const PART_ROWS: usize = 2048;
+
+/// Marks the part with the records that belong to no table.
+const SIGNATURE_VALUES: u8 = u8::MAX;
+
 /// Remapped signature records before building indexes over the item tree.
 pub struct DecodedSignatureRows(Box<Signatures>);
 
@@ -839,54 +949,51 @@ impl DecodedSignatureRows {
 
     /// Publishes records in dependency order, after their HIR is available.
     pub fn append(self, sigs: &mut Signatures, items: &ItemTree) {
-        let rows = *self.0;
-        macro_rules! append {
-            ($($($field:ident).+),+ $(,)?) => {
-                $(sigs.$($field).+.append_unfrozen(rows.$($field).+);)+
-            };
-        }
-        append!(
-            fns,
-            variant_starts,
-            discriminants,
-            impls,
-            consts,
-            traits,
-            impl_traits,
-            impl_predicates,
-            struct_predicates,
-            trait_predicates,
-            fn_predicates,
-            impl_projections,
-            struct_projections,
-            trait_projections,
-            fn_projections,
-            impl_types,
-            impl_families,
-            opaques,
-            trait_defaults,
-            structs,
-            regions.traits,
-            regions.fns,
-            regions.structs,
-            regions.impls,
-            regions.consts,
-        );
+        self.move_into(sigs);
+        sigs.projecting_structs = Default::default();
+        sigs.append_flib_indexes(items);
+    }
+
+    fn move_into(self, sigs: &mut Signatures) {
+        let mut rows = *self.0;
+        sigs.append_tables(&mut rows);
         sigs.sized_dispatch.extend(rows.sized_dispatch);
         sigs.hidden.extend(rows.hidden);
         sigs.coroutine_witnesses.extend(rows.coroutine_witnesses);
         sigs.array_lens.extend(rows.array_lens);
         sigs.arg_tys.extend(rows.arg_tys);
         sigs.unions.extend(rows.unions);
-        sigs.projecting_structs = Default::default();
-        sigs.append_flib_indexes(items);
+    }
+
+    /// The parts that [`Signatures::encode_flib_parts`] wrote. They decode in
+    /// any order.
+    pub fn parts<'a>(d: &mut Decoder<'a>) -> Result<Vec<&'a [u8]>, Error> {
+        (0..d.length()?).map(|_| d.blob()).collect()
+    }
+
+    /// Decodes one part, from a reader at its first byte.
+    pub fn decode_part(d: &mut Decoder<'_>) -> Result<Self, Error> {
+        let mut rows = Box::<Signatures>::default();
+        match u8::decode(d)? {
+            SIGNATURE_VALUES => rows.decode_values(d)?,
+            table => rows.decode_table(table, d)?,
+        }
+        d.finish()?;
+        Ok(Self(rows))
+    }
+
+    /// Joins the rows of every part, given in part order.
+    pub fn join(parts: impl IntoIterator<Item = Self>) -> Self {
+        let mut joined = Box::<Signatures>::default();
+        for part in parts {
+            part.move_into(&mut joined);
+        }
+        Self(joined)
     }
 }
 
 impl Signatures {
-    /// Writes semantic records owned by the encoder's crate selection.
-    /// Lookup indexes and process-local runtime type IDs are rebuilt on load.
-    pub fn encode_flib(&self, e: &mut Encoder) -> Result<(), Error> {
+    fn check_exportable(&self) -> Result<(), Error> {
         if self.pending_auto_trait_proofs {
             return Err(Error::new(
                 "coroutine auto-trait proofs must be checked before export",
@@ -895,43 +1002,22 @@ impl Signatures {
         if self.cyclic {
             return Err(Error::new("cyclic signatures cannot be exported"));
         }
-        encode_map(&self.fns, e)?;
-        encode_map(&self.variant_starts, e)?;
-        encode_map(&self.discriminants, e)?;
-        encode_map(&self.impls, e)?;
-        encode_map(&self.consts, e)?;
-        encode_map(&self.traits, e)?;
-        encode_map(&self.impl_traits, e)?;
-        encode_map(&self.impl_predicates, e)?;
-        encode_map(&self.struct_predicates, e)?;
-        encode_map(&self.trait_predicates, e)?;
-        encode_map(&self.fn_predicates, e)?;
-        encode_map(&self.impl_projections, e)?;
-        encode_map(&self.struct_projections, e)?;
-        encode_map(&self.trait_projections, e)?;
-        encode_map(&self.fn_projections, e)?;
-        encode_map(&self.impl_types, e)?;
-        encode_map(&self.impl_families, e)?;
-        encode_map(&self.opaques, e)?;
-        encode_map(&self.trait_defaults, e)?;
-        let fields: Vec<_> = self
-            .structs
-            .iter()
-            .filter(|(id, _)| {
-                e.ids
-                    .contains_owned(flux_hir::flib::IdKind::Struct, id.into_raw())
-            })
-            .collect();
-        fields.len().encode(e)?;
-        for (id, tys) in fields {
-            id.encode(e)?;
-            tys.encode(e)?;
+        Ok(())
+    }
+
+    /// Writes semantic records owned by the encoder's crate selection.
+    /// Lookup indexes and process-local runtime type IDs are rebuilt on load.
+    pub fn encode_flib(&self, e: &mut Encoder) -> Result<(), Error> {
+        self.check_exportable()?;
+        let every = 0..usize::MAX;
+        for table in 0..SIGNATURE_TABLES {
+            self.encode_table(table, &every, e)?;
         }
-        encode_map(&self.regions.traits, e)?;
-        encode_map(&self.regions.fns, e)?;
-        encode_map(&self.regions.structs, e)?;
-        encode_map(&self.regions.impls, e)?;
-        encode_map(&self.regions.consts, e)?;
+        self.encode_values(e)
+    }
+
+    /// Writes the records that belong to no table of one row per item.
+    fn encode_values(&self, e: &mut Encoder) -> Result<(), Error> {
         let mut entries: Vec<_> = self
             .sized_dispatch
             .iter()
@@ -1019,6 +1105,43 @@ impl Signatures {
         Ok(())
     }
 
+    /// Writes the same records as [`Self::encode_flib`], cut into parts that
+    /// several threads can decode.
+    pub fn encode_flib_parts(&self, items: &ItemTree, e: &mut Encoder) -> Result<(), Error> {
+        self.check_exportable()?;
+        let rows = [
+            items.functions.len(),
+            items.structs.len(),
+            items.traits.len(),
+            items.impls.len(),
+            items.consts.len(),
+        ];
+        let most = rows.into_iter().max().unwrap_or(0);
+        let mut parts = Vec::new();
+        for table in 0..SIGNATURE_TABLES {
+            for start in (0..most).step_by(PART_ROWS) {
+                let range = start..start + PART_ROWS;
+                // An empty part would cost a task and say nothing.
+                let mut probe = Encoder::with_ids(e.ids.clone());
+                self.encode_table(table, &range, &mut probe)?;
+                if probe.into_bytes() != 0u32.to_le_bytes() {
+                    parts.push((table, range));
+                }
+            }
+        }
+        (parts.len() + 1).encode(e)?;
+        for (table, range) in parts {
+            e.independent_records(|e| {
+                table.encode(e)?;
+                self.encode_table(table, &range, e)
+            })?;
+        }
+        e.independent_records(|e| {
+            SIGNATURE_VALUES.encode(e)?;
+            self.encode_values(e)
+        })
+    }
+
     /// Loads remapped semantic records into a signature snapshot.
     /// The caller publishes this snapshot only after every section validates.
     pub fn decode_flib_into(&mut self, d: &mut Decoder<'_>, items: &ItemTree) -> Result<(), Error> {
@@ -1054,45 +1177,14 @@ impl Signatures {
     }
 
     fn decode_flib_rows(&mut self, d: &mut Decoder<'_>) -> Result<(), Error> {
-        decode_map(&mut self.fns, d)?;
-        decode_map(&mut self.variant_starts, d)?;
-        decode_map(&mut self.discriminants, d)?;
-        decode_map(&mut self.impls, d)?;
-        decode_map(&mut self.consts, d)?;
-        decode_map(&mut self.traits, d)?;
-        decode_map(&mut self.impl_traits, d)?;
-        decode_map(&mut self.impl_predicates, d)?;
-        decode_map(&mut self.struct_predicates, d)?;
-        decode_map(&mut self.trait_predicates, d)?;
-        decode_map(&mut self.fn_predicates, d)?;
-        decode_map(&mut self.impl_projections, d)?;
-        decode_map(&mut self.struct_projections, d)?;
-        decode_map(&mut self.trait_projections, d)?;
-        decode_map(&mut self.fn_projections, d)?;
-        decode_map(&mut self.impl_types, d)?;
-        decode_map(&mut self.impl_families, d)?;
-        decode_map(&mut self.opaques, d)?;
-        decode_map(&mut self.trait_defaults, d)?;
-        for _ in 0..d.length()? {
-            let id = StructId::decode(d)?;
-            if d.ids.is_strict()
-                && !d
-                    .ids
-                    .contains_owned(flux_hir::flib::IdKind::Struct, id.into_raw())
-            {
-                return Err(Error::new("struct signature belongs to another crate"));
-            }
-            let fields = Vec::<Ty>::decode(d)?;
-            if self.structs.insert(id, Ty::list(&fields)).is_some() {
-                return Err(Error::new("duplicate struct signature"));
-            }
+        for table in 0..SIGNATURE_TABLES {
+            self.decode_table(table, d)?;
         }
         self.projecting_structs = Default::default();
-        decode_map(&mut self.regions.traits, d)?;
-        decode_map(&mut self.regions.fns, d)?;
-        decode_map(&mut self.regions.structs, d)?;
-        decode_map(&mut self.regions.impls, d)?;
-        decode_map(&mut self.regions.consts, d)?;
+        self.decode_values(d)
+    }
+
+    fn decode_values(&mut self, d: &mut Decoder<'_>) -> Result<(), Error> {
         for _ in 0..d.length()? {
             let id = <FunctionId>::decode(d)?;
             if d.ids.is_strict()

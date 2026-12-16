@@ -19,7 +19,7 @@ use crate::flib::executable::{CheckMethod, CheckedIdentity, ExecutableIdentity};
 use crate::flib::{Archive, ArchiveIndex, write_atomic};
 
 const MAGIC: &[u8; 8] = b"FLUXSUIT";
-const VERSION: u32 = 22;
+const VERSION: u32 = 23;
 const NAME: &str = "flux-builtins.flib";
 const UNWIND_NAME: &str = "flux-builtins-unwind.flib";
 static ABORT: OnceLock<Option<PreparedSuite>> = OnceLock::new();
@@ -296,11 +296,11 @@ impl PreparedSuite {
         let (_, payload, _) =
             envelope(archive.index.metadata(&archive.bytes)).map_err(|e| invalid(&self.path, e))?;
         let object = archive.index.object(&archive.bytes).map(<[u8]>::to_vec);
-        let shared = (checks == BodyChecks::Staged
-            && object.is_none()
-            && !crate::env::daemon_serving()
-            && std::env::var_os("FLUX_EXPERIMENT_SHARED_BUILTIN_MIR").is_some())
-        .then_some(&archive.bytes);
+        // A process that compiles once keeps the whole archive instead of
+        // copying its MIR records. The daemon keeps only the records.
+        let shared =
+            (checks == BodyChecks::Staged && object.is_none() && !crate::env::daemon_serving())
+                .then_some(&archive.bytes);
         let mut suite = decode_payload_with(payload, object, checks, work, shared)
             .map_err(|e| invalid(&self.path, e))?;
         suite.compiler = self.compiler.hash;
@@ -617,6 +617,45 @@ enum BodyChecks {
     Staged,
 }
 
+/// Decodes independent parts on the threads this job may use. The results are
+/// in part order, and the first part that fails gives the error.
+fn decode_parts<T: Send>(
+    count: usize,
+    decode: impl Fn(usize) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            if part >= count {
+                return done;
+            }
+            done.push((part, decode(part)));
+        }
+    };
+    let workers = flux_codegen::workers::limit().get().min(count);
+    let mut done = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..workers)
+            .map_while(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        let mut done = work();
+        for helper in helpers {
+            done.extend(helper.join().expect("built-in decoder panicked"));
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(part, _)| *part);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 pub type InterfaceWork<'a> = &'a mut dyn FnMut(&SourceDb, &ItemTree, &Signatures);
 
 fn decode_payload_with(
@@ -639,42 +678,45 @@ fn decode_payload_with(
     let signatures = d.blob().map_err(|e| e.to_string())?;
     let budget = d.share_allocation_budget();
     let mut hir = Decoder::new(hir).with_allocation_budget(budget.clone());
-    let sources = flux_hir::flib::read_builtin_sources(&mut hir).map_err(|e| e.to_string())?;
+    let sources = measured("sources-and-names", || {
+        let sources = flux_hir::flib::read_builtin_sources(&mut hir).map_err(|e| e.to_string())?;
+        hir.finish().map_err(|e| e.to_string())?;
+        Ok(sources)
+    })?;
     d.ids = hir.ids.clone();
-    let decode_hir = || {
-        measured("hir-and-sources", || {
-            let result = sources.read_items(&mut hir).map_err(|e| e.to_string())?;
-            hir.finish().map_err(|e| e.to_string())?;
-            Ok(result)
-        })
-    };
-    let decode_types = || {
-        measured("types-and-signatures", || {
-            let mut types =
-                Decoder::with_ids(signatures, d.ids.clone()).with_allocation_budget(budget.clone());
-            DecodedSignatureRows::decode(&mut types).map_err(|e| e.to_string())
-        })
-    };
-    let (hir, rows) = if std::env::var_os("FLUX_EXPERIMENT_PARALLEL_BUILTIN_PREFIX").is_some()
-        && std::thread::available_parallelism().is_ok_and(|jobs| jobs.get() > 1)
-    {
-        std::thread::scope(|scope| {
-            match std::thread::Builder::new()
-                .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, decode_types)
-            {
-                Ok(types) => (
-                    decode_hir(),
-                    types.join().expect("built-in signature worker panicked"),
-                ),
-                Err(_) => (decode_hir(), decode_types()),
+    let mut types = Decoder::with_ids(signatures, d.ids.clone());
+    let types_parts = DecodedSignatureRows::parts(&mut types).map_err(|e| e.to_string())?;
+    types.finish().map_err(|e| e.to_string())?;
+    enum Rows {
+        Items(flux_hir::flib::BuiltinRows),
+        Types(DecodedSignatureRows),
+    }
+    let (mut item_rows, mut type_rows) = (Vec::new(), Vec::new());
+    let rows = measured("items-and-signatures", || {
+        decode_parts(sources.parts() + types_parts.len(), |part| {
+            match part.checked_sub(sources.parts()) {
+                None => sources.read_part(part).map(Rows::Items),
+                Some(part) => {
+                    let mut types = Decoder::with_ids(types_parts[part], hir.ids.clone())
+                        .with_allocation_budget(budget.clone());
+                    DecodedSignatureRows::decode_part(&mut types).map(Rows::Types)
+                }
             }
+            .map_err(|e| e.to_string())
         })
-    } else {
-        (decode_hir(), decode_types())
-    };
-    let (db, items) = hir?;
-    let mut sigs = rows?.finish(&items);
+    })?;
+    for rows in rows {
+        match rows {
+            Rows::Items(rows) => item_rows.push(rows),
+            Rows::Types(rows) => type_rows.push(rows),
+        }
+    }
+    let (db, items) = measured("join-items", || {
+        sources.assemble(item_rows).map_err(|e| e.to_string())
+    })?;
+    let mut sigs = measured("join-signatures", || {
+        Ok(DecodedSignatureRows::join(type_rows).finish(&items))
+    })?;
     sigs.freeze();
     let decode_mir = |d: &mut Decoder<'_>| {
         let mut mir = empty_mir();
@@ -857,7 +899,7 @@ pub fn stage_with_strategy(
         .map_err(|e| e.to_string())?;
     e.independent_records(|e| flux_hir::flib::write_builtin_suite(&hir.items, &db, e))
         .map_err(|e| e.to_string())?;
-    e.independent_records(|e| typed.sigs.encode_flib(e))
+    e.independent_records(|e| typed.sigs.encode_flib_parts(&hir.items, e))
         .map_err(|e| e.to_string())?;
     mir.encode_builtin_suite(&mut e, &hir.items, &typed.sigs)
         .map_err(|e| e.to_string())?;

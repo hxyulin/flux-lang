@@ -5,15 +5,87 @@
 //! decoded checked MIR, and its HIR bodies cannot be lowered again.
 use std::sync::Arc;
 
-use super::{Decode, Decoder, Encode, Encoder, Error, IdMap};
+use super::{AllocationBudget, Decode, Decoder, Encode, Encoder, Error, IdMap, SymbolTable};
 use crate::def_map::Scope;
+use crate::item_tree::{
+    AssocItem, Const, Function, Impl, ImplTarget, Module, Struct, Trait, TypeAlias, Uses,
+};
+use crate::macros::{MacroDef, MacroScope};
 use crate::{FileId, ItemTree, SourceDb};
 use flux_arena::LayeredArena;
+use flux_intern::Symbol;
+use rustc_hash::FxHashMap;
+use std::ops::Range;
 
-const MAGIC: &str = "FLUX-BUILTIN-HIR-7";
+const MAGIC: &str = "FLUX-BUILTIN-HIR-8";
 
-fn write_arena<T: Encode>(arena: &LayeredArena<T>, e: &mut Encoder) -> Result<(), Error> {
-    for (_, value) in arena.iter() {
+/// How many rows of one table a part holds at most. The loader decodes parts
+/// on several threads, so a part should take a fraction of a millisecond.
+const PART_ROWS: usize = 1024;
+
+/// One piece of the suite's records, which decodes without the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    Modules(Range<usize>),
+    Functions(Range<usize>),
+    Structs(Range<usize>),
+    Traits(Range<usize>),
+    Impls(Range<usize>),
+    Consts(Range<usize>),
+    TypeAliases(Range<usize>),
+    Scopes(Range<usize>),
+    /// Macros and their scopes share hygiene contexts.
+    Macros,
+    Uses,
+    Assoc,
+    /// Every other table.
+    Tables,
+}
+
+impl Part {
+    /// The parts of a suite with these item counts, in file order.
+    fn all(counts: &[usize; 11]) -> Vec<Self> {
+        let mut parts = vec![Self::Tables, Self::Macros, Self::Uses, Self::Assoc];
+        let mut split = |rows: usize, part: fn(Range<usize>) -> Self| {
+            let starts = (0..rows).step_by(PART_ROWS);
+            parts.extend(starts.map(|start| part(start..rows.min(start + PART_ROWS))));
+        };
+        split(counts[1], Self::Modules);
+        split(counts[1], Self::Scopes);
+        split(counts[2], Self::Functions);
+        split(counts[3], Self::Structs);
+        split(counts[4], Self::Traits);
+        split(counts[5], Self::Impls);
+        split(counts[6], Self::Consts);
+        split(counts[7], Self::TypeAliases);
+        parts
+    }
+}
+
+/// The decoded records of one part of the suite.
+pub struct BuiltinRows(Rows);
+
+enum Rows {
+    Modules(Vec<Module>),
+    Functions(Vec<Function>),
+    Structs(Vec<Struct>),
+    Traits(Vec<Trait>),
+    Impls(Vec<Impl>),
+    Consts(Vec<Const>),
+    TypeAliases(Vec<TypeAlias>),
+    Scopes(Vec<Arc<Scope>>),
+    Macros(LayeredArena<MacroDef>, LayeredArena<MacroScope>),
+    Uses(Uses),
+    Assoc(FxHashMap<(ImplTarget, Symbol), Vec<AssocItem>>),
+    Tables(Box<ItemTree>),
+}
+
+fn write_rows<'a, T: Encode + 'a>(
+    rows: impl Iterator<Item = &'a T>,
+    range: &Range<usize>,
+    e: &mut Encoder,
+) -> Result<(), Error> {
+    for value in rows.skip(range.start).take(range.len()) {
         value.encode(e)?;
     }
     Ok(())
@@ -24,6 +96,29 @@ fn read_arena<T: Decode>(count: usize, d: &mut Decoder<'_>) -> Result<LayeredAre
         arena.alloc(T::decode(d)?);
     }
     Ok(arena)
+}
+
+// Every table that has no part of its own.
+macro_rules! tables {
+    ($apply:ident) => {
+        $apply!(
+            sized_dispatch,
+            native_libraries,
+            trait_impls,
+            trait_fns,
+            block_modules,
+            anon_consts,
+            lang_traits,
+            lang_enums,
+            panic_fn,
+            lang_fns,
+            ctor_fns,
+            default_variants,
+            macro_names,
+            exported_macros,
+            macro_prelude
+        );
+    };
 }
 /// Identities of the compiler-owned libraries, in dependency order.
 pub const BUILTIN_CRATE_NAMES: [&str; 4] = ["core", "alloc", "std", "proc_macro"];
@@ -119,53 +214,65 @@ pub fn write_builtin_suite(items: &ItemTree, db: &SourceDb, e: &mut Encoder) -> 
         file.range_base.encode(e)?;
         file.expansion_of.encode(e)?;
     }
-    let previous = e.trusted_builtin_suite;
-    e.trusted_builtin_suite = true;
-    e.symbols = Some(Default::default());
-    let result = write_records(items, e);
-    e.symbols = None;
-    e.trusted_builtin_suite = previous;
-    result
+    let parts = Part::all(&counts);
+    // The first pass only finds the names, so that every part can refer to
+    // one table.
+    let mut names = Encoder::with_ids(e.ids.clone());
+    names.trusted_builtin_suite = true;
+    names.symbols = Some(Default::default());
+    for part in &parts {
+        write_part(items, part, &mut names)?;
+    }
+    let mut names = names.symbols.unwrap_or_default();
+    let mut ordered = vec![Symbol::intern(""); names.len()];
+    for (&name, &index) in &names {
+        ordered[index as usize] = name;
+    }
+    ordered.encode(e)?;
+    for part in &parts {
+        e.independent_records(|e| {
+            e.trusted_builtin_suite = true;
+            e.symbols = Some(std::mem::take(&mut names));
+            let result = write_part(items, part, e);
+            names = e.symbols.take().unwrap_or_default();
+            result
+        })?;
+    }
+    if names.len() != ordered.len() {
+        return Err(Error("builtin suite names changed while writing"));
+    }
+    Ok(())
 }
-fn write_records(items: &ItemTree, e: &mut Encoder) -> Result<(), Error> {
+fn write_part(items: &ItemTree, part: &Part, e: &mut Encoder) -> Result<(), Error> {
+    match part {
+        Part::Modules(rows) => write_rows(items.modules.values(), rows, e),
+        Part::Functions(rows) => write_rows(items.functions.values(), rows, e),
+        Part::Structs(rows) => write_rows(items.structs.values(), rows, e),
+        Part::Traits(rows) => write_rows(items.traits.values(), rows, e),
+        Part::Impls(rows) => write_rows(items.impls.values(), rows, e),
+        Part::Consts(rows) => write_rows(items.consts.values(), rows, e),
+        Part::TypeAliases(rows) => write_rows(items.type_aliases.values(), rows, e),
+        Part::Scopes(rows) => write_rows(items.def_map.scopes.iter().map(Arc::as_ref), rows, e),
+        Part::Macros => {
+            write_rows(items.macros.values(), &(0..items.macros.len()), e)?;
+            write_rows(
+                items.macro_scopes.values(),
+                &(0..items.macro_scopes.len()),
+                e,
+            )
+        }
+        Part::Uses => items.uses.encode(e),
+        Part::Assoc => items.assoc.encode(e),
+        Part::Tables => write_tables(items, e),
+    }
+}
+fn write_tables(items: &ItemTree, e: &mut Encoder) -> Result<(), Error> {
     items.crates.encode(e)?;
-    macro_rules! arena {($($field:ident),*)=>{$(write_arena(&items.$field,e)?;)*};}
-    arena!(
-        modules,
-        functions,
-        structs,
-        traits,
-        impls,
-        consts,
-        type_aliases,
-        macros,
-        macro_scopes
-    );
-    macro_rules! fields {($($field:ident),*)=>{$(items.$field.encode(e)?;)*};}
-    fields!(
-        sized_dispatch,
-        uses,
-        native_libraries,
-        assoc,
-        trait_impls,
-        trait_fns,
-        block_modules,
-        anon_consts,
-        lang_traits,
-        lang_enums,
-        panic_fn,
-        lang_fns,
-        ctor_fns,
-        default_variants,
-        macro_names,
-        exported_macros,
-        macro_prelude
-    );
+    macro_rules! encode {($($field:ident),*)=>{$(items.$field.encode(e)?;)*};}
+    tables!(encode);
     let mut files: Vec<_> = items.files.keys().copied().collect();
     files.sort_by_key(|id| id.0);
     files.encode(e)?;
-    let scopes: Vec<_> = items.def_map.scopes.iter().map(Arc::as_ref).collect();
-    scopes.encode(e)?;
     items.def_map.prelude.encode(e)?;
     items.def_map.std_prelude.encode(e)?;
     items.def_map.prelude_2018.encode(e)?;
@@ -181,16 +288,27 @@ fn write_records(items: &ItemTree, e: &mut Encoder) -> Result<(), Error> {
 /// Restores trusted compiler libraries into an empty database with exact prefix IDs.
 /// Only call after the enclosing artifact's compiler identity has been verified.
 pub fn read_builtin_suite(d: &mut Decoder<'_>) -> Result<(SourceDb, ItemTree), Error> {
-    read_builtin_sources(d)?.read_items(d)
+    let sources = read_builtin_sources(d)?;
+    let rows = (0..sources.parts())
+        .map(|part| sources.read_part(part))
+        .collect::<Result<_, _>>()?;
+    sources.assemble(rows)
 }
 
-/// Source coordinates and item counts shared by the HIR and signature readers.
-pub struct BuiltinSources {
+/// Source coordinates, names and item counts shared by the suite's readers,
+/// with the records that each part still has to decode.
+pub struct BuiltinSources<'a> {
     counts: [usize; 11],
     db: SourceDb,
+    ids: IdMap,
+    budget: AllocationBudget,
+    symbols: Arc<[Symbol]>,
+    parts: Vec<(Part, &'a [u8])>,
 }
 
-pub fn read_builtin_sources(d: &mut Decoder<'_>) -> Result<BuiltinSources, Error> {
+/// Reads everything in front of the suite's item records, and where each part
+/// of those records is.
+pub fn read_builtin_sources<'a>(d: &mut Decoder<'a>) -> Result<BuiltinSources<'a>, Error> {
     if String::decode(d)? != MAGIC {
         return Err(Error("invalid builtin HIR suite magic"));
     }
@@ -226,18 +344,90 @@ pub fn read_builtin_sources(d: &mut Decoder<'_>) -> Result<BuiltinSources, Error
             d.ids.add_source_range(id.0, base, end);
         }
     }
-    Ok(BuiltinSources { counts, db })
+    let symbols = Vec::<Symbol>::decode(d)?.into();
+    let parts = Part::all(&counts)
+        .into_iter()
+        .map(|part| Ok((part, d.blob()?)))
+        .collect::<Result<_, Error>>()?;
+    Ok(BuiltinSources {
+        counts,
+        db,
+        ids: d.ids.clone(),
+        budget: d.share_allocation_budget(),
+        symbols,
+        parts,
+    })
 }
 
-impl BuiltinSources {
-    pub fn read_items(self, d: &mut Decoder<'_>) -> Result<(SourceDb, ItemTree), Error> {
-        let previous = d.trusted_builtin_suite;
+impl BuiltinSources<'_> {
+    /// How many parts the item records have. They decode in any order.
+    pub fn parts(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Decodes one part of the item records.
+    pub fn read_part(&self, part: usize) -> Result<BuiltinRows, Error> {
+        let (part, bytes) = &self.parts[part];
+        let mut d =
+            Decoder::with_ids(bytes, self.ids.clone()).with_allocation_budget(self.budget.clone());
         d.trusted_builtin_suite = true;
-        d.symbols = Some(Vec::new());
-        let result = read_records(&self.counts, &self.db, d);
-        d.symbols = None;
-        d.trusted_builtin_suite = previous;
-        let mut items = result?;
+        d.symbols = Some(SymbolTable::Complete(self.symbols.clone()));
+        let rows = match part {
+            Part::Modules(rows) => Rows::Modules(d.records(rows.len())?),
+            Part::Functions(rows) => Rows::Functions(d.records(rows.len())?),
+            Part::Structs(rows) => Rows::Structs(d.records(rows.len())?),
+            Part::Traits(rows) => Rows::Traits(d.records(rows.len())?),
+            Part::Impls(rows) => Rows::Impls(d.records(rows.len())?),
+            Part::Consts(rows) => Rows::Consts(d.records(rows.len())?),
+            Part::TypeAliases(rows) => Rows::TypeAliases(d.records(rows.len())?),
+            Part::Scopes(rows) => {
+                let scopes = d.records::<Scope>(rows.len())?;
+                Rows::Scopes(scopes.into_iter().map(Arc::new).collect())
+            }
+            Part::Macros => Rows::Macros(
+                read_arena(self.counts[8], &mut d)?,
+                read_arena(self.counts[9], &mut d)?,
+            ),
+            Part::Uses => Rows::Uses(Decode::decode(&mut d)?),
+            Part::Assoc => Rows::Assoc(Decode::decode(&mut d)?),
+            Part::Tables => Rows::Tables(Box::new(read_tables(&self.counts, &self.db, &mut d)?)),
+        };
+        d.finish()?;
+        Ok(BuiltinRows(rows))
+    }
+
+    /// Joins the rows of every part, given in part order.
+    pub fn assemble(self, rows: Vec<BuiltinRows>) -> Result<(SourceDb, ItemTree), Error> {
+        if rows.len() != self.parts.len() {
+            return Err(Error("incomplete builtin suite"));
+        }
+        let mut items = ItemTree::default();
+        for BuiltinRows(rows) in rows {
+            match rows {
+                // The first part, which the others then fill.
+                Rows::Tables(tables) => items = *tables,
+                Rows::Macros(macros, scopes) => {
+                    items.macros = macros;
+                    items.macro_scopes = scopes;
+                }
+                Rows::Uses(uses) => items.uses = uses,
+                Rows::Assoc(assoc) => items.assoc = assoc,
+                Rows::Modules(rows) => items.modules.append(rows),
+                Rows::Functions(rows) => items.functions.append(rows),
+                Rows::Structs(rows) => items.structs.append(rows),
+                Rows::Traits(rows) => items.traits.append(rows),
+                Rows::Impls(rows) => items.impls.append(rows),
+                Rows::Consts(rows) => items.consts.append(rows),
+                Rows::TypeAliases(rows) => items.type_aliases.append(rows),
+                Rows::Scopes(rows) => items.def_map.scopes.extend(rows),
+            }
+        }
+        items.module_children = items
+            .modules
+            .values()
+            .filter_map(|module| Some((module.parent?, module.name)))
+            .collect();
+        items.uses.freeze();
         roles(&items)?;
         items.core = items.counts();
         items.artifact_builtins = true;
@@ -257,7 +447,7 @@ impl BuiltinSources {
         Ok((SourceDb::with_files(self.db.all_files()), items))
     }
 }
-fn read_records(
+fn read_tables(
     counts: &[usize; 11],
     db: &SourceDb,
     d: &mut Decoder<'_>,
@@ -267,42 +457,8 @@ fn read_records(
     if items.crates.len() != counts[0] {
         return Err(Error("builtin crate count mismatch"));
     }
-    items.modules = read_arena(counts[1], d)?;
-    items.module_children.extend(
-        items
-            .modules
-            .values()
-            .filter_map(|module| Some((module.parent?, module.name))),
-    );
-    items.functions = read_arena(counts[2], d)?;
-    items.structs = read_arena(counts[3], d)?;
-    items.traits = read_arena(counts[4], d)?;
-    items.impls = read_arena(counts[5], d)?;
-    items.consts = read_arena(counts[6], d)?;
-    items.type_aliases = read_arena(counts[7], d)?;
-    items.macros = read_arena(counts[8], d)?;
-    items.macro_scopes = read_arena(counts[9], d)?;
-    macro_rules! fields {($($field:ident),*)=>{$(items.$field=Decode::decode(d)?;)*};}
-    fields!(
-        sized_dispatch,
-        uses,
-        native_libraries,
-        assoc,
-        trait_impls,
-        trait_fns,
-        block_modules,
-        anon_consts,
-        lang_traits,
-        lang_enums,
-        panic_fn,
-        lang_fns,
-        ctor_fns,
-        default_variants,
-        macro_names,
-        exported_macros,
-        macro_prelude
-    );
-    items.uses.freeze();
+    macro_rules! decode {($($field:ident),*)=>{$(items.$field=Decode::decode(d)?;)*};}
+    tables!(decode);
     let files = Vec::<FileId>::decode(d)?;
     for id in files {
         if id.0 as usize >= db.files().count() {
@@ -312,7 +468,6 @@ fn read_records(
             return Err(Error("duplicate builtin source"));
         }
     }
-    items.def_map.scopes = Vec::<Scope>::decode(d)?.into_iter().map(Arc::new).collect();
     items.def_map.prelude = Decode::decode(d)?;
     items.def_map.std_prelude = Decode::decode(d)?;
     items.def_map.prelude_2018 = Decode::decode(d)?;

@@ -4,7 +4,7 @@ mod allocations;
 mod archive;
 mod builtin_suite;
 pub use builtin_suite::{
-    BUILTIN_CRATE_NAMES, BuiltinSources, read_builtin_sources, read_builtin_suite,
+    BUILTIN_CRATE_NAMES, BuiltinRows, BuiltinSources, read_builtin_sources, read_builtin_suite,
     write_builtin_suite,
 };
 mod digest;
@@ -459,6 +459,25 @@ impl Encoder {
     }
 }
 
+/// The names that a stream's symbol references resolve to.
+#[derive(Debug)]
+enum SymbolTable {
+    /// The names that appeared inline so far.
+    Seen(Vec<Symbol>),
+    /// Every name of the stream, read before its records.
+    Complete(std::sync::Arc<[Symbol]>),
+}
+
+impl SymbolTable {
+    fn get(&self, index: u32) -> Option<Symbol> {
+        let symbols = match self {
+            Self::Seen(symbols) => symbols.as_slice(),
+            Self::Complete(symbols) => symbols,
+        };
+        symbols.get(index as usize).copied()
+    }
+}
+
 /// A bounded metadata reader. Lengths and nesting are checked before allocation.
 #[derive(Debug)]
 pub struct Decoder<'a> {
@@ -470,7 +489,7 @@ pub struct Decoder<'a> {
     position: usize,
     depth: u32,
     pub ids: IdMap,
-    symbols: Option<Vec<Symbol>>,
+    symbols: Option<SymbolTable>,
     contexts: BTreeMap<u32, u32>,
     groups: BTreeMap<u32, u32>,
     types: Vec<Option<(u32, u32)>>,
@@ -886,8 +905,7 @@ impl Decode for Symbol {
             && let Some(symbols) = &d.symbols
         {
             return symbols
-                .get((code & !SYMBOL_REFERENCE) as usize)
-                .copied()
+                .get(code & !SYMBOL_REFERENCE)
                 .ok_or(Error("invalid metadata symbol reference"));
         }
         let length = code as usize;
@@ -897,7 +915,7 @@ impl Decode for Symbol {
         let text =
             std::str::from_utf8(d.read(length)?).map_err(|_| Error("invalid metadata utf-8"))?;
         let symbol = Symbol::intern(text);
-        if let Some(symbols) = &mut d.symbols
+        if let Some(SymbolTable::Seen(symbols)) = &mut d.symbols
             && symbols.len() < MAX_RECORD_LENGTH
         {
             symbols.push(symbol);
@@ -918,13 +936,13 @@ fn archive_symbols_reuse_only_preceding_names() {
     assert_eq!(&bytes[inline_length..], &SYMBOL_REFERENCE.to_le_bytes());
 
     let mut decoder = Decoder::new(&bytes);
-    decoder.symbols = Some(Vec::new());
+    decoder.symbols = Some(SymbolTable::Seen(Vec::new()));
     assert_eq!(Symbol::decode(&mut decoder), Ok(name));
     assert_eq!(Symbol::decode(&mut decoder), Ok(name));
     decoder.finish().unwrap();
 
     let mut decoder = Decoder::new(&bytes[inline_length..]);
-    decoder.symbols = Some(Vec::new());
+    decoder.symbols = Some(SymbolTable::Seen(Vec::new()));
     assert_eq!(
         Symbol::decode(&mut decoder),
         Err(Error("invalid metadata symbol reference"))

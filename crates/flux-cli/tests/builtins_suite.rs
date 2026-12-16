@@ -463,8 +463,6 @@ fn main() { fail(); }
                 command.arg("build").arg(&file).arg("-o").arg(&executable);
                 if source {
                     command.env("FLUX_BUILTINS_SOURCE", "1");
-                } else {
-                    command.env("FLUX_EXPERIMENT_PARALLEL_BUILTIN_PREFIX", "1");
                 }
                 if mir_only {
                     command.env("FLUX_BUILTINS_MIR_ONLY", "1");
