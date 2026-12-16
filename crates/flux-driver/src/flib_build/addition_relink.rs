@@ -139,6 +139,7 @@ pub fn link(
             objects: &own,
             specialization: None,
             image_revisions: None,
+            native_ahead: None,
         },
         &mut timings,
     )?;

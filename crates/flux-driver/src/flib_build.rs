@@ -451,6 +451,9 @@ pub fn compile_native_pipelined(
         retain_checked_build,
         ..
     } = mode;
+    let native_ahead = (kind == CrateType::Bin && !metadata_only && !checked_only)
+        .then(|| crate::native_link::Ahead::start(&options.native_link(native)))
+        .flatten();
     let independent_libraries = kind == CrateType::Lib
         && !options.optimized()
         && input.host_macros.is_none()
@@ -1484,6 +1487,7 @@ pub fn compile_native_pipelined(
                         objects: &objects,
                         specialization: Some(&specializations),
                         image_revisions: None,
+                        native_ahead: native_ahead.as_ref(),
                     },
                     &mut timings,
                     None,
@@ -1571,6 +1575,7 @@ pub fn compile_native_pipelined(
                     objects: &[],
                     specialization: None,
                     image_revisions: None,
+                    native_ahead: native_ahead.as_ref(),
                 },
                 &mut timings,
             ) {
@@ -1916,6 +1921,7 @@ pub fn compile_native_pipelined(
                 target,
                 options,
                 effective_native: &effective_native,
+                native_ahead: native_ahead.as_ref(),
                 dependency_objects: &state.objects,
                 object: object.as_deref(),
                 linked,
@@ -2437,6 +2443,8 @@ struct ExecutableLink<'a, Bytes> {
     specialization: Option<&'a specialization_object::Specializations>,
     /// Objects and dependencies in link order, excluding the selected builtins.
     image_revisions: Option<&'a [Option<crate::artifact_cache::ImageObjectRevision>]>,
+    /// Native inputs that a helper thread started loading before codegen.
+    native_ahead: Option<&'a crate::native_link::Ahead>,
 }
 
 struct LinkedExecutable {
@@ -2445,22 +2453,12 @@ struct LinkedExecutable {
     output_digest: Option<[u8; 32]>,
 }
 
-struct PreparedNativeLink {
-    resolved: flux_codegen::ResolvedMacosLink,
-    snapshot: crate::native_link::Snapshot,
-}
-
 fn matching_native(
     native: &flux_codegen::NativeLink,
     prior: &crate::native_link::Snapshot,
-) -> Option<PreparedNativeLink> {
-    let resolved = match crate::native_link::daemon_sdk() {
-        Some(sdk) => flux_codegen::ResolvedMacosLink::resolve_in_sdk(native, sdk),
-        None => flux_codegen::ResolvedMacosLink::resolve(native),
-    }
-    .ok()?;
-    let snapshot = crate::native_link::Snapshot::from_resolved(native, resolved.inputs()).ok()?;
-    (prior == &snapshot).then_some(PreparedNativeLink { resolved, snapshot })
+) -> Option<crate::native_link::Prepared> {
+    let prepared = crate::native_link::Prepared::load(native, crate::native_link::daemon_sdk())?;
+    (prior == &prepared.snapshot).then_some(prepared)
 }
 
 struct DemandSpecialization<'a> {
@@ -3366,6 +3364,7 @@ fn relink_demand(
         objects: &[],
         specialization: None,
         image_revisions: None,
+        native_ahead: None,
     };
     let probe_key = specialization_probe_key(inputs.link, options)?;
     // The previous link resolved every live reference with this payload.
@@ -3705,6 +3704,7 @@ pub fn reuse_executable(
             objects: &objects,
             specialization: None,
             image_revisions: revisions.as_deref(),
+            native_ahead: None,
         },
         &mut timings,
     )?;
@@ -3771,7 +3771,7 @@ fn link_executable(
 fn link_executable_with_prepared_native(
     link: ExecutableLink<'_, impl AsRef<[u8]>>,
     timings: &mut crate::build::Timings,
-    prepared: Option<PreparedNativeLink>,
+    prepared: Option<crate::native_link::Prepared>,
     rebuilt_entry: bool,
     _root_bridge: Option<(String, [u8; 32])>,
 ) -> Result<LinkedExecutable, String> {
@@ -3908,41 +3908,47 @@ fn link_executable_with_prepared_native(
 fn link_native_executable(
     link: ExecutableLink<'_, impl AsRef<[u8]>>,
     timings: &mut crate::build::Timings,
-    prepared: Option<PreparedNativeLink>,
+    prepared: Option<crate::native_link::Prepared>,
 ) -> Result<LinkedExecutable, String> {
-    let (warnings, native) = if let Some(PreparedNativeLink { resolved, snapshot }) = prepared {
-        // The specialization proof and this link use the same loaded native
-        // libraries. Recheck the path inputs before publishing as usual.
-        let warnings = timings
-            .time("link with resolved native inputs", || {
-                with_executable_inputs(&link, |inputs| resolved.write(inputs, link.output))
-            })
-            .map_err(|e| e.to_string())?;
-        let native = timings.time("native link inputs after", || {
-            snapshot.is_fresh().then_some(snapshot)
-        });
-        (warnings, native)
-    } else {
-        let native_before = timings.time("native link inputs before", || {
-            crate::native_link::Snapshot::capture(link.native).ok()
-        });
-        let (warnings, consumed_native) = timings
-            .time("link", || {
-                with_executable_inputs(&link, |inputs| {
-                    flux_codegen::link_objects_with_inputs(
-                        inputs,
-                        link.target,
-                        link.output,
-                        link.native,
-                    )
+    let prepared = prepared.or_else(|| {
+        let ahead = link.native_ahead?;
+        timings.time("native link inputs before", || ahead.inputs(link.native))
+    });
+    let (warnings, native) =
+        if let Some(crate::native_link::Prepared { resolved, snapshot }) = prepared {
+            // The snapshot describes the native libraries that are already
+            // loaded. Recheck the path inputs before publishing as usual.
+            let sdk = resolved.sdk().to_owned();
+            let warnings = timings
+                .time("link with resolved native inputs", || {
+                    with_executable_inputs(&link, |inputs| resolved.write(inputs, link.output))
                 })
-            })
-            .map_err(|e| e.to_string())?;
-        let native = timings.time("native link inputs after", || {
-            stable_native(link.native, &consumed_native, native_before)
-        });
-        (warnings, native)
-    };
+                .map_err(|e| e.to_string())?;
+            let native = timings.time("native link inputs after", || {
+                snapshot.is_fresh_in(&sdk).then_some(snapshot)
+            });
+            (warnings, native)
+        } else {
+            let native_before = timings.time("native link inputs before", || {
+                crate::native_link::Snapshot::capture(link.native).ok()
+            });
+            let (warnings, consumed_native) = timings
+                .time("link", || {
+                    with_executable_inputs(&link, |inputs| {
+                        flux_codegen::link_objects_with_inputs(
+                            inputs,
+                            link.target,
+                            link.output,
+                            link.native,
+                        )
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let native = timings.time("native link inputs after", || {
+                stable_native(link.native, &consumed_native, native_before)
+            });
+            (warnings, native)
+        };
     // The writer of a whole program's lowering summaries ran beside the link.
     crate::backend_units::finish_summaries();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -706,6 +706,11 @@ impl ResolvedMacosLink {
         native::darwin_at(native, sdk).map(Self)
     }
 
+    /// The SDK these inputs came from.
+    pub fn sdk(&self) -> &Path {
+        &self.0.sdk
+    }
+
     /// Describes the loaded inputs, including the resolved exports and archives.
     pub fn inputs(&self) -> NativeLinkInputs {
         self.0.inputs()
