@@ -2,8 +2,7 @@
 //! of them into calls.
 //!
 //! Under `panic=unwind`, lowering gives every call that MIR cleans up after a
-//! landing pad. keel inlines neither into a function with a landing pad nor
-//! at an invoke, and its `call-contracts` pass only reads `nounwind`; nothing
+//! landing pad. keel's `call-contracts` pass only reads `nounwind`; nothing
 //! infers it. Most small generic functions cannot panic, so this removes most
 //! landing pads before the optimizer runs.
 //!

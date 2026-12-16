@@ -2591,6 +2591,7 @@ impl<'a> Ctx<'a> {
             panic_block: None,
             unwind_action: flux_mir::UnwindAction::Unreachable,
             exception_slot: None,
+            landing_blocks: FxHashMap::default(),
             cleanup_propagates: None,
             cleanups: None,
         };
@@ -2758,6 +2759,8 @@ struct Lower<'a, 'c, 'f> {
     panic_block: Option<Block>,
     unwind_action: flux_mir::UnwindAction,
     exception_slot: Option<Value>,
+    /// The landing pad of each cleanup target and clause, or of termination.
+    landing_blocks: FxHashMap<(Option<flux_mir::BasicBlock>, bool), Block>,
     cleanup_propagates: Option<Vec<bool>>,
     cleanups: Option<unwind::Cleanups>,
 }

@@ -112,8 +112,8 @@ selected at process startup. A variant staged by another compiler is not reused.
 ## Native lowering
 
 The codegen API accepts unwind MIR and lowers exceptional calls to Keel invoke
-instructions. Separate landing-pad blocks store the exception pointer before
-entering shared MIR cleanup. Resume calls `_Unwind_Resume`; terminating cleanup
+instructions. Calls with the same cleanup share one landing-pad block, which
+stores the exception pointer before entering the MIR cleanup. Resume calls `_Unwind_Resume`; terminating cleanup
 uses a catch-all pad so destructors run even without an outer handler. Indirect
 calls use cached typed forwarding functions because the pinned Keel lacks an
 indirect invoke instruction. Trait-object drops use this path too.

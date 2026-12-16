@@ -263,8 +263,15 @@ impl Lower<'_, '_, '_> {
                 return self.b.ins().call(callee, &arguments);
             }
         };
+        // Invokes with the same cleanup share one landing pad. A value that
+        // differs between them reaches it as an argument on the unwind edge.
+        let key = match action {
+            UnwindAction::Cleanup(target) => (Some(target), catch_all),
+            _ => (None, catch_all),
+        };
         let normal = self.b.create_block();
-        let landing = self.b.create_block();
+        let shared = self.landing_blocks.get(&key).copied();
+        let landing = shared.unwrap_or_else(|| self.b.create_block());
         let call = self.b.ins().build(InstData::Invoke {
             func: callee,
             args: keel_ir::CallArgs::from(arguments.to_vec()),
@@ -279,27 +286,30 @@ impl Lower<'_, '_, '_> {
                 },
             ]),
         });
-        self.b.switch_to_block(landing);
-        let pad = self.b.ins().build(InstData::LandingPad {
-            clauses: vec![if catch_all {
-                Clause::Catch(None)
-            } else {
-                Clause::Cleanup
-            }],
-        });
-        let exception = self.b.function().inst_results(pad)[0];
-        let slot = self
-            .exception_slot
-            .expect("exceptional body has an exception slot");
-        self.b
-            .ins()
-            .store_with_flags(exception, slot, aligned(Type::Ptr));
-        match action {
-            UnwindAction::Cleanup(target) => {
-                self.b.ins().jump(self.blocks[target.index()], &[]);
+        if shared.is_none() {
+            self.landing_blocks.insert(key, landing);
+            self.b.switch_to_block(landing);
+            let pad = self.b.ins().build(InstData::LandingPad {
+                clauses: vec![if catch_all {
+                    Clause::Catch(None)
+                } else {
+                    Clause::Cleanup
+                }],
+            });
+            let exception = self.b.function().inst_results(pad)[0];
+            let slot = self
+                .exception_slot
+                .expect("exceptional body has an exception slot");
+            self.b
+                .ins()
+                .store_with_flags(exception, slot, aligned(Type::Ptr));
+            match action {
+                UnwindAction::Cleanup(target) => {
+                    self.b.ins().jump(self.blocks[target.index()], &[]);
+                }
+                UnwindAction::Terminate => self.abort_unwind(),
+                _ => unreachable!("only cleanup and terminate create landing pads"),
             }
-            UnwindAction::Terminate => self.abort_unwind(),
-            _ => unreachable!("only cleanup and terminate create landing pads"),
         }
         self.b.switch_to_block(normal);
         call
