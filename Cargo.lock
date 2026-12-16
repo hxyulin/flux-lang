@@ -373,6 +373,7 @@ dependencies = [
  "flux-proc-macro",
  "flux-syntax",
  "flux-ty",
+ "flux-ty-ir",
  "object",
  "rustix",
  "serde",

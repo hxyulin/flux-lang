@@ -17,7 +17,7 @@ use flux_intern::Symbol;
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 
-const MAGIC: &str = "FLUX-BUILTIN-HIR-8";
+const MAGIC: &str = "FLUX-BUILTIN-HIR-9";
 
 /// How many rows of one table a part holds at most. The loader decodes parts
 /// on several threads, so a part should take a fraction of a millisecond.
@@ -282,6 +282,13 @@ fn write_tables(items: &ItemTree, e: &mut Encoder) -> Result<(), Error> {
     if !items.def_map.failed_imports.is_empty() {
         return Err(Error("builtin suite has failed imports"));
     }
+    items.builtin_ordinals.is_some().encode(e)?;
+    if let Some(ordinals) = &items.builtin_ordinals {
+        for (count, repeated) in ordinals.counts.iter().zip(&ordinals.repeated) {
+            count.encode(e)?;
+            repeated.encode(e)?;
+        }
+    }
     Ok(())
 }
 
@@ -474,5 +481,16 @@ fn read_tables(
     items.def_map.std_prelude_2018 = Decode::decode(d)?;
     items.def_map.prelude_2021 = Decode::decode(d)?;
     items.def_map.std_prelude_2021 = Decode::decode(d)?;
+    if bool::decode(d)? {
+        let mut ordinals = crate::BuiltinOrdinals::default();
+        for (count, repeated) in ordinals.counts.iter_mut().zip(&mut ordinals.repeated) {
+            *count = Decode::decode(d)?;
+            *repeated = Decode::decode(d)?;
+        }
+        if ordinals.counts != [counts[3], counts[4], counts[2], counts[6]].map(|n| n as u32) {
+            return Err(Error("builtin ordinal count mismatch"));
+        }
+        items.builtin_ordinals = Some(Arc::new(ordinals));
+    }
     Ok(items)
 }

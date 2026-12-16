@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use flux_hir::flib::{Encode, Encoder, IdKind, IdMap};
 use flux_hir::{CrateId, ItemTree};
+use flux_intern::Symbol;
 use rustc_hash::FxHashMap;
 
 use crate::{ClosureId, ClosureOwner, Ty, TyKind};
@@ -14,21 +15,15 @@ pub type CrateHashes = Vec<(CrateId, [u8; 32])>;
 #[derive(Debug, Default)]
 struct CachedKeys {
     crates: FxHashMap<CrateId, Box<[u8]>>,
-    ordinals: [Vec<u32>; 4],
-    seen: [FxHashMap<(CrateId, String), u32>; 4],
+    /// The definitions seen so far. An item tree can grow between two keys.
+    indices: [(PathIndex, PathGroups); 4],
+    paths: DefinitionPaths,
     keys: FxHashMap<(u8, u32), Box<[u8]>>,
 }
 
 impl CachedKeys {
     fn clear(&mut self) {
-        self.crates.clear();
-        for o in &mut self.ordinals {
-            o.clear();
-        }
-        for s in &mut self.seen {
-            s.clear();
-        }
-        self.keys.clear();
+        *self = Self::default();
     }
 
     fn key(
@@ -41,53 +36,217 @@ impl CachedKeys {
         let slot = DefinitionKeys::slot(kind)?;
         if !self.keys.contains_key(&(slot, raw)) {
             let krate = definition_crate(items, kind, raw)?;
-            let ordinal = self.ordinal(items, kind, slot, raw)?;
+            let (index, groups) = &mut self.indices[usize::from(slot)];
+            if raw >= index.end() {
+                index.extend(items, kind, groups);
+            }
+            let ordinal = self.paths.ordinal(items, kind, raw, index)?;
             if let std::collections::hash_map::Entry::Vacant(entry) = self.crates.entry(krate) {
                 let prefix = crate_identity(items, hashes, krate)?;
                 entry.insert(prefix.into());
             }
-            let prefix = &self.crates[&krate];
-            let key = definition_key_after(items, prefix, kind, raw, ordinal as usize)?;
+            let path = self.paths.get(items, kind, raw)?;
+            let key = definition_key_after(&self.crates[&krate], path, kind, ordinal as usize)?;
             self.keys.insert((slot, raw), key.into());
         }
         Ok(&self.keys[&(slot, raw)])
     }
+}
 
+/// What two definitions of one kind have in common if their paths are equal.
+/// Comparing it is much cheaper than writing the paths of all definitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PathGroup {
+    krate: CrateId,
+    /// The innermost module. A block goes by the name of its function.
+    in_block: bool,
+    module: Option<Symbol>,
+    /// The trait of a trait's items, or the one its `impl` block names.
+    owner: u8,
+    trait_: Option<Symbol>,
+    name: Option<Symbol>,
+}
+
+type PathGroups = FxHashMap<PathGroup, u32>;
+
+fn path_group(items: &ItemTree, kind: IdKind, raw: u32) -> PathGroup {
+    let (module, owner, name) = match kind {
+        IdKind::Struct => {
+            let item = &items.structs[flux_hir::StructId::from_raw(raw)];
+            (item.loc.module, None, Some(item.name))
+        }
+        IdKind::Trait => {
+            let item = &items.traits[flux_hir::TraitId::from_raw(raw)];
+            (item.loc.module, None, Some(item.name))
+        }
+        IdKind::Function => {
+            let item = &items.functions[flux_hir::FunctionId::from_raw(raw)];
+            (item.loc.module, item.owner, Some(item.name))
+        }
+        _ => {
+            let item = &items.consts[flux_hir::ConstId::from_raw(raw)];
+            // The name of an anonymous constant has modules in it, so only
+            // its path can tell it from another one of the crate.
+            let name = item
+                .name
+                .filter(|name| item.anon.is_none() && name.as_str() != "_");
+            if name.is_none() {
+                return PathGroup {
+                    krate: items.modules[item.loc.module].krate,
+                    in_block: false,
+                    module: None,
+                    owner: 0,
+                    trait_: None,
+                    name: None,
+                };
+            }
+            (item.loc.module, item.owner, name)
+        }
+    };
+    let module = &items.modules[module];
+    let (owner, trait_) = match owner {
+        None => (0, None),
+        Some(flux_hir::Owner::Trait(id)) => (1, Some(items.traits[id].name)),
+        Some(flux_hir::Owner::Impl(id)) => {
+            let bound = items.impls[id].trait_ref.as_ref();
+            (2, bound.and_then(|b| b.path.segments.last().copied()))
+        }
+    };
+    PathGroup {
+        krate: module.krate,
+        in_block: module.block.is_some(),
+        module: match module.block {
+            Some(block) => block.function.map(|f| items.functions[f].name),
+            None => Some(module.name),
+        },
+        owner,
+        trait_,
+        name,
+    }
+}
+
+/// Finds the earlier definitions that can have the same path as a later one.
+#[derive(Debug, Default)]
+struct PathIndex {
+    /// The index of the definitions before `start`, if they need one.
+    base: Option<Arc<PathIndex>>,
+    start: u32,
+    /// The closest earlier definition in the same group, or `u32::MAX`.
+    earlier: Vec<u32>,
+}
+
+impl PathIndex {
+    fn build(items: &ItemTree, kind: IdKind, base: Option<Arc<Self>>) -> Self {
+        let mut index = Self {
+            start: base.as_ref().map_or(0, |base| base.end()),
+            base,
+            earlier: Vec::new(),
+        };
+        index.extend(items, kind, &mut PathGroups::default());
+        index
+    }
+
+    fn end(&self) -> u32 {
+        self.start + self.earlier.len() as u32
+    }
+
+    /// Adds the definitions that follow the indexed ones. The staged suite
+    /// already numbered the definitions of the built-in crates.
+    fn extend(&mut self, items: &ItemTree, kind: IdKind, groups: &mut PathGroups) {
+        if self.earlier.is_empty() && self.base.is_none() {
+            self.start = numbered_definitions(items, kind);
+        }
+        let end = definition_count(items, kind);
+        self.earlier.reserve((end - self.end()) as usize);
+        for raw in self.end()..end {
+            let earlier = groups.insert(path_group(items, kind, raw), raw);
+            self.earlier.push(earlier.unwrap_or(u32::MAX));
+        }
+    }
+
+    fn earlier(&self, raw: u32) -> Option<u32> {
+        match raw.checked_sub(self.start) {
+            Some(offset) => Some(self.earlier[offset as usize]).filter(|&raw| raw != u32::MAX),
+            None => self.base.as_ref()?.earlier(raw),
+        }
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self.earlier.as_slice())
+    }
+}
+
+/// Definition paths that a key or a comparison needed.
+#[derive(Debug, Default)]
+struct DefinitionPaths(FxHashMap<(u8, u32), Box<str>>);
+
+impl DefinitionPaths {
+    fn get(&mut self, items: &ItemTree, kind: IdKind, raw: u32) -> Result<&str, &'static str> {
+        let slot = DefinitionKeys::slot(kind)?;
+        Ok(match self.0.entry((slot, raw)) {
+            std::collections::hash_map::Entry::Occupied(path) => path.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(definition_path(items, kind, raw)?.into())
+            }
+        })
+    }
+
+    /// How many earlier definitions of its crate share the path of `raw`.
     fn ordinal(
         &mut self,
         items: &ItemTree,
         kind: IdKind,
-        slot: u8,
         raw: u32,
+        index: &PathIndex,
     ) -> Result<u32, &'static str> {
-        let idx = usize::from(slot);
-        let target = raw as usize;
-        let len = match kind {
-            IdKind::Struct => items.structs.len(),
-            IdKind::Trait => items.traits.len(),
-            IdKind::Function => items.functions.len(),
-            IdKind::Const => items.consts.len(),
-            _ => return Err("unsupported type definition kind"),
-        };
-        if target >= len {
-            return Err("invalid type definition");
+        if raw < numbered_definitions(items, kind)
+            && let Some(numbered) = &items.builtin_ordinals
+        {
+            return Ok(numbered.get(usize::from(DefinitionKeys::slot(kind)?), raw));
         }
-        let ordinals = &mut self.ordinals[idx];
-        if target >= ordinals.len() {
-            let start = ordinals.len();
-            ordinals.resize(len, 0);
-            let seen = &mut self.seen[idx];
-            for (r, slot) in ordinals.iter_mut().enumerate().take(len).skip(start) {
-                let r_u32 = r as u32;
-                let krate = definition_crate(items, kind, r_u32)?;
-                let path = definition_path(items, kind, r_u32)?;
-                let count = seen.entry((krate, path)).or_default();
-                *slot = *count;
-                *count += 1;
+        let mut count = 0;
+        let mut earlier = index.earlier(raw);
+        if earlier.is_some() {
+            let path: Box<str> = self.get(items, kind, raw)?.into();
+            while let Some(other) = earlier {
+                count += u32::from(*self.get(items, kind, other)? == *path);
+                earlier = index.earlier(other);
             }
         }
-        Ok(ordinals[target])
+        Ok(count)
     }
+}
+
+/// How many definitions of `kind` the staged suite numbered.
+fn numbered_definitions(items: &ItemTree, kind: IdKind) -> u32 {
+    match (&items.builtin_ordinals, DefinitionKeys::slot(kind)) {
+        (Some(numbered), Ok(slot)) => numbered.counts[usize::from(slot)],
+        _ => 0,
+    }
+}
+
+/// The path ordinals of every definition of the built-in crates, for the
+/// suite to record.
+pub fn builtin_ordinals(items: &ItemTree) -> Result<flux_hir::BuiltinOrdinals, &'static str> {
+    let mut ordinals = flux_hir::BuiltinOrdinals::default();
+    for kind in [
+        IdKind::Struct,
+        IdKind::Trait,
+        IdKind::Function,
+        IdKind::Const,
+    ] {
+        let slot = usize::from(DefinitionKeys::slot(kind)?);
+        let index = PathIndex::build(items, kind, None);
+        let mut paths = DefinitionPaths::default();
+        ordinals.counts[slot] = definition_count(items, kind);
+        for raw in 0..ordinals.counts[slot] {
+            let ordinal = paths.ordinal(items, kind, raw, &index)?;
+            if ordinal != 0 {
+                ordinals.repeated[slot].push((raw, ordinal));
+            }
+        }
+    }
+    Ok(ordinals)
 }
 
 #[derive(Debug, Default)]
@@ -216,7 +375,8 @@ fn definition_key_inner(
         }
     };
     let prefix = crate_identity(items, hashes, krate)?;
-    definition_key_after(items, &prefix, kind, raw, ordinal)
+    let path = definition_path(items, kind, raw)?;
+    definition_key_after(&prefix, &path, kind, ordinal)
 }
 
 /// The crate that defines definition `raw` of `kind`.
@@ -280,7 +440,7 @@ fn crate_identity(
     Ok(e.into_bytes())
 }
 
-fn definition_name(items: &ItemTree, kind: IdKind, raw: u32) -> Option<flux_intern::Symbol> {
+fn definition_name(items: &ItemTree, kind: IdKind, raw: u32) -> Option<Symbol> {
     match kind {
         IdKind::Struct => Some(items.structs[flux_hir::StructId::from_raw(raw)].name),
         IdKind::Trait => Some(items.traits[flux_hir::TraitId::from_raw(raw)].name),
@@ -348,20 +508,17 @@ fn definition_path(items: &ItemTree, kind: IdKind, raw: u32) -> Result<String, &
     Ok(path.join("::"))
 }
 
-/// The key of definition `raw` of `kind`, whose crate's identity is
-/// `prefix`. `ordinal` tells apart the crate's definitions with one path.
+/// The key of a definition of `kind` with this path, whose crate's identity
+/// is `prefix`. `ordinal` tells apart the crate's definitions with one path.
 fn definition_key_after(
-    items: &ItemTree,
     prefix: &[u8],
+    path: &str,
     kind: IdKind,
-    raw: u32,
     ordinal: usize,
 ) -> Result<Vec<u8>, &'static str> {
     let mut e = Encoder::new();
     e.write(prefix);
-    definition_path(items, kind, raw)?
-        .encode(&mut e)
-        .map_err(|_| "invalid definition path")?;
+    path.encode(&mut e).map_err(|_| "invalid definition path")?;
     let tag = match kind {
         IdKind::Struct => 0u8,
         IdKind::Trait => 1,
@@ -387,13 +544,15 @@ pub struct DefinitionKeys<'a> {
     crates: Vec<Option<Box<[u8]>>>,
     ordinals: DefinitionOrdinals,
     prefix: Option<&'a DefinitionOrdinalPrefix>,
+    paths: DefinitionPaths,
     keys: FxHashMap<(u8, u32), Box<[u8]>>,
 }
 
-/// Crate-local path ordinals by raw index. The four tables are initialized on
-/// demand and can be shared by workers using the same item tables.
+/// What numbers the definitions with one path in a crate. The four indices
+/// are initialized on demand and can be shared by workers using the same item
+/// tables.
 #[derive(Clone, Default)]
-pub struct DefinitionOrdinals(Arc<[OnceLock<Arc<[u32]>>; 4]>);
+pub struct DefinitionOrdinals(Arc<[OnceLock<Arc<PathIndex>>; 4]>);
 
 /// Path ordinals of the immutable item tables of loaded dependencies.
 pub struct DefinitionOrdinalPrefix {
@@ -418,8 +577,8 @@ impl DefinitionOrdinalPrefix {
             && items.consts.shares_frozen_prefix(&self.items.consts)
     }
 
-    fn ordinals(&self, kind: IdKind, slot: usize) -> &[u32] {
-        self.ordinals.0[slot].get_or_init(|| compute_ordinals(&self.items, kind, &[]))
+    fn index(&self, kind: IdKind, slot: usize) -> &Arc<PathIndex> {
+        self.ordinals.0[slot].get_or_init(|| Arc::new(PathIndex::build(&self.items, kind, None)))
     }
 }
 
@@ -431,6 +590,7 @@ impl<'a> DefinitionKeys<'a> {
             crates: vec![None; items.crates.len()],
             ordinals: Default::default(),
             prefix: None,
+            paths: DefinitionPaths::default(),
             keys: FxHashMap::default(),
         }
     }
@@ -452,6 +612,7 @@ impl<'a> DefinitionKeys<'a> {
             crates: vec![None; self.crates.len()],
             ordinals: self.ordinals.clone(),
             prefix: self.prefix,
+            paths: DefinitionPaths::default(),
             keys: FxHashMap::default(),
         }
     }
@@ -463,7 +624,7 @@ impl<'a> DefinitionKeys<'a> {
             .0
             .iter()
             .filter_map(OnceLock::get)
-            .map(|table| std::mem::size_of_val(table.as_ref()))
+            .map(|index| index.size())
             .sum::<usize>();
         (bytes != 0 && bytes <= max_bytes).then(|| std::mem::take(&mut self.ordinals))
     }
@@ -483,12 +644,13 @@ impl<'a> DefinitionKeys<'a> {
         if !self.keys.contains_key(&(slot, raw)) {
             let items = self.items;
             let krate = definition_crate(items, kind, raw)?;
-            let ordinal = self.ordinals(kind)?[raw as usize];
+            let ordinal = self.ordinal(kind, raw)?;
             let prefix = match &mut self.crates[krate.0 as usize] {
                 Some(prefix) => prefix,
                 empty => empty.insert(crate_identity(items, self.hashes, krate)?.into()),
             };
-            let key = definition_key_after(items, prefix, kind, raw, ordinal as usize)?;
+            let path = self.paths.get(items, kind, raw)?;
+            let key = definition_key_after(prefix, path, kind, ordinal as usize)?;
             self.keys.insert((slot, raw), key.into());
         }
         Ok(&self.keys[&(slot, raw)])
@@ -516,9 +678,13 @@ impl<'a> DefinitionKeys<'a> {
         )
     }
 
-    /// How many earlier definitions of its crate share each definition's path,
-    /// by raw index.
-    pub fn ordinals(&self, kind: IdKind) -> Result<&[u32], &'static str> {
+    /// How many earlier definitions of its crate share this one's path.
+    pub fn ordinal(&mut self, kind: IdKind, raw: u32) -> Result<u32, &'static str> {
+        let index = Arc::clone(self.index(kind)?);
+        self.paths.ordinal(self.items, kind, raw, &index)
+    }
+
+    fn index(&self, kind: IdKind) -> Result<&Arc<PathIndex>, &'static str> {
         let items = self.items;
         let slot = usize::from(Self::slot(kind)?);
         Ok(self.ordinals.0[slot].get_or_init(|| {
@@ -530,8 +696,8 @@ impl<'a> DefinitionKeys<'a> {
                         .is_ok_and(|krate| krate.0 as usize >= prefix.items.crates.len())
                 })
             });
-            let prefix = prefix.map_or(&[][..], |prefix| prefix.ordinals(kind, slot));
-            compute_ordinals(items, kind, prefix)
+            let base = prefix.map(|prefix| Arc::clone(prefix.index(kind, slot)));
+            Arc::new(PathIndex::build(items, kind, base))
         }))
     }
 
@@ -555,21 +721,6 @@ fn definition_count(items: &ItemTree, kind: IdKind) -> u32 {
         _ => unreachable!("slot accepts these kinds only"),
     };
     u32::try_from(len).expect("definition table length fits a raw ID")
-}
-
-fn compute_ordinals(items: &ItemTree, kind: IdKind, prefix: &[u32]) -> Arc<[u32]> {
-    let len = definition_count(items, kind);
-    let mut ordinals = Vec::with_capacity(len as usize);
-    ordinals.extend_from_slice(prefix);
-    let mut seen: FxHashMap<(CrateId, String), u32> = FxHashMap::default();
-    for raw in prefix.len() as u32..len {
-        let krate = definition_crate(items, kind, raw).expect("an existing definition");
-        let path = definition_path(items, kind, raw).expect("slot accepts this kind");
-        let count = seen.entry((krate, path)).or_default();
-        ordinals.push(*count);
-        *count += 1;
-    }
-    ordinals.into()
 }
 
 /// Encodes a fully normalized type with process-independent references.
@@ -942,6 +1093,90 @@ mod tests {
         );
     }
 
+    const KINDS: [IdKind; 4] = [
+        IdKind::Struct,
+        IdKind::Trait,
+        IdKind::Function,
+        IdKind::Const,
+    ];
+
+    /// Numbers every definition by writing all paths.
+    fn written_ordinals(items: &ItemTree, kind: IdKind) -> Vec<u32> {
+        let mut seen: FxHashMap<(CrateId, String), u32> = FxHashMap::default();
+        (0..definition_count(items, kind))
+            .map(|raw| {
+                let krate = definition_crate(items, kind, raw).unwrap();
+                let path = definition_path(items, kind, raw).unwrap();
+                let count = seen.entry((krate, path)).or_default();
+                *count += 1;
+                *count - 1
+            })
+            .collect()
+    }
+
+    fn all_ordinals(keys: &mut DefinitionKeys<'_>, kind: IdKind) -> Vec<u32> {
+        (0..definition_count(keys.items, kind))
+            .map(|raw| keys.ordinal(kind, raw).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn grouped_ordinals_match_the_paths_of_every_definition() {
+        let mut db = flux_hir::SourceDb::new();
+        let root = db.add(
+            "/repeat/lib.rs",
+            "pub struct W<T>(T); pub trait T { fn f(); const C: u8; }\n\
+             impl W<u8> { fn a() { const X: u8 = 1; fn g() {} } fn b() {} }\n\
+             impl W<u16> { fn a() {} fn b() {} }\n\
+             impl T for W<u8> { fn f() {} const C: u8 = 1; }\n\
+             impl T for W<u16> { fn f() {} const C: u8 = 2; }\n\
+             const _: () = { fn g() {} }; const _: () = { fn g() {} };\n\
+             static S: [u8; 1 + 1] = [0; 1 + 1];\n\
+             enum E { A = 1, B = 1 + 1 }\n\
+             mod m { pub fn a() { { fn g() {} } { fn g() {} } } pub enum E { A = 3 } }\n\
+             mod n { pub fn a() { fn g() {} } pub mod m { pub fn a() {} } }\n",
+        );
+        let sources = [flux_hir::SourceCrate {
+            root,
+            name: Symbol::intern("repeat"),
+            dependencies: vec![],
+        }];
+        let items = flux_hir::lower_sources(&mut db, &sources).items;
+        let mut builtins = flux_hir::Core::get().hir().items.clone();
+        builtins.builtin_ordinals = None;
+        for items in [&items, &builtins] {
+            let mut keys = DefinitionKeys::new(items, &[]);
+            let mut cached = CachedKeys::default();
+            for (slot, kind) in KINDS.into_iter().enumerate() {
+                let expected = written_ordinals(items, kind);
+                assert!(expected.iter().any(|&ordinal| ordinal != 0) || slot < 2);
+                assert_eq!(all_ordinals(&mut keys, kind), expected, "{kind:?}");
+                let (index, groups) = &mut cached.indices[slot];
+                index.extend(items, kind, groups);
+                for (raw, &ordinal) in expected.iter().enumerate() {
+                    let found = cached.paths.ordinal(items, kind, raw as u32, index);
+                    assert_eq!(found, Ok(ordinal), "{kind:?} {raw}");
+                }
+            }
+        }
+        // A program on a staged suite reads the built-in crates' numbers.
+        let recorded = builtin_ordinals(&builtins).unwrap();
+        let mut staged = items;
+        assert!(staged.functions.len() > builtins.functions.len());
+        staged.builtin_ordinals = Some(Arc::new(recorded));
+        for kind in KINDS {
+            let mut keys = DefinitionKeys::new(&staged, &[]);
+            assert_eq!(
+                all_ordinals(&mut keys, kind),
+                written_ordinals(&staged, kind)
+            );
+            assert_eq!(
+                keys.index(kind).unwrap().start,
+                definition_count(&builtins, kind)
+            );
+        }
+    }
+
     #[test]
     fn shared_prefix_ordinals_match_fresh_numbering() {
         let mut db = flux_hir::SourceDb::new();
@@ -974,16 +1209,13 @@ mod tests {
         )
         .items;
         let compare = |items: &ItemTree| {
-            let reused = DefinitionKeys::new(items, &[]).with_prefix(&prefix);
+            let mut reused = DefinitionKeys::new(items, &[]).with_prefix(&prefix);
             assert!(reused.prefix.is_some());
-            let fresh = DefinitionKeys::new(items, &[]);
-            for kind in [
-                IdKind::Function,
-                IdKind::Struct,
-                IdKind::Const,
-                IdKind::Trait,
-            ] {
-                assert_eq!(reused.ordinals(kind), fresh.ordinals(kind));
+            for kind in KINDS {
+                assert_eq!(
+                    all_ordinals(&mut reused, kind),
+                    written_ordinals(items, kind)
+                );
             }
         };
         compare(&items);
@@ -994,8 +1226,8 @@ mod tests {
         compare(&items);
         assert_eq!(
             DefinitionKeys::new(&items, &[])
-                .ordinals(IdKind::Function)
-                .unwrap()[duplicate.index()],
+                .ordinal(IdKind::Function, duplicate.into_raw())
+                .unwrap(),
             1
         );
     }
@@ -1065,9 +1297,9 @@ mod tests {
                 IdKind::Function,
                 IdKind::Const,
             ] {
-                assert!(std::ptr::eq(
-                    keys.ordinals(kind).unwrap(),
-                    worker.ordinals(kind).unwrap()
+                assert!(Arc::ptr_eq(
+                    keys.index(kind).unwrap(),
+                    worker.index(kind).unwrap()
                 ));
             }
             for (id, s) in items.structs.iter() {

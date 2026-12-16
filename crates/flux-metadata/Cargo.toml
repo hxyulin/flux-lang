@@ -15,6 +15,7 @@ flux-mir.workspace = true
 flux-proc-macro.workspace = true
 flux-syntax.workspace = true
 flux-ty.workspace = true
+flux-ty-ir.workspace = true
 
 object = { version = "0.36", default-features = false, features = ["read", "std"] }
 rustix = { version = "1", features = ["fs"] }

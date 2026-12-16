@@ -19,7 +19,7 @@ use crate::flib::executable::{CheckMethod, CheckedIdentity, ExecutableIdentity};
 use crate::flib::{Archive, ArchiveIndex, write_atomic};
 
 const MAGIC: &[u8; 8] = b"FLUXSUIT";
-const VERSION: u32 = 23;
+const VERSION: u32 = 24;
 const NAME: &str = "flux-builtins.flib";
 const UNWIND_NAME: &str = "flux-builtins-unwind.flib";
 static ABORT: OnceLock<Option<PreparedSuite>> = OnceLock::new();
@@ -897,7 +897,11 @@ pub fn stage_with_strategy(
         .map(|bytes| digest(bytes).to_vec())
         .encode(&mut e)
         .map_err(|e| e.to_string())?;
-    e.independent_records(|e| flux_hir::flib::write_builtin_suite(&hir.items, &db, e))
+    let mut items = hir.items.clone();
+    items.builtin_ordinals = Some(Arc::new(flux_ty_ir::type_identity::builtin_ordinals(
+        &items,
+    )?));
+    e.independent_records(|e| flux_hir::flib::write_builtin_suite(&items, &db, e))
         .map_err(|e| e.to_string())?;
     e.independent_records(|e| typed.sigs.encode_flib_parts(&hir.items, e))
         .map_err(|e| e.to_string())?;

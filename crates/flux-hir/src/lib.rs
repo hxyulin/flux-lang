@@ -54,14 +54,15 @@ pub use body::{
 };
 pub use flux_syntax::ast::{ArithOp, BinaryOp, CmpOp, LogicOp, UnaryOp};
 pub use item_tree::{
-    Abi, ArrayLen, ArrayLenKind, AssocBinding, AssocBound, AssocItem, Bound, Const, ConstId,
-    CrateData, CrateId, Derive, Discriminant, DynRef, Field, Function, FunctionId, GenericArgs,
-    GenericParam, Generics, Impl, ImplId, ImplTarget, ImplTraitRef, ImplType, InlineHint,
-    ItemCounts, ItemLoc, ItemTree, LifetimeParam, LifetimeRef, MISPLACED_BINDING, Module, ModuleId,
-    NativeKind, NativeLibrary, OutlivesPredicate, Owner, Param, ParamKind, Path, PathAnchor, QSelf,
-    SizedDispatch, Struct, StructId, StructKind, Trait, TraitId, TraitType, TypeAlias, TypeAliasId,
-    TypeOutlives, TypeRef, UseCapture, Variant, VariantData, Visibility, WherePredicate,
-    array_target, enables_target_feature, is_primitive, raw_ptr_target, slice_target,
+    Abi, ArrayLen, ArrayLenKind, AssocBinding, AssocBound, AssocItem, Bound, BuiltinOrdinals,
+    Const, ConstId, CrateData, CrateId, Derive, Discriminant, DynRef, Field, Function, FunctionId,
+    GenericArgs, GenericParam, Generics, Impl, ImplId, ImplTarget, ImplTraitRef, ImplType,
+    InlineHint, ItemCounts, ItemLoc, ItemTree, LifetimeParam, LifetimeRef, MISPLACED_BINDING,
+    Module, ModuleId, NativeKind, NativeLibrary, OutlivesPredicate, Owner, Param, ParamKind, Path,
+    PathAnchor, QSelf, SizedDispatch, Struct, StructId, StructKind, Trait, TraitId, TraitType,
+    TypeAlias, TypeAliasId, TypeOutlives, TypeRef, UseCapture, Variant, VariantData, Visibility,
+    WherePredicate, array_target, enables_target_feature, is_primitive, raw_ptr_target,
+    slice_target,
 };
 pub use library::{Core, has_default_global, is_atomic_storage, owned_box};
 pub use lower::{LoweredBody, lower_body, lower_const, lower_function_body};

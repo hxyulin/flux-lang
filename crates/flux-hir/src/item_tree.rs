@@ -220,6 +220,8 @@ pub struct ItemTree {
     pub files: rustc_hash::FxHashMap<FileId, Arc<SourceFile>>,
     /// The ranges of the files that have their own, for `source_span`.
     span_index: std::sync::OnceLock<SpanIndex>,
+    /// What a staged suite recorded about the paths of its definitions.
+    pub builtin_ordinals: Option<Arc<BuiltinOrdinals>>,
     /// Diagnostic files retained by decoded crates, including body-only includes.
     pub(crate) artifact_files: rustc_hash::FxHashMap<CrateId, Vec<FileId>>,
     /// Exact invocation identities for source-level scope inheritance.
@@ -331,6 +333,24 @@ pub struct Module {
     /// items only code in it sees, and through which names are looked
     /// up in its parent. `self` and `super` skip it.
     pub block: Option<Block>,
+}
+
+/// How many earlier definitions of its crate share the path of a built-in
+/// definition, for structs, traits, functions and constants.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BuiltinOrdinals {
+    /// How many definitions of each kind the built-in crates have.
+    pub counts: [u32; 4],
+    /// The raw index and ordinal of each definition that repeats a path.
+    pub repeated: [Vec<(u32, u32)>; 4],
+}
+
+impl BuiltinOrdinals {
+    pub fn get(&self, kind: usize, raw: u32) -> u32 {
+        self.repeated[kind]
+            .binary_search_by_key(&raw, |&(raw, _)| raw)
+            .map_or(0, |at| self.repeated[kind][at].1)
+    }
 }
 
 /// What a block with items is in.
