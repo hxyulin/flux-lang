@@ -179,6 +179,9 @@ pub struct Relink {
     pub(crate) libraries: Vec<(String, u8)>,
     /// Hash of the global symbols the dependency objects define and need.
     pub(crate) symbols: [u8; 32],
+    /// Digest of the kept object of shared instances that the link reads.
+    #[serde(default)]
+    pub(crate) shared: Option<[u8; 32]>,
 }
 
 /// Backend files from resolving an executable's dependency specializations.

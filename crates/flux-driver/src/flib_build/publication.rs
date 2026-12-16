@@ -23,6 +23,8 @@ pub(super) struct ExecutableOutput<'a> {
     pub linked: Option<LinkedExecutable>,
     pub imported_symbols: Option<[u8; 32]>,
     pub own_files: Option<Option<Vec<crate::backend_units::ObjectFile>>>,
+    /// The link's inputs when it read an object of shared instances.
+    pub kept: Option<shared_instances::Kept>,
     pub demand_objects: Option<crate::artifact_cache::DemandObjects>,
 }
 
@@ -78,6 +80,7 @@ impl Publication<'_> {
             linked,
             imported_symbols,
             own_files,
+            kept,
             demand_objects,
         } = code;
         let LinkedExecutable {
@@ -117,25 +120,46 @@ impl Publication<'_> {
                 macro_freshness,
             )
         })?;
-        let relink = match own_files {
-            Some(files) if !options.optimized() => {
-                let symbols = match imported_symbols {
-                    Some(symbols) => Some(symbols),
-                    None => dependency_symbols(dependency_objects, None).ok(),
-                };
-                symbols.and_then(|symbols| {
-                    relink_inputs(
-                        output,
-                        files,
-                        object,
-                        dependency_objects,
-                        &hir.items.native_libraries,
-                        symbols,
-                    )
-                })
-            }
-            _ => None,
+        let (own_files, object, shared) = match &kept {
+            Some(kept) => (
+                Some(kept.files.clone()),
+                Some(kept.objects.as_slice()),
+                kept.shared,
+            ),
+            None => (own_files, object, None),
         };
+        let relink = || {
+            let files = own_files.filter(|_| !options.optimized())?;
+            let symbols = match imported_symbols {
+                Some(symbols) => symbols,
+                None => dependency_symbols(dependency_objects, None).ok()?,
+            };
+            relink_inputs(
+                output,
+                files,
+                object,
+                dependency_objects,
+                &hir.items.native_libraries,
+                symbols,
+                shared,
+            )
+        };
+        let (relink, output_digest) = timings.time("executable relink inputs", || {
+            if kept.is_none() || crate::backend_workers::limit().get() == 1 {
+                return (relink(), output_digest);
+            }
+            // Read the dependencies' symbols while this thread reads the
+            // executable for its record.
+            std::thread::scope(|scope| {
+                let helper = std::thread::Builder::new().spawn_scoped(scope, relink);
+                let digest =
+                    output_digest.or_else(|| crate::artifact_cache::hash_file(output).ok());
+                let relink = helper
+                    .ok()
+                    .and_then(|helper| helper.join().expect("relink input reader panicked"));
+                (relink, digest)
+            })
+        });
         timings.time("executable freshness record", || {
             crate::artifact_cache::record(
                 output,

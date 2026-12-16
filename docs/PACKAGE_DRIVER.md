@@ -329,13 +329,17 @@ stderr holds only the program's.
   of a library or of the built-ins whose type arguments name nothing of the
   executable's crate. Trait coherence makes it the same in every program with
   the same libraries. Flux lowers the object without loading the executable's
-  crate, and its key covers the libraries, the compiler, the built-ins and the
-  code generation options. After an edit of the executable Flux compiles the
-  functions that depend on the edited crate and links the kept object. An
-  instance that the object lacks is compiled with the executable. When more
-  than 256 of them repeat, the next build makes a new object. If a link finds
-  a symbol missing, for example after an edit calls a library function whose
-  instances no earlier link reached, Flux builds the object again.
+  crate. Its key covers the libraries' published hashes, the compiler, the
+  built-ins and the code generation options. A published hash covers every
+  body that another crate can compile, so an edit of a private library
+  function leaves the object valid. The executable's freshness record names
+  the object's digest, and such an edit links the executable again without
+  compiling it. After an edit of the executable Flux compiles the functions
+  that depend on the edited crate and links the kept object. An instance that
+  the object lacks is compiled with the executable. When more than 256 of them
+  repeat, the next build makes a new object. If a link finds a symbol missing,
+  for example after an edit calls a library function whose instances no earlier
+  link reached, Flux builds the object again.
   `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=0` compiles everything with the
   executable.
 - `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=1` selects an earlier form that keeps

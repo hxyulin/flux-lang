@@ -36,19 +36,24 @@ impl<'a> SharedInstances<'a> {
 
     /// Records `instance` if an object of shared instances can define it.
     pub(super) fn admit(&self, instance: Instance) -> bool {
+        let shared = self.can_define(instance);
+        if shared {
+            self.found.borrow_mut().insert(instance);
+        }
+        shared
+    }
+
+    /// Whether an object of shared instances can define `instance`.
+    pub(super) fn can_define(&self, instance: Instance) -> bool {
         let function = &self.items.functions[instance.function];
         // A linker name selects between definitions of the whole program.
-        let shared = !function.is_extern
+        !function.is_extern
             && function.has_body
             && function.intrinsic.is_none()
             && function.link_name.is_none()
             && !runtime_fallback(self.items, function)
             && !self.is_own(function.loc.module)
-            && instance.args.iter().all(|&ty| self.shares(ty));
-        if shared {
-            self.found.borrow_mut().insert(instance);
-        }
-        shared
+            && instance.args.iter().all(|&ty| self.shares(ty))
     }
 
     /// The admitted instances among `collected`, in its order.

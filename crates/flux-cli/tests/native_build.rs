@@ -54,13 +54,17 @@ impl Fixture {
         self.subcommand(executable, "build", args, value)
     }
     fn subcommand(&self, executable: &Path, name: &str, args: &[&str], value: &str) -> Command {
-        let mut paths = vec![self.path().join("tools")];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        let mut command = Command::new(executable);
+        let mut command = self.environment(Command::new(executable), value);
         command
             .args([name, "--offline", "--manifest-path"])
             .arg(self.path().join("Cargo.toml"))
-            .args(args)
+            .args(args);
+        command
+    }
+    fn environment(&self, mut command: Command, value: &str) -> Command {
+        let mut paths = vec![self.path().join("tools")];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        command
             .env("PATH", std::env::join_paths(paths).unwrap())
             .env("RUSTC", self.path().join("tools/rustc"))
             .env("CARGO", self.path().join("tools/cargo"))
@@ -1276,8 +1280,20 @@ fn native_executable_reuses_current_dependency_specializations() {
     );
     let compact_object = std::fs::read(&debug).unwrap();
     assert_ne!(compact_object[..32], debug_object[..32]);
+    // A private body is in the dependency's own object. The kept object
+    // holds only what the published interface identifies.
     helper(7);
-    let changed = build_debug("dependency edit", 29, true);
+    let changed = build_debug("private edit", 29, true);
+    assert!(
+        changed.contains("reused compiled dependency specializations"),
+        "{changed}"
+    );
+    assert_eq!(std::fs::read(&debug).unwrap(), compact_object);
+    let source = std::fs::read_to_string(f.path().join("helper/src/lib.rs")).unwrap();
+    let closure = source.replace("|value| value * 2", "|value| value * 3");
+    assert_ne!(source, closure);
+    f.write("helper/src/lib.rs", &closure);
+    let changed = build_debug("closure edit", 40, true);
     assert!(
         changed.contains("dependency specialization cache write"),
         "{changed}"
@@ -1348,7 +1364,10 @@ impl DebugApp {
         use std::io::BufRead;
 
         let socket = std::env::temp_dir().join(format!("fxapp-{}.sock", std::process::id()));
-        let mut child = Command::new(self.wrapper.with_file_name("fluxc"))
+        // A daemon serves only clients that have its environment.
+        let mut child = self
+            .f
+            .environment(Command::new(self.wrapper.with_file_name("fluxc")), "")
             .args(["package-driver", "daemon", "--no-watch"])
             .env_remove("FLUX_BUILTINS_SOURCE")
             .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
@@ -1463,6 +1482,50 @@ fn debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate() {
 
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn a_private_dependency_edit_links_the_kept_instances_again() {
+    let library = |private: &str, factor: u32| {
+        format!(
+            "fn private() -> u64 {{ {private} }}\n\
+             pub fn value() -> u64 {{ private() }}\n\
+             pub fn scale<T: Into<u64>>(value: T) -> u64 {{ value.into() * {factor} }}\n"
+        )
+    };
+    let app = DebugApp::new(&library("[1u64, 2].iter().sum()", 2));
+    let main = |label: &str| {
+        format!(
+            "fn main() {{\n\
+                 let items = vec![helper::value(), helper::scale(5u8)];\n\
+                 println!(\"{label} {{items:?}}\");\n\
+             }}\n"
+        )
+    };
+    app.writes(&main("a"), "a [3, 10]\n");
+    // The executable's own code and the kept instances stay as they are.
+    app.f
+        .write("helper/src/lib.rs", &library("[1u64, 3].iter().sum()", 2));
+    let log = app.build(&main("a"), "a [4, 10]\n");
+    assert!(log.contains("Relinked app"), "{log}");
+    assert_eq!(app.reuses(&main("b"), "b [4, 10]\n"), 0);
+    // This body needs an instance that nothing has compiled before.
+    let grown = "std::collections::BTreeSet::from([7u64, 9]).iter().sum()";
+    app.f.write("helper/src/lib.rs", &library(grown, 2));
+    let log = app.build(&main("b"), "b [16, 10]\n");
+    assert!(log.contains("Compiling app"), "{log}");
+    // A generic body is code of the kept instances.
+    app.f.write("helper/src/lib.rs", &library(grown, 3));
+    app.writes(&main("b"), "b [16, 15]\n");
+    // An object that does not match the executable's record is not linked.
+    let kept = (app.f.path()).join("target/flux/debug/app.dependency-specializations");
+    let mut bytes = std::fs::read(&kept).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&kept, bytes).unwrap();
+    app.f.write("helper/src/lib.rs", &library("5", 3));
+    let log = app.build(&main("b"), "b [5, 15]\n");
+    assert!(!log.contains("Relinked app"), "{log}");
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn a_daemon_links_debug_edits_against_the_dependencies_it_holds() {
     let library = "pub fn value() -> Vec<u32> { vec![4; 2] }\n\
          pub fn show<T: std::fmt::Debug>(value: T) -> String { format!(\"<{value:?}>\") }\n";
@@ -1482,7 +1545,9 @@ fn a_daemon_links_debug_edits_against_the_dependencies_it_holds() {
     }
     // A new body and a new generic function give the crate another archive of
     // the same length.
-    let edited = library.replace("4; 2", "5; 2").replace("<{value:?}>", "[{value:?}]");
+    let edited = library
+        .replace("4; 2", "5; 2")
+        .replace("<{value:?}>", "[{value:?}]");
     app.f.write("helper/src/lib.rs", &edited);
     let log = app.build(&main("c"), "c [[5, 5]]\n");
     assert!(!log.contains(held), "{log}");

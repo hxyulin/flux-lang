@@ -551,7 +551,13 @@ pub fn compile_native_pipelined(
     if capability == Capability::Object && !whole_program && !all_linkable {
         return Err("a dependency Fluxlib has no native object".into());
     }
-    let mut specialization_cache = specialization_checksums.as_deref().and_then(|checksums| {
+    let kept_checksums = shared_inputs.as_ref().and_then(shared_instances::checksums);
+    let object_checksums = if keep_shared {
+        kept_checksums.as_deref()
+    } else {
+        specialization_checksums.as_deref()
+    };
+    let mut specialization_cache = object_checksums.and_then(|checksums| {
         timings.time("dependency specialization cache read", || {
             specialization_object::Cache::open(
                 output,
@@ -1395,6 +1401,7 @@ pub fn compile_native_pipelined(
     // Set when an executable's own objects can be linked again later.
     let mut own_files = None;
     let mut imported_symbols = None;
+    let mut kept = None;
     let object = if metadata_only {
         None
     } else if let Some(objects) = independent_objects {
@@ -1473,7 +1480,11 @@ pub fn compile_native_pipelined(
                                 dependencies: &native_symbols,
                                 specializations: Some(specializations.symbols()),
                                 specialization_roots: None,
-                                defer_shared: false,
+                                shared: if keep_shared {
+                                    flux_codegen::SharedDefinitions::Kept
+                                } else {
+                                    flux_codegen::SharedDefinitions::Compile
+                                },
                             },
                             dependency_ordinals.as_deref(),
                             build_configuration.map(|_| flux_codegen::NativeRootReuse {
@@ -1501,7 +1512,7 @@ pub fn compile_native_pipelined(
                     eprintln!("the kept object lacks {count} shared instances");
                 }
                 let root_bridge = module.native_edit_bridge();
-                let (objects, _, _) =
+                let (objects, files, _) =
                     compile_executable_object(&mut module, target, output, options, &mut timings)
                         .ok()?;
                 let result = link_executable_with_prepared_native(
@@ -1525,6 +1536,11 @@ pub fn compile_native_pipelined(
                 .ok()?;
                 library_code = module.take_library_code();
                 native_roots = module.take_native_roots();
+                kept = (keep_shared && !outgrown).then(|| shared_instances::Kept {
+                    objects,
+                    files,
+                    shared: Some(specializations.revisions().1),
+                });
                 Some(result)
             })();
             if let Some(result) = result {
@@ -1545,7 +1561,7 @@ pub fn compile_native_pipelined(
             && let Some(dependencies) = &shared_inputs
             && let Some(compilation) = compilation
             && let Some(cache) = shared_cache.or_else(|| {
-                specialization_object::Cache::empty(specialization_checksums.as_deref()?, options)
+                specialization_object::Cache::empty(kept_checksums.as_deref()?, options)
             })
         {
             let required =
@@ -1575,7 +1591,10 @@ pub fn compile_native_pipelined(
                 native_ahead: native_ahead.as_ref(),
             };
             match shared_instances::build(inputs, link, &mut timings) {
-                Ok(result) => linked = Some(result),
+                Ok((result, inputs)) => {
+                    linked = Some(result);
+                    kept = Some(inputs);
+                }
                 Err(error) if options.timings => {
                     eprintln!("cannot keep shared instances: {error}");
                 }
@@ -2014,6 +2033,7 @@ pub fn compile_native_pipelined(
                 linked,
                 imported_symbols,
                 own_files,
+                kept,
                 demand_objects,
             },
             &mut timings,
@@ -2628,7 +2648,7 @@ fn specialize_on_demand(
                 dependencies: &native,
                 specializations: Some(symbols),
                 specialization_roots: None,
-                defer_shared: false,
+                shared: flux_codegen::SharedDefinitions::Compile,
             },
             link.options.object_options().optimization,
             parts,
@@ -3295,6 +3315,7 @@ fn relink_inputs<Bytes>(
     dependencies: &[(std::path::PathBuf, Bytes)],
     libraries: &[flux_hir::NativeLibrary],
     symbols: [u8; 32],
+    shared: Option<[u8; 32]>,
 ) -> Option<crate::artifact_cache::Relink> {
     let objects = match files {
         Some(files) => files,
@@ -3304,7 +3325,8 @@ fn relink_inputs<Bytes>(
             let mut path = output.as_os_str().to_owned();
             path.push(".relink.o");
             let path = std::path::PathBuf::from(path);
-            crate::flib::write_atomic(&path, object).ok()?;
+            // The record has the digest, so a lost write is a missing copy.
+            crate::flib::write_cache(&path, object).ok()?;
             vec![(path, *blake3::hash(object).as_bytes())]
         }
     };
@@ -3330,6 +3352,7 @@ fn relink_inputs<Bytes>(
             })
             .collect(),
         symbols,
+        shared,
     })
 }
 
@@ -3693,6 +3716,15 @@ pub fn reuse_executable(
     }) else {
         return Ok(None);
     };
+    // The executable was linked with the instances that the published hashes
+    // identify, and those are the same.
+    let shared = match relink.shared {
+        Some(payload) => match specialization_object::read_linked(output, payload) {
+            Some(object) => Some(object),
+            None => return Ok(None),
+        },
+        None => None,
+    };
     let ranged_read =
         cfg!(unix) && std::env::var_os("FLUX_EXPERIMENT_RELINK_OBJECT_RANGES").is_some();
     let mut reused_archives = 0;
@@ -3804,7 +3836,7 @@ pub fn reuse_executable(
             native: &effective_native,
             dependencies: &linked,
             objects: &objects,
-            specialization: None,
+            specialization: shared.as_ref(),
             image_revisions: revisions.as_deref(),
             native_ahead: None,
         },

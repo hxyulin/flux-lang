@@ -18,6 +18,27 @@ use super::{
 /// due for an object that has them.
 const MAX_REPEATED_INSTANCES: usize = 256;
 
+/// Identifies the code of every instance that the kept object can hold. A
+/// published hash covers the generic bodies and the closures of its crate, so
+/// a private edit of an unoptimized library leaves the object usable.
+pub(super) fn checksums(dependencies: &semantic::DependencyInputs) -> Option<Vec<u8>> {
+    let checksums = dependencies.identities();
+    if checksums.is_empty() {
+        // Without dependencies the instances come from the built-ins.
+        return crate::builtins::payload_checksum().map(|builtins| builtins.to_vec());
+    }
+    Some(checksums)
+}
+
+/// What linking the executable again needs beside the dependencies.
+pub(super) struct Kept {
+    pub objects: Vec<Vec<u8>>,
+    /// Where the backend cached them, if it did.
+    pub files: Option<Vec<crate::backend_units::ObjectFile>>,
+    /// The digest of the object of shared instances.
+    pub shared: Option<[u8; 32]>,
+}
+
 /// Whether the kept object lacks so much that the next build replaces it.
 pub(super) fn outgrown(module: &flux_codegen::LoweredCrate) -> bool {
     module.repeated_instances() > MAX_REPEATED_INSTANCES
@@ -44,7 +65,7 @@ pub(super) fn build(
     inputs: Inputs<'_>,
     link: ExecutableLink<'_, impl AsRef<[u8]>>,
     timings: &mut crate::build::Timings,
-) -> Result<LinkedExecutable, String> {
+) -> Result<(LinkedExecutable, Kept), String> {
     let native = native_function_symbols(link.dependencies)?;
     let optimization = link.options.object_options().optimization;
     let (hir, typed, mir) = inputs.codegen;
@@ -63,7 +84,7 @@ pub(super) fn build(
                     dependencies: &native,
                     specializations: Some(&none),
                     specialization_roots: None,
-                    defer_shared: true,
+                    shared: flux_codegen::SharedDefinitions::Defer,
                 },
                 optimization,
                 Some(parts),
@@ -71,7 +92,7 @@ pub(super) fn build(
         })
         .map_err(|_| "cannot lower executable")?;
     let shared = std::mem::take(&mut module.required_instances);
-    let (objects, _, _) =
+    let (objects, files, _) =
         compile_executable_object(&mut module, link.target, link.output, link.options, timings)?;
     drop(module);
     let link = ExecutableLink {
@@ -115,7 +136,13 @@ pub(super) fn build(
         Ok((state, types, imported))
     })?;
     if imported.required_instances().is_empty() {
-        return link_executable(link, timings);
+        let result = link_executable(link, timings)?;
+        let kept = Kept {
+            objects,
+            files,
+            shared: None,
+        };
+        return Ok((result, kept));
     }
     let (hashes, crates) = specialization_crates(&state);
     let lowered = specialization_object::lower_dependencies(
@@ -156,5 +183,10 @@ pub(super) fn build(
         timings,
     )?;
     object.publish(output, timings);
-    Ok(result)
+    let kept = Kept {
+        objects,
+        files,
+        shared: Some(object.revisions().1),
+    };
+    Ok((result, kept))
 }

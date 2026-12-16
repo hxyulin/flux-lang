@@ -575,7 +575,7 @@ pub fn lower_linked_executable(
             dependencies: symbols,
             specializations: None,
             specialization_roots: None,
-            defer_shared: false,
+            shared: SharedDefinitions::Compile,
         },
         timings,
     )
@@ -587,9 +587,18 @@ pub struct NativeDefinitions<'a> {
     pub specializations: Option<&'a std::collections::HashSet<String>>,
     /// Linker-visible roots for dependency specialization lowering.
     pub specialization_roots: Option<&'a std::collections::HashSet<String>>,
-    /// Leaves the instances that do not depend on the executable's crate to
-    /// another object and lists them as requirements.
-    pub defer_shared: bool,
+    pub shared: SharedDefinitions,
+}
+
+/// What an executable does with the instances that do not depend on its crate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SharedDefinitions {
+    /// It compiles those that its native definitions lack.
+    Compile,
+    /// It leaves all of them to another object and lists them as requirements.
+    Defer,
+    /// `specializations` are the definitions of that other object.
+    Kept,
 }
 
 /// Lowers a dependency closure or an executable that links compiled specializations.
@@ -701,7 +710,7 @@ pub fn lower_native_entry(
             dependencies: &empty,
             specializations: Some(&empty),
             specialization_roots: None,
-            defer_shared: false,
+            shared: SharedDefinitions::Compile,
         }),
         optimization: Some(optimization),
         ..LowerOptions::default()
@@ -862,7 +871,10 @@ fn lower_inner(
     let mut symbols = Symbols::new(naming, keys);
     let admitted = std::cell::RefCell::new(FxHashSet::default());
     let shared = (provided_symbols.as_ref())
-        .filter(|definitions| definitions.defer_shared)
+        .filter(|definitions| definitions.shared == SharedDefinitions::Defer)
+        .map(|_| shared::SharedInstances::new(items));
+    let kept = (provided_symbols.as_ref())
+        .filter(|definitions| definitions.shared == SharedDefinitions::Kept)
         .map(|_| shared::SharedInstances::new(items));
     let native_leaf = |instance: Instance| {
         let Some(provided) = &provided_symbols else {
@@ -926,8 +938,17 @@ fn lower_inner(
                 let defined = |names: &std::collections::HashSet<String>| {
                     names.contains(&name) && reified.as_ref().is_none_or(|it| names.contains(it))
                 };
-                // Unoptimized code gains nothing from a copy of its own.
-                defined(names) || debug_optimization && defined(provided.dependencies)
+                match &kept {
+                    // Unoptimized code gains nothing from a copy of its own.
+                    // The executable still compiles what it compiled in the
+                    // build that made the object, so that the same source
+                    // gives the same executable.
+                    Some(kept) => {
+                        defined(provided.dependencies)
+                            || defined(names) && kept.can_define(instance)
+                    }
+                    None => defined(names),
+                }
             })
             || shared.as_ref().is_some_and(|shared| shared.admit(instance));
         if present {
@@ -1326,19 +1347,11 @@ fn lower_inner(
             admitted.len()
         );
     }
-    let repeated_instances = if debug_optimization
-        && shared.is_none()
-        && entry_only.is_none()
-        && compilation.is_some_and(|c| matches!(c.kind, OutputKind::Executable))
-        && (provided_symbols.as_ref()).is_some_and(|symbols| symbols.specializations.is_some())
-    {
-        let shared = shared::SharedInstances::new(items);
+    let repeated_instances = kept.as_ref().map_or(0, |kept| {
         (collected.instances.iter())
-            .filter(|&&instance| !admitted.contains(&instance) && shared.admit(instance))
+            .filter(|&&instance| !admitted.contains(&instance) && kept.can_define(instance))
             .count()
-    } else {
-        0
-    };
+    });
     let retain_native = library_reachability.is_some_and(|library| library.retain_code)
         && provided_symbols.is_none()
         && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_NATIVE_REUSE").is_some();
@@ -6039,7 +6052,7 @@ mod partition_identity_tests {
                     dependencies: &Default::default(),
                     specializations: None,
                     specialization_roots: None,
-                    defer_shared: false,
+                    shared: SharedDefinitions::Compile,
                 },
                 crate::ObjectOptimization::Tier(crate::OptimizationTier::None),
                 None,
@@ -6113,7 +6126,7 @@ mod partition_identity_tests {
                         dependencies: &Default::default(),
                         specializations: None,
                         specialization_roots: None,
-                        defer_shared: false,
+                        shared: SharedDefinitions::Compile,
                     },
                     None,
                     edit,

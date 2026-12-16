@@ -6,7 +6,7 @@ use object::{Object, ObjectSymbol, SymbolKind};
 
 use super::{
     BuildOptions, ExecutableLink, ProjectedLibrary, SourceInput, dependency_symbols,
-    link_executable, semantic,
+    link_executable, semantic, specialization_object,
 };
 
 pub enum Replacement<'a> {
@@ -33,6 +33,13 @@ pub fn link(
     };
     let Some(effective_native) = effective_native(options, native, &old) else {
         return Ok(false);
+    };
+    let shared = match old.shared {
+        Some(payload) => match specialization_object::read_linked(output, payload) {
+            Some(object) => Some(object),
+            None => return Ok(false),
+        },
+        None => None,
     };
 
     let (linked, range, checksums) = timings.time("read native archives", || {
@@ -102,7 +109,13 @@ pub fn link(
             return Some(true);
         }
         let (defined, needed) = symbols(linked.iter().map(|(_, bytes)| bytes.as_ref()))?;
-        let (own_symbols, own_needed) = symbols(own.iter().map(Vec::as_slice))?;
+        let shared = (shared.as_ref())
+            .map(|object| crate::flib::unpack_objects(object.bytes()))
+            .transpose()
+            .ok()?
+            .unwrap_or_default();
+        let own = own.iter().map(Vec::as_slice).chain(shared);
+        let (own_symbols, own_needed) = symbols(own)?;
         Some(
             new_defs
                 .keys()
@@ -137,7 +150,7 @@ pub fn link(
             native: &effective_native,
             dependencies: &refs,
             objects: &own,
-            specialization: None,
+            specialization: shared.as_ref(),
             image_revisions: None,
             native_ahead: None,
         },

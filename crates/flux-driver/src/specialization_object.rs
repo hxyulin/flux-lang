@@ -475,7 +475,7 @@ pub(super) fn lower_dependencies(
                         dependencies: native,
                         specializations: None,
                         specialization_roots: roots,
-                        defer_shared: false,
+                        shared: flux_codegen::SharedDefinitions::Compile,
                     },
                     optimization,
                     None,
@@ -557,6 +557,16 @@ fn read_specializations(path: &Path, key: [u8; 32], retain: bool) -> Option<Spec
         remember(&object.payload, Some(stamp));
     }
     Some(object)
+}
+
+/// Reads the object that the last link of `output` used, whose digest the
+/// executable's record has.
+pub(super) fn read_linked(output: &Path, payload: [u8; 32]) -> Option<Specializations> {
+    let path = cache_path(output);
+    let mut key = [0; 32];
+    File::open(&path).ok()?.read_exact(&mut key).ok()?;
+    read_specializations(&path, key, crate::session::daemon_serving())
+        .filter(|object| object.revisions().1 == payload)
 }
 
 struct Payload {
