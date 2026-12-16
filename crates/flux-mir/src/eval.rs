@@ -1395,7 +1395,7 @@ impl<'a> Evaluator<'a> {
                 .function(self.items, self.sigs, func)
                 .map_err(|e| error(range, e.to_string()))?
         } else if let Some(mir) = self.mir_provider {
-            mir.function_body(self.items, self.sigs, func)
+            mir.written_function_body(self.items, self.sigs, func)
                 .map_err(|e| error(range, e.to_string()))?
         } else {
             None

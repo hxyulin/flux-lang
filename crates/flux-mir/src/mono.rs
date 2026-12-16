@@ -1813,7 +1813,7 @@ fn lang_method(items: &ItemTree, lang: &str, name: &str) -> Option<FunctionId> {
 
 /// Whether a callable's copy, call or address-formatting method has a
 /// compiler-supplied body instead of an ordinary library impl.
-fn is_builtin_shim(items: &ItemTree, instance: Instance) -> bool {
+pub(crate) fn is_builtin_shim(items: &ItemTree, instance: Instance) -> bool {
     if is_fn_shim(items, instance)
         || is_pointer_debug_shim(items, instance)
         || is_pointer_address_shim(items, instance)
@@ -3327,7 +3327,7 @@ pub fn subst_template(body: &Body, args: &[Ty]) -> Body {
     map_body_types(body, &|ty| ty.subst(args), &|instance| instance)
 }
 
-fn map_body_types(
+pub(crate) fn map_body_types(
     body: &Body,
     subst: &impl Fn(Ty) -> Ty,
     resolve: &impl Fn(Instance) -> Instance,

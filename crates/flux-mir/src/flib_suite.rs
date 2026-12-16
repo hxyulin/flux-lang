@@ -49,25 +49,96 @@ pub struct StagedFunctions {
     bodies: Vec<OnceLock<Result<Box<Body>, Error>>>,
     callees: Vec<u32>,
     callee_index: Rows,
-    coroutines: Vec<FunctionId>,
-    drops: Vec<u8>,
-    drop_table: OnceLock<Result<DropTable, Error>>,
+    facts: Facts,
+}
+
+/// What else a compilation needs to know about a suite's functions.
+#[derive(Debug)]
+enum Facts {
+    Own {
+        coroutines: Vec<FunctionId>,
+        drops: Vec<u8>,
+        drop_table: OnceLock<Result<DropTable, Error>>,
+    },
+    /// This table holds the functions that inlining changed. For the others,
+    /// and for what inlining cannot change, it refers to the table of all
+    /// functions as written.
+    Written(Arc<StagedFunctions>),
 }
 
 impl StagedFunctions {
+    /// Reads the table's rows, and no body. The records stay in `archive`
+    /// where they are part of it. `written` is the table this one changes.
+    fn decode(
+        d: &mut Decoder<'_>,
+        functions: usize,
+        archive: Option<&Arc<Vec<u8>>>,
+        written: Option<&Arc<StagedFunctions>>,
+    ) -> Result<Self, Error> {
+        let records = d.blob()?;
+        let index = Rows::decode(d, functions, records.len())?;
+        let count = d.length()?;
+        let callees = words(d, count)?;
+        if callees.iter().any(|&callee| callee as usize >= functions) {
+            return Err(Error::new("invalid built-in function callee"));
+        }
+        let callee_index = Rows::decode(d, functions, count)?;
+        let facts = match written {
+            Some(written) => Facts::Written(Arc::clone(written)),
+            None => Facts::Own {
+                coroutines: Vec::decode(d)?,
+                drops: d.blob()?.to_vec(),
+                drop_table: OnceLock::new(),
+            },
+        };
+        let shared = archive.and_then(|archive| {
+            // Retain the allocation only when it owns the slice we just decoded.
+            let start = records
+                .as_ptr()
+                .addr()
+                .checked_sub(archive.as_ptr().addr())?;
+            let end = start.checked_add(records.len())?;
+            std::ptr::eq(records, archive.get(start..end)?).then(|| (archive.clone(), start..end))
+        });
+        let (archive, records) =
+            shared.unwrap_or_else(|| (Arc::new(records.to_vec()), 0..records.len()));
+        Ok(Self {
+            archive,
+            records,
+            index,
+            ids: d.ids.clone(),
+            bodies: (0..functions).map(|_| OnceLock::new()).collect(),
+            callees,
+            callee_index,
+            facts,
+        })
+    }
+
+    fn record(&self, id: FunctionId) -> Option<&[u8]> {
+        let range = self.index.range(id);
+        (!range.is_empty()).then(|| &self.archive[self.records.clone()][range])
+    }
+
+    /// The table with `id`: this one, or the one it changes.
+    fn holder(&self, id: FunctionId) -> &StagedFunctions {
+        match &self.facts {
+            Facts::Written(written) if self.index.range(id).is_empty() => written,
+            _ => self,
+        }
+    }
+
     pub(crate) fn contains(&self, id: FunctionId) -> bool {
-        !self.index.range(id).is_empty()
+        self.holder(id).record(id).is_some()
     }
 
     pub(crate) fn body(&self, id: FunctionId) -> Result<Option<&Body>, Error> {
-        let range = self.index.range(id);
-        if range.is_empty() {
+        let table = self.holder(id);
+        let Some(record) = table.record(id) else {
             return Ok(None);
-        }
+        };
         // Staging checked these exact bytes, so only their structure is read here.
-        let body = self.bodies[id.index()].get_or_init(|| {
-            let record = &self.archive[self.records.clone()][range];
-            let mut d = Decoder::with_ids(record, self.ids.clone());
+        let body = table.bodies[id.index()].get_or_init(|| {
+            let mut d = Decoder::with_ids(record, table.ids.clone());
             let _length = u32::decode(&mut d)?;
             let body = Body::decode(&mut d)?;
             d.finish()?;
@@ -81,20 +152,30 @@ impl StagedFunctions {
 
     /// The functions that `id`'s body and its closures name.
     pub(crate) fn callees(&self, id: FunctionId) -> impl Iterator<Item = FunctionId> {
-        self.callees[self.callee_index.range(id)]
+        let table = self.holder(id);
+        table.callees[table.callee_index.range(id)]
             .iter()
             .map(|&callee| FunctionId::from_raw(callee))
     }
 
     /// The functions that construct a private coroutine.
     pub(crate) fn coroutines(&self) -> &[FunctionId] {
-        &self.coroutines
+        match &self.facts {
+            Facts::Own { coroutines, .. } => coroutines,
+            Facts::Written(written) => written.coroutines(),
+        }
     }
 
     pub(crate) fn drop_parameters(&self) -> Option<&DropTable> {
-        self.drop_table
+        let (drops, table) = match &self.facts {
+            Facts::Own {
+                drops, drop_table, ..
+            } => (drops, drop_table),
+            Facts::Written(written) => return written.drop_parameters(),
+        };
+        table
             .get_or_init(|| {
-                let mut d = Decoder::with_ids(&self.drops, self.ids.clone());
+                let mut d = Decoder::with_ids(drops, self.ids.clone());
                 let table = drop_parameters::decode(&mut d)?;
                 d.finish()?;
                 Ok(table)
@@ -104,10 +185,12 @@ impl StagedFunctions {
     }
 
     pub(crate) fn error(&self) -> Option<&Error> {
-        self.bodies
-            .iter()
+        (self.bodies.iter())
             .find_map(|body| body.get()?.as_ref().err())
-            .or_else(|| self.drop_table.get()?.as_ref().err())
+            .or_else(|| match &self.facts {
+                Facts::Own { drop_table, .. } => drop_table.get()?.as_ref().err(),
+                Facts::Written(written) => written.error(),
+            })
     }
 
     /// How many bodies this process has decoded.
@@ -120,6 +203,8 @@ impl StagedFunctions {
 #[derive(Clone, Debug)]
 pub(crate) struct BuiltinPrefix {
     pub suite: Arc<FileMir>,
+    /// Takes the bodies with small functions inlined, if the suite has them.
+    pub inlined: bool,
     /// What the compilation reached, or `None` if it provides every function.
     pub reached: Option<FxHashSet<FunctionId>>,
 }
@@ -136,7 +221,26 @@ impl BuiltinPrefix {
         if !self.provides(id) {
             return Ok(None);
         }
+        match self.staged() {
+            Some(staged) => staged.body(id),
+            None => self.suite.own_body(id),
+        }
+    }
+
+    /// The body as written, whichever form code generation takes.
+    pub fn written_body(&self, id: FunctionId) -> Result<Option<&Body>, Error> {
+        if !self.provides(id) {
+            return Ok(None);
+        }
         self.suite.own_body(id)
+    }
+
+    /// The suite's functions, if it decodes them on first use.
+    pub fn staged(&self) -> Option<&StagedFunctions> {
+        let functions = &self.suite.deferred_functions;
+        (functions.staged_inlined.as_deref())
+            .filter(|_| self.inlined)
+            .or(functions.staged.as_deref())
     }
 }
 
@@ -151,9 +255,11 @@ fn offset(value: usize) -> Result<u32, Error> {
 
 impl FileMir {
     /// Stores a built-in suite, whose functions [`Self::decode_builtin_suite`]
-    /// can read one at a time.
+    /// can read one at a time. `inlined` has the same functions after
+    /// [`crate::inline::inline_library`].
     pub fn encode_builtin_suite(
         &self,
+        inlined: &FileMir,
         e: &mut Encoder,
         items: &ItemTree,
         sigs: &Signatures,
@@ -161,11 +267,26 @@ impl FileMir {
         self.check_encodable()?;
         self.panic_strategy.encode(e)?;
         items.functions.len().encode(e)?;
+        let coroutines = self.encode_staged_functions(e, items, |_| true)?;
+        coroutines.encode(e)?;
+        e.independent_records(|e| FileDropParameters::collect(items, sigs, self).encode(e))?;
+        inlined.encode_staged_functions(e, items, |id| !inlined.bodies.shares(&self.bodies, id))?;
+        self.encode_after_functions(e, false, None, None)
+    }
+
+    /// Stores the bodies of the functions `stored` and what they name.
+    /// Returns those that construct a coroutine.
+    fn encode_staged_functions(
+        &self,
+        e: &mut Encoder,
+        items: &ItemTree,
+        stored: impl Fn(FunctionId) -> bool,
+    ) -> Result<Vec<FunctionId>, Error> {
         let mut index = Vec::with_capacity(items.functions.len());
         e.independent_records(|e| {
             let start = e.bytes_written();
             for (id, _) in items.functions.iter() {
-                if let Some(body) = self.bodies.get(id) {
+                if let Some(body) = self.bodies.get(id).filter(|_| stored(id)) {
                     e.independent_records(|e| encode_stripped_body(body, e))?;
                 }
                 index.push(offset(e.bytes_written() - start)?);
@@ -187,7 +308,8 @@ impl FileMir {
             let mut named = FxHashSet::default();
             let mut constructs_coroutine = false;
             let own = self.bodies.get(id).into_iter();
-            for body in own.chain(closures.remove(&id).into_iter().flatten()) {
+            let bodies = own.chain(closures.remove(&id).into_iter().flatten());
+            for body in bodies.filter(|_| stored(id)) {
                 named.extend(body.callees());
                 named.extend(body.object_methods(items));
                 constructs_coroutine |= crate::auto_traits::constructs_coroutine(items, body);
@@ -203,9 +325,7 @@ impl FileMir {
         callees.len().encode(e)?;
         callees.iter().try_for_each(|callee| callee.encode(e))?;
         index.iter().try_for_each(|end| end.encode(e))?;
-        coroutines.encode(e)?;
-        e.independent_records(|e| FileDropParameters::collect(items, sigs, self).encode(e))?;
-        self.encode_after_functions(e, false, None, None)
+        Ok(coroutines)
     }
 
     /// Reads a built-in suite. With `staged`, the bytes were checked when this
@@ -225,68 +345,41 @@ impl FileMir {
         if functions != items.functions.len() {
             return Err(Error::new("built-in function count mismatch"));
         }
-        let records = d.blob()?;
-        let index = Rows::decode(d, functions, records.len())?;
-        let count = d.length()?;
-        let callees = words(d, count)?;
-        if callees.iter().any(|&callee| callee as usize >= functions) {
-            return Err(Error::new("invalid built-in function callee"));
-        }
-        let callee_index = Rows::decode(d, functions, count)?;
-        let coroutines = Vec::<FunctionId>::decode(d)?;
-        let drops = d.blob()?;
         let _fields = flux_solve::remember_field_types(sigs);
         let _queries = flux_solve::remember_solver_queries(items, sigs);
-        let mut validated_types = FxHashSet::<(Ty, u32)>::default();
+        let mut types = FxHashSet::<(Ty, u32)>::default();
+        let archive = archive.filter(|_| staged);
+        let written = Arc::new(StagedFunctions::decode(d, functions, archive, None)?);
+        let inlined = StagedFunctions::decode(d, functions, archive, Some(&written))?;
         if staged {
-            let shared = archive.and_then(|archive| {
-                // Retain the allocation only when it owns the slice we just decoded.
-                let start = records
-                    .as_ptr()
-                    .addr()
-                    .checked_sub(archive.as_ptr().addr())?;
-                let end = start.checked_add(records.len())?;
-                std::ptr::eq(records, archive.get(start..end)?)
-                    .then(|| (archive.clone(), start..end))
-            });
-            let (archive, records) =
-                shared.unwrap_or_else(|| (Arc::new(records.to_vec()), 0..records.len()));
-            self.deferred_functions.staged = Some(Arc::new(StagedFunctions {
-                archive,
-                records,
-                index,
-                ids: d.ids.clone(),
-                bodies: (0..functions).map(|_| OnceLock::new()).collect(),
-                callees,
-                callee_index,
-                coroutines,
-                drops: drops.to_vec(),
-                drop_table: OnceLock::new(),
-            }));
+            self.deferred_functions.staged = Some(written);
+            self.deferred_functions.staged_inlined = Some(Arc::new(inlined));
         } else {
             super::boundary::variant_layouts(items, sigs)?;
             let check_types = !d.mir_typing_staged();
-            let mut records = Decoder::with_ids(records, d.ids.clone());
-            for (id, _) in items.functions.iter() {
-                if index.range(id).is_empty() {
-                    continue;
+            let mut checked = |table: &StagedFunctions, bodies: &mut crate::FunctionBodies| {
+                for (id, _) in items.functions.iter() {
+                    let Some(record) = table.record(id) else {
+                        continue;
+                    };
+                    let mut record = Decoder::with_ids(record, table.ids.clone());
+                    let _length = u32::decode(&mut record)?;
+                    let body = decode_function_body(
+                        &mut record,
+                        items,
+                        sigs,
+                        id,
+                        check_types,
+                        &mut types,
+                    )?;
+                    record.finish()?;
+                    bodies.insert(id, body);
                 }
-                let mut record =
-                    Decoder::with_ids(records.blob()?, std::mem::take(&mut records.ids));
-                let body = decode_function_body(
-                    &mut record,
-                    items,
-                    sigs,
-                    id,
-                    check_types,
-                    &mut validated_types,
-                )?;
-                record.finish()?;
-                records.ids = record.ids;
-                self.bodies.insert(id, body);
-            }
-            records.finish()?;
+                Ok::<_, Error>(())
+            };
+            checked(&written, &mut self.bodies)?;
+            checked(&inlined, &mut crate::FunctionBodies::default())?;
         }
-        self.decode_after_functions(d, items, sigs, 1, None, &mut validated_types)
+        self.decode_after_functions(d, items, sigs, 1, None, &mut types)
     }
 }

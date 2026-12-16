@@ -209,6 +209,20 @@ fn specialization_objects_follow_dependency_and_source_edits() {
          pub fn later() -> u32 {\n\
              let unwrap: fn(Option<Later>) -> Later = Option::unwrap;\n\
              unwrap(Some(Later(42))).0\n\
+         }\n\
+         // Requirements of an export that the link discards. They keep the\n\
+         // graph above the size from which it is specialized on demand.\n\
+         pub fn tables(words: &[String]) -> String {\n\
+             use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};\n\
+             let mut counts: HashMap<String, u16> = HashMap::new();\n\
+             let mut places: BTreeMap<u16, Vec<String>> = BTreeMap::new();\n\
+             for word in words { *counts.entry(word.clone()).or_default() += 1; }\n\
+             for (word, count) in counts { places.entry(count).or_default().push(word); }\n\
+             let mut queue: VecDeque<(u16, Vec<String>)> = places.into_iter().collect();\n\
+             queue.make_contiguous().sort_by(|a, b| b.1.cmp(&a.1));\n\
+             let heap: BinaryHeap<(u16, Vec<String>)> = queue.into_iter().collect();\n\
+             let set: BTreeSet<(u16, Vec<String>)> = heap.into_sorted_vec().into_iter().collect();\n\
+             format!(\"{set:?}\")\n\
          }",
     )
     .unwrap();

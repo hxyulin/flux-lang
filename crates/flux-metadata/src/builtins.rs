@@ -19,7 +19,7 @@ use crate::flib::executable::{CheckMethod, CheckedIdentity, ExecutableIdentity};
 use crate::flib::{Archive, ArchiveIndex, write_atomic};
 
 const MAGIC: &[u8; 8] = b"FLUXSUIT";
-const VERSION: u32 = 24;
+const VERSION: u32 = 25;
 const NAME: &str = "flux-builtins.flib";
 const UNWIND_NAME: &str = "flux-builtins-unwind.flib";
 static ABORT: OnceLock<Option<PreparedSuite>> = OnceLock::new();
@@ -108,6 +108,13 @@ pub fn activate_selected_while(work: Overlap<'_>) -> Result<(), String> {
 
 pub fn object_hash(optimized: bool) -> Option<&'static [u8]> {
     selected()?.object_hash(optimized)
+}
+
+/// Whether code generation takes the suite's functions with the small ones
+/// inlined. Functions of a native object must run there, since it keeps the
+/// statics they name to itself.
+pub fn inlines_functions(optimized: bool) -> bool {
+    !optimized && object_hash(optimized).is_none()
 }
 
 /// The selected suite's native object for a program tier, read without
@@ -898,6 +905,7 @@ pub fn stage_with_strategy(
             mir.diagnostics, mir.bugs
         ));
     }
+    let (inlined, _) = flux_mir::inline::inline_library(&hir.items, &typed.sigs, &mir);
     let target = flux_codegen::Target::host().ok_or("unsupported built-in target")?;
     let hashes = crate_hashes(&hir.items, identity.hash());
     let object = if native_object {
@@ -949,7 +957,7 @@ pub fn stage_with_strategy(
         .map_err(|e| e.to_string())?;
     e.independent_records(|e| typed.sigs.encode_flib_parts(&hir.items, e))
         .map_err(|e| e.to_string())?;
-    mir.encode_builtin_suite(&mut e, &hir.items, &typed.sigs)
+    mir.encode_builtin_suite(&inlined, &mut e, &hir.items, &typed.sigs)
         .map_err(|e| e.to_string())?;
     let payload = e.into_bytes();
     // Loading skips MIR type checks, so check the exact bytes here, once.

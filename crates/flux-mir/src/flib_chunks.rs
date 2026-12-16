@@ -177,6 +177,9 @@ pub struct DeferredFunctions {
     pub(crate) builtin_prefix: Option<super::BuiltinPrefix>,
     /// This file's own functions, if it is a staged built-in suite.
     pub(crate) staged: Option<Arc<super::StagedFunctions>>,
+    /// The same functions with the small ones inlined into them, for code
+    /// generation without optimization.
+    pub(crate) staged_inlined: Option<Arc<super::StagedFunctions>>,
 }
 
 #[derive(Debug)]
@@ -230,6 +233,7 @@ impl DeferredFunctions {
             validation: self.validation.clone(),
             builtin_prefix: self.builtin_prefix.clone(),
             staged: self.staged.clone(),
+            staged_inlined: self.staged_inlined.clone(),
         }
     }
 

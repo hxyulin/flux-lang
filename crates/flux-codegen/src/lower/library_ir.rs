@@ -301,6 +301,7 @@ fn replace_function<'a>(
         if ctx.has_pointer_wrapper(instance) {
             return None;
         }
+        let body = ctx.inline_small(instance, body);
         let code = ctx.function(instance, &body, false);
         if !ctx.generated_functions.is_empty()
             || !ctx.evaluator.failures.is_empty()

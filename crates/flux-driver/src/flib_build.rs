@@ -1311,6 +1311,9 @@ pub fn compile_native_pipelined(
             options.timings.then(|| dependency_reads(imported.mir())),
         ),
     };
+    mir.inline_builtins(flux_metadata::builtins::inlines_functions(
+        options.optimized(),
+    ));
     // Dependents built without optimization read only a library's interface,
     // so an edit that keeps it lets them be reused.
     let separate_interface = kind == CrateType::Lib

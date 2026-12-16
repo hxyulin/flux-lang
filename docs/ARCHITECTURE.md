@@ -1147,6 +1147,45 @@ same locals.
 An index that is a literal below the length of an array has no bounds check,
 which rustc also leaves out of its debug builds.
 
+### Inlining in the built-in libraries
+
+A library function is often one line that calls another: `Vec::push` goes
+through `len`, `as_mut_ptr`, `NonNull::as_ptr` and `ptr::write`. A debug
+build runs no optimizer, so every one of them would be a call at run time.
+[`inline`](../crates/flux-mir/src/inline.rs) replaces calls of small library
+functions by their bodies, in two places:
+
+- `fluxc build-builtins` inlines the libraries' generic bodies into each
+  other after their checks, callees first, which replaces about 17,000 calls.
+  The suite holds both forms of each function that changed. A debug build
+  reads, substitutes and compiles the second form.
+- In a debug build, lowering inlines the smallest library functions into
+  each instance. Types are known there, so trait method calls resolve that
+  the generic bodies left open. The program's own functions are never
+  inlined, so they keep their symbols and frames.
+
+[`simplify`](../crates/flux-mir/src/simplify.rs) then cleans each changed body:
+it reads copied locals, constants and borrowed places directly, takes the
+known side of a test, joins blocks, and removes assignments nobody reads. A
+local is read through only if it is assigned once and that assignment comes
+before every use on every path.
+
+Optimized builds read the functions as written. keel's inliner goes by the size
+of a function, so in a program that hashes it left SipHash's larger, already
+inlined functions as calls, and the program took 47% longer.
+`FileMir::inline_builtins` selects the form where MIR enters code generation,
+so `flux check` and constant evaluation always read the functions as written.
+With a native object in the suite (`build-builtins --native-object`), debug
+builds do too: the object keeps its statics to itself, so a function that names
+one has to run there.
+
+Inlining must not be visible. Inlined code has the position of the call it
+replaces, so `#[track_caller]` works as before, and a function that can panic
+at a position of its own is not inlined where that position would be lost.
+`#[inline(never)]`, `#[cold]`, intrinsic and `#[lang]` functions stay calls.
+Staging type-checks every changed body and keeps the original if the
+new one fails.
+
 ## Code generation
 
 [`flux-codegen`](../crates/flux-codegen/src/lib.rs) does everything after

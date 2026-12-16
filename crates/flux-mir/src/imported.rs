@@ -420,7 +420,11 @@ impl ImportedMir {
 
     fn builtin_prefix(&self, reached: Option<FxHashSet<FunctionId>>) -> Option<BuiltinPrefix> {
         let suite = self.builtins.clone()?;
-        Some(BuiltinPrefix { suite, reached })
+        Some(BuiltinPrefix {
+            suite,
+            inlined: false,
+            reached,
+        })
     }
 
     /// What a staged suite's function names, so that a compilation can borrow
@@ -445,13 +449,17 @@ impl ImportedMir {
         }
     }
 
-    /// Supplies checked dependency MIR and explicit object requirements for codegen.
+    /// Supplies checked dependency MIR and explicit object requirements for
+    /// codegen, and the built-in functions as [`FileMir::inline_builtins`]
+    /// chooses them.
     pub fn with_codegen_inputs<T>(
         &mut self,
+        inline_builtins: bool,
         f: impl FnOnce(&FileMir, &[flux_ty::Instance]) -> T,
     ) -> T {
         let every = self.builtin_prefix(None);
         let previous = std::mem::replace(&mut self.mir.deferred_functions.builtin_prefix, every);
+        self.mir.inline_builtins(inline_builtins);
         let output = f(&self.mir, &self.required_instances);
         self.mir.deferred_functions.builtin_prefix = previous;
         output

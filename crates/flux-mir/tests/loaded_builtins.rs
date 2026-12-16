@@ -46,7 +46,8 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
     let bytes = encoder.into_bytes();
     let mut encoder = Encoder::new();
     write_builtin_suite(&core.items, &SourceDb::new(), &mut encoder).unwrap();
-    mir.encode_builtin_suite(&mut encoder, &core.items, &typed.sigs)
+    let (inlined, _) = flux_mir::inline::inline_library(&core.items, &typed.sigs, &mir);
+    mir.encode_builtin_suite(&inlined, &mut encoder, &core.items, &typed.sigs)
         .unwrap();
     let staged_bytes = Arc::new(encoder.into_bytes());
     let mut decoder = Decoder::new(&bytes);
@@ -131,7 +132,8 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
     };
     assert_eq!(staged(false).bodies.iter().count(), functions.len());
     let staged = staged(true);
-    assert_eq!(Arc::strong_count(&staged_bytes), 2);
+    // Both tables of functions read their records from these bytes.
+    assert_eq!(Arc::strong_count(&staged_bytes), 3);
     drop(staged_bytes);
     let lent = ImportedMir::with_builtin_prefix(&items, empty_mir(), Arc::clone(&staged)).unwrap();
     let root = db.add("main.rs", source);
@@ -183,7 +185,7 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
     // instead of copying them.
     let roots = lent.required_functions(&hir.items, loaded.signatures());
     let checked = flux_mir::check_file_from(&hir, &loaded, &lent, &roots.functions);
-    let lent = flux_mir::build_file_from(&hir, &checked, &lent, &roots.functions);
+    let mut lent = flux_mir::build_file_from(&hir, &checked, &lent, &roots.functions);
     assert!(lent.diagnostics.is_empty(), "{:?}", lent.diagnostics);
     assert_eq!(lent.debug_dump(&hir), normal_mir.debug_dump(&normal));
     assert!(lent.bodies.iter().all(|(id, _)| hir.is_program(id)));
@@ -198,5 +200,25 @@ fn decoded_builtin_prefix_matches_source_without_dependency_inference() {
         assert_eq!(format!("{:?}", lent.unwrap()), format!("{body:?}"));
     }
     assert!(decoded() > before);
+    assert!(lent.deferred_error().is_none());
+
+    // A debug build asks for the functions with the small ones inlined.
+    let body = |lent: &flux_mir::FileMir, id| {
+        let body = lent.function_body(&hir.items, &checked.sigs, id).unwrap();
+        format!("{:?}", body.unwrap().blocks)
+    };
+    let before = decoded();
+    let mut changed = 0;
+    for (id, written) in result.bodies.iter().filter(|&(id, _)| !hir.is_program(id)) {
+        let written = format!("{:?}", written.blocks);
+        lent.inline_builtins(true);
+        let small_inlined = body(&lent, id);
+        assert_eq!(small_inlined, format!("{:?}", inlined.bodies[id].blocks));
+        changed += usize::from(small_inlined != written);
+        lent.inline_builtins(false);
+        assert_eq!(body(&lent, id), written);
+    }
+    assert!(changed > 100, "{changed} functions differ");
+    assert_eq!(decoded(), before);
     assert!(lent.deferred_error().is_none());
 }

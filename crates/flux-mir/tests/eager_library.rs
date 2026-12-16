@@ -140,6 +140,36 @@ fn every_builtin_function_and_constant_passes_the_complete_mir_pipeline() {
     assert_eq!(mir.closures.len(), closure_count);
     let errors = flux_mir::validate::validate_file(hir, &typed.sigs, &mir);
     assert!(errors.is_empty(), "MIR validation:\n{}", errors.join("\n"));
+
+    // Staging also stores the functions with the small ones inlined.
+    let (inlined, done) = flux_mir::inline::inline_library(&hir.items, &typed.sigs, &mir);
+    assert_eq!(done.rejected, 0, "{done:?}");
+    assert!(done.calls > 10_000, "{done:?}");
+    let calls = |path: &str| -> Vec<String> {
+        let (id, _) = (hir.items.functions.iter())
+            .find(|(_, data)| hir.items.function_path(data) == path)
+            .unwrap_or_else(|| panic!("no function {path}"));
+        (inlined.bodies[id].blocks.values())
+            .filter_map(|block| match block.terminator.kind {
+                flux_mir::TerminatorKind::Call { func, .. } => {
+                    let function = &hir.items.functions[func];
+                    (function.intrinsic.is_none()).then(|| hir.items.function_path(function))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    for flat in [
+        "Vec::as_mut_ptr",
+        "Vec::as_slice",
+        "Layout::size",
+        "str::len",
+    ] {
+        assert_eq!(calls(flat), Vec::<String>::new(), "{flat}");
+    }
+    // Growing is not worth a copy at each place that pushes.
+    assert_eq!(calls("Vec::push").len(), 1, "{:?}", calls("Vec::push"));
+
     eprintln!(
         "eager built-in coverage: {} functions, {} constants, {} closure bodies/shims",
         functions.len(),

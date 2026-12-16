@@ -436,6 +436,7 @@ fn main() {
     println!("{} {}", reader.read(), caller_line());
 }
 "#,
+            None,
         ),
         (
             "panic",
@@ -444,9 +445,29 @@ fn main() {
 fn fail() { panic!("staged built-in panic"); }
 fn main() { fail(); }
 "#,
+            Some("staged built-in panic"),
+        ),
+        // A debug build takes the suite's functions with the small ones
+        // inlined. They behave as the sources do, where code is tracked to
+        // its caller, where an `impl` is found through a bound, and in
+        // constants.
+        (
+            "inlined",
+            include_str!("../../../tests/run/inlined_library_calls.rs"),
+            Some("inlined.rs:118:"),
+        ),
+        (
+            "default-impls",
+            include_str!("../../../tests/run/std_path_trait_impls.rs"),
+            None,
+        ),
+        (
+            "constants",
+            include_str!("../../../tests/run/std_const_api.rs"),
+            None,
         ),
     ];
-    for (name, text) in programs {
+    for (name, text, panic) in programs {
         let file = staged.write(&format!("{name}.rs"), text);
         for optimized in [false, true] {
             let mut expected: Option<Output> = None;
@@ -489,12 +510,9 @@ fn main() { fail(); }
                     );
                     assert_eq!(actual.status.code(), expected.status.code());
                 } else {
-                    if name == "panic" {
+                    if let Some(message) = panic {
                         assert!(!actual.status.success());
-                        assert!(
-                            String::from_utf8_lossy(&actual.stderr)
-                                .contains("staged built-in panic")
-                        );
+                        assert!(String::from_utf8_lossy(&actual.stderr).contains(message));
                     } else {
                         success(&actual);
                     }

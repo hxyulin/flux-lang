@@ -161,6 +161,7 @@ fn lower_instance(
     let sigs = &ctx.typed.sigs;
     let start = timings.is_some().then(std::time::Instant::now);
     let body = flux_mir::mono::body_of(ctx.hir, sigs, ctx.mir, instance);
+    let body = ctx.inline_small(instance, body);
     let substituted = start.map(|start| (start.elapsed(), std::time::Instant::now()));
     if cfg!(debug_assertions) {
         flux_mir::validate::assert_valid(

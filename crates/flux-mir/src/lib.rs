@@ -49,6 +49,7 @@ pub mod flib;
 pub mod foreign;
 pub mod imported;
 pub mod init;
+pub mod inline;
 mod inline_consts;
 mod interval;
 pub mod layout;
@@ -58,11 +59,13 @@ pub mod lint;
 pub mod mono;
 mod pretty;
 mod projection;
+mod simplify;
 mod switches;
 mod transmute;
 pub use projection::Projection;
 pub mod validate;
 mod variants;
+mod visit;
 pub mod vtable;
 
 use std::sync::Arc;
@@ -1150,6 +1153,11 @@ impl FunctionBodies {
         self.0.iter().map(|(id, body)| (id, body.as_ref()))
     }
 
+    /// Whether `self` and `other` hold the same copy of `id`'s body.
+    fn shares(&self, other: &Self, id: FunctionId) -> bool {
+        (self.0.get(id).zip(other.0.get(id))).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
     fn append(&mut self, source: Self) {
         for (id, body) in source.0.into_entries() {
             self.0.insert(id, body);
@@ -1264,7 +1272,15 @@ impl FileMir {
 
     /// The borrowed suite's functions, if it decodes them on first use.
     pub(crate) fn shared_staged_functions(&self) -> Option<&flib::StagedFunctions> {
-        self.shared_builtin_mir()?.staged_functions()
+        self.deferred_functions.builtin_prefix.as_ref()?.staged()
+    }
+
+    /// Chooses the borrowed suite's bodies for code generation: with its
+    /// small functions inlined, or as written for keel to optimize.
+    pub fn inline_builtins(&mut self, inlined: bool) {
+        if let Some(prefix) = &mut self.deferred_functions.builtin_prefix {
+            prefix.inlined = inlined;
+        }
     }
 
     /// The functions of a built-in suite that decodes them on first use.
@@ -1292,6 +1308,23 @@ impl FileMir {
             return Ok(Some(body));
         }
         self.deferred_functions.get(self, items, sigs, id)
+    }
+
+    /// [`Self::function_body`] as written, which constant evaluation runs
+    /// even where code generation takes the functions with others inlined.
+    pub(crate) fn written_function_body(
+        &self,
+        items: &flux_hir::ItemTree,
+        sigs: &flux_ty::Signatures,
+        id: FunctionId,
+    ) -> Result<Option<&Body>, flux_hir::flib::Error> {
+        if !self.bodies.contains(id)
+            && let Some(prefix) = &self.deferred_functions.builtin_prefix
+            && let Some(body) = prefix.written_body(id)?
+        {
+            return Ok(Some(body));
+        }
+        self.function_body(items, sigs, id)
     }
 
     fn shared_function_body(&self, id: FunctionId) -> Result<Option<&Body>, flux_hir::flib::Error> {

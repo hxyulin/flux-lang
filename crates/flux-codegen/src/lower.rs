@@ -1581,6 +1581,9 @@ fn lower_inner(
         defer_aggregate_copies: full_abort,
         defer_inline_copies,
         debug_optimization,
+        // The object of the built-in functions keeps their statics to itself,
+        // so a function that names one has to run there.
+        inline_library: debug_optimization && !compilation.is_some_and(|c| c.builtin_object),
         coalesce_builtins: debug_specializations,
         collected: &collected,
         external_signatures: &external_signatures,
@@ -2315,6 +2318,7 @@ struct Inputs<'a> {
     defer_aggregate_copies: bool,
     defer_inline_copies: bool,
     debug_optimization: bool,
+    inline_library: bool,
     coalesce_builtins: bool,
     collected: &'a flux_mir::mono::Collected,
     external_signatures: &'a FxHashMap<String, Signature>,
@@ -2325,6 +2329,8 @@ struct Inputs<'a> {
 struct Ctx<'a> {
     /// The object is for a debug build, so keel runs few passes or none.
     debug_optimization: bool,
+    /// Inlines small library functions, in debug builds.
+    inliner: Option<flux_mir::inline::InstanceInliner<'a>>,
     last_and_unwrap: Option<(FunctionId, FunctionId)>,
     call_hints: crate::slice_last::CallHints,
     inline_refs: Option<FxHashMap<String, Instance>>,
@@ -2404,6 +2410,9 @@ impl<'a> Ctx<'a> {
         } = inputs;
         Ctx {
             debug_optimization: inputs.debug_optimization,
+            inliner: inputs
+                .inline_library
+                .then(|| flux_mir::inline::InstanceInliner::new(hir, &typed.sigs, mir)),
             last_and_unwrap: inputs.last_and_unwrap,
             call_hints: crate::slice_last::CallHints::default(),
             inline_refs: inputs.defer_inline_copies.then(FxHashMap::default),
@@ -2456,6 +2465,21 @@ impl<'a> Ctx<'a> {
             external_signatures: inputs.external_signatures,
             layouts: Layouts::new(&hir.items, &typed.sigs, &mir.discriminants),
         }
+    }
+
+    /// `body`, of `instance`, with small library functions inlined in
+    /// objects keel does not optimize.
+    fn inline_small<'b>(
+        &mut self,
+        instance: Instance,
+        body: std::borrow::Cow<'b, Body>,
+    ) -> std::borrow::Cow<'b, Body> {
+        let Some(mut inliner) = self.inliner.take() else {
+            return body;
+        };
+        let body = inliner.inline(instance, body, &mut |callee| self.resolve_instance(callee));
+        self.inliner = Some(inliner);
+        body
     }
 
     fn resolve_instance(&mut self, instance: Instance) -> Instance {

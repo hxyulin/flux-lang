@@ -554,7 +554,7 @@ fn compile_lowered(
         flux_metadata::diagnostics::report_remaining(&db, &mut more, &reported);
         return Ok(false);
     } else {
-        let mir = timings.time("mir build + checks", || {
+        let mut mir = timings.time("mir build + checks", || {
             if let Some((_, imported)) = &providers {
                 flux_mir::build_file_from_with_panic_strategy(
                     &hir,
@@ -568,6 +568,9 @@ fn compile_lowered(
                 flux_mir::build_file_with_panic_strategy(&hir, &typed, options.panic_strategy)
             }
         });
+        mir.inline_builtins(flux_metadata::builtins::inlines_functions(
+            options.optimized(),
+        ));
         errors.extend(mir.diagnostics.iter().cloned());
         flux_metadata::diagnostics::report_warnings(&db, &mir.warnings);
         if errors.is_empty()

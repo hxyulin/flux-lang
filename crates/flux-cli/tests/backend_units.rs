@@ -769,7 +769,7 @@ fn small_debug_jit_executables_use_four_units_and_respect_the_profile() {
     let source = root.join("src/main.rs");
     std::fs::write(
         &source,
-        include_str!("../../../examples/programs/round2/hashing.rs"),
+        include_str!("../../../examples/programs/round2/hashmap.rs"),
     )
     .unwrap();
     std::fs::write(

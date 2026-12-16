@@ -268,6 +268,9 @@ writes one trusted `flux-builtins.flib` beside the executable under `target/` or
 `out/`. It contains the interleaved `core`, `alloc` and `std` prefix, complete
 source records, signatures and checked MIR. Ordinary user artifacts cannot load
 compiler-owned roles. There is no build script or first-run cache creation.
+The MIR has a second table, for code generation without optimization. It holds
+the functions that change when the small ones are inlined into each other
+([ARCHITECTURE.md](ARCHITECTURE.md#inlining-in-the-built-in-libraries)).
 
 The default suite holds metadata. Each program emits the built-in functions it
 reaches at its requested optimization tier. `build-builtins-object`

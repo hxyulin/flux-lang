@@ -28,6 +28,9 @@ impl RandomState {
         KEYS.with(|slot| slot.set(keys));
     }
 
+    /// Stays a function of its own: the compiler finds it by name when it
+    /// works out what a macro host can reach.
+    #[inline(never)]
     fn entropy() -> [u64; 2] {
         unsafe extern "C" {
             fn getentropy(buffer: *mut core::ffi::c_void, length: usize) -> i32;

@@ -456,7 +456,8 @@ pub(super) fn lower_dependencies(
         warnings: Vec::new(),
     };
     timings.time("dependency specialization lowering", || {
-        imported.with_codegen_inputs(|mir, required_instances| {
+        let inlined = optimization.is_debug() && !compilation.builtin_object;
+        imported.with_codegen_inputs(inlined, |mir, required_instances| {
             if required_instances.is_empty() {
                 return None;
             }
