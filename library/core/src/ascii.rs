@@ -129,12 +129,14 @@ impl u8 {
 
     /// The byte, with `a` to `z` made `A` to `Z`.
     pub const fn to_ascii_uppercase(&self) -> u8 {
-        if self.is_ascii_lowercase() { *self - 32 } else { *self }
+        let lower = (*self >= b'a') & (*self <= b'z');
+        *self ^ (lower as u8) << 5
     }
 
     /// The byte, with `A` to `Z` made `a` to `z`.
     pub const fn to_ascii_lowercase(&self) -> u8 {
-        if self.is_ascii_uppercase() { *self + 32 } else { *self }
+        let upper = (*self >= b'A') & (*self <= b'Z');
+        *self | (upper as u8) << 5
     }
 
     /// Whether the bytes are equal ignoring ASCII case.

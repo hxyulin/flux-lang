@@ -406,12 +406,16 @@ impl char {
 
     /// The `char`, with `a` to `z` made `A` to `Z`.
     pub const fn to_ascii_uppercase(&self) -> char {
-        if self.is_ascii_lowercase() { (*self as u8 - 32) as char } else { *self }
+        let lower = (*self >= 'a') & (*self <= 'z');
+        // SAFETY: the value changes only from one ASCII letter to another.
+        unsafe { crate::mem::transmute::<u32, char>(*self as u32 ^ (lower as u32) << 5) }
     }
 
     /// The `char`, with `A` to `Z` made `a` to `z`.
     pub const fn to_ascii_lowercase(&self) -> char {
-        if self.is_ascii_uppercase() { (*self as u8 + 32) as char } else { *self }
+        let upper = (*self >= 'A') & (*self <= 'Z');
+        // SAFETY: the value changes only from one ASCII letter to another.
+        unsafe { crate::mem::transmute::<u32, char>(*self as u32 | (upper as u32) << 5) }
     }
 
     /// Whether the `char`s are equal ignoring ASCII case.
