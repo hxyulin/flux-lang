@@ -1245,6 +1245,76 @@ fn daemon_sees_damaged_outputs_right_after_a_build() {
     }
 }
 
+/// The daemon keeps its proof that a build's archives are fresh for later
+/// checks. An edit and a damaged archive have to end it.
+#[test]
+fn daemon_checks_drop_a_kept_proof_of_built_libraries() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-built-proof"));
+    let root = scratch.path();
+    independent_libraries(root);
+    let base = root.join("base/src/lib.rs");
+    std::fs::write(&base, "pub fn value() -> u32 { 7 }").unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        r#"fn main() { let a: u32 = base::value(); println!("{}", a + extra::sum()); }"#,
+    )
+    .unwrap();
+    let socket = std::env::temp_dir().join(format!("fxproof-{}.sock", std::process::id()));
+    let _daemon = Daemon::start(root, socket.clone(), false);
+    let check = || check_with_environment(root, &socket, false, &[]);
+    let built = || {
+        let directory = std::fs::read_dir(root.join("target/flux/debug/deps")).unwrap();
+        directory
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|name| name == "flib"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(build(root, &socket, false).1, "10\n");
+    let archives = built();
+    // Only settled archives can be proved fresh for a later request.
+    std::thread::sleep(Duration::from_millis(2100));
+    let (ok, log) = check();
+    assert!(ok && log.contains("Checking app"), "{log}");
+    assert!(
+        !log.contains("Checking base") && !log.contains("Checking extra"),
+        "{log}"
+    );
+    assert_eq!(
+        built().len(),
+        archives.len(),
+        "a checked library was written"
+    );
+    let (ok, log) = check();
+    assert!(ok && !log.contains("Checking"), "{log}");
+    assert!(log.contains("reused library freshness proof"), "{log}");
+
+    std::fs::write(&base, "pub fn value() -> bool { false }").unwrap();
+    let (ok, log) = check();
+    assert!(!ok && log.contains("mismatched types"), "{log}");
+    std::fs::write(&base, "pub fn value() -> u32 { 8 }").unwrap();
+    let (ok, log) = check();
+    assert!(ok && log.contains("Checking base"), "{log}");
+    assert!(!log.contains("Checking extra"), "{log}");
+    let (ok, log) = check();
+    assert!(ok && !log.contains("Checking"), "{log}");
+
+    let extra = archives
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("extra-")
+        })
+        .unwrap();
+    let mut bytes = std::fs::read(extra).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x55;
+    std::fs::write(extra, bytes).unwrap();
+    let (ok, log) = check();
+    assert!(ok && log.contains("Checking extra"), "{log}");
+}
+
 #[test]
 fn daemon_reuses_only_unchanged_dependency_archives() {
     let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-check-leaf"));
