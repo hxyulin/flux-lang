@@ -323,15 +323,15 @@ stderr holds only the program's.
   Flux can also reuse the library after adding an unused public function
   when the isolated object is the only native object that changes.
   Unsupported layouts use the JIT image path.
-- On arm64 macOS, a separately linked debug executable with
-  `panic = "abort"` keeps an object of shared instances beside it, in
+- On arm64 macOS, a separately linked debug executable keeps an object of
+  shared instances beside it, in
   `<executable>.dependency-specializations`. A shared instance is a function
   of a library or of the built-ins whose type arguments name nothing of the
   executable's crate. Trait coherence makes it the same in every program with
   the same libraries. Flux lowers the object without loading the executable's
   crate, from a copy of the dependency graph that a second thread loads while
   the executable compiles. Its key covers the libraries' published hashes, the compiler, the
-  built-ins and the code generation options. A published hash covers every
+  built-ins and the code generation options, among them the panic strategy. A published hash covers every
   body that another crate can compile, so an edit of a private library
   function leaves the object valid. The executable's freshness record names
   the object's digest, and such an edit links the executable again without

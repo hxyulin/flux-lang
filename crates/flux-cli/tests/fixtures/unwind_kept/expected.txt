@@ -1,0 +1,5 @@
+object: -4 -5 false
+fill: -7 -4 -5 -6 true
+own: -0 -1 -2 true
+copied: -7 -3 true
+pair: -8 -2 -3 -1 true

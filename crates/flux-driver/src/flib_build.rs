@@ -2326,7 +2326,7 @@ fn cache_specializations(
 }
 
 pub fn supports_dependency_specializations(options: BuildOptions) -> bool {
-    specialization_target(options)
+    specialization_target()
         && options.optimize
         && !options.fast_build
         && !options.optimize_build_script
@@ -2338,7 +2338,7 @@ pub fn supports_dependency_specializations(options: BuildOptions) -> bool {
 fn debug_specializations(options: BuildOptions) -> bool {
     // The executable already loads the dependency graph. Avoid loading it
     // again to look for a shared library companion on the debug build path.
-    specialization_target(options)
+    specialization_target()
         && !options.optimized()
         && !options.jit
         && std::env::var_os("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
@@ -2352,10 +2352,8 @@ fn keeps_shared_instances(options: BuildOptions) -> bool {
         && std::env::var_os("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS").is_none()
 }
 
-fn specialization_target(options: BuildOptions) -> bool {
-    cfg!(all(target_arch = "aarch64", target_os = "macos"))
-        && options.panic_strategy == flux_mir::PanicStrategy::Abort
-        && native_cutoff_enabled()
+fn specialization_target() -> bool {
+    cfg!(all(target_arch = "aarch64", target_os = "macos")) && native_cutoff_enabled()
 }
 
 fn large_specialization_graph(state: &DependencyState) -> bool {

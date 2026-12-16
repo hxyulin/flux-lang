@@ -1,0 +1,12 @@
+pub struct Loud(pub u8);
+impl Drop for Loud {
+    fn drop(&mut self) { print!(" -{}", self.0); }
+}
+pub fn fail(value: Loud) -> Loud { if value.0 > 6 { panic!("{}", value.0) } value }
+pub fn fill(count: u8) -> Vec<Loud> { (4..count).map(|n| fail(Loud(n))).collect() }
+pub fn with<T>(items: Vec<Loud>, f: impl FnOnce(&[Loud]) -> T) -> T {
+    let _first = Loud(0);
+    let result = f(&items);
+    print!(" done");
+    result
+}

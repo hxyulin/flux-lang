@@ -1,0 +1,16 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use helper::Loud;
+fn catch<T>(name: &str, f: impl FnOnce() -> T) {
+    print!("{name}:");
+    let caught = catch_unwind(AssertUnwindSafe(f)).is_err();
+    println!(" {caught}");
+}
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    catch("object", || helper::fill(6).len());
+    catch("fill", || helper::fill(9));
+    catch("own", || helper::with(vec![Loud(1), Loud(2)], |items| assert!(items.is_empty())));
+    let fail: fn(Loud) -> Loud = helper::fail;
+    catch("copied", || Some(Loud(7)).map_or(Loud(3), fail));
+    catch("pair", || (Loud(1), Some([Loud(2), Loud(3)]), fail(Loud(8))));
+}

@@ -1146,7 +1146,7 @@ fn native_cutoff_reuses_dependency_objects_and_tracks_edits() {
 
 /// The compiler beside a built-in suite of its own.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn staged_compiler() -> (scratch::Scratch, std::path::PathBuf) {
+fn staged_compiler(strategy: &str) -> (scratch::Scratch, std::path::PathBuf) {
     let staged = scratch::Scratch::new(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/native-build-staging"),
     );
@@ -1155,7 +1155,7 @@ fn staged_compiler() -> (scratch::Scratch, std::path::PathBuf) {
     std::fs::copy(env!("CARGO_BIN_EXE_flux"), &wrapper).unwrap();
     std::fs::copy(env!("CARGO_BIN_EXE_fluxc"), &compiler).unwrap();
     let stage = Command::new(&compiler)
-        .arg("build-builtins")
+        .args(["build-builtins", "-C", &format!("panic={strategy}")])
         .env_remove("FLUX_BUILTINS_SOURCE")
         .output()
         .unwrap();
@@ -1164,16 +1164,17 @@ fn staged_compiler() -> (scratch::Scratch, std::path::PathBuf) {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn native_executable_reuses_current_dependency_specializations() {
+fn native_executable_reuses_current_dependency_specializations(strategy: &str) {
     let f = Fixture::new();
-    let (_staged, wrapper) = staged_compiler();
+    let (_staged, wrapper) = staged_compiler(strategy);
     f.write(
         "Cargo.toml",
-        "[workspace]\nmembers=['helper']\ndefault-members=['.']\n\
-         [package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
-         [dependencies]\nhelper={path='helper'}\n[profile.release]\npanic='abort'\n\
-         [profile.dev]\npanic='abort'\n",
+        &format!(
+            "[workspace]\nmembers=['helper']\ndefault-members=['.']\n\
+             [package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+             [dependencies]\nhelper={{path='helper'}}\n[profile.release]\npanic='{strategy}'\n\
+             [profile.dev]\npanic='{strategy}'\n"
+        ),
     );
     f.write(
         "Cargo.lock",
@@ -1521,14 +1522,16 @@ impl DebugApp {
     const WRITTEN: &str = "dependency specialization cache write";
     const REUSED: &str = "reused compiled dependency specializations";
 
-    fn new(helper: &str) -> Self {
-        let (staged, wrapper) = staged_compiler();
+    fn new(strategy: &str, helper: &str) -> Self {
+        let (staged, wrapper) = staged_compiler(strategy);
         let f = Fixture::new();
         f.write(
             "Cargo.toml",
-            "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
-             [dependencies]\nhelper={path='helper'}\n\
-             [profile.dev]\npanic='abort'\n",
+            &format!(
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n\
+                 [dependencies]\nhelper={{path='helper'}}\n\
+                 [profile.dev]\npanic='{strategy}'\n"
+            ),
         );
         f.write(
             "Cargo.lock",
@@ -1552,7 +1555,10 @@ impl DebugApp {
     fn serve(&mut self) {
         use std::io::BufRead;
 
-        let socket = std::env::temp_dir().join(format!("fxapp-{}.sock", std::process::id()));
+        static SERVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let socket =
+            std::env::temp_dir().join(format!("fxapp-{}-{number}.sock", std::process::id()));
         // A daemon serves only clients that have its environment.
         let mut child = self
             .f
@@ -1621,9 +1627,8 @@ impl DebugApp {
     }
 }
 
-#[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate() {
+fn debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate(strategy: &str) {
     let helper = "use std::collections::{BTreeMap, VecDeque};\n\
          pub struct Row(pub u8, pub u64);\n\
          pub fn queue() -> u64 {\n\
@@ -1637,7 +1642,7 @@ fn debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate() {
              rows.values().map(|row| row.1).sum()\n\
          }\n\
          pub fn show<T: std::fmt::Debug>(value: &T) -> String { format!(\"<{value:?}>\") }\n";
-    let app = DebugApp::new(helper);
+    let app = DebugApp::new(strategy, helper);
     let main = |body: &str| format!("fn main() {{ {body} }}\n");
     app.writes(&main("println!(\"{}\", helper::queue());"), "80\n");
     // Nothing is left to compile but the edited function.
@@ -1669,9 +1674,8 @@ fn debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate() {
     );
 }
 
-#[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn a_private_dependency_edit_links_the_kept_instances_again() {
+fn a_private_dependency_edit_links_the_kept_instances_again(strategy: &str) {
     let library = |private: &str, factor: u32| {
         format!(
             "fn private() -> u64 {{ {private} }}\n\
@@ -1679,7 +1683,7 @@ fn a_private_dependency_edit_links_the_kept_instances_again() {
              pub fn scale<T: Into<u64>>(value: T) -> u64 {{ value.into() * {factor} }}\n"
         )
     };
-    let app = DebugApp::new(&library("[1u64, 2].iter().sum()", 2));
+    let app = DebugApp::new(strategy, &library("[1u64, 2].iter().sum()", 2));
     let main = |label: &str| {
         format!(
             "fn main() {{\n\
@@ -1713,12 +1717,11 @@ fn a_private_dependency_edit_links_the_kept_instances_again() {
     assert!(!log.contains("Relinked app"), "{log}");
 }
 
-#[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn a_daemon_links_debug_edits_against_the_dependencies_it_holds() {
+fn a_daemon_links_debug_edits_against_the_dependencies_it_holds(strategy: &str) {
     let library = "pub fn value() -> Vec<u32> { vec![4; 2] }\n\
          pub fn show<T: std::fmt::Debug>(value: T) -> String { format!(\"<{value:?}>\") }\n";
-    let mut app = DebugApp::new(library);
+    let mut app = DebugApp::new(strategy, library);
     app.serve();
     let held = "reused native build dependencies for app";
     let main = |label: &str| {
@@ -1748,10 +1751,10 @@ fn a_daemon_links_debug_edits_against_the_dependencies_it_holds() {
     assert!(!log.contains(held), "{log}");
 }
 
-#[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn kept_instances_never_hold_code_of_the_edited_crate() {
+fn kept_instances_never_hold_code_of_the_edited_crate(strategy: &str) {
     let app = DebugApp::new(
+        strategy,
         "pub trait Name { const SIZE: usize; fn name(&self) -> String; }\n\
          impl Name for u8 { const SIZE: usize = 1; fn name(&self) -> String { \"u8\".into() } }\n\
          pub fn twice<T: Name>(value: &T) -> String {\n\
@@ -1802,10 +1805,12 @@ fn kept_instances_never_hold_code_of_the_edited_crate() {
     );
 }
 
-#[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn kept_instances_use_the_global_allocator_of_the_executable() {
-    let app = DebugApp::new("pub fn list() -> Vec<u32> { (0..10).collect() }\n");
+fn kept_instances_use_the_global_allocator_of_the_executable(strategy: &str) {
+    let app = DebugApp::new(
+        strategy,
+        "pub fn list() -> Vec<u32> { (0..10).collect() }\n",
+    );
     let main = |count: &str, allocator: &str| {
         format!(
             "use std::alloc::{{GlobalAlloc, Layout, System}};\n\
@@ -1842,10 +1847,9 @@ fn kept_instances_use_the_global_allocator_of_the_executable() {
     app.reuses(&main("1", "static A: Counting = Counting;"), "5 10 0\n");
 }
 
-#[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn an_edit_that_repeats_many_instances_renews_the_kept_object() {
-    let app = DebugApp::new("pub fn one() -> usize { 1 }\n");
+fn an_edit_that_repeats_many_instances_renews_the_kept_object(strategy: &str) {
+    let app = DebugApp::new(strategy, "pub fn one() -> usize { 1 }\n");
     let main = |sizes: std::ops::Range<usize>, first: usize| {
         let lists: String = sizes
             .map(|size| format!("total += std::hint::black_box(vec![[1u8; {size}]; 2]).len();"))
@@ -1860,6 +1864,40 @@ fn an_edit_that_repeats_many_instances_renews_the_kept_object() {
     // The next build compiles those instances once more, to keep them.
     app.writes(&main(1..120, 2), "240\n");
     assert_eq!(app.reuses(&main(1..120, 3), "241\n"), 0);
+}
+
+/// `fixtures/unwind_kept/expected.txt` is what rustc prints for the program.
+/// A panic passes through functions of the kept object, whose cleanups run,
+/// and through the body of `Option::map_or` that lowering copies from there.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn a_panic_runs_the_cleanups_of_kept_instances() {
+    let app = DebugApp::new("unwind", include_str!("fixtures/unwind_kept/helper.rs.txt"));
+    let main = include_str!("fixtures/unwind_kept/main.rs.txt");
+    let expected = include_str!("fixtures/unwind_kept/expected.txt");
+    app.writes(main, expected);
+    let edited = main.replace("{name}:", "{name}!");
+    assert_eq!(app.reuses(&edited, &expected.replace(':', "!")), 0);
+}
+
+/// Runs the tests of kept objects with each panic strategy.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+macro_rules! with_strategies {
+    ($($test:ident,)*) => {
+        mod abort { $(#[test] fn $test() { super::$test("abort") })* }
+        mod unwind { $(#[test] fn $test() { super::$test("unwind") })* }
+    };
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+with_strategies! {
+    native_executable_reuses_current_dependency_specializations,
+    debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate,
+    a_private_dependency_edit_links_the_kept_instances_again,
+    a_daemon_links_debug_edits_against_the_dependencies_it_holds,
+    kept_instances_never_hold_code_of_the_edited_crate,
+    kept_instances_use_the_global_allocator_of_the_executable,
+    an_edit_that_repeats_many_instances_renews_the_kept_object,
 }
 
 #[test]
