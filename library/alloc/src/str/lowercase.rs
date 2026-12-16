@@ -93,7 +93,8 @@ pub(super) fn convert_while_ascii(input: &str, lower: bool) -> (String, usize) {
         (b'a', b'z' + 1)
     };
     let bytes = input.as_bytes();
-    let mut output = crate::vec::Vec::with_capacity(bytes.len());
+    let mut output = crate::vec::Vec::<u8>::with_capacity(bytes.len());
+    let target = output.as_mut_ptr();
     let mut start = 0;
     while start + 8 <= bytes.len() {
         // SAFETY: the loop condition keeps all eight bytes inside `bytes`.
@@ -111,9 +112,12 @@ pub(super) fn convert_while_ascii(input: &str, lower: bool) -> (String, usize) {
         } else {
             word - (letters >> 2)
         };
-        output.extend_from_slice(&changed.to_ne_bytes());
+        // SAFETY: the capacity is `bytes.len()`, which is past these bytes.
+        unsafe { target.add(start).cast::<u64>().write_unaligned(changed) };
         start += 8;
     }
+    // SAFETY: the loop wrote the first `start` bytes.
+    unsafe { output.set_len(start) };
     // SAFETY: every converted byte is ASCII, so the prefix is UTF-8.
     (unsafe { String::from_utf8_unchecked(output) }, start)
 }

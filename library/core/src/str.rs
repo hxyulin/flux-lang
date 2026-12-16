@@ -403,6 +403,10 @@ impl Pattern for &&str {
 
 impl Pattern for char {
     fn next_match_in(&mut self, haystack: &str, lo: usize, hi: usize) -> Option<(usize, usize)> {
+        if self.is_ascii() {
+            let at = bytes::find(*self as u8, haystack.as_bytes(), lo, hi)?;
+            return Some((at, at + 1));
+        }
         let bytes = encode_utf8(*self);
         let needle = unsafe { from_utf8_unchecked(&bytes[..self.len_utf8()]) };
         search::find(haystack, needle, lo, hi)
@@ -414,6 +418,10 @@ impl Pattern for char {
         lo: usize,
         hi: usize,
     ) -> Option<(usize, usize)> {
+        if self.is_ascii() {
+            let at = bytes::rfind(*self as u8, haystack.as_bytes(), lo, hi)?;
+            return Some((at, at + 1));
+        }
         let bytes = encode_utf8(*self);
         let needle = unsafe { from_utf8_unchecked(&bytes[..self.len_utf8()]) };
         search::rfind(haystack, needle, lo, hi)
@@ -989,13 +997,17 @@ impl str {
 
     /// The string without leading whitespace.
     pub fn trim_start(&self) -> &str {
-        let mut iter = self.char_indices();
-        while let Some((at, c)) = iter.next() {
-            if !c.is_whitespace() {
-                return substr(self, at, self.len());
+        let bytes = self.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            let space = whitespace_len(bytes, start);
+            if space == 0 {
+                break;
             }
+            start += space;
         }
-        substr(self, self.len(), self.len())
+        // SAFETY: only whole characters come before `start`.
+        unsafe { from_utf8_unchecked(crate::intrinsics::subslice(bytes, start, bytes.len())) }
     }
 
     /// The string without trailing whitespace.
@@ -1440,6 +1452,32 @@ unsafe impl SliceIndex<str> for RangeToInclusive<usize> {
     }
 }
 
+/// The length of the whitespace character that starts at `at` in the bytes of
+/// a string, or 0 if none does, also where `at` is inside a character: no
+/// whitespace starts with a byte that continues one.
+#[inline]
+fn whitespace_len(bytes: &[u8], at: usize) -> usize {
+    let byte = bytes[at];
+    if byte < 0x80 {
+        return (byte == b' ' || byte.wrapping_sub(9) < 5) as usize;
+    }
+    if byte == 0xC2 || byte.wrapping_sub(0xE1) < 3 { wide_whitespace_len(bytes, at) } else { 0 }
+}
+
+/// [`whitespace_len`] of a character that starts with one of the bytes that
+/// whitespace outside of ASCII starts with.
+#[inline(never)]
+fn wide_whitespace_len(bytes: &[u8], at: usize) -> usize {
+    match &bytes[at..] {
+        [0xC2, 0x85 | 0xA0, ..] => 2,
+        [0xE1, 0x9A, 0x80, ..]
+        | [0xE2, 0x80, 0x80..=0x8A | 0xA8 | 0xA9 | 0xAF, ..]
+        | [0xE2, 0x81, 0x9F, ..]
+        | [0xE3, 0x80, 0x80, ..] => 3,
+        _ => 0,
+    }
+}
+
 /// `&s[start..end]`, which panics, as rustc's does, unless both are
 /// within the string and at character boundaries.
 #[track_caller]
@@ -1447,6 +1485,17 @@ fn substr(s: &str, start: usize, end: usize) -> &str {
     if start > end || !s.is_char_boundary(start) || !s.is_char_boundary(end) {
         slice_error_fail(s, start, end)
     }
+    unsafe { from_utf8_unchecked(crate::intrinsics::subslice(s.as_bytes(), start, end)) }
+}
+
+/// `&s[start..end]`, unchecked.
+///
+/// # Safety
+///
+/// `start <= end <= s.len()`, and both are at character boundaries.
+#[inline]
+unsafe fn trusted_substr(s: &str, start: usize, end: usize) -> &str {
+    // SAFETY: the caller's contract.
     unsafe { from_utf8_unchecked(crate::intrinsics::subslice(s.as_bytes(), start, end)) }
 }
 
@@ -1622,12 +1671,19 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
         }
     }
 
+    /// The text between two positions of `start`, `end` and the matches.
+    fn part(&self, from: usize, to: usize) -> &'a str {
+        // SAFETY: matches are within `start..end`, in order, and all of these
+        // are at character boundaries of the haystack.
+        unsafe { trusted_substr(self.searcher.haystack, from, to) }
+    }
+
     /// What is left between the parts given, once.
     fn get_end(&mut self) -> Option<&'a str> {
         if !self.finished {
             self.finished = true;
             if self.allow_trailing_empty || self.end > self.start {
-                return Some(substr(self.searcher.haystack, self.start, self.end));
+                return Some(self.part(self.start, self.end));
             }
         }
         None
@@ -1639,7 +1695,7 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
         }
         match self.searcher.next_match() {
             Some((a, b)) => {
-                let part = substr(self.searcher.haystack, self.start, a);
+                let part = self.part(self.start, a);
                 self.start = b;
                 Some(part)
             }
@@ -1653,7 +1709,7 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
         }
         match self.searcher.next_match() {
             Some((_, b)) => {
-                let part = substr(self.searcher.haystack, self.start, b);
+                let part = self.part(self.start, b);
                 self.start = b;
                 Some(part)
             }
@@ -1678,13 +1734,13 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
         }
         match self.searcher.next_match_back() {
             Some((a, b)) => {
-                let part = substr(self.searcher.haystack, b, self.end);
+                let part = self.part(b, self.end);
                 self.end = a;
                 Some(part)
             }
             None => {
                 self.finished = true;
-                Some(substr(self.searcher.haystack, self.start, self.end))
+                Some(self.part(self.start, self.end))
             }
         }
     }
@@ -1706,13 +1762,13 @@ impl<'a, P: Pattern> SplitInternal<'a, P> {
         }
         match self.searcher.next_match_back() {
             Some((_, b)) => {
-                let part = substr(self.searcher.haystack, b, self.end);
+                let part = self.part(b, self.end);
                 self.end = b;
                 Some(part)
             }
             None => {
                 self.finished = true;
-                Some(substr(self.searcher.haystack, self.start, self.end))
+                Some(self.part(self.start, self.end))
             }
         }
     }
@@ -1988,12 +2044,14 @@ impl<'a, P: Pattern> MatchesInternal<'a, P> {
 
     fn next(&mut self) -> Option<(usize, &'a str)> {
         let (a, b) = self.searcher.next_match()?;
-        Some((a, substr(self.searcher.haystack, a, b)))
+        // SAFETY: a match is in the haystack, at character boundaries.
+        Some((a, unsafe { trusted_substr(self.searcher.haystack, a, b) }))
     }
 
     fn next_back(&mut self) -> Option<(usize, &'a str)> {
         let (a, b) = self.searcher.next_match_back()?;
-        Some((a, substr(self.searcher.haystack, a, b)))
+        // SAFETY: a match is in the haystack, at character boundaries.
+        Some((a, unsafe { trusted_substr(self.searcher.haystack, a, b) }))
     }
 }
 
@@ -2132,7 +2190,9 @@ impl<'a> Iterator for Lines<'a> {
         let (line, rest) = match bytes::find(b'\n', self.rest.as_bytes(), 0, self.rest.len()) {
             Some(i) => {
                 let end = if i > 0 && self.rest.as_bytes()[i - 1] == b'\r' { i - 1 } else { i };
-                (substr(self.rest, 0, end), substr(self.rest, i + 1, len))
+                // SAFETY: a line feed is at `i`, and `end` is where it or the
+                // carriage return before it starts.
+                unsafe { (trusted_substr(self.rest, 0, end), trusted_substr(self.rest, i + 1, len)) }
             }
             None => (self.rest, substr(self.rest, len, len)),
         };
@@ -2214,27 +2274,31 @@ impl<'a> Iterator for SplitWhitespace<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<&'a str> {
-        let all = self.rest;
-        let rest = all.trim_start();
-        if rest.is_empty() {
-            self.rest = rest;
-            return None;
-        }
-        let mut iter = rest.char_indices();
-        while let Some((at, c)) = iter.next() {
-            if c.is_whitespace() {
-                self.rest = substr(rest, at, rest.len());
-                return Some(substr(rest, 0, at));
+        let rest = self.rest.trim_start();
+        let bytes = rest.as_bytes();
+        // No whitespace is left at the start.
+        let mut end = !bytes.is_empty() as usize;
+        let mut space = 0;
+        while end < bytes.len() {
+            space = whitespace_len(bytes, end);
+            if space != 0 {
+                break;
             }
+            end += 1;
         }
-        self.rest = substr(rest, rest.len(), rest.len());
-        Some(rest)
+        // SAFETY: a whitespace character of `space` bytes starts at `end`, or
+        // the string ends and `space` is 0.
+        unsafe {
+            self.rest = from_utf8_unchecked(crate::intrinsics::subslice(bytes, end + space, bytes.len()));
+            if end == 0 { None } else { Some(from_utf8_unchecked(crate::intrinsics::subslice(bytes, 0, end))) }
+        }
     }
 }
 
 /// An iterator over a string's bytes: what [`str::bytes`] gives.
 pub struct Bytes<'a> {
     bytes: &'a [u8],
+    // `front <= back <= bytes.len()`.
     front: usize,
     back: usize,
 }
@@ -2257,8 +2321,10 @@ impl<'a> Iterator for Bytes<'a> {
 
     fn next(&mut self) -> Option<u8> {
         if self.front < self.back {
+            let at = self.front;
             self.front += 1;
-            Some(self.bytes[self.front - 1])
+            // SAFETY: `at` is below `back`, which is at most the length.
+            Some(unsafe { *self.bytes.as_ptr().add(at) })
         } else {
             None
         }
@@ -2270,7 +2336,8 @@ impl<'a> Iterator for Bytes<'a> {
     }
 
     fn __iterator_get_unchecked(&mut self, idx: usize) -> u8 {
-        self.bytes[self.front + idx]
+        // SAFETY: the trusted random-access caller asks for remaining bytes.
+        unsafe { *self.bytes.as_ptr().add(self.front + idx) }
     }
 }
 
@@ -2286,7 +2353,8 @@ impl<'a> DoubleEndedIterator for Bytes<'a> {
     fn next_back(&mut self) -> Option<u8> {
         if self.front < self.back {
             self.back -= 1;
-            Some(self.bytes[self.back])
+            // SAFETY: `back` was above `front` and at most the length.
+            Some(unsafe { *self.bytes.as_ptr().add(self.back) })
         } else {
             None
         }
@@ -2296,6 +2364,7 @@ impl<'a> DoubleEndedIterator for Bytes<'a> {
 /// An iterator over a string's characters: what [`str::chars`] gives.
 pub struct Chars<'a> {
     bytes: &'a [u8],
+    // `front <= back <= bytes.len()`, and both are at character boundaries.
     front: usize,
     back: usize,
 }
@@ -2315,7 +2384,13 @@ impl<'a> Iterator for Chars<'a> {
 
     fn next(&mut self) -> Option<char> {
         if self.front < self.back {
-            let (c, width) = decode_at(self.bytes, self.front);
+            // SAFETY: `front` is below `back`, which is at most the length.
+            let first = unsafe { *self.bytes.as_ptr().add(self.front) };
+            if first < 0x80 {
+                self.front += 1;
+                return Some(first as char);
+            }
+            let (c, width) = decode_wide(self.bytes, self.front);
             self.front += width;
             Some(c)
         } else {
@@ -2347,11 +2422,17 @@ impl<'a> DoubleEndedIterator for Chars<'a> {
     fn next_back(&mut self) -> Option<char> {
         if self.front < self.back {
             let mut start = self.back - 1;
+            // SAFETY: `start` is below `back`, which is at most the length.
+            let last = unsafe { *self.bytes.as_ptr().add(start) };
+            if last < 0x80 {
+                self.back = start;
+                return Some(last as char);
+            }
             while is_continuation(self.bytes[start]) {
                 start -= 1;
             }
             self.back = start;
-            Some(decode_at(self.bytes, start).0)
+            Some(decode_wide(self.bytes, start).0)
         } else {
             None
         }

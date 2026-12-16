@@ -487,8 +487,8 @@ impl fmt::Display for String {
     }
 
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> fmt::ToStringHint {
-        fmt::ToStringHint::Text(self.len())
+    fn __to_string_hint(&self) -> fmt::ToStringHint<'_> {
+        fmt::ToStringHint::Text(self)
     }
 }
 
@@ -589,15 +589,16 @@ pub trait ToString {
 }
 
 impl<T: fmt::Display + ?Sized> ToString for T {
-    /// With the room rustc's specializations make first: exactly the
-    /// text of a `str` or `String` (also behind references), a `char` or
-    /// `bool`, the most digits of an integer.
+    /// As rustc's specializations do: a copy of a `str` or `String` (also
+    /// behind references), and room first for exactly the text of a `char` or
+    /// `bool`, and for the most digits of an integer.
     fn to_string(&self) -> String {
         let mut buf = match fmt::Display::__to_string_hint(self) {
-            fmt::ToStringHint::Text(n) | fmt::ToStringHint::Capacity(n) => String::with_capacity(n),
+            fmt::ToStringHint::Text(text) => return String::from(text),
+            fmt::ToStringHint::Capacity(n) => String::with_capacity(n),
             fmt::ToStringHint::None => String::new(),
         };
-        fmt::Write::write_fmt(&mut buf, format_args!("{}", self))
+        fmt::Display::fmt(self, &mut fmt::Formatter::__for_to_string(&mut buf))
             .expect("a Display implementation returned an error unexpectedly");
         buf
     }

@@ -204,7 +204,7 @@ macro_rules! unsigned_display {
 
                 // rustc's `to_string` makes room for the most digits.
                 #[doc(hidden)]
-                fn __to_string_hint(&self) -> super::ToStringHint {
+                fn __to_string_hint(&self) -> super::ToStringHint<'_> {
                     super::ToStringHint::Capacity(<$t>::MAX.ilog10() as usize + 1)
                 }
             }
@@ -224,7 +224,7 @@ macro_rules! signed_display {
 
                 // The most digits, and the sign.
                 #[doc(hidden)]
-                fn __to_string_hint(&self) -> super::ToStringHint {
+                fn __to_string_hint(&self) -> super::ToStringHint<'_> {
                     let digits = <$t>::MAX.ilog10() as usize + 1;
                     super::ToStringHint::Capacity(digits + (*self < 0) as usize)
                 }
@@ -242,7 +242,7 @@ impl Display for u128 {
     }
 
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> super::ToStringHint {
+    fn __to_string_hint(&self) -> super::ToStringHint<'_> {
         super::ToStringHint::Capacity(39)
     }
 }
@@ -255,7 +255,7 @@ impl Display for i128 {
     }
 
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> super::ToStringHint {
+    fn __to_string_hint(&self) -> super::ToStringHint<'_> {
         super::ToStringHint::Capacity(39 + (*self < 0) as usize)
     }
 }

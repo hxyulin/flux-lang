@@ -131,6 +131,12 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// [`Formatter::new`] for `alloc`'s `to_string`.
+    #[doc(hidden)]
+    pub fn __for_to_string<W: Write>(out: &'a mut W) -> Formatter<'a> {
+        Formatter::new(out)
+    }
+
     /// Writes `s`, ignoring the options.
     pub fn write_str(&mut self, data: &str) -> Result {
         self.buf.write_str(data)
@@ -523,7 +529,7 @@ impl Display for Arguments<'_> {
     }
 
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> ToStringHint {
+    fn __to_string_hint(&self) -> ToStringHint<'_> {
         ToStringHint::Capacity(self.estimated_capacity())
     }
 }
@@ -600,10 +606,10 @@ pub trait Display {
     /// Writes the value to `f`.
     fn fmt(&self, f: &mut Formatter<'_>) -> Result;
 
-    /// How much room `alloc`'s `to_string` makes first, as rustc's
-    /// specializations of `ToString` do; flux has no specialization.
+    /// What `alloc`'s `to_string` starts from, as rustc's specializations of
+    /// `ToString` do; flux has no specialization.
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> ToStringHint {
+    fn __to_string_hint(&self) -> ToStringHint<'_> {
         ToStringHint::None
     }
 }
@@ -611,13 +617,13 @@ pub trait Display {
 /// What [`Display::__to_string_hint`] says.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-pub enum ToStringHint {
+pub enum ToStringHint<'a> {
     /// Grow as the text is written.
     None,
     /// Room for this many bytes first.
     Capacity(usize),
-    /// Text this long, as `str`'s, which references to it share.
-    Text(usize),
+    /// The whole text, as `str`'s, which references to it share.
+    Text(&'a str),
 }
 
 /// Types that can be shown for debugging, as `{:?}` would. A failing
@@ -713,9 +719,9 @@ impl<T: ?Sized + Display> Display for &T {
 
     // rustc's `to_string` of `&str` (and `&&str` ...) is `str`'s.
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> ToStringHint {
+    fn __to_string_hint(&self) -> ToStringHint<'_> {
         match Display::__to_string_hint(&**self) {
-            ToStringHint::Text(n) => ToStringHint::Text(n),
+            ToStringHint::Text(text) => ToStringHint::Text(text),
             _ => ToStringHint::None,
         }
     }
@@ -797,7 +803,7 @@ impl Display for bool {
     }
 
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> ToStringHint {
+    fn __to_string_hint(&self) -> ToStringHint<'_> {
         ToStringHint::Capacity(if *self { 4 } else { 5 })
     }
 }
@@ -814,8 +820,8 @@ impl Display for str {
     }
 
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> ToStringHint {
-        ToStringHint::Text(self.len())
+    fn __to_string_hint(&self) -> ToStringHint<'_> {
+        ToStringHint::Text(self)
     }
 }
 
@@ -848,7 +854,7 @@ impl Debug for str {
 
 impl Display for char {
     #[doc(hidden)]
-    fn __to_string_hint(&self) -> ToStringHint {
+    fn __to_string_hint(&self) -> ToStringHint<'_> {
         ToStringHint::Capacity(self.len_utf8())
     }
 
