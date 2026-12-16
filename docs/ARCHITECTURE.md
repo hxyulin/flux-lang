@@ -1194,6 +1194,12 @@ IR, keel's optimizer (`-O` runs its full pipeline), keel's code generator
 and assembler to a native object, and keel's linker to a signed
 executable. No C compiler or system linker is involved.
 
+The exception table of a function holds LEB128 distances between labels, whose
+widths depend on their values. keel's assembler assembles a whole object again
+until they settle. [`leb`](../crates/flux-codegen/src/leb.rs) works them out for
+each function first, where every size is known, so one pass is enough. A function
+with assembly text is left to the assembler.
+
 - Each MIR local becomes keel variables, one per scalar *leaf* of its
   type in field order (a `(i32, (bool, u64))` is three), and keel's
   `FunctionBuilder` builds SSA form, so MIR's temporaries and whole

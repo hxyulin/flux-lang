@@ -18,6 +18,7 @@ mod darwin_names;
 mod digest;
 mod error;
 pub mod jit;
+mod leb;
 mod partition;
 pub use error::{Error, Stage};
 mod lifecycle;
@@ -486,7 +487,10 @@ fn compile_object_inner(
                     }
                     lifecycle.rewrite(&mut chunk);
                     match assembler {
-                        Assembler::Darwin(assembler) => assembler.push(chunk),
+                        Assembler::Darwin(assembler) => {
+                            leb::resolve(&mut chunk);
+                            assembler.push(chunk);
+                        }
                         Assembler::Elf(assembler) => assembler.push(chunk),
                     }
                 }
@@ -557,6 +561,7 @@ fn compile_object_inner(
                 return Chunk::Plain(chunk);
             }
             lifecycle.rewrite(&mut chunk);
+            leb::resolve(&mut chunk);
             Chunk::Encoded(Box::new(keel_asm::EncodedProgram::encode(chunk, features)))
         };
         if !encode_on_workers {
