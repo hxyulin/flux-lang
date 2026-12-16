@@ -92,14 +92,13 @@ impl Lower<'_, '_, '_> {
         let can_use_result = dest.projection.is_empty() && !arg_aliases_dest;
         let direct = can_use_result && self.direct_sret[dest.local.index()];
         // Matching Rust conventions and result types use the same slot layout.
-        // The abort restriction excludes unwind continuations.
+        // If the call unwinds, nobody reads the result it left unfinished.
         let forward = self.sret.is_some()
             && !arg_reads_local(Body::RETURN)
             && (direct
                 || can_use_result && dest.local == Body::RETURN && self.return_slot_unborrowed)
             && self.convention == convention
             && !convention.is_c()
-            && self.ctx.panic_strategy == flux_mir::PanicStrategy::Abort
             && self.body.locals[Body::RETURN].ty == ret
             && matches!(make, Call::Direct { .. })
             && target.is_some_and(|target| self.returns_call_result(target, dest.local));

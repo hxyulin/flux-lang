@@ -379,16 +379,15 @@ fn compile_object_inner(
             ),
         ));
     }
-    let full_abort =
-        tier == OptimizationTier::Full && panic_strategy == flux_mir::PanicStrategy::Abort;
+    let full = tier == OptimizationTier::Full;
     let dispatches = measured(timings.as_deref_mut().map(|t| &mut t.optimize), || {
-        let dispatches = if full_abort && call_hints.is_some() {
+        let dispatches = if full && call_hints.is_some() {
             wide_dispatch::keep_large_dispatch_arms_out_of_line(module)
         } else {
             Default::default()
         };
-        profile::optimize(module, tier, target, full_abort)?;
-        if full_abort {
+        profile::optimize(module, tier, target)?;
+        if full {
             profile::share_terminal_returns(module)?;
             if let Some(hints) = call_hints {
                 slice_last::fuse(module, hints);

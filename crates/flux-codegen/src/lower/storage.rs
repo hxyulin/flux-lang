@@ -452,11 +452,10 @@ pub(super) fn result_slot_is_fresh(
 impl Lower<'_, '_, '_> {
     /// Permits a Rust call to write into a result temporary that is borrowed
     /// only after the call. The ordinary lowering checks its arguments before
-    /// passing the slot to the callee.
+    /// passing the slot to the callee. If the call unwinds, the temporary was
+    /// never initialized, so no cleanup reads what the callee left in it.
     pub(super) fn allow_fresh_return_slots(&mut self, borrowed: &[bool], definitions: &[usize]) {
-        if self.ctx.panic_strategy != flux_mir::PanicStrategy::Abort
-            || !borrowed.iter().any(|&borrowed| borrowed)
-        {
+        if !borrowed.iter().any(|&borrowed| borrowed) {
             return;
         }
         let body = self.body;

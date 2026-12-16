@@ -7,8 +7,8 @@ use flux_ty::{Instance, IntTy, Mutability, Ty, TyKind};
 use keel_frontend::FunctionBuilder;
 use keel_ir::dominators::{ControlFlowGraph, DominatorTree};
 use keel_ir::{
-    ArgExt, BinaryOp, Block, CallConv, FuncRef, Function, InsertPoint, Inst, InstData, IntCC,
-    Intrinsic, MemoryFlags, Module, Purpose, Signature, StackSlot, Type, Value, ValueDef,
+    ArgExt, BinaryOp, Block, CallArgs, CallConv, FuncRef, Function, InsertPoint, Inst, InstData,
+    IntCC, Intrinsic, MemoryFlags, Module, Purpose, Signature, StackSlot, Type, Value, ValueDef,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -235,14 +235,7 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
                         function.remove_inst(store);
                         args.push(value);
                     }
-                    let func = function.import_function(name, signature);
-                    function.replace_inst(
-                        push.call,
-                        InstData::Call {
-                            func,
-                            args: args.into(),
-                        },
-                    );
+                    replace_call(function, push.call, name, signature, args.into());
                 }
                 Rewrite::Ranges(push, written) => {
                     let callee = function.callee(push.callee);
@@ -255,7 +248,7 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
                                 &name,
                                 &signature,
                                 push.layout,
-                                &callee.name,
+                                (&callee.name, callee.attrs.nounwind),
                                 |b, slot, args| {
                                     for range in &written {
                                         copy_bytes(
@@ -289,7 +282,7 @@ pub(super) fn forward_module(module: &mut Module, layouts: &FxHashMap<String, Ve
                                 &name,
                                 &signature,
                                 push.layout,
-                                &slow_name,
+                                (&slow_name, callee.attrs.nounwind),
                                 |b, slot, args| {
                                     b.ins().store_with_flags(
                                         args[0],
@@ -329,13 +322,13 @@ fn plan_pushes(
     let mut slots = FxHashMap::default();
     let mut rewrites = Vec::new();
     for (block, call) in function.layout_insts() {
-        let InstData::Call { func, args } = function.inst_data(call) else {
+        let Some((func, args)) = direct_call(function.inst_data(call)) else {
             continue;
         };
         let [vector, element] = args.as_ref() else {
             continue;
         };
-        let callee = function.callee(*func);
+        let callee = function.callee(func);
         let Some(&layout) = layouts.get(&callee.name) else {
             continue;
         };
@@ -357,14 +350,13 @@ fn plan_pushes(
                 && callee.sig.returns.is_empty()
                 && !callee.sig.variadic
                 && !callee.sig.returns_twice
-                && callee.attrs.nounwind
                 && !args.has_explicit_abi()
                 && function.call_contract(call).is_none()
             {
                 rewrites.push(Rewrite::Scalar(Push {
                     block,
                     call,
-                    callee: *func,
+                    callee: func,
                     vector: *vector,
                     layout,
                 }));
@@ -387,7 +379,7 @@ fn plan_pushes(
         let push = Push {
             block,
             call,
-            callee: *func,
+            callee: func,
             vector: *vector,
             layout,
         };
@@ -541,7 +533,7 @@ fn indirect_writer<'a>(
     function: &'a Function,
     inst: Inst,
     callee: FuncRef,
-    args: &keel_ir::CallArgs,
+    args: &CallArgs,
     address: Value,
 ) -> Option<(&'a str, u64)> {
     let decl = function.callee(callee);
@@ -556,19 +548,47 @@ fn indirect_writer<'a>(
         && function.call_contract(inst).is_none())
     .then_some((decl.name.as_str(), layout.size()))
 }
+
+/// The callee and arguments of a direct call, with or without a landing pad.
+fn direct_call(data: &InstData) -> Option<(FuncRef, &CallArgs)> {
+    match data {
+        InstData::Call { func, args } | InstData::Invoke { func, args, .. } => Some((*func, args)),
+        _ => None,
+    }
+}
+
 fn redirect_push(function: &mut Function, call: Inst, name: &str, signature: Signature) {
+    let (_, args) = direct_call(function.inst_data(call))
+        .expect("the vector argument plan must refer to its original call");
+    let args = args.clone();
+    replace_call(function, call, name, signature, args);
+}
+
+/// Calls `name` instead. An invoke keeps its landing pad: no pad reads the
+/// element, which the push owned from the start.
+fn replace_call(
+    function: &mut Function,
+    call: Inst,
+    name: &str,
+    signature: Signature,
+    args: CallArgs,
+) {
     let func = function.import_function(name, signature);
-    let InstData::Call { args, .. } = function.inst_data_mut(call) else {
-        unreachable!("the vector argument plan must refer to its original call");
+    let data = match function.inst_data(call) {
+        InstData::Invoke { dests, .. } => InstData::Invoke {
+            func,
+            args,
+            dests: dests.clone(),
+        },
+        _ => InstData::Call { func, args },
     };
-    let args = std::mem::take(args);
-    function.replace_inst(call, InstData::Call { func, args });
+    function.replace_inst(call, data);
 }
 
 fn make_original_call(name: &str, signature: &Signature, original: &keel_ir::FuncDecl) -> Function {
     let mut function = Function::new(name, signature.clone());
     function.local = true;
-    function.attrs.nounwind = true;
+    function.attrs.nounwind = original.attrs.nounwind;
     function.attrs.cold = true;
     function.attrs.noinline = true;
     let mut b = FunctionBuilder::new(&mut function);
@@ -928,18 +948,10 @@ fn stack_address(function: &Function, mut address: Value) -> Option<(StackSlot, 
 }
 
 fn eligible_function(function: &Function) -> bool {
-    function.attrs.nounwind
-        && !function.attrs.optnone
-        && function.personality.is_none()
-        && function.debug_vars.is_empty()
+    !function.attrs.optnone && function.debug_vars.is_empty()
 }
 
-fn push_args(
-    function: &Function,
-    inst: Inst,
-    decl: &keel_ir::FuncDecl,
-    args: &keel_ir::CallArgs,
-) -> bool {
+fn push_args(function: &Function, inst: Inst, decl: &keel_ir::FuncDecl, args: &CallArgs) -> bool {
     args.len() == 2
         && decl.sig.params.len() == 2
         && decl
@@ -949,7 +961,6 @@ fn push_args(
             .all(|p| p.ty == Type::Ptr && p.purpose == Purpose::Normal)
         && !decl.sig.variadic
         && !decl.sig.returns_twice
-        && decl.attrs.nounwind
         && decl.sig.returns.is_empty()
         && !args.has_explicit_abi()
         && function.call_contract(inst).is_none()
@@ -972,13 +983,18 @@ fn make_helpers(
     span: Option<Span>,
 ) -> [Function; 2] {
     let slow_name = format!("{name}_slow");
-    let fast = make_slot_writer(name, signature, layout, &slow_name, |b, slot, args| {
-        write_fields(b, slot, args, fields, span);
-    });
+    let nounwind = original.attrs.nounwind;
+    let fast = make_slot_writer(
+        name,
+        signature,
+        layout,
+        (&slow_name, nounwind),
+        |b, slot, args| write_fields(b, slot, args, fields, span),
+    );
 
     let mut slow = Function::new(&slow_name, signature.clone());
     slow.local = true;
-    slow.attrs.nounwind = true;
+    slow.attrs.nounwind = original.attrs.nounwind;
     slow.attrs.cold = true;
     let mut builder = FunctionBuilder::new(&mut slow);
     let args = entry(&mut builder, signature);
@@ -997,12 +1013,12 @@ fn make_slot_writer(
     name: &str,
     signature: &Signature,
     layout: VecLayout,
-    full_vector: &str,
+    (full_vector, nounwind): (&str, bool),
     write: impl FnOnce(&mut FunctionBuilder<'_>, Value, &[Value]),
 ) -> Function {
     let mut function = Function::new(name, signature.clone());
     function.local = true;
-    function.attrs.nounwind = true;
+    function.attrs.nounwind = nounwind;
     let mut b = FunctionBuilder::new(&mut function);
     let args = entry(&mut b, signature);
     let grow = b.create_block();
@@ -1264,6 +1280,76 @@ entry(v0: ptr, v1: i8):
             for param in helper.sig.params.iter().chain(&helper.sig.returns) {
                 assert_eq!(param.ext, ArgExt::None);
             }
+        }
+    }
+
+    #[test]
+    fn a_push_that_can_unwind_keeps_its_landing_pad() {
+        let mut module = keel_ir::parse(
+            r#"
+decl @personality()
+decl @push_wide(ptr, ptr) cc(c)
+decl @push_word(ptr, i64) cc(c)
+func @caller(ptr, i64) personality @personality {
+    ss0 = stack_slot 144, align 8
+entry(v0: ptr, v1: i64):
+    v2 = stack_addr ss0
+    v3 = iconst.i64 136
+    v4 = ptradd v2, v3
+    store align 8 v1, v2
+    store align 8 v1, v4
+    invoke @push_wide(v0, v2), next, pad
+next:
+    invoke @push_word(v0, v1), done, pad
+done:
+    return
+pad:
+    v5, v6 = landingpad cleanup
+    trap
+}
+"#,
+        )
+        .expect("valid push module");
+        let layout = |bytes| VecLayout {
+            bytes,
+            align: 8,
+            len: 16,
+            cap: 8,
+            ptr: 0,
+        };
+        forward_module(
+            &mut module,
+            &FxHashMap::from_iter([
+                ("push_wide".to_owned(), layout(144)),
+                ("push_word".to_owned(), layout(8)),
+            ]),
+        );
+        keel_ir::verify_module(&module).expect("valid rewritten module");
+        let caller = &module.functions[0];
+        let invoked: Vec<_> = caller
+            .layout_insts()
+            .filter_map(|(_, inst)| match caller.inst_data(inst) {
+                InstData::Invoke { func, args, .. } => {
+                    Some((caller.callee(*func).name.as_str(), args.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(invoked.len(), 2);
+        // The wide element is sent as its two fields.
+        assert_eq!(
+            invoked.iter().map(|call| call.1).collect::<Vec<_>>(),
+            [3, 2]
+        );
+        for (name, _) in invoked {
+            assert!(name.starts_with(HELPER_PREFIX), "{name}");
+            let mut family = module
+                .functions
+                .iter()
+                .filter(|f| f.name.starts_with(name))
+                .peekable();
+            assert!(family.peek().is_some());
+            assert!(family.all(|f| !f.attrs.nounwind));
         }
     }
 

@@ -1,0 +1,134 @@
+// A call that unwinds leaves a result half written. Nothing may read or drop
+// it, and what was complete before the call is dropped once.
+use std::cell::RefCell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+thread_local!(static LOG: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) });
+
+struct Noisy(u32);
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        LOG.with(|log| log.borrow_mut().push(self.0));
+    }
+}
+
+struct Wide {
+    first: Noisy,
+    words: [u64; 18],
+    last: Noisy,
+}
+
+#[inline(never)]
+fn check(id: u32, limit: u32) -> u32 {
+    assert!(id < limit, "{id} reached {limit}");
+    id
+}
+
+#[inline(never)]
+fn wide(id: u32, limit: u32) -> Wide {
+    let first = Noisy(id * 10);
+    let words = [u64::from(id); 18];
+    let last = Noisy(check(id, limit) * 10 + 1);
+    Wide { first, words, last }
+}
+
+#[inline(never)]
+fn forwarded(held: Noisy, id: u32, limit: u32) -> Wide {
+    consume(held, id, limit)
+}
+
+#[inline(never)]
+fn consume(held: Noisy, id: u32, limit: u32) -> Wide {
+    let mut built = wide(id, limit);
+    built.words[0] += u64::from(held.0);
+    built
+}
+
+#[inline(never)]
+fn weigh(value: &Wide) -> u64 {
+    value.words.iter().sum::<u64>() + u64::from(value.first.0 + value.last.0)
+}
+
+// The result is borrowed, and its slot is used again in every turn.
+#[inline(never)]
+fn reused(limit: u32) -> u64 {
+    let _held = Noisy(900);
+    let mut total = 0;
+    for id in 0..6 {
+        total += weigh(&wide(id, limit));
+        total += weigh(&forwarded(Noisy(500 + id), id, limit));
+    }
+    total
+}
+
+#[inline(never)]
+fn pushed(all: &mut Vec<Wide>, sizes: &mut Vec<u32>, names: &mut Vec<Box<u32>>, limit: u32) {
+    let _held = Noisy(901);
+    for id in 0..7 {
+        names.push(Box::new(id));
+        all.push(wide(id, limit));
+        sizes.push(check(id + 1, limit));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Token {
+    Number(u64),
+    Word(String),
+    Mark(u8),
+}
+
+#[inline(never)]
+fn scan(text: &str, tokens: &mut Vec<Token>) -> usize {
+    let mut open = Vec::new();
+    for (at, word) in text.split(' ').enumerate() {
+        open.push(Noisy(700 + at as u32));
+        match word.as_bytes() {
+            [b'0'..=b'9', ..] => tokens.push(Token::Number(word.parse().unwrap())),
+            [mark] => tokens.push(Token::Mark(*mark)),
+            _ => tokens.push(Token::Word(word.to_string())),
+        }
+    }
+    open.len()
+}
+
+// A vector of values without a size is full at `usize::MAX`.
+struct Unit;
+#[inline(never)]
+fn overfill(held: Noisy) -> usize {
+    let mut full = Vec::<Unit>::new();
+    unsafe { full.set_len(usize::MAX) };
+    full.push(Unit);
+    full.len() + held.0 as usize
+}
+
+fn report(name: &str, result: Option<u64>) {
+    let log = LOG.with(|log| std::mem::take(&mut *log.borrow_mut()));
+    println!("{name}: {result:?} dropped {log:?}");
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    for limit in [0, 1, 4, 9] {
+        let result = catch_unwind(|| reused(limit)).ok();
+        report("reused", result);
+
+        let (mut all, mut sizes, mut names) = (Vec::new(), Vec::new(), Vec::new());
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pushed(&mut all, &mut sizes, &mut names, limit);
+            all.len() as u64
+        }));
+        println!("{sizes:?} {names:?} {}", all.iter().map(weigh).sum::<u64>());
+        report("pushed", result.ok());
+        drop(all);
+        report("after", None);
+    }
+    for text in ["a 12 word + 7", "x 4 12z more", "one 2 three 99999999999999999999 4"] {
+        let mut tokens = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| scan(text, &mut tokens) as u64));
+        println!("{tokens:?}");
+        report("scan", result.ok());
+    }
+    let result = catch_unwind(|| overfill(Noisy(3)) as u64);
+    report("overfill", result.ok());
+}

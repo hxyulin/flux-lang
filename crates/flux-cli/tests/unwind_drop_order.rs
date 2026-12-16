@@ -19,6 +19,14 @@ fn abandoned_operands_match_rustc() {
     );
 }
 
+#[test]
+fn unfinished_results_match_rustc() {
+    compare(
+        "result-slots",
+        include_str!("fixtures/unwind_drop_order/result_slots.rs.txt"),
+    );
+}
+
 fn compare(name: &str, text: &str) {
     let scratch = support::scratch::Scratch::new(
         Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../out/unwind-drop-order/{name}")),

@@ -1551,14 +1551,15 @@ fn lower_inner(
         })
         .collect();
     let names = |id: flux_hir::ConstId| items.const_name(id);
-    let full_abort = matches!(
+    let full = matches!(
         optimization,
         Some(crate::ObjectOptimization::Tier(
             crate::OptimizationTier::Full
         ))
-    ) && mir.panic_strategy == flux_mir::PanicStrategy::Abort;
+    );
+    let full_abort = full && mir.panic_strategy == flux_mir::PanicStrategy::Abort;
     let defer_inline_copies = inline_small_builtins;
-    let last_and_unwrap = if full_abort {
+    let last_and_unwrap = if full {
         items
             .lang_fns
             .get(&flux_intern::Symbol::intern("slice_last"))
@@ -1593,7 +1594,7 @@ fn lower_inner(
         compilation,
         last_and_unwrap,
         projected_pop: full_abort.then(|| lang_fn("vec_pop")).flatten(),
-        direct_push: (full_abort && is_aarch64(target))
+        direct_push: (full && is_aarch64(target))
             .then(|| lang_fn("vec_push"))
             .flatten(),
         // The scan lowering assumes that no call in the loop lands.
@@ -2697,8 +2698,8 @@ impl<'a> Ctx<'a> {
             // Cleanup that no call enters was lowered to traps.
             crate::nounwind::remove_unreachable_blocks(&mut function);
         }
-        // Only a frame with a landing pad needs the personality, and keel
-        // inlines neither into nor out of a function that has one.
+        // Only a frame with a landing pad needs the personality, and some of
+        // keel's passes leave out a function that has one.
         if function.layout_insts().any(|(_, inst)| {
             matches!(
                 function.inst_data(inst),
