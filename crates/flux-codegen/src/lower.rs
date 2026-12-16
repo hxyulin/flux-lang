@@ -820,13 +820,7 @@ fn lower_inner(
             compilation.expect("query symbols require object ownership"),
         )
     });
-    let debug_optimization = matches!(
-        optimization,
-        Some(
-            crate::ObjectOptimization::CompactDebug
-                | crate::ObjectOptimization::Tier(crate::OptimizationTier::None)
-        )
-    );
+    let debug_optimization = optimization.is_some_and(crate::ObjectOptimization::is_debug);
     // Inserting an argument before a closure shifts its HIR expression
     // number. That must not rename every downstream generic instance. Only
     // the executable can name closures owned by its own source functions.
@@ -1586,6 +1580,7 @@ fn lower_inner(
             && mir.panic_strategy == flux_mir::PanicStrategy::Abort,
         defer_aggregate_copies: full_abort,
         defer_inline_copies,
+        debug_optimization,
         coalesce_builtins: debug_specializations,
         collected: &collected,
         external_signatures: &external_signatures,
@@ -2319,6 +2314,7 @@ struct Inputs<'a> {
     specialize_string_scans: bool,
     defer_aggregate_copies: bool,
     defer_inline_copies: bool,
+    debug_optimization: bool,
     coalesce_builtins: bool,
     collected: &'a flux_mir::mono::Collected,
     external_signatures: &'a FxHashMap<String, Signature>,
@@ -2327,6 +2323,8 @@ struct Inputs<'a> {
 }
 
 struct Ctx<'a> {
+    /// The object is for a debug build, so keel runs few passes or none.
+    debug_optimization: bool,
     last_and_unwrap: Option<(FunctionId, FunctionId)>,
     call_hints: crate::slice_last::CallHints,
     inline_refs: Option<FxHashMap<String, Instance>>,
@@ -2405,6 +2403,7 @@ impl<'a> Ctx<'a> {
             hir, typed, mir, ..
         } = inputs;
         Ctx {
+            debug_optimization: inputs.debug_optimization,
             last_and_unwrap: inputs.last_and_unwrap,
             call_hints: crate::slice_last::CallHints::default(),
             inline_refs: inputs.defer_inline_copies.then(FxHashMap::default),
@@ -3230,15 +3229,44 @@ impl Lower<'_, '_, '_> {
         }
     }
 
+    /// The integer `value` is, if it is a constant.
+    fn known_integer(&self, value: Value) -> Option<i64> {
+        let function = self.b.function();
+        let keel_ir::ValueDef::Result(inst, _) = function.value_def(function.resolve(value)) else {
+            return None;
+        };
+        match *function.inst_data(inst) {
+            keel_ir::InstData::Iconst { imm, .. } => Some(imm),
+            _ => None,
+        }
+    }
+
     /// The address of element `index` of the array or slice at
     /// `address`, whose elements are `size` bytes apart.
     fn element(&mut self, address: Value, index: Value, size: u64) -> Value {
         if size == 0 {
             return address;
         }
+        // In an optimized build keel's passes find the cheap forms.
+        let debug = self.ctx.debug_optimization;
+        if debug && let Some(index) = self.known_integer(index) {
+            return self.offset(address, (index as u64).wrapping_mul(size));
+        }
         let stride = size;
-        let size = self.b.ins().iconst(Type::I64, size as i64);
-        let offset = self.b.ins().imul(index, size);
+        let offset = if debug && size.is_power_of_two() {
+            if size == 1 {
+                index
+            } else {
+                let shift = self
+                    .b
+                    .ins()
+                    .iconst(Type::I64, i64::from(size.trailing_zeros()));
+                self.b.ins().shl(index, shift)
+            }
+        } else {
+            let size = self.b.ins().iconst(Type::I64, size as i64);
+            self.b.ins().imul(index, size)
+        };
         let result = self.b.ins().ptradd(address, offset);
         if let Some(&align) = self.address_align.get(&address) {
             self.address_align
@@ -3254,7 +3282,14 @@ impl Lower<'_, '_, '_> {
         if size == 0 || to == from {
             return;
         }
-        if (KEEL_COPY_EXPAND_BYTES + 1..=copy_expand_bytes(self.ctx.target)).contains(&size) {
+        // keel expands small copies in a pass that debug builds do not run,
+        // and would call `memmove` for them.
+        let keel_expands = if self.ctx.debug_optimization {
+            0
+        } else {
+            KEEL_COPY_EXPAND_BYTES
+        };
+        if (keel_expands + 1..=copy_expand_bytes(self.ctx.target)).contains(&size) {
             // Every chunk is loaded before any is stored, as `memmove`.
             let mut chunks = Vec::new();
             let mut offset = 0;

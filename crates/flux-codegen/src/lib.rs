@@ -103,6 +103,17 @@ pub enum ObjectOptimization {
     /// Optimize the startup and execution of a native build-script executable.
     BuildScript,
 }
+
+impl ObjectOptimization {
+    /// Whether the object is for a debug build, where keel runs few passes or
+    /// none and lowering makes up for the cheapest of them.
+    pub fn is_debug(self) -> bool {
+        matches!(
+            self,
+            Self::CompactDebug | Self::Tier(OptimizationTier::None)
+        )
+    }
+}
 /// Object policy carried independently of optimization and timing observations.
 #[derive(Clone, Copy, Debug)]
 pub struct ObjectOptions {
