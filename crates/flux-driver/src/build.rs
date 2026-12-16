@@ -299,7 +299,7 @@ pub(crate) fn compile_macro_host(
             (proc_macro, runtime),
         ],
     );
-    let hir = collected.lower(&db);
+    let hir = collected.lower_with_workers(&db, crate::backend_workers::limit().get());
     if !compile_lowered(
         &request,
         &mut timings,
@@ -486,6 +486,11 @@ fn compile_inner(
     compile_lowered(&request, timings, db, hir, cache, None)
 }
 
+/// A macro host compiles beside the target graph and can use its idle slots.
+fn with_idle_slots<T>(phase: impl FnOnce() -> T) -> T {
+    crate::backend_workers::with_idle_slots(std::time::Duration::ZERO, phase)
+}
+
 fn compile_lowered(
     request: &CompileRequest<'_>,
     timings: &mut Timings,
@@ -508,11 +513,13 @@ fn compile_lowered(
         .map(|(loaded, imported)| imported.required_functions(&hir.items, loaded.signatures()));
     let typed = timings.time("types (includes const evaluation)", || {
         if let Some((loaded, imported)) = &providers {
-            flux_mir::check_file_from(
+            flux_mir::check_file_from_with_workers(
                 &hir,
                 loaded,
                 imported,
                 &roots.as_ref().expect("provider roots").functions,
+                None,
+                crate::backend_workers::limit().get(),
             )
         } else {
             flux_mir::check_file(&hir)
@@ -547,6 +554,7 @@ fn compile_lowered(
                     imported,
                     &roots.as_ref().expect("provider roots").functions,
                     options.panic_strategy,
+                    crate::backend_workers::limit().get(),
                 )
             } else {
                 flux_mir::build_file_with_panic_strategy(&hir, &typed, options.panic_strategy)
@@ -559,7 +567,7 @@ fn compile_lowered(
             && options.panic_strategy == flux_syntax::PanicStrategy::Abort
         {
             purity = timings.time("macro purity", || {
-                crate::host_purity::of(&hir, &typed.sigs, &mir, exports)
+                with_idle_slots(|| crate::host_purity::of(&hir, &typed.sigs, &mir, exports))
             });
         }
         if errors.is_empty() {
@@ -599,12 +607,15 @@ fn compile_lowered(
                 }
             } else if options.timings {
                 timings.time_lowering(|parts| {
-                    flux_codegen::lower_with_timings(&hir, &typed, &mir, compilation, parts)
+                    with_idle_slots(|| {
+                        flux_codegen::lower_with_timings(&hir, &typed, &mir, compilation, parts)
+                    })
                 })
-            } else if let Some(compilation) = compilation {
-                flux_codegen::lower_crate(&hir, &typed, &mir, compilation)
             } else {
-                flux_codegen::lower_module(&hir, &typed, &mir)
+                with_idle_slots(|| match compilation {
+                    Some(compilation) => flux_codegen::lower_crate(&hir, &typed, &mir, compilation),
+                    None => flux_codegen::lower_module(&hir, &typed, &mir),
+                })
             };
             let mut module = match lowered {
                 Ok(module) => module,
@@ -627,11 +638,13 @@ fn compile_lowered(
             } else {
                 let object = if options.timings {
                     let (result, backend) = timings.time("backend (inclusive)", || {
-                        flux_codegen::compile_object_with_options_and_timings(
-                            &mut module,
-                            target,
-                            object_options,
-                        )
+                        with_idle_slots(|| {
+                            flux_codegen::compile_object_with_options_and_timings(
+                                &mut module,
+                                target,
+                                object_options,
+                            )
+                        })
                     });
                     for (name, duration) in [
                         ("  backend verify", backend.verify),
@@ -645,11 +658,13 @@ fn compile_lowered(
                     }
                     result.map_err(|error| error.to_string())?
                 } else {
-                    let result = flux_codegen::compile_object_with_options(
-                        &mut module,
-                        target,
-                        object_options,
-                    );
+                    let result = with_idle_slots(|| {
+                        flux_codegen::compile_object_with_options(
+                            &mut module,
+                            target,
+                            object_options,
+                        )
+                    });
                     result.map_err(|error| error.to_string())?
                 };
                 vec![object]

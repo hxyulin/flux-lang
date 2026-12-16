@@ -573,13 +573,21 @@ pub(super) fn run<'scope>(
                                     continue;
                                 }
                                 host_graphs += 1;
-                                1
-                            } else if shared_dependencies {
-                                // Leave a slot for each other ready script.
-                                let other_scripts = ready_count - position - 1;
-                                (jobs - running).saturating_sub(other_scripts).clamp(1, 4)
+                                // The target graph lends its idle slots to the
+                                // hosts. Without it only hosts can run.
+                                if overlap_root.is_some() {
+                                    1
+                                } else {
+                                    ((jobs - running) / (ready_count - position)).clamp(1, 8)
+                                }
                             } else {
-                                1
+                                // Leave a slot for each other ready script, and
+                                // most of them for target crates that can start.
+                                let other_scripts = ready_count - position - 1;
+                                let most = if shared_dependencies { 4 } else { jobs / 4 };
+                                (jobs - running)
+                                    .saturating_sub(other_scripts)
+                                    .clamp(1, most.clamp(1, 4))
                             };
                             // The worker reads completed outputs. The coordinator
                             // publishes this host's output only after it succeeds.

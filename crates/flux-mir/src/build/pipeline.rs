@@ -50,6 +50,7 @@ pub fn build_file_from(
         imported,
         required_functions,
         crate::PanicStrategy::Abort,
+        1,
     )
 }
 
@@ -60,6 +61,7 @@ pub fn build_file_from_with_panic_strategy(
     imported: &crate::imported::ImportedMir,
     required_functions: &[FunctionId],
     strategy: crate::PanicStrategy,
+    workers: usize,
 ) -> FileMir {
     let mut mir = build_file_inner(
         hir,
@@ -67,7 +69,7 @@ pub fn build_file_from_with_panic_strategy(
         Some(imported),
         required_functions,
         strategy,
-        1,
+        workers,
         None,
     );
     if imported.mir().panic_strategy == strategy {

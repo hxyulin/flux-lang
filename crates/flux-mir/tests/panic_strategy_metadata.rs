@@ -135,7 +135,7 @@ fn mir_round_trips_with_a_strategy_and_rejects_mixed_providers() {
         let imported = flux_mir::imported::ImportedMir::new(decoded, hir.items.counts()).unwrap();
         assert!(imported.seed_into(&mut wrong).is_err());
         let rejected =
-            flux_mir::build_file_from_with_panic_strategy(&hir, &typed, &imported, &[], other);
+            flux_mir::build_file_from_with_panic_strategy(&hir, &typed, &imported, &[], other, 1);
         assert_eq!(rejected.diagnostics.len(), 1);
         assert!(
             rejected.diagnostics[0]
