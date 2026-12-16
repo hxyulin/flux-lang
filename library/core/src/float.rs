@@ -200,8 +200,12 @@ fn parse_bits(text: &str, single: bool) -> Result<u64, ParseFloatError> {
     let rest=&bytes[i..];
     let sign=if negative { if single { 1u64<<31 } else { 1u64<<63 } } else { 0 };
     let inf=if single { 0x7f800000u64 } else { 0x7ff0000000000000u64 };
-    if special(rest,b"inf") || special(rest,b"infinity") { return Ok(sign|inf); }
-    if special(rest,b"nan") { return Ok(sign|inf|if single { 1u64<<22 } else { 1u64<<51 }); }
+    // No digit and no point is above `A`.
+    if !rest.is_empty() && rest[0]>=b'A' {
+        if special(rest,b"inf") || special(rest,b"infinity") { return Ok(sign|inf); }
+        if special(rest,b"nan") { return Ok(sign|inf|if single { 1u64<<22 } else { 1u64<<51 }); }
+        return Err(invalid);
+    }
     let number=&bytes[i..];
     // The first 19 significant digits, and whether one after them is not 0.
     let mut mantissa=0u64;
@@ -238,12 +242,33 @@ fn parse_bits(text: &str, single: bool) -> Result<u64, ParseFloatError> {
     if i!=bytes.len() { return Err(invalid); }
     let point=(before as i128-leading as i128+exponent as i128).max(-10000).min(10000);
     let power=point as i64-significant as i64;
+    if !truncated && let Some(bits)=exact_to_bits(power,mantissa,single) { return Ok(sign|bits); }
     // With digits left out, the number is between two mantissas.
     if let Some(bits)=lemire::to_bits(power,mantissa,single)
         && (!truncated || lemire::to_bits(power,mantissa+1,single)==Some(bits)) {
         return Ok(sign|bits);
     }
     Ok(sign|decimal::to_bits(decimal_digits(number,point as i32),single))
+}
+/// The bits of the float nearest to `mantissa * 10^power` if the format holds
+/// both exactly: one operation then rounds once. Clinger, "How to Read
+/// Floating Point Numbers Accurately", 1990.
+fn exact_to_bits(power: i64, mantissa: u64, single: bool) -> Option<u64> {
+    const DOUBLES: [f64; 23] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+    const SINGLES: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+    let (digits, largest) = if single { (24, 10) } else { (53, 22) };
+    if mantissa >> digits != 0 || power < -largest || power > largest { return None; }
+    let at = power.unsigned_abs() as usize;
+    Some(if single {
+        let value = mantissa as f32;
+        (if power < 0 { value / SINGLES[at] } else { value * SINGLES[at] }).to_bits() as u64
+    } else {
+        let value = mantissa as f64;
+        (if power < 0 { value / DOUBLES[at] } else { value * DOUBLES[at] }).to_bits()
+    })
 }
 /// The digits that `number` starts with, without its leading zeros.
 fn decimal_digits(number: &[u8], point: i32) -> DecimalSeq {

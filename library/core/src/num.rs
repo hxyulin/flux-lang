@@ -7067,6 +7067,54 @@ impl crate::fmt::Display for ParseIntError {
 }
 impl crate::error::Error for ParseIntError {}
 
+/// The integer of type `$t` that the digits `$source` in `$radix` spell, with
+/// an optional sign. `$digit` gives the value of a byte, `$radix` or more if it
+/// is no digit, and `$t` holds every number of at most `$safe` digits.
+macro_rules! parse_digits {
+    ($t:ty, $signed:expr, $source:expr, $radix:expr, $safe:expr, $digit:ident) => {{
+        let bytes: &[u8] = $source;
+        let radix: u32 = $radix;
+        if bytes.is_empty() { return Err(ParseIntError { kind: IntErrorKind::Empty }); }
+        let negative = $signed && bytes[0] == b'-';
+        let mut index = if bytes[0] == b'+' || negative { 1 } else { 0 };
+        if index == bytes.len() { return Err(ParseIntError { kind: IntErrorKind::InvalidDigit }); }
+        let mut value: $t = 0;
+        let fast = if bytes.len() - index <= $safe { bytes.len() } else { index + $safe };
+        while index < fast {
+            let digit = $digit(bytes[index]);
+            if digit >= radix { return Err(ParseIntError { kind: IntErrorKind::InvalidDigit }); }
+            value = value.wrapping_mul(radix as $t).wrapping_add(digit as $t);
+            index += 1;
+        }
+        if negative { value = value.wrapping_neg(); }
+        while index < bytes.len() {
+            let digit = $digit(bytes[index]);
+            if digit >= radix { return Err(ParseIntError { kind: IntErrorKind::InvalidDigit }); }
+            let next = match value.checked_mul(radix as $t) {
+                Some(value) if negative => value.checked_sub(digit as $t),
+                Some(value) => value.checked_add(digit as $t),
+                None => None,
+            };
+            value = match next {
+                Some(value) => value,
+                None => return Err(ParseIntError { kind: if negative { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow } }),
+            };
+            index += 1;
+        }
+        Ok(value)
+    }};
+}
+
+const fn decimal_digit(byte: u8) -> u32 { (byte as u32).wrapping_sub(b'0' as u32) }
+
+/// The value of a digit in radix 36, or 36.
+const fn any_digit(byte: u8) -> u32 {
+    if byte >= b'0' && byte <= b'9' { (byte - b'0') as u32 }
+    else if byte >= b'a' && byte <= b'z' { (byte - b'a') as u32 + 10 }
+    else if byte >= b'A' && byte <= b'Z' { (byte - b'A') as u32 + 10 }
+    else { 36 }
+}
+
 macro_rules! parse_integer {
     ($signed:expr; $($t:ty),+) => { $(
         impl $t {
@@ -7078,36 +7126,17 @@ macro_rules! parse_integer {
             #[track_caller]
             pub const fn from_str_radix(s: &str, radix: u32) -> Result<$t, ParseIntError> {
                 assert!(radix >= 2 && radix <= 36, "from_str_radix: radix must lie in the range [2, 36]");
-                let bytes = s.as_bytes();
-                if bytes.is_empty() { return Err(ParseIntError { kind: IntErrorKind::Empty }); }
-                let negative = bytes[0] == b'-';
-                let mut index = if bytes[0] == b'+' || ($signed && negative) { 1 } else { 0 };
-                if index == bytes.len() { return Err(ParseIntError { kind: IntErrorKind::InvalidDigit }); }
-                let mut value: $t = 0;
-                while index < bytes.len() {
-                    let byte = bytes[index];
-                    let digit = if byte >= b'0' && byte <= b'9' { (byte - b'0') as u32 }
-                        else if byte >= b'a' && byte <= b'z' { (byte - b'a') as u32 + 10 }
-                        else if byte >= b'A' && byte <= b'Z' { (byte - b'A') as u32 + 10 }
-                        else { return Err(ParseIntError { kind: IntErrorKind::InvalidDigit }); };
-                    if digit >= radix { return Err(ParseIntError { kind: IntErrorKind::InvalidDigit }); }
-                    value = match value.checked_mul(radix as $t) {
-                        Some(value) => value,
-                        None => return Err(ParseIntError { kind: if negative { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow } }),
-                    };
-                    let next = if $signed && negative { value.checked_sub(digit as $t) } else { value.checked_add(digit as $t) };
-                    value = match next {
-                        Some(value) => value,
-                        None => return Err(ParseIntError { kind: if negative { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow } }),
-                    };
-                    index += 1;
-                }
-                Ok(value)
+                // A digit of a radix up to 16 is at most four bits.
+                let safe = if radix <= 16 { <$t>::BITS as usize / 4 - $signed as usize } else { 0 };
+                parse_digits!($t, $signed, s.as_bytes(), radix, safe, any_digit)
             }
         }
         impl crate::str::FromStr for $t {
             type Err = ParseIntError;
-            fn from_str(s: &str) -> Result<$t, ParseIntError> { <$t>::from_str_radix(s, 10) }
+            fn from_str(s: &str) -> Result<$t, ParseIntError> {
+                const SAFE: usize = <$t>::MAX.ilog10() as usize;
+                parse_digits!($t, $signed, s.as_bytes(), 10, SAFE, decimal_digit)
+            }
         }
     )+ };
 }
