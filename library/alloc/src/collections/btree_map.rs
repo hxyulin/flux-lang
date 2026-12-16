@@ -7,18 +7,22 @@
 //! entries. Insertion splits a full node in two; removal merges an underfull
 //! node with a sibling, or moves one entry over from it.
 //!
-//! Nodes live in one vector and name each other by `u32` index: a parent its
-//! children, and a child its parent and its edge there, so iterators step from
-//! entry to entry without a stack. Freed nodes are reused through a free list.
+//! Nodes live in one allocation and name each other by `u32` index: a parent
+//! its children, and a child its parent and its edge there, so iterators step
+//! from entry to entry without a stack. Freed nodes are reused through a free
+//! list. The allocation begins with what only changes to its nodes need, so a
+//! map is three words, as rustc's is.
 //! A change allocates every node it needs before it moves an entry, so an
 //! allocation that unwinds leaves the tree as it was.
 //! Allocator-parameter APIs remain outside this subset.
+use crate::alloc::{self, Layout};
 use crate::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem::{self, MaybeUninit};
+use core::ptr::{self, NonNull};
 
 // Literals, since array lengths here cannot refer to computed constants.
 const B: usize = 6;
@@ -44,6 +48,151 @@ struct Node<K, V> {
 }
 
 type Slot<K, V> = (MaybeUninit<K>, MaybeUninit<V>);
+
+/// What the allocation of a map's nodes begins with.
+#[derive(Clone, Copy)]
+struct Header {
+    /// The nodes there is room for.
+    capacity: u32,
+    /// The nodes made so far, in use or free.
+    count: u32,
+    /// The first free node, or `NONE`.
+    free: u32,
+    free_len: u32,
+}
+
+/// The nodes of a map. Their entries are the map's to drop.
+struct Nodes<K, V> {
+    /// The first node, after the header; or nothing yet.
+    first: Option<NonNull<Node<K, V>>>,
+}
+
+// SAFETY: the nodes are owned, and shared only as the map is.
+unsafe impl<K: Send, V: Send> Send for Nodes<K, V> {}
+// SAFETY: as above.
+unsafe impl<K: Sync, V: Sync> Sync for Nodes<K, V> {}
+
+// SAFETY: this frees memory, and uses no key or value.
+unsafe impl<#[may_dangle] K, #[may_dangle] V> Drop for Nodes<K, V> {
+    fn drop(&mut self) {
+        if self.first.is_some() {
+            let layout = Self::layout(self.header().capacity);
+            // SAFETY: the allocation was made with this layout.
+            unsafe { alloc::dealloc(self.base(), layout) };
+        }
+    }
+}
+
+impl<K, V> Nodes<K, V> {
+    const fn new() -> Self {
+        Nodes { first: None }
+    }
+
+    /// The bytes before the first node.
+    fn offset() -> usize {
+        let align = mem::align_of::<Node<K, V>>();
+        if align > mem::size_of::<Header>() { align } else { mem::size_of::<Header>() }
+    }
+
+    fn layout(capacity: u32) -> Layout {
+        let bytes = mem::size_of::<Node<K, V>>()
+            .checked_mul(capacity as usize)
+            .and_then(|bytes| bytes.checked_add(Self::offset()));
+        // The header needs no more than a node's alignment: both hold `u32`s.
+        bytes
+            .and_then(|bytes| Layout::from_size_align(bytes, mem::align_of::<Node<K, V>>()).ok())
+            .expect("capacity overflow")
+    }
+
+    fn as_ptr(&self) -> *const Node<K, V> {
+        match self.first {
+            Some(first) => first.as_ptr(),
+            None => ptr::null(),
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut Node<K, V> {
+        self.as_ptr() as *mut Node<K, V>
+    }
+
+    /// Where the allocation begins. There must be one.
+    fn base(&self) -> *mut u8 {
+        let first = self.as_ptr() as *mut u8;
+        // SAFETY: the nodes begin this far into the allocation.
+        unsafe { first.sub(Self::offset()) }
+    }
+
+    fn header(&self) -> Header {
+        if self.first.is_none() {
+            return Header { capacity: 0, count: 0, free: NONE, free_len: 0 };
+        }
+        // SAFETY: an allocation begins with its header.
+        unsafe { (self.base() as *const Header).read() }
+    }
+
+    /// Writes the header of nodes that have an allocation.
+    fn set_header(&mut self, header: Header) {
+        assert!(self.first.is_some());
+        // SAFETY: an allocation begins with its header.
+        unsafe { (self.base() as *mut Header).write(header) };
+    }
+
+    /// Makes room for `additional` more nodes, for at least twice as many if
+    /// there were some: a node is large, and most maps need just one.
+    fn grow(&mut self, additional: u32) {
+        let mut header = self.header();
+        let needed = header.count.checked_add(additional).expect("BTreeMap node limit");
+        let doubled = header.capacity.saturating_mul(2);
+        let capacity = if doubled > needed { doubled } else { needed };
+        let layout = Self::layout(capacity);
+        // SAFETY: a layout with a header is not empty, and the old block has
+        // the layout of its capacity.
+        let base = unsafe {
+            if self.first.is_none() {
+                alloc::alloc(layout)
+            } else {
+                alloc::realloc(self.base(), Self::layout(header.capacity), layout.size())
+            }
+        };
+        if base.is_null() {
+            alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: the block holds the header and then the nodes.
+        self.first = Some(unsafe { NonNull::new_unchecked(base.add(Self::offset()) as *mut Node<K, V>) });
+        header.capacity = capacity;
+        self.set_header(header);
+    }
+
+    /// Makes `count` nodes free.
+    fn reserve(&mut self, count: u32) {
+        let mut header = self.header();
+        if header.free_len >= count {
+            return;
+        }
+        let missing = count - header.free_len;
+        if header.capacity - header.count < missing {
+            self.grow(missing);
+            header = self.header();
+        }
+        for _ in 0..missing {
+            let index = header.count;
+            assert!(index != NONE, "BTreeMap node limit");
+            // SAFETY: there is room for the node. Its entries may stay
+            // uninitialized; writing the rest makes it a free node.
+            unsafe {
+                let node = self.as_mut_ptr().add(index as usize);
+                (&raw mut (*node).edges).write([NONE; EDGES]);
+                (&raw mut (*node).parent).write(header.free);
+                (&raw mut (*node).parent_idx).write(0);
+                (&raw mut (*node).len).write(0);
+            }
+            header.count += 1;
+            header.free = index;
+            header.free_len += 1;
+        }
+        self.set_header(header);
+    }
+}
 
 impl<K, V> Node<K, V> {
     fn len(&self) -> usize {
@@ -295,7 +444,7 @@ impl<K, V> Default for Walk<'_, K, V> {
 }
 
 impl<'a, K, V> Walk<'a, K, V> {
-    fn new(nodes: &'a [Node<K, V>], span: Span) -> Self {
+    fn new(nodes: &'a Nodes<K, V>, span: Span) -> Self {
         Walk { nodes: nodes.as_ptr(), span, marker: PhantomData }
     }
 
@@ -327,7 +476,7 @@ impl<K, V> Default for WalkMut<'_, K, V> {
 }
 
 impl<'a, K, V> WalkMut<'a, K, V> {
-    fn new(nodes: &'a mut [Node<K, V>], span: Span) -> Self {
+    fn new(nodes: &'a mut Nodes<K, V>, span: Span) -> Self {
         WalkMut { nodes: nodes.as_mut_ptr(), span, marker: PhantomData }
     }
 
@@ -352,15 +501,12 @@ impl<'a, K, V> WalkMut<'a, K, V> {
 }
 
 pub struct BTreeMap<K, V> {
-    nodes: Vec<Node<K, V>>,
+    nodes: Nodes<K, V>,
     /// The root node, or `NONE` before the first insertion.
     root: u32,
     /// The number of levels above the leaves at the root.
     height: u32,
     len: usize,
-    /// The first free node, or `NONE`.
-    free: u32,
-    free_len: u32,
     /// The map owns the keys and values that `nodes` holds as `MaybeUninit`.
     marker: PhantomData<(K, V)>,
 }
@@ -395,7 +541,7 @@ impl<K, V> Default for BTreeMap<K, V> {
 
 impl<K, V> BTreeMap<K, V> {
     pub const fn new() -> Self {
-        Self { nodes: Vec::new(), root: NONE, height: 0, len: 0, free: NONE, free_len: 0, marker: PhantomData }
+        Self { nodes: Nodes::new(), root: NONE, height: 0, len: 0, marker: PhantomData }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -421,31 +567,32 @@ impl<K, V> BTreeMap<K, V> {
     fn take_all(&mut self) -> IntoIter<K, V> {
         let span = self.span();
         let len = self.len;
-        let nodes = mem::replace(&mut self.nodes, Vec::new());
+        let nodes = mem::replace(&mut self.nodes, Nodes::new());
         // Assigning a new map would drop this one, so reset it field by field.
-        (self.root, self.height, self.len, self.free, self.free_len) = (NONE, 0, 0, NONE, 0);
+        (self.root, self.height, self.len) = (NONE, 0, 0);
         IntoIter { nodes, span, len, marker: PhantomData }
     }
 
+    /// The node `index`, which the map or one of its nodes names.
+    #[inline]
     fn node(&self, index: u32) -> &Node<K, V> {
-        &self.nodes[index as usize]
+        // SAFETY: positions and links in the map name its nodes.
+        unsafe { &*self.nodes.as_ptr().add(index as usize) }
     }
 
+    #[inline]
     fn node_mut(&mut self, index: u32) -> &mut Node<K, V> {
-        &mut self.nodes[index as usize]
+        // SAFETY: positions and links in the map name its nodes.
+        unsafe { &mut *self.nodes.as_mut_ptr().add(index as usize) }
     }
 
     /// Two distinct nodes.
     fn pair(&mut self, a: u32, b: u32) -> (&mut Node<K, V>, &mut Node<K, V>) {
-        let (a, b) = (a as usize, b as usize);
         assert!(a != b);
-        if a < b {
-            let (low, high) = self.nodes.split_at_mut(b);
-            (&mut low[a], &mut high[0])
-        } else {
-            let (low, high) = self.nodes.split_at_mut(a);
-            (&mut high[0], &mut low[b])
-        }
+        let nodes = self.nodes.as_mut_ptr();
+        // SAFETY: positions and links in the map name its nodes, and these
+        // are two.
+        unsafe { (&mut *nodes.add(a as usize), &mut *nodes.add(b as usize)) }
     }
 
     fn next_kv(&self, pos: Pos) -> Pos {
@@ -567,51 +714,30 @@ impl<K, V> BTreeMap<K, V> {
     /// Makes `count` nodes free, so that the change that follows cannot fail
     /// to allocate half way.
     fn reserve_nodes(&mut self, count: u32) {
-        while self.free_len < count {
-            let index = self.nodes.len();
-            assert!(index < NONE as usize, "BTreeMap node limit");
-            if self.nodes.capacity() == 0 {
-                // A node is large, and most maps need just one; growth would
-                // otherwise start at four.
-                self.nodes.reserve_exact(count as usize);
-            } else {
-                self.nodes.reserve(1);
-            }
-            let node = self.nodes.spare_capacity_mut()[0].as_mut_ptr();
-            // SAFETY: `reserve` made room for the node. Its entries may stay
-            // uninitialized; writing the rest makes it a free node, without
-            // copying a whole node into place.
-            unsafe {
-                (&raw mut (*node).edges).write([NONE; EDGES]);
-                (&raw mut (*node).parent).write(self.free);
-                (&raw mut (*node).parent_idx).write(0);
-                (&raw mut (*node).len).write(0);
-                self.nodes.set_len(index + 1);
-            }
-            self.free = index as u32;
-            self.free_len += 1;
-        }
+        self.nodes.reserve(count);
     }
 
     fn free_node(&mut self, index: u32) {
-        let free = self.free;
+        let mut header = self.nodes.header();
         let node = self.node_mut(index);
-        node.parent = free;
+        node.parent = header.free;
         node.len = 0;
-        self.free = index;
-        self.free_len += 1;
+        header.free = index;
+        header.free_len += 1;
+        self.nodes.set_header(header);
     }
 
     fn alloc_node(&mut self) -> u32 {
-        let index = self.free;
+        let mut header = self.nodes.header();
+        let index = header.free;
         assert!(index != NONE);
         let node = self.node_mut(index);
-        let next = node.parent;
+        header.free = node.parent;
+        header.free_len -= 1;
         node.parent = NONE;
         node.parent_idx = 0;
         node.len = 0;
-        self.free = next;
-        self.free_len -= 1;
+        self.nodes.set_header(header);
         index
     }
 
@@ -683,7 +809,21 @@ impl<K, V> BTreeMap<K, V> {
 
     /// Inserts an entry at a leaf edge from `search`, splitting full nodes on
     /// the way up. Returns where the entry ends up.
-    fn insert_at(&mut self, (mut leaf, idx): (u32, u32), key: K, value: V) -> Pos {
+    #[inline]
+    fn insert_at(&mut self, (leaf, idx): (u32, u32), key: K, value: V) -> Pos {
+        if leaf != NONE && self.node(leaf).len() < CAPACITY {
+            self.len += 1;
+            let entry = (MaybeUninit::new(key), MaybeUninit::new(value));
+            self.node_mut(leaf).insert(idx as usize, entry);
+            return Pos { node: leaf, idx, height: 0 };
+        }
+        self.insert_growing((leaf, idx), key, value)
+    }
+
+    /// Adds an entry that needs a new node: the first one of the map, or one
+    /// whose leaf is full.
+    #[inline(never)]
+    fn insert_growing(&mut self, (mut leaf, idx): (u32, u32), key: K, value: V) -> Pos {
         if leaf == NONE {
             self.reserve_nodes(1);
             leaf = self.alloc_node();
@@ -1075,7 +1215,7 @@ impl<'a, K, V> core::iter::DoubleEndedIterator for Iter<'a, K, V> {
 
 /// Owns the entries of a span. Its nodes never drop entries themselves.
 pub struct IntoIter<K, V> {
-    nodes: Vec<Node<K, V>>,
+    nodes: Nodes<K, V>,
     span: Span,
     len: usize,
     marker: PhantomData<(K, V)>,
@@ -1092,7 +1232,8 @@ impl<K, V> IntoIter<K, V> {
     }
 
     fn node_entry(&self, pos: Pos) -> (&MaybeUninit<K>, &MaybeUninit<V>) {
-        let node = &self.nodes[pos.node as usize];
+        // SAFETY: positions name these nodes.
+        let node = unsafe { &*self.nodes.as_ptr().add(pos.node as usize) };
         (&node.keys[pos.idx as usize], &node.vals[pos.idx as usize])
     }
 }
@@ -1675,20 +1816,20 @@ mod tests {
             }
             count
         }
-        let mut seen = vec![false; map.nodes.len()];
+        let mut seen = vec![false; map.nodes.header().count as usize];
         if map.root == NONE {
             assert_eq!(map.len(), 0);
         } else {
             assert_eq!(visit(map, map.root, map.height, NONE, 0, None, None, &mut seen), map.len());
         }
-        let (mut free, mut free_len) = (map.free, 0);
+        let (mut free, mut free_len) = (map.nodes.header().free, 0);
         while free != NONE {
             assert!(!seen[free as usize], "free list repeats node {free}");
             seen[free as usize] = true;
             free_len += 1;
             free = map.node(free).parent;
         }
-        assert_eq!(free_len, map.free_len);
+        assert_eq!(free_len, map.nodes.header().free_len);
         assert!(seen.iter().all(|&reachable| reachable));
     }
 
@@ -1711,11 +1852,11 @@ mod tests {
             validate(&map);
             assert_eq!(map.iter().collect::<Vec<_>>(), reference.iter().collect::<Vec<_>>());
         }
-        let slots = map.nodes.len();
+        let slots = map.nodes.header().count;
         for key in 0..257 { assert_eq!(map.remove(&key), reference.remove(&key)); validate(&map); }
         assert!(map.is_empty());
         for key in 0..128 { map.insert(key, key); validate(&map); }
-        assert!(map.nodes.len() <= slots, "insertion must reuse free nodes");
+        assert!(map.nodes.header().count <= slots, "insertion must reuse free nodes");
     }
 
     #[test]

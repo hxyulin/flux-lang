@@ -837,6 +837,7 @@ pub(crate) unsafe fn drop_range<T>(base: *mut T, start: usize, end: usize) {
 /// `vec![elem; n]`: `n - 1` clones of `elem`, then `elem`, with room
 /// for exactly them.
 #[doc(hidden)]
+#[inline]
 pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
     if core::slice::__is_zero(&elem) {
         // SAFETY: zero bytes are `elem`, and its type has nothing to clone.
@@ -844,6 +845,9 @@ pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
     }
     let mut v = Vec::with_capacity(n);
     v.extend_with(n, elem);
+    // SAFETY: it has this length. Saying so here lets a caller drop bounds
+    // checks although `extend_with` stays a call.
+    unsafe { v.set_len(n) };
     v
 }
 

@@ -161,6 +161,8 @@ fn borrowed<'a>(key: &'a i32) {
     assert_eq!(map.get(&key).unwrap(), "borrowed");
 }
 fn main() {
+    // As rustc's: two words for the tree and one for the length.
+    assert_eq!(size_of::<std::collections::BTreeMap<String, u8>>(), 24);
     let mut ordered = std::collections::BTreeSet::new();
     assert_eq!(ordered.last(), None);
     ordered.extend([6, 2, 9, 1]);

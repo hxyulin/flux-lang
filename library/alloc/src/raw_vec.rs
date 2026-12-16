@@ -59,24 +59,29 @@ impl<T, A: Allocator> RawVec<T, A> {
     }
 
     /// Room for exactly `capacity` values.
+    #[inline]
     pub(crate) fn with_capacity_in(capacity: usize, allocator: A) -> Self {
-        let mut buffer = Self::new_in(allocator);
-        if size_of::<T>() != 0 && capacity != 0
-            && let Err(error) = buffer.finish_grow(capacity)
-        {
-            error.handle();
-        }
-        buffer
+        Self::allocate_in(capacity, allocator, false)
     }
 
     /// Room for exactly `capacity` values, all zero bytes.
     pub(crate) fn with_capacity_zeroed_in(capacity: usize, allocator: A) -> Self {
+        Self::allocate_in(capacity, allocator, true)
+    }
+
+    #[inline]
+    fn allocate_in(capacity: usize, allocator: A, zeroed: bool) -> Self {
         let mut buffer = Self::new_in(allocator);
         if size_of::<T>() != 0 && capacity != 0 {
             let Ok(layout) = Layout::array::<T>(capacity) else {
                 capacity_overflow();
             };
-            match buffer.allocator.allocate_zeroed(layout) {
+            let block = if zeroed {
+                buffer.allocator.allocate_zeroed(layout)
+            } else {
+                buffer.allocator.allocate(layout)
+            };
+            match block {
                 Ok(block) => {
                     buffer.ptr = block.cast::<T>();
                     buffer.cap = capacity;
