@@ -85,7 +85,7 @@ pub enum Positions {
     Lines(std::sync::Arc<SourceLines>, crate::FileId),
 }
 
-/// Where lines start in a crate's files, for [`Positions::Lines`].
+/// A crate's files, for [`Positions::Lines`].
 #[derive(Debug)]
 pub struct SourceLines {
     files: rustc_hash::FxHashMap<crate::FileId, FileLines>,
@@ -99,7 +99,6 @@ struct FileLines {
     /// Its position among the crate's files.
     index: u32,
     source: std::sync::Arc<crate::SourceFile>,
-    starts: Vec<u32>,
     last_offset: std::sync::atomic::AtomicU32,
 }
 
@@ -112,21 +111,12 @@ impl SourceLines {
             .filter_map(|(index, &file)| {
                 let file = crate::FileId(file);
                 let source = items.files.get(&file)?;
-                let starts = std::iter::once(0)
-                    .chain(
-                        source
-                            .text()
-                            .match_indices('\n')
-                            .map(|(at, _)| at as u32 + 1),
-                    )
-                    .collect();
                 if source.range_base != 0 {
                     included.push(file);
                 }
                 let lines = FileLines {
                     index: index as u32,
                     source: source.clone(),
-                    starts,
                     last_offset: 0.into(),
                 };
                 Some((file, lines))
@@ -188,12 +178,8 @@ impl SourceLines {
                 }
             },
         };
-        let text = lines.source.text();
-        let at = text.floor_char_boundary((offset as usize).min(text.len()));
-        let line = lines.starts.partition_point(|&start| start as usize <= at);
-        let start = lines.starts[line - 1] as usize;
-        let column = text[start..at].chars().count() + 1;
-        [lines.index, line as u32, column as u32]
+        let (line, column) = lines.source.text_position(offset);
+        [lines.index, line, column]
     }
 }
 

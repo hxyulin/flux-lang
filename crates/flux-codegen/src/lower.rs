@@ -2379,8 +2379,6 @@ struct Ctx<'a> {
     locations: FxHashMap<(flux_hir::FileId, u32), String>,
     /// The last location materialized in each file on completed workers.
     location_ends: FxHashMap<flux_hir::FileId, u32>,
-    /// Where each line of a file of a `Location` starts.
-    line_starts: FxHashMap<flux_hir::FileId, Box<[u32]>>,
     /// The data object holding each distinct C string, by its bytes.
     strings: FxHashMap<Box<[u8]>, String>,
     /// The vtable of each type as each trait object: `(object, type)`.
@@ -2452,7 +2450,6 @@ impl<'a> Ctx<'a> {
             uses_abort: false,
             locations: FxHashMap::default(),
             location_ends: FxHashMap::default(),
-            line_starts: FxHashMap::default(),
             strings: FxHashMap::default(),
             vtables: FxHashMap::default(),
             promoted: FxHashMap::default(),

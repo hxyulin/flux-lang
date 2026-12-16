@@ -56,8 +56,43 @@ pub struct SourceFile {
     pub parse: Parse,
     /// The file whose coordinates a synthetic expansion uses.
     pub expansion_of: Option<FileId>,
-    /// Byte offsets where each line starts, computed lazily for `line!`/`column!`.
-    line_starts: OnceLock<Box<[u32]>>,
+    /// Where the lines of the text start, once a position is looked up.
+    lines: OnceLock<LineIndex>,
+}
+
+/// Finds the line and column of a byte offset without reading the line. The
+/// text of a macro expansion is one line, which can be a megabyte long.
+#[derive(Debug, Clone)]
+struct LineIndex {
+    starts: Box<[u32]>,
+    /// The offsets of the bytes after the first one of each character.
+    continuations: Box<[u32]>,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let ends = text.match_indices('\n').map(|(at, _)| at as u32 + 1);
+        let continuations = if text.is_ascii() {
+            Box::default()
+        } else {
+            (text.bytes().enumerate())
+                .filter(|&(_, byte)| byte & 0xc0 == 0x80)
+                .map(|(at, _)| at as u32)
+                .collect()
+        };
+        Self {
+            starts: std::iter::once(0).chain(ends).collect(),
+            continuations,
+        }
+    }
+
+    /// The one-based line and column in characters of a character boundary.
+    fn position(&self, at: u32) -> (u32, u32) {
+        let line = self.starts.partition_point(|&start| start <= at);
+        let start = self.starts[line - 1];
+        let before = |end| self.continuations.partition_point(|&offset| offset < end) as u32;
+        (line as u32, at - start - (before(at) - before(start)) + 1)
+    }
 }
 
 impl SourceFile {
@@ -97,24 +132,14 @@ impl SourceFile {
 
     /// One-based `(line, column)` for a file-space byte offset.
     pub(crate) fn line_col(&self, offset: u32) -> (u32, u32) {
+        self.text_position(offset.saturating_sub(self.range_base))
+    }
+
+    /// The one-based line and column in characters of a byte of the text.
+    pub fn text_position(&self, offset: u32) -> (u32, u32) {
         let text = self.text();
-        let offset = (offset.saturating_sub(self.range_base) as usize).min(text.len());
-        let starts = self.line_starts.get_or_init(|| {
-            let mut starts = vec![0u32];
-            for (i, b) in text.bytes().enumerate() {
-                if b == b'\n' {
-                    starts.push((i + 1) as u32);
-                }
-            }
-            starts.into_boxed_slice()
-        });
-        let line_idx = starts
-            .partition_point(|&start| (start as usize) <= offset)
-            .saturating_sub(1);
-        let line_start = starts[line_idx] as usize;
-        let line = line_idx as u32 + 1;
-        let column = text[line_start..offset].chars().count() as u32 + 1;
-        (line, column)
+        let at = text.floor_char_boundary((offset as usize).min(text.len()));
+        (self.lines.get_or_init(|| LineIndex::new(text))).position(at as u32)
     }
 }
 
@@ -914,7 +939,7 @@ pub(crate) fn core_files() -> &'static [Arc<SourceFile>] {
                 edition: flux_syntax::Edition::E2024,
                 expansion_of: None,
                 range_base: 0,
-                line_starts: OnceLock::new(),
+                lines: OnceLock::new(),
             })
         };
         let workers = std::thread::available_parallelism()
@@ -1004,7 +1029,7 @@ impl SourceDb {
         let source = Arc::make_mut(&mut db.files[file.0 as usize]);
         source.parse = parse.with_cfg_options(source.parse.tree().cfg_options().cloned());
         source.body_syntax = None;
-        source.line_starts = OnceLock::new();
+        source.lines = OnceLock::new();
         db
     }
 
@@ -1278,7 +1303,7 @@ impl SourceDb {
             edition: self.file(file).edition,
             expansion_of: Some(file),
             range_base: 0,
-            line_starts: OnceLock::new(),
+            lines: OnceLock::new(),
         }));
         id
     }
@@ -1308,7 +1333,7 @@ impl SourceDb {
             edition,
             expansion_of: None,
             range_base,
-            line_starts: OnceLock::new(),
+            lines: OnceLock::new(),
         }));
         Ok(id)
     }
@@ -1361,7 +1386,7 @@ impl SourceDb {
             edition,
             expansion_of: None,
             range_base: 0,
-            line_starts: OnceLock::new(),
+            lines: OnceLock::new(),
         }));
         id
     }
@@ -1385,7 +1410,7 @@ impl SourceDb {
                 .get_or_init(|| flux_syntax::parse_source_file(""))
                 .clone(),
             expansion_of: None,
-            line_starts: OnceLock::new(),
+            lines: OnceLock::new(),
         }));
         id
     }
@@ -1589,4 +1614,22 @@ fn parse_cache_charges_syntax_tables_and_releases_replaced_trees() {
     cache.clear();
     assert!(!cached(last));
     assert_eq!(cache.entries.lock().unwrap().tree_bytes, 0);
+}
+
+#[test]
+fn text_positions_count_characters() {
+    let mut db = SourceDb::empty();
+    let file = db.add("positions.rs", "// é𝄞x\n\nfn ü() {}\r\n// 文");
+    let file = db.file(file);
+    let text = file.text();
+    for offset in 0..text.len() + 3 {
+        let before = &text[..text.floor_char_boundary(offset.min(text.len()))];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+        assert_eq!(
+            file.text_position(offset as u32),
+            (line as u32, column as u32),
+            "offset {offset}"
+        );
+    }
 }

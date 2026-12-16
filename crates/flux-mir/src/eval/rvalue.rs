@@ -8,12 +8,12 @@ impl Evaluator<'_> {
         let Some(source) = self.items.files.get(&file) else {
             return Value::caller_location("", 1, 1);
         };
-        let text = source.text();
-        let at = text.floor_char_boundary((offset as usize).min(text.len()));
-        let prefix = &text[..at];
-        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
-        let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-        Value::caller_location(&source.path.to_string_lossy(), line, column)
+        let (line, column) = source.text_position(offset);
+        Value::caller_location(
+            &source.path.to_string_lossy(),
+            line as usize,
+            column as usize,
+        )
     }
 
     pub(super) fn assert_message(

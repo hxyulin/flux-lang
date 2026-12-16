@@ -153,20 +153,12 @@ impl Ctx<'_> {
         }
         let (path, line, column) = match items.files.get(&file) {
             Some(source) => {
-                let text = source.text();
-                let mut at = (offset as usize).min(text.len());
-                while !text.is_char_boundary(at) {
-                    at -= 1;
-                }
-                let starts = self.line_starts.entry(file).or_insert_with(|| {
-                    let ends = text.match_indices('\n').map(|(i, _)| i as u32 + 1);
-                    std::iter::once(0).chain(ends).collect()
-                });
-                // The lines that start at or before `at`; the first starts at 0.
-                let line = starts.partition_point(|&start| start as usize <= at);
-                let line_start = starts[line - 1] as usize;
-                let column = text[line_start..at].chars().count() + 1;
-                (source.path.display().to_string(), line, column)
+                let (line, column) = source.text_position(offset);
+                (
+                    source.path.display().to_string(),
+                    line as usize,
+                    column as usize,
+                )
             }
             None => (String::new(), 1, 1),
         };
