@@ -55,7 +55,7 @@ fn unchanged_keel_float_folding_matches_rustc_default_environment() {
         package["source"]
             .as_str()
             .unwrap()
-            .ends_with("#1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb")
+            .ends_with("#f8b28836992698667e306c93a2dc79a58335f4b5")
     );
     let opt = packages.iter().find(|p| p["name"] == "keel-opt").unwrap();
     let fp = PathBuf::from(opt["manifest_path"].as_str().unwrap())

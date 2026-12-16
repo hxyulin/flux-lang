@@ -43,14 +43,14 @@ flux-driver = { path = "crates/flux-driver" }
 # keel, pinned to a commit on its main branch. To build against a local
 # checkout, add a `[patch."https://github.com/hxyulin/keel"]` section to
 # `.cargo/config.toml` (git-ignored); see CONTRIBUTING.md.
-keel-asm = { git = "https://github.com/hxyulin/keel", rev = "1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb" }
-keel-asm-ir = { git = "https://github.com/hxyulin/keel", rev = "1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb" }
-keel-codegen = { git = "https://github.com/hxyulin/keel", rev = "1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb" }
-keel-frontend = { git = "https://github.com/hxyulin/keel", rev = "1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb" }
-keel-ir = { git = "https://github.com/hxyulin/keel", rev = "1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb" }
-keel-link = { git = "https://github.com/hxyulin/keel", rev = "1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb" }
-keel-opt = { git = "https://github.com/hxyulin/keel", rev = "1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb" }
-keel-jit = { git = "https://github.com/hxyulin/keel", rev = "1b5e4f3ad1383e0ba8cdfc04d25cc8b14dac8abb" }
+keel-asm = { git = "https://github.com/hxyulin/keel", rev = "f8b28836992698667e306c93a2dc79a58335f4b5" }
+keel-asm-ir = { git = "https://github.com/hxyulin/keel", rev = "f8b28836992698667e306c93a2dc79a58335f4b5" }
+keel-codegen = { git = "https://github.com/hxyulin/keel", rev = "f8b28836992698667e306c93a2dc79a58335f4b5" }
+keel-frontend = { git = "https://github.com/hxyulin/keel", rev = "f8b28836992698667e306c93a2dc79a58335f4b5" }
+keel-ir = { git = "https://github.com/hxyulin/keel", rev = "f8b28836992698667e306c93a2dc79a58335f4b5" }
+keel-link = { git = "https://github.com/hxyulin/keel", rev = "f8b28836992698667e306c93a2dc79a58335f4b5" }
+keel-opt = { git = "https://github.com/hxyulin/keel", rev = "f8b28836992698667e306c93a2dc79a58335f4b5" }
+keel-jit = { git = "https://github.com/hxyulin/keel", rev = "f8b28836992698667e306c93a2dc79a58335f4b5" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
