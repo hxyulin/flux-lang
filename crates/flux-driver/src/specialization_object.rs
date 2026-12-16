@@ -231,11 +231,12 @@ impl Cache {
         checksums: &[u8],
         prepared: Option<Specializations>,
         options: crate::BuildOptions,
+        retain: bool,
     ) -> Option<Self> {
         let key = Self::key(checksums, options)?;
         let object = prepared
             .filter(|object| object.payload.entry[..32] == key)
-            .or_else(|| read_specializations(&cache_path(output), key, false));
+            .or_else(|| read_specializations(&cache_path(output), key, retain));
         Some(Self { key, object })
     }
 

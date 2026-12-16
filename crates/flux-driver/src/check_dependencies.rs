@@ -147,7 +147,7 @@ impl Key {
                     dependencies: snapshot.dependencies.clone(),
                     objects: Vec::new(),
                     required_instances: Vec::new(),
-                    requirement_count: 0,
+                    requirement_count: snapshot.requirement_count,
                     count_requirements: false,
                     function_summaries: Default::default(),
                     roots: roots.to_vec(),
@@ -165,6 +165,7 @@ struct Snapshot {
     items: Arc<ItemTree>,
     types: Arc<LoadedTypes>,
     dependencies: Vec<Dependency>,
+    requirement_count: usize,
     imports: RetainedImports,
 }
 
@@ -228,6 +229,7 @@ pub(super) fn retain(
         items,
         types,
         dependencies: state.dependencies.clone(),
+        requirement_count: state.requirement_count,
         imports: imports.clone(),
     });
     // Release the old graph without holding the cache lock.

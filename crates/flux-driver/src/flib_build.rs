@@ -457,6 +457,7 @@ pub fn compile_native_pipelined(
         retain_native_dependencies,
         retain_checked_build,
         keep_shared,
+        retain_shared,
         ..
     } = mode;
     let native_ahead = (kind == CrateType::Bin && !metadata_only && !checked_only)
@@ -552,7 +553,13 @@ pub fn compile_native_pipelined(
     }
     let mut specialization_cache = specialization_checksums.as_deref().and_then(|checksums| {
         timings.time("dependency specialization cache read", || {
-            specialization_object::Cache::open(output, checksums, specializations, options)
+            specialization_object::Cache::open(
+                output,
+                checksums,
+                specializations,
+                options,
+                retain_shared,
+            )
         })
     });
     let mut demand_cache = demand_inputs.as_ref().and_then(|_| {
@@ -2320,7 +2327,7 @@ pub fn prepare_library_specializations(
     }
     let checksums = dependencies.checksums();
     let cache = timings.time("library specialization cache read", || {
-        specialization_object::Cache::open(library, &checksums, None, options)
+        specialization_object::Cache::open(library, &checksums, None, options, false)
     })?;
     let mut object = if cache.needs_build() {
         if let Some(output) = executable

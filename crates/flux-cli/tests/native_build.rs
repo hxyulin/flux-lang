@@ -1291,7 +1291,24 @@ fn native_executable_reuses_current_dependency_specializations() {
 struct DebugApp {
     f: Fixture,
     wrapper: std::path::PathBuf,
+    daemon: Option<ServingDaemon>,
     _staged: scratch::Scratch,
+}
+
+/// A daemon on its own socket that stops with the test.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+struct ServingDaemon {
+    child: std::process::Child,
+    socket: std::path::PathBuf,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Drop for ServingDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket);
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1321,8 +1338,33 @@ impl DebugApp {
         Self {
             f,
             wrapper,
+            daemon: None,
             _staged: staged,
         }
+    }
+
+    /// Sends the later builds to a daemon.
+    fn serve(&mut self) {
+        use std::io::BufRead;
+
+        let socket = std::env::temp_dir().join(format!("fxapp-{}.sock", std::process::id()));
+        let mut child = Command::new(self.wrapper.with_file_name("fluxc"))
+            .args(["package-driver", "daemon", "--no-watch"])
+            .env_remove("FLUX_BUILTINS_SOURCE")
+            .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
+            .env("FLUX_DAEMON_SOCKET", &socket)
+            .current_dir(self.f.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        self.daemon = Some(ServingDaemon { child, socket });
+        assert!(line.contains("listening"), "{line}");
     }
 
     /// Builds `main` and compares the program's output.
@@ -1332,7 +1374,13 @@ impl DebugApp {
         command
             .env_remove("FLUX_BUILTINS_SOURCE")
             .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
-            .env("FLUX_DAEMON", "0");
+            .current_dir(self.f.path());
+        match &self.daemon {
+            Some(daemon) => command
+                .env_remove("FLUX_DAEMON")
+                .env("FLUX_DAEMON_SOCKET", &daemon.socket),
+            None => command.env("FLUX_DAEMON", "0"),
+        };
         let built = support::process::run(
             &mut command,
             self.f.path(),
@@ -1342,7 +1390,9 @@ impl DebugApp {
         .completed();
         support::oracle::success(&built, "debug build");
         self.f.run(expected.as_bytes());
-        String::from_utf8(built.stderr).unwrap()
+        let log = String::from_utf8(built.stderr).unwrap();
+        assert!(!log.contains("not using the flux daemon"), "{log}");
+        log
     }
 
     fn writes(&self, main: &str, expected: &str) {
@@ -1409,6 +1459,39 @@ fn debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate() {
         &main("println!(\"{} {}\", helper::show(&[1u8, 2]), helper::queue());"),
         "([1, 2]) 200\n",
     );
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn a_daemon_links_debug_edits_against_the_dependencies_it_holds() {
+    let library = "pub fn value() -> Vec<u32> { vec![4; 2] }\n\
+         pub fn show<T: std::fmt::Debug>(value: T) -> String { format!(\"<{value:?}>\") }\n";
+    let mut app = DebugApp::new(library);
+    app.serve();
+    let held = "reused native build dependencies for app";
+    let main = |label: &str| {
+        format!("fn main() {{ println!(\"{label} {{}}\", helper::show(helper::value())); }}\n")
+    };
+    app.writes(&main("a"), "a <[4, 4]>\n");
+    // An archive is trusted by its stamp only when its last change is old.
+    std::thread::sleep(Duration::from_secs(3));
+    for label in ["b", "c"] {
+        let log = app.build(&main(label), &format!("{label} <[4, 4]>\n"));
+        assert!(log.contains(held), "{log}");
+        assert!(log.contains(DebugApp::REUSED), "{log}");
+    }
+    // A new body and a new generic function give the crate another archive of
+    // the same length.
+    let edited = library.replace("4; 2", "5; 2").replace("<{value:?}>", "[{value:?}]");
+    app.f.write("helper/src/lib.rs", &edited);
+    let log = app.build(&main("c"), "c [[5, 5]]\n");
+    assert!(!log.contains(held), "{log}");
+    std::thread::sleep(Duration::from_secs(3));
+    let log = app.build(&main("d"), "d [[5, 5]]\n");
+    assert!(log.contains(held), "{log}");
+    app.f.write("helper/src/lib.rs", library);
+    let log = app.build(&main("d"), "d <[4, 4]>\n");
+    assert!(!log.contains(held), "{log}");
 }
 
 #[test]

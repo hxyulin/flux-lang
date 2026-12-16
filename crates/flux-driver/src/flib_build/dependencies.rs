@@ -31,6 +31,7 @@ pub(super) struct CompileMode {
     pub(super) cache_specializations: bool,
     /// The kept object also has the instances that the executable shares.
     pub(super) keep_shared: bool,
+    pub(super) retain_shared: bool,
     pub(super) native_snapshot: bool,
     pub(super) retain_native_dependencies: bool,
     pub(super) retain_checked_build: bool,
@@ -98,7 +99,7 @@ impl CompileMode {
             && (whole_program || (kind == CrateType::Lib && metadata_only));
         let split_archives = kind == CrateType::Bin
             && defer_functions
-            && std::env::var_os("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES").is_some();
+            && crate::session::daemon_cache("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES");
         let archive_read = if (kind == CrateType::Lib || checked_only) && defer_functions {
             ArchiveRead::Metadata
         } else if link_dependency_objects && split_archives {
@@ -118,6 +119,8 @@ impl CompileMode {
             && units.get() == 1
             && native_cutoff_enabled();
         let keep_shared = cache_specializations && keeps_shared_instances(options);
+        // The daemon links the next edit against the graph of this build.
+        let retain_shared = keep_shared && crate::session::daemon_serving();
         let native_snapshot = native_deferred
             && split_archives
             && units.get() == 1
@@ -153,6 +156,7 @@ impl CompileMode {
             units,
             cache_specializations,
             keep_shared,
+            retain_shared,
             native_snapshot,
             retain_native_dependencies,
             retain_checked_build,
@@ -211,6 +215,7 @@ pub(super) fn load_dependency_stage<'a>(
         overlap,
         cache_specializations,
         keep_shared,
+        retain_shared,
         native_snapshot,
         retain_native_dependencies,
         retain_checked_build,
@@ -283,8 +288,11 @@ pub(super) fn load_dependency_stage<'a>(
             let native_key = specialization_checksums
                 .as_deref()
                 .filter(|checksums| {
-                    retain_native_dependencies
-                        && specialization_object::Cache::matches_demand(output, checksums, options)
+                    retain_shared
+                        || retain_native_dependencies
+                            && specialization_object::Cache::matches_demand(
+                                output, checksums, options,
+                            )
                 })
                 .and_then(|checksums| {
                     check_dependencies::Key::for_native_daemon(
@@ -547,9 +555,9 @@ pub(super) fn load_dependency_stage<'a>(
             })
         };
         if !overlap {
-            if (check || retain_build_dependencies || retain_native_dependencies)
+            if (check || retain_build_dependencies || retain_native_dependencies || retain_shared)
                 && crate::builtins::has_staged_libraries()
-                && std::env::var_os("FLUX_EXPERIMENT_LAZY_DEPENDENCY_PREFIX").is_some()
+                && crate::session::daemon_cache("FLUX_EXPERIMENT_LAZY_DEPENDENCY_PREFIX")
             {
                 // A retained graph already has the decoded built-ins. The
                 // staged suite guarantees their crate names and order.

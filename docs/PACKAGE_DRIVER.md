@@ -379,14 +379,25 @@ stderr holds only the program's.
   generation reaches it. `FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES=0` reads all of
   it while loading. With native debug specializations enabled, the value `1`
   also lets an executable continue the graph that its package library loaded.
-- `FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES=1` lets a daemon retain one
-  validated dependency graph for separate native builds that have a matching
-  demand specialization cache entry. It needs deferred native closures and
-  `FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES=1`. The graph can contain up to 320 MiB
-  of encoded metadata. Each build verifies the current native archives
-  before linking. The daemon can reuse a verified specialization entry of
-  up to 96 MiB while its file stamp and graph key match.
-  `FLUX_EXPERIMENT_FILE_BACKED_MIR=1` can keep large deferred MIR
+- The daemon keeps the dependency graph of the last debug executable that it
+  built with kept shared instances. The next build of an executable whose
+  dependency archives all have the same checksums starts from that graph.
+  `FLUX_EXPERIMENT_NATIVE_BUILD_DEPENDENCIES=1` does the same for the earlier
+  form, for separate native builds that have a matching demand specialization
+  cache entry. A graph can contain up to 320 MiB of encoded metadata. Each
+  build verifies the current native archives before linking. The daemon can
+  reuse a verified specialization entry of up to 96 MiB while its file stamp
+  and graph key match.
+- Four settings control what the daemon loads again for each build. They are
+  on in the daemon, where the value `0` turns one off.
+  `FLUX_EXPERIMENT_LAZY_DEPENDENCY_PREFIX` decodes the built-in suite for a
+  compilation only if no retained graph matches its dependencies. The other
+  three rely on the file stamps of managed archives, once those are at least
+  two seconds old. `FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES` reads an archive's
+  metadata and native objects separately.
+  `FLUX_EXPERIMENT_NATIVE_OBJECT_CACHE` keeps up to 128 MiB of verified native
+  object bytes while their file stamps and expected checksums match.
+  `FLUX_EXPERIMENT_FILE_BACKED_MIR` can keep large deferred MIR
   sections in their archives and check their digests when read. A native
   build can use the cached index of a managed archive while the settled
   file stamp matches. Flux verifies the object bytes it uses. Even small
@@ -403,9 +414,6 @@ stderr holds only the program's.
   can reuse the built-in suite's numbering when an imported crate changes.
   Flux checks that the immutable tables share storage, computes the remaining
   ordinals and resolves native call targets on each build.
-- `FLUX_EXPERIMENT_NATIVE_OBJECT_CACHE=1` lets the daemon retain up to
-  128 MiB of verified native object bytes from managed dependency archives
-  while their file stamps and expected checksums match.
 - With native build dependency reuse enabled,
   `FLUX_EXPERIMENT_CHECKED_EXECUTABLE=1` lets the daemon recheck an edited
   private executable function against the previous debug build's declarations

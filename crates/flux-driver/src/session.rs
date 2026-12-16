@@ -109,6 +109,12 @@ pub fn daemon_serving() -> bool {
     flux_metadata::env::daemon_serving()
 }
 
+/// Whether a cache that serves later requests is on. It is by default in a
+/// daemon. The environment variable turns it on, or off with the value `0`.
+pub(crate) fn daemon_cache(variable: &str) -> bool {
+    std::env::var_os(variable).map_or_else(daemon_serving, |value| value != "0")
+}
+
 /// Sets whether this process is serving builds as a daemon, returning the
 /// previous flag value.
 pub fn set_daemon_serving(serving: bool) -> bool {
