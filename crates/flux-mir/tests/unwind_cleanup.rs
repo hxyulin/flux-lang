@@ -5,7 +5,7 @@ use flux_mir::{
     AggregateKind, Body, Constant, Operand, PanicStrategy, Place, ProjectionElem, Rvalue,
     StatementKind, TerminatorKind, UnwindAction,
 };
-use flux_ty::{Signatures, Ty, TyKind};
+use flux_ty::{Signatures, Ty, TyKind, TypedFile};
 use std::process::Command;
 
 const SOURCE: &str = r#"
@@ -227,7 +227,17 @@ fn drop_value(value: Value, ty: Ty, sigs: &Signatures, events: &mut Vec<u128>) -
         _ => false,
     }
 }
-fn execute(body: &Body, hir: &Hir, sigs: &Signatures, flag: bool) -> (Vec<u128>, &'static str) {
+/// The glue that drops of a `ty` share.
+fn shared_glue(hir: &Hir, typed: &TypedFile, function: FunctionId, ty: Ty) -> Body {
+    let body = flux_mir::build_with_panic_strategy(hir, typed, function, PanicStrategy::Unwind);
+    let mut body = flux_mir::mono::subst_body(hir, &typed.sigs, &body, Ty::list(&[ty]));
+    flux_mir::mono::expand_drops(&hir.items, &typed.sigs, &mut body);
+    let errors = flux_mir::validate::validate(&hir.items, &typed.sigs, &[], &body);
+    assert!(errors.is_empty(), "glue of {ty}: {errors:?}");
+    body
+}
+
+fn execute(body: &Body, hir: &Hir, typed: &TypedFile, flag: bool) -> (Vec<u128>, &'static str) {
     let mut locals = vec![None; body.locals.len()];
     if body.param_count == 1 {
         locals[1] = Some(Value::Scalar(u128::from(flag)));
@@ -267,6 +277,18 @@ fn execute(body: &Body, hir: &Hir, sigs: &Signatures, flag: bool) -> (Vec<u128>,
         }
     }
     let mut events = Vec::new();
+    let outcome = run(body, hir, typed, locals, &mut events);
+    (events, outcome)
+}
+
+fn run(
+    body: &Body,
+    hir: &Hir,
+    typed: &TypedFile,
+    mut locals: Vec<Option<Value>>,
+    events: &mut Vec<u128>,
+) -> &'static str {
+    let sigs = &typed.sigs;
     let mut block = Body::entry();
     for _ in 0..10000 {
         let data = &body.blocks[block];
@@ -389,10 +411,25 @@ fn execute(body: &Body, hir: &Hir, sigs: &Signatures, flag: bool) -> (Vec<u128>,
                         events.push(id);
                         panicked = id == 7 || name == "Tagged";
                     }
+                    "drop_in_place" => {
+                        let [Value::Pointer(place)] = args.as_slice() else {
+                            panic!("glue receiver")
+                        };
+                        let value = slot(&mut locals, place).take();
+                        let glue = shared_glue(hir, typed, *func, generic_args[0]);
+                        let mut inner = vec![None; glue.locals.len()];
+                        let held = flux_mir::Local::from_raw(inner.len() as u32);
+                        inner[1] = Some(Value::Pointer(Place::from(held)));
+                        inner.push(Some(value.expect("drop initialized value exactly once")));
+                        match run(&glue, hir, typed, inner, events) {
+                            "terminated" => return "terminated",
+                            outcome => panicked = outcome == "caught",
+                        }
+                    }
                     "take" | "consume" => {
                         let arg_ty = sigs[*func].params[0];
                         for arg in args {
-                            panicked |= drop_value(arg, arg_ty, sigs, &mut events);
+                            panicked |= drop_value(arg, arg_ty, sigs, events);
                         }
                         panicked |= name == "consume";
                     }
@@ -421,7 +458,7 @@ fn execute(body: &Body, hir: &Hir, sigs: &Signatures, flag: bool) -> (Vec<u128>,
                 let value = slot(&mut locals, place)
                     .take()
                     .expect("drop initialized value exactly once");
-                panicked = drop_value(value, body.place_ty(place, sigs), sigs, &mut events);
+                panicked = drop_value(value, body.place_ty(place, sigs), sigs, events);
                 Some(*target)
             }
             TerminatorKind::Assert {
@@ -436,16 +473,16 @@ fn execute(body: &Body, hir: &Hir, sigs: &Signatures, flag: bool) -> (Vec<u128>,
                 panicked = (value != 0) != *expected;
                 Some(*target)
             }
-            TerminatorKind::Return => return (events, "returned"),
-            TerminatorKind::UnwindResume => return (events, "caught"),
-            TerminatorKind::UnwindTerminate => return (events, "terminated"),
+            TerminatorKind::Return => return "returned",
+            TerminatorKind::UnwindResume => return "caught",
+            TerminatorKind::UnwindTerminate => return "terminated",
             other => panic!("unsupported terminator {other:?}"),
         };
         block = if panicked {
             match data.terminator.unwind {
                 UnwindAction::Cleanup(target) => target,
-                UnwindAction::Continue => return (events, "caught"),
-                UnwindAction::Terminate => return (events, "terminated"),
+                UnwindAction::Continue => return "caught",
+                UnwindAction::Terminate => return "terminated",
                 UnwindAction::Unreachable => panic!("panic lost its exceptional successor"),
             }
         } else {
@@ -622,7 +659,7 @@ fn main() {
         );
         let errors = flux_mir::validate::validate(&hir.items, &typed.sigs, &[], &body);
         assert!(errors.is_empty(), "{mode}: {errors:?}");
-        let (events, outcome) = execute(&body, &hir, &typed.sigs, mode.ends_with("_true"));
+        let (events, outcome) = execute(&body, &hir, &typed, mode.ends_with("_true"));
         let mut e = Encoder::new();
         body.encode(&mut e).unwrap();
         let bytes = e.into_bytes();
@@ -630,7 +667,7 @@ fn main() {
         let round_trip = Body::decode(&mut d).unwrap();
         d.finish().unwrap();
         assert_eq!(
-            execute(&round_trip, &hir, &typed.sigs, mode.ends_with("_true")),
+            execute(&round_trip, &hir, &typed, mode.ends_with("_true")),
             (events.clone(), outcome),
             "{mode}: metadata preserves cleanup"
         );
@@ -673,4 +710,32 @@ fn cleanup_ladders_match_rustc_drop_order() {
 #[test]
 fn expanded_drop_glue_matches_rustc_drop_order() {
     compare_with_rustc(true);
+}
+
+/// Cleanups repeat the glue of the values they drop, so glue that held all
+/// the glue of the values inside doubled with each level of nesting.
+#[test]
+fn the_glue_of_a_nested_value_has_the_size_of_its_fields() {
+    let depth = 12;
+    let mut source = String::from(
+        "struct Token(i32);\nimpl Drop for Token { fn drop(&mut self) {} }\nstruct S0(Token, Token);\n",
+    );
+    for level in 1..=depth {
+        source += &format!("struct S{level}(S{}, Token);\n", level - 1);
+    }
+    source += &format!("fn trip() {{ panic!(); }}\nfn nested(_value: S{depth}) {{ trip(); }}\n");
+    let (_, _, hir) = flux_hir::lower_text("nested_glue.rs", &source);
+    let typed = flux_mir::check_file(&hir);
+    assert!(hir.diagnostics.is_empty() && typed.diagnostics.is_empty());
+    let (id, _) = (hir.items.functions.iter())
+        .find(|(id, f)| hir.is_program(*id) && f.name.as_str() == "nested")
+        .unwrap();
+    for strategy in [PanicStrategy::Abort, PanicStrategy::Unwind] {
+        let mut body = flux_mir::build_with_panic_strategy(&hir, &typed, id, strategy);
+        flux_mir::mono::expand_drops(&hir.items, &typed.sigs, &mut body);
+        assert!(body.blocks.len() < 16, "{} blocks", body.blocks.len());
+    }
+    let shared = flux_ty::objects::drop_in_place(&hir.items).unwrap();
+    let glue = shared_glue(&hir, &typed, shared, typed.sigs[id].params[0]);
+    assert!(glue.blocks.len() < 16, "{} blocks", glue.blocks.len());
 }

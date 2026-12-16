@@ -1359,7 +1359,9 @@ substituted and its drops expanded into *drop glue*, a call of
 `Drop::drop` with a borrow of each part of the value whose type has a
 `Drop` impl, the struct before its fields and fields in order, and for
 an enum the fields of the variant it holds, which it tests (the
-collector follows these calls too), compiled like any other function, and its symbol is the
+collector follows these calls too). Glue that makes more than two calls is not
+repeated at each drop: it is in the instance of `core::ptr::drop_in_place` for the
+type, and the drop calls that. An instance is compiled like any other function, and its symbol is the
 function's with a hash of the arguments as the last segment, as in
 rustc's legacy mangling. A call of a trait's method stays one in MIR;
 once its types are known, `traits::resolve_instance` makes it a call of

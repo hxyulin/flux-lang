@@ -12,6 +12,9 @@
 //! *drop glue*: calls of `Drop::drop` for each part of it whose type has
 //! a `Drop` impl, the outer before the inner and fields in order, and
 //! for an enum, of the variant it holds.
+//! The glue of a type that makes more than [`INLINE_DROP_CALLS`] calls is
+//! in the instance of `core::ptr::drop_in_place` for it, which every drop of
+//! the type calls.
 
 mod ahead;
 mod unwind;
@@ -969,11 +972,7 @@ impl<'a> Scan<'a> {
                         .first()
                         .copied()
                         .unwrap_or(Ty::ERROR);
-                    let elem = match ty.kind() {
-                        TyKind::Slice(elem) => elem,
-                        _ => ty,
-                    };
-                    drop_calls_for(drop_calls, items, sigs, elem)
+                    Cow::Owned(drop_in_place_instances(items, sigs, ty))
                 }
                 TerminatorKind::Call {
                     func, generic_args, ..
@@ -1620,16 +1619,57 @@ fn drop_calls_for<'a>(
     }
 }
 
-/// The `Drop::drop` instances dropping a `ty` calls.
+/// The instances a drop of a `ty` calls where it stands.
 fn drop_instances(items: &ItemTree, sigs: &Signatures, ty: Ty) -> Vec<Instance> {
-    fn collect(
-        items: &ItemTree,
-        sigs: &Signatures,
-        ty: Ty,
-        function: FunctionId,
-        found: &mut Vec<Instance>,
-    ) {
-        let (has_drop, contents) = drop_contents(items, sigs, ty);
+    let calls = DropFunctions::new(items, sigs);
+    let mut found = Vec::new();
+    calls.value(ty, &mut found);
+    found
+}
+
+/// The instances the glue of a `ty` calls where `drop_in_place` expands
+/// to it.
+fn drop_in_place_instances(items: &ItemTree, sigs: &Signatures, ty: Ty) -> Vec<Instance> {
+    let calls = DropFunctions::new(items, sigs);
+    let mut found = Vec::new();
+    match ty.kind() {
+        // Its elements, in a loop.
+        TyKind::Slice(elem) => calls.value(elem, &mut found),
+        _ => calls.parts(ty, &mut found),
+    }
+    found
+}
+
+struct DropFunctions<'a> {
+    items: &'a ItemTree,
+    sigs: &'a Signatures,
+    drop: Option<FunctionId>,
+}
+
+impl<'a> DropFunctions<'a> {
+    fn new(items: &'a ItemTree, sigs: &'a Signatures) -> Self {
+        DropFunctions {
+            items,
+            sigs,
+            drop: drop_fn(items),
+        }
+    }
+
+    fn value(&self, ty: Ty, found: &mut Vec<Instance>) {
+        match shared_glue(self.items, self.sigs, ty) {
+            Some(function) => found.push(Instance {
+                function,
+                args: Ty::list(&[ty]),
+            }),
+            None => self.parts(ty, found),
+        }
+    }
+
+    fn parts(&self, ty: Ty, found: &mut Vec<Instance>) {
+        let Some(function) = self.drop else {
+            return;
+        };
+        let (has_drop, contents) = drop_contents(self.items, self.sigs, ty);
         if has_drop {
             found.push(Instance {
                 function,
@@ -1639,28 +1679,19 @@ fn drop_instances(items: &ItemTree, sigs: &Signatures, ty: Ty) -> Vec<Instance> 
         match contents {
             DropContents::Fields { types, .. } => {
                 for &field in types {
-                    collect(items, sigs, field, function, found);
+                    self.value(field, found);
                 }
             }
             DropContents::Variants(_, variants) => {
                 for &field in variants.into_iter().flatten() {
-                    collect(items, sigs, field, function, found);
+                    self.value(field, found);
                 }
             }
-            DropContents::Array(elem, len) if len > 0 => {
-                collect(items, sigs, elem, function, found)
-            }
-            DropContents::Slice(elem) => collect(items, sigs, elem, function, found),
+            DropContents::Array(elem, len) if len > 0 => self.value(elem, found),
+            DropContents::Slice(elem) => self.value(elem, found),
             DropContents::Array(..) | DropContents::None | DropContents::Dynamic => {}
         }
     }
-
-    let Some(function) = drop_fn(items) else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    collect(items, sigs, ty, function, &mut found);
-    found
 }
 
 /// `args`, in terms of a caller's parameters, for its instance with
@@ -2313,7 +2344,6 @@ pub fn instance_body<'b>(
     } else {
         Cow::Owned(subst_body(hir, sigs, body, args))
     };
-    // Intrinsics first: dropping in place is a drop to expand.
     let intrinsics = body.blocks.values().any(|data| {
         matches!(data.terminator.kind, TerminatorKind::Call { func, .. }
             if hir.items.functions[func].intrinsic.is_some())
@@ -2321,13 +2351,13 @@ pub fn instance_body<'b>(
     if intrinsics {
         expand_intrinsics(&hir.items, sigs, discriminants, body.to_mut());
     }
-    let unwind_drop_intrinsics = body.has_unwind();
-    let drops = body
-        .blocks
-        .values()
-        .any(|data| matches!(data.terminator.kind, TerminatorKind::Drop { .. })
-            || matches!(data.terminator.kind,TerminatorKind::Call{func,..}
-                if unwind_drop_intrinsics && hir.items.functions[func].intrinsic==Some(flux_hir::Intrinsic::DropInPlace)));
+    let drops = body.blocks.values().any(|data| match data.terminator.kind {
+        TerminatorKind::Drop { .. } => true,
+        TerminatorKind::Call { func, .. } => {
+            hir.items.functions[func].intrinsic == Some(flux_hir::Intrinsic::DropInPlace)
+        }
+        _ => false,
+    });
     if drops {
         expand_drops(&hir.items, sigs, body.to_mut());
     }
@@ -2526,10 +2556,7 @@ fn expand_selected_intrinsics_with_layouts(
             continue;
         }
         if name == "drop_in_place" {
-            if unwinding {
-                continue;
-            } // Expanded with its exceptional continuation in expand_drops.
-            expand_drop_in_place(items, sigs, body, block, &args[0], arg_ty, (target, range));
+            // Expanded with its exceptional continuation in expand_drops.
             continue;
         }
         // A reference argument, in a temporary to dereference.
@@ -2892,116 +2919,6 @@ fn expand_selected_intrinsics_with_layouts(
     }
 }
 
-/// `drop_in_place::<ty>(ptr)`, which continues at `target`: a drop of
-/// `*ptr`, or for a slice, of each element in turn, in a loop.
-fn expand_drop_in_place(
-    items: &ItemTree,
-    sigs: &Signatures,
-    body: &mut Body,
-    block: BasicBlock,
-    ptr: &Operand,
-    ty: Ty,
-    (target, range): (Option<BasicBlock>, flux_syntax::TextRange),
-) {
-    let Some(target) = target else {
-        body.blocks[block].terminator.kind = TerminatorKind::Unreachable;
-        return;
-    };
-    // Types have been substituted: only traverse elements whose drop may run
-    // code. Size alone is insufficient, since even a ZST can have a destructor.
-    // This elides only the pointee's drops, not its owner's destructor/free.
-    if let TyKind::Slice(elem) = ty.kind()
-        && !flux_solve::traits::needs_drop(items, sigs, &[], elem)
-    {
-        body.blocks[block].terminator.kind = TerminatorKind::Goto(target);
-        return;
-    }
-    let temp = |body: &mut Body, ty: Ty| {
-        body.locals.alloc(LocalDecl {
-            ty,
-            kind: LocalKind::Temp,
-        })
-    };
-    let assign = |place: Place, rvalue: Rvalue| Statement {
-        kind: StatementKind::Assign(place, rvalue),
-        range,
-    };
-    let ptr_ty = body.operand_ty(ptr, sigs);
-    let pointer = temp(body, ptr_ty);
-    body.blocks[block]
-        .statements
-        .push(assign(pointer.into(), Rvalue::Use(ptr.clone())));
-    let place = Place::from(pointer).deref();
-    let TyKind::Slice(_) = ty.kind() else {
-        if ty == Ty::STR {
-            body.blocks[block].terminator.kind = TerminatorKind::Goto(target);
-        } else {
-            body.blocks[block].terminator.kind = TerminatorKind::Drop { place, target };
-        }
-        return;
-    };
-    // for i in 0..len { drop((*p)[i]) }
-    let usize = Ty::int(flux_ty::IntTy::Usize);
-    let (i, len, more) = (temp(body, usize), temp(body, usize), temp(body, Ty::BOOL));
-    let zero = Operand::Const(Constant::int(0, flux_ty::IntTy::Usize));
-    let one = Operand::Const(Constant::int(1, flux_ty::IntTy::Usize));
-    body.blocks[block]
-        .statements
-        .push(assign(i.into(), Rvalue::Use(zero)));
-    body.blocks[block].statements.push(assign(
-        len.into(),
-        Rvalue::Len {
-            place: place.clone(),
-            borrows: false,
-        },
-    ));
-    let head = body.blocks.alloc(BasicBlockData {
-        statements: Vec::new(),
-        terminator: Terminator {
-            unwind: crate::UnwindAction::Unreachable,
-            kind: TerminatorKind::Unreachable,
-            range,
-        },
-    });
-    let step = body.blocks.alloc(BasicBlockData {
-        statements: vec![assign(
-            i.into(),
-            Rvalue::BinaryOp(crate::BinOp::Add, Operand::Copy(i.into()), one),
-        )],
-        terminator: Terminator {
-            unwind: crate::UnwindAction::Unreachable,
-            kind: TerminatorKind::Goto(head),
-            range,
-        },
-    });
-    let drop = body.blocks.alloc(BasicBlockData {
-        statements: Vec::new(),
-        terminator: Terminator {
-            unwind: crate::UnwindAction::Unreachable,
-            kind: TerminatorKind::Drop {
-                place: place.index(i),
-                target: step,
-            },
-            range,
-        },
-    });
-    body.blocks[head].statements.push(assign(
-        more.into(),
-        Rvalue::BinaryOp(
-            crate::BinOp::Lt,
-            Operand::Copy(i.into()),
-            Operand::Copy(len.into()),
-        ),
-    ));
-    body.blocks[head].terminator.kind = TerminatorKind::SwitchInt {
-        discr: Operand::Copy(more.into()),
-        targets: vec![(0, target)],
-        otherwise: drop,
-        variants: None,
-    };
-    body.blocks[block].terminator.kind = TerminatorKind::Goto(head);
-}
-
 /// `Drop::drop`.
 fn drop_fn(items: &ItemTree) -> Option<FunctionId> {
     let drop = flux_intern::sym::drop;
@@ -3028,6 +2945,8 @@ enum Glue {
     Drop(Place, Ty),
     /// The terminal object's full destructor through its vtable.
     Dynamic(Place, Ty),
+    /// `drop_in_place::<ty>(&raw mut place)`, which holds the glue of a `ty`.
+    Shared(Place, Ty),
     /// Move the whole unaligned field before invoking its destructor.
     Unaligned(Place, Ty),
     /// For an enum at `place`, the glue of the variant it holds.
@@ -3115,6 +3034,64 @@ fn has_drop_glue(items: &ItemTree, sigs: &Signatures, ty: Ty) -> bool {
         }
 }
 
+/// How many calls a drop may make where it stands. One that makes more calls
+/// the `drop_in_place` of its type.
+///
+/// Glue where it stands is repeated for every drop of a type. While
+/// unwinding is possible it is also repeated in each cleanup, once for each
+/// value around it: a value nested `n` deep would be expanded `2^n` times.
+/// Two calls keep the glue of a `Vec` or of a pair of boxes where it stands.
+const INLINE_DROP_CALLS: usize = 2;
+
+/// `core::ptr::drop_in_place`, if a drop of a `ty` calls it rather than
+/// the destructors of the parts of the value.
+///
+/// This depends on the type only: the collector asks it for a drop before the
+/// drop is expanded.
+fn shared_glue(items: &ItemTree, sigs: &Signatures, ty: Ty) -> Option<FunctionId> {
+    if ty.is_dyn() || inline_drop_calls(items, sigs, ty) <= INLINE_DROP_CALLS {
+        return None;
+    }
+    flux_ty::objects::drop_in_place(items)
+}
+
+/// The calls in the glue of a `ty`, where a part with shared glue is one
+/// call. Counting stops above [`INLINE_DROP_CALLS`].
+fn inline_drop_calls(items: &ItemTree, sigs: &Signatures, ty: Ty) -> usize {
+    let parts = |types: &mut dyn Iterator<Item = Ty>| {
+        let mut calls = 0;
+        for ty in types {
+            calls += match inline_drop_calls(items, sigs, ty) {
+                calls if calls > INLINE_DROP_CALLS => 1,
+                calls => calls,
+            };
+            if calls > INLINE_DROP_CALLS {
+                break;
+            }
+        }
+        calls
+    };
+    let (has_drop, contents) = drop_contents(items, sigs, ty);
+    usize::from(has_drop)
+        + match contents {
+            DropContents::None => 0,
+            DropContents::Dynamic => 1,
+            DropContents::Fields { types, .. } => parts(&mut types.iter().copied()),
+            DropContents::Variants(_, variants) => {
+                parts(&mut variants.into_iter().flatten().copied())
+            }
+            DropContents::Array(_, 0) => 0,
+            // A loop over the elements is not small.
+            DropContents::Array(elem, _) | DropContents::Slice(elem) => {
+                if has_drop_glue(items, sigs, elem) {
+                    INLINE_DROP_CALLS + 1
+                } else {
+                    0
+                }
+            }
+        }
+}
+
 // Unwind glue retains each child's exception boundary. The const parameter
 // keeps abort glue flat without allocating vectors for individual children.
 fn child_glue<const GROUPED: bool>(
@@ -3124,7 +3101,9 @@ fn child_glue<const GROUPED: bool>(
     ty: Ty,
     out: &mut Vec<Glue>,
 ) {
-    if GROUPED {
+    if shared_glue(items, sigs, ty).is_some() {
+        out.push(Glue::Shared(place, ty));
+    } else if GROUPED {
         let mut glue = Vec::new();
         drop_glue_inner::<true>(items, sigs, place, ty, &mut glue);
         if !glue.is_empty() {
@@ -3217,19 +3196,24 @@ fn drop_glue_inner<const GROUPED: bool>(
 
 /// Replaces each drop in `body`, whose types are known, with its drop
 /// glue: `Drop::drop(&mut place)` for each part that has a `Drop` impl,
-/// and for enums, a test of the variant they hold. Exceptional MIR also
-/// expands non-dynamic `drop_in_place` intrinsics and preserves value boundaries.
+/// and for enums, a test of the variant they hold. Also expands `drop_in_place`
+/// intrinsics, except those of trait objects. Exceptional MIR preserves value
+/// boundaries.
 pub fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body) {
     crate::variants::simplify(items, sigs, body);
     unwind::expand_drops(items, sigs, body);
 }
 
+/// The glue of a drop of `place`. With `in_place`, the drop stands for a call
+/// of the `drop_in_place` intrinsic, whose caller holds the glue that other
+/// drops of a `ty` share.
 fn drop_place_glue<const GROUPED: bool>(
     items: &ItemTree,
     sigs: &Signatures,
     body: &Body,
     place: Place,
     ty: Ty,
+    in_place: bool,
 ) -> Vec<Glue> {
     if crate::alignment::packing(items, sigs, body, &place).is_some() {
         // A partial move can leave an unaligned field as the root of a drop.
@@ -3238,6 +3222,9 @@ fn drop_place_glue<const GROUPED: bool>(
         } else {
             Vec::new()
         };
+    }
+    if !in_place && shared_glue(items, sigs, ty).is_some() {
+        return vec![Glue::Shared(place, ty)];
     }
     let mut glue = Vec::new();
     drop_glue_inner::<GROUPED>(items, sigs, place, ty, &mut glue);
@@ -3258,6 +3245,7 @@ impl Glue {
             Glue::Value(glue) => Glue::Value(glue.iter().map(|g| g.reindex(from, to)).collect()),
             Glue::Drop(p, ty) => Glue::Drop(place(p), *ty),
             Glue::Dynamic(p, ty) => Glue::Dynamic(place(p), *ty),
+            Glue::Shared(p, ty) => Glue::Shared(place(p), *ty),
             Glue::Unaligned(p, ty) => Glue::Unaligned(place(p), *ty),
             Glue::Variants(p, strukt, variants) => Glue::Variants(
                 place(p),

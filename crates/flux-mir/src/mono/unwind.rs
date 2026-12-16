@@ -1,5 +1,5 @@
 //! Drop glue with normal and exceptional continuations.
-use super::{Glue, GlueLen, drop_fn, drop_glue_inner, drop_place_glue, dynamic_drop_fn};
+use super::{Glue, GlueLen, child_glue, drop_fn, drop_place_glue, dynamic_drop_fn};
 use crate::{
     BasicBlock, BasicBlockData, BinOp, Body, Constant, Local, LocalDecl, LocalKind, Operand,
     Rvalue, Statement, StatementKind, Terminator, TerminatorKind, UnwindAction,
@@ -19,12 +19,13 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
     });
     let blocks: Vec<_> = body.blocks.iter().map(|(block, _)| block).collect();
     let mut dynamic_drop = None;
+    let mut ends = Ends::default();
     for block in blocks {
         let term = body.blocks[block].terminator.clone();
-        let (place, ty, target) = match term.kind {
+        let (place, ty, target, in_place) = match term.kind {
             TerminatorKind::Drop { place, target } => {
                 let ty = body.place_ty(&place, sigs);
-                (place, ty, target)
+                (place, ty, target, false)
             }
             TerminatorKind::Call {
                 func,
@@ -32,10 +33,7 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
                 args,
                 dest,
                 target: Some(target),
-            } if unwinding
-                && items.functions[func]
-                    .intrinsic
-                    .is_some_and(|intrinsic| intrinsic.name() == "drop_in_place")
+            } if items.functions[func].intrinsic == Some(flux_hir::Intrinsic::DropInPlace)
                 && generic_args.first().is_some_and(|ty| !ty.is_dyn()) =>
             {
                 let pointer = body.locals.alloc(LocalDecl {
@@ -66,6 +64,7 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
                     crate::Place::from(pointer).deref(),
                     generic_args[0],
                     returned,
+                    true,
                 )
             }
             _ => continue,
@@ -108,9 +107,9 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
             continue;
         }
         let glue = if unwinding {
-            drop_place_glue::<true>(items, sigs, body, place, ty)
+            drop_place_glue::<true>(items, sigs, body, place, ty, in_place)
         } else {
-            drop_place_glue::<false>(items, sigs, body, place, ty)
+            drop_place_glue::<false>(items, sigs, body, place, ty, in_place)
         };
         let entry = Expand {
             items,
@@ -120,6 +119,7 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
             unit,
             range: term.range,
             unwinding,
+            ends: &mut ends,
         }
         .value(&glue, target, term.unwind);
         let terminator = &mut body.blocks[block].terminator;
@@ -131,6 +131,14 @@ pub(super) fn expand_drops(items: &ItemTree, sigs: &Signatures, body: &mut Body)
     }
 }
 
+/// The blocks that end unwinding, which the drops of a body share: calls
+/// with one cleanup share a landing pad.
+#[derive(Default)]
+struct Ends {
+    resume: Option<BasicBlock>,
+    terminate: Option<BasicBlock>,
+}
+
 struct Expand<'a> {
     items: &'a ItemTree,
     sigs: &'a Signatures,
@@ -139,6 +147,7 @@ struct Expand<'a> {
     unit: Local,
     range: TextRange,
     unwinding: bool,
+    ends: &'a mut Ends,
 }
 
 impl Expand<'_> {
@@ -175,11 +184,17 @@ impl Expand<'_> {
     fn exit(&mut self, unwind: UnwindAction) -> Option<BasicBlock> {
         match unwind {
             UnwindAction::Cleanup(block) => Some(block),
-            UnwindAction::Continue => Some(self.push(
-                Vec::new(),
-                TerminatorKind::UnwindResume,
-                UnwindAction::Unreachable,
-            )),
+            UnwindAction::Continue => {
+                let resume = self.ends.resume.unwrap_or_else(|| {
+                    self.push(
+                        Vec::new(),
+                        TerminatorKind::UnwindResume,
+                        UnwindAction::Unreachable,
+                    )
+                });
+                self.ends.resume = Some(resume);
+                Some(resume)
+            }
             UnwindAction::Terminate | UnwindAction::Unreachable => None,
         }
     }
@@ -189,12 +204,15 @@ impl Expand<'_> {
             return target;
         }
         let unwind = if unwind == UnwindAction::Terminate {
-            let abort = self.push(
-                Vec::new(),
-                TerminatorKind::UnwindTerminate,
-                UnwindAction::Unreachable,
-            );
-            UnwindAction::Cleanup(abort)
+            let terminate = self.ends.terminate.unwrap_or_else(|| {
+                self.push(
+                    Vec::new(),
+                    TerminatorKind::UnwindTerminate,
+                    UnwindAction::Unreachable,
+                )
+            });
+            self.ends.terminate = Some(terminate);
+            UnwindAction::Cleanup(terminate)
         } else {
             unwind
         };
@@ -219,9 +237,9 @@ impl Expand<'_> {
     fn part(&mut self, part: &Glue, target: BasicBlock, unwind: UnwindAction) -> BasicBlock {
         match part {
             Glue::Value(glue) => self.value(glue, target, unwind),
-            Glue::Drop(place, ty) | Glue::Dynamic(place, ty) => {
-                let dynamic = matches!(part, Glue::Dynamic(..));
-                let pointer = self.local(Ty::new(if dynamic {
+            Glue::Drop(place, ty) | Glue::Dynamic(place, ty) | Glue::Shared(place, ty) => {
+                let raw = !matches!(part, Glue::Drop(..));
+                let pointer = self.local(Ty::new(if raw {
                     TyKind::RawPtr(Mutability::Mut, *ty)
                 } else {
                     TyKind::Ref(Mutability::Mut, *ty)
@@ -229,7 +247,7 @@ impl Expand<'_> {
                 let borrow = self.assign(
                     pointer,
                     Rvalue::Ref {
-                        raw: dynamic,
+                        raw,
                         mutability: Mutability::Mut,
                         place: place.clone(),
                         two_phase: false,
@@ -238,10 +256,11 @@ impl Expand<'_> {
                 self.push(
                     vec![borrow],
                     TerminatorKind::Call {
-                        func: if dynamic {
-                            dynamic_drop_fn(self.items)
-                        } else {
-                            self.drop
+                        func: match part {
+                            Glue::Dynamic(..) => dynamic_drop_fn(self.items),
+                            Glue::Shared(..) => flux_ty::objects::drop_in_place(self.items)
+                                .expect("shared glue has a function"),
+                            _ => self.drop,
                         },
                         generic_args: Ty::list(&[*ty]),
                         args: vec![Operand::Move(pointer.into())],
@@ -255,9 +274,9 @@ impl Expand<'_> {
                 let local = self.local(*ty);
                 let mut glue = Vec::new();
                 if self.unwinding {
-                    drop_glue_inner::<true>(self.items, self.sigs, local.into(), *ty, &mut glue);
+                    child_glue::<true>(self.items, self.sigs, local.into(), *ty, &mut glue);
                 } else {
-                    drop_glue_inner::<false>(self.items, self.sigs, local.into(), *ty, &mut glue);
+                    child_glue::<false>(self.items, self.sigs, local.into(), *ty, &mut glue);
                 }
                 let entry = self.value(&glue, target, unwind);
                 let moved = self.assign(local, Rvalue::Use(Operand::Move(place.clone())));

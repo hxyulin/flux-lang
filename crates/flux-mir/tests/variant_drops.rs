@@ -56,7 +56,8 @@ fn changed_in_a_loop(again: bool) {
 fn main() {}
 "#;
 
-/// The calls of `Drop::drop` in each function of [`SOURCE`], once expanded.
+/// The calls of `Drop::drop`, or of the glue that the drops of a type share, in
+/// each function of [`SOURCE`], once expanded.
 fn drop_calls(strategy: PanicStrategy) -> Vec<(String, usize)> {
     let (_, _, hir) = flux_hir::lower_text("variant_drops.rs", SOURCE);
     assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
@@ -73,7 +74,7 @@ fn drop_calls(strategy: PanicStrategy) -> Vec<(String, usize)> {
             assert!(errors.is_empty(), "{}: {errors:?}", function.name);
             let drops = body.blocks.values().filter(|block| {
                 matches!(block.terminator.kind, TerminatorKind::Call { func, .. }
-                    if hir.items.functions[func].name.as_str() == "drop")
+                    if matches!(hir.items.functions[func].name.as_str(), "drop" | "drop_in_place"))
             });
             (function.name.to_string(), drops.count())
         })
