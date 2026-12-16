@@ -597,7 +597,8 @@ impl<T: fmt::Display + ?Sized> ToString for T {
             fmt::ToStringHint::Text(n) | fmt::ToStringHint::Capacity(n) => String::with_capacity(n),
             fmt::ToStringHint::None => String::new(),
         };
-        let _ = fmt::Write::write_fmt(&mut buf, format_args!("{}", self));
+        fmt::Write::write_fmt(&mut buf, format_args!("{}", self))
+            .expect("a Display implementation returned an error unexpectedly");
         buf
     }
 }
