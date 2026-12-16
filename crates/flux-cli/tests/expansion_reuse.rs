@@ -119,11 +119,14 @@ pub fn count(input: TokenStream) -> TokenStream {{
 
     /// Builds and runs `app`, with `socket`'s daemon or without one.
     fn build(&self, socket: Option<&Path>, environment: &[(&str, &str)]) -> Built {
+        let exchanges = self.root().join("exchanges");
+        std::fs::create_dir_all(&exchanges).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
         command
             .args(["build", "--offline", "-j2", "--manifest-path"])
             .arg(self.root().join("Cargo.toml"))
             .current_dir(self.root())
+            .env("TMPDIR", &exchanges)
             .env("FLUX_METADATA_TIMINGS", "1")
             .env_remove("EXPANSION_REUSE_VALUE")
             .env_remove("FLUX_NO_EXPANSION_REUSE")
@@ -136,6 +139,13 @@ pub fn count(input: TokenStream) -> TokenStream {{
             support::process::run(&mut command, self.root(), "build", Duration::from_secs(300))
                 .completed();
         support::oracle::success(&output, "build");
+        // Each host removes its directory when it ends, before the build does.
+        let left: Vec<_> = std::fs::read_dir(&exchanges)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with("flux-local-proc-"))
+            .collect();
+        assert!(left.is_empty(), "macro hosts left {left:?}");
         let run = Command::new(self.root().join("target/flux/debug/app"))
             .output()
             .unwrap();

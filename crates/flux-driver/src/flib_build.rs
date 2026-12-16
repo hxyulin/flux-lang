@@ -2267,15 +2267,26 @@ pub fn compile_native_pipelined(
     // release. Use a reserved slot once the output no longer borrows them.
     if workers > 1 && (kind == CrateType::Bin || state.dependencies.len() >= 32) {
         let db = state.db;
+        // The macro hosts of this crate end with its item tree, and remove
+        // their directories then. The process may exit right after this job,
+        // so a thread that nobody waits for cannot do that.
+        let hosts = hir.items.crates[own.0 as usize].expanded_host_macros();
         if check || kind == CrateType::Bin {
             // Nothing after a check or an executable needs this memory, so
             // the job does not wait for it. A library does, also one that
             // only writes metadata: the next crate would hold its own
             // tables and these at once.
+            let sources = (hir, db);
+            let sources = if hosts {
+                crate::flib::time("end macro hosts", || drop(sources));
+                None
+            } else {
+                Some(sources)
+            };
             let inputs = (state.objects, shared_inputs, roots);
             let _ = std::thread::Builder::new().spawn(move || {
                 drop((mir, typed, loaded));
-                drop((hir, db, inputs));
+                drop((sources, inputs));
             });
         } else {
             std::thread::scope(|scope| {
