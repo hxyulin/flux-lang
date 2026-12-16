@@ -114,6 +114,17 @@ pub fn borrow(timeout: Duration) -> Option<Borrowed> {
     })
 }
 
+/// Threads that lowering and one backend unit can use well.
+const MOST_THREADS: usize = 8;
+
+/// Runs a phase that divides its work by [`limit`] with the slots of this job
+/// and with idle ones. It waits at most `wait` for each slot.
+pub fn with_idle_slots<T>(wait: Duration, work: impl FnOnce() -> T) -> T {
+    let own = limit().get();
+    let slots: Vec<_> = (own..MOST_THREADS).map_while(|_| borrow(wait)).collect();
+    with_limit(own + slots.len(), work)
+}
+
 /// Whether [`share`] can start a thread for a job with `reserved` slots.
 pub fn can_share(reserved: usize) -> bool {
     reserved > 1 || pool_capacity() > 1
@@ -226,6 +237,19 @@ mod tests {
         done.sort_unstable();
         assert!(done.into_iter().eq(0..jobs), "each job runs once");
         helpers
+    }
+
+    #[test]
+    fn a_phase_gets_the_idle_slots_while_it_runs() {
+        let _graph = GRAPH.lock().unwrap_or_else(PoisonError::into_inner);
+        let threads = || with_idle_slots(Duration::ZERO, || limit().get());
+        assert_eq!(threads(), 1, "no graph is building");
+        let _pool = open_pool(4);
+        reserve(2);
+        assert_eq!(threads(), 3);
+        assert_eq!(with_limit(2, threads), 4);
+        assert_eq!(pool().borrowed, 0);
+        assert_eq!(with_limit(MOST_THREADS + 1, threads), MOST_THREADS + 1);
     }
 
     #[test]

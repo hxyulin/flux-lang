@@ -1707,18 +1707,54 @@ pub fn compile_native_pipelined(
                 identities: &identities,
                 partitioned_program,
             };
-            let native::NativeCodegenOutput { lowered, symbols } = native::lower_native(
-                context,
-                compilation,
-                library_reachability.as_ref(),
-                library_edit,
-                &mut timings,
-            )?;
+            let publish = pipeline.as_ref().and_then(|stage| stage.publish);
+            let pipeline_encoding = publish.is_some()
+                && std::env::var_os("FLUX_EXPERIMENT_PIPELINE_ENCODING").is_some();
+            // Only an executable reads what lowering adds to the metadata, and
+            // it waits for the complete archive. Other dependents start now.
+            // A checked archive may still have to be compiled from source.
+            if let Some(publish) = publish.filter(|_| !pipeline_encoding && !archive_mir) {
+                let metadata = timings.time("pipeline metadata", || {
+                    write_checked_with_indices(
+                        CheckedCrate {
+                            items: &hir.items,
+                            sigs: &typed.sigs,
+                            mir: &mir,
+                            krate: own,
+                            hash: published,
+                            content: hash,
+                            dependencies: &state.dependencies,
+                            object: None,
+                            required_instances: &[],
+                            freshness: None,
+                        },
+                        &own_indices,
+                        &[],
+                        &function_summary,
+                        native_namespace,
+                    )
+                })?;
+                publish(PipelineMetadata::Encoded(&metadata))?;
+                metadata_published = true;
+            }
+            // Publishing returned the reserved slots to the graph, which first
+            // gives them to the dependents. Lowering can use the others.
+            let wait = std::time::Duration::from_millis(u64::from(metadata_published));
+            let native::NativeCodegenOutput { lowered, symbols } =
+                crate::backend_workers::with_idle_slots(wait, || {
+                    native::lower_native(
+                        context,
+                        compilation,
+                        library_reachability.as_ref(),
+                        library_edit,
+                        &mut timings,
+                    )
+                })?;
             imported_symbols = symbols;
             let mut lowered = match lowered {
                 Ok(lowered) => lowered,
                 Err(_) if archive_mir => {
-                    // No pipeline metadata has been announced yet. Retry
+                    // No metadata has been announced in this case. Retry
                     // from source if the backend needs unavailable context.
                     if options.timings {
                         eprintln!("rechecking {} for native lowering", input.name);
@@ -1758,7 +1794,6 @@ pub fn compile_native_pipelined(
                 }
             };
             object_requirements = std::mem::take(&mut lowered.required_instances);
-            let publish = pipeline.as_ref().and_then(|stage| stage.publish);
             let library_backend =
                 kind == CrateType::Lib && !partitioned_program && units.get() == 1;
             let library_split = library_backend
@@ -1768,8 +1803,6 @@ pub fn compile_native_pipelined(
                     library_units(options)?,
                 )?;
             let workers = crate::backend_workers::limit().get();
-            let pipeline_encoding = publish.is_some()
-                && std::env::var_os("FLUX_EXPERIMENT_PIPELINE_ENCODING").is_some();
             let overlap_metadata = reused_interface
                 && library_backend
                 && pipeline_encoding
@@ -1809,7 +1842,7 @@ pub fn compile_native_pipelined(
                     eprintln!("MIR closure groups reused: {reused}/{total}");
                 }
             };
-            if let Some(publish) = publish.filter(|_| !overlap_metadata) {
+            if let Some(publish) = publish.filter(|_| !overlap_metadata && !metadata_published) {
                 let metadata = timings.time("pipeline metadata", || {
                     if pipeline_encoding {
                         let mut sections = encode_sections(
