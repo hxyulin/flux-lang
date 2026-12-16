@@ -659,10 +659,10 @@ pub fn package_main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut driver = std::process::Command::new(&compiler);
     driver.arg("package-driver");
-    let direct = match cli.command {
-        cargo::Command::Check { .. } | cargo::Command::Build { .. } => true,
-        _ => false,
-    };
+    let direct = matches!(
+        cli.command,
+        cargo::Command::Check { .. } | cargo::Command::Build { .. }
+    );
     if direct && std::env::var_os("FLUX_COMPILER_PROBE").is_none() {
         match crate::daemon::forward(&args, Some(&compiler)) {
             Some(crate::daemon::Forwarded::Finished(code)) => return code,
