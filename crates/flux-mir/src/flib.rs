@@ -1729,6 +1729,12 @@ impl DecodedArchive {
     }
 }
 
+/// Closures by owner, in the order of their index and kind. See
+/// [`FileMir::owned_closures`].
+pub struct OwnedClosures<'a>(
+    rustc_hash::FxHashMap<flux_ty::ClosureOwner, Vec<(u32, flux_ty::ClosureKind, &'a Body)>>,
+);
+
 impl FileMir {
     /// Stores checked bodies and constants owned by the artifact's crate.
     pub fn encode_flib(&self, e: &mut Encoder) -> Result<(), Error> {
@@ -1865,6 +1871,79 @@ impl FileMir {
             values.encode(e)?;
         }
         Ok(())
+    }
+
+    /// The closures of the crate that `e` writes, by owner.
+    pub fn owned_closures(&self, e: &Encoder) -> OwnedClosures<'_> {
+        let mut closures = rustc_hash::FxHashMap::<_, Vec<_>>::default();
+        for (&(id, kind), body) in &self.closures {
+            let (item, raw) = match id.owner {
+                flux_ty::ClosureOwner::Function(f) => (IdKind::Function, f.into_raw()),
+                flux_ty::ClosureOwner::Const(c) => (IdKind::Const, c.into_raw()),
+            };
+            if e.ids.contains_owned(item, raw) {
+                let owned = closures.entry(id.owner).or_default();
+                owned.push((id.index, kind, body));
+            }
+        }
+        for owned in closures.values_mut() {
+            owned.sort_unstable_by_key(|&(index, kind, _)| (index, kind as u8));
+        }
+        OwnedClosures(closures)
+    }
+
+    /// Writes the closures of `owner`, for a hash.
+    pub fn encode_closures(
+        &self,
+        owner: flux_ty::ClosureOwner,
+        closures: &OwnedClosures<'_>,
+        positions: impl Fn(&Body) -> flux_hir::flib::Positions,
+        e: &mut Encoder,
+    ) -> Result<(), Error> {
+        let closures = closures.0.get(&owner).map_or(&[][..], Vec::as_slice);
+        closures.len().encode(e)?;
+        for &(index, kind, body) in closures {
+            e.positions = positions(body);
+            (index, kind).encode(e)?;
+            encode_stripped_body(body, e)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the body of a function, if it has one, for a hash.
+    pub fn encode_function(
+        &self,
+        function: FunctionId,
+        positions: impl Fn(&Body) -> flux_hir::flib::Positions,
+        e: &mut Encoder,
+    ) -> Result<(), Error> {
+        let body = self.bodies.get(function);
+        body.is_some().encode(e)?;
+        body.map_or(Ok(()), |body| {
+            e.positions = positions(body);
+            encode_stripped_body(body, e)
+        })
+    }
+
+    /// Writes the initializer and the value of a constant, for a hash.
+    pub fn encode_constant(
+        &self,
+        (items, sigs): (&flux_hir::ItemTree, &Signatures),
+        konst: flux_hir::ConstId,
+        positions: impl Fn(&Body) -> flux_hir::flib::Positions,
+        e: &mut Encoder,
+    ) -> Result<(), Error> {
+        let body =
+            (self.consts.get(konst)).filter(|_| !self.has_exported_data_value(items, sigs, konst));
+        body.is_some().encode(e)?;
+        if let Some(body) = body {
+            e.positions = positions(body);
+            encode_stripped_body(body, e)?;
+        }
+        e.positions = flux_hir::flib::Positions::Omitted;
+        let value = self.const_values.items.get(konst);
+        let rows = value.into_iter().map(|value| (konst, value)).collect();
+        values::encode_interface(rows, Some(items), e)
     }
 
     /// Reports whether an evaluated data value can stand in for its initializer.

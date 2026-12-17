@@ -12,6 +12,7 @@ mod id_map;
 mod identity;
 mod items;
 mod macros;
+mod rows;
 pub use archive::{
     DecodedItems, ItemArchiveLayout, PreparedItems, archived_source, read_items, write_items,
     write_items_with_indices, write_items_with_omitted_ranges,
@@ -19,6 +20,9 @@ pub use archive::{
 pub use digest::digest;
 pub use id_map::IdMap;
 pub use identity::CrateIndices;
+pub use rows::{
+    Comparison, CrateRows, ItemNames, REMOVED, ROW_KINDS, Renumbering, Row, RowParts, compare,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -245,6 +249,14 @@ impl Encoder {
             failed_item: None,
         }
     }
+    /// Writes a reference to an item.
+    fn id(&mut self, kind: IdKind, raw: u32) -> Result<(), Error> {
+        match self.ids.name(kind, raw)? {
+            Some(name) => name.encode(self),
+            None => self.ids.get(kind, raw)?.encode(self),
+        }
+    }
+
     /// Writes a length-prefixed group with fresh reference tables and the
     /// parent's cumulative allocation limit.
     pub fn independent_records(
@@ -1095,12 +1107,10 @@ macro_rules! item { ($($t:ty=>$kind:ident),*) => {$(impl FlibItem for $t {const 
 item!(crate::Module=>Module,crate::Function=>Function,crate::Struct=>Struct,crate::Trait=>Trait,crate::Impl=>Impl,crate::Const=>Const,crate::TypeAlias=>TypeAlias,crate::MacroDef=>Macro,crate::MacroScope=>MacroScope);
 impl<T: FlibItem> Encode for Idx<T> {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
-        (if T::REMAP {
-            e.ids.get(T::KIND, self.into_raw())?
-        } else {
-            self.into_raw()
-        })
-        .encode(e)
+        match T::REMAP {
+            true => e.id(T::KIND, self.into_raw()),
+            false => self.into_raw().encode(e),
+        }
     }
 }
 impl<T: FlibItem> Decode for Idx<T> {
@@ -1117,7 +1127,7 @@ macro_rules! index {
     ($t:ty,$kind:ident) => {
         impl Encode for $t {
             fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
-                e.ids.get(IdKind::$kind, self.0)?.encode(e)
+                e.id(IdKind::$kind, self.0)
             }
         }
         impl Decode for $t {
@@ -1133,7 +1143,7 @@ impl Encode for crate::FileId {
         if *self == Self::UNKNOWN {
             u32::MAX.encode(e)
         } else {
-            e.ids.get(IdKind::File, self.0)?.encode(e)
+            e.id(IdKind::File, self.0)
         }
     }
 }

@@ -144,6 +144,7 @@ fn compare(source: &str, stage: &'static str, message: &str, span: &str) {
                 native_namespace: None,
                 indices: CrateIndices::collect(&library.items, krate),
                 immutable: false,
+                rows: None,
             }
         })
         .collect();

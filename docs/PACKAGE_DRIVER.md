@@ -748,9 +748,13 @@ turns off background checking and building.
 
 Unoptimized whole programs, which are executables with native link requests,
 keep a summary of each lowered instance when they compile in units. After an
-edit to the body of a non-generic function in a dependency, a build lowers
-that crate's functions outside its interface and the definitions of the units
-that compile, with or without the daemon. The daemon keeps the summaries in
+edit in some crate, a build lowers that crate's functions and the definitions
+of the units that compile, with or without the daemon. Items that the edit adds
+or removes do not matter to the other crates' instances: a library's artifact
+names each of its items by its path and hashes what compiled code reads of it,
+so a build can tell that the others only moved. If an item that both builds have
+changed, such as a signature or a struct, or a new `impl` block applies to an
+old type, the build lowers every instance. The daemon keeps the summaries in
 memory; other builds keep them in `<executable>.lowering-summaries`. They
 include what each instance uses, so such a build also finds the program's
 instances without reading the bodies that did not change.

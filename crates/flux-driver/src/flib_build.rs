@@ -1407,10 +1407,38 @@ pub fn compile_native_pipelined(
                             Some(ids.clone()),
                         )
                     },
-                    || interface_hash(&checked, ids.clone()),
+                    || {
+                        flux_hir::workers::join(
+                            || interface_hash(&checked, ids.clone()),
+                            || {
+                                // Only an executable that compiles its
+                                // libraries compares their items.
+                                let named =
+                                    !check && hir.items.crates[own.0 as usize].package.is_some();
+                                named.then(|| {
+                                    crate::flib::time("items by name", || {
+                                        crate::crate_rows::collect(
+                                            &checked,
+                                            &own_indices,
+                                            ids.clone(),
+                                            &identities,
+                                        )
+                                    })
+                                })
+                            },
+                        )
+                    },
                 );
+                let (interface, rows) = interface;
                 let interface = interface?;
                 let mut sections = sections?;
+                match rows {
+                    Some(Ok(rows)) => sections.set_rows(&rows),
+                    Some(Err(error)) if options.timings => {
+                        eprintln!("no items by name for {}: {error}", input.name);
+                    }
+                    _ => {}
+                }
                 checked.hash = interface.hash;
                 sections.publish_as(&checked)?;
                 pipeline_sections = Some(sections);
@@ -1772,6 +1800,28 @@ pub fn compile_native_pipelined(
                 }
                 (_, compilation) => compilation,
             };
+            // An edit to a dependency changes its hash, but not its identity.
+            let named: Vec<_> = (aliases.iter())
+                .map(|(name, hash)| {
+                    let dependency = state.dependencies.iter().find(|d| d.hash == *hash);
+                    let identity = dependency.and_then(|dependency| {
+                        (identities.iter()).find(|(krate, _)| *krate == dependency.krate)
+                    });
+                    (
+                        name.clone(),
+                        identity.map_or(*hash, |&(_, identity)| identity),
+                    )
+                })
+                .collect();
+            let named_configuration = self::configuration(
+                input,
+                options,
+                kind,
+                capability,
+                &named,
+                native,
+                macro_freshness,
+            )?;
             let context = native::NativeCodegenContext {
                 mode: &mode,
                 output,
@@ -1782,7 +1832,7 @@ pub fn compile_native_pipelined(
                 own_indices: &own_indices,
                 objects: &state.objects,
                 dependencies: &state.dependencies,
-                configuration: &configuration,
+                configuration: &named_configuration,
                 identities: &identities,
                 partitioned_program,
                 stored_summaries: stored_summaries.as_ref(),
@@ -2586,85 +2636,90 @@ fn compile_executable_object(
     })
 }
 
-/// A program's key, its environment, and the identity of the bodies that each
-/// instance is made from.
-type ProgramBodies<'a> = (
-    [u8; 32],
-    [u8; 32],
-    Box<dyn Fn(flux_mir::mono::Instance) -> Option<[u8; 32]> + Sync + 'a>,
-);
+/// What lets a whole program reuse the instances of its last build.
+struct ProgramInputs<'a> {
+    /// Names the program.
+    program: [u8; 32],
+    /// The compiler, the configuration, the crates and the items of those
+    /// that are not in `rows`.
+    environment: [u8; 32],
+    /// The items, signatures and constants of each crate after the built-in
+    /// ones.
+    rows: Vec<flux_hir::flib::CrateRows>,
+    bodies: BodyIdentities<'a>,
+}
 
-/// What lets a whole program reuse the instances of its last build. The
-/// environment covers the compiler, the configuration and the items,
-/// signatures and constants of every crate. [`BodyIdentities`] covers the
-/// other bodies.
-fn program_reuse<'a>(
+fn program_inputs<'a>(
     checked: &semantic::CheckedCrate<'a>,
     own_indices: &flux_hir::flib::CrateIndices,
     output: &Path,
     configuration: &[u8],
     identities: &[(flux_hir::CrateId, [u8; 32])],
-) -> Result<ProgramBodies<'a>, String> {
+) -> Result<ProgramInputs<'a>, String> {
     let semantic::CheckedCrate {
         items,
         krate: own,
         dependencies,
         ..
     } = *checked;
-    let interface = semantic::interface_hash(
-        checked,
-        (
-            own_indices,
-            semantic::artifact_ids(own_indices, own, dependencies)?,
-        ),
-        configuration,
-        &std::sync::OnceLock::new(),
-        |_| false,
-        semantic::Dependents::Check,
-        false,
-    )?;
     let mut e = Encoder::new();
     let encode = |result: Result<(), flux_hir::flib::Error>| result.map_err(|e| e.to_string());
-    encode("flux-program-reuse-v2".encode(&mut e))?;
+    encode("flux-program-reuse-v3".encode(&mut e))?;
     encode(crate::flib::compiler_identity()?.as_slice().encode(&mut e))?;
     let builtins = crate::builtins::payload_checksum();
     encode(builtins.as_ref().map(|hash| hash.as_slice()).encode(&mut e))?;
     encode(configuration.encode(&mut e))?;
-    for dependency in dependencies {
-        encode(dependency.krate.0.encode(&mut e))?;
-        encode(dependency.hash.as_slice().encode(&mut e))?;
-    }
-    encode(interface.hash.as_slice().encode(&mut e))?;
     for (krate, identity) in identities {
         encode(krate.0.encode(&mut e))?;
         encode(identity.as_slice().encode(&mut e))?;
     }
-    let environment = crate::flib::digest(&e.into_bytes());
-    let program = crate::flib::digest(output.as_os_str().as_encoded_bytes());
+    let ids = semantic::artifact_ids(own_indices, own, dependencies)?;
+    let rows = crate::flib::time("program items by name", || {
+        crate::crate_rows::of_program(checked, own_indices, ids.clone(), identities)
+    });
+    let comparable = rows.is_ok();
+    encode(comparable.encode(&mut e))?;
+    let rows = rows.unwrap_or_default();
+    if !comparable {
+        for dependency in dependencies {
+            encode(dependency.hash.as_slice().encode(&mut e))?;
+        }
+        let interface = semantic::interface_hash(
+            checked,
+            (own_indices, ids),
+            configuration,
+            &std::sync::OnceLock::new(),
+            |_| false,
+            semantic::Dependents::Check,
+            false,
+        )?;
+        encode(interface.hash.as_slice().encode(&mut e))?;
+    }
     let mut contents: Vec<_> = (items.crates.iter())
         // The compiler and the built-in suite cover the built-in crates.
         .map(|data| (data.root.into_raw() < items.core.modules).then_some(flux_codegen::COVERED))
         .collect();
     for dependency in dependencies {
-        contents[dependency.krate.0 as usize] = Some(dependency.content);
+        // An edit to a library changes the content of its dependents, even if
+        // they compile to the same code.
+        let code = (dependency.rows.as_ref()).filter(|_| comparable);
+        contents[dependency.krate.0 as usize] =
+            Some(code.map_or(dependency.content, |rows| rows.code()));
     }
-    contents[own.0 as usize] = Some(crate_hash_with_indices(
-        items,
-        own,
-        own_indices,
-        dependencies,
-        configuration,
-    )?);
-    let bodies = BodyIdentities {
-        items,
-        contents,
-        closures: std::sync::RwLock::default(),
-    };
-    Ok((
-        program,
-        environment,
-        Box::new(move |instance| bodies.of(instance)),
-    ))
+    contents[own.0 as usize] = Some(match rows.last() {
+        Some(rows) => rows.code(),
+        None => crate_hash_with_indices(items, own, own_indices, dependencies, configuration)?,
+    });
+    Ok(ProgramInputs {
+        program: crate::flib::digest(output.as_os_str().as_encoded_bytes()),
+        environment: crate::flib::digest(&e.into_bytes()),
+        rows,
+        bodies: BodyIdentities {
+            items,
+            contents,
+            closures: std::sync::RwLock::default(),
+        },
+    })
 }
 
 /// Identifies the bodies that instances are made from by the content of their

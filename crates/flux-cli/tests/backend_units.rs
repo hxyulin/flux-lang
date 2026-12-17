@@ -461,7 +461,8 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
 /// A whole program in units keeps a summary of each lowered instance. After
 /// a body edit in a dependency, a build lowers that crate's functions and
 /// the definitions of the units that compile, and its executable is the one
-/// that lowering every instance builds.
+/// that lowering every instance builds. Items that the edit adds or removes
+/// do not matter to the others.
 #[test]
 fn whole_programs_lower_only_what_an_edit_reaches() {
     edits_of_a_whole_program("flux-lowering-summaries", false);
@@ -651,6 +652,86 @@ fn edits_of_a_whole_program(directory: &str, deferred: bool) {
         let (stderr, reused) = build(Some("verify"), expected);
         let (reused, total) = reused.unwrap();
         assert!(total / 2 < reused && reused < total, "{stderr}");
+        assert!(!stderr.contains("out of date"), "{stderr}");
+        matches_full_lowering(expected);
+    }
+
+    // Items that come and go in front of the others, whose numbers they move.
+    let write_items = |items: &str, value: &str| {
+        write_base(value, "two words", 8);
+        let library = root.join("base/src/lib.rs");
+        let others = std::fs::read_to_string(&library).unwrap();
+        std::fs::write(
+            library,
+            format!("{items}pub struct Old(pub u32);\n{others}"),
+        )
+        .unwrap();
+    };
+    const PRIVATE: &str = "fn new(x: u32) -> u32 { x * 2 }\n";
+    const PUBLIC: &str = "pub mod new { pub const ONES: [u32; 1 + 2] = [1; 3];\n\
+         pub fn sum<T: Copy + Into<u32>>(x: &[T]) -> u32 { x.iter().map(|&x| x.into()).sum() } }\n";
+    const TYPE: &str = "#[derive(Debug, Clone, PartialEq)]\nstruct Loud { x: u32, y: Vec<Old> }\n\
+         impl Clone for Old { fn clone(&self) -> Self { Old(self.0) } }\n";
+    const OLD: &str = "#[derive(Debug, PartialEq)]\n";
+    const LOUD: &str = "#[derive(Debug, Clone, PartialEq)]\nstruct Loud { x: u32, y: Vec<u8> }\n\
+         impl Drop for Loud { fn drop(&mut self) { self.y.push(1); } }\n\
+         impl From<Loud> for u32 { fn from(loud: Loud) -> u32 { loud.x } }\n\
+         trait Speak { fn speak(&self) -> u32; }\n\
+         impl Speak for u32 { fn speak(&self) -> u32 { *self } }\n";
+    const SPEAK: &str = "{ let loud = Loud { x: 3, y: vec![2] };\n\
+         let text = format!(\"{:?}\", loud.clone());\n\
+         assert_eq!(text, \"Loud { x: 3, y: [2] }\");\n\
+         let speak: &dyn Speak = &4u32;\n\
+         u32::from(loud) + speak.speak() }";
+    write_items("", "add_one(9)");
+    build(None, "10 15 two words\n");
+    for (items, value, expected, kept) in [
+        (PRIVATE.to_owned(), "add_one(9)", "10 15 two words\n", true),
+        (PRIVATE.to_owned(), "new(9)", "18 15 two words\n", true),
+        (
+            format!("{PUBLIC}{PRIVATE}"),
+            "new(9) + new::ONES[2] + new::sum(&[1u8, 2])",
+            "22 15 two words\n",
+            true,
+        ),
+        (
+            format!("{LOUD}{PUBLIC}"),
+            "new::sum(&[1u8, 2])",
+            "3 15 two words\n",
+            true,
+        ),
+        (format!("{LOUD}{PUBLIC}"), SPEAK, "7 15 two words\n", true),
+        (PRIVATE.to_owned(), "new(1)", "2 15 two words\n", true),
+        // The new blocks are for a type that the others can use already.
+        (
+            format!("{TYPE}{OLD}"),
+            "add_one(1)",
+            "2 15 two words\n",
+            false,
+        ),
+        // A function that code can have called has another signature.
+        (
+            format!("{PRIVATE}{TYPE}{OLD}"),
+            "new(2)",
+            "4 15 two words\n",
+            true,
+        ),
+        (
+            format!("fn new(x: u32) -> u64 {{ u64::from(x) }}\n{TYPE}{OLD}"),
+            "new(2) as u32",
+            "2 15 two words\n",
+            false,
+        ),
+        (String::new(), "add_one(9)", "10 15 two words\n", false),
+    ] {
+        write_items(&items, value);
+        let (stderr, reused) = build(Some("verify"), expected);
+        let (reused, total) = reused.unwrap();
+        let expected_reuse = match kept {
+            true => total / 2 < reused && reused < total,
+            false => reused == 0,
+        };
+        assert!(expected_reuse, "{items}{value}\n{stderr}");
         assert!(!stderr.contains("out of date"), "{stderr}");
         matches_full_lowering(expected);
     }

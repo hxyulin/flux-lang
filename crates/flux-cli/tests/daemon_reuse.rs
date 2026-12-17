@@ -2844,8 +2844,16 @@ fn daemon_reuses_unchanged_instances() {
     assert!(0 < reused && reused < total, "{stderr}");
     matches_local_build(root, &socket, UNITS);
 
-    // An interface edit changes what every instance may read.
+    // Nothing can read an item that was not there. It moves the others.
     base(root, "add_one(2) }\npub fn unused() -> u32 { 0", 20);
+    let (stderr, output) = build(root, &socket);
+    assert_eq!(output, "3 25 2\n");
+    let (reused, total) = self::reused(&stderr);
+    assert!(0 < reused && reused < total, "{stderr}");
+    matches_local_build(root, &socket, UNITS);
+
+    // Any instance can read one that was.
+    base(root, "add_one(2) }\npub fn unused() -> u64 { 0", 20);
     let (stderr, output) = build(root, &socket);
     assert_eq!(output, "3 25 2\n");
     assert_eq!(self::reused(&stderr).0, 0, "{stderr}");

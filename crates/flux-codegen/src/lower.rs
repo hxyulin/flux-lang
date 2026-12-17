@@ -1303,7 +1303,7 @@ fn lower_inner(
         .filter(|reuse| !fresh && !reuse.fresh)
         .and_then(|reuse| {
             let start = std::time::Instant::now();
-            let last = reuse::last(reuse, items);
+            let last = reuse::last(reuse);
             if let Some(timings) = timings.as_deref_mut() {
                 timings.summaries = start.elapsed();
             }
@@ -1450,7 +1450,7 @@ fn lower_inner(
         }
         None => {
             let workers = crate::workers::limit().get();
-            let replay = reuse.map(|reuse| reuse::replay(reuse, last.as_deref()));
+            let replay = reuse.map(|reuse| reuse::replay(reuse, last.as_ref()));
             let collect =
                 |replay| flux_mir::mono::collect_program(hir, &typed.sigs, mir, workers, replay);
             let collected = collect(replay);

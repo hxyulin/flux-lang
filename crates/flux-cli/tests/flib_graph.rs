@@ -61,6 +61,7 @@ fn sibling_artifacts_resolve_transitive_hashes_before_semantic_loading() {
         native_namespace: None,
         indices: CrateIndices::collect(&hir.items, a_id),
         immutable: false,
+        rows: None,
     });
     let b_bytes = write_checked(CheckedCrate {
         items: &hir.items,

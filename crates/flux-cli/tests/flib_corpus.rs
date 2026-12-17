@@ -60,6 +60,7 @@ fn round_trip(fixture: &str) {
                 native_namespace: None,
                 indices: CrateIndices::collect(&hir.items, krate),
                 immutable: false,
+                rows: None,
             }
         })
         .collect();

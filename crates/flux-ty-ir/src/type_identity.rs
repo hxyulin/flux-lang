@@ -450,8 +450,9 @@ fn definition_name(items: &ItemTree, kind: IdKind, raw: u32) -> Option<Symbol> {
 }
 
 /// The modules, `impl` header and name of a definition. Edits elsewhere in
-/// the crate keep it, so it leaves out positions and item order.
-fn definition_path(items: &ItemTree, kind: IdKind, raw: u32) -> Result<String, &'static str> {
+/// the crate keep it, so it leaves out positions and item order. Definitions
+/// of one kind and crate with the same path go by their order.
+pub fn definition_path(items: &ItemTree, kind: IdKind, raw: u32) -> Result<String, &'static str> {
     let (module, owner, name) = match kind {
         IdKind::Struct => {
             let item = &items.structs[flux_hir::StructId::from_raw(raw)];
@@ -470,23 +471,15 @@ fn definition_path(items: &ItemTree, kind: IdKind, raw: u32) -> Result<String, &
             let item = &items.consts[id];
             (item.loc.module, item.owner, items.const_name(id))
         }
+        IdKind::Impl => {
+            let item = &items.impls[flux_hir::ImplId::from_raw(raw)];
+            (item.module, None, impl_header(item))
+        }
         _ => return Err("unsupported type definition kind"),
     };
     let mut path = vec![name];
     match owner {
-        Some(flux_hir::Owner::Impl(id)) => {
-            let item = &items.impls[id];
-            let mut header = match &item.trait_ref {
-                Some(bound) => format!("impl {} for {}", bound.path, item.self_ty),
-                None => format!("impl {}", item.self_ty),
-            };
-            // `$crate` carries a crate index of this process.
-            while let Some(at) = header.find("$crate") {
-                let rest = header[at + 6..].trim_start_matches(|c: char| c.is_ascii_digit());
-                header = format!("{}crate{rest}", &header[..at]);
-            }
-            path.push(header);
-        }
+        Some(flux_hir::Owner::Impl(id)) => path.push(impl_header(&items.impls[id])),
         Some(flux_hir::Owner::Trait(id)) => path.push(format!("trait {}", items.traits[id].name)),
         None => {}
     }
@@ -506,6 +499,20 @@ fn definition_path(items: &ItemTree, kind: IdKind, raw: u32) -> Result<String, &
     }
     path.reverse();
     Ok(path.join("::"))
+}
+
+/// The trait and the type of an `impl` block as written.
+fn impl_header(item: &flux_hir::Impl) -> String {
+    let mut header = match &item.trait_ref {
+        Some(bound) => format!("impl {} for {}", bound.path, item.self_ty),
+        None => format!("impl {}", item.self_ty),
+    };
+    // `$crate` carries a crate index of this process.
+    while let Some(at) = header.find("$crate") {
+        let rest = header[at + 6..].trim_start_matches(|c: char| c.is_ascii_digit());
+        header = format!("{}crate{rest}", &header[..at]);
+    }
+    header
 }
 
 /// The key of a definition of `kind` with this path, whose crate's identity
@@ -848,6 +855,39 @@ fn identity_children(ty: Ty) -> Vec<Ty> {
         _ => {}
     }
     children
+}
+
+/// Whether a type that another build's numbers were replaced in names an item
+/// that this build does not have. `known` has the answers so far.
+pub fn names_removed_item(ty: Ty, known: &mut FxHashMap<Ty, bool>) -> bool {
+    use flux_hir::flib::REMOVED;
+    if let Some(&answer) = known.get(&ty) {
+        return answer;
+    }
+    let regions = ty.fn_sig().and_then(|sig| sig.regions);
+    let projections = regions.into_iter().flat_map(|regions| regions.projections);
+    let own = match ty.kind() {
+        TyKind::Adt(adt, _) => adt.strukt.into_raw() == REMOVED,
+        TyKind::Dynamic(object) => (object.assoc_traits.iter().copied())
+            .chain(object.auto_traits.iter().map(|bound| bound.trait_))
+            .chain([object.trait_])
+            .any(|trait_| trait_.into_raw() == REMOVED),
+        TyKind::FnDef(f) => f.function.into_raw() == REMOVED,
+        TyKind::Opaque(opaque) => opaque.function.into_raw() == REMOVED,
+        TyKind::Alias(alias) => alias.trait_.into_raw() == REMOVED,
+        TyKind::Closure(id, _) => match id.owner {
+            ClosureOwner::Function(f) => f.into_raw() == REMOVED,
+            ClosureOwner::Const(c) => c.into_raw() == REMOVED,
+        },
+        _ => false,
+    };
+    let answer = own
+        || { projections }.any(|projection| projection.alias.trait_.into_raw() == REMOVED)
+        || identity_children(ty)
+            .into_iter()
+            .any(|child| names_removed_item(child, known));
+    known.insert(ty, answer);
+    answer
 }
 
 pub(crate) fn identity_postorder(root: Ty) -> Result<Vec<Ty>, &'static str> {

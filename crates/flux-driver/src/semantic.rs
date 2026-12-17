@@ -203,6 +203,8 @@ pub struct Dependency {
     /// See [`Manifest::immutable`]. The compiler's own libraries are.
     pub immutable: bool,
     pub indices: CrateIndices,
+    /// Its items by name, if the artifact has them. See [`crate_rows`].
+    pub rows: Option<flux_hir::flib::CrateRows>,
 }
 
 impl Dependency {
@@ -215,6 +217,7 @@ impl Dependency {
             native_namespace: None,
             immutable: true,
             indices,
+            rows: None,
         }
     }
 
@@ -243,6 +246,7 @@ pub fn graph_hashes(items: &ItemTree) -> Result<Vec<(CrateId, [u8; 32])>, String
                 native_namespace: None,
                 immutable: true,
                 indices: CrateIndices::collect(items, krate),
+                rows: None,
             })
             .collect();
     for (index, data) in items.crates.iter().enumerate() {
@@ -258,6 +262,7 @@ pub fn graph_hashes(items: &ItemTree) -> Result<Vec<(CrateId, [u8; 32])>, String
             native_namespace: None,
             immutable: false,
             indices: CrateIndices::collect(items, krate),
+            rows: None,
         });
     }
     Ok(dependencies
@@ -562,6 +567,12 @@ impl CheckedSections {
         .map_err(|e| e.to_string())?;
         self.metadata.sections[0].bytes = identity.into_bytes();
         Ok(())
+    }
+
+    /// Stores the crate's items by name, for the executables that compile
+    /// them.
+    pub(crate) fn set_rows(&mut self, rows: &flux_hir::flib::CrateRows) {
+        self.metadata.sections[6].bytes = rows.as_bytes().to_vec();
     }
 
     pub(crate) fn archive(
@@ -1079,7 +1090,7 @@ pub(crate) fn interface_hash(
 /// written: `Location::caller` gives the place of a call. Other functions of
 /// the compiler's libraries only show that place when they panic, which is an
 /// error in a constant.
-fn evaluates_location(items: &ItemTree, body: &flux_mir::Body) -> bool {
+pub(crate) fn evaluates_location(items: &ItemTree, body: &flux_mir::Body) -> bool {
     !body.inline_constants.is_empty()
         || body
             .blocks
@@ -1275,6 +1286,7 @@ impl DecodedHir<'_> {
                 native_namespace: self.native_namespace,
                 immutable: self.immutable,
                 indices,
+                rows: None,
             },
             self.names.ids,
         ))
@@ -1800,6 +1812,7 @@ impl Resolved {
             native_namespace: self.native_namespace(),
             immutable: self.manifest.immutable,
             indices: indices.clone(),
+            rows: None,
         };
         let mut ids = IdMap::for_dependencies(dependencies.len()).map_err(|e| e.to_string())?;
         let mut add = |indices: &CrateIndices, krate, slot| {
@@ -3608,7 +3621,7 @@ impl DependencyState {
         hir_only: bool,
     ) -> Result<IdMap, String> {
         let context = |error| format!("{}: {error}", artifact.path.display());
-        let ((dependency, ids), signatures) = if let Some(decoded) = decoded {
+        let ((mut dependency, ids), signatures) = if let Some(decoded) = decoded {
             let hir = flib::time("HIR append", || {
                 decoded.hir.append(&mut self.items, &mut self.db)
             })
@@ -3638,6 +3651,8 @@ impl DependencyState {
             })
             .map_err(context)?;
         }
+        let rows = artifact.view().and_then(|view| view.section(7));
+        dependency.rows = flux_hir::flib::CrateRows::from_bytes(rows.map_err(context)?);
         self.dependencies.push(dependency);
         Ok(ids)
     }

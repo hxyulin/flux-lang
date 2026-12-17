@@ -119,7 +119,7 @@ pub(super) fn lower_native(
                 required_instances: &[],
                 freshness: None,
             };
-            Some(program_reuse(
+            Some(program_inputs(
                 &checked,
                 own_indices,
                 output,
@@ -129,19 +129,16 @@ pub(super) fn lower_native(
         } else {
             None
         };
-        let body = |instance| {
-            reuse
-                .as_ref()
-                .and_then(|(_, _, bodies): &ProgramBodies| bodies(instance))
-        };
         let stored = || stored_summaries?.take();
         let min_instances = crate::backend_units::summarized_instances(units)?;
-        let reuse = reuse
-            .as_ref()
-            .map(|&(program, environment, _)| flux_codegen::ProgramReuse {
-                program,
-                environment,
-                body: &body,
+        let body = (reuse.as_ref()).map(|inputs| |instance| inputs.bodies.of(instance));
+        let reuse =
+            (reuse.as_ref().zip(body.as_ref())).map(|(inputs, body)| flux_codegen::ProgramReuse {
+                program: inputs.program,
+                environment: inputs.environment,
+                rows: &inputs.rows,
+                first_rows: crate::crate_rows::first_rows(&hir.items),
+                body,
                 stored: &stored,
                 min_instances,
                 fresh: false,

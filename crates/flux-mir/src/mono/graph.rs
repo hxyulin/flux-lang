@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use flux_hir::flib::{Decode, Decoder, Encode, Encoder};
+use flux_hir::flib::{Decode, Decoder, Encode, Encoder, IdMap, REMOVED, Renumbering};
 use rustc_hash::FxHashMap;
 
 use super::Instance;
@@ -172,31 +172,85 @@ impl Graph {
         Some(graph)
     }
 
-    /// Whether `items` has every function of the graph.
-    pub fn fits(&self, items: &flux_hir::ItemTree) -> bool {
-        (self.nodes.iter()).all(|node| node.function.index() < items.functions.len())
-    }
-
     /// Makes the graph ready for a collection in this process.
     pub fn index(&mut self) {
         self.index = self.nodes.iter().copied().zip(0..).collect();
+    }
+
+    /// The graph with the item numbers of another build of the program, and the
+    /// new number of each node if some name an item which that build does not
+    /// have. Those nodes are gone, and their number is [`ABSENT`].
+    pub fn renumbered(
+        &self,
+        renumbering: Renumbering,
+        workers: usize,
+    ) -> Option<(Self, Option<Vec<u32>>)> {
+        let removes = renumbering.removes_items();
+        let mut groups = self.groups.clone();
+        let stored = groups.last().map_or(0, |&(end, _)| end as usize);
+        groups.extend(encode_nodes(stored, &self.nodes[stored..])?);
+        let groups: Vec<(u32, &[u8])> = (groups.iter())
+            .map(|(end, bytes)| (*end, &bytes[..]))
+            .collect();
+        let mut graph = Graph {
+            nodes: decode_nodes(&groups, &renumbering.ids(), workers)?,
+            index: FxHashMap::default(),
+            bodies: self.bodies.clone(),
+            identities: self.identities.clone(),
+            use_ends: self.use_ends.clone(),
+            uses: self.uses.clone(),
+            groups: Vec::new(),
+        };
+        let numbers = removes.then(|| graph.remove_nodes());
+        graph.index();
+        (graph.index.len() == graph.nodes.len()).then_some((graph, numbers))
+    }
+
+    /// Drops the nodes that name an item which the program no longer has.
+    /// A node that uses one has no known uses left.
+    fn remove_nodes(&mut self) -> Vec<u32> {
+        let mut known = FxHashMap::default();
+        let mut next = 0;
+        let numbers: Vec<u32> = (self.nodes.iter())
+            .map(|node| {
+                let removed = node.function.into_raw() == REMOVED
+                    || (node.args.iter()).any(|&ty| flux_ty::names_removed_item(ty, &mut known));
+                let number = if removed { ABSENT } else { next };
+                next += u32::from(!removed);
+                number
+            })
+            .collect();
+        let old = std::mem::take(self);
+        self.identities = old.identities;
+        let mut start = 0;
+        for (node, &end) in old.use_ends.iter().enumerate() {
+            let uses = &old.uses[start..end as usize];
+            start = end as usize;
+            if numbers[node] == ABSENT {
+                continue;
+            }
+            let first = self.uses.len();
+            self.uses.extend(uses.iter().filter_map(|&used| {
+                let number = numbers[(used & !REIFIED) as usize];
+                (number != ABSENT).then_some(number | (used & REIFIED))
+            }));
+            let complete = self.uses.len() - first == uses.len();
+            self.bodies
+                .push(if complete { old.bodies[node] } else { ABSENT });
+            self.use_ends.push(self.uses.len() as u32);
+            self.nodes.push(old.nodes[node]);
+        }
+        numbers
     }
 
     /// Appends the graph to `out`. Nodes that came from a stored graph keep
     /// their bytes. Returns whether every type could be encoded.
     pub fn encode(&mut self, out: &mut Vec<u8>) -> bool {
         let stored = self.groups.last().map_or(0, |&(end, _)| end as usize);
-        let mut end = stored;
-        for group in self.nodes[stored..].chunks(GROUP) {
-            let mut e = Encoder::new();
-            for instance in group {
-                if instance.encode(&mut e).is_err() {
-                    return false;
-                }
-            }
-            end += group.len();
-            self.groups.push((end as u32, e.into_bytes().into()));
-        }
+        let Some(added) = encode_nodes(stored, &self.nodes[stored..]) else {
+            return false;
+        };
+        self.groups.extend(added);
         let ends: Vec<u32> = self.groups.iter().map(|&(end, _)| end).collect();
         write_u32s(out, &ends);
         for (_, bytes) in &self.groups {
@@ -217,57 +271,7 @@ impl Graph {
             .iter()
             .map(|&end| Some((end, read_bytes(input)?)))
             .collect::<Option<_>>()?;
-        let mut start = 0;
-        let ranges: Vec<_> = ends
-            .iter()
-            .map(|&end| {
-                let range = start as usize..end as usize;
-                let ordered = start <= end;
-                start = end;
-                ordered.then_some(range)
-            })
-            .collect::<Option<_>>()?;
-        let read = |group: usize| {
-            let mut d = Decoder::new(groups[group].1);
-            let count = ranges[group].len();
-            let mut nodes = Vec::with_capacity(count.min(GROUP));
-            for _ in 0..count {
-                nodes.push(Instance::decode(&mut d).ok()?);
-            }
-            d.finish().ok()?;
-            Some(nodes)
-        };
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || {
-            let mut read_here = Vec::new();
-            loop {
-                let group = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if group >= groups.len() {
-                    return read_here;
-                }
-                read_here.push((group, read(group)));
-            }
-        };
-        let mut parts = std::thread::scope(|scope| {
-            let helpers: Vec<_> = (1..workers.min(groups.len()))
-                .map_while(|_| {
-                    std::thread::Builder::new()
-                        .stack_size(8 * 1024 * 1024)
-                        .spawn_scoped(scope, work)
-                        .ok()
-                })
-                .collect();
-            let mut parts = work();
-            for helper in helpers {
-                parts.extend(helper.join().expect("instance graph reader panicked"));
-            }
-            parts
-        });
-        parts.sort_unstable_by_key(|(group, _)| *group);
-        let mut nodes = Vec::with_capacity(start as usize);
-        for (_, part) in parts {
-            nodes.append(&mut part?);
-        }
+        let nodes = decode_nodes(&groups, &IdMap::default(), workers)?;
         let bodies = read_u32s(input)?;
         let (identities, rest) = read_bytes(input)?.as_chunks::<32>();
         let use_ends = read_u32s(input)?;
@@ -300,6 +304,76 @@ impl Graph {
         graph.index();
         (graph.index.len() == graph.nodes.len()).then_some(graph)
     }
+}
+
+/// Encodes the nodes from number `first` on, in groups.
+fn encode_nodes(first: usize, nodes: &[Instance]) -> Option<Vec<(u32, Arc<[u8]>)>> {
+    let mut end = first;
+    let encode = |group: &[Instance]| {
+        let mut e = Encoder::new();
+        for instance in group {
+            instance.encode(&mut e).ok()?;
+        }
+        end += group.len();
+        Some((end as u32, e.into_bytes().into()))
+    };
+    nodes.chunks(GROUP).map(encode).collect()
+}
+
+/// Decodes the nodes of `groups` on `workers` threads.
+fn decode_nodes(groups: &[(u32, &[u8])], ids: &IdMap, workers: usize) -> Option<Vec<Instance>> {
+    let mut start = 0;
+    let ranges: Vec<_> = groups
+        .iter()
+        .map(|&(end, _)| {
+            let range = start as usize..end as usize;
+            let ordered = start <= end;
+            start = end;
+            ordered.then_some(range)
+        })
+        .collect::<Option<_>>()?;
+    let read = |group: usize| {
+        let mut d = Decoder::with_ids(groups[group].1, ids.clone());
+        let count = ranges[group].len();
+        let mut nodes = Vec::with_capacity(count.min(GROUP));
+        for _ in 0..count {
+            nodes.push(Instance::decode(&mut d).ok()?);
+        }
+        d.finish().ok()?;
+        Some(nodes)
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut read_here = Vec::new();
+        loop {
+            let group = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if group >= groups.len() {
+                return read_here;
+            }
+            read_here.push((group, read(group)));
+        }
+    };
+    let mut parts = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..workers.min(groups.len()))
+            .map_while(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, work)
+                    .ok()
+            })
+            .collect();
+        let mut parts = work();
+        for helper in helpers {
+            parts.extend(helper.join().expect("instance graph reader panicked"));
+        }
+        parts
+    });
+    parts.sort_unstable_by_key(|(group, _)| *group);
+    let mut nodes = Vec::with_capacity(start as usize);
+    for (_, part) in parts {
+        nodes.append(&mut part?);
+    }
+    Some(nodes)
 }
 
 impl Replayed {

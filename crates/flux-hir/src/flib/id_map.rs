@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::identity::ITEM_KINDS;
-use super::{Error, IdKind};
+use super::{Error, IdKind, ItemNames, Renumbering};
 
 const DEFAULT_SLOT_SHIFT: u32 = 24;
 
@@ -79,6 +79,7 @@ impl DecodeSlot {
 enum CompactMappings {
     Slots(Vec<Option<DecodeSlot>>),
     BuiltinIdentity([u32; 11]),
+    Renumbered(Renumbering),
 }
 
 /// Explicit mappings between process and artifact-local indices.
@@ -95,6 +96,8 @@ pub struct IdMap {
     /// The artifact's modules and files that are not private to bodies,
     /// when all others count as one unowned row behind them.
     public: Option<(u32, u32)>,
+    /// What an encoder writes for an item instead of its mapping.
+    names: Option<Arc<ItemNames>>,
 }
 impl IdMap {
     /// Creates a map that rejects references without an explicit mapping.
@@ -137,6 +140,31 @@ impl IdMap {
             ))),
             ..Self::strict()
         }
+    }
+
+    pub(super) fn renumbered(renumbering: Renumbering) -> Self {
+        Self {
+            compact: Some(Arc::new(CompactMappings::Renumbered(renumbering))),
+            ..Self::strict()
+        }
+    }
+
+    /// Makes an encoder write these names for items. Only for hashing.
+    pub fn use_names(&mut self, names: Arc<ItemNames>) {
+        self.names = Some(names);
+    }
+
+    /// The name to write for an item, if items go by names.
+    pub(super) fn name(&self, kind: IdKind, raw: u32) -> Result<Option<u64>, Error> {
+        let Some(names) = &self.names else {
+            return Ok(None);
+        };
+        (names.get(kind, raw).map(Some)).ok_or(Error("item without a name"))
+    }
+
+    /// The name that [`IdMap::use_names`] gave an item.
+    pub fn item_name(&self, kind: IdKind, raw: u32) -> Result<u64, Error> {
+        (self.name(kind, raw)?).ok_or(Error("items go by number"))
     }
 
     /// Maps the artifact's own rows from these positions on to one unowned
@@ -333,6 +361,7 @@ impl IdMap {
             Some(CompactMappings::BuiltinIdentity(limits)) => (from < limits[kind as usize]
                 || (kind == IdKind::File && from == u32::MAX))
                 .then_some(from),
+            Some(CompactMappings::Renumbered(renumbering)) => renumbering.get(kind, from),
             None => self.entries.get(&(kind, from)).copied(),
         };
         match found {

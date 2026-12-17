@@ -40,6 +40,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
             native_namespace: None,
             indices: CrateIndices::collect(&hir.items, flux_hir::CrateId(i as u32)),
             immutable: false,
+            rows: None,
         })
         .collect();
     let bytes = write_checked(CheckedCrate {
@@ -193,6 +194,7 @@ fn call_positions_inside_utf8_codepoints_are_rejected() {
                 native_namespace: None,
                 indices: CrateIndices::collect(&hir.items, krate),
                 immutable: false,
+                rows: None,
             }
         })
         .collect();

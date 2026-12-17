@@ -65,6 +65,7 @@ fn decoded_generic_mir_and_library_object_link_into_downstream_program() {
                 native_namespace: None,
                 indices: CrateIndices::collect(&a.items, krate),
                 immutable: false,
+                rows: None,
             }
         })
         .collect();

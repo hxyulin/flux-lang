@@ -5,6 +5,7 @@ use crate::traits::AssociatedTypeSig;
 use crate::*;
 use flux_hir::flib::{Decode, Decoder, Encode, Encoder, Error};
 use flux_hir::{ConstId, FunctionId, StructId};
+use rustc_hash::FxHashMap;
 
 /// How many lifetimes one item or binder may have in metadata. The borrow
 /// checker sizes tables from these counts.
@@ -796,6 +797,19 @@ fn decode_map<T: flux_hir::flib::FlibItem + Clone, V: Decode + Clone>(
     Ok(())
 }
 
+/// Writes the row of one item, if it belongs in the table.
+fn encode_cell<T: flux_hir::flib::FlibItem, V: Encode>(
+    map: &flux_arena::LayeredArenaMap<T, V>,
+    kind: flux_hir::flib::IdKind,
+    raw: u32,
+    e: &mut Encoder,
+) -> Result<(), Error> {
+    match T::KIND == kind {
+        true => map.get(flux_arena::Idx::from_raw(raw)).encode(e),
+        false => Ok(()),
+    }
+}
+
 fn encode_fields(
     map: &flux_arena::LayeredArenaMap<flux_hir::Struct, &'static [Ty]>,
     rows: &std::ops::Range<usize>,
@@ -861,6 +875,16 @@ macro_rules! signature_tables {
                     $($number => $decoder(&mut self.$($field).+, d),)+
                     _ => Err(Error::new("unknown signature table")),
                 }
+            }
+
+            fn encode_cells(
+                &self,
+                kind: flux_hir::flib::IdKind,
+                raw: u32,
+                e: &mut Encoder,
+            ) -> Result<(), Error> {
+                $(encode_cell(&self.$($field).+, kind, raw, e)?;)+
+                Ok(())
             }
 
             /// Moves the tables of records that were decoded on their own.
@@ -967,7 +991,69 @@ impl DecodedSignatureRows {
     }
 }
 
+/// What bodies decide about the types in the signatures of their owners, by
+/// owner, for [`Signatures::encode_item`].
+#[derive(Default)]
+pub struct InferredTypes {
+    hidden: FxHashMap<FunctionId, Vec<(u32, Ty)>>,
+    witnesses: FxHashMap<ClosureOwner, Vec<(u32, crate::ty::GenericArgs)>>,
+}
+
 impl Signatures {
+    /// The inferred types of the crate that `e` writes.
+    pub fn inferred_types(&self, e: &Encoder) -> InferredTypes {
+        let mut inferred = InferredTypes::default();
+        for (&(function, index), &ty) in &self.hidden {
+            if closure_owner_owned(&e.ids, ClosureOwner::Function(function)) {
+                let types = inferred.hidden.entry(function).or_default();
+                types.push((index, ty));
+            }
+        }
+        for (id, &types) in &self.coroutine_witnesses {
+            if closure_owner_owned(&e.ids, id.owner) {
+                let witnesses = inferred.witnesses.entry(id.owner).or_default();
+                witnesses.push((id.index, types));
+            }
+        }
+        for types in inferred.hidden.values_mut() {
+            types.sort_unstable_by_key(|(index, _)| *index);
+        }
+        for witnesses in inferred.witnesses.values_mut() {
+            witnesses.sort_unstable_by_key(|(index, _)| *index);
+        }
+        inferred
+    }
+
+    /// Writes everything that the signatures say about one item, for a hash.
+    pub fn encode_item(
+        &self,
+        kind: flux_hir::flib::IdKind,
+        raw: u32,
+        inferred: &InferredTypes,
+        e: &mut Encoder,
+    ) -> Result<(), Error> {
+        use flux_hir::flib::IdKind;
+        self.check_exportable()?;
+        self.encode_cells(kind, raw, e)?;
+        let owner = match kind {
+            IdKind::Function => {
+                let function = FunctionId::from_raw(raw);
+                self.sized_dispatch.get(&function).encode(e)?;
+                inferred.hidden.get(&function).encode(e)?;
+                ClosureOwner::Function(function)
+            }
+            IdKind::Const => {
+                let konst = ConstId::from_raw(raw);
+                self.array_lens.get(&konst).encode(e)?;
+                self.arg_tys.get(&konst).encode(e)?;
+                ClosureOwner::Const(konst)
+            }
+            IdKind::Struct => return self.unions.contains(&StructId::from_raw(raw)).encode(e),
+            _ => return Ok(()),
+        };
+        inferred.witnesses.get(&owner).encode(e)
+    }
+
     fn check_exportable(&self) -> Result<(), Error> {
         if self.pending_auto_trait_proofs {
             return Err(Error::new(

@@ -129,6 +129,7 @@ use proc_macro::TokenStream;
             native_namespace: None,
             indices: CrateIndices::collect(&hir.items, CrateId(index as u32)),
             immutable: false,
+            rows: None,
         })
         .collect();
     let bytes = write_checked(CheckedCrate {
@@ -373,6 +374,7 @@ fn body_only_host_observations_change_identity_with_identical_source_and_host() 
                     native_namespace: None,
                     indices: CrateIndices::collect(&hir.items, krate),
                     immutable: false,
+                    rows: None,
                 }
             })
             .collect();

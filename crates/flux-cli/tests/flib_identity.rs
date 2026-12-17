@@ -77,6 +77,7 @@ fn graph_hash(padding: bool, alias: &str, dependency_hash: [u8; 32]) -> [u8; 32]
         native_namespace: None,
         immutable: false,
         indices: CrateIndices::collect(&hir.items, a),
+        rows: None,
     }];
     crate_hash(&hir.items, own, &dependencies, b"config").unwrap()
 }
@@ -117,6 +118,7 @@ fn crate_identity_binds_aliases_to_dependency_slots() {
             native_namespace: None,
             immutable: false,
             indices: CrateIndices::collect(&hir.items, krate),
+            rows: None,
         }
     });
     let identity = |items: &flux_hir::ItemTree, deps: &[Dependency]| {

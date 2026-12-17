@@ -597,6 +597,8 @@ mod tests {
         let reuse = ProgramReuse {
             program: [1; 32],
             environment: [2; 32],
+            rows: &[],
+            first_rows: [0; 4],
             body: &body,
             stored: &read,
             min_instances: 0,

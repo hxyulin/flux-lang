@@ -71,6 +71,9 @@ pub use flux_ty_ir::{
     fn_trait, fn_trait_kind, is_call_trait, params_of, subst_list, symbol_list, trait_id_list,
 };
 use flux_ty_ir::{constrains_param, impl_index, overlap, ty, uses_param};
+pub use flux_ty_ir::{
+    flib::InferredTypes, type_identity::definition_path, type_identity::names_removed_item,
+};
 pub use infer::{
     Capture, CaptureMode, CaptureProj, ClosureInfo, InferenceResult, Method, OverloadedDeref,
     c_str_ref, infer_body, infer_const,

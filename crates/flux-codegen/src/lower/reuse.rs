@@ -5,13 +5,16 @@
 //! own MIR body, the bodies of the closures that its generic arguments name,
 //! and the program's items, signatures and constants. It also reads whether
 //! it and what it uses are reified, because that picks a calling convention.
-//! The caller hashes the items, signatures, constants and the configuration
-//! into an environment, and identifies the bodies an instance is made from.
+//! The caller hashes the configuration into an environment, gives the items,
+//! signatures and constants as each crate's [`CrateRows`], and identifies the
+//! bodies an instance is made from.
 //!
 //! A [`Generation`] holds, for each instance of one build, the entries of
 //! its functions in the build's [`Table`] and of the generated functions and
-//! the data they reach. A later build with the same environment gives an
-//! unchanged instance those entries and no body; see [`crate::summary`]. A
+//! the data they reach. A later build with the same environment and rows gives
+//! an unchanged instance those entries and no body; see [`crate::summary`].
+//! Items that only one of the builds has do not matter to the others, but they
+//! change the numbers that instances are known by; see [`compare`]. A
 //! long-lived process keeps the generation in memory, and any other build
 //! reads and writes it through its caller.
 //!
@@ -24,6 +27,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use flux_hir::flib::{Comparison, CrateRows, compare};
 use flux_mir::mono::graph::{Graph, Replay};
 use flux_mir::mono::graph::{read_bytes, read_u32s, write_bytes, write_u32s};
 use flux_mir::mono::{Collected, Instance};
@@ -35,8 +39,13 @@ use crate::summary::{ABSENT, Strings, Table};
 pub struct ProgramReuse<'a> {
     /// Names the program among the others this process builds.
     pub program: [u8; 32],
-    /// Everything an instance reads besides its own body.
+    /// Everything an instance reads besides its own body and the items of the
+    /// crates in `rows`.
     pub environment: [u8; 32],
+    /// The items of the crates after the built-in ones, in crate order.
+    pub rows: &'a [CrateRows],
+    /// The first number of each kind of item in `rows`.
+    pub first_rows: [u32; 4],
     /// The identity of the bodies an instance is made from: [`COVERED`] when
     /// the environment covers them, or `None` when it is unknown and the
     /// instance must be lowered again.
@@ -97,7 +106,9 @@ pub(crate) struct Generation {
     program_environment: [u8; 32],
     /// The same with the reified instances.
     environment: [u8; 32],
-    links: Option<Links>,
+    /// The [`ProgramReuse::rows`] of the build.
+    rows: Vec<CrateRows>,
+    links: Option<Arc<Links>>,
     pub(crate) table: Arc<Table>,
     /// A hash of each instance's symbol, ascending.
     keys: Vec<u64>,
@@ -115,7 +126,7 @@ pub(crate) struct Generation {
 }
 
 /// What ties a generation to the graph of its program's instances.
-struct Links {
+pub(super) struct Links {
     graph: Arc<Graph>,
     /// The nodes whose address is taken, ascending.
     reified: Vec<u32>,
@@ -218,15 +229,17 @@ impl Generation {
             .collect();
         keyed.sort_unstable();
         let definitions = table.definitions();
+        let mut links = links.map(|(graph, reified)| Links {
+            instances: vec![ABSENT; graph.nodes()],
+            graph,
+            reified,
+        });
         let mut generation = Generation {
             sequence,
             program_environment,
             environment,
-            links: links.map(|(graph, reified)| Links {
-                instances: vec![ABSENT; graph.nodes()],
-                graph,
-                reified,
-            }),
+            rows: Vec::new(),
+            links: None,
             table: Arc::new(Table::default()),
             keys: Vec::with_capacity(instances.len()),
             names: Strings::default(),
@@ -246,7 +259,7 @@ impl Generation {
         let mut pending = Vec::new();
         for (key, index) in keyed {
             let instance = &instances[index];
-            if let Some(links) = &mut generation.links
+            if let Some(links) = &mut links
                 && let Some(link) = links.instances.get_mut(instance.node as usize)
             {
                 *link = generation.keys.len() as u32;
@@ -278,12 +291,13 @@ impl Generation {
             generation.made_ends.push(generation.made.len() as u32);
         }
         generation.table = Arc::new(table);
+        generation.links = links.map(Arc::new);
         generation
     }
 
     fn encode(&mut self) -> Vec<u8> {
         let mut graph = Vec::new();
-        if let Some(links) = &mut self.links
+        if let Some(links) = self.links.as_mut().and_then(Arc::get_mut)
             && let Some(nodes) = Arc::get_mut(&mut links.graph)
             && nodes.encode(&mut graph)
         {
@@ -299,11 +313,18 @@ impl Generation {
                 + 80 * table.definitions()
                 + 4 * (table.references.len() + self.made.len())
                 + 60 * self.keys.len()
+                + (self.rows.iter())
+                    .map(|rows| rows.as_bytes().len() + 8)
+                    .sum::<usize>()
                 + graph.len(),
         );
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&self.program_environment);
         out.extend_from_slice(&self.environment);
+        out.extend_from_slice(&(self.rows.len() as u64).to_le_bytes());
+        for rows in &self.rows {
+            write_bytes(&mut out, rows.as_bytes());
+        }
         write_bytes(&mut out, &graph);
         for strings in [&table.names, &self.names] {
             write_u32s(&mut out, &strings.ends);
@@ -329,6 +350,11 @@ impl Generation {
         let input = bytes.strip_prefix(MAGIC)?;
         let (program_environment, input) = input.split_first_chunk::<32>()?;
         let (environment, mut input) = input.split_first_chunk::<32>()?;
+        let (crates, rest) = input.split_first_chunk::<8>()?;
+        input = rest;
+        let rows = (0..u64::from_le_bytes(*crates))
+            .map(|_| CrateRows::from_bytes(read_bytes(&mut input)?))
+            .collect::<Option<_>>()?;
         let graph = read_bytes(&mut input)?;
         let workers = crate::workers::limit().get();
         let (links, generation) = crate::workers::join(
@@ -338,13 +364,15 @@ impl Generation {
         let mut generation = generation?;
         generation.program_environment = *program_environment;
         generation.environment = *environment;
+        generation.rows = rows;
         // Without a graph the next build scans every instance.
         let instances = generation.keys.len();
-        generation.links = links.filter(|links| {
+        let fit = links.filter(|links| {
             links.instances.len() == links.graph.nodes()
                 && (links.instances.iter())
                     .all(|&instance| instance == ABSENT || (instance as usize) < instances)
         });
+        generation.links = fit.map(Arc::new);
         Some(generation)
     }
 
@@ -410,6 +438,7 @@ impl Generation {
             sequence,
             program_environment: [0; 32],
             environment: [0; 32],
+            rows: Vec::new(),
             links: None,
             table: Arc::new(table),
             keys,
@@ -434,39 +463,70 @@ impl Links {
             instances,
         })
     }
+
+    /// The links of a build that numbers the program's items differently.
+    fn renumbered(&self, renumbering: flux_hir::flib::Renumbering) -> Option<Self> {
+        let workers = crate::workers::limit().get();
+        let (graph, numbers) = self.graph.renumbered(renumbering, workers)?;
+        let (mut reified, mut instances) = (self.reified.clone(), self.instances.clone());
+        if let Some(numbers) = numbers {
+            reified.retain_mut(|node| {
+                *node = numbers[*node as usize];
+                *node != ABSENT
+            });
+            instances = (instances.into_iter().zip(numbers))
+                .filter(|&(_, number)| number != ABSENT)
+                .map(|(instance, _)| instance)
+                .collect();
+        }
+        Some(Self {
+            graph: Arc::new(graph),
+            reified,
+            instances,
+        })
+    }
 }
 
-const MAGIC: &[u8] = b"flux-lowering-summaries-v2\n";
+const MAGIC: &[u8] = b"flux-lowering-summaries-v3\n";
 
 fn read_hashes(input: &mut &[u8]) -> Option<Vec<[u8; 32]>> {
     let (hashes, rest) = read_bytes(input)?.as_chunks::<32>();
     rest.is_empty().then(|| hashes.to_vec())
 }
 
-/// The generation of the program's last build, if it was for the same
-/// environment.
-pub(super) fn last(
-    reuse: &ProgramReuse<'_>,
-    items: &flux_hir::ItemTree,
-) -> Option<Arc<Generation>> {
-    if !enabled() {
+/// The program's last build, as this one numbers the items.
+#[derive(Clone)]
+pub(super) struct Last {
+    generation: Arc<Generation>,
+    links: Option<Arc<Links>>,
+}
+
+/// The program's last build, if it was for the same environment and every item
+/// that both builds have is the same.
+pub(super) fn last(reuse: &ProgramReuse<'_>) -> Option<Last> {
+    let generation = if !enabled() {
         let StoredSummaries(last) = (reuse.stored)()?;
-        let fits = |links: &Links| links.graph.fits(items);
-        return (last.program_environment == reuse.environment
-            && last.links.as_ref().is_none_or(fits))
-        .then_some(last);
-    }
-    let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-    programs
-        .iter()
-        .find(|(program, generation)| {
+        (last.program_environment == reuse.environment).then_some(last)?
+    } else {
+        let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, last) = programs.iter().find(|(program, generation)| {
             *program == reuse.program && generation.program_environment == reuse.environment
-        })
-        .map(|(_, generation)| Arc::clone(generation))
+        })?;
+        Arc::clone(last)
+    };
+    let links = match compare(reuse.first_rows, &generation.rows, reuse.rows) {
+        Comparison::Same => generation.links.clone(),
+        Comparison::Renumbered(renumbering) => {
+            let links = generation.links.as_ref()?;
+            Some(Arc::new(links.renumbered(renumbering)?))
+        }
+        Comparison::Different => return None,
+    };
+    Some(Last { generation, links })
 }
 
 /// What the collection of a program's instances takes from `last`.
-pub(super) fn replay<'a>(reuse: &ProgramReuse<'a>, last: Option<&'a Generation>) -> Replay<'a> {
+pub(super) fn replay<'a>(reuse: &ProgramReuse<'a>, last: Option<&'a Last>) -> Replay<'a> {
     Replay {
         graph: last.and_then(|last| Some(&last.links.as_ref()?.graph)),
         body: reuse.body,
@@ -477,6 +537,7 @@ pub(super) fn replay<'a>(reuse: &ProgramReuse<'a>, last: Option<&'a Generation>)
 pub(super) struct Session<'a> {
     body: &'a (dyn Fn(Instance) -> Option<[u8; 32]> + Sync),
     pub(super) previous: Option<Arc<Generation>>,
+    links: Option<Arc<Links>>,
     /// The nodes that use an instance whose convention changed since the last
     /// build, or empty if none did.
     affected: Vec<bool>,
@@ -489,6 +550,7 @@ pub(crate) struct Recorder {
     program: [u8; 32],
     program_environment: [u8; 32],
     environment: [u8; 32],
+    rows: Vec<CrateRows>,
     previous: Option<Arc<Generation>>,
 }
 
@@ -515,11 +577,11 @@ fn differences(a: &[u32], b: &[u32]) -> Vec<u32> {
 }
 
 impl<'a> Session<'a> {
-    /// `last` is the generation that the instances were `collected` with.
+    /// `last` is the build that the instances were `collected` with.
     /// `reified` gives the symbols of the reified instances.
     pub(super) fn start(
         reuse: &ProgramReuse<'a>,
-        last: Option<Arc<Generation>>,
+        last: Option<Last>,
         collected: &Collected,
         reified: impl FnOnce() -> Vec<String>,
     ) -> (Self, Recorder) {
@@ -536,7 +598,7 @@ impl<'a> Session<'a> {
         let replayed = toggled.is_some();
         let same = last.as_ref().filter(|_| replayed && affected.is_empty());
         let environment = match same {
-            Some(last) => last.environment,
+            Some(last) => last.generation.environment,
             None => {
                 let mut reified = reified();
                 reified.sort_unstable();
@@ -550,10 +612,13 @@ impl<'a> Session<'a> {
                 crate::digest::digest(&key)
             }
         };
-        let previous = last.filter(|last| replayed || last.environment == environment);
+        let last = last.filter(|last| replayed || last.generation.environment == environment);
+        let (previous, links) =
+            last.map_or((None, None), |last| (Some(last.generation), last.links));
         let session = Session {
             body: reuse.body,
             previous: previous.clone(),
+            links,
             affected,
             reused: AtomicUsize::new(0),
         };
@@ -562,6 +627,7 @@ impl<'a> Session<'a> {
             program: reuse.program,
             program_environment: reuse.environment,
             environment,
+            rows: reuse.rows.to_vec(),
             previous,
         };
         (session, recorder)
@@ -590,7 +656,7 @@ impl<'a> Session<'a> {
         if !self.affected.is_empty() && self.affected.get(node as usize) != Some(&false) {
             return None;
         }
-        let instance = *previous.links.as_ref()?.instances.get(node as usize)? as usize;
+        let instance = *self.links.as_ref()?.instances.get(node as usize)? as usize;
         if previous.bodies.get(instance)? != &body {
             return None;
         }
@@ -623,6 +689,7 @@ impl Recorder {
             program,
             program_environment,
             environment,
+            rows,
             previous,
         } = self;
         let memory = enabled();
@@ -644,6 +711,7 @@ impl Recorder {
                 previous.as_deref(),
                 links,
             );
+            generation.rows = rows;
             drop(previous);
             if memory {
                 store_generation(program, Arc::new(generation));

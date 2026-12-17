@@ -58,8 +58,8 @@ Compression, lazy decoding and mmap are deferred.
 | Macros | Exported declarative token trees, token spacing, spans, definition edition, defining crate and hygiene context graph; proc-macro export descriptors |
 | Signatures | Function and field types, trait definitions and defaults, impl headers, predicates, projections and associated types, constant types, opaque bounds and hidden types |
 | Regions | `RegionSigs`, binders, outlives requirements, region rows and their ordering, parameter variances and closure requirements |
-| Constants | Evaluated values, discriminants, array lengths, allocations and relocations; generic constant recipes |
-| Bodies | Checked, generic MIR templates, inline and const function MIR, constant initializers, closure bodies, promotions and source maps |
+| Items by name | For a library without object code: a hash of each item's path and of what compiled code reads of it, for executables that compare two builds of the library |
+| Bodies | Checked, generic MIR templates, inline and const function MIR, constant initializers and values, closure bodies, promotions and source maps |
 | Link requirements | Defined and imported stable symbols, native libraries, object target and ABI settings |
 
 Encode the whole crate's semantic item slice initially, including private items.
@@ -178,9 +178,13 @@ earlier compilers.
 
 Artifact item references are `(crate slot, item kind, local index)`. Slot zero
 means this crate; other slots name exact dependency hashes. Assign local indices
-in deterministic arena order, using explicit ownership maps rather than assuming
-every crate occupies a contiguous range in every process table. Dependencies are
-loaded first and deduplicated by identity and hash; aliases do not duplicate them.
+in deterministic arena order, with the modules and files that only function
+bodies use (blocks without items, and macro expansions in them) behind the
+others, so that an edit to a body moves nothing a dependent refers to. The
+interface hash that checks and metadata-only builds publish omits them. Use
+explicit ownership maps rather than assuming that every crate occupies a
+contiguous range in every process table. Dependencies are loaded first and
+deduplicated by identity and hash; aliases do not duplicate them.
 
 Loading has two passes. First validate into temporary wire records and reserve
 all destination IDs for modules, functions, structs, traits, impls, constants,
