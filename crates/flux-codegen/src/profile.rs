@@ -199,6 +199,7 @@ pub(crate) fn optimize(
     if full {
         mark_faults_undefined(module);
         suggest_inlining(module);
+        align_large_data(module);
     }
     let limits = if full {
         INLINE_LIMITS
@@ -260,6 +261,26 @@ fn context(target: Target) -> OptimizationContext {
         Target::Wasm32UnknownUnknown => VectorTarget::Portable,
     }
     .into()
+}
+
+/// Starts each object of 16 bytes or more at a multiple of 16, as LLVM does,
+/// so that a vector load from it never reads two cache lines or two pages
+/// because of where the linker put it. A byte table that begins 42 bytes
+/// before the end of a page made XXH3 2.4 times as slow. Objects in a
+/// section of their own keep their alignment, since a program may read the
+/// section as one array, and so do literals, which the linker merges.
+fn align_large_data(module: &mut Module) {
+    for object in &mut module.data {
+        if object.section.is_some() || object.literal {
+            continue;
+        }
+        if let Some(init) = &mut object.init
+            && init.align < 16
+            && init.size() >= 16
+        {
+            init.align = 16;
+        }
+    }
 }
 
 /// Says that no program relies on an ordinary access faulting. In Rust, such
@@ -365,6 +386,23 @@ fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_of_16_bytes_or_more_starts_at_a_multiple_of_16() {
+        let mut module = keel_ir::parse(
+            "data @table = local const align 1 { zero 42 }
+data @small = local const align 1 { zero 15 }
+data @text = local literal const align 1 { zero 20 }
+data @placed = local section \"__DATA,__list\" const align 8 { zero 32 }
+",
+        )
+        .unwrap();
+        align_large_data(&mut module);
+        let aligns: Vec<u32> = (module.data.iter())
+            .map(|object| object.init.as_ref().unwrap().align)
+            .collect();
+        assert_eq!(aligns, [16, 1, 1, 8]);
+    }
 
     #[test]
     fn compacting_cleanup_removes_inlined_bodies_before_the_next_round() {
