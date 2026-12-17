@@ -450,6 +450,7 @@ fn compile_request_pipelined(
         return Ok(true);
     }
     let _program = (kind == CrateType::Bin && !request.check).then(|| {
+        flux_codegen::expect_program();
         let size = |file: &&Path| std::fs::metadata(file).map_or(0, |file| file.len());
         PROGRAMS.enter(dependency_files.unwrap_or_default().iter().map(size).sum())
     });

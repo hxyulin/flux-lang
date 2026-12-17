@@ -3,9 +3,11 @@
 //! An instance that names nothing of an executable's crate means the same in
 //! every program with the same other crates ([`shared`]), and programs with
 //! equal dependencies give equal ids to everything outside their own crate.
-//! While [`share_instances`] is in force, the first optimized whole program
-//! that gets to lowering therefore lowers its instances and publishes the
-//! shared ones, and the others wait for it and copy what they need.
+//! While [`share_instances`] is in force, an optimized whole program that gets
+//! to lowering therefore claims the shared instances that no other program
+//! lowers yet. It lowers those, publishes them, and copies the others from the
+//! programs that claimed them. Nobody waits before its own claims are
+//! published, so programs cannot wait for each other in a circle.
 //!
 //! Besides those crates, lowering an instance reads whether it and its callees
 //! are reified, because that picks a calling convention, and the signature that
@@ -31,7 +33,7 @@ pub struct SharedLowering {
     pub verify: bool,
 }
 
-/// A pool and how its programs get to it.
+/// The programs with one environment, and who lowers what.
 #[derive(Default)]
 struct Slot {
     state: Mutex<State>,
@@ -40,13 +42,27 @@ struct Slot {
 
 #[derive(Default)]
 struct State {
-    /// Whether a program lowers the instances for the others.
-    led: bool,
-    waiting: usize,
-    pool: Option<Arc<Pool>>,
-    /// The program that led had nothing to publish. The others do not try in
-    /// turn, because each would wait for the one before.
-    closed: bool,
+    /// That of the first program. One with another cannot join.
+    prefix: Option<Prefix>,
+    /// The program that lowers each instance, by its number.
+    claims: FxHashMap<Instance, u32>,
+    programs: Vec<Program>,
+}
+
+#[derive(Default)]
+struct Program {
+    /// Whether another program waits for its instances, or will.
+    wanted: bool,
+    pool: Published,
+}
+
+#[derive(Default)]
+enum Published {
+    #[default]
+    Pending,
+    Ready(Arc<Pool>),
+    /// It has nothing for the others, who lower its instances themselves.
+    Withdrawn,
 }
 
 impl Slot {
@@ -55,9 +71,18 @@ impl Slot {
     }
 }
 
+impl State {
+    fn withdraw(&mut self, number: u32) {
+        self.claims.retain(|_, by| *by != number);
+        self.programs[number as usize].pool = Published::Withdrawn;
+    }
+}
+
 #[derive(Default)]
 struct Open {
     scopes: usize,
+    /// How many programs compile and have not joined a slot yet.
+    expected: usize,
     slots: FxHashMap<[u8; 32], Arc<Slot>>,
 }
 
@@ -86,73 +111,174 @@ pub fn share_instances() -> impl Drop {
     Close
 }
 
-/// What a program does about the instances that others may need too.
-pub(super) enum Role {
-    /// No other program shares them.
-    Alone,
-    /// It lowers them and has to [`Lead::publish`] them.
-    Lead(Lead),
-    /// Another program did.
-    Follow(Arc<Pool>),
-}
-
-/// The duty to publish a pool.
-pub(super) struct Lead(Arc<Slot>);
-
-impl Drop for Lead {
-    fn drop(&mut self) {
-        let mut state = self.0.lock();
-        if state.pool.is_none() {
-            state.closed |= state.waiting > 0;
-            state.led = false;
-        }
-        drop(state);
-        self.0.changed.notify_all();
+/// Announces an executable that will be lowered, so that the others keep
+/// instances for it. Has no effect outside [`share_instances`].
+pub fn expect_program() {
+    if let Some(open) = open().as_mut() {
+        open.expected += 1;
     }
 }
 
-/// Finds out what the program does, and waits if another one lowers.
-pub(super) fn join(environment: [u8; 32]) -> Role {
-    let slot = match open().as_mut() {
-        Some(open) => Arc::clone(open.slots.entry(environment).or_default()),
-        None => return Role::Alone,
+/// A program that shares instances with others.
+pub(super) struct Member {
+    slot: Arc<Slot>,
+    number: u32,
+}
+
+/// Claims the shared instances among `owned` that no other program lowers.
+/// Also returns the number of the program that lowers each instance, or `None`
+/// for those that this one has to lower.
+pub(super) fn join(
+    environment: [u8; 32],
+    items: &flux_hir::ItemTree,
+    own: CrateId,
+    owned: &[Instance],
+) -> Option<(Member, Vec<Option<u32>>)> {
+    let slot = {
+        let mut open = open();
+        let open = open.as_mut()?;
+        let slot = Arc::clone(open.slots.entry(environment).or_default());
+        // After the last program, the pools live as long as their users.
+        open.expected = open.expected.saturating_sub(1);
+        if open.expected == 0 {
+            open.slots.clear();
+        }
+        slot
     };
+    let prefix = Prefix::new(items, own)?;
+    let shared = shared::SharedInstances::new(items, &[own]);
+    let shared: Vec<bool> = owned.iter().map(|&it| shared.is_shared(it)).collect();
     let mut state = slot.lock();
-    if state.led {
-        state.waiting += 1;
-        state = crate::workers::lend(crate::workers::limit().get(), || {
-            (slot.changed)
-                .wait_while(state, |state| state.led && state.pool.is_none())
-                .unwrap_or_else(PoisonError::into_inner)
-        });
-        state.waiting -= 1;
+    let State {
+        prefix: first,
+        claims,
+        programs,
+    } = &mut *state;
+    if *first.get_or_insert(prefix) != prefix {
+        return None;
     }
-    if let Some(pool) = &state.pool {
-        return Role::Follow(Arc::clone(pool));
-    }
-    if state.closed {
-        return Role::Alone;
-    }
-    state.led = true;
+    let number = programs.len() as u32;
+    programs.push(Program::default());
+    let sources = (owned.iter().zip(shared))
+        .map(|(&instance, shared)| {
+            let by = shared.then(|| *claims.entry(instance).or_insert(number))?;
+            (by != number).then(|| {
+                programs[by as usize].wanted = true;
+                by
+            })
+        })
+        .collect();
     drop(state);
-    Role::Lead(Lead(slot))
+    Some((Member { slot, number }, sources))
 }
 
-impl Lead {
-    /// Gives the pool to the other programs, if any waits for it. Without one,
-    /// a program that gets here later lowers its instances itself.
-    pub(super) fn publish(self, pool: impl FnOnce() -> Option<Pool>) {
-        if self.0.lock().waiting > 0 {
-            let pool = pool().map(Arc::new);
-            self.0.lock().pool = pool;
+impl Member {
+    /// Gives its instances to the other programs, if there are any.
+    pub(super) fn publish(&self, pool: impl FnOnce() -> Pool) {
+        let expected = open().as_ref().is_some_and(|open| open.expected > 0);
+        {
+            let mut state = self.slot.lock();
+            if !state.programs[self.number as usize].wanted && !expected {
+                state.withdraw(self.number);
+                return;
+            }
+        }
+        let pool = Arc::new(pool());
+        self.slot.lock().programs[self.number as usize].pool = Published::Ready(pool);
+        self.slot.changed.notify_all();
+    }
+
+    /// Waits for what program `number` publishes.
+    fn pool(&self, number: u32) -> Option<Arc<Pool>> {
+        let state = self.slot.lock();
+        let pending = |state: &State| {
+            let program = &state.programs[number as usize];
+            matches!(program.pool, Published::Pending)
+        };
+        let state = if pending(&state) {
+            // Its lowering can use the job slots of this program.
+            crate::workers::lend(crate::workers::limit().get(), || {
+                (self.slot.changed)
+                    .wait_while(state, |state| pending(state))
+                    .unwrap_or_else(PoisonError::into_inner)
+            })
+        } else {
+            state
+        };
+        match &state.programs[number as usize].pool {
+            Published::Ready(pool) => Some(Arc::clone(pool)),
+            _ => None,
         }
     }
+
+    /// Finds the instances that the program of `ctx` can copy. `sources` says
+    /// which program lowers each of `owned`.
+    pub(super) fn copies(
+        &self,
+        ctx: &Ctx<'_>,
+        own: CrateId,
+        owned: &[Instance],
+        sources: &[Option<u32>],
+    ) -> Copies {
+        let mut numbers: Vec<u32> = sources.iter().copied().flatten().collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let pools: Vec<_> = (numbers.iter())
+            .filter_map(|&number| {
+                let pool = self.pool(number)?;
+                let differs = pool.differs(ctx, own);
+                Some((number, pool, differs))
+            })
+            .collect();
+        let found = (owned.iter().zip(sources))
+            .map(|(instance, source)| {
+                let pool = pools.iter().position(|&(it, ..)| Some(it) == *source)?;
+                let (_, from, differs) = &pools[pool];
+                let &(first, count) = from.instances.get(instance)?;
+                let functions = first as usize..first as usize + usize::from(count);
+                let equal = differs[functions].iter().all(|differs| !differs);
+                equal.then_some(Found { pool, first, count })
+            })
+            .collect();
+        Copies {
+            pools: pools.into_iter().map(|(_, pool, _)| pool).collect(),
+            found,
+        }
+    }
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        let mut state = self.slot.lock();
+        if matches!(
+            state.programs[self.number as usize].pool,
+            Published::Pending
+        ) {
+            state.withdraw(self.number);
+            drop(state);
+            self.slot.changed.notify_all();
+        }
+    }
+}
+
+/// Where a program finds an instance that another one lowered.
+#[derive(Clone, Copy)]
+struct Found {
+    pool: usize,
+    /// The first of its functions there, and their number.
+    first: u32,
+    count: u8,
+}
+
+/// The instances that a program copies.
+pub(super) struct Copies {
+    pools: Vec<Arc<Pool>>,
+    /// For each instance of the program, if it is copied.
+    found: Vec<Option<Found>>,
 }
 
 /// The shared instances of a program, as it lowered them.
 pub(super) struct Pool {
-    /// The first id of each kind that belongs to the program's own crate.
-    prefix: Prefix,
     /// For each instance, the first of its functions and their number.
     instances: FxHashMap<Instance, (u32, u8)>,
     /// How many of `functions` are theirs.
@@ -171,7 +297,7 @@ pub(super) struct Pool {
 
 /// How many functions, types, traits and constants come before those of the
 /// program's own crate. Equal ids mean equal items in two programs only below.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Prefix([usize; 4]);
 
 impl Prefix {
@@ -212,21 +338,20 @@ fn pointers(data: &DataObject) -> impl Iterator<Item = &str> {
 }
 
 impl Pool {
-    /// What other programs can take from one that lowered `owned` to
-    /// `functions`. `None` if its ids mean nothing to them.
+    /// What other programs can take from one that lowered `lowered` to
+    /// `functions`.
     pub(super) fn new(
         ctx: &Ctx<'_>,
         own: CrateId,
-        owned: &[Instance],
+        lowered: &[Instance],
         functions: &[Function],
-    ) -> Option<Self> {
+    ) -> Self {
         let items = &ctx.hir.items;
-        let prefix = Prefix::new(items, own)?;
         let shared = shared::SharedInstances::new(items, &[own]);
         let mut instances = FxHashMap::default();
         let mut taken: Vec<&Function> = Vec::new();
         let mut first = 0;
-        for &instance in owned {
+        for &instance in lowered {
             let count = 1 + usize::from(ctx.has_pointer_wrapper(instance));
             if shared.is_shared(instance) {
                 instances.insert(instance, (taken.len() as u32, count as u8));
@@ -262,8 +387,7 @@ impl Pool {
             uses.dedup();
             uses
         });
-        Some(Pool {
-            prefix,
+        Pool {
             instances,
             instance_functions,
             reified: (ctx.collected.reified.iter().copied())
@@ -275,16 +399,13 @@ impl Pool {
             uses,
             call_hints: ctx.call_hints.clone(),
             push_layouts: ctx.push_layouts.clone(),
-        })
+        }
     }
 
-    /// Which of `owned` the program of `ctx` can take.
-    pub(super) fn select(&self, ctx: &Ctx<'_>, own: CrateId, owned: &[Instance]) -> Vec<bool> {
+    /// Which definitions the program of `ctx` would lower differently, because
+    /// they refer to a name that means something else there.
+    fn differs(&self, ctx: &Ctx<'_>, own: CrateId) -> Vec<bool> {
         let items = &ctx.hir.items;
-        if Prefix::new(items, own).as_ref() != Some(&self.prefix) {
-            return vec![false; owned.len()];
-        }
-        // The names that mean something else in the other program.
         let shared = shared::SharedInstances::new(items, &[own]);
         let reified = &ctx.collected.reified;
         let mut other = FxHashSet::default();
@@ -325,85 +446,120 @@ impl Pool {
                 }
             }
         }
-        (owned.iter())
-            .map(|instance| {
-                self.instances.get(instance).is_some_and(|&(first, count)| {
-                    let functions = first as usize..first as usize + count as usize;
-                    differs[functions].iter().all(|differs| !differs)
-                })
-            })
-            .collect()
+        differs
     }
 
-    /// Copies the instances among `owned` that `taken` marks, and what they
-    /// refer to. `lowered` holds the functions of the others. Returns those of
-    /// all of them in order.
-    pub(super) fn take(
-        &self,
-        ctx: &mut Ctx<'_>,
-        owned: &[Instance],
-        taken: &[bool],
-        lowered: Vec<Function>,
-    ) -> Vec<Function> {
+    /// Marks in `reached` the generated functions and the data that the
+    /// functions of `copied` instances refer to, and those functions.
+    fn reach(&self, copied: impl Iterator<Item = Found>) -> Vec<bool> {
         let mut reached = vec![false; self.uses.len()];
-        let mut pending = Vec::new();
-        // The functions of each instance, in the pool or in `lowered`.
-        let mut sources = Vec::with_capacity(owned.len());
-        for (&instance, &taken) in owned.iter().zip(taken) {
-            if taken {
-                let (first, count) = self.instances[&instance];
-                sources.extend((first..first + u32::from(count)).map(Some));
-                pending.extend(first..first + u32::from(count));
-            } else {
-                let count = 1 + usize::from(ctx.has_pointer_wrapper(instance));
-                sources.extend(std::iter::repeat_n(None, count));
-            }
-        }
+        let mut pending: Vec<u32> = copied
+            .flat_map(|copy| copy.first..copy.first + u32::from(copy.count))
+            .collect();
         while let Some(definition) = pending.pop() {
             if !std::mem::replace(&mut reached[definition as usize], true) {
                 pending.extend(&self.uses[definition as usize]);
             }
         }
-        for definition in (self.instance_functions..reached.len()).filter(|&it| reached[it]) {
-            match definition.checked_sub(self.functions.len()) {
-                None => {
-                    let function = self.functions[definition].clone();
-                    ctx.generated_functions.push(function);
-                }
-                Some(data) => ctx.data.push(self.data[data].clone()),
-            }
+        reached
+    }
+}
+
+impl Copies {
+    /// Nothing for a program with `instances` of them.
+    pub(super) fn none(instances: usize) -> Self {
+        Copies {
+            pools: Vec::new(),
+            found: vec![None; instances],
         }
-        // Both tables are read by the names of functions in the module.
-        (ctx.call_hints.last)
-            .extend((self.call_hints.last.iter()).map(|(name, &it)| (name.clone(), it)));
-        (ctx.call_hints.unwrap).extend(self.call_hints.unwrap.iter().cloned());
-        (ctx.push_layouts).extend((self.push_layouts.iter()).map(|(name, &it)| (name.clone(), it)));
-        let mut copies = parallel(sources.len(), |function| {
-            sources[function].map(|source| self.functions[source as usize].clone())
-        });
-        ctx.uses_abort |=
-            (copies.iter().flatten()).any(|function| names(function).any(|name| name == "abort"));
-        let mut lowered = lowered.into_iter();
-        for function in copies.iter_mut().filter(|function| function.is_none()) {
-            *function = lowered.next();
-        }
-        debug_assert!(lowered.next().is_none());
-        copies.into_iter().flatten().collect()
     }
 
-    /// Compares the instances that `taken` marks with the same program's own
-    /// `functions` for all of `owned`. Returns the names of those that differ.
+    /// Whether the program copies its instance at `index`.
+    pub(super) fn has(&self, index: usize) -> bool {
+        self.found[index].is_some()
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.found.iter().flatten().count()
+    }
+
+    /// The instances that come from each pool.
+    fn by_pool(&self) -> impl Iterator<Item = (&Pool, impl Iterator<Item = Found>)> {
+        self.pools.iter().enumerate().map(|(index, pool)| {
+            let copied = self.found.iter().flatten().copied();
+            (&**pool, copied.filter(move |copy| copy.pool == index))
+        })
+    }
+
+    /// The functions of all of `owned` in order: copies, and those that the
+    /// program lowered itself, which `own` takes from for each instance. Also
+    /// adds what the copies refer to.
+    pub(super) fn take(
+        &self,
+        ctx: &mut Ctx<'_>,
+        owned: &[Instance],
+        mut own: impl FnMut(usize) -> Option<Function>,
+    ) -> Vec<Function> {
+        for (pool, copied) in self.by_pool() {
+            let reached = pool.reach(copied);
+            for definition in (pool.instance_functions..reached.len()).filter(|&it| reached[it]) {
+                match definition.checked_sub(pool.functions.len()) {
+                    None => {
+                        let function = pool.functions[definition].clone();
+                        ctx.generated_functions.push(function);
+                    }
+                    Some(data) => ctx.data.push(pool.data[data].clone()),
+                }
+            }
+            // Both tables are read by the names of functions in the module.
+            (ctx.call_hints.last)
+                .extend((pool.call_hints.last.iter()).map(|(name, &it)| (name.clone(), it)));
+            (ctx.call_hints.unwrap).extend(pool.call_hints.unwrap.iter().cloned());
+            (ctx.push_layouts)
+                .extend((pool.push_layouts.iter()).map(|(name, &it)| (name.clone(), it)));
+        }
+        let copies = parallel(owned.len(), |index| {
+            let copy = self.found[index]?;
+            let functions = copy.first as usize..copy.first as usize + usize::from(copy.count);
+            Some(self.pools[copy.pool].functions[functions].to_vec())
+        });
+        ctx.uses_abort |= (copies.iter().flatten().flatten())
+            .any(|function| names(function).any(|name| name == "abort"));
+        let mut functions = Vec::with_capacity(owned.len());
+        for (index, copied) in copies.into_iter().enumerate() {
+            match copied {
+                Some(copied) => functions.extend(copied),
+                None => {
+                    let count = 1 + usize::from(ctx.has_pointer_wrapper(owned[index]));
+                    functions.extend((0..count).map_while(|_| own(index)));
+                }
+            }
+        }
+        functions
+    }
+
+    /// Compares the copies with `functions`, which the program lowered itself
+    /// for all of `owned`. Returns the names of those that differ.
     pub(super) fn differences(
         &self,
         ctx: &Ctx<'_>,
         owned: &[Instance],
-        taken: &[bool],
         functions: &[Function],
     ) -> Vec<String> {
-        let hints = |hints: &crate::CallHints, function| hash_function(function, hints);
-        let generated: FxHashMap<&str, &Function> = (ctx.generated_functions.iter())
+        let mut own: FxHashMap<&str, &Function> = (ctx.generated_functions.iter())
             .map(|function| (function.name.as_str(), function))
             .collect();
+        let mut rest = functions.iter();
+        let mut differences = Vec::new();
+        for (&instance, copy) in owned.iter().zip(&self.found) {
+            let count = 1 + usize::from(ctx.has_pointer_wrapper(instance));
+            let functions = rest.by_ref().take(count);
+            if copy.is_some_and(|copy| usize::from(copy.count) != count) {
+                differences.extend(functions.map(|function| function.name.clone()));
+            } else {
+                own.extend(functions.map(|function| (function.name.as_str(), function)));
+            }
+        }
         let mut data: FxHashMap<&str, &DataObject> = FxHashMap::default();
         for object in &ctx.data {
             let known = data.entry(&object.name).or_insert(object);
@@ -411,52 +567,26 @@ impl Pool {
                 *known = object;
             }
         }
-        let mut differences = Vec::new();
-        let mut reached = vec![false; self.uses.len()];
-        let mut pending = Vec::new();
-        let mut functions = functions.iter();
-        for (&instance, &taken) in owned.iter().zip(taken) {
-            let count = 1 + usize::from(ctx.has_pointer_wrapper(instance));
-            let own: Vec<_> = functions.by_ref().take(count).collect();
-            if !taken {
-                continue;
-            }
-            let (first, copies) = self.instances[&instance];
-            let first = first as usize;
-            let pooled = &self.functions[first..first + usize::from(copies)];
-            pending.extend(first as u32..(first + pooled.len()) as u32);
-            let equal = own.len() == pooled.len()
-                && own.iter().zip(pooled).all(|(own, pooled)| {
-                    hints(&ctx.call_hints, own) == hints(&self.call_hints, pooled)
-                });
-            if !equal {
-                differences.push(pooled[0].name.clone());
-            }
-        }
-        while let Some(definition) = pending.pop() {
-            let definition = definition as usize;
-            if std::mem::replace(&mut reached[definition], true) {
-                continue;
-            }
-            pending.extend(&self.uses[definition]);
-            match definition.checked_sub(self.functions.len()) {
-                None if definition < self.instance_functions => {}
-                None => {
-                    let pooled = &self.functions[definition];
-                    let equal = generated.get(pooled.name.as_str()).is_some_and(|own| {
-                        hints(&ctx.call_hints, own) == hints(&self.call_hints, pooled)
-                    });
-                    if !equal {
-                        differences.push(pooled.name.clone());
+        for (pool, copied) in self.by_pool() {
+            let reached = pool.reach(copied);
+            for definition in (0..reached.len()).filter(|&it| reached[it]) {
+                let (name, equal) = match definition.checked_sub(pool.functions.len()) {
+                    None => {
+                        let copy = &pool.functions[definition];
+                        let hash = hash_function(copy, &pool.call_hints);
+                        let equal = (own.get(copy.name.as_str()))
+                            .is_some_and(|own| hash_function(own, &ctx.call_hints) == hash);
+                        (&copy.name, equal)
                     }
-                }
-                Some(object) => {
-                    let pooled = &self.data[object];
-                    let equal = (data.get(pooled.name.as_str()))
-                        .is_some_and(|own| hash_data_digest(own) == hash_data_digest(pooled));
-                    if !equal {
-                        differences.push(pooled.name.clone());
+                    Some(object) => {
+                        let copy = &pool.data[object];
+                        let equal = (data.get(copy.name.as_str()))
+                            .is_some_and(|own| hash_data_digest(own) == hash_data_digest(copy));
+                        (&copy.name, equal)
                     }
+                };
+                if !equal {
+                    differences.push(name.clone());
                 }
             }
         }
@@ -468,7 +598,7 @@ impl Pool {
 mod tests {
     use super::*;
 
-    const LEADER: &str = "
+    const FIRST: &str = "
         struct Own(u32);
         impl Drop for Own { fn drop(&mut self) { println!(\"{}\", self.0); } }
         fn main() {
@@ -479,8 +609,8 @@ mod tests {
             let own: Vec<Own> = (0..3).map(Own).collect();
             println!(\"{} {words:?} {}\", length(&vec![1, 2]), own.len());
         }";
-    // It calls what the leader takes the address of, and the reverse.
-    const FOLLOWER: &str = "
+    // It calls what the first one takes the address of, and the reverse.
+    const SECOND: &str = "
         struct Own(String);
         fn main() {
             let sort: fn(&mut [String]) = <[String]>::sort;
@@ -519,56 +649,71 @@ mod tests {
             .collect()
     }
 
-    fn slot(environment: [u8; 32]) -> Arc<Slot> {
-        let mut open = open();
-        let slots = &mut open.as_mut().expect("instances are shared").slots;
-        Arc::clone(slots.entry(environment).or_default())
-    }
-
-    #[test]
-    fn a_copied_program_equals_the_one_lowered_alone() {
-        let alone = [LEADER, FOLLOWER].map(|text| contents(&lower(text, None)));
-        let _scope = share_instances();
-        let shared = |tag, verify| SharedLowering {
+    fn shared(tag: u8, verify: bool) -> Option<SharedLowering> {
+        Some(SharedLowering {
             environment: [tag; 32],
             verify,
-        };
-        // As if another program waited for the first one.
-        slot([1; 32]).lock().waiting = 1;
-        assert!(contents(&lower(LEADER, Some(shared(1, false)))) == alone[0]);
-        let pool = (slot([1; 32]).lock().pool.clone()).expect("the leader publishes");
-        assert!(pool.instances.len() > 50, "{}", pool.instances.len());
-        assert!(contents(&lower(FOLLOWER, Some(shared(1, false)))) == alone[1]);
-        // It panics if the two lowered anything differently.
-        lower(FOLLOWER, Some(shared(1, true)));
-        // Another environment has a pool of its own, and the next program
-        // lowers for itself if nobody waited for the one before.
-        assert!(contents(&lower(FOLLOWER, Some(shared(2, false)))) == alone[1]);
-        assert!(slot([2; 32]).lock().pool.is_none());
-        assert!(contents(&lower(LEADER, Some(shared(2, false)))) == alone[0]);
+        })
+    }
+
+    /// The programs of a process share what they announce.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_program_with_copies_equals_the_one_lowered_alone() {
+        let _test = ONE_AT_A_TIME.lock();
+        let alone = [FIRST, SECOND].map(|text| contents(&lower(text, None)));
+        let _scope = share_instances();
+        for (tag, order) in [(1, [0, 1]), (2, [1, 0])] {
+            // The first, two copies of the second, and one that never comes.
+            (0..4).for_each(|_| expect_program());
+            let [first, second] = order;
+            let texts = [FIRST, SECOND];
+            assert!(contents(&lower(texts[first], shared(tag, false))) == alone[first]);
+            assert!(contents(&lower(texts[second], shared(tag, false))) == alone[second]);
+            let slot = Arc::clone(&open().as_ref().unwrap().slots[&[tag; 32]]);
+            let state = slot.lock();
+            let [first, second] = [0, 1].map(|number| match &state.programs[number].pool {
+                Published::Ready(pool) => pool.instances.len(),
+                _ => panic!("program {number} publishes"),
+            });
+            // What the second program shares is mostly in the first one's pool.
+            assert!(first > 50 && second < first, "{first} {second}");
+            drop(state);
+            // It panics if a copy differs from what the program lowers.
+            lower(texts[order[1]], shared(tag, true));
+            open().as_mut().unwrap().expected = 0;
+        }
     }
 
     #[test]
-    fn programs_do_not_wait_for_one_that_gives_up() {
+    fn a_program_keeps_no_instances_that_nobody_will_copy() {
+        let _test = ONE_AT_A_TIME.lock();
+        let alone = contents(&lower(SECOND, None));
+        assert!(contents(&lower(SECOND, shared(3, false))) == alone);
         let _scope = share_instances();
-        let environment = [3; 32];
-        let Role::Lead(lead) = join(environment) else {
-            panic!("the first program leads");
+        expect_program();
+        expect_program();
+        let (_, _, hir) = flux_hir::lower_text("main.rs", "fn main() {}");
+        let (items, main) = (&hir.items, hir.items.main_crate());
+        let instance = Instance {
+            function: FunctionId::from_raw(0),
+            args: Ty::list(&[]),
         };
+        let (member, sources) = join([3; 32], items, main, &[instance]).unwrap();
+        assert!(sources == [None]);
+        let (other, sources) = join([3; 32], items, main, &[instance]).unwrap();
+        assert!(sources == [Some(0)]);
+        // A program that gives up keeps nobody waiting.
         std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| matches!(join(environment), Role::Alone));
-            while slot(environment).lock().waiting == 0 {
-                std::thread::yield_now();
-            }
-            drop(lead);
+            let waiting = scope.spawn(|| other.pool(0).is_none());
+            drop(member);
             assert!(waiting.join().unwrap());
         });
-        assert!(matches!(join(environment), Role::Alone));
-        // Without anybody waiting, the next program may lead.
-        let Role::Lead(lead) = join([4; 32]) else {
-            panic!("the first program leads");
-        };
-        drop(lead);
-        assert!(matches!(join([4; 32]), Role::Lead(_)));
+        // The last program has no one to publish for, and frees its claims.
+        other.publish(|| unreachable!("nobody wants the instances"));
+        let slot = Arc::clone(&other.slot);
+        assert!(slot.lock().claims.is_empty());
+        assert!(open().as_ref().unwrap().slots.is_empty());
     }
 }

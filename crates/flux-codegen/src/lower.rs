@@ -49,7 +49,7 @@ mod simd;
 mod storage;
 pub use lazy::{SummaryRecord, lower_summarized};
 pub use library_ir::{LibraryCode, LibraryEdit, closure_source_positions};
-pub use pool::{SharedLowering, share_instances};
+pub use pool::{SharedLowering, expect_program, share_instances};
 pub use reuse::{COVERED, ProgramReuse, StoreSummaries, StoredSummaries, enable as enable_reuse};
 mod popped_payload;
 mod push_slots;
@@ -2024,63 +2024,86 @@ fn lower_inner(
         };
         reuse::Session::start(reuse, last.clone(), &collected, reified)
     });
-    let role = match shared_lowering {
-        Some(shared) if program.is_some() && optimized && compilation.is_none() => {
-            pool::join(shared.environment)
-        }
-        _ => pool::Role::Alone,
-    };
-    let pooled = match &role {
-        pool::Role::Follow(pool) => Some((pool, pool.select(&ctx, main_crate[0], &owned))),
-        _ => None,
-    };
-    let verify = shared_lowering.is_some_and(|shared| shared.verify);
-    let missing: Option<Vec<Instance>> = pooled.as_ref().filter(|_| !verify).map(|(_, taken)| {
-        (owned.iter().zip(taken))
-            .filter(|&(_, taken)| !taken)
-            .map(|(&instance, _)| instance)
-            .collect()
-    });
+    let shared_lowering = shared_lowering
+        .filter(|_| program.is_some() && optimized && compilation.is_none())
+        .and_then(|shared| {
+            let (member, sources) = pool::join(shared.environment, items, main_crate[0], &owned)?;
+            Some((shared.verify, member, sources))
+        });
+    // What this program lowers before it looks at the other ones.
+    let claimed: Option<Vec<Instance>> = shared_lowering
+        .as_ref()
+        .filter(|(verify, ..)| !verify)
+        .map(|(_, _, sources)| {
+            (owned.iter().zip(sources))
+                .filter(|(_, source)| source.is_none())
+                .map(|(&instance, _)| instance)
+                .collect()
+        });
+    let claimed = claimed.as_deref().unwrap_or(&owned);
     let records;
     (module.functions, records) = instances::lower(
         &mut ctx,
         inputs,
         symbols.naming,
-        missing.as_deref().unwrap_or(&owned),
+        claimed,
         workers,
-        matches!(role, pool::Role::Lead(_)),
+        shared_lowering.is_some(),
         timings.as_deref_mut(),
         (session.as_ref()).map(|(session, _)| (session, &owned_nodes[..])),
     );
     check_decoded(mir)?;
-    if let Some((pool, taken)) = pooled {
+    if let Some((verify, member, sources)) = shared_lowering {
+        let (idle, own) = (std::time::Duration::ZERO, main_crate[0]);
+        let copies = if ctx.evaluator.failures.is_empty() && ctx.data_errors.is_empty() {
+            crate::workers::with_idle_slots(idle, || {
+                member.publish(|| pool::Pool::new(&ctx, own, claimed, &module.functions));
+            });
+            member.copies(&ctx, own, &owned, &sources)
+        } else {
+            // The program reports every error, as if it compiled alone.
+            pool::Copies::none(owned.len())
+        };
+        drop(member);
         if timings.is_some() {
-            let taken = taken.iter().filter(|&&taken| taken).count();
             eprintln!(
-                "{taken} of {} instances lowered by another executable",
+                "{} of {} instances lowered by other executables",
+                copies.count(),
                 owned.len()
             );
         }
         if verify {
-            let differences = pool.differences(&ctx, &owned, &taken, &module.functions);
+            let differences = copies.differences(&ctx, &owned, &module.functions);
             assert!(
                 differences.is_empty(),
-                "another executable lowered {} definitions differently: {:?}",
+                "other executables lowered {} definitions differently: {:?}",
                 differences.len(),
                 &differences[..differences.len().min(8)]
             );
         } else {
-            let lowered = std::mem::take(&mut module.functions);
-            module.functions = pool.take(&mut ctx, &owned, &taken, lowered);
+            let rest: Vec<Instance> = (0..owned.len())
+                .filter(|&index| sources[index].is_some() && !copies.has(index))
+                .map(|index| owned[index])
+                .collect();
+            let (rest, _) = instances::lower(
+                &mut ctx,
+                inputs,
+                symbols.naming,
+                &rest,
+                workers,
+                true,
+                timings.as_deref_mut(),
+                None,
+            );
+            let mut claimed = std::mem::take(&mut module.functions).into_iter();
+            let mut rest = rest.into_iter();
+            module.functions = crate::workers::with_idle_slots(idle, || {
+                copies.take(&mut ctx, &owned, |index| match sources[index] {
+                    None => claimed.next(),
+                    Some(_) => rest.next(),
+                })
+            });
         }
-    }
-    if let pool::Role::Lead(lead) = role
-        && ctx.evaluator.failures.is_empty()
-        && ctx.data_errors.is_empty()
-    {
-        crate::workers::with_idle_slots(std::time::Duration::ZERO, || {
-            lead.publish(|| pool::Pool::new(&ctx, main_crate[0], &owned, &module.functions));
-        });
     }
     let instance_functions = module.functions.len();
     let mut own = (program.is_some() && optimized).then(|| {
