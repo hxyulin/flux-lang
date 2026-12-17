@@ -4323,7 +4323,7 @@ fn prepare_mir(
     if imported.needs_closure_validation()
         && let Some(sigs) = signatures
     {
-        state.items.freeze();
+        state.items.freeze_most();
         imported.pin_validation(
             std::sync::Arc::new(state.items.clone()),
             std::sync::Arc::new(sigs.clone()),

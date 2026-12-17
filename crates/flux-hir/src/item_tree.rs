@@ -1818,6 +1818,19 @@ impl ItemTree {
         self.macro_scopes.freeze();
     }
 
+    /// Prepares the tree for one copy, which shares most of its items.
+    pub fn freeze_most(&mut self) {
+        self.modules.freeze_most();
+        self.functions.freeze_most();
+        self.structs.freeze_most();
+        self.traits.freeze_most();
+        self.impls.freeze_most();
+        self.consts.freeze_most();
+        self.type_aliases.freeze_most();
+        self.macros.freeze_most();
+        self.macro_scopes.freeze_most();
+    }
+
     /// Collects a crate after the ones already here, and resolves its
     /// names. It may implement their traits, but cannot change their
     /// items or scopes: `core` sees no other crate.

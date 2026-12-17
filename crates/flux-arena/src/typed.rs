@@ -275,6 +275,18 @@ impl<T> LayeredArena<T> {
         }
     }
 
+    /// Freezes every value, unless an earlier freeze has more of them.
+    /// Adding to those copies them all, so the copy that this prepares for
+    /// is cheaper with values of its own.
+    pub fn freeze_most(&mut self)
+    where
+        T: Clone,
+    {
+        if self.frozen_tail().len() < self.data.len() {
+            self.freeze();
+        }
+    }
+
     #[inline]
     fn frozen_tail(&self) -> &[T] {
         self.frozen_tail.as_deref().unwrap_or_default()
@@ -644,6 +656,30 @@ mod tests {
         assert_eq!((copy[b].as_str(), copy[c].as_str()), ("b!", "c"));
         let frozen = std::panic::catch_unwind(move || copy[c].push('?'));
         assert!(frozen.is_err());
+    }
+
+    #[test]
+    fn freezing_most_values_copies_no_larger_frozen_part() {
+        let mut arena: LayeredArena<Arc<u32>> = LayeredArena::new();
+        let values: Vec<_> = (0..8).map(|value| arena.alloc(Arc::new(value))).collect();
+        arena.freeze();
+        let tail: Vec<_> = (8..12).map(|value| arena.alloc(Arc::new(value))).collect();
+        // Nothing was frozen after the first part yet.
+        arena.freeze_most();
+        let copy = arena.clone();
+        let own = arena.alloc(Arc::new(12));
+        arena.freeze_most();
+        assert_eq!(Arc::strong_count(&arena[values[0]]), 1);
+        assert_eq!(Arc::strong_count(&arena[tail[0]]), 1);
+        assert!(arena.shares_frozen_prefix(&copy));
+        let copy = arena.clone();
+        assert_eq!(Arc::strong_count(&arena[own]), 2);
+        let found: Vec<u32> = copy.values().map(|value| **value).collect();
+        assert_eq!(found, (0..13).collect::<Vec<_>>());
+        arena.append((13..20).map(Arc::new).collect());
+        arena.freeze_most();
+        assert!(!arena.shares_frozen_prefix(&copy));
+        assert_eq!(arena.len(), 20);
     }
 
     #[test]
