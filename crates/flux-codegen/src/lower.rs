@@ -55,6 +55,7 @@ mod reachability;
 mod shapes;
 mod shared;
 mod string_membership;
+mod uninit;
 mod unwind;
 use abi::{
     Argument, Convention, Return, attrs, c_signature, check_c_abi, default_target, is_aarch64,
@@ -2697,6 +2698,7 @@ impl<'a> Ctx<'a> {
             direct_sret: Vec::new(),
             return_slot_unborrowed: false,
             placed: Vec::new(),
+            uninit: Vec::new(),
             callees: FxHashMap::default(),
             address_align: FxHashMap::default(),
             panic_block: None,
@@ -2812,19 +2814,17 @@ impl<'a> Ctx<'a> {
         let sigs = &self.typed.sigs;
         let convention = self.convention(instance);
         let exclusive = &mut self.exclusive_references;
-        convention.restricted_params(
-            sigs,
-            &self.layouts,
-            sig,
-            self.target,
-            |reference| {
-                *exclusive.entry(reference).or_insert_with(|| {
-                    let TyKind::Ref(mutability, target) = reference.kind() else {
-                        unreachable!("only references are asked for");
-                    };
-                    match mutability {
-                        Mutability::Mut => {
-                            items.lang_traits.get(&flux_intern::sym::unpin).is_some_and(|&unpin| {
+        convention.restricted_params(sigs, &self.layouts, sig, self.target, |reference| {
+            *exclusive.entry(reference).or_insert_with(|| {
+                let TyKind::Ref(mutability, target) = reference.kind() else {
+                    unreachable!("only references are asked for");
+                };
+                match mutability {
+                    Mutability::Mut => {
+                        items
+                            .lang_traits
+                            .get(&flux_intern::sym::unpin)
+                            .is_some_and(|&unpin| {
                                 let goal = Predicate {
                                     self_ty: target,
                                     trait_ref: TraitRef {
@@ -2835,14 +2835,13 @@ impl<'a> Ctx<'a> {
                                 };
                                 flux_solve::traits::holds(items, sigs, &[], goal)
                             })
-                        }
-                        Mutability::Not => {
-                            !flux_solve::traits::has_interior_mutability(items, sigs, target)
-                        }
                     }
-                })
-            },
-        )
+                    Mutability::Not => {
+                        !flux_solve::traits::has_interior_mutability(items, sigs, target)
+                    }
+                }
+            })
+        })
     }
 
     /// Whether `instance` takes where it is called from, as a pointer
@@ -2904,6 +2903,8 @@ struct Lower<'a, 'c, 'f> {
     return_slot_unborrowed: bool,
     /// Locals stored in the field of the aggregate they are moved into.
     placed: Vec<bool>,
+    /// Locals that never get a value; empty if the body has none.
+    uninit: Vec<bool>,
     callees: FxHashMap<Instance, FuncRef>,
     /// Reduced alignment of addresses derived from packed storage.
     address_align: FxHashMap<Value, u64>,
@@ -2954,6 +2955,7 @@ impl Lower<'_, '_, '_> {
             .map(|(&n, &borrowed)| n == 1 && !borrowed)
             .collect();
         self.allow_fresh_return_slots(&borrowed, &definitions);
+        self.find_uninit_locals(&borrowed);
         if self.ctx.specialize_string_scans {
             self.scan_activity = Some(string_membership::LocalActivity { definitions, uses });
         }
@@ -3109,6 +3111,9 @@ impl Lower<'_, '_, '_> {
                         continue;
                     }
                     let ty = body.place_ty(dest, sigs);
+                    if is_memory(sigs, ty) && self.is_uninit(rvalue) {
+                        continue;
+                    }
                     if is_memory(sigs, ty)
                         && let Rvalue::Aggregate(..) | Rvalue::Repeat(..) = rvalue
                     {
@@ -5237,6 +5242,13 @@ impl Lower<'_, '_, '_> {
         };
         match kind {
             TerminatorKind::Goto(target) => {
+                self.b.ins().jump(self.blocks[target.index()], &[]);
+            }
+            TerminatorKind::Call {
+                func,
+                target: Some(target),
+                ..
+            } if self.makes_uninit(*func) => {
                 self.b.ins().jump(self.blocks[target.index()], &[]);
             }
             TerminatorKind::SwitchInt {
