@@ -1,7 +1,7 @@
 //! Fluxlib host descriptors. Files remain external and are checked before execution.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -94,6 +94,10 @@ pub fn clear_caches() {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    RECENT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
     RUSTC_EXPORTS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -134,11 +138,22 @@ fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
     let mut file = std::fs::File::open(path)?;
     let before = Stamp::of(&file.metadata()?);
     let (settled, moment) = (before.settled(), Moment::of(before));
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let hash = digest(&bytes);
+    let recent = recent_contents(path);
+    let hash = match &recent {
+        Some(recent) if has_contents(&mut file, &recent.0)? => recent.1,
+        _ => {
+            let mut bytes = Vec::new();
+            file.rewind()?;
+            file.read_to_end(&mut bytes)?;
+            let hash = digest(&bytes);
+            if !settled && moment.is_none() {
+                keep_recent(path, bytes, hash);
+            }
+            hash
+        }
+    };
     // A file written while it was read is hashed again on the next check. One
-    // written so recently that another write could keep its stamp is hashed
+    // written so recently that another write could keep its stamp is read
     // again by the next request.
     if Stamp::of(&file.metadata()?) == before {
         if let Some(moment) = moment {
@@ -148,9 +163,61 @@ fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
                 .lock()
                 .expect("host hash cache poisoned")
                 .insert(path.to_owned(), (before, hash));
+            forget_recent(path);
         }
     }
     Ok(hash)
+}
+
+/// What a file held when it was hashed, and the hash.
+type Contents = Arc<(Vec<u8>, [u8; 32])>;
+
+/// Hosts whose stamp says nothing yet, because they were written moments ago.
+/// Each expansion reads such a host before and after it runs, and compares what
+/// it reads, which is faster than another hash.
+static RECENT: Mutex<Vec<(PathBuf, Contents)>> = Mutex::new(Vec::new());
+
+/// A build compiles a few hosts at once, and each stays for two seconds.
+const MAX_RECENT_HOSTS: usize = 8;
+
+fn recent_contents(path: &Path) -> Option<Contents> {
+    let recent = RECENT.lock().expect("recent host cache poisoned");
+    let (_, contents) = recent.iter().find(|(kept, _)| kept == path)?;
+    Some(Arc::clone(contents))
+}
+
+fn forget_recent(path: &Path) {
+    RECENT
+        .lock()
+        .expect("recent host cache poisoned")
+        .retain(|(kept, _)| kept != path);
+}
+
+fn keep_recent(path: &Path, bytes: Vec<u8>, hash: [u8; 32]) {
+    forget_recent(path);
+    let mut recent = RECENT.lock().expect("recent host cache poisoned");
+    if recent.len() == MAX_RECENT_HOSTS {
+        recent.remove(0);
+    }
+    recent.push((path.to_owned(), Arc::new((bytes, hash))));
+}
+
+/// Whether `file`, read from its start to its end, holds exactly `expected`.
+fn has_contents(file: &mut std::fs::File, mut expected: &[u8]) -> std::io::Result<bool> {
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let read = match file.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if read == 0 {
+            return Ok(expected.is_empty());
+        }
+        match expected.split_at_checked(read) {
+            Some((same, rest)) if same == &buffer[..read] => expected = rest,
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// Hashes a host now so that this process finds its identity later.
@@ -545,6 +612,40 @@ mod tests {
         std::fs::write(&path, b"other").unwrap();
         let error = identity.verify().unwrap_err();
         assert!(error.contains("host changed"), "{error}");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A host written moments ago is compared with what was hashed. A change
+    /// at either end, a longer file and a shorter one all count.
+    #[test]
+    fn a_recent_host_is_compared_in_full() {
+        let directory =
+            std::env::temp_dir().join(format!("flux-host-recent-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("host");
+        let original: Vec<u8> = (0..600_000u32).map(|byte| byte as u8).collect();
+        std::fs::write(&path, &original).unwrap();
+        let identity = FileIdentity::capture(&path).unwrap();
+        let changed = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = original.clone();
+            edit(&mut bytes);
+            bytes
+        };
+        for bytes in [
+            changed(&|bytes| bytes[0] ^= 1),
+            changed(&|bytes| *bytes.last_mut().unwrap() ^= 1),
+            changed(&|bytes| bytes.push(0)),
+            changed(&|bytes| bytes.truncate(256 * 1024)),
+            Vec::new(),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(identity.verify().is_err(), "{} bytes", bytes.len());
+            // The changed contents are the recent ones now.
+            assert!(identity.verify().is_err(), "{} bytes", bytes.len());
+            std::fs::write(&path, &original).unwrap();
+            identity.verify().unwrap();
+            identity.verify().unwrap();
+        }
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

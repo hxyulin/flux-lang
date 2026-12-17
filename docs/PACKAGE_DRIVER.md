@@ -625,6 +625,10 @@ they run side by side; `-j 1` keeps them on one thread.
   began, so that any later write gives the file another stamp. It keeps
   nothing for a file whose change time has no fraction of a second, and starts
   over when a build script runs.
+- Flux checks a macro host before and after each expansion. For a host that
+  changed less than two seconds ago, it compares the whole file with the bytes
+  that it hashed before, because that is faster than another hash. It keeps
+  the bytes of up to eight hosts in memory.
 - The macOS SDK and the native libraries of a link are resolved once for each
   request. Code that can change them, such as a build script, ends that
   observation. A link reads the files again before its executable is recorded.
