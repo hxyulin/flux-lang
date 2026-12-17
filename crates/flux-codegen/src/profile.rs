@@ -30,6 +30,8 @@ mod small_switches;
 mod terminal_regions;
 #[path = "thread_jumps.rs"]
 mod thread_jumps;
+#[path = "vector_registers.rs"]
+mod vector_registers;
 #[path = "vector_slots.rs"]
 mod vector_slots;
 
@@ -133,9 +135,18 @@ const KEEL_EPILOGUE: &str = "stack-promote-large";
 
 /// Runs after every pass that can still change a loop's shape, because
 /// rotation only accepts a simplified loop.
-const LATE_LOOPS: [&str; 12] = [
+const LATE_LOOPS: [&str; 18] = [
+    // The end of keel's pipeline decides the last checks, such as the one in
+    // `bytes[..8].try_into().unwrap()`, and so joins the blocks between the
+    // store of a slot and its load.
+    "stack-forward",
+    "stack-promote-large",
+    "vector-slots",
+    "phi-simplify",
+    "instcombine",
     "dead-stores",
     "dce",
+    "simplify-cfg",
     "counter-first",
     "loop-vectorize",
     "loop-reduce",

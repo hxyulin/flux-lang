@@ -4,15 +4,18 @@
 //! words, built lane by lane and loaded whole for the operation, and keel
 //! forwards a store only to a load of the same type. Within a block, this pass
 //! gives each load from a slot whose address goes nowhere else the value that
-//! the stores before it left there, whatever their types. Across blocks it does
-//! so for bytes that a single store writes. Stores that nothing reads any more
-//! are left to `dead-stores`.
+//! the stores before it left there, whatever their types. Stores that nothing
+//! reads any more are left to `dead-stores`. `vector_registers` does away with
+//! the slots that are still read after that.
+//!
+//! A vector of 8 bytes is an `f64`, which is in both halves of the vector that
+//! an operation works on. Operations that read only low halves take the vector
+//! that the `f64` was the low half of.
 
-use keel_ir::dominators::{ControlFlowGraph, DominatorTree};
 use keel_ir::fxhash::{FxHashMap, FxHashSet};
 use keel_ir::{
-    BinaryOp, Block, ConvertOp, Function, InsertPoint, Inst, InstData, MemoryFlags, StackSlot,
-    Type, Value, ValueDef, VectorType,
+    BinaryOp, Block, ConvertOp, Function, InsertPoint, Inst, InstData, MemoryFlags,
+    NeonIntrinsic as N, StackSlot, Type, Value, ValueDef, VectorType,
 };
 use keel_opt::{OptimizationContext, Pass};
 
@@ -40,94 +43,179 @@ impl Pass for VectorSlots {
     }
 }
 
-const BYTES: u32 = 16;
+pub(super) const BYTES: u32 = 16;
 
 /// Bytes of a slot that hold `value`.
-struct Written {
-    offset: i64,
-    value: Value,
+pub(super) struct Written {
+    pub(super) offset: i64,
+    pub(super) value: Value,
 }
 
-fn run(f: &mut Function) -> bool {
+pub(super) fn run(f: &mut Function) -> bool {
     let touches_vector = |inst| match *f.inst_data(inst) {
-        InstData::Load { ty, .. } => is_vector(ty),
+        InstData::Load { ty, .. } => is_vector(ty) || ty == Type::F64,
         InstData::Store { value, .. } => is_vector(f.value_type(value)),
+        InstData::VectorSplat { arg, .. } => f.value_type(arg) == Type::F64,
         _ => false,
     };
     if f.sig.returns_twice || !f.layout_insts().any(|(_, inst)| touches_vector(inst)) {
         return false;
     }
+    let mut changed = expand_slot_copies(f);
     let exposed = exposed_slots(f);
     let blocks: Vec<_> = f.blocks().collect();
-    let mut changed = false;
     for block in blocks {
         changed |= forward(f, block, &exposed);
     }
-    changed | forward_across_blocks(f, &exposed)
+    changed |= super::vector_registers::run(f, &exposed);
+    changed |= super::vector_registers::join_pairs(f);
+    changed | read_low_halves(f)
 }
 
-/// Gives a load of a vector the value of the only store that writes its bytes,
-/// if every way to the load passes that store. Where a loop computes the value
-/// anew, it passes the store again before the load: a way around the store
-/// would be one from the function's start as well.
-fn forward_across_blocks(f: &mut Function, exposed: &FxHashSet<StackSlot>) -> bool {
-    let mut stores: FxHashMap<StackSlot, Vec<(Block, Written)>> = FxHashMap::default();
-    let mut loads = Vec::new();
-    for (block, inst) in f.layout_insts() {
-        let (addr, load) = match *f.inst_data(inst) {
-            InstData::Load { ty, addr, flags } if is_vector(ty) && !flags.volatile => {
-                (addr, Some(ty))
+/// The longest copy between two slots that [`expand_slot_copies`] expands.
+const MAX_COPY: i64 = 256;
+
+/// Copies whole vectors from one slot to another as loads and stores. keel
+/// calls `memcpy` for more than 32 bytes, and the call takes both slots'
+/// addresses, so neither stays out of memory. `transmute_copy` of an array of
+/// eight blocks copies 128.
+fn expand_slot_copies(f: &mut Function) -> bool {
+    let copies: Vec<(Inst, Value, Value, i64)> = (f.layout_insts())
+        .filter_map(|(_, inst)| {
+            let InstData::Intrinsic {
+                id: keel_ir::Intrinsic::Memcpy,
+                args,
+            } = f.inst_data(inst)
+            else {
+                return None;
+            };
+            let &[to, from, length] = args.as_slice() else {
+                return None;
+            };
+            let length = constant(f, length)?;
+            let fits = (1..=MAX_COPY).contains(&length) && length % i64::from(BYTES) == 0;
+            (fits && slot_address(f, to).is_some() && slot_address(f, from).is_some())
+                .then_some((inst, to, from, length))
+        })
+        .collect();
+    let flags = MemoryFlags {
+        trap_ub: !f.attrs.preserve_memory_faults,
+        ..MemoryFlags::default()
+    };
+    let ty = Type::Vector(VectorType::I8x16);
+    for &(inst, to, from, length) in &copies {
+        let at = |f: &mut Function, base: Value, offset: i64| {
+            let ty = Type::I64;
+            let delta = insert(f, inst, InstData::Iconst { ty, imm: offset });
+            let args = [base, delta];
+            let op = BinaryOp::Ptradd;
+            insert(f, inst, InstData::Binary { op, args })
+        };
+        let offsets = (0..length).step_by(BYTES as usize);
+        let values: Vec<Value> = (offsets.clone())
+            .map(|offset| {
+                let addr = at(f, from, offset);
+                insert(f, inst, InstData::Load { ty, addr, flags })
+            })
+            .collect();
+        for (offset, value) in offsets.zip(values) {
+            let addr = at(f, to, offset);
+            f.insert_inst(
+                InsertPoint::Before(inst),
+                InstData::Store { value, addr, flags },
+            );
+        }
+        f.remove_inst(inst);
+    }
+    !copies.is_empty()
+}
+
+/// Lets operations that read only the low half of a vector read it where it is.
+fn read_low_halves(f: &mut Function) -> bool {
+    let insts: Vec<_> = f.layout_insts().map(|(_, inst)| inst).collect();
+    let mut changed = false;
+    for inst in insts {
+        let data = f.inst_data(inst);
+        let read: std::ops::Range<usize> = match data {
+            InstData::Convert {
+                op: ConvertOp::SwidenLow | ConvertOp::UwidenLow,
+                ..
+            } => 0..1,
+            InstData::Convert { .. } => continue,
+            InstData::VectorExtract { arg, lane } => {
+                let Type::Vector(shape) = f.value_type(*arg) else {
+                    continue;
+                };
+                if shape.bytes() != BYTES || *lane >= shape.lanes() / 2 {
+                    continue;
+                }
+                0..1
             }
-            InstData::Store { addr, .. } => (addr, None),
+            InstData::VectorShuffle { args, lanes } => {
+                let Type::Vector(shape) = f.value_type(args[0]) else {
+                    continue;
+                };
+                let count = shape.lanes();
+                if shape.bytes() != BYTES || lanes.iter().any(|i| i % count >= count / 2) {
+                    continue;
+                }
+                0..2
+            }
+            InstData::Neon { op, .. } => match op {
+                N::Saddl
+                | N::Uaddl
+                | N::Ssubl
+                | N::Usubl
+                | N::Smull
+                | N::Umull
+                | N::Sabdl
+                | N::Uabdl
+                | N::Sqdmull => 0..2,
+                N::Smlal
+                | N::Umlal
+                | N::Smlsl
+                | N::Umlsl
+                | N::Sabal
+                | N::Uabal
+                | N::Sqdmlal
+                | N::Sqdmlsl => 1..3,
+                N::Saddw | N::Uaddw | N::Ssubw | N::Usubw => 1..2,
+                N::Fcvtl => 0..1,
+                _ => continue,
+            },
             _ => continue,
         };
-        let Some((slot, offset)) = slot_address(f, addr) else {
-            continue;
-        };
-        if exposed.contains(&slot) {
-            continue;
-        }
-        match (load, f.inst_data(inst)) {
-            (Some(ty), _) => loads.push((block, inst, slot, offset, ty)),
-            (None, &InstData::Store { value, .. }) => {
-                let written = Written { offset, value };
-                stores.entry(slot).or_default().push((block, written));
-            }
-            _ => {}
-        }
-    }
-    loads.retain(|(_, _, slot, ..)| stores.contains_key(slot));
-    if loads.is_empty() {
-        return false;
-    }
-    let dominators = DominatorTree::compute(f, &ControlFlowGraph::compute(f));
-    let mut changed = false;
-    for (block, inst, slot, offset, ty) in loads {
-        let end = offset + i64::from(BYTES);
-        let mut writers = stores[&slot].iter().filter(|(_, written)| {
-            let bytes = width(f, written.value).unwrap_or(i64::MAX / 2);
-            written.offset < end && offset < written.offset + bytes
-        });
-        let (Some((from, written)), None) = (writers.next(), writers.next()) else {
-            continue;
-        };
-        if *from == block
-            || !is_vector(f.value_type(written.value))
-            || !dominators.dominates(*from, block)
-        {
-            continue;
-        }
-        if let Some(value) = read(f, inst, std::slice::from_ref(written), offset, ty) {
-            let old = f.inst_results(inst)[0];
-            f.replace_all_uses(old, value);
-            f.remove_inst(inst);
+        for at in read {
+            let mut operands = Vec::new();
+            f.inst_data(inst)
+                .for_each_operand(|value| operands.push(value));
+            let Some(&value) = operands.get(at) else {
+                continue;
+            };
+            let Some(whole) = low_half_of(f, value) else {
+                continue;
+            };
+            let whole = convert(f, inst, whole, f.value_type(value));
+            f.replace_inst_operand(inst, value, whole);
             changed = true;
         }
     }
     changed
 }
 
-fn is_vector(ty: Type) -> bool {
+/// The vector whose low half is in both halves of `value`.
+fn low_half_of(f: &Function, value: Value) -> Option<Value> {
+    let InstData::VectorSplat { arg, .. } = *definition(f, unnamed(f, value))?.1 else {
+        return None;
+    };
+    let of = f.value_type(arg);
+    let (vector, 0) = extracted(f, arg)? else {
+        return None;
+    };
+    (matches!(of, Type::F64 | Type::I64) && is_vector(f.value_type(vector))).then_some(vector)
+}
+
+pub(super) fn is_vector(ty: Type) -> bool {
     ty.is_vector() && ty.bytes() == Some(BYTES)
 }
 
@@ -237,7 +325,13 @@ fn is_pure(data: &InstData) -> bool {
 }
 
 /// The value a load of `ty` at `offset` gives, built before the load `at`.
-fn read(f: &mut Function, at: Inst, written: &[Written], offset: i64, ty: Type) -> Option<Value> {
+pub(super) fn read(
+    f: &mut Function,
+    at: Inst,
+    written: &[Written],
+    offset: i64,
+    ty: Type,
+) -> Option<Value> {
     let bytes = i64::from(ty.bytes()?);
     let end = offset + bytes;
     let whole = |f: &Function, w: &Written| {
@@ -250,7 +344,7 @@ fn read(f: &mut Function, at: Inst, written: &[Written], offset: i64, ty: Type) 
             return Some(value);
         }
         if !is_vector(of) {
-            return None;
+            return read_word(f, at, value, offset - from.offset, ty);
         }
         if is_vector(ty) {
             return Some(convert(f, at, value, ty));
@@ -265,7 +359,7 @@ fn read(f: &mut Function, at: Inst, written: &[Written], offset: i64, ty: Type) 
         let lane = u8::try_from(at_byte / bytes).ok()?;
         return Some(insert(f, at, InstData::VectorExtract { arg: lanes, lane }));
     }
-    if !is_vector(ty) {
+    if !is_vector(ty) && ty != Type::F64 {
         return None;
     }
     // Lanes of one type that fill the vector.
@@ -287,11 +381,63 @@ fn read(f: &mut Function, at: Inst, written: &[Written], offset: i64, ty: Type) 
     }
     let values: Vec<_> = lanes.iter().map(|w| f.resolve(w.value)).collect();
     let vector = assemble(f, at, shape, &values)?;
-    Some(convert(f, at, vector, ty))
+    Some(if ty == Type::F64 {
+        lane_of(f, at, vector, ty, 0)
+    } else {
+        convert(f, at, vector, ty)
+    })
+}
+
+/// A lane of `ty` in `vector`, whatever its own lanes are.
+pub(super) fn lane_of(f: &mut Function, at: Inst, vector: Value, ty: Type, lane: u8) -> Value {
+    let shape = shape_of(ty).expect("a lane's type");
+    let arg = convert(f, at, vector, Type::Vector(shape));
+    insert(f, at, InstData::VectorExtract { arg, lane })
+}
+
+/// The bytes of an `f64` or `i64` from `start` on as a number of type `ty`.
+/// They are in vector registers on at least one side: keel's passes forward
+/// the rest.
+fn read_word(f: &mut Function, at: Inst, value: Value, start: i64, ty: Type) -> Option<Value> {
+    let of = f.value_type(value);
+    let bytes = i64::from(ty.bytes()?);
+    let is_word = |ty| matches!(ty, Type::F64 | Type::I64);
+    if !is_word(of) || shape_of(ty).is_none() || start % bytes != 0 {
+        return None;
+    }
+    if of == Type::I64 && ty != Type::F64 {
+        return None;
+    }
+    // The word may be in a vector already.
+    if let Some((vector, word)) = extracted(f, value)
+        && is_vector(f.value_type(vector))
+    {
+        let lane = (i64::from(word) * 8 + start) / bytes;
+        return Some(lane_of(f, at, vector, ty, lane as u8));
+    }
+    if bytes == 8 {
+        let op = ConvertOp::Bitcast;
+        return Some(insert(f, at, InstData::Convert { op, ty, arg: value }));
+    }
+    let both = Type::Vector(VectorType::F64x2);
+    let vector = insert(
+        f,
+        at,
+        InstData::VectorSplat {
+            ty: both,
+            arg: value,
+        },
+    );
+    Some(lane_of(f, at, vector, ty, (start / bytes) as u8))
 }
 
 /// The vector of these lanes.
-fn assemble(f: &mut Function, at: Inst, shape: VectorType, lanes: &[Value]) -> Option<Value> {
+pub(super) fn assemble(
+    f: &mut Function,
+    at: Inst,
+    shape: VectorType,
+    lanes: &[Value],
+) -> Option<Value> {
     let ty = Type::Vector(shape);
     let same = |f: &Function, a: Value, b: Value| {
         a == b || constant(f, a).is_some_and(|a| constant(f, b) == Some(a))
@@ -300,6 +446,7 @@ fn assemble(f: &mut Function, at: Inst, shape: VectorType, lanes: &[Value]) -> O
         return Some(insert(f, at, InstData::VectorSplat { ty, arg: lanes[0] }));
     }
     if let &[low, high] = lanes {
+        let (low, high) = halves_of_product(f, low, high).unwrap_or((low, high));
         if let (Some((a, 0)), Some((b, 1))) = (extracted(f, low), extracted(f, high))
             && a == b
             && f.value_type(a) == ty
@@ -309,6 +456,9 @@ fn assemble(f: &mut Function, at: Inst, shape: VectorType, lanes: &[Value]) -> O
         if let Some(vector) = loaded_pair(f, low, high, ty) {
             return Some(vector);
         }
+    }
+    if let Some(vector) = constant_vector(f, at, shape, lanes) {
+        return Some(vector);
     }
     // An instruction per lane is worth it only for few lanes, and constants
     // come cheaper from memory.
@@ -324,6 +474,69 @@ fn assemble(f: &mut Function, at: Inst, shape: VectorType, lanes: &[Value]) -> O
         }
     }
     Some(vector)
+}
+
+/// A vector of integer constants, built from its two words. A table for `tbl`
+/// is 16 bytes, which take 16 stores and a load through memory.
+fn constant_vector(
+    f: &mut Function,
+    at: Inst,
+    shape: VectorType,
+    lanes: &[Value],
+) -> Option<Value> {
+    let bits = shape.lane_type().bytes()? * 8;
+    if shape.lane_type().is_float() || lanes.len() as u32 * bits != BYTES * 8 {
+        return None;
+    }
+    let mut words = [0u64; 2];
+    for (i, &lane) in lanes.iter().enumerate() {
+        let bit = i as u32 * bits;
+        let value = constant(f, lane)? as u64 & (u64::MAX >> (64 - bits));
+        words[(bit / 64) as usize] |= value << (bit % 64);
+    }
+    let ty = Type::I64;
+    let [low, high] = words.map(|word| word as i64);
+    let low_word = insert(f, at, InstData::Iconst { ty, imm: low });
+    let ty = Type::Vector(VectorType::I64x2);
+    let mut vector = insert(f, at, InstData::VectorSplat { ty, arg: low_word });
+    if high != low {
+        let ty = Type::I64;
+        let high = insert(f, at, InstData::Iconst { ty, imm: high });
+        let args = [vector, high];
+        vector = insert(f, at, InstData::VectorInsert { args, lane: 1 });
+    }
+    Some(convert(f, at, vector, Type::Vector(shape)))
+}
+
+/// The words that a 128-bit number was made of, from its halves. A carry-less
+/// product is such a number in Rust.
+fn halves_of_product(f: &Function, low: Value, high: Value) -> Option<(Value, Value)> {
+    let convert = |value, op| match *definition(f, value)?.1 {
+        InstData::Convert { op: is, arg, .. } if is == op => Some(f.resolve(arg)),
+        _ => None,
+    };
+    let shifted = |value, op| match *definition(f, value)?.1 {
+        InstData::Binary { op: is, args } if is == op && constant(f, args[1]) == Some(64) => {
+            Some(f.resolve(args[0]))
+        }
+        _ => None,
+    };
+    let number = convert(low, ConvertOp::Trunc)?;
+    if f.value_type(number) != Type::I128
+        || shifted(convert(high, ConvertOp::Trunc)?, BinaryOp::Ushr) != Some(number)
+    {
+        return None;
+    }
+    let InstData::Binary {
+        op: BinaryOp::Or,
+        args: [a, b],
+    } = *definition(f, number)?.1
+    else {
+        return None;
+    };
+    let word =
+        |value| convert(value, ConvertOp::Uext).filter(|&word| f.value_type(word) == Type::I64);
+    Some((word(a)?, word(shifted(b, BinaryOp::Shl)?)?))
 }
 
 fn extracted(f: &Function, value: Value) -> Option<(Value, u8)> {
@@ -413,7 +626,7 @@ fn join_stores(f: &mut Function, first: Inst, second: Inst) -> Option<Inst> {
     Some(whole)
 }
 
-fn convert(f: &mut Function, at: Inst, value: Value, ty: Type) -> Value {
+pub(super) fn convert(f: &mut Function, at: Inst, value: Value, ty: Type) -> Value {
     if f.value_type(value) == ty {
         return value;
     }
@@ -443,13 +656,13 @@ fn unnamed(f: &Function, value: Value) -> Value {
     value
 }
 
-fn insert(f: &mut Function, at: Inst, data: InstData) -> Value {
+pub(super) fn insert(f: &mut Function, at: Inst, data: InstData) -> Value {
     let inst = f.insert_inst(InsertPoint::Before(at), data);
     f.inst_results(inst)[0]
 }
 
 /// The 16-byte vector with lanes of `ty`.
-fn shape_of(ty: Type) -> Option<VectorType> {
+pub(super) fn shape_of(ty: Type) -> Option<VectorType> {
     Some(match ty {
         Type::I8 => VectorType::I8x16,
         Type::I16 => VectorType::I16x8,
@@ -461,7 +674,7 @@ fn shape_of(ty: Type) -> Option<VectorType> {
     })
 }
 
-fn width(f: &Function, value: Value) -> Option<i64> {
+pub(super) fn width(f: &Function, value: Value) -> Option<i64> {
     match f.value_type(value) {
         Type::Ptr => Some(8),
         ty => ty.bytes().map(i64::from),
@@ -522,6 +735,67 @@ mod tests {
         )
         .unwrap();
         (changed, module.functions[0].to_string())
+    }
+
+    /// A copy of 48 bytes between slots, as `transmute_copy` of three blocks.
+    #[test]
+    fn a_copy_between_slots_is_three_vector_moves() {
+        let mut module = keel_ir::parse(
+            "func @f(i8x16) -> i8x16 {
+    ss0 = stack_slot 48, align 16
+    ss1 = stack_slot 48, align 16
+block0(v0: i8x16):
+    v1 = stack_addr ss0
+    v2 = stack_addr ss1
+    v3 = iconst.i64 48
+    store align 16 v0, v1
+    intrinsic memcpy(v2, v1, v3)
+    v4 = load.i8x16 align 16 v2
+    return v4
+}
+",
+        )
+        .unwrap();
+        let f = &mut module.functions[0];
+        assert!(expand_slot_copies(f));
+        let text = f.to_string();
+        assert!(!text.contains("memcpy"), "{text}");
+        assert_eq!(text.matches("load.i8x16").count(), 4, "{text}");
+        keel_ir::verify_module(&module).unwrap();
+    }
+
+    /// Four different words make a table in two constants, not in memory.
+    #[test]
+    fn lanes_of_constants_are_one_vector_of_two_words() {
+        let (changed, text) = apply(
+            "func @f(i32x4) -> i32x4 {
+    ss0 = stack_slot 16, align 16
+block0(v0: i32x4):
+    v1 = stack_addr ss0
+    v2 = iconst.i64 4
+    v3 = iconst.i64 8
+    v4 = iconst.i64 12
+    v5 = ptradd v1, v2
+    v6 = ptradd v1, v3
+    v7 = ptradd v1, v4
+    v8 = iconst.i32 1
+    v9 = iconst.i32 2
+    v10 = iconst.i32 3
+    v11 = iconst.i32 4
+    store align 4 v8, v1
+    store align 4 v9, v5
+    store align 4 v10, v6
+    store align 4 v11, v7
+    v12 = load.i32x4 align 16 v1
+    v13 = viadd v12, v0
+    return v13
+}
+",
+        );
+        assert!(changed);
+        assert!(!text.contains("stack_addr"), "{text}");
+        assert!(text.contains("iconst.i64 8589934593"), "{text}");
+        assert!(text.contains("iconst.i64 17179869187"), "{text}");
     }
 
     #[test]
@@ -622,9 +896,10 @@ block2:
         let (changed, after) = apply(&text(""));
         assert!(changed);
         assert!(!after.contains("load.i64x2"), "{after}");
-        // Another store writes part of it on the way.
+        // Another store writes part of it on the way, the part that is read.
         let (_, after) = apply(&text("    store align 8 v2, v3\n"));
-        assert!(after.contains("load.i64x2"), "{after}");
+        assert!(!after.contains("stack_addr"), "{after}");
+        assert!(after.contains("= iconst.i64 16\n    return"), "{after}");
     }
 
     /// One word written after the vector, a call that may write the slot, and
@@ -652,11 +927,11 @@ block0(v0: i8x16):
     return v2
 }
 ";
-        for text in [half, shared] {
-            let (changed, text) = apply(text);
-            assert!(!changed, "{text}");
-            assert!(text.contains("load.i8x16"), "{text}");
-        }
+        let (_, text) = apply(half);
+        assert!(text.contains("vinsert"), "{text}");
+        let (changed, text) = apply(shared);
+        assert!(!changed, "{text}");
+        assert!(text.contains("load.i8x16"), "{text}");
         let (_, text) = apply(
             "func @f(ptr, ptr, i64) -> i64x2 {
     ss0 = stack_slot 16, align 16
