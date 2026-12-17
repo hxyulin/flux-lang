@@ -612,6 +612,9 @@ they run side by side; `-j 1` keeps them on one thread.
   together. Flux accepts the ones before the first that has to run. It checks
   the others again in the ordinary order, because a running script can change
   their inputs.
+- A build script or macro host with 1,024 functions or more is split into 16
+  backend units, which compile on the idle job slots. The job count does not
+  change the host.
 - Libraries are checked together when the package has an executable from an
   earlier build. A library skips the scheduler if its own sources and archive
   and those of all its dependencies are current.

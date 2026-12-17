@@ -714,6 +714,39 @@ fn fresh_package_build_leaves_the_suite_unread() {
     assert!(edited.contains("phase=deferred-read"), "{edited}");
 }
 
+/// The staged object defines the built-in functions of a build script, so the
+/// script's own object must leave them out.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn a_build_script_links_the_object_of_the_suite() {
+    let staged = Staged::new(true);
+    let manifest = staged.write(
+        "Cargo.toml",
+        "[workspace]\n[package]\nname='scripted'\nversion='0.1.0'\nedition='2024'\nbuild='build.rs'\n[[bin]]\nname='scripted'\npath='main.rs'\n",
+    );
+    staged.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='scripted'\nversion='0.1.0'\n",
+    );
+    staged.write(
+        "build.rs",
+        "fn main() { println!(\"cargo::rustc-env=SCRIPTED={}\", [20, 22].iter().sum::<u32>()); }\n",
+    );
+    staged.write(
+        "main.rs",
+        "fn main() { println!(\"{}\", env!(\"SCRIPTED\")); }\n",
+    );
+    let mut build = staged.command();
+    build
+        .args(["package-driver", "build", "--offline", "--manifest-path"])
+        .arg(&manifest);
+    success(&flib_support::run(&mut build, "script-on-object"));
+    let executable = staged.scratch.path().join("target/flux/debug/scripted");
+    let output = flib_support::run(&mut Command::new(executable), "script-on-object-run");
+    success(&output);
+    assert_eq!(output.stdout, b"42\n");
+}
+
 /// Tests unwind, so a staged unwinding suite also serves the examples.
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

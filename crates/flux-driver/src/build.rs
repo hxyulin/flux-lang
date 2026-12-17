@@ -207,7 +207,7 @@ impl SourceInput {
 // driver error formatting, program execution, and process/global teardown.
 pub fn compile(request: CompileRequest<'_>) -> Result<bool, String> {
     let mut timings = Timings::new(request.options.timings, "compile scoped elapsed");
-    compile_inner(request, &mut timings, None)
+    compile_inner(request, &mut timings, None, false)
 }
 
 /// Reuses a host executable only; callers must still run it or invoke its macros.
@@ -255,11 +255,13 @@ pub(crate) fn compile_macro_host(
     let (mut db, root, graph) = load_sources(&request, &mut timings)?;
     db.set_native_macro_host(root);
     let original = db.file(root).text().to_owned();
-    let mut collected = if let Some(suite) = crate::builtins::active() {
-        flux_hir::collect_sources_on(&mut db, (*suite.items).clone(), &graph)
-    } else {
-        flux_hir::collect_sources(&mut db, &graph)
-    };
+    let mut collected = timings.time("hir (includes module load/parse)", || {
+        if let Some(suite) = crate::builtins::active() {
+            flux_hir::collect_sources_on(&mut db, (*suite.items).clone(), &graph)
+        } else {
+            flux_hir::collect_sources(&mut db, &graph)
+        }
+    });
     let mut errors = db.syntax_errors();
     if collected.has_errors() || !errors.is_empty() {
         errors.extend(collected.items.diagnostics.iter().cloned());
@@ -299,13 +301,16 @@ pub(crate) fn compile_macro_host(
             (proc_macro, runtime),
         ],
     );
-    let hir = collected.lower_with_workers(&db, crate::backend_workers::limit().get());
+    let hir = timings.time("hir body lowering", || {
+        collected.lower_with_workers(&db, crate::backend_workers::limit().get())
+    });
     if !compile_lowered(
         &request,
         &mut timings,
         db,
         hir,
         cache.as_ref(),
+        true,
         Some((original.as_str(), exports.as_slice())),
     )? {
         return Ok(None);
@@ -392,7 +397,7 @@ fn compile_host_cached(
     link_inputs.clear();
     crate::host_cache::invalidate(request.output)?;
     let mut timings = Timings::new(request.options.timings, "compile scoped elapsed");
-    compile_inner(request, &mut timings, cache.as_ref())
+    compile_inner(request, &mut timings, cache.as_ref(), true)
 }
 
 fn load_sources(
@@ -466,6 +471,7 @@ fn compile_inner(
     request: CompileRequest<'_>,
     timings: &mut Timings,
     cache: Option<&crate::host_cache::HostCache>,
+    host: bool,
 ) -> Result<bool, String> {
     request.options.validate()?;
     let _strategy = flux_metadata::builtins::compilation_scope(request.options.panic_strategy)?;
@@ -491,7 +497,23 @@ fn compile_inner(
             flux_hir::lower_sources(&mut db, &graph)
         }
     });
-    compile_lowered(&request, timings, db, hir, cache, None)
+    compile_lowered(&request, timings, db, hir, cache, host, None)
+}
+
+/// Names each crate of a host's source graph by its place in it.
+fn host_identities(
+    items: &flux_hir::ItemTree,
+) -> Result<Vec<(flux_hir::CrateId, [u8; 32])>, String> {
+    let compiler = flux_metadata::flib::compiler_identity()?;
+    let mut identities = flux_metadata::builtins::crate_hashes(items, compiler);
+    for (index, data) in items.crates.iter().enumerate() {
+        if data.root.into_raw() >= items.core.modules {
+            let name = format!("flux-host-crate {index} {}", data.name);
+            let identity = flux_metadata::flib::digest(name.as_bytes());
+            identities.push((flux_hir::CrateId(index as u32), identity));
+        }
+    }
+    Ok(identities)
 }
 
 /// A macro host compiles beside the target graph and can use its idle slots.
@@ -499,12 +521,15 @@ fn with_idle_slots<T>(phase: impl FnOnce() -> T) -> T {
     crate::backend_workers::with_idle_slots(std::time::Duration::ZERO, phase)
 }
 
+/// Compiles a lowered source graph. `host` marks a build script or a macro
+/// host, which other jobs wait for.
 fn compile_lowered(
     request: &CompileRequest<'_>,
     timings: &mut Timings,
     db: SourceDb,
     hir: flux_hir::Hir,
     cache: Option<&crate::host_cache::HostCache>,
+    host: bool,
     macro_host: Option<(&str, &[Export])>,
 ) -> Result<bool, String> {
     let options = request.options;
@@ -520,6 +545,7 @@ fn compile_lowered(
     let roots = providers
         .as_ref()
         .map(|(loaded, imported)| imported.required_functions(&hir.items, loaded.signatures()));
+    let workers = flux_codegen::workers::limit().get();
     let typed = timings.time("types (includes const evaluation)", || {
         if let Some((loaded, imported)) = &providers {
             flux_mir::check_file_from_with_workers(
@@ -528,7 +554,7 @@ fn compile_lowered(
                 imported,
                 &roots.as_ref().expect("provider roots").functions,
                 None,
-                crate::backend_workers::limit().get(),
+                workers,
             )
         } else {
             flux_mir::check_file(&hir)
@@ -563,7 +589,7 @@ fn compile_lowered(
                     imported,
                     &roots.as_ref().expect("provider roots").functions,
                     options.panic_strategy,
-                    crate::backend_workers::limit().get(),
+                    workers,
                 )
             } else {
                 flux_mir::build_file_with_panic_strategy(&hir, &typed, options.panic_strategy)
@@ -586,7 +612,12 @@ fn compile_lowered(
             let target = Target::host()
                 .ok_or("flux can only compile for arm64 macOS and x86-64 Linux hosts")?;
             let units = crate::backend_units::count(options.fast_build)?;
+            let program = crate::backend_units::Program::Executable;
+            let host_units = program.units(options.codegen_units)?;
             let builtin_object = suite.is_some_and(|s| s.use_object(options.optimized()));
+            // A host's own lowering emits all functions that it reaches, which
+            // a staged object would define a second time.
+            let whole_host = host && !builtin_object;
             let hashes = if builtin_object || units.get() > 1 {
                 crate::semantic::graph_hashes(&hir.items)?
             } else {
@@ -610,49 +641,98 @@ fn compile_lowered(
                         compilation.expect("partitioned ABI selected"),
                         parts,
                     )
-                    .map(|lowered| lowered.module)
                 };
                 if options.timings {
                     timings.time_lowering(|parts| lower(Some(parts)))
                 } else {
                     lower(None)
                 }
+            } else if whole_host {
+                // Edit-stable names let several threads lower the program.
+                let identities = host_identities(&hir.items)?;
+                timings.time_lowering(|parts| {
+                    with_idle_slots(|| {
+                        flux_codegen::lower_program(
+                            &hir,
+                            &typed,
+                            &mir,
+                            &identities,
+                            object_options.optimization,
+                            Some(parts),
+                            None,
+                        )
+                    })
+                })
             } else if options.timings {
                 timings.time_lowering(|parts| {
                     with_idle_slots(|| {
-                        flux_codegen::lower_with_timings(&hir, &typed, &mir, compilation, parts)
+                        flux_codegen::lower_with_requirements_and_timings(
+                            &hir,
+                            &typed,
+                            &mir,
+                            compilation,
+                            parts,
+                        )
                     })
                 })
             } else {
-                with_idle_slots(|| match compilation {
-                    Some(compilation) => flux_codegen::lower_crate(&hir, &typed, &mir, compilation),
-                    None => flux_codegen::lower_module(&hir, &typed, &mir),
+                with_idle_slots(|| {
+                    flux_codegen::lower_with_requirements_and_timings(
+                        &hir,
+                        &typed,
+                        &mir,
+                        compilation,
+                        &mut Default::default(),
+                    )
                 })
             };
-            let mut module = match lowered {
-                Ok(module) => module,
+            let mut lowered = match lowered {
+                Ok(lowered) => lowered,
                 Err(found) => {
                     errors.extend(found);
                     report_all(&db, &mut errors);
                     return Ok(false);
                 }
             };
+            if host {
+                flux_codegen::release(mir);
+            }
             let objects = if units.get() > 1 {
                 timings.time("backend units (parallel inclusive)", || {
                     crate::backend_units::compile(
-                        module,
+                        lowered.module,
                         units,
                         target,
                         output,
                         options.panic_strategy,
                     )
                 })?
+            } else if whole_host
+                && crate::backend_units::splits(&lowered, program, host_units, options.release())?
+            {
+                // A graph with `syn` has thousands of functions.
+                timings.time("backend units (parallel inclusive)", || {
+                    with_idle_slots(|| {
+                        crate::backend_units::compile_program(
+                            &mut lowered,
+                            host_units,
+                            program,
+                            "0",
+                            target,
+                            output,
+                            object_options,
+                            options.timings,
+                            None,
+                        )
+                    })
+                })?
             } else {
+                let module = &mut lowered.module;
                 let object = if options.timings {
                     let (result, backend) = timings.time("backend (inclusive)", || {
                         with_idle_slots(|| {
                             flux_codegen::compile_object_with_options_and_timings(
-                                &mut module,
+                                module,
                                 target,
                                 object_options,
                             )
@@ -671,11 +751,7 @@ fn compile_lowered(
                     result.map_err(|error| error.to_string())?
                 } else {
                     let result = with_idle_slots(|| {
-                        flux_codegen::compile_object_with_options(
-                            &mut module,
-                            target,
-                            object_options,
-                        )
+                        flux_codegen::compile_object_with_options(module, target, object_options)
                     });
                     result.map_err(|error| error.to_string())?
                 };
@@ -731,7 +807,9 @@ fn compile_lowered(
     }
     report_all(&db, &mut errors);
     if written && let Some(cache) = cache {
-        cache.record(request, &hir.items, macro_source, linked_inputs.as_ref())?;
+        timings.time("host freshness record", || {
+            cache.record(request, &hir.items, macro_source, linked_inputs.as_ref())
+        })?;
     }
     if written && macro_host.is_some() {
         // The record names the program's content, so it follows the link.
@@ -739,6 +817,9 @@ fn compile_lowered(
             Some(purity) => flux_proc_macro_host::local::record_purity(output, purity)?,
             None => flux_proc_macro_host::local::forget_purity(output),
         }
+    }
+    if host {
+        flux_codegen::release((hir, typed, providers, db));
     }
     Ok(errors.is_empty())
 }

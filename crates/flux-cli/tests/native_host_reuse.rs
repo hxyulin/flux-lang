@@ -51,6 +51,81 @@ impl Fixture {
     }
 }
 
+/// A large host compiles as several units on several threads. The host must
+/// not depend on the thread count, and an edit must reach it.
+#[test]
+fn large_macro_hosts_do_not_depend_on_the_job_count() {
+    let f = Fixture::new();
+    f.write("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nmacros={path='macros'}\n");
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['macros']\n[[package]]\nname='macros'\nversion='0.1.0'\n");
+    f.write(
+        "src/main.rs",
+        "fn main() { println!(\"{}\", macros::value!()); }\n",
+    );
+    f.write(
+        "macros/Cargo.toml",
+        "[package]\nname='macros'\nversion='0.1.0'\nedition='2024'\n[lib]\nproc-macro=true\n",
+    );
+    // More functions than the limit for a split, all reachable from the macro.
+    const FUNCTIONS: u32 = 1_200;
+    let write_macro = |base: u32| {
+        let mut source = format!(
+            "extern crate proc_macro;\n#[proc_macro]\npub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{\n    format!(\"{{}}u32\", f0({FUNCTIONS})).parse().unwrap()\n}}\nfn f{FUNCTIONS}(x: u32) -> u32 {{ x + {base} }}\n"
+        );
+        for index in 0..FUNCTIONS {
+            source += &format!(
+                "fn f{index}(x: u32) -> u32 {{ if x == 0 {{ {index} }} else {{ f{}(x - 1) }} }}\n",
+                index + 1
+            );
+        }
+        f.write("macros/src/lib.rs", &source);
+    };
+    let host = || {
+        let mut found = Vec::new();
+        let mut pending = vec![f.path().join("target")];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if let Some(host) = path
+                    .to_str()
+                    .and_then(|path| path.strip_suffix(".host-exports.json"))
+                {
+                    found.push(std::fs::read(host).unwrap());
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "one macro host");
+        found.remove(0)
+    };
+    let run = || {
+        let output = Command::new(f.path().join("target/flux/debug/app"))
+            .output()
+            .unwrap();
+        support::oracle::success(&output, "large macro host consumer");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    write_macro(7);
+    let one = f.invoke("build", "", &["-j1"]);
+    support::oracle::success(&one, "build with one job");
+    assert_eq!(run(), "7\n");
+    let expected = host();
+    std::fs::remove_dir_all(f.path().join("target")).unwrap();
+    let eight = f.invoke("build", "", &["-j8"]);
+    support::oracle::success(&eight, "build with eight jobs");
+    assert_eq!(run(), "7\n");
+    assert!(host() == expected, "the job count changed the host");
+    // The job count is no input of the host either.
+    let fresh = f.prepare("", &["-j1"]);
+    assert!(fresh.contains("fresh flux host"), "{fresh}");
+    write_macro(8);
+    let edited = f.invoke("build", "", &["-j8"]);
+    support::oracle::success(&edited, "build after an edit");
+    assert_eq!(run(), "8\n");
+    assert!(host() != expected, "the edit did not reach the host");
+}
+
 /// A script that runs as a JIT image sees what an executable would.
 #[test]
 fn build_scripts_see_their_own_process() {
