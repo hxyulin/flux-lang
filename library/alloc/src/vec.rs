@@ -385,13 +385,14 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     fn append_from<B: Allocator>(&mut self, other: &mut Vec<T, B>) {
+        let len = self.len;
         let count = other.len;
-        self.reserve(count);
+        self.buf.reserve(len, count);
         unsafe {
-            ptr::copy_nonoverlapping(other.as_ptr(), self.as_mut_ptr().add(self.len), count);
+            ptr::copy_nonoverlapping(other.as_ptr(), self.as_mut_ptr().add(len), count);
             other.set_len(0);
         }
-        self.len += count;
+        self.len = len + count;
     }
 
     /// Removes the elements in `range`, given by the iterator in turn;
@@ -591,16 +592,19 @@ impl<T, A: Allocator> Vec<T, A> {
     where
         T: Clone,
     {
-        self.reserve(other.len());
+        // The length is read once: the copied bytes could be it, as far as
+        // the backend can tell.
+        let len = self.len;
+        let count = other.len();
+        self.buf.reserve(len, count);
         if is_copy::<T>() {
-            let count = other.len();
             // SAFETY: `reserve` made room for `count` more elements, a
             // shared slice cannot overlap this vector's spare capacity,
             // and a `Copy` element's clone is its bytes.
             unsafe {
-                ptr::copy_nonoverlapping(other.as_ptr(), self.as_mut_ptr().add(self.len), count);
+                ptr::copy_nonoverlapping(other.as_ptr(), self.as_mut_ptr().add(len), count);
             }
-            self.len += count;
+            self.len = len + count;
             return;
         }
         for x in other.iter() {
