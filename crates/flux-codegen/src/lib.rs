@@ -451,6 +451,8 @@ fn compile_object_inner(
     let mut emission = keel_codegen::EmissionOptions::default();
     // As keel's own -O3 does. It also pairs loads and stores.
     emission.pressure_schedule = optimized_arm;
+    // Orders blocks by how often they probably run, panics last.
+    emission.place_blocks = optimized_arm;
     if panic_strategy == flux_mir::PanicStrategy::Unwind {
         emission.unwind_tables = keel_codegen::UnwindTables::All;
     }

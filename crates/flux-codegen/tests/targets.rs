@@ -512,6 +512,7 @@ fn batch_program(
     let mut emission = keel_codegen::EmissionOptions::default();
     let optimized_arm = tier == OptimizationTier::Full && target == Target::Aarch64AppleDarwin;
     emission.pressure_schedule = optimized_arm;
+    emission.place_blocks = optimized_arm;
     let allocator: &(dyn RegisterAllocator + Sync) = if optimized_arm {
         &CallSiteAllocator {
             base: AllocationTier::Bounded,

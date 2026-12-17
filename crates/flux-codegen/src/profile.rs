@@ -105,7 +105,7 @@ const INLINE_ROUND: [&str; 22] = [
 ];
 
 /// Vectorizes the loops that the rounds before it have laid bare.
-const VECTORIZE: [&str; 13] = [
+const VECTORIZE: [&str; 14] = [
     "gvn",
     "branch-facts",
     "simplify-cfg",
@@ -117,6 +117,7 @@ const VECTORIZE: [&str; 13] = [
     "adjacent-abs",
     "loop-unroll-exact",
     "fast-loop-dot",
+    "loop-jam",
     "loop-vectorize",
     "loop-reduce",
 ];
