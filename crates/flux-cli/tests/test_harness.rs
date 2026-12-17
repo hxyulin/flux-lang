@@ -471,3 +471,115 @@ fn package_tests_follow_target_settings() {
     assert!(stdout.contains("test in_directory ... ok"), "{stdout}");
     assert!(stdout.contains("test expands ... ok"), "{stdout}");
 }
+
+/// Every executable of a package builds before the first test runs, and those
+/// whose libraries exist build beside each other. Each must still be its own
+/// program, also where two packages name a test alike.
+#[test]
+fn several_executables_build_beside_each_other() {
+    let scratch = support::scratch::Scratch::new(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/package-several-executables"),
+    );
+    let root = scratch.path();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['other']\n[package]\nname='several'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    write(
+        "other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='other'\nversion='0.1.0'\n[[package]]\nname='several'\nversion='0.1.0'\n",
+    );
+    write("src/lib.rs", "pub fn value() -> u32 { 7 }\n");
+    // A program that links a native library uses its libraries in another form.
+    write(
+        "build.rs",
+        "fn main() { println!(\"cargo:rustc-link-arg-bin=c=-lz\"); }\n",
+    );
+    write("other/src/lib.rs", "pub fn value() -> u32 { 8 }\n");
+    let names = ["a", "b", "c", "d", "e"];
+    for name in names {
+        write(
+            &format!("src/bin/{name}.rs"),
+            &format!("fn main() {{ println!(\"{name} {{}}\", several::value()); }}\n"),
+        );
+        write(
+            &format!("tests/{name}.rs"),
+            &format!(
+                "#[test] fn {name}_is_itself() {{\n\
+                     assert_eq!(several::value(), 7);\n\
+                     for name in [\"a\", \"e\"] {{\n\
+                         let program = std::path::Path::new(env!(\"CARGO_BIN_EXE_{name}\")).with_file_name(name);\n\
+                         assert!(program.is_file(), \"every executable is built before a test runs\");\n\
+                     }}\n\
+                 }}\n"
+            ),
+        );
+    }
+    write(
+        "other/tests/a.rs",
+        "#[test] fn other_a_is_itself() { assert_eq!(other::value(), 8); }\n",
+    );
+    let flux = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flux"));
+        command
+            .args(args)
+            .args(["--offline", "--workspace", "--jobs=6"])
+            .env("FLUX_DAEMON", "0")
+            .current_dir(root);
+        support::process::run(&mut command, root, args[0], Duration::from_secs(120)).completed()
+    };
+    for (profile, directory) in [(&[][..], "debug"), (&["--release"][..], "release")] {
+        let output = flux(&[&["build"][..], profile].concat());
+        support::oracle::success(&output, "several programs");
+        for name in names {
+            let program = root.join("target/flux").join(directory).join(name);
+            let output = Command::new(program).output().unwrap();
+            assert_eq!(output.stdout, format!("{name} 7\n").as_bytes());
+        }
+        let output = flux(&[&["build"][..], profile].concat());
+        support::oracle::success(&output, "several fresh programs");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("Compiling"));
+    }
+
+    // A check covers every program too, and names the one with the error.
+    let checked = |value: &str| {
+        let text = format!("fn main() {{ let _value: u32 = {value}; }}\n");
+        write("src/bin/d.rs", &text);
+        flux(&["check"])
+    };
+    support::oracle::success(&checked("1"), "check of several programs");
+    let output = checked("\"\"");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("src/bin/d.rs"), "{stderr}");
+    support::oracle::success(&checked("2"), "check after the fix");
+
+    let output = flux(&["test"]);
+    support::oracle::success(&output, "several tests");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut rest = &*stdout;
+    for name in names {
+        let line = format!("test {name}_is_itself ... ok");
+        rest = (rest.split_once(&line))
+            .unwrap_or_else(|| panic!("no `{line}` in its place in {stdout}"))
+            .1;
+    }
+    assert!(stdout.contains("test other_a_is_itself ... ok"), "{stdout}");
+
+    // As with Cargo, no test runs when one does not compile.
+    write("tests/d.rs", "#[test] fn d() { let x: u32 = \"\"; }\n");
+    let output = flux(&["test"]);
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("test a_is_itself"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mismatched types"), "{stderr}");
+}

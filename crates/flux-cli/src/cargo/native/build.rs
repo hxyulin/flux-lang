@@ -319,6 +319,49 @@ fn compile_request(
     )
 }
 
+/// Executables of one build compile beside each other while the library files
+/// that they read stay below this size together. With five at once, programs
+/// with 20 to 51 MB of libraries took 11 to 23 times that size each.
+const PROGRAMS_INPUT: u64 = 256 * 1024 * 1024;
+
+/// The size of the libraries of the executables that compile at the moment.
+struct Programs {
+    input: std::sync::Mutex<u64>,
+    finished: std::sync::Condvar,
+}
+
+impl Programs {
+    /// Waits until a program with `input` bytes of libraries may compile. One
+    /// always may, whatever its size.
+    fn enter(&self, input: u64) -> impl Drop + '_ {
+        struct Leave<'a>(&'a Programs, u64);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                *self.0.lock() -= self.1;
+                self.0.finished.notify_all();
+            }
+        }
+        let mut compiling = self
+            .finished
+            .wait_while(self.lock(), |compiling| {
+                *compiling > 0 && *compiling + input > PROGRAMS_INPUT
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *compiling += input;
+        drop(compiling);
+        Leave(self, input)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        (self.input.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+static PROGRAMS: Programs = Programs {
+    input: std::sync::Mutex::new(0),
+    finished: std::sync::Condvar::new(),
+};
+
 fn compile_request_pipelined(
     request: &Request,
     artifacts: &FreshArtifacts,
@@ -402,6 +445,10 @@ fn compile_request_pipelined(
         request.replay_warnings();
         return Ok(true);
     }
+    let _program = (kind == CrateType::Bin && !request.check).then(|| {
+        let size = |file: &&Path| std::fs::metadata(file).map_or(0, |file| file.len());
+        PROGRAMS.enter(dependency_files.unwrap_or_default().iter().map(size).sum())
+    });
     if request.check {
         eprintln!("Checking {}", request.name);
     } else {

@@ -82,6 +82,15 @@ dependency state, forks runtime type identities and creates solver caches on
 its worker thread. Worker stacks reserve 8 MiB for recursive parsing and
 constant evaluation.
 
+The first executable of a build compiles the libraries. Executables that need
+no other library then compile beside each other: at most one for every three
+jobs, each with an equal share of them, and all borrow idle slots from one
+pool. They start only while the library files that they read stay below
+256 MiB together, because each holds its whole program in memory. Checks run
+beside each other in the same way, without that limit. A daemon handles
+executables in turn, since it keeps the state of the last one.
+Tests run when all executables are built, and documentation tests run last.
+
 Freshness records reuse complete crate artifacts and executables. Release
 executables, and those with native link inputs, cache checked dependency MIR,
 then lower one whole-program module, which large programs compile as cached

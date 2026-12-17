@@ -2615,79 +2615,86 @@ fn compile_plan(
     macro_server: &OnceLock<Result<PathBuf>>,
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<ExitCode> {
+    let plan = prepared.plan;
+    let kind = |root: usize| plan.units[root].target.kind.as_str();
+    // Packages of a workspace can have targets of one name, and then their
+    // executables share a path.
+    let path = |root: usize| (kind(root), plan.units[root].target.name.as_str());
+    // As in Cargo, the first test runs when every executable is built, and
+    // documentation tests run last.
+    let mut roots = plan.root_units.clone();
+    roots.sort_by_key(|&root| kind(root) == "doctest");
+    let mut roots = roots.as_slice();
+    // The libraries that the executables so far have built. Those of a library
+    // target have another form, and so have those of an executable that links
+    // native libraries.
+    let mut built = BTreeSet::new();
+    let libraries = |root: usize| {
+        let mut needed = needed_units(plan, root);
+        let script = |id: usize| {
+            let script = plan.units[id].build_script?;
+            prepared.outputs[script].script.as_ref()
+        };
+        let links = (needed.iter().filter_map(|&id| script(id)))
+            .any(|script| !script.linker.is_empty())
+            || script(root).is_some_and(|script| {
+                !script_link_arguments(script, &plan.units[root].target.name).is_empty()
+            });
+        needed.remove(&root);
+        needed.into_iter().map(move |id| (links, id))
+    };
+    let executable = |root: usize| matches!(kind(root), "bin" | "test" | "test-lib" | "test-bin");
+    let mut tests: Vec<usize> = Vec::new();
     let mut failed = false;
-    for &root in &prepared.plan.root_units {
-        let status = std::thread::scope(|scope| {
-            let mode = if cli.check_mode {
-                // Native macro catalogs are already prepared. The remaining
-                // target inputs can be assembled while the graph is checked.
-                let graph = if !cli.test_mode
-                    && prepared.macro_host_compiler == "flux"
-                    && prepared.plan.root_units.len() == 1
-                {
-                    super::build::check_graph::prefetch(scope, jobs)
-                } else {
-                    None
-                };
-                super::build::Mode::Check(graph)
-            } else {
-                let target = &prepared.plan.units[root].target;
-                let graph = if !cli.test_mode
-                    && prepared.macro_host_compiler == "flux"
-                    && early_libraries.is_empty()
-                    && prepared.plan.root_units.len() == 1
-                    && target.kind == "bin"
-                {
-                    super::build::preflight::prefetch(
-                        scope,
-                        &output_directory(prepared.plan, options).join(&target.name),
-                        jobs,
-                    )
-                } else {
-                    None
-                };
-                super::build::Mode::Build(graph)
+    while let Some(&root) = roots.first() {
+        if kind(root) == "doctest" || tests.iter().any(|&test| path(test) == path(root)) {
+            failed |= run_tests(prepared, options, cli, std::mem::take(&mut tests))?;
+        }
+        let mut beside = 1;
+        if jobs > 1 && !crate::daemon::serving() {
+            let mut paths: BTreeSet<_> = tests.iter().map(|&test| path(test)).collect();
+            let mut ready = |root: usize| {
+                executable(root)
+                    && libraries(root).all(|library| built.contains(&library))
+                    && paths.insert(path(root))
             };
-            compile_root(
+            beside = (roots.iter().take_while(|&&root| ready(root)).count()).max(1);
+        }
+        let (now, later) = roots.split_at(beside);
+        roots = later;
+        let status = if now.len() > 1 {
+            compile_roots(
+                prepared,
+                now,
+                options,
+                jobs,
+                cli.check_mode,
+                macro_server,
+                early_libraries,
+            )?
+        } else {
+            let status = compile_one_root(
                 prepared,
                 root,
                 options,
                 jobs,
-                mode,
+                cli,
                 macro_server,
                 early_libraries,
-                None,
-            )
-        })?;
+            )?;
+            if executable(root) {
+                built.extend(libraries(root));
+            }
+            status
+        };
         if status != ExitCode::SUCCESS {
             return Ok(status);
         }
-        if cli.test_mode
-            && !cli.check_mode
-            && prepared.plan.units[root].target.kind.starts_with("test")
-            && !cli.test_no_run
-        {
-            let plan = prepared.plan;
-            let unit = &plan.units[root];
-            let directory = output_directory(plan, options);
-            let script = unit
-                .build_script
-                .and_then(|id| prepared.outputs[id].script.as_ref());
-            let output = directory.join(format!("{}-{}", unit.target.kind, unit.target.name));
-            let mut command = Command::new(output);
-            clean_environment(&mut command);
-            command
-                .args(&cli.test_args)
-                .envs(unit_environment(plan, root, script)?)
-                .envs(binary_paths(plan, root, &directory))
-                .current_dir(package_directory(plan, root)?);
-            if crate::daemon::defer(&command, Some(101)) {
-                continue;
-            }
-            let status = command.status().map_err(|e| e.to_string())?;
-            failed |= !status.success();
+        if cli.test_mode && !cli.check_mode && !cli.test_no_run {
+            tests.extend(now.iter().filter(|&&root| kind(root).starts_with("test")));
         }
     }
+    failed |= run_tests(prepared, options, cli, tests)?;
     if let Some(args) = &cli.run_args {
         return run_binary(prepared, options, args);
     }
@@ -2696,6 +2703,179 @@ fn compile_plan(
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Compiles one root with the whole job budget.
+fn compile_one_root(
+    prepared: &Prepared<'_>,
+    root: usize,
+    options: crate::BuildOptions,
+    jobs: usize,
+    cli: &super::Options,
+    macro_server: &OnceLock<Result<PathBuf>>,
+    early_libraries: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<ExitCode> {
+    std::thread::scope(|scope| {
+        let mode = if cli.check_mode {
+            // Native macro catalogs are already prepared. The remaining
+            // target inputs can be assembled while the graph is checked.
+            let graph = if !cli.test_mode
+                && prepared.macro_host_compiler == "flux"
+                && prepared.plan.root_units.len() == 1
+            {
+                super::build::check_graph::prefetch(scope, jobs)
+            } else {
+                None
+            };
+            super::build::Mode::Check(graph)
+        } else {
+            let target = &prepared.plan.units[root].target;
+            let graph = if !cli.test_mode
+                && prepared.macro_host_compiler == "flux"
+                && early_libraries.is_empty()
+                && prepared.plan.root_units.len() == 1
+                && target.kind == "bin"
+            {
+                super::build::preflight::prefetch(
+                    scope,
+                    &output_directory(prepared.plan, options).join(&target.name),
+                    jobs,
+                )
+            } else {
+                None
+            };
+            super::build::Mode::Build(graph)
+        };
+        compile_root(
+            prepared,
+            root,
+            options,
+            jobs,
+            mode,
+            macro_server,
+            early_libraries,
+            None,
+        )
+    })
+}
+
+/// Compiles or checks executables whose libraries are all built beside each other. Much
+/// of the work on one program runs on one thread, so each gets a share of the
+/// job slots and borrows what the others leave idle.
+fn compile_roots(
+    prepared: &Prepared<'_>,
+    roots: &[usize],
+    options: crate::BuildOptions,
+    jobs: usize,
+    check: bool,
+    macro_server: &OnceLock<Result<PathBuf>>,
+    early_libraries: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<ExitCode> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let builders = roots.len().min(jobs.div_ceil(3));
+    let _pool = crate::backend_workers::open_pool(jobs);
+    let next = AtomicUsize::new(0);
+    let statuses = std::sync::Mutex::new(BTreeMap::new());
+    let strategy = crate::builtins::selected_strategy();
+    let build = || {
+        while let Some(&root) = roots.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let status = crate::builtins::strategy_scope(strategy).and_then(|_strategy| {
+                compile_root(
+                    prepared,
+                    root,
+                    options,
+                    (jobs / builders).max(1),
+                    if check {
+                        super::build::Mode::Check(None)
+                    } else {
+                        super::build::Mode::Build(None)
+                    },
+                    macro_server,
+                    early_libraries,
+                    None,
+                )
+            });
+            if !status
+                .as_ref()
+                .is_ok_and(|status| *status == ExitCode::SUCCESS)
+            {
+                // Later roots do not start. Those that compile now finish.
+                next.store(roots.len(), Ordering::Relaxed);
+            }
+            (statuses.lock().expect("root status lock poisoned")).insert(root, status);
+        }
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..builders {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, build)
+                .map_err(|error| format!("cannot start an executable's build: {error}"))?;
+        }
+        Ok(())
+    })?;
+    let mut statuses = statuses.into_inner().expect("root status lock poisoned");
+    // Report the first failure in the order of the roots.
+    for root in roots {
+        let status = statuses.remove(root).unwrap_or(Ok(ExitCode::SUCCESS))?;
+        if status != ExitCode::SUCCESS {
+            return Ok(status);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Runs test executables in turn. Returns whether one failed.
+fn run_tests(
+    prepared: &Prepared<'_>,
+    options: crate::BuildOptions,
+    cli: &super::Options,
+    tests: Vec<usize>,
+) -> Result<bool> {
+    let plan = prepared.plan;
+    let mut failed = false;
+    for root in tests {
+        let unit = &plan.units[root];
+        let directory = output_directory(plan, options);
+        let script = unit
+            .build_script
+            .and_then(|id| prepared.outputs[id].script.as_ref());
+        let output = directory.join(format!("{}-{}", unit.target.kind, unit.target.name));
+        let mut command = Command::new(output);
+        clean_environment(&mut command);
+        command
+            .args(&cli.test_args)
+            .envs(unit_environment(plan, root, script)?)
+            .envs(binary_paths(plan, root, &directory))
+            .current_dir(package_directory(plan, root)?);
+        if crate::daemon::defer(&command, Some(101)) {
+            continue;
+        }
+        let status = command.status().map_err(|e| e.to_string())?;
+        failed |= !status.success();
+    }
+    Ok(failed)
+}
+
+/// The link arguments that a package's build script gives its target `name`.
+fn script_link_arguments(script: &ScriptOutput, name: &str) -> Vec<String> {
+    (script.link_args.iter())
+        .filter(|(target, _)| target.as_ref().is_none_or(|target| target == name))
+        .map(|(_, argument)| argument.clone())
+        .collect()
+}
+
+/// `root` and every unit that it needs, directly or not.
+fn needed_units(plan: &Plan, root: usize) -> BTreeSet<usize> {
+    let mut needed = BTreeSet::new();
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if needed.insert(id) {
+            pending.extend(prerequisites(plan, id));
+        }
+    }
+    needed
 }
 
 /// Runs the one binary `flux run` built, in the current directory.
@@ -2862,13 +3042,7 @@ fn compile_root(
     if plan.units[root_unit].target.kind == "proc-macro" {
         return Ok(ExitCode::SUCCESS);
     }
-    let mut needed = BTreeSet::new();
-    let mut pending = vec![root_unit];
-    while let Some(id) = pending.pop() {
-        if needed.insert(id) {
-            pending.extend(prerequisites(plan, id));
-        }
-    }
+    let needed = needed_units(plan, root_unit);
     let target_imports: BTreeSet<_> = plan
         .units
         .iter()
@@ -3029,10 +3203,7 @@ fn compile_root(
         "bin" | "test" | "test-lib" | "test-bin"
     );
     if let Some(script) = (binary.build_script).and_then(|i| prepared.outputs[i].script.as_ref()) {
-        let arguments: Vec<String> = (script.link_args.iter())
-            .filter(|(name, _)| name.as_ref().is_none_or(|n| *n == binary.target.name))
-            .map(|(_, argument)| argument.clone())
-            .collect();
+        let arguments = script_link_arguments(script, &binary.target.name);
         crate::cargo::link_arguments(&mut native, &arguments, package_directory(plan, root_unit)?)?;
     }
     let name = if library {

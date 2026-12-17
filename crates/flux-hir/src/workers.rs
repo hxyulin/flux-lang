@@ -40,12 +40,14 @@ pub fn release_helpers() {
 /// scheduler never waits for them: it reserves slots as jobs become ready,
 /// and borrowers take no new slot while the graph uses them all.
 struct Pool {
+    graphs: usize,
     capacity: usize,
     reserved: usize,
     borrowed: usize,
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool {
+    graphs: 0,
     capacity: 0,
     reserved: 0,
     borrowed: 0,
@@ -57,18 +59,23 @@ fn pool() -> MutexGuard<'static, Pool> {
 }
 
 /// Opens the pool of a crate graph with `capacity` slots until the guard drops.
+/// Graphs that build at the same time share one pool, as large as the largest
+/// of them asked for.
 pub fn open_pool(capacity: usize) -> impl Drop {
     struct Close;
     impl Drop for Close {
         fn drop(&mut self) {
             let mut pool = pool();
-            pool.capacity = 0;
-            pool.reserved = 0;
+            pool.graphs -= 1;
+            if pool.graphs == 0 {
+                pool.capacity = 0;
+                pool.reserved = 0;
+            }
         }
     }
     let mut pool = pool();
-    pool.capacity = capacity;
-    pool.reserved = 0;
+    pool.graphs += 1;
+    pool.capacity = pool.capacity.max(capacity);
     Close
 }
 
@@ -220,6 +227,26 @@ mod tests {
         unreserve(3);
         let slots: Vec<_> = (0..3).map_while(|_| borrow(now)).collect();
         assert_eq!(slots.len(), 3);
+    }
+
+    #[test]
+    fn graphs_that_build_together_share_the_pool() {
+        let _graph = GRAPH.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Duration::ZERO;
+        let outer = open_pool(3);
+        reserve(1);
+        let inner = open_pool(1);
+        reserve(1);
+        assert_eq!(pool_capacity(), 3);
+        let slot = borrow(now).expect("one slot of three is idle");
+        assert!(borrow(now).is_none());
+        unreserve(1);
+        drop(inner);
+        assert_eq!(pool_capacity(), 3, "the outer graph still builds");
+        assert!(borrow(now).is_some());
+        drop((slot, outer));
+        assert_eq!(pool_capacity(), 0);
+        assert!(borrow(now).is_none());
     }
 
     /// Runs `jobs` jobs and returns the number of helpers.
