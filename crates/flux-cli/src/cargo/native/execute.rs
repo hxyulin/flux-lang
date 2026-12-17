@@ -2822,6 +2822,7 @@ fn compile_roots(
 
     let builders = roots.len().min(jobs.div_ceil(3));
     let _pool = crate::backend_workers::open_pool(jobs);
+    let _instances = (!check).then(flux_codegen::share_instances);
     let next = AtomicUsize::new(0);
     let statuses = std::sync::Mutex::new(BTreeMap::new());
     let strategy = crate::builtins::selected_strategy();

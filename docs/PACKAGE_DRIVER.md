@@ -758,6 +758,10 @@ instances without reading the bodies that did not change.
 `FLUX_LOWERING_SUMMARIES=verify` also scans every instance and lowers every
 summarized definition, and compares both with what the last build kept.
 
+Release executables that one build compiles beside each other lower the
+instances they have in common once. `FLUX_SHARED_LOWERING=0` lowers them in each
+executable, and `FLUX_SHARED_LOWERING=verify` also compares the results.
+
 Between requests the daemon also keeps what it read from files that have not
 changed for two seconds: source and executable hashes, artifact identities and
 freshness records. Each entry is reused only while the file's device, inode,

@@ -43,11 +43,13 @@ mod library_collection;
 mod library_ir;
 mod mangle;
 mod neon_asm;
+mod pool;
 mod reuse;
 mod simd;
 mod storage;
 pub use lazy::{SummaryRecord, lower_summarized};
 pub use library_ir::{LibraryCode, LibraryEdit, closure_source_positions};
+pub use pool::{SharedLowering, share_instances};
 pub use reuse::{COVERED, ProgramReuse, StoreSummaries, StoredSummaries, enable as enable_reuse};
 mod popped_payload;
 mod push_slots;
@@ -484,6 +486,36 @@ pub fn lower_program(
     Ok(lowered)
 }
 
+/// Lowers an optimized whole program that takes the instances it has in
+/// common with the other programs of its build from the first one that lowers
+/// them, while [`share_instances`] is in force. The result is the same as from
+/// [`lower_program`].
+///
+/// # Errors
+/// Returns the same diagnostics as [`lower_program`].
+pub fn lower_shared_program(
+    hir: &Hir,
+    typed: &TypedFile,
+    mir: &FileMir,
+    identities: &[(flux_hir::CrateId, [u8; 32])],
+    optimization: crate::ObjectOptimization,
+    timings: Option<&mut LoweringTimings>,
+    shared: SharedLowering,
+) -> Result<LoweredCrate, Vec<Diagnostic>> {
+    lower_inner(
+        hir,
+        typed,
+        mir,
+        LowerOptions {
+            timings,
+            program: Some(identities),
+            optimization: Some(optimization),
+            shared: Some(shared),
+            ..LowerOptions::default()
+        },
+    )
+}
+
 /// Lowers a fast-build program with edit-stable source symbols and the reified Rust ABI.
 ///
 /// Source-owned definitions use query identities; imported and built-in symbols
@@ -555,6 +587,7 @@ struct LowerOptions<'a> {
     inline_small_builtins: bool,
     optimization: Option<crate::ObjectOptimization>,
     reuse: Option<&'a ProgramReuse<'a>>,
+    shared: Option<SharedLowering>,
     /// Lower every instance, whatever the last build kept.
     fresh: bool,
     /// Lower only these instances of a program whose instances are known.
@@ -578,6 +611,7 @@ impl Default for LowerOptions<'_> {
             inline_small_builtins: false,
             optimization: None,
             reuse: None,
+            shared: None,
             fresh: false,
             subset: None,
             library_reachability: None,
@@ -803,6 +837,7 @@ fn lower_inner(
         inline_small_builtins,
         optimization,
         reuse,
+        shared: shared_lowering,
         fresh,
         subset,
         library_reachability,
@@ -1892,6 +1927,7 @@ fn lower_inner(
             naming,
             subset.instances,
             workers,
+            false,
             None,
             None,
         );
@@ -1988,17 +2024,64 @@ fn lower_inner(
         };
         reuse::Session::start(reuse, last.clone(), &collected, reified)
     });
+    let role = match shared_lowering {
+        Some(shared) if program.is_some() && optimized && compilation.is_none() => {
+            pool::join(shared.environment)
+        }
+        _ => pool::Role::Alone,
+    };
+    let pooled = match &role {
+        pool::Role::Follow(pool) => Some((pool, pool.select(&ctx, main_crate[0], &owned))),
+        _ => None,
+    };
+    let verify = shared_lowering.is_some_and(|shared| shared.verify);
+    let missing: Option<Vec<Instance>> = pooled.as_ref().filter(|_| !verify).map(|(_, taken)| {
+        (owned.iter().zip(taken))
+            .filter(|&(_, taken)| !taken)
+            .map(|(&instance, _)| instance)
+            .collect()
+    });
     let records;
     (module.functions, records) = instances::lower(
         &mut ctx,
         inputs,
         symbols.naming,
-        &owned,
+        missing.as_deref().unwrap_or(&owned),
         workers,
+        matches!(role, pool::Role::Lead(_)),
         timings.as_deref_mut(),
         (session.as_ref()).map(|(session, _)| (session, &owned_nodes[..])),
     );
     check_decoded(mir)?;
+    if let Some((pool, taken)) = pooled {
+        if timings.is_some() {
+            let taken = taken.iter().filter(|&&taken| taken).count();
+            eprintln!(
+                "{taken} of {} instances lowered by another executable",
+                owned.len()
+            );
+        }
+        if verify {
+            let differences = pool.differences(&ctx, &owned, &taken, &module.functions);
+            assert!(
+                differences.is_empty(),
+                "another executable lowered {} definitions differently: {:?}",
+                differences.len(),
+                &differences[..differences.len().min(8)]
+            );
+        } else {
+            let lowered = std::mem::take(&mut module.functions);
+            module.functions = pool.take(&mut ctx, &owned, &taken, lowered);
+        }
+    }
+    if let pool::Role::Lead(lead) = role
+        && ctx.evaluator.failures.is_empty()
+        && ctx.data_errors.is_empty()
+    {
+        crate::workers::with_idle_slots(std::time::Duration::ZERO, || {
+            lead.publish(|| pool::Pool::new(&ctx, main_crate[0], &owned, &module.functions));
+        });
+    }
     let instance_functions = module.functions.len();
     let mut own = (program.is_some() && optimized).then(|| {
         let shared = shared::SharedInstances::new(items, &main_crate);

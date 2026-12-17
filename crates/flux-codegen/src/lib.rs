@@ -41,12 +41,12 @@ pub use keel_opt::OptimizationTier;
 pub use lower::{
     COVERED, Compilation, LibraryCode, LibraryEdit, LibraryReachability, LoweredCrate,
     LoweringTimings, NativeDefinitions, NativeRootPlan, NativeRootReuse, OutputKind, ProgramReuse,
-    SharedDefinitions, StoreSummaries, StoredSummaries, SummaryRecord, closure_source_positions,
+    SharedDefinitions, SharedLowering, StoreSummaries, StoredSummaries, SummaryRecord, closure_source_positions,
     enable_reuse, lower_crate, lower_crate_with_requirements, lower_linked_executable,
     lower_module, lower_native_entry, lower_native_object, lower_native_object_with_ordinals,
-    lower_partitioned_crate, lower_program, lower_summarized, lower_with_library_roots,
-    lower_with_native_definitions, lower_with_optimization, lower_with_requirements_and_timings,
-    lower_with_timings,
+    lower_partitioned_crate, lower_program, lower_shared_program, lower_summarized,
+    lower_with_library_roots, lower_with_native_definitions, lower_with_optimization,
+    lower_with_requirements_and_timings, lower_with_timings, share_instances,
 };
 pub use native::{NativeLink, NativeLinkInputs};
 pub use partition::{

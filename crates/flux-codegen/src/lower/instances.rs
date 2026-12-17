@@ -12,6 +12,9 @@ use super::*;
 /// How many instances a worker takes at a time.
 const CHUNK: usize = 32;
 
+/// How much work each thread on a borrowed slot must find.
+const CHUNKS_PER_HELPER: usize = 4;
+
 /// What became of one instance of a program that records summaries.
 pub(super) struct Record {
     pub(super) name: reuse::InstanceName,
@@ -25,16 +28,21 @@ pub(super) struct Record {
 
 /// Lowers `instances` in order. `ctx` then knows everything they refer to.
 ///
+/// With `borrow`, it also uses the job slots that the crate graph leaves idle,
+/// as soon as there are any.
+///
 /// With `reuse`, an instance that the last build lowered from the same
 /// inputs gets a function without a body for each of its entries in that
 /// build's table, and the result has a [`Record`] for every instance. `reuse`
 /// also has the node of each instance in the program's graph, or no nodes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lower<'a>(
     ctx: &mut Ctx<'a>,
     inputs: Inputs<'a>,
     naming: Naming<'a>,
     instances: &[Instance],
     workers: usize,
+    borrow: bool,
     mut timings: Option<&mut LoweringTimings>,
     reuse: Option<(&reuse::Session<'_>, &[u32])>,
 ) -> (Vec<Function>, Vec<Record>) {
@@ -43,18 +51,44 @@ pub(super) fn lower<'a>(
     let mut chunks = std::thread::scope(|scope| {
         let mut helpers = Vec::new();
         let next = &next;
-        for _ in 1..workers {
-            let definitions = ctx.symbols.definitions.borrow().fork();
-            let helper = std::thread::Builder::new()
-                .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, move || {
-                    help(inputs, naming, definitions, instances, next, reuse)
-                });
-            // The calling worker can finish all remaining instances.
-            let Ok(helper) = helper else { break };
-            helpers.push(helper);
-        }
-        let mut chunks = drain(ctx, instances, next, timings.as_deref_mut(), reuse);
+        let mut start_helpers = |ctx: &Ctx<'a>| {
+            let left = (instances.len()).saturating_sub(next.load(Ordering::Relaxed));
+            loop {
+                let slot = if helpers.len() + 1 < workers {
+                    None
+                } else if borrow
+                    && helpers.len() + 1 < left / (CHUNKS_PER_HELPER * CHUNK)
+                    && let Some(slot) = crate::workers::borrow(std::time::Duration::ZERO)
+                {
+                    Some(slot)
+                } else {
+                    break;
+                };
+                let definitions = ctx.symbols.definitions.borrow().fork();
+                let helper = std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let _slot = slot;
+                        help(inputs, naming, definitions, instances, next, reuse)
+                    });
+                // The calling worker can finish all remaining instances.
+                let Ok(helper) = helper else { break };
+                helpers.push(helper);
+            }
+        };
+        start_helpers(ctx);
+        let mut chunks = drain(
+            ctx,
+            instances,
+            next,
+            timings.as_deref_mut(),
+            reuse,
+            &mut |ctx| {
+                if borrow {
+                    start_helpers(ctx);
+                }
+            },
+        );
         for helper in helpers {
             let (lowered, part) = helper.join().expect("lowering worker panicked");
             chunks.extend(lowered);
@@ -82,15 +116,17 @@ struct Chunk {
     records: Vec<Record>,
 }
 
-fn drain(
-    ctx: &mut Ctx<'_>,
+fn drain<'a>(
+    ctx: &mut Ctx<'a>,
     instances: &[Instance],
     next: &AtomicUsize,
     mut timings: Option<&mut LoweringTimings>,
     reuse: Option<(&reuse::Session<'_>, &[u32])>,
+    before: &mut dyn FnMut(&Ctx<'a>),
 ) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     loop {
+        before(ctx);
         let start = next.fetch_add(CHUNK, Ordering::Relaxed);
         if start >= instances.len() {
             return chunks;
@@ -223,7 +259,7 @@ fn help<'a>(
     let symbols = Symbols::new(naming, definitions);
     let names = |id: flux_hir::ConstId| items.const_name(id);
     let mut ctx = Ctx::new(inputs, &symbols, &names);
-    let chunks = drain(&mut ctx, instances, next, None, reuse);
+    let chunks = drain(&mut ctx, instances, next, None, reuse, &mut |_| {});
     let mut part = Part::take(&mut ctx);
     if ctx
         .compilation

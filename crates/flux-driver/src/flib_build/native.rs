@@ -136,8 +136,23 @@ pub(super) fn lower_native(
                 fresh: false,
                 verify: summaries == crate::backend_units::SummaryMode::Verify,
             });
+        let shared = if partitioned_program && options.release() {
+            shared_lowering(&hir.items, options, own, dependencies, identities)?
+        } else {
+            None
+        };
         let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
-            if partitioned_program {
+            if let Some(shared) = shared {
+                flux_codegen::lower_shared_program(
+                    hir,
+                    typed,
+                    mir,
+                    identities,
+                    optimization,
+                    parts,
+                    shared,
+                )
+            } else if partitioned_program {
                 flux_codegen::lower_program(
                     hir,
                     typed,
@@ -178,4 +193,49 @@ pub(super) fn lower_native(
         lowered,
         symbols: imported_symbols,
     })
+}
+
+/// How the executables of one build share the instances of their libraries.
+/// `0` turns that off, and `verify` lowers them in each executable and
+/// compares them.
+const SHARED_VARIABLE: &str = "FLUX_SHARED_LOWERING";
+
+/// What an executable has in common with the others that can share lowered
+/// instances with it. `None` if it shares nothing.
+fn shared_lowering(
+    items: &flux_hir::ItemTree,
+    options: BuildOptions,
+    own: flux_hir::CrateId,
+    dependencies: &[semantic::Dependency],
+    identities: &[(flux_hir::CrateId, [u8; 32])],
+) -> Result<Option<flux_codegen::SharedLowering>, String> {
+    let verify = match std::env::var(SHARED_VARIABLE).as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("1") => false,
+        Ok("0") => return Ok(None),
+        Ok("verify") => true,
+        _ => return Err(format!("{SHARED_VARIABLE} must be `0`, `1` or `verify`")),
+    };
+    // Every other crate needs an identity here.
+    if dependencies.len() + 1 != items.crates.len() {
+        return Ok(None);
+    }
+    let mut e = Encoder::new();
+    let encode = |result: Result<(), flux_hir::flib::Error>| result.map_err(|e| e.to_string());
+    encode("flux-shared-lowering-v1".encode(&mut e))?;
+    let builtins = crate::builtins::payload_checksum();
+    encode(builtins.as_ref().map(|hash| hash.as_slice()).encode(&mut e))?;
+    encode(format!("{options:?}").encode(&mut e))?;
+    encode(own.0.encode(&mut e))?;
+    for dependency in dependencies {
+        encode(dependency.krate.0.encode(&mut e))?;
+        encode(dependency.content.as_slice().encode(&mut e))?;
+    }
+    for (krate, identity) in identities.iter().filter(|(krate, _)| *krate != own) {
+        encode(krate.0.encode(&mut e))?;
+        encode(identity.as_slice().encode(&mut e))?;
+    }
+    Ok(Some(flux_codegen::SharedLowering {
+        environment: crate::flib::digest(&e.into_bytes()),
+        verify,
+    }))
 }

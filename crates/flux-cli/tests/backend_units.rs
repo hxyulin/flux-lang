@@ -863,14 +863,19 @@ fn executables_of_a_package_share_the_units_of_their_libraries() {
     let library = "pub fn words(text: &str) -> Vec<String> { \
                        let mut words: Vec<_> = text.split(' ').map(str::to_owned).collect(); \
                        words.sort(); words }\n\
-                   pub fn total(values: &[f64]) -> f64 { values.iter().map(|v| v * 2.0).sum() }\n";
+                   pub fn total(values: &[f64]) -> f64 { values.iter().map(|v| v * 2.0).sum() }\n\
+                   #[track_caller] pub fn one(n: f64) -> f64 { assert!(n > 0.0); total(&[n]) }\n\
+                   pub fn two(n: f64) -> f64 { one(n) + total(&[n]) }\n";
     std::fs::write(root.join("src/lib.rs"), library).unwrap();
-    // Each has a type of its own, so some instances differ, and the last one
-    // uses less of the library.
+    // Each has a type of its own, so some instances differ. The last one uses
+    // less of the library, and only the others take the address of functions
+    // that the library calls.
     let program = |word: &str, both: bool| {
         let total = match both {
-            true => "shared_units::total(&[1.5, 2.5])",
-            false => "0.5",
+            true => {
+                "[shared_units::one, shared_units::two].map(|f: fn(f64) -> f64| f(1.0))[1] + 4.0"
+            }
+            false => "shared_units::two(0.125)",
         };
         format!(
             "#[derive(Debug, Clone, PartialEq)] struct Own(String);\n\
@@ -890,13 +895,16 @@ fn executables_of_a_package_share_the_units_of_their_libraries() {
         support::oracle::success(&output, name);
         String::from_utf8(output.stdout).unwrap()
     };
+    let lowering = std::cell::Cell::new("verify");
     let run_build = |arguments: &[&str]| {
         support::process::run(
             Command::new(env!("CARGO_BIN_EXE_flux"))
                 .args(["build", "--offline", "--release", "--manifest-path"])
                 .arg(root.join("Cargo.toml"))
                 .args(arguments)
-                .env("FLUX_BACKEND_UNITS", "16"),
+                .env("FLUX_BACKEND_UNITS", "16")
+                // What one executable lowers for the others, they check.
+                .env("FLUX_SHARED_LOWERING", lowering.get()),
             root,
             "build",
             Duration::from_secs(300),
@@ -925,7 +933,12 @@ fn executables_of_a_package_share_the_units_of_their_libraries() {
     let shared = first[0].intersection(&first[1]).count();
     assert!(shared >= 12, "{shared} of {}", first[0].len());
     assert!(first[0] != first[1]);
-    // Every executable alone gets the units it got beside the others.
+    // Every executable gets the same units if it copies what another one
+    // lowered, and if it compiles alone.
+    lowering.set("1");
+    std::fs::remove_dir_all(&release).unwrap();
+    build(&["-j6"]);
+    assert_eq!(stored(), first);
     std::fs::remove_dir_all(&release).unwrap();
     for name in ["third", "second", "first"] {
         let log = build(&["-j1", "--bin", name]);
@@ -983,7 +996,7 @@ fn executables_of_a_package_share_the_units_of_their_libraries() {
     // An edit of the library reaches all of them.
     std::fs::write(&path, library.replace("v * 2.0", "v * 4.0")).unwrap();
     build(&["-j6"]);
-    for (name, total) in [("first", "16"), ("second", "16"), ("third", "0.5")] {
+    for (name, total) in [("first", "12"), ("second", "12"), ("third", "1")] {
         assert!(run(name).ends_with(&format!("] {total}\n")), "{name}");
     }
     stored();

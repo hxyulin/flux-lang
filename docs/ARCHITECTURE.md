@@ -213,6 +213,19 @@ they wait. An object ends in its own hash, which each use checks. A list per
 executable names its units. The last program of a process that closes the store
 removes the objects that no list names.
 
+Release executables that compile beside each other also lower what they have in
+common once (`flux-codegen/src/lower/pool.rs`). The first one that has collected
+its instances lowers them, on every job slot that the others give back, and
+publishes those that name nothing of its own crate. The others copy the ones
+they need, with the generated functions and the data that those reach, and lower
+the rest. This needs equal dependencies, in contents and order, and then every
+id outside an executable's own crate is equal too. Lowering an instance also
+reads whether it and its callees are reified, and the signature that the program
+declares for a C function. An instance is not copied if it refers to a name for
+which these differ. A copied program is therefore equal to the one lowered
+alone. `FLUX_SHARED_LOWERING=verify` lowers everything in each executable and
+stops if a copy would differ, and `0` turns copying off.
+
 In an optimized whole program, what names the executable's own crate has units
 of its own, one for every 32 such functions, rounded up to a power of two. This
 covers the instances over its types and the constants and generated functions
