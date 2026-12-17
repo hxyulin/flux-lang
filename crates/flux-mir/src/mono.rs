@@ -17,6 +17,7 @@
 //! the type calls.
 
 mod ahead;
+pub mod graph;
 mod unwind;
 
 use std::borrow::Cow;
@@ -28,6 +29,8 @@ use flux_hir::{Diagnostic, FunctionId, Hir, ItemTree, StructId};
 use flux_intern::Symbol;
 pub use flux_ty::Instance;
 use flux_ty::{GenericArgs, Mutability, Signatures, Ty, TyKind};
+
+use graph::{ABSENT, Graph, Replay, Replayed};
 
 use crate::{
     AssertMessage, BasicBlock, BasicBlockData, Body, Constant, FileMir, Local, LocalDecl,
@@ -41,49 +44,220 @@ const RECURSION_LIMIT: usize = 128;
 /// How the collection reached an instance.
 #[derive(Clone, Copy)]
 struct Chain {
-    length: usize,
-    caller: Option<Instance>,
+    length: u32,
+    /// The index of the instance it was found in, or [`ABSENT`] for a root.
+    caller: u32,
 }
 
-impl Chain {
-    const ROOT: Self = Self {
-        length: 0,
-        caller: None,
-    };
+/// The instances found so far. Each instance that something uses has a
+/// number, its node: the last build's graph has the first ones.
+struct Found<'a> {
+    hir: &'a Hir,
+    replay: Option<Replay<'a>>,
+    replayed: Replayed,
+    /// In the order they were reached.
+    instances: Vec<Instance>,
+    chains: Vec<Chain>,
+    /// The node of each instance.
+    nodes: Vec<u32>,
+    /// Whether the last build found what each instance uses.
+    known: Vec<bool>,
+    /// The index of each node in `instances`, or [`ABSENT`].
+    places: Vec<u32>,
+    /// Whether each node's address is taken.
+    reified: Vec<bool>,
+    /// The nodes that the graph of the last build lacks.
+    added: FxHashMap<Instance, u32>,
 }
 
-/// Adds `callee`, found in `caller` at `range`, unless it is known.
-fn reach(
-    hir: &Hir,
-    chains: &mut FxHashMap<Instance, Chain>,
-    instances: &mut Vec<Instance>,
-    caller: Instance,
-    callee: Instance,
-    file: flux_hir::FileId,
-    range: flux_syntax::TextRange,
-) -> Result<(), Diagnostic> {
-    if chains.contains_key(&callee) {
-        return Ok(());
+impl<'a> Found<'a> {
+    fn new(hir: &'a Hir, replay: Option<Replay<'a>>) -> Self {
+        let graph = replay.and_then(|replay| replay.graph);
+        let nodes = graph.map_or(0, |graph| graph.nodes.len());
+        Found {
+            hir,
+            replay,
+            replayed: Replayed::new(graph),
+            instances: Vec::with_capacity(nodes),
+            chains: Vec::with_capacity(nodes),
+            nodes: Vec::with_capacity(nodes),
+            known: Vec::with_capacity(nodes),
+            places: vec![ABSENT; nodes],
+            reified: vec![false; nodes],
+            added: FxHashMap::default(),
+        }
     }
-    let length = chains[&caller].length + 1;
-    if length > RECURSION_LIMIT
-        && std::iter::successors(Some(caller), |instance| chains[instance].caller)
-            .filter(|instance| instance.function == callee.function)
-            .count()
-            > RECURSION_LIMIT
-    {
-        let message = format!(
-            "reached the recursion limit while instantiating `{}`",
-            instance_name(hir, callee)
-        );
-        let mut d = Diagnostic::new(range, message);
-        d.file = file;
-        return Err(d);
+
+    fn graph(&self) -> Option<&'a Graph> {
+        self.replay?.graph.map(|graph| &**graph)
     }
-    let caller = Some(caller);
-    chains.insert(callee, Chain { length, caller });
-    instances.push(callee);
-    Ok(())
+
+    fn node(&mut self, instance: Instance) -> u32 {
+        if let Some(&node) = self.graph().and_then(|graph| graph.index.get(&instance)) {
+            return node;
+        }
+        let next = self.places.len() as u32;
+        let node = *self.added.entry(instance).or_insert(next);
+        if node == next {
+            self.places.push(ABSENT);
+            self.reified.push(false);
+            if self.replay.is_some() {
+                self.replayed.add(instance);
+            }
+        }
+        node
+    }
+
+    fn root(&mut self, instance: Instance) {
+        let node = self.node(instance);
+        if self.places[node as usize] == ABSENT {
+            let chain = Chain {
+                length: 0,
+                caller: ABSENT,
+            };
+            self.push(node, instance, chain);
+        }
+    }
+
+    fn push(&mut self, node: u32, instance: Instance, chain: Chain) {
+        self.places[node as usize] = self.instances.len() as u32;
+        self.instances.push(instance);
+        self.chains.push(chain);
+        self.nodes.push(node);
+        self.known.push(false);
+    }
+
+    fn reify(&mut self, instance: Instance) {
+        let node = self.node(instance);
+        self.reified[node as usize] = true;
+    }
+
+    /// Adds the instance `callee` of `node`, found in the instance at index
+    /// `caller`, unless it is known. Returns whether the chain stays within
+    /// the recursion limit.
+    fn reach(&mut self, caller: usize, node: u32, callee: Instance) -> bool {
+        if self.places[node as usize] != ABSENT {
+            return true;
+        }
+        let length = self.chains[caller].length + 1;
+        let caller = caller as u32;
+        if length as usize > RECURSION_LIMIT {
+            let callers = std::iter::successors(Some(caller), |&index| {
+                Some(self.chains[index as usize].caller).filter(|&caller| caller != ABSENT)
+            });
+            if callers
+                .filter(|&index| self.instances[index as usize].function == callee.function)
+                .count()
+                > RECURSION_LIMIT
+            {
+                return false;
+            }
+        }
+        self.push(node, callee, Chain { length, caller });
+        true
+    }
+
+    /// What the last build found in the instance at `index`, if its body is
+    /// unchanged.
+    fn last_uses(&self, index: usize) -> Option<&'a [u32]> {
+        let replay = self.replay?;
+        let node = self.nodes[index];
+        let graph = replay
+            .graph
+            .filter(|graph| (node as usize) < graph.nodes.len())?;
+        graph.uses(node, (replay.body)(self.instances[index].function))
+    }
+
+    /// Adds the `uses` of the instance at `index`, which the last build
+    /// found. Returns whether every chain stays within the recursion limit.
+    fn merge_known(&mut self, index: usize, uses: &[u32]) -> bool {
+        let graph = self.graph().expect("only a graph has known uses");
+        self.known[index] = uses.iter().all(|&target| {
+            let node = target & !graph::REIFIED;
+            if target & graph::REIFIED != 0 {
+                self.reified[node as usize] = true;
+                return true;
+            }
+            self.reach(index, node, graph.nodes[node as usize])
+        });
+        self.known[index]
+    }
+
+    /// Adds what a scan of the instance at `index` found.
+    fn merge(&mut self, index: usize, uses: Uses) -> Result<(), Diagnostic> {
+        let mut targets = Vec::with_capacity(match self.replay {
+            Some(_) => uses.found.len(),
+            None => 0,
+        });
+        for used in uses.found {
+            let target = match used {
+                Use::Reified(instance) => {
+                    let node = self.node(instance);
+                    self.reified[node as usize] = true;
+                    node | graph::REIFIED
+                }
+                Use::Reached(callee, range) => {
+                    let node = self.node(callee);
+                    if !self.reach(index, node, callee) {
+                        let message = format!(
+                            "reached the recursion limit while instantiating `{}`",
+                            instance_name(self.hir, callee)
+                        );
+                        let mut d = Diagnostic::new(range, message);
+                        d.file = uses.file;
+                        return Err(d);
+                    }
+                    node
+                }
+            };
+            if self.replay.is_some() {
+                targets.push(target);
+            }
+        }
+        if let Some(error) = uses.error {
+            return Err(error);
+        }
+        if let Some(replay) = self.replay {
+            let body = (replay.body)(self.instances[index].function);
+            self.replayed
+                .scanned(self.nodes[index], body, targets.into_iter());
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        const_values: FxHashMap<flux_ty::ConstInstance, crate::eval::Value>,
+    ) -> Collected {
+        let graph = self.graph();
+        let known = graph.map_or(0, |graph| graph.nodes.len());
+        let mut added = vec![None; self.places.len() - known];
+        for (instance, node) in self.added {
+            added[node as usize - known] = Some(instance);
+        }
+        let mut reified = Vec::new();
+        let mut taken = FxHashSet::default();
+        for (node, _) in self.reified.iter().enumerate().filter(|(_, taken)| **taken) {
+            reified.push(node as u32);
+            taken.insert(match node.checked_sub(known) {
+                Some(index) => added[index].expect("every added node has an instance"),
+                None => graph.expect("a node of the graph").nodes[node],
+            });
+        }
+        let replayed = self.replay.map(|_| {
+            let mut replayed = self.replayed;
+            replayed.nodes = self.nodes;
+            replayed.known = self.known;
+            replayed.reified = reified;
+            replayed
+        });
+        Collected {
+            instances: self.instances,
+            reified: taken,
+            const_values,
+            replayed,
+        }
+    }
 }
 
 /// The owning call uses an ordinary sized helper, or the object's owning slot.
@@ -285,7 +459,10 @@ pub struct Collected {
     pub instances: Vec<Instance>,
     pub reified: FxHashSet<Instance>,
     /// Constants evaluated after their reachable caller supplies concrete arguments.
+    /// The ones that only known instances use are missing.
     pub const_values: FxHashMap<flux_ty::ConstInstance, crate::eval::Value>,
+    /// What the next build can take, if the collection had a [`Replay`].
+    pub replayed: Option<Replayed>,
 }
 
 /// [`collect`] on `workers` threads, with the instances whose address is taken.
@@ -295,7 +472,30 @@ pub fn collect_all(
     mir: &FileMir,
     workers: usize,
 ) -> Result<Collected, Diagnostic> {
-    collect_roots(hir, sigs, mir, None, &[], StaticRoots::All, None, workers)
+    collect_program(hir, sigs, mir, workers, None)
+}
+
+/// [`collect_all`], which takes from `replay` what the last build of the
+/// program found in the instances whose bodies are unchanged. The caller
+/// has checked that the program's items and interfaces are the same.
+pub fn collect_program(
+    hir: &Hir,
+    sigs: &Signatures,
+    mir: &FileMir,
+    workers: usize,
+    replay: Option<Replay<'_>>,
+) -> Result<Collected, Diagnostic> {
+    collect_roots(
+        hir,
+        sigs,
+        mir,
+        None,
+        &[],
+        StaticRoots::All,
+        None,
+        workers,
+        replay,
+    )
 }
 
 /// Collects executable roots and additional concrete instances in one traversal.
@@ -315,6 +515,7 @@ pub fn collect_all_with_roots(
         StaticRoots::All,
         None,
         1,
+        None,
     )
 }
 
@@ -325,7 +526,17 @@ pub fn collect_from_roots(
     mir: &FileMir,
     roots: &[Instance],
 ) -> Result<Collected, Diagnostic> {
-    collect_roots(hir, sigs, mir, Some(roots), &[], StaticRoots::All, None, 1)
+    collect_roots(
+        hir,
+        sigs,
+        mir,
+        Some(roots),
+        &[],
+        StaticRoots::All,
+        None,
+        1,
+        None,
+    )
 }
 
 /// Collects explicit roots and only the selected crates' static initializers.
@@ -346,6 +557,7 @@ pub fn collect_from_roots_in_crates(
         StaticRoots::Crates(static_crates),
         None,
         1,
+        None,
     )
 }
 
@@ -366,6 +578,7 @@ pub fn collect_all_with_roots_and_statics(
         StaticRoots::Items(statics),
         None,
         1,
+        None,
     )
 }
 
@@ -400,6 +613,7 @@ pub fn collect_library(
         StaticRoots::Items(statics),
         native_leaf,
         workers,
+        None,
     )
 }
 
@@ -444,6 +658,7 @@ pub fn collect_linked_executable_with_workers(
         StaticRoots::Items(statics),
         native_leaf,
         workers,
+        None,
     )
 }
 
@@ -477,6 +692,7 @@ pub fn collect_linked_roots_with_workers(
         StaticRoots::Items(&[]),
         native_leaf,
         workers,
+        None,
     )
 }
 
@@ -706,7 +922,7 @@ impl<'a> Scan<'a> {
                         diagnostic.file = data.loc.file;
                         diagnostic
                     })?;
-                match mir.instance_body(items, caller) {
+                match mir.instance_body(items, sigs, caller) {
                     Some(found) => found,
                     None => {
                         shim = builtin_shim(&hir.items, sigs, caller, mir.panic_strategy)
@@ -1185,10 +1401,9 @@ fn collect_roots(
     statics: StaticRoots<'_>,
     native_leaf: Option<&dyn Fn(Instance) -> bool>,
     workers: usize,
+    replay: Option<Replay<'_>>,
 ) -> Result<Collected, Diagnostic> {
-    let mut reified = FxHashSet::default();
-    let mut instances = Vec::new();
-    let mut chains: FxHashMap<Instance, Chain> = FxHashMap::default();
+    let mut found = Found::new(hir, replay);
     let items = &hir.items;
     let root = items.module_of(items.main_crate());
     let main = mir.bodies.iter().map(|(id, _)| id).find(|&id| {
@@ -1200,61 +1415,49 @@ fn collect_roots(
     });
     if let Some(roots) = roots {
         for &instance in roots {
-            if chains.insert(instance, Chain::ROOT).is_none() {
-                instances.push(instance);
-            }
+            found.root(instance);
         }
     } else if let Some(function) = main {
         let instance = Instance {
             function,
             args: &[],
         };
-        chains.insert(instance, Chain::ROOT);
-        instances.push(instance);
+        found.root(instance);
         let ret = flux_solve::traits::reveal(sigs, sigs[function].ret);
         if ret != Ty::UNIT
             && ret != Ty::NEVER
             && let Some(runner) = flux_ty::entry::main_runner(items, sigs)
         {
-            reified.insert(instance);
-            let instance = Instance {
+            found.reify(instance);
+            found.root(Instance {
                 function: runner,
                 args: Ty::list(&[ret]),
-            };
-            chains.insert(instance, Chain::ROOT);
-            instances.push(instance);
+            });
         }
         // Runtime hooks invoked around the user main function.
         for hook in ["args_init", "flush_stdout"] {
             if let Some(&function) = items.lang_fns.get(&Symbol::intern(hook))
                 && mir.has_function_body(function)
             {
-                let instance = Instance {
+                found.root(Instance {
                     function,
                     args: &[],
-                };
-                chains.insert(instance, Chain::ROOT);
-                instances.push(instance);
+                });
             }
         }
     }
     if roots.is_none() {
         for (function, data) in items.functions.iter() {
             if !data.is_extern && data.link_name.is_some() && mir.has_function_body(function) {
-                let instance = Instance {
+                found.root(Instance {
                     function,
                     args: &[],
-                };
-                if chains.insert(instance, Chain::ROOT).is_none() {
-                    instances.push(instance);
-                }
+                });
             }
         }
     }
     for &instance in additional_roots {
-        if chains.insert(instance, Chain::ROOT).is_none() {
-            instances.push(instance);
-        }
+        found.root(instance);
     }
     let names = |id| items.const_name(id);
     let mut scan = Scan::new(hir, sigs, mir, &names);
@@ -1285,16 +1488,13 @@ fn collect_roots(
         else {
             continue;
         };
-        let mut found = Vec::new();
-        value_functions(value, &mir.const_values, items, sigs, &mut found);
-        scan.static_functions.insert(id, found.clone());
-        for instance in found {
-            reified.insert(instance);
-            if (mir.has_instance_body(items, instance) || is_builtin_shim(items, instance))
-                && !chains.contains_key(&instance)
-            {
-                chains.insert(instance, Chain::ROOT);
-                instances.push(instance);
+        let mut functions = Vec::new();
+        value_functions(value, &mir.const_values, items, sigs, &mut functions);
+        scan.static_functions.insert(id, functions.clone());
+        for instance in functions {
+            found.reify(instance);
+            if mir.has_instance_body(items, instance) || is_builtin_shim(items, instance) {
+                found.root(instance);
             }
         }
     }
@@ -1320,33 +1520,15 @@ fn collect_roots(
                 })?;
         }
     }
-    let merge = |instances: &mut Vec<Instance>, caller, uses: Uses| {
-        for used in uses.found {
-            match used {
-                Use::Reified(instance) => {
-                    reified.insert(instance);
-                }
-                Use::Reached(callee, range) => {
-                    reach(
-                        hir,
-                        &mut chains,
-                        instances,
-                        caller,
-                        callee,
-                        uses.file,
-                        range,
-                    )?;
-                }
-            }
-        }
-        uses.error.map_or(Ok(()), Err)
-    };
-    let const_values =
-        ahead::scan_in_order(&mut scan, &mut instances, native_leaf, workers, merge)?;
+    let const_values = ahead::scan_in_order(&mut scan, &mut found, native_leaf, workers)?;
     // Code generation needs concrete types: a type that is an error or
     // a parameter here is a bug in flux, which must not reach it.
     let abstract_ty = |a: &Ty| a.has_error() || a.has_params() || a.has_infer();
-    if let Some(bad) = instances.iter().find(|i| i.args.iter().any(abstract_ty)) {
+    if let Some(bad) = found
+        .instances
+        .iter()
+        .find(|i| i.args.iter().any(abstract_ty))
+    {
         let f = &hir.items.functions[bad.function];
         let message = format!(
             "internal compiler error: an instance of `{}` with generic arguments that are not concrete types",
@@ -1359,11 +1541,7 @@ fn collect_roots(
         d.file = f.loc.file;
         return Err(d);
     }
-    Ok(Collected {
-        instances,
-        reified,
-        const_values,
-    })
+    Ok(found.finish(const_values))
 }
 
 /// Whether evaluating this stored type can reveal a function address. Scalar
@@ -1818,7 +1996,7 @@ pub fn body_of<'b>(
             instance_body(hir, sigs, &mir.discriminants, &generated, &[]).into_owned(),
         );
     }
-    match mir.instance_body(&hir.items, instance) {
+    match mir.instance_body(&hir.items, sigs, instance) {
         Some((body, args)) => instance_body(hir, sigs, &mir.discriminants, body, args),
         None => {
             let mut body = builtin_shim(&hir.items, sigs, instance, mir.panic_strategy)
@@ -1846,7 +2024,7 @@ fn lang_method(items: &ItemTree, lang: &str, name: &str) -> Option<FunctionId> {
 
 /// Whether a callable's copy, call or address-formatting method has a
 /// compiler-supplied body instead of an ordinary library impl.
-pub(crate) fn is_builtin_shim(items: &ItemTree, instance: Instance) -> bool {
+pub fn is_builtin_shim(items: &ItemTree, instance: Instance) -> bool {
     if is_fn_shim(items, instance)
         || is_pointer_debug_shim(items, instance)
         || is_pointer_address_shim(items, instance)

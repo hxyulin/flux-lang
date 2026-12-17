@@ -346,7 +346,7 @@ impl Proof<'_, '_> {
                 .then_some(Atom::Scan);
         }
         let mir = self.ctx.mir;
-        let (template, _) = mir.instance_body(items, resolved)?;
+        let (template, _) = mir.instance_body(items, &self.ctx.typed.sigs, resolved)?;
         if template.blocks.len() > MAX_PROOF_BLOCKS || template.locals.len() > 24 {
             return None;
         }

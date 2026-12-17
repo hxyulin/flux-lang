@@ -91,7 +91,7 @@ pub fn execute(hir: &Hir, sigs: &Signatures, mir: &crate::FileMir, args: &[OsStr
         .map(|instance| {
             let execution_body =
                 crate::coroutine::body_of(hir, sigs, mir, instance).or_else(|| {
-                    let (template, args) = mir.instance_body(items, instance)?;
+                    let (template, args) = mir.instance_body(items, sigs, instance)?;
                     Some(crate::mono::subst_body(hir, sigs, template, args))
                 });
             let body = if let Some(mut body) = execution_body {

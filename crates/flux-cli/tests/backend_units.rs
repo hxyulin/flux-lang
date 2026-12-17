@@ -443,8 +443,18 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
 /// that lowering every instance builds.
 #[test]
 fn whole_programs_lower_only_what_an_edit_reaches() {
-    let scratch =
-        support::scratch::Scratch::new(std::env::temp_dir().join("flux-lowering-summaries"));
+    edits_of_a_whole_program("flux-lowering-summaries", false);
+}
+
+/// The same when a dependency's bodies are decoded on first use: the build
+/// decodes those it lowers without having scanned them.
+#[test]
+fn whole_programs_lower_dependencies_that_no_scan_has_read() {
+    edits_of_a_whole_program("flux-lowering-summaries-deferred", true);
+}
+
+fn edits_of_a_whole_program(directory: &str, deferred: bool) {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join(directory));
     let root = scratch.path();
     for directory in ["src", "base/src"] {
         std::fs::create_dir_all(root.join(directory)).unwrap();
@@ -474,23 +484,39 @@ fn whole_programs_lower_only_what_an_edit_reaches() {
     .unwrap();
     std::fs::write(
         root.join("src/main.rs"),
-        "fn main() { println!(\"{} {} {}\", base::value(), base::generic(5u8), base::text()); }\n",
+        "fn main() {\n\
+         println!(\"{} {} {}\", base::value(), base::generic(5u8), base::text());\n\
+         assert_eq!(base::limit(), base::LIMITS[0]);\n}\n",
     )
     .unwrap();
-    let base = |value: &str, text: &str| {
+    let write_base = |value: &str, text: &str, limit: u32| {
         std::fs::write(
             root.join("base/src/lib.rs"),
             format!(
                 "pub fn value() -> u32 {{ {value} }}\n\
                  pub fn text() -> &'static str {{ \"{text}\" }}\n\
                  pub fn add_one(x: u32) -> u32 {{ x + 1 }}\n\
+                 pub static LIMITS: [u32; 2] = [{limit}, 2];\n\
+                 pub fn limit() -> u32 {{ LIMITS.iter().copied().max().unwrap() }}\n\
                  pub fn generic<T: Into<u32>>(x: T) -> u32 {{ x.into() + 10 }}\n"
             ),
         )
         .unwrap();
     };
+    let base = |value: &str, text: &str| write_base(value, text, 9);
     let executable = root.join("target/flux/debug/app");
     let summaries = executable.with_extension("lowering-summaries");
+    // How many of all instances a line of the build's messages counts.
+    let counts = |messages: &str, prefix: &str| {
+        let line = messages
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))?;
+        let (count, total) = line.trim_end_matches(" instances").split_once('/')?;
+        Some((
+            count.parse::<usize>().unwrap(),
+            total.parse::<usize>().unwrap(),
+        ))
+    };
     // Builds, runs the program, and returns the build's messages and how
     // many instances kept their summaries.
     let build = |mode: Option<&str>, expected: &str| {
@@ -500,9 +526,13 @@ fn whole_programs_lower_only_what_an_edit_reaches() {
             .arg(root.join("Cargo.toml"))
             .env("FLUX_BACKEND_UNITS", "4")
             .env("FLUX_DAEMON", "0")
-            .env_remove("FLUX_LOWERING_SUMMARIES");
+            .env_remove("FLUX_LOWERING_SUMMARIES")
+            .env_remove("FLUX_DEFER_DEPENDENCY_MIR");
         if let Some(mode) = mode {
             command.env("FLUX_LOWERING_SUMMARIES", mode);
+        }
+        if deferred {
+            command.env("FLUX_DEFER_DEPENDENCY_MIR", "1");
         }
         let output = support::process::run(&mut command, root, "build", Duration::from_secs(300))
             .completed();
@@ -512,17 +542,7 @@ fn whole_programs_lower_only_what_an_edit_reaches() {
         assert_eq!(String::from_utf8_lossy(&actual.stdout), expected);
         let stderr = String::from_utf8(output.stderr).unwrap();
         let app = stderr.rsplit("Compiling app").next().unwrap();
-        let reused = app
-            .lines()
-            .find_map(|line| line.strip_prefix("lowering reused "))
-            .map(|line| {
-                let counts = line.trim_end_matches(" instances");
-                let (reused, total) = counts.split_once('/').unwrap();
-                (
-                    reused.parse::<usize>().unwrap(),
-                    total.parse::<usize>().unwrap(),
-                )
-            });
+        let reused = counts(app, "lowering reused ");
         (app.to_owned(), reused)
     };
     // Lowers every instance of the same sources and compares the result.
@@ -556,6 +576,8 @@ fn whole_programs_lower_only_what_an_edit_reaches() {
     let (reused, total) = reused.unwrap();
     assert!(0 < reused && reused < total, "{stderr}");
     assert!(stderr.contains(" summarized definitions"), "{stderr}");
+    let (scanned, total) = counts(&stderr, "mono collection scanned ").unwrap();
+    assert!(0 < scanned && scanned < total / 4, "{stderr}");
     matches_full_lowering("3 15 one\n");
 
     // A new instance and a new constant. `verify` lowers every summarized
@@ -565,6 +587,28 @@ fn whole_programs_lower_only_what_an_edit_reaches() {
     assert!(reused.unwrap().0 > 0, "{stderr}");
     assert!(!stderr.contains("out of date"), "{stderr}");
     matches_full_lowering("20 15 two words\n");
+
+    // The program no longer reaches the new instance, then reaches it again.
+    for (value, expected) in [
+        ("add_one(5)", "6 15 two words\n"),
+        ("add_one(5) + generic(1u16)", "17 15 two words\n"),
+    ] {
+        base(value, "two words");
+        let (stderr, reused) = build(Some("verify"), expected);
+        assert!(reused.unwrap().0 > 0, "{stderr}");
+        matches_full_lowering(expected);
+    }
+
+    // Other crates can evaluate a static, so its value is in the interface,
+    // and so is a closure, which shifts the numbers of those after it.
+    write_base("add_one(5)", "two words", 8);
+    let (stderr, reused) = build(None, "6 15 two words\n");
+    assert_eq!(reused.unwrap().0, 0, "{stderr}");
+    matches_full_lowering("6 15 two words\n");
+    write_base("(|x| add_one(x))(6)", "two words", 8);
+    let (stderr, reused) = build(None, "7 15 two words\n");
+    assert_eq!(reused.unwrap().0, 0, "{stderr}");
+    matches_full_lowering("7 15 two words\n");
 
     // Half a file is no summaries at all.
     let bytes = std::fs::read(&summaries).unwrap();

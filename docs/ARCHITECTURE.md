@@ -146,6 +146,21 @@ its own definitions and declarations, which its key covers. Building `fluxc`
 after an edit in `flux-cli`, 460 of 288,724 instances are lowered, then 12,076
 definitions for the one unit that compiles.
 
+The same file holds the graph of the program's instances
+(`flux-mir/src/mono/graph.rs`): what each one uses, in the order a scan finds
+it. Scanning an instance reads what lowering it reads, except the reified set,
+so a use list is valid for the same environment and body identity. The next
+build walks the graph from the program's roots and scans only the instances
+whose bodies changed and the ones that are new. The walk follows the lists in
+order, so it gives the instances of a full scan in the same order. The graph
+stores items by number. The environment fixes these numbers, because an
+interface hash covers every item of its crate in order. An instance known from
+the graph also keeps its summaries without its symbol being made again, and
+its calls through C pointers are not checked again. A later graph adds its new
+instances after the old ones and is dropped once most of it is unused.
+`FLUX_LOWERING_SUMMARIES=verify` also scans every instance and fails the build
+if the two collections differ.
+
 `flux daemon` (`flux-cli/src/daemon.rs`) runs builds in one long-lived process,
 which receives each client's standard streams over a Unix socket. It keeps the
 summaries of the last four programs in memory and writes no file for them.

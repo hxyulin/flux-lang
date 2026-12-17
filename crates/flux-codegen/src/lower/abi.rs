@@ -509,7 +509,7 @@ pub(super) fn check_c_abi(
         }
         // Substitution adds no calls through C pointers and no variadic calls,
         // so most bodies need not be built a second time here.
-        if let Some((body, _)) = mir.instance_body(&hir.items, instance)
+        if let Some((body, _)) = mir.instance_body(&hir.items, &typed.sigs, instance)
             && !body
                 .blocks
                 .values()

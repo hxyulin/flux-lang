@@ -619,11 +619,7 @@ impl<'a> InstanceInliner<'a> {
         {
             return None;
         }
-        // Loads the body, so that the answer is the same whenever it is asked.
-        (self.mir)
-            .function_body(items, self.sigs, instance.function)
-            .ok()?;
-        let (template, _) = self.mir.instance_body(items, instance)?;
+        let (template, _) = self.mir.instance_body(items, self.sigs, instance)?;
         // Types can decide tests in the body, which shrinks it.
         let doubled = Limits {
             plain: 2 * self.limits.plain,

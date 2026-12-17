@@ -1398,19 +1398,26 @@ impl FileMir {
     /// The MIR of `instance`, and the generic arguments to substitute in
     /// it: a function's own, or for a `Fn`-family method on a closure,
     /// the closure's body or shim, with its owner's arguments.
+    ///
+    /// Decodes a dependency's body on first use. One that cannot be decoded
+    /// is `None`, and [`Self::deferred_error`] then says why.
     pub fn instance_body(
+        &self,
+        items: &flux_hir::ItemTree,
+        sigs: &flux_ty::Signatures,
+        instance: flux_ty::Instance,
+    ) -> Option<(&Body, GenericArgs)> {
+        match self.function_body(items, sigs, instance.function).ok()? {
+            Some(body) => Some((body, instance.args)),
+            None => self.closure_instance_body(items, instance),
+        }
+    }
+
+    fn closure_instance_body(
         &self,
         items: &flux_hir::ItemTree,
         instance: flux_ty::Instance,
     ) -> Option<(&Body, GenericArgs)> {
-        if let Some(body) = self
-            .bodies
-            .get(instance.function)
-            .or_else(|| self.shared_function_body(instance.function).ok()?)
-            .or_else(|| self.deferred_functions.cached(instance.function))
-        {
-            return Some((body, instance.args));
-        }
         let (id, args) = match instance.args.first()?.kind() {
             TyKind::Closure(id, args) => (id, args),
             _ => return None,
@@ -1425,7 +1432,8 @@ impl FileMir {
         items: &flux_hir::ItemTree,
         instance: flux_ty::Instance,
     ) -> bool {
-        self.has_function_body(instance.function) || self.instance_body(items, instance).is_some()
+        self.has_function_body(instance.function)
+            || self.closure_instance_body(items, instance).is_some()
     }
 }
 

@@ -240,7 +240,7 @@ fn is_copy_out(ctx: &mut Ctx<'_>, instance: Instance) -> bool {
         return false;
     }
     let mir = ctx.mir;
-    let Some((template, _)) = mir.instance_body(&hir.items, instance) else {
+    let Some((template, _)) = mir.instance_body(&hir.items, &ctx.typed.sigs, instance) else {
         return false;
     };
     if template.blocks.len() > MAX_QUERY_BLOCKS || template.param_count != 2 {
@@ -273,7 +273,7 @@ fn is_read_only(ctx: &mut Ctx<'_>, instance: Instance, depth: usize, budget: &mu
         );
     }
     let mir = ctx.mir;
-    let Some((template, _)) = mir.instance_body(&hir.items, instance) else {
+    let Some((template, _)) = mir.instance_body(&hir.items, &ctx.typed.sigs, instance) else {
         return false;
     };
     if template.blocks.len() > MAX_QUERY_BLOCKS {

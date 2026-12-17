@@ -31,6 +31,8 @@ pub(super) struct Lowered {
     pub(super) data: Vec<DataObject>,
     pub(super) records: Vec<instances::Record>,
     pub(super) owned: Vec<Instance>,
+    /// The node of each owned instance in the program's graph, or none.
+    pub(super) nodes: Vec<u32>,
     pub(super) collected: Arc<flux_mir::mono::Collected>,
     pub(super) statics: FxHashSet<String>,
 }
@@ -45,6 +47,7 @@ pub(crate) struct Lazy {
     primary: usize,
     statics: FxHashSet<String>,
     owned: Vec<Instance>,
+    nodes: Vec<u32>,
     collected: Arc<flux_mir::mono::Collected>,
     reused: Option<Reused>,
     /// The last build's table does not describe this program.
@@ -74,6 +77,7 @@ pub(super) fn assemble(
         data,
         records,
         owned,
+        nodes,
         collected,
         statics,
     } = lowered;
@@ -84,6 +88,7 @@ pub(super) fn assemble(
         primary,
         statics,
         owned,
+        nodes,
         collected,
         reused: None,
         stale: false,
@@ -335,9 +340,11 @@ impl LoweredCrate {
             }
         }
         let mut next = 0;
+        let nodes = lazy.nodes.iter().copied().chain(std::iter::repeat(ABSENT));
         let instances = records
             .into_iter()
-            .filter_map(|record| {
+            .zip(nodes)
+            .filter_map(|(record, node)| {
                 let first = next;
                 next += u32::from(record.functions);
                 let functions = match record.functions {
@@ -346,7 +353,8 @@ impl LoweredCrate {
                     _ => return None,
                 };
                 Some(Recorded {
-                    symbol: record.symbol,
+                    name: record.name,
+                    node,
                     body: record.body?,
                     functions,
                 })
@@ -356,6 +364,7 @@ impl LoweredCrate {
             recorder,
             table,
             instances,
+            collected: Arc::clone(&lazy.collected),
             boundary,
         })
     }
@@ -366,6 +375,7 @@ pub struct SummaryRecord {
     recorder: Recorder,
     table: summary::Table,
     instances: Vec<Recorded>,
+    collected: Arc<flux_mir::mono::Collected>,
     boundary: Vec<bool>,
 }
 
@@ -378,9 +388,10 @@ impl SummaryRecord {
             recorder,
             table,
             instances,
+            collected,
             boundary,
         } = self;
-        recorder.record(table, instances, boundary, store)
+        recorder.record(table, instances, collected, boundary, store)
     }
 }
 
@@ -587,6 +598,7 @@ mod tests {
             stored: &read,
             min_instances: 0,
             fresh: false,
+            verify: true,
         };
         let Program {
             hir,
@@ -649,6 +661,15 @@ mod tests {
         let mut lazy = lower(&after, &stored, 2);
         let summarized = lazy.summarized();
         assert!(summarized > 0);
+        // Only the functions outside `core` are scanned again.
+        let instances = |lowered: &LoweredCrate| {
+            let collected = &lowered.lazy.as_ref().unwrap().collected;
+            let scans = collected.replayed.as_ref().unwrap().scans();
+            (scans, collected.instances.len())
+        };
+        let (scans, collected) = instances(&lazy);
+        assert_eq!(instances(&first), (collected, collected));
+        assert!(0 < scans && scans < collected / 4, "{scans} of {collected}");
         let mut full = lower(&after, &Mutex::new(None), 2);
         assert_eq!(full.summarized(), 0);
         let keys = units(&full).keys();

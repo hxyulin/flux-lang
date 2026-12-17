@@ -93,6 +93,9 @@ impl Timings {
             ("  summarized module assembly", parts.assemble),
             ("  keel lowering", inclusive.saturating_sub(measured)),
         ]);
+        if let Some((scanned, total)) = parts.scanned {
+            eprintln!("mono collection scanned {scanned}/{total} instances");
+        }
         if let Some((reused, total)) = parts.reused {
             eprintln!("lowering reused {reused}/{total} instances");
         }

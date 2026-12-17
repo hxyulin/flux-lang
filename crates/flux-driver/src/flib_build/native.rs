@@ -132,6 +132,7 @@ pub(super) fn lower_native(
                 stored: &stored,
                 min_instances,
                 fresh: false,
+                verify: summaries == crate::backend_units::SummaryMode::Verify,
             });
         let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {
             if partitioned_program {

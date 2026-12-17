@@ -14,7 +14,7 @@ const CHUNK: usize = 32;
 
 /// What became of one instance of a program that records summaries.
 pub(super) struct Record {
-    pub(super) symbol: String,
+    pub(super) name: reuse::InstanceName,
     /// The identity of its body, if a later build may skip it.
     pub(super) body: Option<[u8; 32]>,
     /// The last build's instance, when this build did not lower it.
@@ -27,7 +27,8 @@ pub(super) struct Record {
 ///
 /// With `reuse`, an instance that the last build lowered from the same
 /// inputs gets a function without a body for each of its entries in that
-/// build's table, and the result has a [`Record`] for every instance.
+/// build's table, and the result has a [`Record`] for every instance. `reuse`
+/// also has the node of each instance in the program's graph, or no nodes.
 pub(super) fn lower<'a>(
     ctx: &mut Ctx<'a>,
     inputs: Inputs<'a>,
@@ -35,7 +36,7 @@ pub(super) fn lower<'a>(
     instances: &[Instance],
     workers: usize,
     mut timings: Option<&mut LoweringTimings>,
-    reuse: Option<&reuse::Session<'_>>,
+    reuse: Option<(&reuse::Session<'_>, &[u32])>,
 ) -> (Vec<Function>, Vec<Record>) {
     let next = AtomicUsize::new(0);
     let workers = workers.min(instances.len().div_ceil(CHUNK));
@@ -61,12 +62,13 @@ pub(super) fn lower<'a>(
         }
         chunks
     });
-    if let (Some(session), Some(timings)) = (reuse, timings) {
+    if let (Some((session, _)), Some(timings)) = (reuse, timings) {
         timings.reused = Some((session.reused(), instances.len()));
     }
     chunks.sort_unstable_by_key(|chunk| chunk.start);
-    let mut functions = Vec::new();
-    let mut records = Vec::new();
+    let total = chunks.iter().map(|chunk| chunk.functions.len()).sum();
+    let mut functions = Vec::with_capacity(total);
+    let mut records = Vec::with_capacity(instances.len());
     for mut chunk in chunks {
         functions.append(&mut chunk.functions);
         records.append(&mut chunk.records);
@@ -85,7 +87,7 @@ fn drain(
     instances: &[Instance],
     next: &AtomicUsize,
     mut timings: Option<&mut LoweringTimings>,
-    reuse: Option<&reuse::Session<'_>>,
+    reuse: Option<(&reuse::Session<'_>, &[u32])>,
 ) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     loop {
@@ -96,12 +98,13 @@ fn drain(
         let end = (start + CHUNK).min(instances.len());
         let mut functions = Vec::new();
         let mut records = Vec::new();
-        for &instance in &instances[start..end] {
+        for (index, &instance) in (start..end).zip(&instances[start..end]) {
             match reuse {
-                Some(session) => records.push(reuse_or_lower(
+                Some((session, nodes)) => records.push(reuse_or_lower(
                     ctx,
                     session,
                     instance,
+                    nodes.get(index).copied(),
                     &mut functions,
                     timings.as_deref_mut(),
                 )),
@@ -128,13 +131,21 @@ fn reuse_or_lower(
     ctx: &mut Ctx<'_>,
     session: &reuse::Session<'_>,
     instance: Instance,
+    node: Option<u32>,
     functions: &mut Vec<Function>,
     timings: Option<&mut LoweringTimings>,
 ) -> Record {
-    let symbol = instance_symbol(ctx.hir, ctx.symbols, instance);
     let body = session.body(instance.function);
     let first = functions.len();
-    let reused = body.and_then(|body| session.reusable(&symbol, body));
+    let linked = (node.zip(body)).and_then(|(node, body)| session.linked(node, body));
+    let (name, reused) = match linked {
+        Some(linked) => (reuse::InstanceName::Kept(linked as u32), Some(linked)),
+        None => {
+            let symbol = instance_symbol(ctx.hir, ctx.symbols, instance);
+            let reused = body.and_then(|body| session.reusable(&symbol, body));
+            (reuse::InstanceName::Made(symbol), reused)
+        }
+    };
     match (reused, &session.previous) {
         (Some(reused), Some(previous)) => {
             let names = &previous.table.names;
@@ -144,7 +155,7 @@ fn reuse_or_lower(
         _ => lower_instance(ctx, instance, functions, timings),
     }
     Record {
-        symbol,
+        name,
         body,
         reused: reused.map(|instance| instance as u32),
         functions: (functions.len() - first) as u8,
@@ -160,6 +171,13 @@ fn lower_instance(
     let items = &ctx.hir.items;
     let sigs = &ctx.typed.sigs;
     let start = timings.is_some().then(std::time::Instant::now);
+    // No scan has read an instance that the last build's graph describes.
+    if ctx.mir.instance_body(items, sigs, instance).is_none()
+        && !flux_mir::mono::is_builtin_shim(items, instance)
+        && ctx.mir.deferred_error().is_some()
+    {
+        return;
+    }
     let body = flux_mir::mono::body_of(ctx.hir, sigs, ctx.mir, instance);
     let body = ctx.flat_comparison(instance, body);
     let body = ctx.inline_small(instance, body);
@@ -195,7 +213,7 @@ fn help<'a>(
     definitions: DefinitionKeys<'a>,
     instances: &[Instance],
     next: &AtomicUsize,
-    reuse: Option<&reuse::Session<'_>>,
+    reuse: Option<(&reuse::Session<'_>, &[u32])>,
 ) -> (Vec<Chunk>, Part) {
     let (items, sigs) = (&inputs.hir.items, &inputs.typed.sigs);
     let _shapes = shapes::scope(sigs);

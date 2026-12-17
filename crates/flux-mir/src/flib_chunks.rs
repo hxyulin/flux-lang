@@ -319,14 +319,6 @@ impl DeferredFunctions {
             .find_map(|chunk| chunk.result.get()?.as_ref().err())
     }
 
-    pub(crate) fn cached(&self, id: FunctionId) -> Option<&Body> {
-        let &(archive, ordinal) = self.locations.get(&id)?;
-        let archive = &self.archives[archive];
-        let chunk = &archive.chunks[ordinal / archive.group_size];
-        let rows = chunk.result.get()?.as_ref().ok()?;
-        Some(&rows[ordinal % archive.group_size].1)
-    }
-
     pub(crate) fn get<'a>(
         &'a self,
         mir: &FileMir,

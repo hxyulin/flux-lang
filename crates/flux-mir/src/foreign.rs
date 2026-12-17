@@ -80,10 +80,9 @@ pub fn reachable(
         // A foreign function is named where it is called, whatever the
         // caller's generic arguments, so one read of a body serves all of
         // its instances. Only a compiler-made body needs its instance.
-        let _ = mir.function_body(items, sigs, instance.function);
         let body = if let Some(generated) = crate::coroutine::body_of(hir, sigs, mir, instance) {
             Cow::Owned(generated)
-        } else if let Some((body, _)) = mir.instance_body(items, instance) {
+        } else if let Some((body, _)) = mir.instance_body(items, sigs, instance) {
             if !read.insert(std::ptr::from_ref(body)) {
                 continue;
             }

@@ -10,24 +10,25 @@ use super::*;
 
 type ConstValues = FxHashMap<flux_ty::ConstInstance, crate::eval::Value>;
 
-/// Calls `merge` with each of `instances` and what it uses, in order. `merge`
-/// may append to them. Returns the constants evaluated on the way.
+/// Adds what each instance of `found` uses, in order, until all that the
+/// roots reach are there. Returns the constants evaluated on the way.
 pub(super) fn scan_in_order(
     scan: &mut Scan<'_>,
-    instances: &mut Vec<Instance>,
+    found: &mut Found<'_>,
     native_leaf: Option<&dyn Fn(Instance) -> bool>,
     workers: usize,
-    mut merge: impl FnMut(&mut Vec<Instance>, Instance, Uses) -> Result<(), Diagnostic>,
 ) -> Result<ConstValues, Diagnostic> {
     if workers <= 1 {
         let mut next = 0;
-        while let Some(&caller) = instances.get(next) {
-            next += 1;
+        while let Some(&caller) = found.instances.get(next) {
             // A native leaf's own object has what it uses.
             if !native_leaf.is_some_and(|leaf| leaf(caller)) {
-                let uses = scan.uses(caller);
-                merge(instances, caller, uses)?;
+                match found.last_uses(next) {
+                    Some(uses) => merge_known(scan, found, next, uses)?,
+                    None => found.merge(next, scan.uses(caller))?,
+                }
             }
+            next += 1;
         }
         return Ok(std::mem::take(&mut scan.const_values));
     }
@@ -58,13 +59,14 @@ pub(super) fn scan_in_order(
             .collect();
         let mut published = 0;
         let mut merged = 0;
-        while merged < instances.len() {
-            queue.publish(&instances[published..], native_leaf);
-            published = instances.len();
+        while merged < found.instances.len() {
+            queue.publish(found, published, native_leaf);
+            published = found.instances.len();
             for result in queue.take(scan, workers) {
-                if let ResultSlot::Scanned(uses) = result {
-                    let caller = instances[merged];
-                    merge(instances, caller, uses)?;
+                match result {
+                    ResultSlot::Scanned(uses) => found.merge(merged, uses)?,
+                    ResultSlot::Known(uses) => merge_known(scan, found, merged, uses)?,
+                    ResultSlot::NativeLeaf | ResultSlot::Pending => {}
                 }
                 merged += 1;
             }
@@ -78,6 +80,20 @@ pub(super) fn scan_in_order(
     })
 }
 
+/// Adds what the last build found in the instance at `index`. The diagnostic
+/// of a chain that has grown too long needs the operation it is found at.
+fn merge_known(
+    scan: &mut Scan<'_>,
+    found: &mut Found<'_>,
+    index: usize,
+    uses: &[u32],
+) -> Result<(), Diagnostic> {
+    if found.merge_known(index, uses) {
+        return Ok(());
+    }
+    found.merge(index, scan.uses(found.instances[index]))
+}
+
 /// Instances to scan, by their index in the collection.
 type Work = Vec<(usize, Instance)>;
 
@@ -88,8 +104,8 @@ fn scan_all(scan: &mut Scan<'_>, work: Work) -> Vec<(usize, Uses)> {
 }
 
 #[derive(Default)]
-struct Queue {
-    state: Mutex<State>,
+struct Queue<'a> {
+    state: Mutex<State<'a>>,
     /// Signaled when there is work or the queue closes.
     work: Condvar,
     /// Signaled when there are results or the queue closes.
@@ -97,21 +113,23 @@ struct Queue {
 }
 
 #[derive(Default)]
-struct State {
+struct State<'a> {
     waiting: VecDeque<(usize, Instance)>,
     /// The results of the instances not merged yet.
-    results: VecDeque<ResultSlot>,
+    results: VecDeque<ResultSlot<'a>>,
     merged: usize,
     closed: bool,
 }
 
-enum ResultSlot {
+enum ResultSlot<'a> {
     Pending,
     NativeLeaf,
+    /// What the last build found.
+    Known(&'a [u32]),
     Scanned(Uses),
 }
 
-impl State {
+impl State<'_> {
     fn claim(&mut self, workers: usize) -> Work {
         let count = self.waiting.len().div_ceil(2 * workers).min(16);
         self.waiting.drain(..count).collect()
@@ -124,28 +142,42 @@ impl State {
     }
 }
 
-impl Queue {
-    fn lock(&self) -> MutexGuard<'_, State> {
+impl<'a> Queue<'a> {
+    fn lock(&self) -> MutexGuard<'_, State<'a>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn publish(&self, instances: &[Instance], native_leaf: Option<&dyn Fn(Instance) -> bool>) {
+    /// Queues the instances of `found` from `first` on.
+    fn publish(
+        &self,
+        found: &Found<'a>,
+        first: usize,
+        native_leaf: Option<&dyn Fn(Instance) -> bool>,
+    ) {
         // Symbol admission belongs to the collector thread. Resolve it in
         // queue order, outside the lock, before workers can read the bodies.
-        let leaves =
-            native_leaf.map(|is_leaf| instances.iter().copied().map(is_leaf).collect::<Vec<_>>());
+        let slots: Vec<_> = (first..found.instances.len())
+            .map(|index| {
+                if native_leaf.is_some_and(|is_leaf| is_leaf(found.instances[index])) {
+                    ResultSlot::NativeLeaf
+                } else {
+                    (found.last_uses(index)).map_or(ResultSlot::Pending, ResultSlot::Known)
+                }
+            })
+            .collect();
         let mut state = self.lock();
-        for (offset, &instance) in instances.iter().enumerate() {
-            let index = state.merged + state.results.len();
-            if leaves.as_ref().is_some_and(|leaves| leaves[offset]) {
-                state.results.push_back(ResultSlot::NativeLeaf);
-            } else {
-                state.results.push_back(ResultSlot::Pending);
-                state.waiting.push_back((index, instance));
+        let mut waiting = false;
+        for (index, slot) in (first..).zip(slots) {
+            if matches!(slot, ResultSlot::Pending) {
+                state.waiting.push_back((index, found.instances[index]));
+                waiting = true;
             }
+            state.results.push_back(slot);
         }
         drop(state);
-        self.work.notify_all();
+        if waiting {
+            self.work.notify_all();
+        }
     }
 
     /// The next instances to scan, or `None` once the queue closes.
@@ -169,7 +201,7 @@ impl Queue {
 
     /// The results that are next in order, at least one. Scans instances until
     /// there is one.
-    fn take(&self, scan: &mut Scan<'_>, workers: usize) -> Vec<ResultSlot> {
+    fn take(&self, scan: &mut Scan<'_>, workers: usize) -> Vec<ResultSlot<'a>> {
         let mut state = self.lock();
         loop {
             let ready = state
@@ -196,9 +228,9 @@ impl Queue {
 }
 
 /// Closes the queue when dropped, so that no thread waits for one that panicked.
-struct Close<'a>(&'a Queue);
+struct Close<'a, 'q>(&'a Queue<'q>);
 
-impl Drop for Close<'_> {
+impl Drop for Close<'_, '_> {
     fn drop(&mut self) {
         self.0.lock().closed = true;
         self.0.work.notify_all();

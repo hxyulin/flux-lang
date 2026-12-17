@@ -140,6 +140,9 @@ pub struct LoweringTimings {
     pub assemble: std::time::Duration,
     /// Instances that kept the summaries of the last build, and all of them.
     pub reused: Option<(usize, usize)>,
+    /// Instances whose bodies the collection read, and all of them, if it
+    /// could take the others from the last build.
+    pub scanned: Option<(usize, usize)>,
 }
 
 /// [`lower_module`] or [`lower_crate`], recording [`LoweringTimings`].
@@ -932,11 +935,12 @@ fn lower_inner(
             && match mir.function_body(items, &typed.sigs, instance.function) {
                 // A deferred body may be loaded by another instance in
                 // the same archive chunk before the inline copies are built.
-                Ok(_) => mir
-                    .instance_body(items, instance)
-                    .is_some_and(|(body, args)| {
-                        small_import_body(items, &typed.sigs, instance, body, args, target)
-                    }),
+                Ok(_) => {
+                    mir.instance_body(items, &typed.sigs, instance)
+                        .is_some_and(|(body, args)| {
+                            small_import_body(items, &typed.sigs, instance, body, args, target)
+                        })
+                }
                 // Let instance collection report the decode error.
                 Err(_) => true,
             }
@@ -1188,9 +1192,7 @@ fn lower_inner(
             }
         }
     }
-    if let Some(error) = mir.deferred_error() {
-        return Err(vec![Diagnostic::new(Default::default(), error.to_string())]);
-    }
+    check_decoded(mir)?;
     let mut roots: Vec<_> = retained_functions
         .into_iter()
         .filter_map(monomorphic)
@@ -1269,6 +1271,19 @@ fn lower_inner(
     let library_leaf = left_out
         .as_ref()
         .map(|_| &library_leaf as &dyn Fn(Instance) -> bool);
+    // Only whole programs name instances by stable crate identities alone,
+    // and only unoptimized lowering reads no other function's body.
+    let reuse = reuse.filter(|_| compilation.is_none() && program.is_some() && subset.is_none());
+    let last = reuse
+        .filter(|reuse| !fresh && !reuse.fresh)
+        .and_then(|reuse| {
+            let start = std::time::Instant::now();
+            let last = reuse::last(reuse, items);
+            if let Some(timings) = timings.as_deref_mut() {
+                timings.summaries = start.elapsed();
+            }
+            last
+        });
     let collected = match compilation.map(|c| c.kind) {
         _ if subset.is_some() => Ok(std::sync::Arc::clone(
             &subset.as_ref().expect("checked above").collected,
@@ -1410,12 +1425,26 @@ fn lower_inner(
         }
         None => {
             let workers = crate::workers::limit().get();
-            flux_mir::mono::collect_all(hir, &typed.sigs, mir, workers).map(std::sync::Arc::new)
+            let replay = reuse.map(|reuse| reuse::replay(reuse, last.as_deref()));
+            let collect =
+                |replay| flux_mir::mono::collect_program(hir, &typed.sigs, mir, workers, replay);
+            let collected = collect(replay);
+            if reuse.is_some_and(|reuse| reuse.verify)
+                && last.is_some()
+                && let (Ok(replayed), Ok(scanned)) = (&collected, &collect(None))
+                && (replayed.instances != scanned.instances || replayed.reified != scanned.reified)
+            {
+                let message = "internal compiler error: the last build's instances are out of date";
+                return Err(vec![Diagnostic::new(Default::default(), message)]);
+            }
+            collected.map(std::sync::Arc::new)
         }
     }
     .map_err(|d| vec![d])?;
     if let (Some(timings), Some(start)) = (timings.as_deref_mut(), collection) {
         timings.collect = start.elapsed();
+        timings.scanned = (collected.replayed.as_ref())
+            .map(|replayed| (replayed.scans(), collected.instances.len()));
     }
     let native_inputs_start = timings.as_ref().map(|_| std::time::Instant::now());
     let mut admitted = admitted.into_inner();
@@ -1538,6 +1567,13 @@ fn lower_inner(
     if timings.is_some() && edited_instances.is_some() {
         eprintln!("rechecked C ABI call sites in the edited function");
     }
+    // The last build checked the instances whose bodies are unchanged.
+    let unchecked: Option<Vec<Instance>> = collected.replayed.as_ref().map(|replayed| {
+        (instances.iter().zip(&replayed.known))
+            .filter(|(_, known)| !**known)
+            .map(|(&instance, _)| instance)
+            .collect()
+    });
     // The build that listed a subset's instances checked them.
     let errors = if subset.is_some() {
         Vec::new()
@@ -1546,7 +1582,9 @@ fn lower_inner(
             hir,
             typed,
             mir,
-            edited_instances.as_deref().unwrap_or(instances),
+            (edited_instances.as_deref())
+                .or(unchecked.as_deref())
+                .unwrap_or(instances),
             &admitted,
             target,
         )
@@ -1866,14 +1904,16 @@ fn lower_inner(
     let mut inline_copies = Vec::new();
     let mut deferred_inline = Vec::new();
     let mut owned = Vec::new();
-    for &instance in instances {
+    // The node of each owned instance in the program's graph.
+    let mut owned_nodes = Vec::new();
+    for (index, &instance) in instances.iter().enumerate() {
         if is_overridden(&items.functions[instance.function]) {
             ctx.declare_instance(instance, &mut declared, &mut module.decls);
             continue;
         }
         if imported(instance) {
             if inline_small_builtins
-                && let Some((body, args)) = mir.instance_body(items, instance)
+                && let Some((body, args)) = mir.instance_body(items, &typed.sigs, instance)
                 && (defer_inline_copies
                     || instance.args.is_empty()
                     || pointer_intrinsic_wrapper(items, body))
@@ -1891,6 +1931,8 @@ fn lower_inner(
             continue;
         }
         if items.functions[instance.function].is_naked {
+            mir.instance_body(items, &typed.sigs, instance);
+            check_decoded(mir)?;
             let body = flux_mir::mono::body_of(hir, &typed.sigs, mir, instance);
             let assembly = ctx.naked_assembly(instance, &body)?;
             ctx.declare_instance(instance, &mut declared, &mut module.decls);
@@ -1898,6 +1940,9 @@ fn lower_inner(
             continue;
         }
         owned.push(instance);
+        if let Some(replayed) = &collected.replayed {
+            owned_nodes.push(replayed.nodes[index]);
+        }
     }
     if let (Some(timings), Some(start)) = (timings.as_deref_mut(), native_inputs_start) {
         timings.native_inputs = start.elapsed().saturating_sub(timings.native_abi);
@@ -1908,12 +1953,8 @@ fn lower_inner(
     } else {
         1
     };
-    // Only whole programs name instances by stable crate identities alone,
-    // and only unoptimized lowering reads no other function's body.
     let reuse = reuse.filter(|reuse| {
         owned.len() >= reuse.min_instances
-            && compilation.is_none()
-            && program.is_some()
             && !inputs.specialize_string_scans
             && !inputs.defer_aggregate_copies
             && !inputs.defer_inline_copies
@@ -1924,18 +1965,12 @@ fn lower_inner(
     });
     let session = reuse.map(|reuse| {
         // A callee's convention depends on whether it is reified anywhere.
-        let mut reified: Vec<_> = collected
-            .reified
-            .iter()
-            .map(|&instance| instance_symbol(hir, &symbols, instance))
-            .collect();
-        reified.sort_unstable();
-        let start = std::time::Instant::now();
-        let session = reuse::Session::start(reuse, &reified, fresh || reuse.fresh);
-        if let Some(timings) = timings.as_deref_mut() {
-            timings.summaries = start.elapsed();
-        }
-        session
+        let reified = || {
+            (collected.reified.iter())
+                .map(|&instance| instance_symbol(hir, &symbols, instance))
+                .collect()
+        };
+        reuse::Session::start(reuse, last.clone(), &collected, reified)
     });
     let records;
     (module.functions, records) = instances::lower(
@@ -1945,8 +1980,9 @@ fn lower_inner(
         &owned,
         workers,
         timings.as_deref_mut(),
-        session.as_ref().map(|(session, _)| session),
+        (session.as_ref()).map(|(session, _)| (session, &owned_nodes[..])),
     );
+    check_decoded(mir)?;
     let instance_functions = module.functions.len();
     if !deferred_inline.is_empty() {
         inline_copies = used_inline_copies(&mut ctx, &module.functions, &deferred_inline);
@@ -2097,6 +2133,7 @@ fn lower_inner(
                 data,
                 records,
                 owned,
+                nodes: owned_nodes,
                 collected: std::sync::Arc::clone(&collected),
                 statics: statics.values().cloned().collect(),
             },
@@ -2125,9 +2162,7 @@ fn lower_inner(
     if !ctx.push_layouts.is_empty() {
         push_slots::forward_module(&mut module, &ctx.push_layouts);
     }
-    if let Some(error) = mir.deferred_error() {
-        return Err(vec![Diagnostic::new(Default::default(), error.to_string())]);
-    }
+    check_decoded(mir)?;
     if retain_native && let Some(retained) = &mut library {
         retained.retain_ordinals(&symbols);
     }
@@ -2146,6 +2181,15 @@ fn lower_inner(
 }
 
 /// The C library's `abort`, which lowered code calls where it must not return.
+/// Reports a dependency's body that could not be decoded when it was first
+/// needed.
+fn check_decoded(mir: &FileMir) -> Result<(), Vec<Diagnostic>> {
+    match mir.deferred_error() {
+        Some(error) => Err(vec![Diagnostic::new(Default::default(), error.to_string())]),
+        None => Ok(()),
+    }
+}
+
 fn abort_decl() -> FuncDecl {
     FuncDecl {
         attrs: FunctionAttrs {
