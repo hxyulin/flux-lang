@@ -579,10 +579,12 @@ impl<'a> InstanceInliner<'a> {
         resolve: &mut dyn FnMut(Instance) -> Instance,
     ) -> Cow<'b, Body> {
         let items = &self.hir.items;
-        if !comparison::may_compare(items, &body) {
+        if !comparison::may_compare(items, &body) || !comparison::may_flatten(&body) {
             return body;
         }
-        let flat = self.inline(instance, Cow::Borrowed(&*body), resolve);
+        let Some(flat) = self.inline_calls(instance, Cow::Borrowed(&*body), resolve) else {
+            return body;
+        };
         let mut flat = flat.into_owned();
         simplify::simplify(self.sigs, &mut flat);
         if !comparison::flatten(items, self.sigs, &self.mir.discriminants, &mut flat) {
@@ -633,6 +635,9 @@ impl<'a> InstanceInliner<'a> {
         let mut body = crate::mono::body_of(self.hir, self.sigs, self.mir, instance).into_owned();
         simplify::simplify(self.sigs, &mut body);
         simplify::remove_unused_locals(&mut body);
+        if self.flattens && !comparison::may_flatten(&body) {
+            return None;
+        }
         let candidate = self
             .rules
             .candidate(instance.function, &body, self.limits)?;
@@ -648,9 +653,21 @@ impl<'a> InstanceInliner<'a> {
         body: Cow<'b, Body>,
         resolve: &mut dyn FnMut(Instance) -> Instance,
     ) -> Cow<'b, Body> {
+        self.inline_calls(instance, body, resolve)
+            .expect("only a comparison needs every call inlined")
+    }
+
+    /// For [`InstanceInliner::inline`]. `None` if a comparison would be left
+    /// with a call.
+    fn inline_calls<'b>(
+        &mut self,
+        instance: Instance,
+        body: Cow<'b, Body>,
+        resolve: &mut dyn FnMut(Instance) -> Instance,
+    ) -> Option<Cow<'b, Body>> {
         let function = &self.hir.items.functions[instance.function];
         if !self.rules.accepts(instance.function, &body) {
-            return body;
+            return Some(body);
         }
         let track_caller = function.track_caller && body.upvars.is_none();
         let is_call = |data: &crate::BasicBlockData| {
@@ -671,6 +688,9 @@ impl<'a> InstanceInliner<'a> {
                 continue;
             };
             if self.hir.items.functions[func].intrinsic.is_some() {
+                if self.flattens {
+                    return None;
+                }
                 continue;
             }
             let callee = resolve(Instance {
@@ -685,14 +705,23 @@ impl<'a> InstanceInliner<'a> {
                 called.function == callee.function
                     && (called.args == callee.args || !is_closure(callee))
             }) {
+                if self.flattens {
+                    return None;
+                }
                 continue;
             }
             let Some(found) = self.small(callee) else {
+                if self.flattens {
+                    return None;
+                }
                 continue;
             };
             let (candidate, small) = &*found;
             let allowed = self.flattens || candidate.allowed_in(track_caller);
             if grown + candidate.cost > self.limits.growth || !allowed {
+                if self.flattens {
+                    return None;
+                }
                 continue;
             }
             grown += candidate.cost.max(1);
@@ -711,7 +740,7 @@ impl<'a> InstanceInliner<'a> {
             simplify::simplify(self.sigs, body);
             simplify::remove_unused_locals(body);
         }
-        body
+        Some(body)
     }
 }
 

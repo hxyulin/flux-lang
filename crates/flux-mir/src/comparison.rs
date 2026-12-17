@@ -68,6 +68,25 @@ fn is_enum(items: &ItemTree, strukt: flux_hir::StructId, name: &str) -> bool {
     items.lang_enums.get(&flux_intern::Symbol::intern(name)) == Some(&strukt)
 }
 
+/// Whether [`flatten`] could write `body` without branches once its calls are
+/// inlined: it has no loop and nothing to drop or to check.
+pub(crate) fn may_flatten(body: &Body) -> bool {
+    // Code that only runs while unwinding goes away with the calls.
+    let next = |block: BasicBlock| body.blocks[block].terminator.kind.successors();
+    order_of(body, &|block| next(block).collect()).is_some_and(|order| {
+        order.iter().all(|&block| {
+            matches!(
+                body.blocks[block].terminator.kind,
+                TerminatorKind::Goto(_)
+                    | TerminatorKind::SwitchInt { .. }
+                    | TerminatorKind::Return
+                    | TerminatorKind::Unreachable
+                    | TerminatorKind::Call { .. }
+            )
+        })
+    })
+}
+
 /// Writes `body`, whose types are known, so that keel needs fewer branches.
 /// Does nothing, and returns false, if it does more than read, compare and
 /// branch, or if nothing can be gained.
@@ -446,9 +465,16 @@ fn only_compares(body: &Body) -> bool {
 /// The blocks of `body` in an order where each comes after those that jump to
 /// it, or `None` if it has a loop.
 fn without_loops(body: &Body) -> Option<Vec<BasicBlock>> {
-    let successors = |block: BasicBlock| -> Vec<BasicBlock> {
+    order_of(body, &|block| {
         body.blocks[block].terminator.successors().collect()
-    };
+    })
+}
+
+/// [`without_loops`] for the blocks that `successors` leads to.
+fn order_of(
+    body: &Body,
+    successors: &dyn Fn(BasicBlock) -> Vec<BasicBlock>,
+) -> Option<Vec<BasicBlock>> {
     let mut entered = vec![false; body.blocks.len()];
     let mut left = vec![false; body.blocks.len()];
     let mut order = Vec::new();
