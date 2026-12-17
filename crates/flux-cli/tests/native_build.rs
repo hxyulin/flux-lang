@@ -1864,6 +1864,24 @@ fn a_library_edit_finds_what_newly_called_package_functions_need(strategy: &str)
     edit("stock::f9(2) + stock::f3(3)", "17\n");
     edit("0", "2\n");
     edit("stock::f3(3)", "8\n");
+    // One job has no thread for the graph of the instances. It loads the graph
+    // after it compiled the executable.
+    app.f
+        .write("helper/src/lib.rs", &helper("stock::f9(2) + stock::f7(2)"));
+    let mut command = (app.f).command_from(&app.wrapper, &["--timings", "-j1"], "");
+    command
+        .env_remove("FLUX_BUILTINS_SOURCE")
+        .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
+        .env("FLUX_DAEMON", "0")
+        .current_dir(app.f.path());
+    let limit = Duration::from_secs(120);
+    let built = support::process::run(&mut command, app.f.path(), "one job", limit).completed();
+    support::oracle::success(&built, "debug build with one job");
+    app.f.run(b"18\n");
+    let log = String::from_utf8(built.stderr).unwrap();
+    assert!(log.contains("shared instance dependency IR"), "{log}");
+    assert!(!log.contains("cannot keep shared instances"), "{log}");
+    assert!(!log.contains(compiled), "{log}");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

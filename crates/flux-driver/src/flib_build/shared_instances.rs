@@ -20,6 +20,7 @@ use super::{
     probe_specialization_imports, semantic, specialization_crates, specialization_object,
     undefined_symbols, with_executable_inputs,
 };
+use crate::backend_workers as workers;
 
 /// An executable that compiles this many shared instances again and again is
 /// due for an object that has them.
@@ -64,37 +65,66 @@ pub(super) fn outgrown(module: &flux_codegen::LoweredCrate) -> bool {
     module.repeated_instances() > MAX_REPEATED_INSTANCES
 }
 
-/// The dependency graph that the instances are lowered from, loading on a
-/// thread of its own.
-pub(super) struct Graph(std::thread::JoinHandle<Result<DependencyState, String>>);
+/// A dependency graph that instances can be lowered from.
+type LoadedGraph = (
+    DependencyState,
+    flux_ty::flib::LoadedTypes,
+    flux_mir::imported::ImportedMir,
+);
+
+/// The dependency graph that the instances are lowered from.
+pub(super) enum Graph {
+    /// It loads on a thread of its own.
+    Loading(std::thread::JoinHandle<Result<LoadedGraph, String>>),
+    /// It loads when it is needed, from the part that a library already
+    /// loaded.
+    Waiting(Option<Box<semantic::ImportPrefix>>),
+}
 
 impl Graph {
-    /// Starts the load if the crate graph has an idle slot. It goes on from
-    /// `prefix`, the part that a library already loaded.
+    /// Starts the load if this job or the crate graph has a slot for it. It
+    /// goes on from `prefix`, the part that a library already loaded.
     pub(super) fn start(
         dependencies: &Arc<semantic::DependencyInputs>,
         prefix: Option<semantic::ImportPrefix>,
         strategy: flux_syntax::PanicStrategy,
         defer_closures: bool,
-    ) -> Option<Self> {
-        let slot = crate::backend_workers::borrow(Duration::ZERO)?;
+    ) -> Self {
+        // The last crate of a graph has all slots, so none is idle.
+        let own = workers::limit().get();
+        let slot = (own == 1).then(|| workers::borrow(Duration::ZERO));
+        if let Some(None) = slot {
+            return Self::Waiting(prefix.map(Box::new));
+        }
         let dependencies = dependencies.clone();
         let load = move || {
             let _slot = slot;
             let _strategy = crate::builtins::strategy_scope(strategy)?;
-            crate::backend_workers::with_idle_slots(Duration::ZERO, || {
-                load(&dependencies, prefix, defer_closures)
+            workers::with_limit((own / 2).max(1), || {
+                workers::with_idle_slots(Duration::ZERO, || {
+                    load(&dependencies, prefix, defer_closures)
+                })
             })
         };
         (std::thread::Builder::new())
             .stack_size(8 * 1024 * 1024)
             .spawn(load)
-            .ok()
-            .map(Self)
+            .map_or(Self::Waiting(None), Self::Loading)
     }
 
-    fn finish(self) -> Option<DependencyState> {
-        self.0.join().ok()?.ok()
+    fn finish(
+        self,
+        dependencies: &semantic::DependencyInputs,
+        defer_closures: bool,
+    ) -> Result<LoadedGraph, String> {
+        let prefix = match self {
+            Self::Loading(thread) => match thread.join() {
+                Ok(Ok(graph)) => return Ok(graph),
+                _ => None,
+            },
+            Self::Waiting(prefix) => prefix.map(|prefix| *prefix),
+        };
+        load(dependencies, prefix, defer_closures)
     }
 }
 
@@ -102,25 +132,26 @@ fn load(
     dependencies: &semantic::DependencyInputs,
     prefix: Option<semantic::ImportPrefix>,
     defer_closures: bool,
-) -> Result<DependencyState, String> {
-    if let Some(prefix) = prefix {
-        let defer = dependencies::defers_dependency_mir();
-        return prefix.load_suffix(dependencies, defer, defer_closures);
-    }
-    let state = DependencyState::new()?;
-    if defer_closures {
-        state.load_deferred_inputs(dependencies, false, true, None)
+) -> Result<LoadedGraph, String> {
+    let defer = dependencies::defers_dependency_mir();
+    let mut state = if let Some(prefix) = prefix {
+        prefix.load_suffix(dependencies, defer, defer_closures)
     } else {
-        let defer = dependencies::defers_dependency_mir();
-        state.load_inputs(dependencies, false, defer, false, None)
-    }
+        let state = DependencyState::new()?;
+        if defer_closures {
+            state.load_deferred_inputs(dependencies, false, true, None)
+        } else {
+            state.load_inputs(dependencies, false, defer, false, None)
+        }
+    }?;
+    let (types, imported) = prepare_semantics(&mut state)?;
+    Ok((state, types, imported))
 }
 
 pub(super) struct Inputs<'a> {
     pub cache: specialization_object::Cache,
     pub dependencies: &'a semantic::DependencyInputs,
-    /// The graph of `dependencies`, if it was started early.
-    pub graph: Option<Graph>,
+    pub graph: Graph,
     /// The items before the executable's own: the instances name them.
     pub dependency_counts: flux_hir::ItemCounts,
     /// Compiles only what the linked executable reaches.
@@ -197,15 +228,14 @@ pub(super) fn build(
     // The instances are lowered without the executable's crate, so that
     // nothing of it can reach an object that outlives an edit.
     let (state, types, mut imported) = timings.time("shared instance dependency IR", || {
-        let mut state = match inputs.graph.and_then(Graph::finish) {
-            Some(state) => state,
-            None => load(inputs.dependencies, None, inputs.defer_closures)?,
-        };
+        let (state, types, imported) =
+            (inputs.graph).finish(inputs.dependencies, inputs.defer_closures)?;
         if state.items.counts() != inputs.dependency_counts {
             return Err("the dependency graph changed during the build".to_owned());
         }
-        state.required_instances.extend(shared);
-        let (types, imported) = prepare_semantics(&mut state)?;
+        let mut required = imported.required_instances().to_vec();
+        required.extend(shared);
+        let imported = (imported.with_required_instances(required)).map_err(|e| e.to_string())?;
         Ok((state, types, imported))
     })?;
     if imported.required_instances().is_empty() {
@@ -230,7 +260,13 @@ pub(super) fn build(
         (key, kept)
     });
     let lowered = parts.lower(state, &types, &mut imported, registry, timings)?;
-    drop((imported, types));
+    let free = move || drop((imported, types));
+    if workers::limit().get() > 1 {
+        // Freeing the graph takes about as long as compiling the instances.
+        std::thread::spawn(free);
+    } else {
+        free();
+    }
     let mut object = lowered.compile(
         &inputs.cache,
         link.output,

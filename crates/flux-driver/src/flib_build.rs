@@ -600,7 +600,7 @@ pub fn compile_native_pipelined(
     let shared_graph = (shared_cache.is_some() && !checked_only)
         .then_some(shared_inputs.as_ref())
         .flatten()
-        .and_then(|inputs| {
+        .map(|inputs| {
             shared_instances::Graph::start(
                 inputs,
                 shared_prefix,
@@ -1594,7 +1594,7 @@ pub fn compile_native_pipelined(
             let inputs = shared_instances::Inputs {
                 cache,
                 dependencies,
-                graph: shared_graph,
+                graph: shared_graph.unwrap_or(shared_instances::Graph::Waiting(None)),
                 dependency_counts,
                 live_only: live_instances_only,
                 defer_closures: defer_link_closures,
