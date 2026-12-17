@@ -500,7 +500,7 @@ pub fn compile_native_pipelined(
             if options.timings {
                 eprintln!("reused independent library {} from archive", input.name);
             }
-            if !input.hide_warnings {
+            if !input.immutable_source {
                 replay_warnings(output);
             }
             return Ok(true);
@@ -621,6 +621,7 @@ pub fn compile_native_pipelined(
         &mut timings,
     )?;
     let dependency_counts = state.items.counts();
+    let immutable = is_immutable(input, &state.dependencies);
     if let Some(parses) = parses {
         state.db.cache_source_parses(parses);
     }
@@ -708,7 +709,7 @@ pub fn compile_native_pipelined(
             && crate::identifiers::diagnostics(&state.db).is_empty()
         {
             eprintln!("Reused {} after expansion", input.name);
-            if !input.hide_warnings {
+            if !input.immutable_source {
                 replay_warnings(output);
             }
             return Ok(true);
@@ -815,7 +816,7 @@ pub fn compile_native_pipelined(
         };
         if reusable {
             eprintln!("Reused {} after expansion", input.name);
-            if !input.hide_warnings {
+            if !input.immutable_source {
                 replay_warnings(output);
             }
             return Ok(true);
@@ -1077,7 +1078,7 @@ pub fn compile_native_pipelined(
         (saved.mir, true, saved.edit)
     } else if let Some((checked, mir, path, content)) = promoted {
         typed = checked;
-        if !input.hide_warnings
+        if !input.immutable_source
             && let Ok(previous) = std::fs::read_to_string(warnings_path(path))
         {
             warnings = previous;
@@ -1123,7 +1124,7 @@ pub fn compile_native_pipelined(
         }
         errors.extend(typed.diagnostics.iter().cloned());
         let mut report_warnings = |new: &[_]| {
-            if !input.hide_warnings {
+            if !input.immutable_source {
                 let new = flux_metadata::diagnostics::render_warnings(&state.db, new);
                 eprint!("{new}");
                 warnings += &new;
@@ -1236,6 +1237,7 @@ pub fn compile_native_pipelined(
                     builtin_object,
                     required_functions: &[],
                     required_instances: &[],
+                    defer_shared: false,
                 },
                 (
                     target,
@@ -1340,6 +1342,7 @@ pub fn compile_native_pipelined(
             hash,
             content: hash,
             dependencies: &state.dependencies,
+            immutable,
             object: None,
             required_instances: &[],
             freshness: None,
@@ -1456,6 +1459,7 @@ pub fn compile_native_pipelined(
             required_functions: &codegen_roots,
             required_instances,
             builtin_object,
+            defer_shared: defers_shared_instances(input, options, kind, capability),
         });
         let mut outgrown = false;
         if let Some((native_symbols, mut specializations)) = specialization_inputs {
@@ -1498,6 +1502,8 @@ pub fn compile_native_pipelined(
                                 } else {
                                     flux_codegen::SharedDefinitions::Compile
                                 },
+                                edited: None,
+                                visit_native: false,
                             },
                             dependency_ordinals.as_deref(),
                             build_configuration.map(|_| flux_codegen::NativeRootReuse {
@@ -1743,6 +1749,7 @@ pub fn compile_native_pipelined(
                             hash: published,
                             content: hash,
                             dependencies: &state.dependencies,
+                            immutable,
                             object: None,
                             required_instances: &[],
                             freshness: None,
@@ -1836,6 +1843,7 @@ pub fn compile_native_pipelined(
                 hash: published,
                 content: hash,
                 dependencies: &state.dependencies,
+                immutable,
                 object: None,
                 required_instances: &object_requirements,
                 freshness: None,
@@ -2352,6 +2360,32 @@ fn keeps_shared_instances(options: BuildOptions) -> bool {
         && std::env::var_os("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS").is_none()
 }
 
+/// Whether neither the crate nor anything it depends on is edited in place.
+fn is_immutable(input: &SourceInput, dependencies: &[semantic::Dependency]) -> bool {
+    input.immutable_source && dependencies.iter().all(|library| library.immutable)
+}
+
+/// Whether a library leaves the instances that do not name its crate to the
+/// executable, which keeps them in an object of its own. Nobody edits a
+/// package from a registry, so it defines them, for all its dependents.
+fn defers_shared_instances(
+    input: &SourceInput,
+    options: BuildOptions,
+    kind: CrateType,
+    capability: Capability,
+) -> bool {
+    kind == CrateType::Lib
+        && capability == Capability::Object
+        && !input.immutable_source
+        && crate::builtins::has_staged_libraries()
+        // As in `keeps_shared_instances`. How the executable links and runs
+        // does not matter: every executable can compile the instances, and
+        // its libraries stay fresh when that changes.
+        && cfg!(all(target_arch = "aarch64", target_os = "macos"))
+        && !options.optimized()
+        && std::env::var_os("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS").is_none()
+}
+
 fn specialization_target() -> bool {
     cfg!(all(target_arch = "aarch64", target_os = "macos")) && native_cutoff_enabled()
 }
@@ -2456,6 +2490,7 @@ pub fn prepare_library_specializations(
                     .is_some_and(|suite| suite.use_object(options.optimized())),
                 required_functions: &[],
                 required_instances: &[],
+                defer_shared: false,
             },
             (
                 flux_codegen::Target::host()?,
@@ -2714,6 +2749,8 @@ fn specialize_on_demand(
                 specializations: Some(symbols),
                 specialization_roots: None,
                 shared: flux_codegen::SharedDefinitions::Compile,
+                edited: None,
+                visit_native: false,
             },
             link.options.object_options().optimization,
             parts,
@@ -3082,6 +3119,7 @@ fn specialize_on_demand(
             .cache
             .compile_lowered(
                 specialized_ir,
+                None,
                 &specialization_object::demand_path(link.output),
                 (link.target, options, library_units(link.options)?),
                 timings,
@@ -3349,11 +3387,11 @@ fn with_executable_inputs<T>(
             }),
     );
     if let Some(specializations) = link.specialization {
-        // The payload was checked when its cache entry was opened.
-        let objects = crate::flib::unpack_objects(specializations.bytes()).unwrap_or_default();
-        inputs.extend(objects.into_iter().map(|bytes| flux_codegen::ObjectInput {
-            name: "flux-dependency-specializations",
-            bytes,
+        inputs.extend(specializations.objects().into_iter().map(|bytes| {
+            flux_codegen::ObjectInput {
+                name: "flux-dependency-specializations",
+                bytes,
+            }
         }));
     }
     f(&inputs)
@@ -4533,6 +4571,10 @@ fn configuration(
         && crate::backend_units::reuse_library_units(options.object_options())
     {
         encode("library-unit-cache-v1".encode(&mut e))?;
+    }
+    encode(input.immutable_source.encode(&mut e))?;
+    if defers_shared_instances(input, options, kind, capability) {
+        encode("deferred-shared-instances-v1".encode(&mut e))?;
     }
     if stable_library_symbols(input, options, kind, capability) {
         encode("stable-library-symbols-v1".encode(&mut e))?;

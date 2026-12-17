@@ -343,6 +343,18 @@ stderr holds only the program's.
   link reached, Flux builds the object again.
   `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=0` compiles everything with the
   executable.
+- A library in the workspace leaves the shared instances out of its own object
+  in such a build, so an edit compiles only the functions and instances that
+  name its crate. Packages from a registry or a Git repository still define the
+  instances they use, for all their dependents. The Fluxlib manifest records
+  which packages those are. A package with a path dependency is not one of them.
+- If a program uses a library in the workspace, its kept object has two parts.
+  The registry part holds the instances that name only packages from a registry
+  or Git and the built-ins. Its key covers the crate hashes of those packages.
+  The other part holds the rest. After an edit that changes the published hash
+  of a library in the workspace, Flux takes the registry part from the old
+  object and compiles what it lacks. When that is more than 256 instances of
+  its own kind, Flux compiles the registry part again.
 - `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=1` selects an earlier form that keeps
   only the instances the libraries' objects need. Options below that ask for
   debug specializations refer to it. The first build prepares the cache, which

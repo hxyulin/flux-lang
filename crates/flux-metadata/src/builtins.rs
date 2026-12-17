@@ -1076,6 +1076,7 @@ pub fn stage_with_strategy(
                 required_functions: &[],
                 required_instances: &[],
                 builtin_object: false,
+                defer_shared: false,
             },
         )
         .map_err(|e| format!("cannot lower built-in object: {e:?}"))?;

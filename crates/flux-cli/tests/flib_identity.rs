@@ -75,6 +75,7 @@ fn graph_hash(padding: bool, alias: &str, dependency_hash: [u8; 32]) -> [u8; 32]
         hash: dependency_hash,
         content: dependency_hash,
         native_namespace: None,
+        immutable: false,
         indices: CrateIndices::collect(&hir.items, a),
     }];
     crate_hash(&hir.items, own, &dependencies, b"config").unwrap()
@@ -114,6 +115,7 @@ fn crate_identity_binds_aliases_to_dependency_slots() {
             hash: [offset as u8; 32],
             content: [offset as u8; 32],
             native_namespace: None,
+            immutable: false,
             indices: CrateIndices::collect(&hir.items, krate),
         }
     });

@@ -59,6 +59,7 @@ fn round_trip(fixture: &str) {
                 content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                 native_namespace: None,
                 indices: CrateIndices::collect(&hir.items, krate),
+                immutable: false,
             }
         })
         .collect();
@@ -74,6 +75,7 @@ fn round_trip(fixture: &str) {
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap_or_else(|error| panic!("{fixture}: encode: {error}"));
 
@@ -146,6 +148,7 @@ fn round_trip(fixture: &str) {
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap_or_else(|error| panic!("{fixture}: re-encode: {error}"));
     assert!(

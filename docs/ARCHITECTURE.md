@@ -215,7 +215,13 @@ two parts. The instances whose types and functions name nothing of the
 executable's crate go to an object that later builds link again
 ([`shared`](../crates/flux-codegen/src/lower/shared.rs) decides which). The
 rest is lowered for each edit, and stops at what the libraries' objects and the
-kept object define.
+kept object define. The same rule splits the kept object itself: the instances
+that name no crate of the workspace outlive the edit of a library there.
+A library in the workspace defines only the instances that name its own crate.
+Its roots are then the functions that its own code names and those of its trait
+implementations
+([`named`](../crates/flux-codegen/src/lower/reachability/named.rs)), where the
+roots of other libraries also depend on what imported templates select.
 
 Compiled Flux build scripts and macro hosts have separate whole-graph freshness
 records, including generated-wrapper contents and original physical roots.

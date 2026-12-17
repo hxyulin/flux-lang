@@ -1551,6 +1551,33 @@ impl DebugApp {
         }
     }
 
+    /// Makes the helper depend on this version of the registry package `stock`.
+    fn stock(&self, version: &str, source: &str) {
+        let package =
+            format!("cache/registry/src/index.crates.io-1949cf8c6b5b557f/stock-{version}");
+        self.f.write(
+            &format!("{package}/Cargo.toml"),
+            &format!("[package]\nname='stock'\nversion='{version}'\nedition='2024'\n"),
+        );
+        self.f.write(&format!("{package}/src/lib.rs"), source);
+        self.f.write(
+            "helper/Cargo.toml",
+            "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n\
+             [dependencies]\nstock='1'\n",
+        );
+        self.f.write(
+            "Cargo.lock",
+            &format!(
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['helper']\n\
+                 [[package]]\nname='helper'\nversion='0.1.0'\ndependencies=['stock']\n\
+                 [[package]]\nname='stock'\nversion='{version}'\n\
+                 source='registry+https://github.com/rust-lang/crates.io-index'\n\
+                 checksum='{}'\n",
+                "0".repeat(64)
+            ),
+        );
+    }
+
     /// Sends the later builds to a daemon.
     fn serve(&mut self) {
         use std::io::BufRead;
@@ -1715,6 +1742,66 @@ fn a_private_dependency_edit_links_the_kept_instances_again(strategy: &str) {
     app.f.write("helper/src/lib.rs", &library("5", 3));
     let log = app.build(&main("b"), "b [5, 15]\n");
     assert!(!log.contains("Relinked app"), "{log}");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn a_library_edit_keeps_what_registry_packages_determine(strategy: &str) {
+    const COMPILED: &str = "registry instance backend";
+    let stock = |factor: u32| {
+        format!(
+            "pub struct Pile<T>(Vec<T>);\n\
+             impl<T: Clone + Into<u64>> Pile<T> {{\n\
+                 pub fn new(value: T, count: usize) -> Self {{ Pile(vec![value; count]) }}\n\
+                 pub fn sum(&self) -> u64 {{\n\
+                     let mut sorted: std::collections::BTreeMap<usize, u64> =\n\
+                         self.0.iter().cloned().map(Into::into).enumerate().collect();\n\
+                     sorted.retain(|_, value| *value != 0);\n\
+                     sorted.values().sum::<u64>() * {factor}\n\
+                 }}\n\
+             }}\n"
+        )
+    };
+    let helper = |seed: u32, factor: u32, kind: &str| {
+        format!(
+            "#[derive(Clone)] struct Row(u32);\n\
+             impl From<Row> for u64 {{ fn from(row: Row) -> u64 {{ u64::from(row.0) }} }}\n\
+             fn unused() -> u64 {{ unsafe extern \"C\" {{ fn missing() -> u64; }} unsafe {{ missing() }} }}\n\
+             fn seed() -> u32 {{ let seed = {seed}; seed + 1 }}\n\
+             pub fn rows() -> u64 {{ stock::Pile::new(Row(seed()), 2).sum() }}\n\
+             pub fn plain() -> u64 {{ stock::Pile::new(4{kind}, 3).sum() }}\n\
+             pub fn scale<T: Into<u64>>(value: T) -> u64 {{ value.into() * {factor} }}\n"
+        )
+    };
+    let main = |label: &str| {
+        format!(
+            "fn main() {{\n\
+                 println!(\"{label} {{}} {{}} {{}}\", helper::rows(), helper::plain(), \
+                     helper::scale(7u16));\n\
+             }}\n"
+        )
+    };
+    let app = DebugApp::new(strategy, &helper(1, 2, "u32"));
+    app.stock("1.0.0", &stock(1));
+    let log = app.build(&main("a"), "a 4 12 14\n");
+    assert!(log.contains(COMPILED), "{log}");
+    let edit = |source: String, expected: &str| {
+        app.f.write("helper/src/lib.rs", &source);
+        let log = app.build(&main("a"), expected);
+        assert!(!log.contains(COMPILED), "{log}");
+        assert!(!log.contains("Compiling stock"), "{log}");
+    };
+    // A private function, a generic one, and a call of an instance that
+    // nothing has used before.
+    edit(helper(5, 2, "u32"), "a 12 12 14\n");
+    edit(helper(5, 3, "u32"), "a 12 12 21\n");
+    edit(helper(5, 3, "u8"), "a 12 12 21\n");
+    edit(helper(1, 2, "u32"), "a 4 12 14\n");
+    let log = app.build(&main("b"), "b 4 12 14\n");
+    assert!(!log.contains(COMPILED), "{log}");
+    // Another version of the package makes the part again.
+    app.stock("1.0.1", &stock(10));
+    let log = app.build(&main("b"), "b 40 120 14\n");
+    assert!(log.contains(COMPILED), "{log}");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1894,6 +1981,7 @@ with_strategies! {
     native_executable_reuses_current_dependency_specializations,
     debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate,
     a_private_dependency_edit_links_the_kept_instances_again,
+    a_library_edit_keeps_what_registry_packages_determine,
     a_daemon_links_debug_edits_against_the_dependencies_it_holds,
     kept_instances_never_hold_code_of_the_edited_crate,
     kept_instances_use_the_global_allocator_of_the_executable,

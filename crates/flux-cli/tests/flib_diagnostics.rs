@@ -143,6 +143,7 @@ fn compare(source: &str, stage: &'static str, message: &str, span: &str) {
                 content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                 native_namespace: None,
                 indices: CrateIndices::collect(&library.items, krate),
+                immutable: false,
             }
         })
         .collect();
@@ -157,6 +158,7 @@ fn compare(source: &str, stage: &'static str, message: &str, span: &str) {
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap();
 

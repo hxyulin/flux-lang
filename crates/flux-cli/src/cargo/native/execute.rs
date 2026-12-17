@@ -2219,7 +2219,7 @@ fn host_sources(
             dependencies,
             cfg,
             environment: Some(environment),
-            hide_warnings: plan.packages[unit.package].source.is_some(),
+            immutable_source: plan.packages[unit.package].source.is_some(),
         });
         Ok(index)
     }
@@ -3023,7 +3023,7 @@ fn target_source(
         dependencies,
         cfg,
         environment: Some(unit_environment(plan, id, script)?),
-        hide_warnings: plan.packages[unit.package].source.is_some(),
+        immutable_source: plan.packages[unit.package].source.is_some(),
     })
 }
 

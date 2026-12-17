@@ -260,6 +260,7 @@ impl Publication<'_> {
                     hash: published,
                     content: hash,
                     dependencies,
+                    immutable: is_immutable(self.input, dependencies),
                     object: pack(object)?,
                     required_instances: &object_requirements,
                     freshness,

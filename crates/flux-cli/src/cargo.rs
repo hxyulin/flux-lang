@@ -582,7 +582,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             dependencies: Vec::new(),
             cfg: Default::default(),
             environment: Some(BTreeMap::new()),
-            hide_warnings: false,
+            immutable_source: false,
         });
     }
     let offset = sources.len();
@@ -610,7 +610,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             dependencies,
             cfg: cfg(&source.cfgs, &source.features)?,
             environment: Some(source.environment.clone()),
-            hide_warnings: false,
+            immutable_source: false,
         });
     }
     // Cargo hands every library's link directives to the final link.

@@ -4,14 +4,19 @@
 //! The object holds what the dependencies' objects require and what the
 //! executable uses without naming its own crate. An edit of the executable
 //! links it again and compiles only what depends on the executable's crate.
+//!
+//! In a workspace it has two parts. One names only packages from a registry
+//! or a Git repository and the compiler's own libraries. An edit of a library
+//! in the workspace makes the other part again and keeps this one.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    DependencyState, ExecutableLink, LinkedExecutable, compile_executable_object, dependencies,
-    library_units, link_executable, native_function_symbols, prepare_semantics,
+    BuildOptions, DependencyState, ExecutableLink, LinkedExecutable, compile_executable_object,
+    dependencies, library_units, link_executable, native_function_symbols, prepare_semantics,
     probe_specialization_imports, semantic, specialization_crates, specialization_object,
     undefined_symbols, with_executable_inputs,
 };
@@ -30,6 +35,19 @@ pub(super) fn checksums(dependencies: &semantic::DependencyInputs) -> Option<Vec
         return crate::builtins::payload_checksum().map(|builtins| builtins.to_vec());
     }
     Some(checksums)
+}
+
+/// Identifies the code of every instance that names only immutable packages.
+/// An executable without a package that an edit can change has no such part.
+pub(super) fn registry_key(
+    dependencies: &semantic::DependencyInputs,
+    options: BuildOptions,
+) -> Option<[u8; 32]> {
+    let mut checksums = dependencies.immutable_contents()?;
+    if checksums.is_empty() {
+        checksums = crate::builtins::payload_checksum()?.to_vec();
+    }
+    specialization_object::Registry::key(&checksums, options)
 }
 
 /// What linking the executable again needs beside the dependencies.
@@ -134,6 +152,8 @@ pub(super) fn build(
                     specializations: Some(&none),
                     specialization_roots: None,
                     shared: flux_codegen::SharedDefinitions::Defer,
+                    edited: None,
+                    visit_native: false,
                 },
                 optimization,
                 Some(parts),
@@ -190,36 +210,30 @@ pub(super) fn build(
         };
         return Ok((result, kept));
     }
-    let (hashes, crates) = specialization_crates(&state);
-    let lowered = specialization_object::lower_dependencies(
-        (state.items, &types, &mut imported),
-        &native,
-        live.as_ref(),
-        flux_codegen::Compilation {
-            kind: flux_codegen::OutputKind::DependencySpecializations,
-            crate_hashes: &hashes,
-            imported: &crates,
-            required_functions: &[],
-            required_instances: &[],
-            ..inputs.compilation
-        },
+    let parts = Parts {
+        native: &native,
+        live: live.as_ref(),
+        compilation: inputs.compilation,
         optimization,
-        timings,
-    )
-    .ok_or("cannot lower shared instances")?;
+    };
+    let registry = registry_key(inputs.dependencies, link.options).map(|key| {
+        let kept = timings.time("registry instance read", || {
+            specialization_object::Registry::read(link.output, key)
+        });
+        (key, kept)
+    });
+    let lowered = parts.lower(state, &types, &mut imported, registry, timings)?;
     drop((imported, types));
-    let mut object = (inputs.cache)
-        .compile_lowered(
-            lowered,
-            link.output,
-            (
-                link.target,
-                link.options.object_options(),
-                library_units(link.options)?,
-            ),
-            timings,
-        )
-        .ok_or("cannot compile shared instances")?;
+    let mut object = lowered.compile(
+        &inputs.cache,
+        link.output,
+        (
+            link.target,
+            link.options.object_options(),
+            library_units(link.options)?,
+        ),
+        timings,
+    )?;
     let output = link.output;
     let result = link_executable(
         ExecutableLink {
@@ -227,7 +241,9 @@ pub(super) fn build(
             ..link
         },
         timings,
-    )?;
+    )
+    // The next build starts without the parts that did not fit.
+    .inspect_err(|_| object.discard(output))?;
     object.publish(output, timings);
     let kept = Kept {
         objects,
@@ -235,4 +251,150 @@ pub(super) fn build(
         shared: Some(object.revisions().1),
     };
     Ok((result, kept))
+}
+
+/// The instances that an executable and its dependencies share, lowered in
+/// the two parts of the kept object.
+pub(super) struct Lowered {
+    module: flux_codegen::LoweredCrate,
+    registry: Option<RegistryPart>,
+}
+
+enum RegistryPart {
+    Kept(specialization_object::Registry),
+    New([u8; 32], Box<flux_codegen::LoweredCrate>),
+}
+
+impl Lowered {
+    pub(super) fn compile(
+        self,
+        cache: &specialization_object::Cache,
+        output: &Path,
+        policy: (
+            flux_codegen::Target,
+            flux_codegen::ObjectOptions,
+            std::num::NonZeroUsize,
+        ),
+        timings: &mut crate::build::Timings,
+    ) -> Result<specialization_object::Specializations, String> {
+        let registry = match self.registry {
+            None => None,
+            Some(RegistryPart::Kept(registry)) => Some(registry),
+            Some(RegistryPart::New(key, module)) => Some(
+                specialization_object::Registry::compile(key, *module, output, policy, timings)
+                    .ok_or("cannot compile the shared instances of registry packages")?,
+            ),
+        };
+        cache
+            .compile_lowered(self.module, registry.as_ref(), output, policy, timings)
+            .ok_or_else(|| "cannot compile shared instances".to_owned())
+    }
+}
+
+/// How the instances of a kept object are lowered.
+pub(super) struct Parts<'a> {
+    /// What the dependencies' own objects define.
+    pub native: &'a HashSet<String>,
+    /// The functions that the linked executable reaches, if only those are
+    /// compiled.
+    pub live: Option<&'a HashSet<String>>,
+    /// The options of the executable. The graph replaces its crates.
+    pub compilation: flux_codegen::Compilation<'a>,
+    pub optimization: flux_codegen::ObjectOptimization,
+}
+
+impl Parts<'_> {
+    /// Lowers what the objects of the dependencies in `state` require. With
+    /// `registry`, the instances that name no package of the workspace get a
+    /// part of their own under that key, unless it is the kept one.
+    pub(super) fn lower(
+        &self,
+        state: DependencyState,
+        types: &flux_ty::flib::LoadedTypes,
+        imported: &mut flux_mir::imported::ImportedMir,
+        registry: Option<([u8; 32], Option<specialization_object::Registry>)>,
+        timings: &mut crate::build::Timings,
+    ) -> Result<Lowered, String> {
+        let (hashes, crates) = specialization_crates(&state);
+        let workspace: Vec<_> = (state.dependencies.iter())
+            .filter(|dependency| !dependency.immutable)
+            .map(|dependency| dependency.krate)
+            .collect();
+        let compilation = flux_codegen::Compilation {
+            kind: flux_codegen::OutputKind::DependencySpecializations,
+            crate_hashes: &hashes,
+            imported: &crates,
+            required_functions: &[],
+            required_instances: &[],
+            ..self.compilation
+        };
+        let definitions = flux_codegen::NativeDefinitions {
+            dependencies: self.native,
+            specializations: None,
+            specialization_roots: self.live,
+            shared: flux_codegen::SharedDefinitions::Compile,
+            edited: None,
+            visit_native: false,
+        };
+        let mut graph = specialization_object::Graph::new((state.items, types, imported), &hashes)
+            .ok_or("cannot identify the crates of shared instances")?;
+        timings
+            .time("dependency specialization lowering", || {
+                let Some((key, kept)) = registry else {
+                    let module = graph.lower(None, definitions, compilation, self.optimization)?;
+                    return Some(Lowered {
+                        module,
+                        registry: None,
+                    });
+                };
+                if let Some(kept) = kept {
+                    let module = graph.lower(
+                        None,
+                        flux_codegen::NativeDefinitions {
+                            specializations: Some(&kept.symbols),
+                            shared: flux_codegen::SharedDefinitions::Kept,
+                            edited: Some(&workspace),
+                            ..definitions
+                        },
+                        compilation,
+                        self.optimization,
+                    )?;
+                    if !outgrown(&module) {
+                        return Some(Lowered {
+                            module,
+                            registry: Some(RegistryPart::Kept(kept)),
+                        });
+                    }
+                }
+                let mut module = graph.lower(
+                    None,
+                    flux_codegen::NativeDefinitions {
+                        specializations: Some(&HashSet::new()),
+                        shared: flux_codegen::SharedDefinitions::Defer,
+                        edited: Some(&workspace),
+                        ..definitions
+                    },
+                    compilation,
+                    self.optimization,
+                )?;
+                let shared = std::mem::take(&mut module.required_instances);
+                let registry = if shared.is_empty() {
+                    None
+                } else {
+                    let module = graph.lower(
+                        Some(&shared),
+                        flux_codegen::NativeDefinitions {
+                            specialization_roots: None,
+                            visit_native: self.live.is_some(),
+                            ..definitions
+                        },
+                        compilation,
+                        self.optimization,
+                    )?;
+                    Some(RegistryPart::New(key, Box::new(module)))
+                };
+                Some(Lowered { module, registry })
+            })
+            .ok_or_else(|| "cannot lower shared instances".to_owned())
+    }
 }

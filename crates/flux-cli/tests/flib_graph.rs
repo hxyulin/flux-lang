@@ -50,6 +50,7 @@ fn sibling_artifacts_resolve_transitive_hashes_before_semantic_loading() {
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap();
     let mut dependencies = initial.dependencies.clone();
@@ -59,6 +60,7 @@ fn sibling_artifacts_resolve_transitive_hashes_before_semantic_loading() {
         content: a_hash,
         native_namespace: None,
         indices: CrateIndices::collect(&hir.items, a_id),
+        immutable: false,
     });
     let b_bytes = write_checked(CheckedCrate {
         items: &hir.items,
@@ -71,6 +73,7 @@ fn sibling_artifacts_resolve_transitive_hashes_before_semantic_loading() {
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap();
     let scratch = scratch::Scratch::new(std::env::temp_dir().join("flux-flib-graph"));

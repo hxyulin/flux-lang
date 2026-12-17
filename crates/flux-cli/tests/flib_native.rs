@@ -64,6 +64,7 @@ fn decoded_generic_mir_and_library_object_link_into_downstream_program() {
                 content: digest(c.name.as_str().as_bytes()),
                 native_namespace: None,
                 indices: CrateIndices::collect(&a.items, krate),
+                immutable: false,
             }
         })
         .collect();
@@ -89,6 +90,7 @@ fn decoded_generic_mir_and_library_object_link_into_downstream_program() {
                 required_functions: &[],
                 required_instances: &[],
                 builtin_object: false,
+                defer_shared: false,
             },
         )
         .unwrap();
@@ -104,6 +106,7 @@ fn decoded_generic_mir_and_library_object_link_into_downstream_program() {
             object: Some(object),
             required_instances: &[],
             freshness: None,
+            immutable: false,
         })
         .unwrap();
         // Insert unrelated items first so all user-crate IDs move. A's source
@@ -191,6 +194,7 @@ fn decoded_generic_mir_and_library_object_link_into_downstream_program() {
                 required_functions: &required_functions.functions,
                 required_instances: &required_functions.instances,
                 builtin_object: false,
+                defer_shared: false,
             },
         )
         .unwrap();

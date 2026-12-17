@@ -94,6 +94,9 @@ pub(crate) enum Program {
     Library,
     /// Dependency specializations, with reusable debug units across graph revisions.
     DependencySpecializations,
+    /// Instances that only immutable packages determine. They are compiled
+    /// once for a dependency graph, so nothing would reuse a unit of them.
+    RegistryInstances,
 }
 
 /// Debug libraries can keep units while their published interface is unchanged.
@@ -115,7 +118,8 @@ impl Program {
             Program::Whole
             | Program::Executable
             | Program::Library
-            | Program::DependencySpecializations => 1024,
+            | Program::DependencySpecializations
+            | Program::RegistryInstances => 1024,
         }
     }
 
@@ -131,7 +135,10 @@ impl Program {
     pub(crate) fn units(self, profile: Option<NonZeroUsize>) -> Result<NonZeroUsize, String> {
         let default = match self {
             Program::Whole => 64,
-            Program::Executable | Program::Library | Program::DependencySpecializations => 16,
+            Program::Executable
+            | Program::Library
+            | Program::DependencySpecializations
+            | Program::RegistryInstances => 16,
         };
         let default = NonZeroUsize::new(default).expect("nonzero");
         Ok(requested()?.unwrap_or_else(|| profile.map_or(default, |units| units.min(default))))
@@ -190,9 +197,10 @@ impl Program {
             ),
             Program::Whole if functions >= LARGE_PROGRAM_FUNCTIONS => (64, false, 8),
             Program::Whole => (96, false, 64),
-            Program::Executable | Program::Library | Program::DependencySpecializations => {
-                (96, true, 64)
-            }
+            Program::Executable
+            | Program::Library
+            | Program::DependencySpecializations
+            | Program::RegistryInstances => (96, true, 64),
         };
         flux_codegen::InlineCopies {
             instructions,
@@ -444,20 +452,22 @@ pub(crate) fn compile_program_files(
     let split = match kind {
         // `executable_units` has already applied the executable policy.
         Program::Executable => count.get() > 1,
-        Program::Whole | Program::Library | Program::DependencySpecializations => {
-            splits(lowered, kind, count, full)?
-        }
+        Program::Whole
+        | Program::Library
+        | Program::DependencySpecializations
+        | Program::RegistryInstances => splits(lowered, kind, count, full)?,
     };
     let cached = match kind {
         Program::Library => reuse_library_units(options),
         Program::DependencySpecializations => !full,
+        Program::RegistryInstances => false,
         Program::Executable | Program::Whole => true,
     };
     let edit = lowered.take_partition_edit();
     let isolate = match kind {
         Program::Library => std::env::var_os("FLUX_EXPERIMENT_ISOLATE_EDITED_FUNCTION").is_some(),
         Program::Executable => std::env::var_os("FLUX_EXPERIMENT_ISOLATE_NATIVE_EDIT").is_some(),
-        Program::Whole | Program::DependencySpecializations => false,
+        Program::Whole | Program::DependencySpecializations | Program::RegistryInstances => false,
     };
     let unit_values = kind.unit_values(full)?;
     let plan = || {
@@ -566,11 +576,7 @@ pub(crate) fn compile_program_files(
         "backend-units"
     });
     let ranges = if packed && cached {
-        ArchiveIndex::unit_ranges(
-            output,
-            crate::flib_build::specialization_object::HEADER_LEN,
-            program.len(),
-        )
+        crate::flib_build::specialization_object::unit_ranges(output, program.len())
     } else {
         None
     };
@@ -643,7 +649,7 @@ pub(crate) fn compile_program_files(
     let isolated = program.isolates_entry_of(lowered);
     let record = lowered.summarize(&program);
     let move_definitions = match kind {
-        Program::DependencySpecializations => true,
+        Program::DependencySpecializations | Program::RegistryInstances => true,
         Program::Library => !lowered.can_retain_library_code(),
         Program::Executable => std::env::var_os("FLUX_EXPERIMENT_MOVE_EXECUTABLE_UNITS").is_some(),
         // Nothing reads a whole program's module after its units compile.
@@ -970,11 +976,16 @@ mod tests {
         let objects = vec![b"odd".to_vec(), b"even".to_vec()];
         let mut packed = flib::pack_objects_after(&[0; HEADER_LEN], objects.clone()).unwrap();
         std::fs::write(&archive, &packed).unwrap();
-        let ranges = ArchiveIndex::unit_ranges(&archive, HEADER_LEN, 2).unwrap();
+        let ranges = |path: &Path| {
+            let mut file = std::fs::File::open(path).unwrap();
+            let length = file.metadata().unwrap().len() as usize;
+            ArchiveIndex::unit_ranges(&mut file, HEADER_LEN..length, 2)
+        };
+        let units = ranges(&archive).unwrap();
         let unit = |index: usize, key| Entry {
             object: UnitObject::Member {
                 archive: archive.clone(),
-                range: Some(ranges[index].clone()),
+                range: Some(units[index].clone()),
             },
             ..Entry::at(scratch.path(), index, key)
         };
@@ -993,23 +1004,23 @@ mod tests {
         let next = unit(0, [2; 32]);
         next.record(b"new").unwrap();
         assert!(next.read().is_none());
-        packed[ranges[0].clone()].copy_from_slice(b"new");
+        packed[units[0].clone()].copy_from_slice(b"new");
         flib::write_cache(&archive, &packed).unwrap();
         assert_eq!(
-            ArchiveIndex::read_member(&mut old, &ranges[0]).unwrap(),
+            ArchiveIndex::read_member(&mut old, &units[0]).unwrap(),
             b"odd"
         );
         assert_eq!(next.read().unwrap().0, b"new");
 
         // The graph can change while individual units remain identical.
         packed[0] ^= 1;
-        packed[ranges[0].start] ^= 1;
+        packed[units[0].start] ^= 1;
         std::fs::write(&archive, &packed).unwrap();
         assert!(next.read().is_none());
         assert_eq!(unit(1, [1; 32]).read().unwrap().0, objects[1]);
 
         std::fs::write(&archive, &packed[..packed.len() - 1]).unwrap();
-        assert!(ArchiveIndex::unit_ranges(&archive, HEADER_LEN, 2).is_none());
+        assert!(ranges(&archive).is_none());
         assert!(unit(1, [1; 32]).read().is_none());
         std::fs::remove_file(&archive).unwrap();
         assert!(unit(1, [1; 32]).read().is_none());

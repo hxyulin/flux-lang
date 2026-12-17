@@ -116,6 +116,7 @@ fn module(library_only: bool, padding: bool) -> keel_ir::Module {
             },
             required_instances: &[],
             required_functions: &[],
+            defer_shared: false,
         },
     )
     .unwrap()
@@ -156,6 +157,7 @@ pub fn compare(a: core::arch::aarch64::uint8x8_t, b: core::arch::aarch64::uint8x
         builtin_object: false,
         required_instances: &[],
         required_functions: &[],
+        defer_shared: false,
     };
     let lower = |tier, timings| {
         lower_with_optimization(
@@ -308,6 +310,7 @@ fn optimized_library_specializes_fresh_pure_string_membership() {
         builtin_object: false,
         required_instances: &[],
         required_functions: &[],
+        defer_shared: false,
     };
     let module = lower_with_optimization(
         &hir,
@@ -367,6 +370,7 @@ fn optimized_library_defers_aggregate_copies_until_mutation() {
             builtin_object: false,
             required_instances: &[],
             required_functions: &[],
+            defer_shared: false,
         }),
         ObjectOptimization::Tier(OptimizationTier::Full),
         None,
@@ -588,6 +592,7 @@ fn staged<T>(
         imported: &imported,
         required_instances,
         required_functions: &[],
+        defer_shared: false,
     };
     lower(&hir, &typed, &mir, compilation)
 }
@@ -954,6 +959,7 @@ fn main() {}
             imported: &[],
             required_instances: &[],
             required_functions: &required,
+            defer_shared: false,
         },
     )
     .unwrap();
@@ -1006,12 +1012,15 @@ fn supplied_runtime_hooks_are_declared() {
             imported: &[],
             required_instances: &[],
             required_functions: &[],
+            defer_shared: false,
         },
         flux_codegen::NativeDefinitions {
             dependencies: &Default::default(),
             specializations: Some(&supplied),
             specialization_roots: None,
             shared: flux_codegen::SharedDefinitions::Compile,
+            edited: None,
+            visit_native: false,
         },
         flux_codegen::ObjectOptimization::Tier(OptimizationTier::None),
         None,
@@ -1243,6 +1252,7 @@ fn forty_level_constant_allocation_dags_keep_shared_storage() {
         imported: &[],
         required_instances: &[],
         required_functions: &[],
+        defer_shared: false,
     };
     let named = flux_codegen::lower_crate(&hir, &typed, &mir, compilation).unwrap();
     let mut value = Value::Function(flux_ty::Instance {
@@ -1485,6 +1495,7 @@ fn main() {
         builtin_object: false,
         required_functions: &[],
         required_instances: &[],
+        defer_shared: false,
     };
     let suite =
         flux_codegen::lower_crate_with_requirements(&hir, &typed, &mir, compilation).unwrap();

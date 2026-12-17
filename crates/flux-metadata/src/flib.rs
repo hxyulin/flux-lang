@@ -8,7 +8,7 @@ pub mod archive_stream;
 
 const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 const META_MAGIC: &[u8; 8] = b"FLUXMETA";
-pub const VERSION: u32 = 41;
+pub const VERSION: u32 = 42;
 const MAX_METADATA: usize = 512 * 1024 * 1024;
 
 /// Computes a SHA-256 content identity compatible with HIR's source digests.
@@ -399,19 +399,18 @@ impl ArchiveIndex {
         })
     }
 
-    /// Locate the units of a previous split build without reading their bodies.
+    /// Locate the units of a previous split build, packed at `archive` in the
+    /// file, without reading their bodies.
     pub fn unit_ranges(
-        path: &std::path::Path,
-        prefix: usize,
+        file: &mut std::fs::File,
+        archive: std::ops::Range<usize>,
         count: usize,
     ) -> Option<Vec<std::ops::Range<usize>>> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
-        let length = usize::try_from(file.metadata().ok()?.len()).ok()?;
         let mut ranges = Vec::with_capacity(count);
         Self::visit_members(
-            prefix,
-            length,
+            archive.start,
+            archive.end,
             |offset, out| {
                 file.seek(SeekFrom::Start(offset as u64))
                     .and_then(|_| file.read_exact(out))

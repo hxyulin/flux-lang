@@ -109,11 +109,7 @@ pub fn link(
             return Some(true);
         }
         let (defined, needed) = symbols(linked.iter().map(|(_, bytes)| bytes.as_ref()))?;
-        let shared = (shared.as_ref())
-            .map(|object| crate::flib::unpack_objects(object.bytes()))
-            .transpose()
-            .ok()?
-            .unwrap_or_default();
+        let shared = (shared.as_ref()).map_or_else(Vec::new, |object| object.objects());
         let own = own.iter().map(Vec::as_slice).chain(shared);
         let (own_symbols, own_needed) = symbols(own)?;
         Some(

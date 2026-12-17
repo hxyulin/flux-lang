@@ -277,7 +277,7 @@ impl SourceGraph<'_> {
             compilation_dir: None,
             cfg: Default::default(),
             environment: None,
-            hide_warnings: false,
+            immutable_source: false,
         });
         self.target_names.push(target.name.clone());
         self.manifests.push(manifest.to_owned());
@@ -352,7 +352,7 @@ impl SourceGraph<'_> {
             compilation_dir: None,
             cfg: Default::default(),
             environment: None,
-            hide_warnings: false,
+            immutable_source: false,
         });
         self.target_names.push(target.name.clone());
         self.manifests.push(manifest.to_owned());

@@ -387,6 +387,7 @@ fn dead_strip_removes_unused_exports_from_a_live_text_section() {
         builtin_object: false,
         required_functions: &[],
         required_instances: &[],
+        defer_shared: false,
     };
     let library =
         flux_codegen::lower_crate_with_requirements(&hir, &typed, &mir, compilation).unwrap();

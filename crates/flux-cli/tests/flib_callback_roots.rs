@@ -101,10 +101,24 @@ fn main() { println!("{}", adapters::dispatch(Visitor)); }
     );
     let expected = successful(&mut Command::new(directory.join("oracle")), "oracle-run");
     assert_eq!(expected.stdout, b"73\n");
-    for flags in [None, Some("-O"), Some("--fast-build")] {
+    // A debug library that leaves shared instances to the executable keeps
+    // every function of its trait implementations. It does not walk foreign
+    // code to see which ones a callback reaches. The variable turns that off,
+    // as for a package from a registry.
+    for (flags, every_implementation) in [
+        (None, false),
+        (Some("-O"), false),
+        (Some("--fast-build"), false),
+        (None, true),
+    ] {
         for (name, text) in [("traits", traits), ("adapters", adapters)] {
             std::fs::write(directory.join(format!("{name}.rs")), text).unwrap();
             let mut command = Command::new(env!("CARGO_BIN_EXE_fluxc"));
+            if every_implementation {
+                command.env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS");
+            } else {
+                command.env("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS", "0");
+            }
             command
                 .current_dir(&directory)
                 .arg("build")
@@ -118,7 +132,7 @@ fn main() { println!("{}", adapters::dispatch(Visitor)); }
                 command.arg(flag);
             }
             successful(&mut command, "flux-library");
-            if name == "adapters" {
+            if name == "adapters" && !every_implementation {
                 let bytes = std::fs::read(directory.join("adapters.flib")).unwrap();
                 let object = flux_cli::flib::Archive::decode(&bytes)
                     .unwrap()

@@ -181,7 +181,7 @@ fn runtime_input(directory: &Path) -> SourceInput {
         compilation_dir: None,
         environment: None,
         cfg: CrateCfg::default(),
-        hide_warnings: false,
+        immutable_source: false,
     }
 }
 

@@ -215,6 +215,10 @@ pub struct Compilation<'a> {
     /// Concrete calls required by dependency objects, retaining generic arguments.
     /// These come from each object's actual monomorphization traversal.
     pub required_instances: &'a [Instance],
+    /// An unoptimized library leaves the generic instances that name nothing
+    /// of its crate to the program, as it does with those of the built-ins.
+    /// An edit of the library then compiles its own code only.
+    pub defer_shared: bool,
 }
 
 /// One lowered object and the concrete definitions it expects other objects to supply.
@@ -582,6 +586,8 @@ pub fn lower_linked_executable(
             specializations: None,
             specialization_roots: None,
             shared: SharedDefinitions::Compile,
+            edited: None,
+            visit_native: false,
         },
         timings,
     )
@@ -594,9 +600,16 @@ pub struct NativeDefinitions<'a> {
     /// Linker-visible roots for dependency specialization lowering.
     pub specialization_roots: Option<&'a std::collections::HashSet<String>>,
     pub shared: SharedDefinitions,
+    /// Instances are shared if they name nothing of these crates. `None`
+    /// stands for the crate being compiled.
+    pub edited: Option<&'a [flux_hir::CrateId]>,
+    /// The required instances are only those that a link asked for. Collection
+    /// also has to find what the bodies of native definitions refer to.
+    pub visit_native: bool,
 }
 
-/// What an executable does with the instances that do not depend on its crate.
+/// What an object does with the instances that do not depend on the crates in
+/// [`NativeDefinitions::edited`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SharedDefinitions {
     /// It compiles those that its native definitions lack.
@@ -717,6 +730,8 @@ pub fn lower_native_entry(
             specializations: Some(&empty),
             specialization_roots: None,
             shared: SharedDefinitions::Compile,
+            edited: None,
+            visit_native: false,
         }),
         optimization: Some(optimization),
         ..LowerOptions::default()
@@ -877,60 +892,69 @@ fn lower_inner(
     let known_instances;
     let mut symbols = Symbols::new(naming, keys);
     let admitted = std::cell::RefCell::new(FxHashSet::default());
-    let shared = (provided_symbols.as_ref())
-        .filter(|definitions| definitions.shared == SharedDefinitions::Defer)
-        .map(|_| shared::SharedInstances::new(items));
-    let kept = (provided_symbols.as_ref())
-        .filter(|definitions| definitions.shared == SharedDefinitions::Kept)
-        .map(|_| shared::SharedInstances::new(items));
+    let main_crate = [items.main_crate()];
+    let shared_instances = |mode| {
+        let provided = provided_symbols.as_ref()?;
+        (provided.shared == mode)
+            .then(|| shared::SharedInstances::new(items, provided.edited.unwrap_or(&main_crate)))
+    };
+    let shared = shared_instances(SharedDefinitions::Defer);
+    let kept = shared_instances(SharedDefinitions::Kept);
+    // What a library leaves to the executables that use it.
+    let left_out = compilation
+        .filter(|c| c.defer_shared && matches!(c.kind, OutputKind::Library(_)))
+        .map(|_| shared::SharedInstances::new(items, &main_crate));
+    // The admitted instances that no dependency's object defines.
+    let elsewhere = std::cell::RefCell::new(FxHashSet::default());
     // The object of the built-in functions keeps their statics to itself,
     // so a function that names one has to run there.
     let inline_library = debug_optimization && !compilation.is_some_and(|c| c.builtin_object);
-    let leaf_inliner = (inline_library && provided_symbols.is_some()).then(|| {
-        std::cell::RefCell::new(flux_mir::inline::InstanceInliner::new(
-            hir,
-            &typed.sigs,
-            mir,
-        ))
-    });
+    let leaf_inliner =
+        (inline_library && (provided_symbols.is_some() || left_out.is_some())).then(|| {
+            std::cell::RefCell::new(flux_mir::inline::InstanceInliner::new(
+                hir,
+                &typed.sigs,
+                mir,
+            ))
+        });
+    // Callers can get the body of a function that another object defines.
+    let expand = |instance: Instance| {
+        if let Some(inliner) = &leaf_inliner {
+            return inliner.borrow_mut().may_inline(instance);
+        }
+        inline_small_builtins
+            && match mir.function_body(items, &typed.sigs, instance.function) {
+                // A deferred body may be loaded by another instance in
+                // the same archive chunk before the inline copies are built.
+                Ok(_) => mir
+                    .instance_body(items, instance)
+                    .is_some_and(|(body, args)| {
+                        small_import_body(items, &typed.sigs, instance, body, args, target)
+                    }),
+                // Let instance collection report the decode error.
+                Err(_) => true,
+            }
+    };
     let native_leaf = |instance: Instance| {
         let Some(provided) = &provided_symbols else {
             return false;
-        };
-        // Callers can get the body of a function that another object defines.
-        let expand = || {
-            if let Some(inliner) = &leaf_inliner {
-                return inliner.borrow_mut().may_inline(instance);
-            }
-            inline_small_builtins
-                && match mir.function_body(items, &typed.sigs, instance.function) {
-                    // A deferred body may be loaded by another instance in
-                    // the same archive chunk before the inline copies are built.
-                    Ok(_) => mir
-                        .instance_body(items, instance)
-                        .is_some_and(|(body, args)| {
-                            small_import_body(items, &typed.sigs, instance, body, args, target)
-                        }),
-                    // Let instance collection report the decode error.
-                    Err(_) => true,
-                }
         };
         if let Some(entry) = entry_only {
             if instance.function == entry {
                 return false;
             }
             admitted.borrow_mut().insert(instance);
-            return !expand();
+            return !expand(instance);
         }
         let function = &items.functions[instance.function];
         if admitted.borrow().contains(&instance) {
-            return !expand();
+            return !expand(instance);
         }
         let owner = items.modules[function.loc.module].krate;
         let imported = compilation.is_some_and(|c| c.imported.contains(&owner));
         let cached = provided
             .specializations
-            .filter(|_| owner != items.main_crate());
+            .filter(|_| !provided.edited.unwrap_or(&main_crate).contains(&owner));
         if !imported && cached.is_none() || instance.args.iter().any(|ty| ty.has_params()) {
             return false;
         }
@@ -942,7 +966,7 @@ fn lower_inner(
         if !ordinary && cached.is_none() {
             return false;
         }
-        let present = ordinary
+        let native = ordinary
             && if instance.args.is_empty() {
                 provided
                     .dependencies
@@ -951,8 +975,9 @@ fn lower_inner(
                 provided
                     .dependencies
                     .contains(&instance_symbol(hir, &symbols, instance))
-            }
-            || cached.is_some_and(|names| {
+            };
+        let held = !native
+            && (cached.is_some_and(|names| {
                 let name = instance_symbol(hir, &symbols, instance);
                 let reified = (function.track_caller).then(|| format!("{name}.__flux_reify"));
                 let defined = |names: &std::collections::HashSet<String>| {
@@ -960,21 +985,24 @@ fn lower_inner(
                 };
                 match &kept {
                     // Unoptimized code gains nothing from a copy of its own.
-                    // The executable still compiles what it compiled in the
-                    // build that made the object, so that the same source
-                    // gives the same executable.
+                    // The object still compiles what it compiled in the
+                    // build that made the other one, so that the same source
+                    // gives the same program.
                     Some(kept) => {
                         defined(provided.dependencies)
                             || defined(names) && kept.can_define(instance)
                     }
                     None => defined(names),
                 }
-            })
-            || shared.as_ref().is_some_and(|shared| shared.admit(instance));
+            }) || shared.as_ref().is_some_and(|shared| shared.admit(instance)));
+        let present = native || held;
         if present {
             admitted.borrow_mut().insert(instance);
         }
-        present && !expand()
+        if held && provided.edited.is_some() {
+            elsewhere.borrow_mut().insert(instance);
+        }
+        present && !expand(instance)
     };
     let native_leaf = provided_symbols
         .as_ref()
@@ -1039,15 +1067,21 @@ fn lower_inner(
                 .collect();
             let own = match c.kind {
                 OutputKind::Library(krate) => {
+                    let find = || {
+                        if c.defer_shared {
+                            reachability::named::library(hir, mir, krate)
+                        } else {
+                            reachability::library(hir, &typed.sigs, mir, krate)
+                        }
+                    };
                     if let Some(inputs) = library_reachability {
                         let (roots, reused, key) = reachability::library_reusing(
-                            hir,
-                            &typed.sigs,
                             mir,
-                            krate,
                             inputs,
+                            (c.defer_shared, inline_library),
                             analysis_edit,
                             timings.is_some(),
+                            find,
                         );
                         if inputs.reuse_collection {
                             collection_key = key.map(|key| (key, inputs.indices));
@@ -1057,7 +1091,7 @@ fn lower_inner(
                         }
                         roots
                     } else {
-                        reachability::library(hir, &typed.sigs, mir, krate)
+                        find()
                     }
                 }
                 OutputKind::Executable => {
@@ -1155,7 +1189,10 @@ fn lower_inner(
     let specialization_roots = provided_symbols
         .as_ref()
         .and_then(|definitions| definitions.specialization_roots);
-    let debug_specializations = specialization_roots.is_some()
+    let visit_native = provided_symbols
+        .as_ref()
+        .is_some_and(|definitions| definitions.visit_native);
+    let debug_specializations = (specialization_roots.is_some() || visit_native)
         && matches!(
             compilation.map(|c| c.kind),
             Some(OutputKind::DependencySpecializations)
@@ -1206,6 +1243,14 @@ fn lower_inner(
         None
     };
     let mut library_analysis = None;
+    let leaves_out = |instance: Instance| {
+        generic_instance(items, instance)
+            && left_out.as_ref().is_some_and(|it| it.can_define(instance))
+    };
+    let library_leaf = |instance: Instance| leaves_out(instance) && !expand(instance);
+    let library_leaf = left_out
+        .as_ref()
+        .map(|_| &library_leaf as &dyn Fn(Instance) -> bool);
     let collected = match compilation.map(|c| c.kind) {
         _ if subset.is_some() => Ok(std::sync::Arc::clone(
             &subset.as_ref().expect("checked above").collected,
@@ -1225,6 +1270,7 @@ fn lower_inner(
                     mir,
                     &roots,
                     &static_roots,
+                    library_leaf,
                     workers,
                 )
             };
@@ -1274,14 +1320,17 @@ fn lower_inner(
         )
         .map(std::sync::Arc::new),
         Some(OutputKind::DependencySpecializations) => {
-            let result = if specialization_roots.is_some()
+            let result = if (specialization_roots.is_some() || visit_native)
                 && let Some(native_leaf) = native_leaf
             {
                 // A native definition still refers to any specializations used
                 // by its body. Record it as supplied, then let the collector
-                // decode and visit its checked MIR.
+                // decode and visit its checked MIR. An object of shared
+                // instances has those that its definitions use.
                 let native_without_mir = |instance: Instance| {
-                    native_leaf(instance) && !mir.has_function_body(instance.function)
+                    native_leaf(instance)
+                        && (!mir.has_function_body(instance.function)
+                            || elsewhere.borrow().contains(&instance))
                 };
                 let workers = if debug_specializations {
                     crate::workers::limit().get().min(4)
@@ -1351,7 +1400,11 @@ fn lower_inner(
         timings.collect = start.elapsed();
     }
     let native_inputs_start = timings.as_ref().map(|_| std::time::Instant::now());
-    let admitted = admitted.into_inner();
+    let mut admitted = admitted.into_inner();
+    if left_out.is_some() {
+        // A reused collection asked nothing about its instances.
+        admitted.extend((collected.instances.iter().copied()).filter(|&it| leaves_out(it)));
+    }
     if let Some(roots) = &mut native_roots
         && collected.const_values.is_empty()
         && collected.instances.len() + collected.reified.len() + admitted.len() <= 65_536
@@ -1406,7 +1459,10 @@ fn lower_inner(
             instances
                 .iter()
                 .copied()
-                .filter(|&instance| !owns_instance(&hir.items, instance, compilation))
+                .filter(|&instance| {
+                    !owns_instance(&hir.items, instance, compilation)
+                        || left_out.is_some() && admitted.contains(&instance)
+                })
                 .collect()
         })
     };
@@ -6167,12 +6223,15 @@ mod partition_identity_tests {
                     required_instances: &[],
                     required_functions: &[],
                     builtin_object: false,
+                    defer_shared: false,
                 },
                 NativeDefinitions {
                     dependencies: &Default::default(),
                     specializations: None,
                     specialization_roots: None,
                     shared: SharedDefinitions::Compile,
+                    edited: None,
+                    visit_native: false,
                 },
                 crate::ObjectOptimization::Tier(crate::OptimizationTier::None),
                 None,
@@ -6240,6 +6299,7 @@ mod partition_identity_tests {
                     required_instances: &[],
                     required_functions: &[],
                     builtin_object: false,
+                    defer_shared: false,
                 },
                 (
                     NativeDefinitions {
@@ -6247,6 +6307,8 @@ mod partition_identity_tests {
                         specializations: None,
                         specialization_roots: None,
                         shared: SharedDefinitions::Compile,
+                        edited: None,
+                        visit_native: false,
                     },
                     None,
                     edit,
@@ -6401,6 +6463,7 @@ mod partition_identity_tests {
             builtin_object,
             required_functions: &[],
             required_instances: &[],
+            defer_shared: false,
         };
         let module = match identity {
             SymbolIdentity::Artifact => {
@@ -6571,6 +6634,7 @@ mod partition_identity_tests {
             builtin_object: false,
             required_functions: &[],
             required_instances: &[],
+            defer_shared: false,
         };
         let ordinary = lower_crate_with_requirements(&hir, &typed, &mir, compilation)
             .unwrap()
@@ -7068,6 +7132,7 @@ mod regression_tests {
             builtin_object: false,
             required_functions: &[],
             required_instances: &[],
+            defer_shared: false,
         };
         let module = lower_crate(&hir, &typed, &mir, compilation).expect("lowering succeeds");
         keel_ir::verify_module(&module).expect("verified module");

@@ -103,7 +103,7 @@ struct Request {
     cfg: Vec<String>,
     environment: Option<BTreeMap<String, String>>,
     #[serde(default)]
-    hide_warnings: bool,
+    immutable_source: bool,
     macros: Option<Vec<Macro>>,
     externs: Vec<(String, PathBuf)>,
     output: PathBuf,
@@ -131,14 +131,14 @@ struct Request {
 
 impl Request {
     fn replay_warnings(&self) {
-        if !self.hide_warnings {
+        if !self.immutable_source {
             crate::flib_build::replay_warnings(&self.output);
         }
     }
 
     fn append_fresh_status(&self, status: &mut String) {
         writeln!(status, "Fresh {}", self.name).expect("writing to a string");
-        if !self.hide_warnings
+        if !self.immutable_source
             && let Some(warnings) = crate::flib_build::warnings_for_replay(&self.output)
         {
             eprint!("{status}{warnings}");
@@ -214,7 +214,7 @@ impl Request {
             package: source.package_identity.clone(),
             cfg,
             environment: source.environment.clone(),
-            hide_warnings: source.hide_warnings,
+            immutable_source: source.immutable_source,
             macros,
             externs: Vec::new(),
             output: PathBuf::new(),
@@ -276,7 +276,7 @@ impl Request {
             environment: self.environment.clone(),
             host_macros: macros,
             dependencies: Vec::new(),
-            hide_warnings: self.hide_warnings,
+            immutable_source: self.immutable_source,
         })
     }
 }

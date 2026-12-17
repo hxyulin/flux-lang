@@ -39,6 +39,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
             content: flux_hir::flib::digest(c.name.as_str().as_bytes()),
             native_namespace: None,
             indices: CrateIndices::collect(&hir.items, flux_hir::CrateId(i as u32)),
+            immutable: false,
         })
         .collect();
     let bytes = write_checked(CheckedCrate {
@@ -52,6 +53,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap();
     let (mut db, _, base) = flux_hir::lower_text("unrelated.rs", "fn ignored() {}");
@@ -100,6 +102,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap();
     assert_eq!(bytes, again);
@@ -114,6 +117,7 @@ fn checked_crate_loads_without_source_or_dependency_checking() {
         object: Some(vec![1, 2, 3]),
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap();
     assert!(
@@ -188,6 +192,7 @@ fn call_positions_inside_utf8_codepoints_are_rejected() {
                 content: flux_hir::flib::digest(c.name.as_str().as_bytes()),
                 native_namespace: None,
                 indices: CrateIndices::collect(&hir.items, krate),
+                immutable: false,
             }
         })
         .collect();
@@ -202,6 +207,7 @@ fn call_positions_inside_utf8_codepoints_are_rejected() {
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap();
     let (mut db, _, base) = flux_hir::lower_text("consumer.rs", "");

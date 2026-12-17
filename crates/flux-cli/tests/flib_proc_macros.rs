@@ -128,6 +128,7 @@ use proc_macro::TokenStream;
             content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
             native_namespace: None,
             indices: CrateIndices::collect(&hir.items, CrateId(index as u32)),
+            immutable: false,
         })
         .collect();
     let bytes = write_checked(CheckedCrate {
@@ -141,6 +142,7 @@ use proc_macro::TokenStream;
         object: None,
         required_instances: &[],
         freshness: None,
+        immutable: false,
     })
     .unwrap();
     std::fs::remove_file(&source).unwrap();
@@ -370,6 +372,7 @@ fn body_only_host_observations_change_identity_with_identical_source_and_host() 
                     content: flux_hir::flib::digest(data.name.as_str().as_bytes()),
                     native_namespace: None,
                     indices: CrateIndices::collect(&hir.items, krate),
+                    immutable: false,
                 }
             })
             .collect();

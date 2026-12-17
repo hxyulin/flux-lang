@@ -377,16 +377,18 @@ pub fn collect_from_roots_and_statics(
     roots: &[Instance],
     statics: &[flux_hir::ConstId],
 ) -> Result<Collected, Diagnostic> {
-    collect_library(hir, sigs, mir, roots, statics, 1)
+    collect_library(hir, sigs, mir, roots, statics, None, 1)
 }
 
-/// Collects a library's instances using the given worker budget.
+/// Collects a library's instances using the given worker budget. Another
+/// object defines an instance for which `native_leaf` is true.
 pub fn collect_library(
     hir: &Hir,
     sigs: &Signatures,
     mir: &FileMir,
     roots: &[Instance],
     statics: &[flux_hir::ConstId],
+    native_leaf: Option<&dyn Fn(Instance) -> bool>,
     workers: usize,
 ) -> Result<Collected, Diagnostic> {
     collect_roots(
@@ -396,7 +398,7 @@ pub fn collect_library(
         Some(roots),
         &[],
         StaticRoots::Items(statics),
-        None,
+        native_leaf,
         workers,
     )
 }

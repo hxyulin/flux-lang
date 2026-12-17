@@ -1,4 +1,5 @@
-//! Instances that do not depend on the crate being compiled.
+//! Instances that do not depend on a group of crates, usually the one being
+//! compiled.
 
 use std::cell::RefCell;
 
@@ -9,26 +10,31 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::mangle::runtime_fallback;
 
-/// Finds the instances of other crates' functions whose types do not name
-/// anything of one crate.
+/// Finds the instances whose function and types name nothing of some crates.
+/// No other crate may depend on one of those.
 ///
-/// Such an instance means the same in every program with the same
-/// dependencies. An implementation must name a type or a trait of its own
-/// crate, so nothing that the instance resolves can come from a crate that
-/// neither its function nor its arguments name.
+/// Such an instance means the same in every program with the same other
+/// crates. An implementation must name a type or a trait of its own crate, so
+/// nothing that the instance resolves can come from a crate that neither its
+/// function nor its arguments name.
 pub(super) struct SharedInstances<'a> {
     items: &'a ItemTree,
-    own: CrateId,
+    /// Whether each crate is one of them.
+    own: Vec<bool>,
     types: RefCell<FxHashMap<Ty, bool>>,
     /// The shared instances that another object has to define.
     found: RefCell<FxHashSet<Instance>>,
 }
 
 impl<'a> SharedInstances<'a> {
-    pub(super) fn new(items: &'a ItemTree) -> Self {
+    pub(super) fn new(items: &'a ItemTree, crates: &[CrateId]) -> Self {
+        let mut own = vec![false; items.crates.len()];
+        for krate in crates {
+            own[krate.0 as usize] = true;
+        }
         Self {
             items,
-            own: items.main_crate(),
+            own,
             types: RefCell::default(),
             found: RefCell::default(),
         }
@@ -65,10 +71,10 @@ impl<'a> SharedInstances<'a> {
     }
 
     fn is_own(&self, module: ModuleId) -> bool {
-        self.items.modules[module].krate == self.own
+        self.own[self.items.modules[module].krate.0 as usize]
     }
 
-    /// Whether `ty` names nothing of the crate.
+    /// Whether `ty` names nothing of the crates.
     fn shares(&self, ty: Ty) -> bool {
         if let Some(&known) = self.types.borrow().get(&ty) {
             return known;

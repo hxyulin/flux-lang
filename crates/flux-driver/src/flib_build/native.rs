@@ -73,6 +73,8 @@ pub(super) fn lower_native(
                     specializations: None,
                     specialization_roots: None,
                     shared: flux_codegen::SharedDefinitions::Compile,
+                    edited: None,
+                    visit_native: false,
                 },
                 options.object_options().optimization,
                 parts,

@@ -6,6 +6,7 @@ use flux_hir::{
     Visibility,
 };
 use flux_mir::drop_parameters::FileDropParameters;
+use flux_mir::eval::Value;
 use flux_mir::{
     Body, Constant, FileMir, Operand, Place, PlaceTy, Rvalue, StatementKind, TerminatorKind,
 };
@@ -17,6 +18,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use super::library_ir::{AnalysisKey, LibraryEdit};
+
+pub(super) mod named;
 
 #[derive(Clone)]
 pub(super) struct Roots {
@@ -46,16 +49,18 @@ static LAST_LIBRARY: Mutex<Option<CachedRoots>> = Mutex::new(None);
 
 /// Reuses roots only when the declarations, exact dependency archives and
 /// local effects read by the walk all match.
+///
+/// `mode` is whether the library leaves out shared instances and whether it
+/// inlines them. It decides what `find` and the collection that follows do.
 pub(super) fn library_reusing(
-    hir: &Hir,
-    sigs: &Signatures,
     mir: &FileMir,
-    krate: CrateId,
     inputs: &super::LibraryReachability<'_>,
+    mode: (bool, bool),
     edit: Option<&LibraryEdit>,
     timings: bool,
+    find: impl FnOnce() -> Roots,
 ) -> (Roots, bool, Option<AnalysisKey>) {
-    let key = library_key(mir, inputs, edit, timings).ok();
+    let key = library_key(mir, inputs, mode, edit, timings).ok();
     if let Some(key) = key
         && let Some(cached) = LAST_LIBRARY
             .lock()
@@ -65,7 +70,7 @@ pub(super) fn library_reusing(
     {
         return (cached.roots.clone(), true, Some(key));
     }
-    let roots = library(hir, sigs, mir, krate);
+    let roots = find();
     if let Some(key) = key
         && mir.deferred_error().is_none()
     {
@@ -82,11 +87,13 @@ pub(super) fn library_reusing(
 fn library_key(
     mir: &FileMir,
     inputs: &super::LibraryReachability<'_>,
+    mode: (bool, bool),
     edit: Option<&LibraryEdit>,
     timings: bool,
 ) -> Result<AnalysisKey, Error> {
     let mut encoder = Encoder::new();
     encoder.positions = Positions::Omitted;
+    mode.encode(&mut encoder)?;
     encoder.write(&inputs.interface);
     encoder.blob(inputs.dependencies)?;
     // A build without a separate built-in object borrows only the templates
@@ -1495,47 +1502,12 @@ impl<'a> Reach<'a> {
         }
     }
 
-    fn value(&mut self, value: &flux_mir::eval::Value) {
-        use flux_mir::eval::Value;
-        let mut pending = vec![value];
-        let mut allocations = FxHashSet::default();
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Function(instance) => self.call(instance.function, instance.args, true),
-                Value::Memory { bytes, .. } => {
-                    if allocations.insert((2, std::sync::Arc::as_ptr(bytes) as usize)) {
-                        pending.extend(bytes.pointers().map(|(_, _, value)| value));
-                    }
-                }
-                Value::Static(c) | Value::StaticPart { id: c, .. } => self.konst(*c),
-                Value::DynPointer {
-                    pointer,
-                    concrete,
-                    object,
-                    ..
-                } => {
-                    self.vtable(*object, *concrete);
-                    if allocations.insert((0, std::sync::Arc::as_ptr(pointer) as usize)) {
-                        pending.push(pointer);
-                    }
-                }
-                Value::Aggregate(fields) | Value::Variant { fields, .. } => {
-                    if allocations
-                        .insert((1, std::sync::Arc::as_ptr(fields) as *const Value as usize))
-                    {
-                        pending.extend(fields.iter());
-                    }
-                }
-                Value::Ref(value)
-                | Value::Union { value, .. }
-                | Value::InteriorRef(value)
-                | Value::PointerView { pointer: value, .. }
-                | Value::PointerOffset { pointer: value, .. }
-                    if allocations.insert((0, std::sync::Arc::as_ptr(value) as usize)) =>
-                {
-                    pending.push(value);
-                }
-                _ => {}
+    fn value(&mut self, value: &Value) {
+        for definition in definitions(value) {
+            match definition {
+                Definition::Function(instance) => self.call(instance.function, instance.args, true),
+                Definition::Static(id) => self.konst(id),
+                Definition::Vtable { object, concrete } => self.vtable(object, concrete),
             }
         }
     }
@@ -1750,6 +1722,63 @@ impl<'a> Reach<'a> {
         statics.sort_unstable();
         Roots { functions, statics }
     }
+}
+
+/// What an evaluated constant points to.
+enum Definition {
+    Function(Instance),
+    Static(ConstId),
+    Vtable { object: Ty, concrete: Ty },
+}
+
+fn definitions(value: &Value) -> Vec<Definition> {
+    let mut found = Vec::new();
+    let mut pending = vec![value];
+    let mut allocations = FxHashSet::default();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Function(instance) => found.push(Definition::Function(*instance)),
+            Value::Memory { bytes, .. } => {
+                if allocations.insert((2, std::sync::Arc::as_ptr(bytes) as usize)) {
+                    pending.extend(bytes.pointers().map(|(_, _, value)| value));
+                }
+            }
+            Value::Static(c) | Value::StaticPart { id: c, .. } => {
+                found.push(Definition::Static(*c));
+            }
+            Value::DynPointer {
+                pointer,
+                concrete,
+                object,
+                ..
+            } => {
+                found.push(Definition::Vtable {
+                    object: *object,
+                    concrete: *concrete,
+                });
+                if allocations.insert((0, std::sync::Arc::as_ptr(pointer) as usize)) {
+                    pending.push(pointer);
+                }
+            }
+            Value::Aggregate(fields) | Value::Variant { fields, .. } => {
+                if allocations.insert((1, std::sync::Arc::as_ptr(fields) as *const Value as usize))
+                {
+                    pending.extend(fields.iter());
+                }
+            }
+            Value::Ref(value)
+            | Value::Union { value, .. }
+            | Value::InteriorRef(value)
+            | Value::PointerView { pointer: value, .. }
+            | Value::PointerOffset { pointer: value, .. }
+                if allocations.insert((0, std::sync::Arc::as_ptr(value) as usize)) =>
+            {
+                pending.push(value);
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Canonicalizes parameter names and indices without changing correlations,
@@ -1982,7 +2011,7 @@ mod tests {
 
     #[test]
     fn library_root_key_tracks_calls_and_ignores_scalar_arithmetic() {
-        let key = |value: &str| {
+        let key_in = |mode, value: &str| {
             let text = format!(
                 "pub fn answer(x: u32) -> u32 {{ {value} }}
                  fn helper(x: u32) -> u32 {{ x * 2 }}
@@ -2005,13 +2034,21 @@ mod tests {
                     reuse_collection: false,
                     retain_code: false,
                 },
+                mode,
                 None,
                 false,
             )
             .unwrap()
             .digest
         };
+        let key = |value: &str| key_in((false, false), value);
         let baseline = key("x + 1");
+        // A library that leaves instances out has other roots and leaves.
+        assert_ne!(baseline, key_in((true, false), "x + 1"));
+        assert_ne!(
+            key_in((true, false), "x + 1"),
+            key_in((true, true), "x + 1")
+        );
         assert_eq!(baseline, key("x + 2"));
         assert_eq!(baseline, key("x + 1 + 2"));
         assert_ne!(key("helper(x)"), key("double(x)"));

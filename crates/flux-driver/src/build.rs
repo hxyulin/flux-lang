@@ -181,8 +181,10 @@ pub struct SourceInput {
     pub dependencies: Vec<(String, usize)>,
     pub cfg: flux_hir::CrateCfg,
     pub environment: Option<std::collections::BTreeMap<String, String>>,
-    /// Cargo does not show warnings from registry and Git packages.
-    pub hide_warnings: bool,
+    /// The package comes from a registry or a Git repository. Like Cargo, the
+    /// compiler does not show its warnings. An unoptimized program keeps the
+    /// code that only such packages determine apart from the rest.
+    pub immutable_source: bool,
 }
 
 impl SourceInput {
@@ -197,7 +199,7 @@ impl SourceInput {
             dependencies: Vec::new(),
             cfg: flux_hir::CrateCfg::default(),
             environment: None,
-            hide_warnings: false,
+            immutable_source: false,
         }
     }
 }
@@ -631,6 +633,7 @@ fn compile_lowered(
                     required_functions: roots.as_ref().map_or(&[][..], |roots| &roots.functions),
                     required_instances: roots.as_ref().map_or(&[][..], |roots| &roots.instances),
                     builtin_object,
+                    defer_shared: false,
                 });
             let lowered = if units.get() > 1 {
                 let lower = |parts: Option<&mut flux_codegen::LoweringTimings>| {

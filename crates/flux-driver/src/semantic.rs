@@ -198,6 +198,8 @@ pub struct Dependency {
     pub content: [u8; 32],
     /// A producer's native symbol namespace, when it differs from `hash`.
     pub native_namespace: Option<[u8; 32]>,
+    /// See [`Manifest::immutable`]. The compiler's own libraries are.
+    pub immutable: bool,
     pub indices: CrateIndices,
 }
 
@@ -209,6 +211,7 @@ impl Dependency {
             hash,
             content: hash,
             native_namespace: None,
+            immutable: true,
             indices,
         }
     }
@@ -236,6 +239,7 @@ pub fn graph_hashes(items: &ItemTree) -> Result<Vec<(CrateId, [u8; 32])>, String
                 hash,
                 content: hash,
                 native_namespace: None,
+                immutable: true,
                 indices: CrateIndices::collect(items, krate),
             })
             .collect();
@@ -250,6 +254,7 @@ pub fn graph_hashes(items: &ItemTree) -> Result<Vec<(CrateId, [u8; 32])>, String
             hash,
             content: hash,
             native_namespace: None,
+            immutable: false,
             indices: CrateIndices::collect(items, krate),
         });
     }
@@ -468,6 +473,8 @@ pub struct CheckedCrate<'a> {
     /// The crate hash, which decides whether this artifact can be reused.
     pub content: [u8; 32],
     pub dependencies: &'a [Dependency],
+    /// See [`Manifest::immutable`].
+    pub immutable: bool,
     pub object: Option<Vec<u8>>,
     pub required_instances: &'a [flux_ty::Instance],
     pub freshness: Option<&'a Snapshot>,
@@ -681,6 +688,7 @@ fn encode_identity(
     hash: [u8; 32],
     dependencies: impl Iterator<Item = [u8; 32]>,
     content: [u8; 32],
+    immutable: bool,
 ) -> Result<Encoder, flux_hir::flib::Error> {
     let mut identity = Encoder::new();
     name.encode(&mut identity)?;
@@ -688,6 +696,7 @@ fn encode_identity(
     let hashes: Vec<_> = dependencies.map(|hash| hash.to_vec()).collect();
     hashes.encode(&mut identity)?;
     content.as_slice().encode(&mut identity)?;
+    immutable.encode(&mut identity)?;
     Ok(identity)
 }
 
@@ -721,6 +730,7 @@ pub(crate) fn encode_checked_sections(
         hash,
         dependencies.iter().map(|d| d.hash),
         content,
+        checked.immutable,
     )
     .map_err(|e| e.to_string())?;
     let mut names = Encoder::with_ids(ids);
@@ -1066,6 +1076,7 @@ fn prepare_hir<'a, 'dep>(
     let hash = decode_hash(&mut identity)?;
     let hashes = Vec::<Vec<u8>>::decode(&mut identity).map_err(|e| e.to_string())?;
     let content = decode_hash(&mut identity)?;
+    let immutable = bool::decode(&mut identity).map_err(|e| e.to_string())?;
     identity.finish().map_err(|e| e.to_string())?;
     let mut ids = IdMap::for_dependencies(hashes.len()).map_err(|e| e.to_string())?;
     for (i, hash) in hashes.iter().enumerate() {
@@ -1089,6 +1100,7 @@ fn prepare_hir<'a, 'dep>(
         hash,
         content,
         native_namespace: artifact.index.linkage.namespace,
+        immutable,
         names,
         prepared,
     })
@@ -1099,6 +1111,7 @@ struct PreparedHir<'a> {
     hash: [u8; 32],
     content: [u8; 32],
     native_namespace: Option<[u8; 32]>,
+    immutable: bool,
     names: Decoder<'a>,
     prepared: PreparedItems,
 }
@@ -1106,6 +1119,7 @@ struct PreparedHir<'a> {
 struct DecodedHir<'a> {
     header: (flux_intern::Symbol, [u8; 32], [u8; 32]),
     native_namespace: Option<[u8; 32]>,
+    immutable: bool,
     names: Decoder<'a>,
     records: DecodedItems,
 }
@@ -1120,6 +1134,7 @@ impl<'a> PreparedHir<'a> {
         Ok(DecodedHir {
             header: (self.name, self.hash, self.content),
             native_namespace: self.native_namespace,
+            immutable: self.immutable,
             names: self.names,
             records,
         })
@@ -1147,6 +1162,7 @@ impl DecodedHir<'_> {
                 hash,
                 content,
                 native_namespace: self.native_namespace,
+                immutable: self.immutable,
                 indices,
             },
             self.names.ids,
@@ -1372,6 +1388,9 @@ pub struct Manifest {
     /// The crate hash.
     pub content: [u8; 32],
     pub dependencies: Vec<[u8; 32]>,
+    /// The sources of the crate and of all its dependencies come from a
+    /// registry or a Git repository.
+    pub immutable: bool,
     pub linkable: bool,
 }
 
@@ -1398,12 +1417,14 @@ fn decode_manifest(bytes: &[u8], linkable: bool) -> Result<Manifest, String> {
         })
         .collect::<Result<_, _>>()?;
     let content = decode_hash(&mut d)?;
+    let immutable = bool::decode(&mut d).map_err(|e| e.to_string())?;
     d.finish().map_err(|e| e.to_string())?;
     Ok(Manifest {
         name,
         hash,
         content,
         dependencies,
+        immutable,
         linkable,
     })
 }
@@ -1571,6 +1592,7 @@ impl Resolved {
             hash,
             dependencies.iter().copied(),
             content,
+            self.manifest.immutable,
         )
         .ok()?
         .into_bytes();
@@ -1630,6 +1652,7 @@ impl Resolved {
             hash: self.manifest.hash,
             content: self.manifest.content,
             native_namespace: self.native_namespace(),
+            immutable: self.manifest.immutable,
             indices: indices.clone(),
         };
         let mut ids = IdMap::for_dependencies(dependencies.len()).map_err(|e| e.to_string())?;
@@ -1951,6 +1974,7 @@ mod dependency_tests {
                 hash,
                 content: hash,
                 dependencies,
+                immutable: false,
                 linkable: true,
             })
         };
@@ -1999,6 +2023,7 @@ mod dependency_tests {
         vec![0u8; 32].encode(&mut identity).unwrap();
         Vec::<Vec<u8>>::new().encode(&mut identity).unwrap();
         vec![0u8; 32].encode(&mut identity).unwrap();
+        false.encode(&mut identity).unwrap();
         let object = vec![17; object_len];
         let mut linkage = Encoder::new();
         (
@@ -2717,6 +2742,17 @@ impl DependencyInputs {
     /// checked dependent read, plus the built-in payload.
     pub(crate) fn identities(&self) -> Vec<u8> {
         Self::graph_checksums(self.artifacts.iter().map(|artifact| artifact.manifest.hash))
+    }
+
+    /// The crate hash of each package whose source an edit cannot change,
+    /// plus the built-in payload. `None` if every dependency is one.
+    pub(crate) fn immutable_contents(&self) -> Option<Vec<u8>> {
+        let immutable: Vec<_> = (self.artifacts.iter())
+            .filter(|artifact| artifact.manifest.immutable)
+            .map(|artifact| artifact.manifest.content)
+            .collect();
+        (immutable.len() < self.artifacts.len())
+            .then(|| Self::graph_checksums(immutable.into_iter()))
     }
 
     pub(crate) fn all_linkable(&self, staging: Option<&std::path::Path>) -> bool {
