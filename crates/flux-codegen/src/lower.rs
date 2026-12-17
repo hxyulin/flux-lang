@@ -2653,6 +2653,18 @@ impl<'a> Ctx<'a> {
         body
     }
 
+    /// Whether `func` is the library's `memcmp`, as an operation that keel
+    /// knows: comparing a few bytes then needs no call.
+    fn compares_bytes(&self, func: FunctionId) -> bool {
+        let items = &self.hir.items;
+        let function = &items.functions[func];
+        function.is_extern
+            && func.index() < items.core.functions as usize
+            && function.name.as_str() == "memcmp"
+            && !self.debug_optimization
+            && self.target != Target::Wasm32UnknownUnknown
+    }
+
     fn resolve_instance(&mut self, instance: Instance) -> Instance {
         if instance.args.is_empty()
             && !matches!(
@@ -5624,6 +5636,16 @@ impl Lower<'_, '_, '_> {
                     } else {
                         self.b.ins().trap();
                     }
+                    return;
+                }
+                if self.ctx.compares_bytes(*func) {
+                    let args = [0, 1, 2].map(|i| self.scalar(&args[i]).expect("memcmp argument"));
+                    let order = self.b.ins().intrinsic(Intrinsic::Memcmp, &args);
+                    let order = self.b.function().first_result(order);
+                    self.write(dest, &[order]);
+                    self.b
+                        .ins()
+                        .jump(self.blocks[target.expect("memcmp returns").index()], &[]);
                     return;
                 }
                 if let Some(
