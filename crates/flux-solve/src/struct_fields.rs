@@ -371,6 +371,23 @@ impl FieldNormalizer<'_> {
                 TyKind::Param(_) | TyKind::Alias(_) | TyKind::Opaque(_) | TyKind::Infer(_)
             )
         };
+        // A bound can name associated types that other bounds introduced
+        // (`UInt<U, <N as GetBit<I>>::Output>: Cmp<D>`). No block's header
+        // matches one, so find what they are first.
+        let mut known = |ty: Ty| {
+            if ty.has_params() || ty.has_infer() {
+                ty
+            } else {
+                self.go(ty, depth + 1)
+            }
+        };
+        let p = Predicate {
+            self_ty: known(p.self_ty),
+            trait_ref: flux_ty_ir::TraitRef {
+                args: ty::map_list(p.trait_ref.args, known),
+                ..p.trait_ref
+            },
+        };
         if p.self_ty.has_error() || p.trait_ref.args.iter().any(|ty| ty.has_error()) {
             return None;
         }

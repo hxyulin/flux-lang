@@ -3045,6 +3045,13 @@ impl<'a> Ctx<'a> {
         if let Some(pop) = self.projected_pop {
             popped_payload::forward(self, pop, body, &mut function);
         }
+        if let Some(ty) = self.layouts.take_unknown() {
+            let data = &self.hir.items.functions[owner];
+            let message = format!("the layout of `{ty}` is not known");
+            let mut error = Diagnostic::new(data.def_range, message);
+            error.file = file;
+            self.data_errors.push(error);
+        }
         function
     }
 

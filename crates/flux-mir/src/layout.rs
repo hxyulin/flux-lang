@@ -14,7 +14,7 @@
 //! whichever is smaller (or has the larger niche left). An enum with one
 //! variant (that may hold a value) is laid out as a struct.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use flux_hir::{ItemTree, StructId};
@@ -262,6 +262,8 @@ pub struct Layouts<'a> {
     sigs: &'a Signatures,
     discriminants: &'a Discriminants,
     cache: RefCell<FxHashMap<Ty, Rc<Layout>>>,
+    /// A type without a layout, met since [`Self::take_unknown`].
+    unknown: Cell<Option<Ty>>,
 }
 
 impl<'a> Layouts<'a> {
@@ -275,6 +277,22 @@ impl<'a> Layouts<'a> {
             sigs,
             discriminants,
             cache: RefCell::new(FxHashMap::default()),
+            unknown: Cell::new(None),
+        }
+    }
+
+    /// A type that had to be laid out without being known, such as an
+    /// associated type that did not resolve. Its layout, and those of the
+    /// types that contain it, are made up.
+    pub fn take_unknown(&self) -> Option<Ty> {
+        self.unknown.take()
+    }
+
+    fn unknown(&self, ty: Ty) -> Layout {
+        self.unknown.set(Some(ty));
+        Layout {
+            exact: false,
+            ..Layout::zst(false)
         }
     }
 
@@ -502,20 +520,14 @@ impl<'a> Layouts<'a> {
                 if revealed != ty {
                     self.compute(revealed)
                 } else {
-                    Layout {
-                        exact: false,
-                        ..Layout::zst(false)
-                    }
+                    self.unknown(ty)
                 }
             }
             TyKind::Param(_)
             | TyKind::Alias(_)
             | TyKind::Infer(_)
             | TyKind::Value(_)
-            | TyKind::Error => Layout {
-                exact: false,
-                ..Layout::zst(false)
-            },
+            | TyKind::Error => self.unknown(ty),
         }
     }
 
@@ -553,7 +565,7 @@ impl<'a> Layouts<'a> {
                     align,
                     niche: None,
                     uninhabited: false,
-                    exact: true,
+                    exact: fields.iter().all(|&f| self.of(f).exact),
                     shape: Shape::Struct(vec![0; fields.len()].into()),
                 };
             }
@@ -566,6 +578,7 @@ impl<'a> Layouts<'a> {
                 // Every additional field is a 1-ZST. The wrapper has exactly
                 // its represented field's layout, including scalar validity.
                 layout.uninhabited |= field_layouts.iter().any(|field| field.uninhabited);
+                layout.exact = field_layouts.iter().all(|field| field.exact);
                 layout.shape = Shape::Struct(vec![0; fields.len()].into());
                 if lang("nonzero") {
                     layout.niche = match fields.first().map(|field| field.kind()) {
