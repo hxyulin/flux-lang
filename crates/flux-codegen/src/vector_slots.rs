@@ -15,7 +15,7 @@
 use keel_ir::fxhash::{FxHashMap, FxHashSet};
 use keel_ir::{
     BinaryOp, Block, ConvertOp, Function, InsertPoint, Inst, InstData, MemoryFlags,
-    NeonIntrinsic as N, StackSlot, Type, Value, ValueDef, VectorType,
+    NeonIntrinsic as N, StackSlot, Type, UnaryOp, Value, ValueDef, VectorBinaryOp, VectorType,
 };
 use keel_opt::{OptimizationContext, Pass};
 
@@ -61,7 +61,8 @@ pub(super) fn run(f: &mut Function) -> bool {
     if f.sig.returns_twice || !f.layout_insts().any(|(_, inst)| touches_vector(inst)) {
         return false;
     }
-    let mut changed = expand_slot_copies(f);
+    let mut changed = byte_shuffles(f);
+    changed |= expand_slot_copies(f);
     let exposed = exposed_slots(f);
     let blocks: Vec<_> = f.blocks().collect();
     for block in blocks {
@@ -70,6 +71,156 @@ pub(super) fn run(f: &mut Function) -> bool {
     changed |= super::vector_registers::run(f, &exposed);
     changed |= super::vector_registers::join_pairs(f);
     changed | read_low_halves(f)
+}
+
+/// Table lookups whose constant indexes move bytes within each lane, as
+/// shifts or byte swaps. keel keeps a lookup in place among the loads and
+/// stores around it, and these operations it moves and forwards.
+fn byte_shuffles(f: &mut Function) -> bool {
+    let lookups: Vec<Inst> = (f.layout_insts())
+        .filter(|&(_, inst)| matches!(f.inst_data(inst), InstData::Neon { op: N::Tbl1, .. }))
+        .map(|(_, inst)| inst)
+        .collect();
+    let mut changed = false;
+    for inst in lookups {
+        let InstData::Neon { ty, ref args, .. } = *f.inst_data(inst) else {
+            continue;
+        };
+        let (table, indexes) = (args[0], args[1]);
+        if ty != Type::Vector(VectorType::I8x16) {
+            continue;
+        }
+        let Some(bytes) = constant_bytes(f, indexes) else {
+            continue;
+        };
+        let Some(moved) = move_bytes(f, inst, table, &bytes) else {
+            continue;
+        };
+        let result = f.inst_results(inst)[0];
+        f.replace_all_uses(result, moved);
+        f.remove_inst(inst);
+        changed = true;
+    }
+    changed
+}
+
+/// The 16 bytes of a vector of constants.
+fn constant_bytes(f: &Function, value: Value) -> Option<[u8; 16]> {
+    let value = unnamed(f, value);
+    let lane_bytes = |ty: Type| match ty {
+        Type::Vector(shape) if !shape.lane_type().is_float() => shape.lane_type().bytes(),
+        _ => None,
+    };
+    let mut bytes = [0u8; 16];
+    match *definition(f, value)?.1 {
+        InstData::VectorSplat { ty, arg } => {
+            let size = lane_bytes(ty)? as usize;
+            let lane = constant(f, arg)?;
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = (lane >> (8 * (i % size))) as u8;
+            }
+        }
+        InstData::VectorInsert {
+            args: [vector, scalar],
+            lane,
+        } => {
+            let size = lane_bytes(f.value_type(value))? as usize;
+            bytes = constant_bytes(f, vector)?;
+            let scalar = constant(f, scalar)?;
+            let start = usize::from(lane) * size;
+            for (i, byte) in bytes.get_mut(start..start + size)?.iter_mut().enumerate() {
+                *byte = (scalar >> (8 * i)) as u8;
+            }
+        }
+        _ => return None,
+    }
+    Some(bytes)
+}
+
+/// `table` with its bytes where `indexes` take them from, if they stay in
+/// lanes of 2, 4 or 8 bytes and turn or reverse each the same way.
+fn move_bytes(f: &mut Function, at: Inst, table: Value, indexes: &[u8; 16]) -> Option<Value> {
+    for (size, shape) in [
+        (2, VectorType::I16x8),
+        (4, VectorType::I32x4),
+        (8, VectorType::I64x2),
+    ] {
+        let within = |j: usize| indexes[j] as usize / size == j / size;
+        if !(0..16).all(within) {
+            continue;
+        }
+        let place = |j: usize| indexes[j] as usize % size;
+        let lanes = Type::Vector(shape);
+        let reversed = (0..16).all(|j| place(j) == size - 1 - j % size);
+        // Byte `j` of a lane turned left by `turn` bytes comes from `j - turn`.
+        let turn = (size - place(0)) % size;
+        let turned = turn != 0 && (0..16).all(|j| place(j) == (j % size + size - turn) % size);
+        if !(reversed || turned) {
+            return None;
+        }
+        let value = convert(f, at, table, lanes);
+        let moved = if reversed {
+            insert(
+                f,
+                at,
+                InstData::VectorUnary {
+                    op: UnaryOp::Bswap,
+                    arg: value,
+                },
+            )
+        } else {
+            let lane_type = shape.lane_type();
+            let left = 8 * turn as i64;
+            let count = |f: &mut Function, bits: i64| {
+                let imm = insert(
+                    f,
+                    at,
+                    InstData::Iconst {
+                        ty: lane_type,
+                        imm: bits,
+                    },
+                );
+                insert(
+                    f,
+                    at,
+                    InstData::VectorSplat {
+                        ty: lanes,
+                        arg: imm,
+                    },
+                )
+            };
+            let (by_left, by_right) = (count(f, left), count(f, 8 * size as i64 - left));
+            let op = VectorBinaryOp::Shl;
+            let high = insert(
+                f,
+                at,
+                InstData::VectorBinary {
+                    op,
+                    args: [value, by_left],
+                },
+            );
+            let op = VectorBinaryOp::Ushr;
+            let low = insert(
+                f,
+                at,
+                InstData::VectorBinary {
+                    op,
+                    args: [value, by_right],
+                },
+            );
+            let op = VectorBinaryOp::Or;
+            insert(
+                f,
+                at,
+                InstData::VectorBinary {
+                    op,
+                    args: [high, low],
+                },
+            )
+        };
+        return Some(convert(f, at, moved, Type::Vector(VectorType::I8x16)));
+    }
+    None
 }
 
 /// The longest copy between two slots that [`expand_slot_copies`] expands.
@@ -735,6 +886,54 @@ mod tests {
         )
         .unwrap();
         (changed, module.functions[0].to_string())
+    }
+
+    /// ChaCha's turn of each word by 8 bits, as a table lookup.
+    #[test]
+    fn a_lookup_that_turns_each_word_is_two_shifts() {
+        let (changed, text) = apply(
+            "func @f(ptr) {
+block0(v0: ptr):
+    v1 = load.i8x16 align 16 v0
+    v2 = iconst.i64 433757367256023043
+    v3 = vsplat.i64x2 v2
+    v4 = iconst.i64 1012478749960636427
+    v5 = vinsert v3, v4, 1
+    v6 = bitcast.i8x16 v5
+    v7 = neon_tbl1.i8x16(v1, v6)
+    store align 16 v7, v0
+    return
+}
+",
+        );
+        assert!(changed);
+        assert!(!text.contains("neon_tbl1"), "{text}");
+        assert!(text.contains("vshl") && text.contains("vushr"), "{text}");
+    }
+
+    /// A lookup that reverses the bytes of each word.
+    #[test]
+    fn a_lookup_that_reverses_each_word_is_a_byte_swap() {
+        let (changed, text) = apply(
+            "func @f(ptr) {
+block0(v0: ptr):
+    v1 = load.i8x16 align 16 v0
+    v2 = iconst.i64 289644378169868803
+    v3 = vsplat.i64x2 v2
+    v4 = iconst.i64 868365760874482187
+    v5 = vinsert v3, v4, 1
+    v6 = bitcast.i8x16 v5
+    v7 = neon_tbl1.i8x16(v1, v6)
+    store align 16 v7, v0
+    return
+}
+",
+        );
+        assert!(changed);
+        assert!(
+            text.contains("vbswap") && !text.contains("neon_tbl1"),
+            "{text}"
+        );
     }
 
     /// A copy of 48 bytes between slots, as `transmute_copy` of three blocks.
