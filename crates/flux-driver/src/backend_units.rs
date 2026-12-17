@@ -192,7 +192,8 @@ impl Program {
     /// Smaller whole programs repay more copies, and long chains of them
     /// most: 64 instructions and 8 calls deep, the same kernels ran 14%
     /// slower than 96 instructions and 64 calls deep, which made them 7%
-    /// larger. Generic functions of any size added nothing to that.
+    /// larger. Generic functions of any size added nothing to that. With 144
+    /// instructions they ran another 1.4% faster and were 9% larger.
     ///
     /// The unit of `main` held 1,801 of the 6,948 functions of a program that
     /// uses `toml`. When such a unit gives its instances away, a build after
@@ -204,7 +205,7 @@ impl Program {
             Program::Whole if !full => (0, false, 8, true),
             _ if !full => (0, false, 64, true),
             Program::Whole if functions >= LARGE_PROGRAM_FUNCTIONS => (64, false, 8, false),
-            Program::Whole => (96, false, 64, true),
+            Program::Whole => (144, false, 64, true),
             Program::Executable
             | Program::Library
             | Program::DependencySpecializations
