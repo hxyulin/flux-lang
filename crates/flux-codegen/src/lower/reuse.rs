@@ -98,7 +98,8 @@ pub(crate) struct Generation {
     /// instance's functions reach without passing another instance.
     made_ends: Vec<u32>,
     made: Vec<u32>,
-    /// The table's names, of definitions and declarations, in order of text.
+    /// The table's names, of definitions and declarations, in order of their
+    /// hashes.
     by_name: Vec<u32>,
 }
 
@@ -149,10 +150,13 @@ impl Generation {
     /// The table's definition or declaration named `name`.
     pub(crate) fn named(&self, name: &str) -> Option<usize> {
         let names = &self.table.names;
-        let found = self
-            .by_name
-            .binary_search_by(|&other| names.get(other as usize).cmp(name));
-        found.ok().map(|index| self.by_name[index] as usize)
+        let hash = key(name);
+        let first = (self.by_name).partition_point(|&other| key(names.get(other as usize)) < hash);
+        (self.by_name[first..].iter())
+            .map(|&other| names.get(other as usize))
+            .take_while(|other| key(other) == hash)
+            .position(|other| other == name)
+            .map(|index| self.by_name[first + index] as usize)
     }
 
     /// The entries of an instance's functions.
@@ -219,12 +223,13 @@ impl Generation {
             functions: Vec::with_capacity(instances.len()),
             made_ends: Vec::with_capacity(instances.len()),
             made: Vec::new(),
-            by_name: (0..table.names.len() as u32).collect(),
+            by_name: Vec::new(),
         };
-        let names = &table.names;
-        generation
-            .by_name
-            .sort_unstable_by(|&a, &b| names.get(a as usize).cmp(names.get(b as usize)));
+        let mut names: Vec<(u64, u32)> = (0..table.names.len() as u32)
+            .map(|name| (key(table.names.get(name as usize)), name))
+            .collect();
+        names.sort_unstable();
+        generation.by_name = names.into_iter().map(|(_, name)| name).collect();
         // The instance that last reached each definition.
         let mut reached = vec![ABSENT; definitions];
         let mut pending = Vec::new();
@@ -278,8 +283,8 @@ impl Generation {
         }
         let table = &*self.table;
         let mut out = Vec::with_capacity(
-            table.names.bytes.len()
-                + self.names.bytes.len()
+            table.names.text.len()
+                + self.names.text.len()
                 + 80 * table.definitions()
                 + 4 * (table.references.len() + self.made.len())
                 + 60 * self.keys.len()
@@ -291,7 +296,7 @@ impl Generation {
         write_bytes(&mut out, &graph);
         for strings in [&table.names, &self.names] {
             write_u32s(&mut out, &strings.ends);
-            write_bytes(&mut out, &strings.bytes);
+            write_bytes(&mut out, strings.text.as_bytes());
         }
         write_bytes(&mut out, &table.flags);
         write_u32s(&mut out, &table.weights);
@@ -345,7 +350,7 @@ impl Generation {
         let mut strings = || {
             Some(Strings {
                 ends: read_u32s(&mut input)?,
-                bytes: read_bytes(&mut input)?.to_vec(),
+                text: std::str::from_utf8(read_bytes(&mut input)?).ok()?.into(),
             })
         };
         let (symbols, names) = (strings()?, strings()?);

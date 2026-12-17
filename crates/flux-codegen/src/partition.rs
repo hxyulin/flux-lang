@@ -225,10 +225,10 @@ pub struct PartitionPlan {
     units: Vec<Unit>,
     /// The definitions other units refer to.
     exported: Vec<bool>,
-    /// New names for the private definitions that other units refer to. They
-    /// become global, so each object gives them its own suffix: two crates
-    /// may hold private copies of the same function.
-    promoted: FxHashMap<String, String>,
+    /// The private definitions that other units refer to. They become global,
+    /// so each object adds its own suffix, the salt, to their names: two
+    /// crates may hold private copies of the same function.
+    promoted: FxHashSet<String>,
 }
 
 /// A plan for a library with one replaced function at the same index.
@@ -677,10 +677,12 @@ impl<'a> Partition<'a> {
                 exported[symbol] = true;
             }
         }
-        let promoted = (0..symbols)
-            .filter(|&symbol| exported[symbol] && is_local(symbol))
-            .map(|symbol| (name(symbol).to_owned(), format!("{}.{salt}", name(symbol))))
-            .collect();
+        let promoted = parallel(symbols, |symbol| {
+            (exported[symbol] && is_local(symbol)).then(|| name(symbol).to_owned())
+        })
+        .into_iter()
+        .flatten()
+        .collect();
         Some(Self {
             module,
             hints,
@@ -977,7 +979,7 @@ impl<'a> Partition<'a> {
                     self.module.data[data].name.as_str()
                 }
             };
-            hasher.write_bool(self.plan.promoted.contains_key(name));
+            hasher.write_bool(self.plan.promoted.contains(name));
             hasher.update(&hashes.declared[symbol]);
         }
         hasher.finish_digest()
@@ -1207,15 +1209,13 @@ impl PartitionPlan {
                 None => source.functions[symbol].name.as_str(),
                 Some(data) => source.data[data].name.as_str(),
             })
-            .filter(|name| self.promoted.contains_key(*name))
+            .filter(|name| self.promoted.contains(*name))
     }
 
     fn finish_module(&self, mut module: Module, private_copy: impl Fn(&str) -> bool) -> Module {
         rename(&mut module, |name| {
-            self.promoted
-                .get(name)
-                .filter(|_| !private_copy(name))
-                .cloned()
+            (self.promoted.contains(name) && !private_copy(name))
+                .then(|| format!("{name}.{}", self.salt))
         });
         module.sync_function_attrs();
         module

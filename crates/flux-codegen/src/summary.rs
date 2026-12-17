@@ -30,13 +30,13 @@ pub(crate) const EXTERNAL: u8 = 1 << 5;
 #[derive(Default)]
 pub(crate) struct Strings {
     pub(crate) ends: Vec<u32>,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) text: String,
 }
 
 impl Strings {
     pub(crate) fn push(&mut self, text: &str) {
-        self.bytes.extend_from_slice(text.as_bytes());
-        self.ends.push(self.bytes.len() as u32);
+        self.text.push_str(text);
+        self.ends.push(self.text.len() as u32);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -48,20 +48,16 @@ impl Strings {
             0 => 0,
             _ => self.ends[index - 1] as usize,
         };
-        let bytes = &self.bytes[start..self.ends[index] as usize];
-        // The bytes came from `push` or passed `Strings::is_valid`.
-        std::str::from_utf8(bytes).unwrap_or_default()
+        &self.text[start..self.ends[index] as usize]
     }
 
-    /// Whether the offsets and the text of decoded strings are well formed.
+    /// Whether the offsets of decoded strings are well formed.
     pub(crate) fn is_valid(&self) -> bool {
         let mut start = 0;
         self.ends.iter().all(|&end| {
-            let ordered = start <= end && end as usize <= self.bytes.len();
-            let text =
-                ordered && std::str::from_utf8(&self.bytes[start as usize..end as usize]).is_ok();
+            let ordered = start <= end && self.text.is_char_boundary(end as usize);
             start = end;
-            text
+            ordered
         })
     }
 }
