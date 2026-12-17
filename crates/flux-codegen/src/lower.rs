@@ -2349,6 +2349,20 @@ fn sync_function_attrs(module: &mut Module) {
     }
 }
 
+/// Where control goes from `block` when the blocks on the way do nothing but
+/// jump on.
+fn past_jumps(body: &Body, mut block: flux_mir::BasicBlock) -> flux_mir::BasicBlock {
+    // Longer chains are rare, and empty loops never end.
+    for _ in 0..8 {
+        let data = &body.blocks[block];
+        match data.terminator.kind {
+            TerminatorKind::Goto(target) if data.statements.is_empty() => block = target,
+            _ => break,
+        }
+    }
+    block
+}
+
 /// The keel type of a scalar: an integer, `bool` or pointer.
 fn keel_type(ty: Ty) -> Option<Type> {
     match ty.kind() {
@@ -5591,14 +5605,22 @@ impl Lower<'_, '_, '_> {
                     self.b.ins().jump(self.blocks[otherwise.index()], &[]);
                     return;
                 };
-                // The last case of an exhaustive match needs no test.
+                // One arm of an exhaustive match needs no test. The one with
+                // the most cases saves the most; among equals, the last.
                 let mut otherwise = *otherwise;
                 let fallback = &self.body.blocks[otherwise];
                 if matches!(fallback.terminator.kind, TerminatorKind::Unreachable)
                     && fallback.statements.is_empty()
-                    && let Some((_, last)) = targets.pop()
                 {
-                    otherwise = last;
+                    let arms: Vec<_> = (targets.iter())
+                        .map(|&(_, block)| past_jumps(self.body, block))
+                        .collect();
+                    let cases = |arm| arms.iter().filter(|&&other| other == arm).count();
+                    if let Some(&most) = arms.iter().max_by_key(|&&arm| cases(arm)) {
+                        otherwise = most;
+                        let mut arms = arms.iter();
+                        targets.retain(|_| arms.next() != Some(&most));
+                    }
                 }
                 // Option's and Result's discriminants are conditions already.
                 let is_condition = variants.is_some_and(|strukt| {
