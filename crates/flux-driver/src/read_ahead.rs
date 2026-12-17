@@ -14,7 +14,8 @@
 //! the exact stamp under which a settled file was read.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::hash_map::{Entry, HashMap};
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -80,7 +81,7 @@ impl ReadAhead {
                 // No request has finished here, so every crate compiles. The
                 // first jobs would decode the built-in libraries on one thread
                 // while the others wait for them.
-                compile_ahead::edited();
+                compile_ahead::edited(None);
             }
         }
         // Library records name the compiler. Each thread would hash it
@@ -180,20 +181,25 @@ struct Work {
     unordered: Vec<(Artifact, PathBuf)>,
     artifacts: VecDeque<(Artifact, PathBuf)>,
     macro_hosts: Vec<PathBuf>,
-    files: VecDeque<File>,
+    files: VecDeque<Source>,
     /// The dependencies of an edited crate of the given kind.
     archives: VecDeque<(Artifact, PathBuf)>,
-    /// Crates that several hosts are built from appear in each of them.
-    seen: HashSet<PathBuf>,
+    /// The sources queued so far. Several hosts can be built from one crate,
+    /// and a build and a check have an archive each.
+    listed: HashMap<Source, Listed>,
     /// Threads whose task can still add others.
     working: usize,
 }
 
 /// A source file of a crate, and its digest in the record.
-struct File {
-    kind: Artifact,
-    path: PathBuf,
-    digest: [u8; 32],
+type Source = (PathBuf, [u8; 32]);
+
+#[derive(Default)]
+struct Listed {
+    /// The artifacts whose records list the source.
+    artifacts: Vec<(Artifact, Arc<Path>)>,
+    /// The file was read and has another digest.
+    edited: bool,
 }
 
 enum Task {
@@ -201,7 +207,7 @@ enum Task {
     Artifact(Artifact, PathBuf),
     MacroHost(PathBuf),
     Archive(Artifact, PathBuf),
-    Files(Vec<File>),
+    Files(Vec<Source>),
 }
 
 impl Queue {
@@ -240,12 +246,12 @@ impl Queue {
                     compile_ahead::read_archive(&path, read);
                 }
                 Task::Files(files) => {
-                    for file in files {
-                        // Hosts are built in another way.
-                        if !freshness::read_ahead(&file.path, &file.digest)
-                            && file.kind != Artifact::Host
-                        {
-                            self.edited(file.kind);
+                    for source in files {
+                        if !freshness::read_ahead(&source.0, &source.1) {
+                            let artifacts = lock(&self.work).edited(&source);
+                            for (kind, artifact) in artifacts {
+                                self.edited(kind, &artifact);
+                            }
                         }
                     }
                 }
@@ -293,35 +299,29 @@ impl Queue {
                 if snapshot.inputs_current() {
                     crate::artifact_cache::read_ahead(&path, self.jobs);
                 } else {
-                    self.edited(kind);
+                    self.edited(kind, &path);
                 }
                 return;
             }
         };
         let macro_host = kind == Artifact::Host && crate::host_cache::is_macro_host(&path);
-        let mut work = lock(&self.work);
-        let work = &mut *work;
-        work.macro_hosts.extend(macro_host.then_some(path));
-        for (path, digest) in snapshots.iter().flat_map(Snapshot::files) {
-            if !work.seen.insert(path.to_owned()) {
-                continue;
-            }
-            let file = File {
-                kind,
-                path: path.to_owned(),
-                digest: *digest,
-            };
-            // Only the package's own files are likely to change.
-            match &self.workspace {
-                Some(root) if path.starts_with(root) => work.files.push_front(file),
-                _ => work.files.push_back(file),
-            }
+        let artifact: Arc<Path> = path.as_path().into();
+        let edited = {
+            let mut work = lock(&self.work);
+            work.macro_hosts.extend(macro_host.then_some(path));
+            let files = snapshots.iter().flat_map(Snapshot::files);
+            work.list(kind, &artifact, files, self.workspace.as_deref())
+        };
+        if edited {
+            self.edited(kind, &artifact);
         }
     }
 
-    /// Prepares the compiler job of a crate with an edited file.
-    fn edited(&self, kind: Artifact) {
-        if !compile_ahead::edited() {
+    /// Prepares the compiler job of the crate with an edited file that makes
+    /// `artifact`.
+    fn edited(&self, kind: Artifact, artifact: &Path) {
+        // Hosts are built in another way.
+        if kind == Artifact::Host || !compile_ahead::edited(Some(artifact)) {
             return;
         }
         let mut archives = self.libraries.clone();
@@ -356,4 +356,64 @@ impl Work {
         let count = self.files.len().min(BATCH);
         Some(Task::Files(self.files.drain(..count).collect()))
     }
+
+    /// Queues the sources that the record of `artifact` lists. Returns whether
+    /// one of them was read for another artifact and has changed.
+    fn list<'a>(
+        &mut self,
+        kind: Artifact,
+        artifact: &Arc<Path>,
+        sources: impl Iterator<Item = (&'a Path, &'a [u8; 32])>,
+        workspace: Option<&Path>,
+    ) -> bool {
+        let mut edited = false;
+        for (path, digest) in sources {
+            let listed = match self.listed.entry((path.to_owned(), *digest)) {
+                Entry::Occupied(listed) => listed.into_mut(),
+                Entry::Vacant(new) => {
+                    let source = new.key().clone();
+                    // Only the package's own files are likely to change.
+                    match workspace {
+                        Some(root) if path.starts_with(root) => self.files.push_front(source),
+                        _ => self.files.push_back(source),
+                    }
+                    new.insert(Listed::default())
+                }
+            };
+            listed.artifacts.push((kind, Arc::clone(artifact)));
+            edited |= listed.edited;
+        }
+        edited
+    }
+
+    /// Marks `source` as edited. Returns the artifacts that list it so far.
+    fn edited(&mut self, source: &Source) -> Vec<(Artifact, Arc<Path>)> {
+        let Some(listed) = self.listed.get_mut(source) else {
+            return Vec::new();
+        };
+        listed.edited = true;
+        listed.artifacts.clone()
+    }
+}
+
+#[test]
+fn an_edit_is_reported_for_each_archive_that_lists_the_file() {
+    let mut work = Work::default();
+    let [build, check, older, host]: [Arc<Path>; 4] =
+        ["build.flib", "check.flib", "older.flib", "host"].map(|path| Path::new(path).into());
+    let file = Path::new("/ws/lib.rs");
+    let (digest, other) = ([1; 32], [2; 32]);
+    let root = Some(Path::new("/ws"));
+    let library = Artifact::Library;
+    assert!(!work.list(library, &build, [(file, &digest)].into_iter(), root));
+    assert!(!work.list(Artifact::Host, &host, [(file, &digest)].into_iter(), root));
+    // The record of an archive from before the last edit has another digest.
+    assert!(!work.list(library, &older, [(file, &other)].into_iter(), root));
+    assert_eq!(work.files.len(), 2);
+    let edited = work.edited(&(file.to_owned(), digest));
+    assert_eq!(edited, [(library, build), (Artifact::Host, host)]);
+    // A record can be read after the file.
+    assert!(work.list(library, &check, [(file, &digest)].into_iter(), root));
+    assert!(!work.list(library, &check, [(file, &other)].into_iter(), root));
+    assert_eq!(work.files.len(), 2);
 }

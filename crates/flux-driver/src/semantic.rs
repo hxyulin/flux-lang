@@ -3820,6 +3820,28 @@ pub(crate) struct ImportPrefix {
 }
 
 impl ImportPrefix {
+    /// Loads all of `inputs` for a job that reads metadata.
+    pub(crate) fn load(state: DependencyState, inputs: &DependencyInputs) -> Result<Self, String> {
+        Ok(Self {
+            checksums: inputs.checksums(),
+            archives: inputs.artifacts.len(),
+            state: state.load_deferred_inputs(inputs, false, true, None)?,
+        })
+    }
+
+    /// The graph, if it was made of exactly `inputs`.
+    pub(crate) fn complete(self, inputs: &DependencyInputs) -> Option<DependencyState> {
+        (self.archives == inputs.artifacts.len() && self.describes(inputs)).then_some(self.state)
+    }
+
+    /// Whether `inputs` begin with the graph's archives. The complete
+    /// artifact checksums bind the input records and their order, which also
+    /// guarantee the old numeric IDs in the extended graph.
+    fn describes(&self, inputs: &DependencyInputs) -> bool {
+        self.state.mir.panic_strategy == flux_metadata::builtins::selected_strategy()
+            && inputs.checksums().starts_with(&self.checksums)
+    }
+
     /// How many archives of the crate it stands for.
     pub(crate) fn archives(&self) -> usize {
         self.archives
@@ -4235,12 +4257,7 @@ impl FreshArtifacts {
             .lock()
             .expect("import prefix cache poisoned")
             .take()?;
-        // The complete artifact checksums bind the input records and their
-        // order, which also guarantee the old numeric IDs in the extended graph.
-        (saved.archives < inputs.artifacts.len()
-            && saved.state.mir.panic_strategy == flux_metadata::builtins::selected_strategy()
-            && inputs.checksums().starts_with(&saved.checksums))
-        .then_some(saved)
+        (saved.archives < inputs.artifacts.len() && saved.describes(inputs)).then_some(saved)
     }
 
     pub fn output_lock(&self, path: &std::path::Path) -> OutputLock {

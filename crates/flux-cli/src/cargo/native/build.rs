@@ -1260,6 +1260,7 @@ fn run_in_directory(
         && output.is_file()
     {
         let started = options.timings.then(std::time::Instant::now);
+        load_dependencies_ahead(&requests, sources, |index| &request_of(index).output)?;
         done = preflight::libraries(
             &requests,
             sources,
@@ -1892,6 +1893,9 @@ fn take_built_libraries(
             .map(|dependency| built[&dependency].output.as_path())
             .collect())
     };
+    load_dependencies_ahead(requests, sources, |index| {
+        &built.get(&index).unwrap_or(&requests[&index]).output
+    })?;
     let none = BTreeSet::new();
     let fresh = preflight::libraries(&built, sources, outputs, options, jobs, &files, &none, None);
     for &index in &fresh {
@@ -1906,6 +1910,36 @@ fn take_built_libraries(
         }
     }
     Ok(fresh)
+}
+
+/// Loads the dependencies of the first edited crate while the request checks
+/// the others, if its job reads only metadata. `output` is the archive that
+/// each dependency is expected to have. Each crate follows its dependencies,
+/// so those of the first edited one are likely to be fresh.
+fn load_dependencies_ahead<'a>(
+    requests: &BTreeMap<usize, Request>,
+    sources: &[SourceInput],
+    output: impl Fn(usize) -> &'a PathBuf,
+) -> Result<(), String> {
+    // After a build, a check first compares the archives that the build left.
+    let edited = |index, request: &Request| {
+        crate::compile_ahead::is_edited(&request.output)
+            || crate::compile_ahead::is_edited(output(index))
+    };
+    let Some((&index, request)) = requests.iter().find(|&(&index, request)| {
+        (request.library || request.metadata_only) && edited(index, request)
+    }) else {
+        return Ok(());
+    };
+    let direct = sources[index].dependencies.iter().map(|(_, id)| *id);
+    let mut files = needed_units(sources, index)?;
+    files.remove(&index);
+    crate::compile_ahead::load_dependencies(
+        &request.output,
+        direct.map(|id| output(id).clone()).collect(),
+        files.into_iter().map(|id| output(id).clone()).collect(),
+    );
+    Ok(())
 }
 
 fn needed_units(sources: &[SourceInput], root: usize) -> Result<BTreeSet<usize>, String> {

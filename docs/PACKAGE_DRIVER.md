@@ -669,6 +669,11 @@ they run side by side; `-j 1` keeps them on one thread.
   the file still has the stamp under which it was read, and reads it otherwise.
   In a clean build it decodes the built-in libraries at once, with the threads
   of all jobs, because the first crates all need them.
+- Once the request knows its crates, it loads the dependencies of the first
+  edited one while it still checks the others. The compiler job resolves these
+  dependencies itself. It takes the loaded graph only if the graph was made of
+  archives with the same checksums, in the same order, and loads them
+  otherwise.
 - Flux asks `xcrun` for the SDK of the selected Command Line Tools once and
   keeps a hash in `target/flux/sdk`. The hash covers what `xcrun` derives its
   answer from: the selection links, the `xcrun` and `xcode-select` programs,

@@ -682,6 +682,109 @@ fn an_edit_decodes_the_suite_beside_the_checks() {
     assert!(!fresh.contains("phase=deferred-read"), "{fresh}");
 }
 
+/// The dependencies of an edited library load beside the checks of the other
+/// crates. The job takes them only if no dependency was replaced meanwhile.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn an_edit_loads_the_dependencies_beside_the_checks() {
+    const AHEAD: &str = "used dependencies loaded ahead for ";
+    let staged = Staged::new(true);
+    let package = |name: &str, dependency: &str| {
+        let dependencies = match dependency {
+            "" => String::new(),
+            name => format!("[dependencies]\n{name}={{path='../{name}'}}\n"),
+        };
+        std::fs::create_dir(staged.scratch.path().join(name)).unwrap();
+        staged.write(
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n{dependencies}"
+            ),
+        );
+    };
+    let manifest = staged.write(
+        "Cargo.toml",
+        "[workspace]\nexclude=['base','middle']\n[package]\nname='top'\nversion='0.1.0'\nedition='2024'\n[[bin]]\nname='top'\npath='main.rs'\n[dependencies]\nmiddle={path='middle'}\n",
+    );
+    staged.write(
+        "Cargo.lock",
+        "version=4\n[[package]]\nname='base'\nversion='0.1.0'\n[[package]]\nname='middle'\nversion='0.1.0'\ndependencies=['base']\n[[package]]\nname='top'\nversion='0.1.0'\ndependencies=['middle']\n",
+    );
+    package("base", "");
+    package("middle", "base");
+    let base = |value: u32| {
+        staged.write(
+            "base/lib.rs",
+            &format!("pub struct Wide<T>(pub T, pub u32);\npub fn wide<T>(x: T) -> Wide<T> {{ Wide(x, {value}) }}\n"),
+        );
+    };
+    let middle = |value: u32| {
+        staged.write(
+            "middle/lib.rs",
+            &format!("pub fn value<T: Copy>(x: T) -> (T, u32, u32) {{ let w = base::wide(x); (w.0, w.1, {value}) }}\n"),
+        );
+    };
+    staged.write(
+        "main.rs",
+        "fn main() { println!(\"{:?}\", middle::value(1u8)); }\n",
+    );
+    let request = |command: &str| {
+        let mut process = staged.command();
+        process
+            .args(["package-driver", command, "--offline", "--timings", "-j8"])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .env("FLUX_DEFER_DEPENDENCY_MIR", "1");
+        let output = flib_support::run(&mut process, "dependencies-ahead");
+        success(&output);
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let build = |expected: &str| {
+        let messages = request("build");
+        let executable = staged.scratch.path().join("target/flux/debug/top");
+        let output = flib_support::run(&mut Command::new(executable), "dependencies-ahead-run");
+        success(&output);
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        messages
+    };
+    base(2);
+    middle(3);
+    build("(1, 2, 3)\n");
+    request("check");
+    // Archives are only read ahead once they have settled.
+    std::thread::sleep(Duration::from_millis(2100));
+
+    // The edit has to be found before the checks begin, which a busy machine
+    // can delay.
+    let taken = |messages: &str| messages.contains(&format!("{AHEAD}middle"));
+    let builds: Vec<_> = (4..8)
+        .map(|value| {
+            middle(value);
+            taken(&build(&format!("(1, 2, {value})\n")))
+        })
+        .collect();
+    assert!(builds.contains(&true), "{builds:?}");
+    let checks: Vec<_> = (8..12)
+        .map(|value| {
+            middle(value);
+            taken(&request("check"))
+        })
+        .collect();
+    // The first one leaves `middle` an archive beside that of the build.
+    assert!(checks[1..].contains(&true), "{checks:?}");
+    build("(1, 2, 11)\n");
+
+    // A dependency that is stale too is replaced after its archive loaded.
+    for value in 12..15 {
+        base(value);
+        middle(value);
+        let messages = build(&format!("(1, {value}, {value})\n"));
+        assert!(!taken(&messages), "{messages}");
+    }
+    base(15);
+    build("(1, 15, 14)\n");
+}
+
 #[test]
 #[cfg(unix)]
 fn fresh_package_build_leaves_the_suite_unread() {

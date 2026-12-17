@@ -420,7 +420,16 @@ pub(super) fn load_dependency_stage<'a>(
                 }
                 (state, Some(CheckDependencies::Cached(types, mir)))
             } else {
-                let mut state = if (check || native_prefix || build_prefix)
+                let ahead = (defer_functions && defer_closures && !defer_ir)
+                    .then(|| crate::compile_ahead::take_dependencies(output, &dependencies))
+                    .flatten();
+                let mut state = if let Some(state) = ahead {
+                    if options.timings {
+                        eprintln!("used built-ins loaded ahead for {}", input.name);
+                        eprintln!("used dependencies loaded ahead for {}", input.name);
+                    }
+                    state
+                } else if (check || native_prefix || build_prefix)
                     && !defer_ir
                     && let Some(mut prefix) = libraries
                         .cache
@@ -460,10 +469,13 @@ pub(super) fn load_dependency_stage<'a>(
                 } else {
                     let mut state = match state {
                         Some(state) => state,
-                        None => crate::flib::time(
-                            "dependency state initialization",
-                            DependencyState::new,
-                        )?,
+                        None => {
+                            crate::builtins::activate_selected()?;
+                            crate::flib::time(
+                                "dependency state initialization",
+                                DependencyState::new,
+                            )?
+                        }
                     };
                     // An object of shared instances covers the requirements.
                     state.count_requirements = keep_shared;
@@ -563,6 +575,19 @@ pub(super) fn load_dependency_stage<'a>(
                 deferred_probe: probe.is_some(),
             })
         };
+        if defer_functions && crate::compile_ahead::loads_dependencies(output) {
+            let known = semantic::embedded_hashes()?;
+            let dependencies = semantic::DependencyInputs::resolve(
+                &paths,
+                &known,
+                libraries.dependency_files,
+                libraries.cache,
+                archive_read,
+            )?;
+            let loaded = load(None, dependencies, None);
+            crate::builtins::activate_selected()?;
+            return loaded;
+        }
         if defer_functions && let Some(state) = crate::compile_ahead::take_state() {
             if options.timings {
                 eprintln!("used built-ins loaded ahead for {}", input.name);
