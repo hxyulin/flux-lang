@@ -2164,7 +2164,7 @@ fn relink_checks_changed_dependency_symbols() {
         );
         std::fs::write(path, text).unwrap();
     };
-    let socket = std::env::temp_dir().join(format!("fxs-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("fxsym-{}.sock", std::process::id()));
     let environment = [
         ("FLUX_EXPERIMENTAL_NATIVE_LINK", "cutoff"),
         ("FLUX_BACKEND_UNITS", "2"),
@@ -2277,7 +2277,7 @@ fn daemon_reuses_declarations_until_a_signature_constant_changes() {
             ),
         );
     };
-    let socket = std::env::temp_dir().join(format!("fxd-{}.sock", std::process::id()));
+    let socket = std::env::temp_dir().join(format!("fxdecl-{}.sock", std::process::id()));
     let environment = [
         ("FLUX_EXPERIMENT_CHECKED_DECLARATIONS", "1"),
         ("FLUX_EXPERIMENT_BUILD_DEPENDENCIES", "1"),
