@@ -123,6 +123,8 @@ struct Request {
     #[serde(default)]
     codegen_units: Option<std::num::NonZeroUsize>,
     #[serde(default)]
+    lto: bool,
+    #[serde(default)]
     strip: Option<bool>,
     #[serde(default)]
     jit: bool,
@@ -229,6 +231,7 @@ impl Request {
             panic_strategy: options.panic_strategy.as_str().into(),
             timings: options.timings,
             codegen_units: options.codegen_units,
+            lto: options.lto,
             strip: options.strip,
             jit: options.jit,
             native: Default::default(),
@@ -384,6 +387,7 @@ fn compile_request_pipelined(
         debug_assertions: Some(request.debug_assertions),
         timings: request.timings,
         codegen_units: request.codegen_units,
+        lto: request.lto,
         strip: request.strip,
         jit: request.jit,
     };
@@ -1969,6 +1973,7 @@ mod tests {
             debug_assertions: Some(true),
             panic_strategy: flux_syntax::PanicStrategy::Abort,
             codegen_units: None,
+            lto: false,
             strip: None,
             jit: false,
         };

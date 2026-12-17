@@ -322,6 +322,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: false,
                 debug_assertions: None,
                 codegen_units: None,
+                lto: false,
                 strip: None,
                 jit: *jit,
             }),
@@ -350,6 +351,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: false,
                 debug_assertions: None,
                 codegen_units: None,
+                lto: false,
                 strip: None,
                 jit: *jit,
             }),
@@ -383,6 +385,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: *timings,
                 debug_assertions: None,
                 codegen_units: None,
+                lto: false,
                 strip: None,
                 jit: false,
             }),
@@ -422,6 +425,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
                 timings: *timings,
                 debug_assertions: None,
                 codegen_units: None,
+                lto: false,
                 strip: None,
                 jit: *jit,
             }),
@@ -679,6 +683,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             timings: *timings,
             debug_assertions: Some(debug_assertions),
             codegen_units: profile.codegen_units()?,
+            lto: profile.lto()?,
             strip: profile.strip()?,
             jit: false,
         },
@@ -1117,6 +1122,14 @@ impl Profile {
             .transpose()
     }
 
+    /// Whether `lto` asks for more inlining between codegen units.
+    pub(crate) fn lto(&self) -> Result<bool, String> {
+        match self.settings.as_ref().and_then(|p| p.get("lto")) {
+            None => Ok(false),
+            Some(value) => parse_lto(self.name, value),
+        }
+    }
+
     /// Whether `strip` removes symbols. Flux writes no debug information, so
     /// `debuginfo` removes nothing.
     pub(crate) fn strip(&self) -> Result<Option<bool>, String> {
@@ -1126,6 +1139,21 @@ impl Profile {
             .map(|value| parse_strip(self.name, value))
             .transpose()
     }
+}
+
+/// Reads Cargo's `lto`. `false` leaves rustc its thin LTO within a crate, and
+/// `off` disables that too. Flux has neither.
+pub(crate) fn parse_lto(profile: &str, value: &toml::Value) -> Result<bool, String> {
+    match value {
+        toml::Value::Boolean(lto) => Some(*lto),
+        toml::Value::String(lto) => match lto.as_str() {
+            "fat" | "thin" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+    .ok_or_else(|| format!("profile.{profile}.lto must be `fat`, `thin`, `off` or a boolean"))
 }
 
 pub(crate) fn parse_strip(profile: &str, value: &toml::Value) -> Result<bool, String> {
@@ -1393,6 +1421,29 @@ mod tests {
         }
         for value in ["1", "'all'"] {
             assert!(strip(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn profile_lto_takes_cargo_values() {
+        let lto = |value: &str| {
+            let table: toml::Table = format!("[profile.release]\nlto = {value}\n")
+                .parse()
+                .unwrap();
+            super::Profile::select(table.get("profile"), true).lto()
+        };
+        assert_eq!(super::Profile::select(None, true).lto(), Ok(false));
+        for (value, expected) in [
+            ("true", true),
+            ("'fat'", true),
+            ("'thin'", true),
+            ("false", false),
+            ("'off'", false),
+        ] {
+            assert_eq!(lto(value), Ok(expected), "{value}");
+        }
+        for value in ["1", "'full'"] {
+            assert!(lto(value).is_err(), "{value}");
         }
     }
 

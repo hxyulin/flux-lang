@@ -106,4 +106,8 @@ fn the_profile_selects_folding_and_stripping() {
     assert!(stderr.contains("Compiling link_profile"), "{stderr}");
     let (symbols, folded) = inspect(&release);
     assert!(symbols > 0 && folded, "{symbols} {folded}");
+    let stderr = build(root, "[profile.release]\nlto=true\n", &["--release"]);
+    assert!(stderr.contains("Fresh base"), "{stderr}");
+    assert!(stderr.contains("Compiling link_profile"), "{stderr}");
+    inspect(&release);
 }

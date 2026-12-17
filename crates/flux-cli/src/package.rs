@@ -93,6 +93,7 @@ pub(crate) fn execute(command: &Command) -> Result<ExitCode, String> {
             timings: options.timings,
             debug_assertions: Some(profile.debug_assertions()?),
             codegen_units: profile.codegen_units()?,
+            lto: profile.lto()?,
             strip: profile.strip()?,
             jit: false,
         };
@@ -643,7 +644,7 @@ fn validate_manifest(path: &Path, library: bool) -> Result<(), String> {
             let profile = profile.as_table().ok_or("expected a profile table")?;
             allowed_keys(
                 profile,
-                &["panic", "debug-assertions", "codegen-units", "strip"],
+                &["panic", "debug-assertions", "codegen-units", "lto", "strip"],
                 "profile option",
             )?;
             if let Some(value) = profile.get("panic") {
@@ -657,6 +658,9 @@ fn validate_manifest(path: &Path, library: bool) -> Result<(), String> {
                 value
                     .as_bool()
                     .ok_or_else(|| format!("profile.{name}.debug-assertions must be a boolean"))?;
+            }
+            if let Some(value) = profile.get("lto") {
+                crate::cargo::parse_lto(name, value)?;
             }
             if let Some(value) = profile.get("strip") {
                 crate::cargo::parse_strip(name, value)?;

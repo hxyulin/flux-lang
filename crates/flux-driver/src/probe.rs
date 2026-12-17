@@ -113,6 +113,7 @@ fn compile(probe: Probe) -> Result<(), String> {
         timings: false,
         debug_assertions: None,
         codegen_units: None,
+        lto: false,
         strip: None,
         jit: false,
     };

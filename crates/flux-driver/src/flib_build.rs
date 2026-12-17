@@ -1914,7 +1914,7 @@ pub fn compile_native_pipelined(
                 && (lowered.keeps_summaries()
                     || crate::backend_units::splits(
                         &lowered,
-                        crate::backend_units::Program::Whole,
+                        crate::backend_units::Program::Whole { lto: options.lto },
                         units,
                         options.release(),
                     )?);
@@ -1962,7 +1962,7 @@ pub fn compile_native_pipelined(
                     crate::backend_units::compile_program(
                         &mut lowered,
                         units,
-                        crate::backend_units::Program::Whole,
+                        crate::backend_units::Program::Whole { lto: options.lto },
                         "0",
                         target,
                         output,
@@ -4415,7 +4415,8 @@ fn backend_units(
     whole_program: bool,
 ) -> Result<std::num::NonZeroUsize, String> {
     if whole_program {
-        crate::backend_units::Program::Whole.units(options.codegen_units, options.release())
+        let program = crate::backend_units::Program::Whole { lto: options.lto };
+        program.units(options.codegen_units, options.release())
     } else {
         crate::backend_units::count(kind == CrateType::Bin && options.fast_build)
     }
@@ -4537,6 +4538,7 @@ fn configuration(
     encode(options.panic_strategy.encode(&mut e))?;
     // Libraries are the same either way.
     encode((kind == CrateType::Bin && options.jit).encode(&mut e))?;
+    encode((whole_program && options.lto).encode(&mut e))?;
     encode(
         options
             .codegen_units
@@ -4912,6 +4914,7 @@ mod tests {
             debug_assertions: None,
             panic_strategy: flux_syntax::PanicStrategy::Unwind,
             codegen_units: None,
+            lto: false,
             strip: None,
             jit: false,
         };

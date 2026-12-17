@@ -201,9 +201,14 @@ Cargo profile: `[profile.release] debug-assertions` with `-O` and
 does. `flux build` reads the same setting from the workspace manifest and also
 applies it to build scripts and their `CARGO_CFG_DEBUG_ASSERTIONS`. The
 profile's `codegen-units` bounds how many backend units a crate splits into;
-`codegen-units = 1` compiles each crate as one module. `strip` selects whether
-an arm64 macOS executable keeps its local symbols; release ones lose them by
-default. Other profile settings are not applied.
+`codegen-units = 1` compiles each crate as one module. `lto` (`true`, `"fat"` or
+`"thin"`) lets the units of an optimized program inline larger functions from
+each other: functions of up to 144 instructions, not 96. On 25 benchmark kernels
+that made programs about 1% faster and 8% larger, and small packages took 9%
+longer to build and 15% longer after an edit. It changes nothing in debug builds
+and in programs of 100,000 functions or more. `strip` selects whether an arm64
+macOS executable keeps its local symbols; release ones lose them by default.
+Other profile settings are not applied.
 
 `flux build` also reads `[env]` and `rustflags` from Cargo configuration, and
 `RUSTFLAGS`. It applies `--cfg` flags, ignores flags for lints, linking and

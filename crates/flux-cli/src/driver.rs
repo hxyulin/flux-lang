@@ -173,6 +173,7 @@ impl BuildArgs {
             debug_assertions: None,
             panic_strategy: PanicStrategy::Abort,
             codegen_units: None,
+            lto: false,
             strip: None,
             jit: false,
         };
@@ -227,6 +228,7 @@ pub fn compiler_main() -> ExitCode {
             debug_assertions: None,
             panic_strategy: PanicStrategy::Abort,
             codegen_units: None,
+            lto: false,
             strip: None,
             jit: false,
         };
@@ -400,6 +402,7 @@ fn run(command: Command) -> Result<bool, String> {
                 debug_assertions: None,
                 panic_strategy: PanicStrategy::Abort,
                 codegen_units: None,
+                lto: false,
                 strip: None,
                 jit: false,
             };

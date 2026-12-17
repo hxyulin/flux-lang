@@ -19,6 +19,9 @@ pub struct BuildOptions {
     /// The profile's `codegen-units`, which bounds how many backend units a
     /// crate splits into. `None` keeps flux's default.
     pub codegen_units: Option<std::num::NonZeroUsize>,
+    /// The profile's `lto`. The units of an optimized whole program then copy
+    /// larger functions from each other, which takes longer.
+    pub lto: bool,
     /// Whether the profile's `strip` removes local symbols from executables.
     /// `None` removes them from optimized ones.
     pub strip: Option<bool>,

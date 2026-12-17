@@ -67,7 +67,7 @@ pub(crate) fn summarized_instances(units: NonZeroUsize) -> Result<usize, String>
     Ok(match (units.get(), requested()?) {
         (1, _) => usize::MAX,
         (_, Some(_)) => 0,
-        (_, None) => Program::Whole.min_functions(false),
+        (_, None) => Program::Whole { lto: false }.min_functions(false),
     })
 }
 
@@ -87,7 +87,8 @@ pub(crate) fn finish_summaries() {
 #[derive(Clone, Copy)]
 pub(crate) enum Program {
     /// A whole program, dependencies included, lowered as one module.
-    Whole,
+    /// With the profile's `lto`, its units copy larger functions.
+    Whole { lto: bool },
     /// An executable's own object, linked with its dependencies' objects.
     Executable,
     /// A library's object.
@@ -114,8 +115,8 @@ impl Program {
     /// and so does splitting what the optimizer spends most of its time on.
     fn min_functions(self, full: bool) -> usize {
         match self {
-            Program::Whole if !full => 4096,
-            Program::Whole => 512,
+            Program::Whole { .. } if !full => 4096,
+            Program::Whole { .. } => 512,
             Program::Executable
             | Program::Library
             | Program::DependencySpecializations
@@ -142,8 +143,8 @@ impl Program {
         full: bool,
     ) -> Result<NonZeroUsize, String> {
         let default = match self {
-            Program::Whole if full => 128,
-            Program::Whole => 64,
+            Program::Whole { .. } if full => 128,
+            Program::Whole { .. } => 64,
             Program::Executable
             | Program::Library
             | Program::DependencySpecializations
@@ -170,7 +171,7 @@ impl Program {
     /// This limit makes it 3.7 s and 68.8 MB, in 77 units.
     fn unit_values(self, full: bool) -> Result<Option<usize>, String> {
         Ok(match self {
-            Program::Whole if full => Some(requested_values()?.unwrap_or(600_000)),
+            Program::Whole { .. } if full => Some(requested_values()?.unwrap_or(600_000)),
             _ => None,
         })
     }
@@ -193,7 +194,10 @@ impl Program {
     /// most: 64 instructions and 8 calls deep, the same kernels ran 14%
     /// slower than 96 instructions and 64 calls deep, which made them 7%
     /// larger. Generic functions of any size added nothing to that. With 144
-    /// instructions they ran another 1.4% faster and were 9% larger.
+    /// instructions they ran another 1% faster and were 8% larger, but
+    /// small packages took 9% longer to build and 15% longer after an edit.
+    /// Only a profile with `lto` asks for that trade. Limits of 192, 256 and
+    /// 384 made the kernels larger and no faster.
     ///
     /// The unit of `main` held 1,801 of the 6,948 functions of a program that
     /// uses `toml`. When such a unit gives its instances away, a build after
@@ -202,10 +206,10 @@ impl Program {
     /// more: an edit in `flux-cli` took 4.3 instead of 3.1 s.
     fn copies(self, full: bool, functions: usize) -> flux_codegen::InlineCopies {
         let (instructions, templates, depth, spread) = match self {
-            Program::Whole if !full => (0, false, 8, true),
+            Program::Whole { .. } if !full => (0, false, 8, true),
             _ if !full => (0, false, 64, true),
-            Program::Whole if functions >= LARGE_PROGRAM_FUNCTIONS => (64, false, 8, false),
-            Program::Whole => (144, false, 64, true),
+            Program::Whole { .. } if functions >= LARGE_PROGRAM_FUNCTIONS => (64, false, 8, false),
+            Program::Whole { lto } => (if lto { 144 } else { 96 }, false, 64, true),
             Program::Executable
             | Program::Library
             | Program::DependencySpecializations
@@ -462,7 +466,7 @@ pub(crate) fn compile_program_files(
     let split = match kind {
         // `executable_units` has already applied the executable policy.
         Program::Executable => count.get() > 1,
-        Program::Whole
+        Program::Whole { .. }
         | Program::Library
         | Program::DependencySpecializations
         | Program::RegistryInstances => splits(lowered, kind, count, full)?,
@@ -471,13 +475,15 @@ pub(crate) fn compile_program_files(
         Program::Library => reuse_library_units(options),
         Program::DependencySpecializations => !full,
         Program::RegistryInstances => false,
-        Program::Executable | Program::Whole => true,
+        Program::Executable | Program::Whole { .. } => true,
     };
     let edit = lowered.take_partition_edit();
     let isolate = match kind {
         Program::Library => std::env::var_os("FLUX_EXPERIMENT_ISOLATE_EDITED_FUNCTION").is_some(),
         Program::Executable => std::env::var_os("FLUX_EXPERIMENT_ISOLATE_NATIVE_EDIT").is_some(),
-        Program::Whole | Program::DependencySpecializations | Program::RegistryInstances => false,
+        Program::Whole { .. } | Program::DependencySpecializations | Program::RegistryInstances => {
+            false
+        }
     };
     let unit_values = kind.unit_values(full)?;
     let plan = || {
@@ -527,7 +533,7 @@ pub(crate) fn compile_program_files(
             && count.get() > 2
         {
             flux_codegen::Partition::with_separate_entry(lowered, count, copies, salt)
-        } else if matches!(kind, Program::Whole) {
+        } else if matches!(kind, Program::Whole { .. }) {
             flux_codegen::Partition::of_program(lowered, count, copies, salt, unit_values)
         } else {
             flux_codegen::Partition::new(&lowered.module, &lowered.call_hints, count, copies, salt)
@@ -663,10 +669,10 @@ pub(crate) fn compile_program_files(
         Program::Library => !lowered.can_retain_library_code(),
         Program::Executable => std::env::var_os("FLUX_EXPERIMENT_MOVE_EXECUTABLE_UNITS").is_some(),
         // Nothing reads a whole program's module after its units compile.
-        Program::Whole => true,
+        Program::Whole { .. } => true,
     };
     let units = if move_definitions
-        && (matches!(kind, Program::Whole)
+        && (matches!(kind, Program::Whole { .. })
             || matches!(
                 options.optimization,
                 flux_codegen::ObjectOptimization::Tier(flux_codegen::OptimizationTier::None)
