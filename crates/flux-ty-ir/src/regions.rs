@@ -60,7 +60,6 @@ impl Variance {
         match (self, inner) {
             (Variance::Covariant, v) => v,
             (Variance::Contravariant, v) => v.flip(),
-            (Variance::Invariant, Variance::Bivariant) => Variance::Bivariant,
             (Variance::Invariant, _) => Variance::Invariant,
             (Variance::Bivariant, _) => Variance::Bivariant,
         }

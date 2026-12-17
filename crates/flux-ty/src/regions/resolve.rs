@@ -1254,9 +1254,16 @@ fn structs_selected(
             continue;
         }
         let regions = &sigs.regions.structs[id];
-        if s.generics.lifetimes.is_empty()
-            || !regions.variances[..s.generics.lifetimes.len()].contains(&Variance::Bivariant)
-        {
+        let lifetimes = s.generics.lifetimes.len();
+        let is_const = |i: usize| {
+            s.generics
+                .params
+                .get(i)
+                .is_some_and(|param| param.is_const())
+        };
+        if !(regions.variances.iter().enumerate()).any(|(i, &variance)| {
+            variance == Variance::Bivariant && !(i >= lifetimes && is_const(i - lifetimes))
+        }) {
             continue;
         }
         let used = used_struct_parameters(
@@ -1270,6 +1277,22 @@ fn structs_selected(
                     s.loc.file,
                     l.range,
                     format!("lifetime parameter `{}` is never used", l.name),
+                ));
+            }
+        }
+        for (i, param) in s.generics.params.iter().enumerate() {
+            if !used[lifetimes + i] {
+                let fields = sigs.structs[id];
+                let recursive = fields.iter().any(|&ty| crate::uses_param(ty, i as u32));
+                let how = if recursive {
+                    "only used recursively"
+                } else {
+                    "never used"
+                };
+                errors.push((
+                    s.loc.file,
+                    param.range,
+                    format!("type parameter `{}` is {how}", param.name),
                 ));
             }
         }

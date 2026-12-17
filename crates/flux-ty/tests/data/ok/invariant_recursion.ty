@@ -1,0 +1,8 @@
+struct Projected<T> { 0: Option<Box<u8>> }
+struct Pointer<T> { 0: *mut Pointer<T> }
+struct InCell<T> { 0: Option<Box<Cell<Option<InCell<T>>>>> }
+struct Unique<'a, T> { 0: Option<&mut Unique<T>> }
+struct Object<T> { 0: Option<Box<dyn Iterator<Item = Object<T>>>> }
+struct Through<T> { 0: Option<Box<Wrap<Through<T>>>> }
+struct Wrap<T> { 0: *mut T }
+fn main() -> ()

@@ -9,7 +9,6 @@ use super::{
     duplicate_assoc_items, generic_consts, generic_names, impl_type, kw, not_sync, opaque_sigs,
     param_const_ty, params_of, regions, resolve_generic_arg, resolve_or_report, resolve_predicates,
     resolve_type, self_ty, supported_union_member, traits, unsized_argument, unsized_error,
-    uses_param,
 };
 use flux_hir::FileId;
 use flux_solve::{is_lang_struct, maybe_unsized, unsized_params};
@@ -238,15 +237,6 @@ pub(super) fn validate_signatures(
     reported: &mut Vec<Diagnostic>,
 ) {
     check_struct_layouts(items, sigs, from, reported);
-    for (id, i, message) in unused_params(items, sigs, from) {
-        let s = &items.structs[id];
-        error(
-            diagnostics,
-            s.loc.file,
-            s.generics.params[i].range,
-            &message,
-        );
-    }
     for (id, alias) in items.type_aliases.iter().skip(from.type_aliases as usize) {
         check_alias(items, id, alias, lens, sigs, reported);
     }
@@ -1444,93 +1434,6 @@ impl Inherited {
             env,
         }
     }
-}
-
-/// The type parameters no field determines (E0392), of the structs and
-/// enums from `from` on, each with what is wrong with it.
-fn unused_params(
-    items: &ItemTree,
-    sigs: &Signatures,
-    from: ItemCounts,
-) -> Vec<(flux_hir::StructId, usize, String)> {
-    /// Whether `ty` uses parameter `index`. `used` has the parameters of
-    /// the structs being checked that are used themselves: one passed only
-    /// to others is not, however many structs pass it on.
-    fn uses(used: &Used, ty: Ty, index: u32) -> bool {
-        if !ty.has_params() {
-            return false;
-        }
-        match ty.kind() {
-            TyKind::Param(param) => param.index == index,
-            TyKind::Adt(adt, args) => args.iter().enumerate().any(|(i, &arg)| {
-                used.get(&adt.strukt).is_none_or(|used| used[i]) && uses(used, arg, index)
-            }),
-            // Its region tables repeat the types the signature has.
-            TyKind::FnPtr(sig) => sig.inputs_output.iter().any(|&ty| uses(used, ty, index)),
-            _ => ty.children().any(|ty| uses(used, ty, index)),
-        }
-    }
-    type Used = FxHashMap<flux_hir::StructId, Vec<bool>>;
-    let new = items.structs.iter().skip(from.structs as usize);
-    let mut used: Used = new
-        // `PhantomData` acts as if it had its parameter as a field.
-        .filter(|&(id, _)| !is_lang_struct(items, id, "phantom_data"))
-        .map(|(id, s)| {
-            // Const parameters need not be used, as in rustc.
-            let consts = s.generics.params.iter().map(|param| param.is_const());
-            (id, consts.collect())
-        })
-        .collect();
-    let mut pending: Vec<_> = used.keys().copied().collect();
-    pending.sort_by_key(|id| id.index());
-    loop {
-        let mut progress = false;
-        pending.retain(|&id| {
-            let mut own = used[&id].clone();
-            for (i, own) in own.iter_mut().enumerate() {
-                *own |= sigs.structs[id]
-                    .iter()
-                    .any(|&field| uses(&used, field, i as u32));
-            }
-            // A stored F also uses T when a declared equality fixes F::Output = T.
-            // Ordinary trait arguments do not determine their parameters this way.
-            for projection in sigs.struct_projections.get(id).into_iter().flatten() {
-                let alias = Ty::alias(projection.alias);
-                if (0..own.len()).any(|i| !own[i] && uses_param(alias, i as u32)) {
-                    continue;
-                }
-                for (i, own) in own.iter_mut().enumerate() {
-                    *own |= uses_param(projection.ty, i as u32);
-                }
-            }
-            progress |= own != used[&id];
-            let unresolved = own.contains(&false);
-            used.insert(id, own);
-            unresolved
-        });
-        if !progress {
-            break;
-        }
-    }
-    let mut out = Vec::new();
-    for id in pending {
-        let fields = sigs.structs[id];
-        if fields.contains(&Ty::ERROR) {
-            continue;
-        }
-        for (i, param) in items.structs[id].generics.params.iter().enumerate() {
-            if !used[&id][i] {
-                let recursive = fields.iter().any(|&field| uses_param(field, i as u32));
-                let how = if recursive {
-                    "only used recursively"
-                } else {
-                    "never used"
-                };
-                out.push((id, i, format!("type parameter `{}` is {how}", param.name)));
-            }
-        }
-    }
-    out
 }
 
 /// Facts guaranteed for every instantiation: zero size and alignment one.
