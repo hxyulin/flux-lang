@@ -207,9 +207,146 @@ fn send_sync_storage_matches_rustc() {
             false,
         ),
     ];
-    let root = std::env::temp_dir().join(format!("flux-async-auto-{}", std::process::id()));
+    compare_with_rustc("storage", prelude, &cases);
+}
+
+/// `impl<T> Send for W<T, T>` needs the same regions in both places, and each
+/// region in what a future holds across an `await` may be any.
+#[test]
+fn repeated_type_parameters_need_equal_regions() {
+    let prelude = "use std::future::{Future,ready};use std::ptr::null;struct W<A,B>(*const A,*const B);struct Y<A>(*const A);#[derive(PartialEq,Clone)]struct X<A>(A);trait Tr{}trait Same<T>{}impl<T> Same<T> for T{}fn send<F:Future+Send>(_:F){}";
+    let held = |decl: &str, ty: &str, value: &str| {
+        format!(
+            "{decl}fn check<'a>(p:&'a u32){{send(async move{{let value:{ty}={value};ready(()).await;let _v=(&value,p);}});}}fn main(){{}}"
+        )
+    };
+    let twice = "unsafe impl<T> Send for W<T,T>{}";
+    let both = "unsafe impl<A,B> Send for W<A,B>{}";
+    let by_trait = "unsafe impl<T:Tr> Send for Y<T>{}impl<T> Tr for W<T,T>{}";
+    let equal = "unsafe impl<T:PartialEq> Send for Y<T>{}";
+    let two_types = "unsafe impl<T:PartialEq<U>,U> Send for W<Y<T>,Y<U>>{}";
+    let cases = [
+        (
+            "different",
+            held(twice, "W<&'a u32,&'static u32>", "W(null(),null())"),
+            false,
+        ),
+        (
+            "same_in_two_places",
+            held(twice, "W<&'a u32,&'a u32>", "W(null(),null())"),
+            false,
+        ),
+        (
+            "without_regions",
+            held(twice, "W<u32,u32>", "W(null(),null())"),
+            true,
+        ),
+        (
+            "one_parameter_each",
+            held(both, "W<&'a u32,&'static u32>", "W(null(),null())"),
+            true,
+        ),
+        (
+            "inside_another_type",
+            held(
+                "unsafe impl<T> Send for Y<W<T,T>>{}",
+                "Y<W<&'a u32,&'static u32>>",
+                "Y(null())",
+            ),
+            false,
+        ),
+        (
+            "field",
+            held(
+                &format!("{twice}struct H<'x>(W<&'x u32,&'static u32>);"),
+                "H<'a>",
+                "H(W(null(),null()))",
+            ),
+            false,
+        ),
+        (
+            "field_with_one_region",
+            held(
+                &format!("{twice}struct H<'x>(W<&'x u32,&'x u32>);"),
+                "H<'a>",
+                "H(W(null(),null()))",
+            ),
+            true,
+        ),
+        (
+            "field_with_one_type",
+            held(
+                &format!("{twice}struct H<A>(W<A,A>);"),
+                "H<&'a u32>",
+                "H(W(null(),null()))",
+            ),
+            true,
+        ),
+        (
+            "bound",
+            held(by_trait, "Y<W<&'a u32,&'static u32>>", "Y(null())"),
+            false,
+        ),
+        (
+            "bound_without_regions",
+            held(by_trait, "Y<W<u32,u32>>", "Y(null())"),
+            true,
+        ),
+        (
+            "bound_with_argument",
+            held(
+                "unsafe impl<T:Same<&'static u32>> Send for Y<T>{}",
+                "Y<&'a u32>",
+                "Y(null())",
+            ),
+            false,
+        ),
+        // The impl that `derive(PartialEq)` writes names its parameter twice.
+        (
+            "derived_bound",
+            held(equal, "Y<X<&'a u32>>", "Y(null())"),
+            true,
+        ),
+        (
+            "derived_bound_of_pair",
+            held(equal, "Y<(X<&'a u32>,X<&'static u32>)>", "Y(null())"),
+            true,
+        ),
+        (
+            "derived_bound_between_two",
+            held(
+                two_types,
+                "W<Y<X<&'a u32>>,Y<X<&'static u32>>>",
+                "W(null(),null())",
+            ),
+            false,
+        ),
+        (
+            "awaited_future",
+            format!(
+                "{twice}async fn inner<'a>(p:&'a u32){{let w:W<&'a u32,&'static u32>=W(null(),null());ready(()).await;let _w=(&w,p);}}fn check<'a>(p:&'a u32){{send(async move{{inner(p).await}});}}fn main(){{}}"
+            ),
+            false,
+        ),
+        (
+            "generic_function",
+            format!(
+                "{twice}fn check<A:Send+Copy>(p:A){{send(async move{{let w:W<A,A>=W(null(),null());ready(()).await;let _w=(&w,p);}});}}fn main(){{}}"
+            ),
+            true,
+        ),
+    ];
+    let cases: Vec<_> = (cases.iter())
+        .map(|(name, body, accepted)| (*name, body.as_str(), *accepted))
+        .collect();
+    compare_with_rustc("repeated", prelude, &cases);
+}
+
+/// Checks that rustc and flux both accept each program, or neither does.
+fn compare_with_rustc(group: &str, prelude: &str, cases: &[(&str, &str, bool)]) {
+    let root = std::env::temp_dir().join(format!("flux-async-{group}-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    for (name, body, accepted) in cases {
+    for &(name, body, accepted) in cases {
         let source = format!("{prelude}{body}");
         let path = root.join(format!("{name}.rs"));
         std::fs::write(&path, &source).unwrap();

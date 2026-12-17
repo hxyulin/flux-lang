@@ -1114,9 +1114,9 @@ impl<'a> Cx<'a> {
             // A selected header without its conditions cannot justify a skip.
             return true;
         };
-        // Erased selection cannot discharge constants or repeated lifetime
-        // parameters in an impl header. Their occurrence rows need bind_impl.
-        if !header_patterns::independent_header_regions(regions) {
+        // Erased selection cannot discharge constants or repeated parameters in
+        // an impl header. Their occurrence rows need bind_impl.
+        if !self.header_accepts_any_rows(imp, &args) {
             return true;
         }
         if !regions.bounds.is_empty()

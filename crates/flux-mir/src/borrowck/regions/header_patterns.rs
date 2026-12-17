@@ -20,7 +20,7 @@ impl HeaderInputs<'_> {
 }
 
 /// A fresh parameter in each header slot matches any occurrence row.
-pub(super) fn independent_header_regions(regions: &flux_ty::regions::ImplRegions) -> bool {
+fn independent_header_regions(regions: &flux_ty::regions::ImplRegions) -> bool {
     let mut parameters = FxHashSet::default();
     regions
         .self_ty
@@ -34,6 +34,37 @@ pub(super) fn independent_header_regions(regions: &flux_ty::regions::ImplRegions
 }
 
 impl Cx<'_> {
+    /// Whether the header of `imp`, with `arguments` for its type parameters,
+    /// matches whatever regions a type of that shape has. A parameter that
+    /// the header names twice, as in `W<T, T>`, stands for the same regions in
+    /// both places.
+    pub(super) fn header_accepts_any_rows(&self, imp: flux_hir::ImplId, arguments: &[Ty]) -> bool {
+        let Some(regions) = self.sigs.regions.impls.get(imp) else {
+            return false;
+        };
+        if !independent_header_regions(regions) {
+            return false;
+        }
+        let mut named = vec![false; arguments.len()];
+        let mut pending: Vec<Ty> = (self.sigs.impls.get(imp).into_iter().copied())
+            .chain(
+                (self.sigs.impl_traits.get(imp).into_iter())
+                    .flat_map(|trait_ref| trait_ref.args.iter().copied()),
+            )
+            .collect();
+        while let Some(ty) = pending.pop() {
+            if let TyKind::Param(param) = ty.kind()
+                && let Some(named) = named.get_mut(param.index as usize)
+                && std::mem::replace(named, true)
+                && flux_ty::regions::slots(self.items, arguments[param.index as usize]) > 0
+            {
+                return false;
+            }
+            pending.extend(ty.children());
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn projected_header_rows(
         &mut self,

@@ -2210,8 +2210,11 @@ partially moved values and conditional drop flags. Nested futures and borrowed
 outputs retain their capture and output region constraints. Send and Sync are
 proved from captures and initialized state retained across suspension. The
 output type alone does not determine those markers or require the future to
-borrow its output's lifetime. Futures remain !Unpin. Saved-state proofs without
-the required lifetime occurrence rows remain conservative. Async functions, including generic
+borrow its output's lifetime. Futures remain !Unpin. Each lifetime in a saved
+type may be any, as in rustc, so `unsafe impl<T> Send for W<T, T>` doesn't cover
+a saved `W<&'a u8, &'b u8>`. A type behind `impl Trait` is checked without its
+lifetimes, so flux also rejects a returned `W<&'a u8, &'a u8>` where a caller
+needs `Send`, and rustc accepts it. Async functions, including generic
 functions, inherent methods and trait methods, return an opaque Future whose
 Output is the written return type. Calls move every argument into the future;
 parameter patterns and the body run when it is polled. Unused arguments remain

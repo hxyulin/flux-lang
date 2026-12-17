@@ -149,24 +149,38 @@ impl Cx<'_> {
                     return None;
                 }
                 let predicates: Vec<_> = env.iter().map(|goal| goal.predicate).collect();
-                for (&template, requirement) in stored.iter().zip(requirements) {
-                    if requirement.self_ty != template.subst(parts.parent)
-                        || !self.prove_auto_trait_without_rows(*requirement, &predicates)
-                    {
-                        // Saved types have no signature occurrence rows. Only
-                        // region-independent proofs can use their type witness.
+                let mut saved = Vec::new();
+                for (&template, &requirement) in stored.iter().zip(requirements) {
+                    if requirement.self_ty != template.subst(parts.parent) {
                         return None;
                     }
+                    if self.prove_auto_trait_without_rows(requirement, &predicates) {
+                        continue;
+                    }
+                    // Nothing records the regions of a saved type, so the proof
+                    // has to hold for any, as in rustc: each place in the type
+                    // gets a region of its own, with no relation to another.
+                    let row = (0..self.slots(requirement.self_ty))
+                        .map(|i| self.new_universal(format!("'saved{i}")))
+                        .collect();
+                    saved.push(ImplRegionGoal {
+                        predicate: requirement,
+                        vars: vec![row],
+                        lifetimes: Vec::new(),
+                        bound: Vec::new(),
+                    });
                 }
                 // Captures do have occurrence rows: a closure's row is exactly
                 // its capture tuple's row. Keep these for lifetime-sensitive impls.
-                return self.auto_component_goals(
+                let captures = self.auto_component_goals(
                     &requirements[stored.len()..],
                     &[parts.upvars],
                     &arg_rows[..1],
                     env,
                     depth,
-                );
+                )?;
+                saved.extend(captures);
+                return Some(saved);
             }
             if flux_solve::is_lang_struct(self.items, adt.strukt, "phantom_data") {
                 return self.auto_component_goals(requirements, args, &arg_rows, env, depth);
@@ -381,7 +395,7 @@ impl Cx<'_> {
         let Some(regions) = self.sigs.regions.impls.get(imp) else {
             return false;
         };
-        header_patterns::independent_header_regions(regions)
+        self.header_accepts_any_rows(imp, arguments)
             && regions.header_selections.iter().all(|row| row.is_empty())
             && regions.bounds.is_empty()
             && regions.projection_bounds.is_empty()
