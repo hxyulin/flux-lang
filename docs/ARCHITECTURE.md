@@ -230,12 +230,14 @@ with copies is therefore equal to the one lowered alone.
 copy would differ, and `0` turns copying off.
 
 In an optimized whole program, what names the executable's own crate has units
-of its own, one for every 32 such functions, rounded up to a power of two. This
-covers the instances over its types and the constants and generated functions
-that only its code uses. What its code refers to has no effect on the place of
-the other definitions, so executables that use the same part of their libraries
-get equal units. Of 129 units in each of six test executables of
-`regex-automata`, 128 are the same.
+of its own: one for every 8 ordinary functions of the crate, and one for every
+32 instances over its types, each rounded up to a power of two. An instance that
+only one unit uses stays with its user there, so an edit of `main` compiles
+`main`, what only it needs, and few other functions. Constants and generated
+functions that only the crate's code uses belong to it too. What its code refers
+to has no effect on the place of the other definitions, so executables that use
+the same part of their libraries get equal units. In six test executables of
+`regex-automata`, 128 units are the same and two differ.
 
 A large whole program splits after lowering (`flux-codegen/src/partition.rs`),
 and so do large library objects, the own object of an executable linked with

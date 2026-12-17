@@ -418,13 +418,14 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
         let actual = Command::new(&executable).output().unwrap();
         assert_eq!(actual.status.code(), expected.status.code(), "{name}");
         assert_eq!(actual.stdout, expected.stdout, "{name}");
-        // Eight units, those of the program's own crate, and the parts of
-        // those over the limit.
+        // Eight units, at most eight for the functions of the program's own
+        // crate and as many for its instances, and the parts of those over
+        // the limit.
         let units = listed_units(&executable).len();
         if unit_values.is_some() {
-            assert!(units > 16, "{name}: {units}");
+            assert!(units > 24, "{name}: {units}");
         } else {
-            assert!((9..=16).contains(&units), "{name}: {units}");
+            assert!((9..=24).contains(&units), "{name}: {units}");
         }
     }
     let (name, _) = programs[0];
@@ -454,7 +455,7 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
         .parse()
         .unwrap();
     assert!(reused < units, "{stderr}");
-    assert_eq!(units > 16, unit_values.is_some(), "{stderr}");
+    assert_eq!(units > 24, unit_values.is_some(), "{stderr}");
 }
 
 /// A whole program in units keeps a summary of each lowered instance. After
@@ -719,7 +720,7 @@ fn pinned_unit_survives_edits(
         files.count() / 2
     };
     if release {
-        assert!((10..=17).contains(&units), "{name}: {units}");
+        assert!((10..=25).contains(&units), "{name}: {units}");
     } else {
         assert_eq!(units, 9, "{name}");
     }
@@ -1173,8 +1174,9 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
         archive.object
     };
     let whole = release(None, Some("4"));
-    // Four units, and one for the program's own crate.
-    assert!(whole.contains("backend units reused: 0/5"), "{whole}");
+    // Four units, and one each for the functions of the program's own crate and
+    // for its instances.
+    assert!(whole.contains("backend units reused: 0/6"), "{whole}");
     assert!(object().is_none(), "nothing links the library's object");
 
     // The executable's dependency starts its backend after publishing its

@@ -489,20 +489,37 @@ impl<'a> Partition<'a> {
         let own = program
             .and_then(|program| program.own.as_ref())
             .map(|own| own_symbols(own, &references, functions, &name));
-        let own_functions = own
-            .as_ref()
-            .map_or(0, |own| own[..functions].iter().filter(|&&own| own).count());
-        let own_units = own_functions
-            .div_ceil(FUNCTIONS_PER_OWN_UNIT)
-            .next_power_of_two()
-            .min(count.get());
-        let own_units = NonZeroUsize::new(own_units).filter(|_| own_functions > 0);
-        let placed = count.get() + own_units.map_or(0, NonZeroUsize::get);
+        // Instances of library code for the executable's types have units
+        // apart from those of the code it contains, which edits change.
+        let (mut written, mut instances) = (0usize, 0usize);
+        for symbol in (0..functions).filter(|&it| own.as_ref().is_some_and(|own| own[it])) {
+            match source_group(name(symbol)) {
+                Some(_) => written += 1,
+                None => instances += 1,
+            }
+        }
+        let own_functions = written + instances;
+        let own_units = |functions: usize, per_unit: usize| {
+            let units = functions.div_ceil(per_unit);
+            NonZeroUsize::new(units).map(|units| {
+                let units = units.checked_next_power_of_two().unwrap_or(units);
+                units.min(count)
+            })
+        };
+        let written_units = own_units(written, WRITTEN_PER_OWN_UNIT);
+        let instance_units = own_units(instances, INSTANCES_PER_OWN_UNIT);
+        let first_instances = count.get() + written_units.map_or(0, NonZeroUsize::get);
+        let placed = first_instances + instance_units.map_or(0, NonZeroUsize::get);
         // Whether an executable's own unit holds `symbol`.
-        let is_own = |symbol: usize| own_units.is_some() && own.as_ref().is_some_and(|o| o[symbol]);
-        let spread_symbol = |symbol: usize, key: &str| match own_units {
-            Some(units) if is_own(symbol) => count.get() + spread(key, units),
-            _ => spread(key, count),
+        let is_own = |symbol: usize| own_functions > 0 && own.as_ref().is_some_and(|o| o[symbol]);
+        let spread_written = |key: &str| match (written_units, instance_units) {
+            (Some(units), _) => count.get() + spread(key, units),
+            (None, Some(units)) => first_instances + spread(key, units),
+            (None, None) => spread(key, count),
+        };
+        let spread_instance = |key: &str| match instance_units {
+            Some(units) => first_instances + spread(key, units),
+            None => spread_written(key),
         };
         let pinned_unit = pins.any.then_some(placed);
         let copied_data = |symbol: usize| {
@@ -518,9 +535,15 @@ impl<'a> Partition<'a> {
             _ => module.functions[symbol].num_values(),
         };
         let groups: Vec<Option<usize>> = parallel(symbols, |symbol| {
-            source_group(name(symbol)).map(|group| spread_symbol(symbol, group))
+            source_group(name(symbol)).map(|group| match is_own(symbol) {
+                true => spread_written(group),
+                false => spread(group, count),
+            })
         });
-        let by_name = |symbol: usize| spread_symbol(symbol, name(symbol));
+        let by_name = |symbol: usize| match is_own(symbol) {
+            true => spread_instance(name(symbol)),
+            false => spread(name(symbol), count),
+        };
         // What the executable's own code uses has no effect on the place of
         // a shared definition.
         let counts = |user: usize, target: usize| is_own(target) || !is_own(user);
@@ -535,7 +558,7 @@ impl<'a> Partition<'a> {
                 load[unit] += 1;
             }
             let limit = 2 * (functions - own_functions).div_ceil(count.get());
-            let own_limit = own_units.map_or(0, |units| 2 * own_functions.div_ceil(units.get()));
+            let own_limit = 2 * INSTANCES_PER_OWN_UNIT;
             for (symbol, unit) in home[..functions].iter_mut().enumerate() {
                 let limit = if *unit < count.get() {
                     limit
@@ -1365,10 +1388,14 @@ fn place(
     (home, user)
 }
 
-/// How many functions of the executable's own crate a unit of them holds, on
-/// average. The number of units doubles when they are more, so that an edit
-/// seldom moves functions between units.
-const FUNCTIONS_PER_OWN_UNIT: usize = 32;
+/// How many instances that name the executable's crate a unit of them holds,
+/// on average. The number of units doubles when there are more, so that an
+/// edit seldom moves functions between units.
+const INSTANCES_PER_OWN_UNIT: usize = 32;
+
+/// The same for the ordinary functions of the crate. Each can copy hundreds of
+/// library functions for inlining, and an edit compiles them again.
+const WRITTEN_PER_OWN_UNIT: usize = 8;
 
 /// Which symbols belong to the executable's own crate: the definitions that
 /// name it, and the generated functions and constants that refer to one of
