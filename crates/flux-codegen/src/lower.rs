@@ -824,11 +824,18 @@ fn lower_inner(
     // Inserting an argument before a closure shifts its HIR expression
     // number. That must not rename every downstream generic instance. Only
     // the executable can name closures owned by its own source functions.
+    // A library's closures keep their number in every crate, and so does an
+    // unoptimized whole program, whose summaries are kept by symbol.
+    let optimized = matches!(
+        optimization,
+        Some(crate::ObjectOptimization::Tier(
+            crate::OptimizationTier::Full
+        ))
+    );
+    let executable = provided_symbols.is_some()
+        && compilation.is_some_and(|c| matches!(c.kind, OutputKind::Executable));
     let mut closure_ordinals = FxHashMap::default();
-    if provided_symbols.is_some()
-        && compilation.is_some_and(|c| matches!(c.kind, OutputKind::Executable))
-        && debug_optimization
-    {
+    if (executable && (debug_optimization || optimized)) || (program.is_some() && optimized) {
         let own = items.main_crate();
         for (function, (body, _)) in hir.bodies.iter() {
             if items.modules[items.functions[function].loc.module].krate != own {
