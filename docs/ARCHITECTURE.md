@@ -143,8 +143,10 @@ lowered and compared with the hashes in their summaries; if one differs, the
 build lowers every instance instead. In such a program a function keeps the
 attributes of its callees as lowering wrote them, and each unit sets them from
 its own definitions and declarations, which its key covers. Building `fluxc`
-after an edit in `flux-cli`, 460 of 288,724 instances are lowered, then 12,076
-definitions for the one unit that compiles.
+after an edit in `flux-cli`, 460 of 199,454 instances are lowered, then 8,382
+definitions for the one unit that compiles. A thread reads and decodes the file
+while the front end runs, and the build uses it only if its environment is the
+same.
 
 The same file holds the graph of the program's instances
 (`flux-mir/src/mono/graph.rs`): what each one uses, in the order a scan finds

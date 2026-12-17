@@ -463,6 +463,14 @@ pub fn compile_native_pipelined(
     let native_ahead = (kind == CrateType::Bin && !metadata_only && !checked_only)
         .then(|| crate::native_link::Ahead::start(&options.native_link(native)))
         .flatten();
+    // A daemon keeps the summaries of its programs in memory.
+    let stored_summaries = (whole_program
+        && units.get() > 1
+        && !options.optimized()
+        && !crate::session::daemon_serving()
+        && crate::backend_units::SummaryMode::requested()?
+            != crate::backend_units::SummaryMode::Off)
+        .then(|| crate::backend_units::StoredSummaries::read_ahead(output));
     let independent_libraries = kind == CrateType::Lib
         && !options.optimized()
         && input.host_macros.is_none()
@@ -1772,6 +1780,7 @@ pub fn compile_native_pipelined(
                 configuration: &configuration,
                 identities: &identities,
                 partitioned_program,
+                stored_summaries: stored_summaries.as_ref(),
             };
             let publish = pipeline.as_ref().and_then(|stage| stage.publish);
             let pipeline_encoding = publish.is_some()

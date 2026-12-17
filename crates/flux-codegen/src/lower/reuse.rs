@@ -41,10 +41,9 @@ pub struct ProgramReuse<'a> {
     /// The identity of a function's body: [`COVERED`] when the environment
     /// covers it, or `None` when it is unknown and must be lowered again.
     pub body: &'a (dyn Fn(FunctionId) -> Option<[u8; 32]> + Sync),
-    /// Reads what [`crate::SummaryRecord::keep`] gave the last build to
-    /// store. A process that [`enable`]d reuse keeps it in memory
-    /// and does not ask.
-    pub stored: &'a (dyn Fn() -> Option<Vec<u8>> + Sync),
+    /// What the last build stored, if it is still there. A process that
+    /// [`enable`]d reuse keeps it in memory and does not ask.
+    pub stored: &'a (dyn Fn() -> Option<StoredSummaries> + Sync),
     /// The fewest instances a program has to have: a smaller one compiles
     /// as one module, which needs every body.
     pub min_instances: usize,
@@ -52,6 +51,18 @@ pub struct ProgramReuse<'a> {
     pub fresh: bool,
     /// Also collect the instances without the last build's graph, and compare.
     pub verify: bool,
+}
+
+/// What [`crate::SummaryRecord::keep`] gave an earlier build to store. It
+/// can be read before this build knows its own environment.
+#[derive(Clone)]
+pub struct StoredSummaries(Arc<Generation>);
+
+impl StoredSummaries {
+    /// `None` if `bytes` are not what this compiler writes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Generation::decode(bytes, 0).map(|generation| Self(Arc::new(generation)))
+    }
 }
 
 /// The body identity of a function whose body the environment covers.
@@ -312,29 +323,20 @@ impl Generation {
         out
     }
 
-    /// The generation that [`Generation::encode`] wrote, if `bytes` are one
-    /// for `program_environment`. The symbol hashes are not stored: another
-    /// build of the compiler may hash differently.
-    fn decode(
-        bytes: &[u8],
-        program_environment: [u8; 32],
-        sequence: u64,
-        items: &flux_hir::ItemTree,
-    ) -> Option<Self> {
+    /// The generation that [`Generation::encode`] wrote. The symbol hashes
+    /// are not stored: another build of the compiler may hash differently.
+    fn decode(bytes: &[u8], sequence: u64) -> Option<Self> {
         let input = bytes.strip_prefix(MAGIC)?;
-        let (stored, input) = input.split_first_chunk::<32>()?;
-        if *stored != program_environment {
-            return None;
-        }
+        let (program_environment, input) = input.split_first_chunk::<32>()?;
         let (environment, mut input) = input.split_first_chunk::<32>()?;
         let graph = read_bytes(&mut input)?;
         let workers = crate::workers::limit().get();
         let (links, generation) = crate::workers::join(
-            || Links::decode(graph, items, workers),
+            || Links::decode(graph, workers),
             || Self::decode_table(input, sequence),
         );
         let mut generation = generation?;
-        generation.program_environment = program_environment;
+        generation.program_environment = *program_environment;
         generation.environment = *environment;
         // Without a graph the next build scans every instance.
         let instances = generation.keys.len();
@@ -422,8 +424,8 @@ impl Generation {
 }
 
 impl Links {
-    fn decode(mut input: &[u8], items: &flux_hir::ItemTree, workers: usize) -> Option<Self> {
-        let graph = Arc::new(Graph::decode(&mut input, items, workers)?);
+    fn decode(mut input: &[u8], workers: usize) -> Option<Self> {
+        let graph = Arc::new(Graph::decode(&mut input, workers)?);
         let reified = read_u32s(&mut input)?;
         let instances = read_u32s(&mut input)?;
         input.is_empty().then_some(Links {
@@ -448,8 +450,11 @@ pub(super) fn last(
     items: &flux_hir::ItemTree,
 ) -> Option<Arc<Generation>> {
     if !enabled() {
-        let bytes = (reuse.stored)()?;
-        return Generation::decode(&bytes, reuse.environment, 0, items).map(Arc::new);
+        let StoredSummaries(last) = (reuse.stored)()?;
+        let fits = |links: &Links| links.graph.fits(items);
+        return (last.program_environment == reuse.environment
+            && last.links.as_ref().is_none_or(fits))
+        .then_some(last);
     }
     let programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
     programs
@@ -720,13 +725,11 @@ mod tests {
 
     #[test]
     fn a_stored_generation_reads_back_for_its_environment_only() {
-        let decode = |bytes: &[u8], environment| {
-            Generation::decode(bytes, environment, 1, &flux_hir::ItemTree::default())
-        };
+        let decode = |bytes: &[u8]| Generation::decode(bytes, 1);
         let bytes = sample().encode();
-        assert!(decode(&bytes, [8; 32]).is_none());
-        assert!(decode(&bytes[..bytes.len() - 1], [9; 32]).is_none());
-        let mut read = decode(&bytes, [9; 32]).unwrap();
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none());
+        let mut read = decode(&bytes).unwrap();
+        assert_eq!(read.program_environment, [9; 32]);
         assert_eq!(read.environment, [10; 32]);
         assert_eq!(read.encode(), bytes);
         let instance = read.find("b", [2; 32]).unwrap();
@@ -740,6 +743,6 @@ mod tests {
         // A reference past the last name cannot come from this compiler.
         let mut broken = sample();
         Arc::get_mut(&mut broken.table).unwrap().references[0] = 6;
-        assert!(decode(&broken.encode(), [9; 32]).is_none());
+        assert!(decode(&broken.encode()).is_none());
     }
 }

@@ -14,6 +14,7 @@ pub(super) struct NativeCodegenContext<'a> {
     pub configuration: &'a [u8],
     pub identities: &'a [(flux_hir::CrateId, [u8; 32])],
     pub partitioned_program: bool,
+    pub stored_summaries: Option<&'a crate::backend_units::StoredSummaries>,
 }
 
 pub(super) struct NativeCodegenOutput {
@@ -43,6 +44,7 @@ pub(super) fn lower_native(
         configuration,
         identities,
         partitioned_program,
+        stored_summaries,
     } = context;
     let CompileMode {
         link_dependency_objects,
@@ -121,7 +123,7 @@ pub(super) fn lower_native(
                 .as_ref()
                 .and_then(|(_, _, bodies): &ProgramBodies| bodies(function))
         };
-        let stored = || std::fs::read(crate::backend_units::summaries_file(output)).ok();
+        let stored = || stored_summaries?.take();
         let min_instances = crate::backend_units::summarized_instances(units)?;
         let reuse = reuse
             .as_ref()

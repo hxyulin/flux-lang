@@ -151,6 +151,11 @@ impl Graph {
         Some(graph)
     }
 
+    /// Whether `items` has every function of the graph.
+    pub fn fits(&self, items: &flux_hir::ItemTree) -> bool {
+        (self.nodes.iter()).all(|node| node.function.index() < items.functions.len())
+    }
+
     /// Makes the graph ready for a collection in this process.
     pub fn index(&mut self) {
         self.index = self.nodes.iter().copied().zip(0..).collect();
@@ -183,10 +188,9 @@ impl Graph {
         true
     }
 
-    /// Reads a graph that [`Graph::encode`] wrote. The caller has checked
-    /// that the program has the same items as then: the bytes name them by
-    /// their number.
-    pub fn decode(input: &mut &[u8], items: &flux_hir::ItemTree, workers: usize) -> Option<Self> {
+    /// Reads a graph that [`Graph::encode`] wrote. The bytes name items by
+    /// their number, so the graph is only for a program with the same items.
+    pub fn decode(input: &mut &[u8], workers: usize) -> Option<Self> {
         let ends = read_u32s(input)?;
         let groups: Vec<(u32, &[u8])> = ends
             .iter()
@@ -207,11 +211,7 @@ impl Graph {
             let count = ranges[group].len();
             let mut nodes = Vec::with_capacity(count.min(GROUP));
             for _ in 0..count {
-                let instance = Instance::decode(&mut d).ok()?;
-                if instance.function.index() >= items.functions.len() {
-                    return None;
-                }
-                nodes.push(instance);
+                nodes.push(Instance::decode(&mut d).ok()?);
             }
             d.finish().ok()?;
             Some(nodes)
@@ -428,12 +428,12 @@ mod tests {
     }
 
     /// The graph as the next build reads it.
-    fn stored(program: &Program, collected: &Collected) -> Option<Arc<Graph>> {
+    fn stored(collected: &Collected) -> Option<Arc<Graph>> {
         let mut graph = Graph::after(collected.replayed.as_ref().unwrap())?;
         let mut bytes = Vec::new();
         assert!(graph.encode(&mut bytes));
         let mut input = &bytes[..];
-        let read = Graph::decode(&mut input, &program.hir.items, 2).unwrap();
+        let read = Graph::decode(&mut input, 2).unwrap();
         assert!(input.is_empty());
         assert_eq!(read.nodes, graph.nodes);
         Some(Arc::new(read))
@@ -469,7 +469,7 @@ mod tests {
                 if last.is_some() {
                     assert!(found.scans() < full.instances.len(), "{first}; {second}");
                 }
-                last = stored(&program, &replayed);
+                last = stored(&replayed);
                 let unchanged = collect(&program, last.as_ref(), workers);
                 assert_eq!(unchanged.instances, full.instances);
                 assert_eq!(unchanged.reified, full.reified);
@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn an_unknown_body_is_scanned_again() {
         let program = program("side(1)", "0");
-        let last = stored(&program, &collect(&program, None, 1)).unwrap();
+        let last = stored(&collect(&program, None, 1)).unwrap();
         let body = |_: FunctionId| None;
         let replay = Replay {
             graph: Some(&last),
@@ -497,7 +497,7 @@ mod tests {
         let replayed = collected.replayed.as_ref().unwrap();
         assert_eq!(replayed.scans(), collected.instances.len());
         // What was found without an identity cannot be taken either.
-        let last = stored(&program, &collected).unwrap();
+        let last = stored(&collected).unwrap();
         let again = collect(&program, Some(&last), 1);
         assert_eq!(again.replayed.unwrap().scans(), collected.instances.len());
     }
@@ -509,15 +509,14 @@ mod tests {
         let mut graph = Graph::after(collected.replayed.as_ref().unwrap()).unwrap();
         let mut bytes = Vec::new();
         assert!(graph.encode(&mut bytes));
-        let items = &program.hir.items;
         for length in 0..bytes.len() {
-            assert!(Graph::decode(&mut &bytes[..length], items, 1).is_none());
+            assert!(Graph::decode(&mut &bytes[..length], 1).is_none());
         }
         // No byte that differs makes the reader panic.
         for index in 0..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[index] ^= 0x55;
-            let _ = Graph::decode(&mut &damaged[..], items, 1);
+            let _ = Graph::decode(&mut &damaged[..], 1);
         }
     }
 

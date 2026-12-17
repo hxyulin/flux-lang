@@ -71,6 +71,42 @@ pub(crate) fn summarized_instances(units: NonZeroUsize) -> Result<usize, String>
     })
 }
 
+/// The lowering summaries that a program's last build stored, read on a
+/// thread of their own while the program's front end runs.
+pub(crate) struct StoredSummaries {
+    file: PathBuf,
+    reader: Mutex<Option<std::thread::JoinHandle<Option<flux_codegen::StoredSummaries>>>>,
+}
+
+impl StoredSummaries {
+    pub(crate) fn read_ahead(output: &Path) -> Self {
+        let file = summaries_file(output);
+        let path = file.clone();
+        let workers = crate::backend_workers::limit().get();
+        // Without a thread, `take` reads the file.
+        let reader = std::thread::Builder::new()
+            .name("lowering summaries".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || crate::backend_workers::with_limit(workers, || read_summaries(&path)));
+        Self {
+            file,
+            reader: Mutex::new(reader.ok()),
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<flux_codegen::StoredSummaries> {
+        let reader = (self.reader.lock().unwrap_or_else(|e| e.into_inner())).take();
+        match reader {
+            Some(reader) => reader.join().ok()?,
+            None => read_summaries(&self.file),
+        }
+    }
+}
+
+fn read_summaries(file: &Path) -> Option<flux_codegen::StoredSummaries> {
+    flux_codegen::StoredSummaries::decode(&std::fs::read(file).ok()?)
+}
+
 /// Threads that are writing the summaries of programs this process built.
 static SUMMARY_WRITERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 

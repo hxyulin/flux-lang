@@ -48,7 +48,7 @@ mod simd;
 mod storage;
 pub use lazy::{SummaryRecord, lower_summarized};
 pub use library_ir::{LibraryCode, LibraryEdit, closure_source_positions};
-pub use reuse::{COVERED, ProgramReuse, StoreSummaries, enable as enable_reuse};
+pub use reuse::{COVERED, ProgramReuse, StoreSummaries, StoredSummaries, enable as enable_reuse};
 mod popped_payload;
 mod push_slots;
 mod reachability;

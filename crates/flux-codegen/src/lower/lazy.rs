@@ -590,7 +590,7 @@ mod tests {
                 false => [revision; 32],
             })
         };
-        let read = || stored.lock().unwrap().clone();
+        let read = || StoredSummaries::decode(stored.lock().unwrap().as_ref()?);
         let reuse = ProgramReuse {
             program: [1; 32],
             environment: [2; 32],
