@@ -16,6 +16,9 @@ const fn type_id<T>() -> u128 {
     loop {}
 }
 
+// Always inline, like the two below: a program in several units leaves a call
+// otherwise, and the code for both answers.
+#[inline(always)]
 pub(crate) const fn is_same<T, U>() -> bool {
     type_id::<T>() == type_id::<U>()
 }
@@ -23,6 +26,7 @@ pub(crate) const fn is_same<T, U>() -> bool {
 /// Whether `T` is an integer type, `bool` or `char`: its values are equal
 /// when their bytes are, and cloning one copies them. This stands in for
 /// rustc's specializations of slices' methods.
+#[inline(always)]
 pub const fn is_scalar<T>() -> bool {
     match size_of::<T>() {
         1 => is_same::<T, u8>() || is_same::<T, i8>() || is_same::<T, bool>(),
@@ -74,6 +78,7 @@ pub fn is_zero<T>(value: &T) -> bool {
 }
 
 /// Whether ordering `T` is ordering its one byte, unsigned.
+#[inline(always)]
 pub(crate) const fn is_unsigned_byte<T>() -> bool {
     is_same::<T, u8>() || is_same::<T, bool>()
 }

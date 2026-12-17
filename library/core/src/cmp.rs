@@ -633,6 +633,7 @@ impl<A: ?Sized + Ord> Ord for &mut A {
 /// Whether `T` is a number, `bool` or `char`, so that comparing two reads them
 /// and does nothing else. Pairs and triples of these compare every element at
 /// once and then choose a result, which leaves no branch to mispredict.
+#[inline(always)]
 const fn is_plain<T>() -> bool {
     crate::slice::__is_scalar::<T>()
         || crate::slice::__is_same::<T, f32>()
