@@ -306,6 +306,8 @@ fn darwin_features() -> keel_asm::TargetFeatures {
         .with_fhm()
         .with_dotprod()
         .with_crc32()
+        .with_sha1()
+        .with_sha256()
 }
 
 const SPIN_LOOP_TEMPLATE: &str = "/* spin_loop */";

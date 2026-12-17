@@ -661,6 +661,10 @@ const CORE_FILES: &[(&str, &str)] = &[
         include_str!("../../../library/core/src/arch/aarch64/neon_f64.rs"),
     ),
     (
+        "arch/aarch64/neon_hash.rs",
+        include_str!("../../../library/core/src/arch/aarch64/neon_hash.rs"),
+    ),
+    (
         "arch/aarch64/neon_integer.rs",
         include_str!("../../../library/core/src/arch/aarch64/neon_integer.rs"),
     ),
