@@ -505,6 +505,7 @@ impl<'a> Ctx<'a> {
             obligations: Vec::new(),
             deferred_auto_traits: Vec::new(),
             auto_trait_paths: Vec::new(),
+            auto_trait_proofs: Default::default(),
             reported_unmet: FxHashSet::default(),
             written_wf: FxHashSet::default(),
             signature_wf: FxHashSet::default(),
@@ -777,6 +778,8 @@ struct Ctx<'a> {
     obligations: Vec<Obligation>,
     deferred_auto_traits: Vec<Obligation>,
     auto_trait_paths: Vec<(Predicate, Option<u32>)>,
+    /// Proves closed auto-trait goals ([`Ctx::proves_auto_trait`]).
+    auto_trait_proofs: std::cell::OnceCell<flux_solve::traits::RigidSolver<'a>>,
     /// Unmet obligations reported, by range and message.
     reported_unmet: FxHashSet<(TextRange, String)>,
     /// The struct types written in the body, and in a constant, those its

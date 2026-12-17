@@ -440,7 +440,6 @@ impl Ctx<'_> {
         // Keep the depth: recursive requirements must still reach the existing
         // overflow diagnostic, and successes near the limit are not proofs.
         let mut expanded = FxHashSet::default();
-        let mut closed_auto_proof = None;
         let mut pending = std::mem::take(&mut self.obligation_scratch);
         loop {
             let mut progress = self.select_projections();
@@ -506,6 +505,16 @@ impl Ctx<'_> {
                     progress = true;
                     continue;
                 }
+                // `thread::scope` asks whether everything a closure captures is
+                // `Send`, for each closure. Expanding such a goal into
+                // obligations visits a type once for each path that reaches it.
+                // A proof needs no type to be inferred, and reaches a leaf that
+                // only a long path leads to.
+                if auto_trait && stable && ob.const_output.is_none() && self.proves_auto_trait(pred)
+                {
+                    progress = true;
+                    continue;
+                }
                 match self.select_predicate(
                     Predicate {
                         self_ty: pred.self_ty,
@@ -531,26 +540,6 @@ impl Ctx<'_> {
                         // A bound that needs itself, or ever larger types,
                         // overflows, as in rustc.
                         if ob.depth > 128 && !nested.is_empty() {
-                            // The path can use up its budget before reaching
-                            // a closed auto-trait leaf with a short proof.
-                            if auto_trait
-                                && stable
-                                && ob.const_output.is_none()
-                                && closed_auto_proof
-                                    .get_or_insert_with(|| {
-                                        flux_solve::traits::RigidSolver::new(
-                                            self.items,
-                                            self.sigs,
-                                            &[],
-                                            &[],
-                                            &[],
-                                        )
-                                    })
-                                    .evaluate(pred)
-                                    == flux_solve::traits::Evaluation::Proven
-                            {
-                                continue;
-                            }
                             let root = self.describe_predicate(ob.root);
                             self.error(
                                 ob.range,
@@ -598,6 +587,17 @@ impl Ctx<'_> {
         if pending.capacity() > self.obligation_scratch.capacity() {
             self.obligation_scratch = pending;
         }
+    }
+
+    /// Whether the closed auto-trait goal `pred` holds without the caller's
+    /// bounds. The body's goals share one solver, which keeps what it proved.
+    fn proves_auto_trait(&self, pred: Predicate) -> bool {
+        self.auto_trait_proofs
+            .get_or_init(|| {
+                flux_solve::traits::RigidSolver::new(self.items, self.sigs, &[], &[], &[])
+            })
+            .evaluate(pred)
+            == flux_solve::traits::Evaluation::Proven
     }
 
     /// The variables of which one must change before ambiguous `ob` can be
@@ -3550,6 +3550,36 @@ pub(super) mod tests {
         let count = WORK.with(|work| work.replace(None).unwrap());
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
         println!("diamond: {count} goal evaluations");
+    }
+
+    #[test]
+    fn auto_trait_goals_of_a_body_share_their_proofs() {
+        const LEVELS: usize = 40;
+        const GOALS: usize = 100;
+        let mut source = String::from("struct S0(u8); fn send<T: Send>() {}");
+        for level in 1..=LEVELS {
+            let field = level - 1;
+            source.push_str(&format!("struct S{level}(S{field}, Vec<S{field}>);"));
+        }
+        let goals = format!("send::<S{LEVELS}>();").repeat(GOALS);
+        source.push_str(&format!("fn main() {{ {goals} }}"));
+        let (_, _, hir) = flux_hir::lower_text("main.rs", &source);
+        assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+        let (sigs, errors) = crate::signatures(&hir.items);
+        assert!(errors.is_empty(), "{errors:?}");
+        let (function, (body, source_map)) = hir
+            .bodies
+            .iter()
+            .find(|(id, _)| hir.items.functions[*id].name.as_str() == "main")
+            .unwrap();
+        IMPL_MATCH_WORK.with(|work| work.set(Some(0)));
+        let result = crate::infer_body(&hir.items, &sigs, function, body, source_map);
+        let count = IMPL_MATCH_WORK.with(|work| work.replace(None).unwrap());
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(
+            count < LEVELS * 2,
+            "{GOALS} equal goals over {LEVELS} types searched {count} impl headers"
+        );
     }
 
     #[test]
