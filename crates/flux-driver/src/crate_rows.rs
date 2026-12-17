@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use flux_hir::flib::{
-    CrateIndices, CrateRows, Encode, Encoder, Error, IdKind, IdMap, ItemNames, Positions,
+    CrateIndices, CrateRows, Encode, Encoder, Error, HIDDEN, IdKind, IdMap, ItemNames, Positions,
     ROW_KINDS, Row, RowParts, SourceLines,
 };
 use flux_hir::{CrateId, ItemTree};
@@ -171,19 +171,21 @@ pub(crate) fn collect(
     for ((table, kind), names) in tables.iter_mut().zip(ROW_KINDS).zip(own_rows) {
         let rows = rows_of(indices, kind);
         let digests = parallel(rows.len(), |row| hashes.item(kind, rows[row]));
-        for ((&raw, name), digest) in rows.iter().zip(names).zip(digests) {
+        for (((row, &raw), name), digest) in rows.iter().enumerate().zip(names).zip(digests) {
             let digest = digest.map_err(|e| e.to_string())?;
             if is_special(items, kind, raw) {
                 special.push((name, digest));
             }
-            table.push((name, digest));
+            table.push((name, marked(indices, kind, row, digest)));
         }
     }
     let impls = parallel(indices.impls.len(), |row| {
         let raw = indices.impls[row];
         let block = &items.impls[flux_hir::ImplId::from_raw(raw)];
-        (block.trait_ref.is_some())
-            .then(|| Ok::<_, Error>((hashes.trait_impl(raw)?, hashes.mentions(raw)?)))
+        (block.trait_ref.is_some()).then(|| {
+            let digest = marked(indices, IdKind::Impl, row, hashes.trait_impl(raw)?);
+            Ok::<_, Error>((digest, hashes.mentions(raw)?))
+        })
     });
     let impls = (impls.into_iter().zip(impl_names))
         .filter_map(|(row, name)| {
@@ -199,12 +201,21 @@ pub(crate) fn collect(
         .map_err(|e| e.to_string())?;
     let rest = hashes.rest(&special).map_err(|e| e.to_string())?;
     let code = hashes.sources(bodies).map_err(|e| e.to_string())?;
+    let others = identities.iter().filter(|(id, _)| *id != krate);
+    let crates = std::iter::once(own).chain(others.map(|(_, identity)| identity));
     Ok(CrateRows::new(&RowParts {
         rest,
         code,
         tables,
         impls,
+        crates: crates.map(|identity| short(*identity)).collect(),
     }))
+}
+
+/// The hash of the crate's item at `row`, marked if no dependent can reach it.
+fn marked(indices: &CrateIndices, kind: IdKind, row: usize, digest: u64) -> u64 {
+    let hidden = &indices.hidden[kind as usize - 1];
+    (digest & !HIDDEN) | u64::from(hidden.binary_search(&(row as u32)).is_ok())
 }
 
 /// The rows of each crate of a whole program after the built-in ones, in crate

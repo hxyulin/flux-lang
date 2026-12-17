@@ -753,9 +753,10 @@ edit in some crate, a build lowers that crate's functions and the definitions
 of the units that compile, with or without the daemon. Items that the edit adds
 or removes do not matter to the other crates' instances: a library's artifact
 names each of its items by its path and hashes what compiled code reads of it,
-so a build can tell that the others only moved. If an item that both builds have
-changed, such as a signature or a struct, or a new `impl` block applies to an
-old type, the build lowers every instance. The daemon keeps the summaries in
+so a build can tell that the others only moved. If the edit changes an item,
+such as a signature or a struct, or adds an `impl` block to an old type, the
+build also lowers the instances whose type arguments name the crate. If
+dependents can reach that item, it lowers those of the dependents too. The daemon keeps the summaries in
 memory; other builds keep them in `<executable>.lowering-summaries`. They
 include what each instance uses, so such a build also finds the program's
 instances without reading the bodies that did not change.

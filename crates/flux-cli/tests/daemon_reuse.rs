@@ -2852,11 +2852,13 @@ fn daemon_reuses_unchanged_instances() {
     assert!(0 < reused && reused < total, "{stderr}");
     matches_local_build(root, &socket, UNITS);
 
-    // Any instance can read one that was.
+    // Only the instances of its crate and of dependents can read one that was.
     base(root, "add_one(2) }\npub fn unused() -> u64 { 0", 20);
     let (stderr, output) = build(root, &socket);
     assert_eq!(output, "3 25 2\n");
-    assert_eq!(self::reused(&stderr).0, 0, "{stderr}");
+    let (reused, total) = self::reused(&stderr);
+    assert!(0 < reused && reused < total, "{stderr}");
+    matches_local_build(root, &socket, UNITS);
 
     // Taking `add_one`'s address changes its convention, which `main`'s call
     // to it uses, though no interface changes.

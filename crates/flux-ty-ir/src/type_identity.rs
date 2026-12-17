@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use flux_hir::flib::{Encode, Encoder, IdKind, IdMap};
-use flux_hir::{CrateId, ItemTree};
+use flux_hir::{CrateId, FunctionId, ItemTree, TraitId};
 use flux_intern::Symbol;
 use rustc_hash::FxHashMap;
 
@@ -857,35 +857,38 @@ fn identity_children(ty: Ty) -> Vec<Ty> {
     children
 }
 
-/// Whether a type that another build's numbers were replaced in names an item
-/// that this build does not have. `known` has the answers so far.
-pub fn names_removed_item(ty: Ty, known: &mut FxHashMap<Ty, bool>) -> bool {
-    use flux_hir::flib::REMOVED;
+/// Whether a type names an item that `wanted` holds for. `known` has the
+/// answers so far.
+pub fn names_item(
+    ty: Ty,
+    wanted: &impl Fn(IdKind, u32) -> bool,
+    known: &mut FxHashMap<Ty, bool>,
+) -> bool {
     if let Some(&answer) = known.get(&ty) {
         return answer;
     }
+    let function = |id: FunctionId| wanted(IdKind::Function, id.into_raw());
+    let is_trait = |id: TraitId| wanted(IdKind::Trait, id.into_raw());
     let regions = ty.fn_sig().and_then(|sig| sig.regions);
     let projections = regions.into_iter().flat_map(|regions| regions.projections);
     let own = match ty.kind() {
-        TyKind::Adt(adt, _) => adt.strukt.into_raw() == REMOVED,
+        TyKind::Adt(adt, _) => wanted(IdKind::Struct, adt.strukt.into_raw()),
         TyKind::Dynamic(object) => (object.assoc_traits.iter().copied())
             .chain(object.auto_traits.iter().map(|bound| bound.trait_))
             .chain([object.trait_])
-            .any(|trait_| trait_.into_raw() == REMOVED),
-        TyKind::FnDef(f) => f.function.into_raw() == REMOVED,
-        TyKind::Opaque(opaque) => opaque.function.into_raw() == REMOVED,
-        TyKind::Alias(alias) => alias.trait_.into_raw() == REMOVED,
+            .any(is_trait),
+        TyKind::FnDef(f) => function(f.function),
+        TyKind::Opaque(opaque) => function(opaque.function),
+        TyKind::Alias(alias) => is_trait(alias.trait_),
         TyKind::Closure(id, _) => match id.owner {
-            ClosureOwner::Function(f) => f.into_raw() == REMOVED,
-            ClosureOwner::Const(c) => c.into_raw() == REMOVED,
+            ClosureOwner::Function(f) => function(f),
+            ClosureOwner::Const(c) => wanted(IdKind::Const, c.into_raw()),
         },
         _ => false,
     };
     let answer = own
-        || { projections }.any(|projection| projection.alias.trait_.into_raw() == REMOVED)
-        || identity_children(ty)
-            .into_iter()
-            .any(|child| names_removed_item(child, known));
+        || { projections }.any(|projection| is_trait(projection.alias.trait_))
+        || (identity_children(ty).into_iter()).any(|child| names_item(child, wanted, known));
     known.insert(ty, answer);
     answer
 }

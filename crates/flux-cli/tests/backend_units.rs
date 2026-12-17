@@ -462,7 +462,8 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
 /// a body edit in a dependency, a build lowers that crate's functions and
 /// the definitions of the units that compile, and its executable is the one
 /// that lowering every instance builds. Items that the edit adds or removes
-/// do not matter to the others.
+/// do not matter to the others, and those that it changes only matter to what
+/// names their crate or one that depends on it.
 #[test]
 fn whole_programs_lower_only_what_an_edit_reaches() {
     edits_of_a_whole_program("flux-lowering-summaries", false);
@@ -621,8 +622,9 @@ fn edits_of_a_whole_program(directory: &str, deferred: bool) {
 
     // Other crates can evaluate a static, so its value is in the interface.
     write_base("add_one(5)", "two words", 8);
-    let (stderr, reused) = build(None, "6 15 two words\n");
-    assert_eq!(reused.unwrap().0, 0, "{stderr}");
+    let (stderr, reused) = build(Some("verify"), "6 15 two words\n");
+    let (reused, total) = reused.unwrap();
+    assert!(total / 2 < reused && reused < total, "{stderr}");
     matches_full_lowering("6 15 two words\n");
 
     // Closures, also ones that take the numbers of others, the lines of what
@@ -685,56 +687,97 @@ fn edits_of_a_whole_program(directory: &str, deferred: bool) {
          u32::from(loud) + speak.speak() }";
     write_items("", "add_one(9)");
     build(None, "10 15 two words\n");
-    for (items, value, expected, kept) in [
-        (PRIVATE.to_owned(), "add_one(9)", "10 15 two words\n", true),
-        (PRIVATE.to_owned(), "new(9)", "18 15 two words\n", true),
+    for (items, value, expected) in [
+        (PRIVATE.to_owned(), "add_one(9)", "10 15 two words\n"),
+        (PRIVATE.to_owned(), "new(9)", "18 15 two words\n"),
         (
             format!("{PUBLIC}{PRIVATE}"),
             "new(9) + new::ONES[2] + new::sum(&[1u8, 2])",
             "22 15 two words\n",
-            true,
         ),
         (
             format!("{LOUD}{PUBLIC}"),
             "new::sum(&[1u8, 2])",
             "3 15 two words\n",
-            true,
         ),
-        (format!("{LOUD}{PUBLIC}"), SPEAK, "7 15 two words\n", true),
-        (PRIVATE.to_owned(), "new(1)", "2 15 two words\n", true),
+        (format!("{LOUD}{PUBLIC}"), SPEAK, "7 15 two words\n"),
+        (PRIVATE.to_owned(), "new(1)", "2 15 two words\n"),
         // The new blocks are for a type that the others can use already.
-        (
-            format!("{TYPE}{OLD}"),
-            "add_one(1)",
-            "2 15 two words\n",
-            false,
-        ),
+        (format!("{TYPE}{OLD}"), "add_one(1)", "2 15 two words\n"),
         // A function that code can have called has another signature.
         (
             format!("{PRIVATE}{TYPE}{OLD}"),
             "new(2)",
             "4 15 two words\n",
-            true,
         ),
         (
             format!("fn new(x: u32) -> u64 {{ u64::from(x) }}\n{TYPE}{OLD}"),
             "new(2) as u32",
             "2 15 two words\n",
-            false,
         ),
-        (String::new(), "add_one(9)", "10 15 two words\n", false),
+        (String::new(), "add_one(9)", "10 15 two words\n"),
     ] {
         write_items(&items, value);
         let (stderr, reused) = build(Some("verify"), expected);
         let (reused, total) = reused.unwrap();
-        let expected_reuse = match kept {
-            true => total / 2 < reused && reused < total,
-            false => reused == 0,
-        };
-        assert!(expected_reuse, "{items}{value}\n{stderr}");
+        assert!(
+            total / 2 < reused && reused < total,
+            "{items}{value}\n{stderr}"
+        );
         assert!(!stderr.contains("out of date"), "{stderr}");
         matches_full_lowering(expected);
     }
+
+    // Items that the unedited program uses: the layout of a type, a method
+    // table, a constant and a destructor.
+    const USER: &str = "fn main() {\n\
+         let shapes = vec![base::Shape::new(3); base::COUNT];\n\
+         let areas: Vec<Box<dyn base::Area>> = vec![Box::new(shapes[0].clone())];\n\
+         println!(\"{} {} {}\", size_of_val(&shapes[..]), areas[0].area(), shapes.len());\n}\n";
+    const SHAPE: &str = "#[derive(Clone)] pub struct Shape { side: u8 }\n\
+         impl Shape { pub fn new(side: u8) -> Self { Self { side } } }\n\
+         pub const fn count() -> usize { 2 }\n\
+         pub const COUNT: usize = count();\n\
+         pub trait Area { fn area(&self) -> u32; }\n\
+         impl Area for Shape { fn area(&self) -> u32 { self.side as u32 * 2 } }\n";
+    std::fs::write(root.join("src/main.rs"), USER).unwrap();
+    let mut shape = SHAPE.to_owned();
+    write_items(&shape, "add_one(9)");
+    build(None, "2 6 2\n");
+    for (from, to, expected) in [
+        ("{ side: u8 }", "{ side: u8, wide: u64 }", "32 6 2\n"),
+        ("{ 2 }", "{ 3 }", "48 6 3\n"),
+        (
+            "trait Area { ",
+            "trait Area { fn name(&self) -> u32 { 1 } ",
+            "48 6 3\n",
+        ),
+        (
+            "impl Area",
+            "impl Drop for Shape { fn drop(&mut self) { print!(\"x\"); } }\nimpl Area",
+            "48 6 3\nxxxx",
+        ),
+        ("{ print!(\"x\"); }", "{ print!(\"y\"); }", "48 6 3\nyyyy"),
+        (
+            "impl Drop for Shape { fn drop(&mut self) { print!(\"y\"); } }",
+            "",
+            "48 6 3\n",
+        ),
+    ] {
+        assert!(shape.contains(from), "{from}");
+        shape = shape
+            .replacen(from, to, 1)
+            .replace("Self { side }", "Self { side, wide: 1 }");
+        write_items(&shape, "add_one(9)");
+        let (stderr, reused) = build(Some("verify"), expected);
+        let (reused, total) = reused.unwrap();
+        assert!(total / 2 < reused && reused < total, "{to}\n{stderr}");
+        assert!(!stderr.contains("out of date"), "{stderr}");
+        matches_full_lowering(expected);
+    }
+    std::fs::write(root.join("src/main.rs"), MAIN).unwrap();
+    write_items("", "add_one(9)");
+    build(None, "10 15 two words\n");
 
     // The program's own crate is like any other.
     std::fs::write(

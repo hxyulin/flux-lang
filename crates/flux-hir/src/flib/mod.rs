@@ -21,7 +21,8 @@ pub use digest::digest;
 pub use id_map::IdMap;
 pub use identity::CrateIndices;
 pub use rows::{
-    Comparison, CrateRows, ItemNames, REMOVED, ROW_KINDS, Renumbering, Row, RowParts, compare,
+    Comparison, CrateItems, CrateRows, HIDDEN, ItemNames, REMOVED, ROW_KINDS, Renumbering, Row,
+    RowParts, compare,
 };
 
 use std::collections::BTreeMap;

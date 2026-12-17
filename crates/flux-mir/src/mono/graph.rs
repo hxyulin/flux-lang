@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use flux_hir::flib::{Decode, Decoder, Encode, Encoder, IdMap, REMOVED, Renumbering};
+use flux_hir::flib::{
+    CrateItems, Decode, Decoder, Encode, Encoder, IdKind, IdMap, REMOVED, Renumbering,
+};
 use rustc_hash::FxHashMap;
 
 use super::Instance;
@@ -29,7 +31,7 @@ pub(super) const REIFIED: u32 = 1 << 31;
 const GROUP: usize = 2048;
 
 /// The instances of a program and what each of them uses.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Graph {
     pub(super) nodes: Vec<Instance>,
     pub(super) index: FxHashMap<Instance, u32>,
@@ -213,8 +215,7 @@ impl Graph {
         let mut next = 0;
         let numbers: Vec<u32> = (self.nodes.iter())
             .map(|node| {
-                let removed = node.function.into_raw() == REMOVED
-                    || (node.args.iter()).any(|&ty| flux_ty::names_removed_item(ty, &mut known));
+                let removed = names_item(node, &|_, raw| raw == REMOVED, &mut known);
                 let number = if removed { ABSENT } else { next };
                 next += u32::from(!removed);
                 number
@@ -241,6 +242,17 @@ impl Graph {
             self.nodes.push(old.nodes[node]);
         }
         numbers
+    }
+
+    /// Forgets what the instances use that name one of `items`.
+    pub fn forget(&mut self, items: &CrateItems) {
+        let mut known = FxHashMap::default();
+        let wanted = |kind, raw| items.contains(kind, raw);
+        for (node, body) in self.nodes.iter().zip(&mut self.bodies) {
+            if names_item(node, &wanted, &mut known) {
+                *body = ABSENT;
+            }
+        }
     }
 
     /// Appends the graph to `out`. Nodes that came from a stored graph keep
@@ -304,6 +316,17 @@ impl Graph {
         graph.index();
         (graph.index.len() == graph.nodes.len()).then_some(graph)
     }
+}
+
+/// Whether the function or a type of an instance is an item, or names one, that
+/// `wanted` holds for.
+fn names_item(
+    instance: &Instance,
+    wanted: &impl Fn(IdKind, u32) -> bool,
+    known: &mut FxHashMap<flux_ty::Ty, bool>,
+) -> bool {
+    wanted(IdKind::Function, instance.function.into_raw())
+        || (instance.args.iter()).any(|&ty| flux_ty::names_item(ty, wanted, known))
 }
 
 /// Encodes the nodes from number `first` on, in groups.

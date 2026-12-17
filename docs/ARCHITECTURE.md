@@ -138,9 +138,12 @@ row for each item (`flux-driver/src/crate_rows.rs`): its path and a hash of the
 declaration, signature, constant or evaluated body that compiled code reads of
 it. The environment key hashes the compiler, the configuration, the names of
 the crates and the reified symbols. With an equal key, the build compares the
-rows of both builds. Items may be new or gone, also `impl` blocks whose header
-names a type or trait that only one build has. If any other row differs, every
-instance is lowered. A body that rows cover needs no identity of its own; any
+rows of both builds. An item that only one build has does not matter to the
+code that both have, unless it is an `impl` block whose header names no new or
+removed type or trait. Such a block, or a row that differs, affects every
+instance whose function or type arguments name an item of its crate, and if
+dependents can reach it, of a crate built with that one. Those instances are
+lowered again. A body that rows cover needs no identity of its own; any
 other body is identified by a hash of its crate's code. An instance with the same
 symbol and body identity is not lowered: its functions, and the
 helpers and data they reach, enter the module as names with summaries. The
@@ -158,9 +161,9 @@ same.
 The same file holds the graph of the program's instances
 (`flux-mir/src/mono/graph.rs`): what each one uses, in the order a scan finds
 it. Scanning an instance reads what lowering it reads, except the reified set,
-so a use list is valid for the same rows and body identity. The next
-build walks the graph from the program's roots and scans only the instances
-whose bodies changed and the ones that are new. The walk follows the lists in
+so the use lists of the same instances stay valid. The next build walks the
+graph from the program's roots and scans only the instances that are new or
+would be lowered again. The walk follows the lists in
 order, so it gives the instances of a full scan in the same order. The graph
 stores items by number, and the next build renumbers them by their rows if
 items were added or removed. An instance known from

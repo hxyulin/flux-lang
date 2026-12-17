@@ -72,7 +72,7 @@ pub use flux_ty_ir::{
 };
 use flux_ty_ir::{constrains_param, impl_index, overlap, ty, uses_param};
 pub use flux_ty_ir::{
-    flib::InferredTypes, type_identity::definition_path, type_identity::names_removed_item,
+    flib::InferredTypes, type_identity::definition_path, type_identity::names_item,
 };
 pub use infer::{
     Capture, CaptureMode, CaptureProj, ClosureInfo, InferenceResult, Method, OverloadedDeref,

@@ -14,8 +14,9 @@
 //! the data they reach. A later build with the same environment and rows gives
 //! an unchanged instance those entries and no body; see [`crate::summary`].
 //! Items that only one of the builds has do not matter to the others, but they
-//! change the numbers that instances are known by; see [`compare`]. A
-//! long-lived process keeps the generation in memory, and any other build
+//! change the numbers that instances are known by. If an item differs, the
+//! instances are lowered again that name a crate which it can affect; see
+//! [`compare`]. A long-lived process keeps the generation in memory, and any other build
 //! reads and writes it through its caller.
 //!
 //! Its [`Links`] hold the graph of what each instance uses, which depends on
@@ -27,7 +28,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use flux_hir::flib::{Comparison, CrateRows, compare};
+use flux_hir::flib::{CrateItems, CrateRows, compare};
 use flux_mir::mono::graph::{Graph, Replay};
 use flux_mir::mono::graph::{read_bytes, read_u32s, write_bytes, write_u32s};
 use flux_mir::mono::{Collected, Instance};
@@ -464,10 +465,21 @@ impl Links {
         })
     }
 
-    /// The links of a build that numbers the program's items differently.
-    fn renumbered(&self, renumbering: flux_hir::flib::Renumbering) -> Option<Self> {
+    /// The links for a build that numbers the program's items differently, and
+    /// in which instances that name one of `affected` may be different.
+    fn renumbered(
+        &self,
+        renumbering: Option<flux_hir::flib::Renumbering>,
+        affected: &CrateItems,
+    ) -> Option<Self> {
         let workers = crate::workers::limit().get();
-        let (graph, numbers) = self.graph.renumbered(renumbering, workers)?;
+        let (mut graph, numbers) = match renumbering {
+            Some(renumbering) => self.graph.renumbered(renumbering, workers)?,
+            None => (self.graph.as_ref().clone(), None),
+        };
+        if !affected.is_empty() {
+            graph.forget(affected);
+        }
         let (mut reified, mut instances) = (self.reified.clone(), self.instances.clone());
         if let Some(numbers) = numbers {
             reified.retain_mut(|node| {
@@ -487,7 +499,7 @@ impl Links {
     }
 }
 
-const MAGIC: &[u8] = b"flux-lowering-summaries-v3\n";
+const MAGIC: &[u8] = b"flux-lowering-summaries-v4\n";
 
 fn read_hashes(input: &mut &[u8]) -> Option<Vec<[u8; 32]>> {
     let (hashes, rest) = read_bytes(input)?.as_chunks::<32>();
@@ -499,10 +511,13 @@ fn read_hashes(input: &mut &[u8]) -> Option<Vec<[u8; 32]>> {
 pub(super) struct Last {
     generation: Arc<Generation>,
     links: Option<Arc<Links>>,
+    /// Whether the graph lacks what some instances used, because an item that
+    /// they may read changed.
+    forgets: bool,
 }
 
-/// The program's last build, if it was for the same environment and every item
-/// that both builds have is the same.
+/// The program's last build, if it was for the same environment and its items
+/// can be compared.
 pub(super) fn last(reuse: &ProgramReuse<'_>) -> Option<Last> {
     let generation = if !enabled() {
         let StoredSummaries(last) = (reuse.stored)()?;
@@ -514,15 +529,20 @@ pub(super) fn last(reuse: &ProgramReuse<'_>) -> Option<Last> {
         })?;
         Arc::clone(last)
     };
-    let links = match compare(reuse.first_rows, &generation.rows, reuse.rows) {
-        Comparison::Same => generation.links.clone(),
-        Comparison::Renumbered(renumbering) => {
-            let links = generation.links.as_ref()?;
-            Some(Arc::new(links.renumbered(renumbering)?))
-        }
-        Comparison::Different => return None,
+    let compared = compare(reuse.first_rows, &generation.rows, reuse.rows)?;
+    let forgets = !compared.affected.is_empty();
+    let links = if forgets || compared.renumbering.is_some() {
+        let links = generation.links.as_ref()?;
+        let links = links.renumbered(compared.renumbering, &compared.affected)?;
+        Some(Arc::new(links))
+    } else {
+        generation.links.clone()
     };
-    Some(Last { generation, links })
+    Some(Last {
+        generation,
+        links,
+        forgets,
+    })
 }
 
 /// What the collection of a program's instances takes from `last`.
@@ -539,7 +559,7 @@ pub(super) struct Session<'a> {
     pub(super) previous: Option<Arc<Generation>>,
     links: Option<Arc<Links>>,
     /// The nodes that use an instance whose convention changed since the last
-    /// build, or empty if none did.
+    /// build, or may read a changed item. Empty if there are none.
     affected: Vec<bool>,
     reused: AtomicUsize,
 }
@@ -591,12 +611,18 @@ impl<'a> Session<'a> {
             let (links, replayed) = last.links.as_ref().zip(collected.replayed.as_ref())?;
             Some((links, differences(&links.reified, &replayed.reified)))
         });
+        let forgets = last.as_ref().is_some_and(|last| last.forgets);
         let affected = match &toggled {
-            Some((links, toggled)) if !toggled.is_empty() => links.graph.affected_by(toggled),
+            Some((links, toggled)) if forgets || !toggled.is_empty() => {
+                links.graph.affected_by(toggled)
+            }
             _ => Vec::new(),
         };
         let replayed = toggled.is_some();
-        let same = last.as_ref().filter(|_| replayed && affected.is_empty());
+        let same_reified = toggled
+            .as_ref()
+            .is_some_and(|(_, toggled)| toggled.is_empty());
+        let same = last.as_ref().filter(|_| same_reified);
         let environment = match same {
             Some(last) => last.generation.environment,
             None => {
@@ -612,7 +638,8 @@ impl<'a> Session<'a> {
                 crate::digest::digest(&key)
             }
         };
-        let last = last.filter(|last| replayed || last.generation.environment == environment);
+        let last = last
+            .filter(|last| replayed || !last.forgets && last.generation.environment == environment);
         let (previous, links) =
             last.map_or((None, None), |last| (Some(last.generation), last.links));
         let session = Session {

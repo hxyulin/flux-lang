@@ -58,7 +58,7 @@ Compression, lazy decoding and mmap are deferred.
 | Macros | Exported declarative token trees, token spacing, spans, definition edition, defining crate and hygiene context graph; proc-macro export descriptors |
 | Signatures | Function and field types, trait definitions and defaults, impl headers, predicates, projections and associated types, constant types, opaque bounds and hidden types |
 | Regions | `RegionSigs`, binders, outlives requirements, region rows and their ordering, parameter variances and closure requirements |
-| Items by name | For a library without object code: a hash of each item's path and of what compiled code reads of it, for executables that compare two builds of the library |
+| Items by name | For a library without object code: a hash of each item's path and of what compiled code reads of it, whether dependents can reach it, and the crates it was built with, for executables that compare two builds of the library |
 | Bodies | Checked, generic MIR templates, inline and const function MIR, constant initializers and values, closure bodies, promotions and source maps |
 | Link requirements | Defined and imported stable symbols, native libraries, object target and ABI settings |
 
