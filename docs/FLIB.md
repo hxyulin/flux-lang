@@ -168,13 +168,15 @@ reach the public items in the inherent `impl` blocks of a reached type, and
 every `impl` of a reached trait, unless it is for an unreached type of the same
 crate. The other items are hidden: a library can add, change or remove a
 private function, method or type, and its dependents stay fresh. Every package
-library built without optimization records which rows are hidden. A dependent
+library with an interface hash of its own records which rows are hidden. A dependent
 that writes a reference to a hidden row of a library with the narrower hash
 fails to encode.
 
 An executable links its dependencies' code, so its own hash and freshness use
-their crate hashes. Optimized dependents copy small bodies of any function and
-inspect others, so an optimized library publishes its crate hash.
+their crate hashes. The object of an optimized library copies small bodies of any
+function and inspects others, so a library with one publishes its crate hash.
+Optimized programs compile their libraries' code themselves, and their
+libraries publish the narrower hash.
 
 The source hash and the interface hash each bind a local SHA-256
 digest to the length-prefixed request configuration and the dependency identities

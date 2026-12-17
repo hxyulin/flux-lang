@@ -131,12 +131,22 @@ fn body_edits_reuse_dependents_and_interface_edits_rebuild_them() {
     assert!(stderr.contains("Compiling mid"), "{stderr}");
     assert!(!stderr.contains("Reused mid"), "{stderr}");
 
-    // Optimized dependents copy small bodies, so any edit rebuilds them.
+    // An optimized program compiles its libraries' bodies itself. `mid` only
+    // checks against `base`.
     build(root, 3, 20, true);
-    let (stderr, output) = build(root, 4, 20, true);
-    assert_eq!(output, "8 25\n");
+    for (value, generic, expected) in [(4, 20, "8 25\n"), (4, 30, "8 35\n")] {
+        let (stderr, output) = build(root, value, generic, true);
+        assert_eq!(output, expected);
+        assert!(stderr.contains("Compiling base"), "{stderr}");
+        assert!(!stderr.contains("Compiling mid"), "{stderr}");
+    }
+    let wider = BASE
+        .replace("VALUE", "4")
+        .replace("GENERIC", "30")
+        .replace("T: Into<u32>", "T: Into<u32> + Copy");
+    let (stderr, output) = build_source(root, &wider, true);
+    assert_eq!(output, "8 35\n");
     assert!(stderr.contains("Compiling mid"), "{stderr}");
-    assert!(!stderr.contains("Reused mid"), "{stderr}");
 }
 
 /// Runs `flux check` with `text` as `base`'s source and returns its stderr.

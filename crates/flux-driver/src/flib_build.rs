@@ -1331,11 +1331,12 @@ pub fn compile_native_pipelined(
     mir.inline_builtins(flux_metadata::builtins::inlines_functions(
         options.optimized(),
     ));
-    // Dependents built without optimization read only a library's interface,
-    // so an edit that keeps it lets them be reused.
+    // Dependents read only a library's interface, so an edit that keeps it
+    // lets them be reused. An optimized object file also holds copies of its
+    // dependencies' bodies.
     let separate_interface = kind == CrateType::Lib
         && unpublished_snapshot.is_none()
-        && !options.optimized()
+        && (metadata_only || !options.optimized())
         && input.host_macros.is_none()
         && hir.items.crates[own.0 as usize].package.is_some();
     // Dependents of a library that has no object file make none either.
@@ -1438,10 +1439,11 @@ pub fn compile_native_pipelined(
                         flux_hir::workers::join(
                             || interface_hash(&checked, ids.clone()),
                             || {
-                                // Only an executable that compiles its
-                                // libraries compares their items.
-                                let named =
-                                    !check && hir.items.crates[own.0 as usize].package.is_some();
+                                // Only an unoptimized executable that compiles
+                                // its libraries compares their items.
+                                let named = !check
+                                    && !options.optimized()
+                                    && hir.items.crates[own.0 as usize].package.is_some();
                                 named.then(|| {
                                     crate::flib::time("items by name", || {
                                         crate::crate_rows::collect(
