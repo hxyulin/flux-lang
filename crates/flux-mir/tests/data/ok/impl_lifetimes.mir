@@ -764,16 +764,20 @@ fn <Token<'a> as $crate0::cmp::PartialOrd>::partial_cmp(_1: &Token, _2: &Token) 
     let _6: isize; // __arg1_discr
     let _7: u128;
     let _8: &Token;
-    let _9: &&[u8]; // __self_0
-    let _10: isize;
-    let _11: &&[u8]; // __arg1_0
+    let _9: Option<Ordering>;
+    let _10: &isize;
+    let _11: &isize;
     let _12: isize;
-    let _13: &&[u8];
-    let _14: &&[u8];
-    let _15: &isize;
-    let _16: &isize;
-    let _17: &isize;
-    let _18: &isize;
+    let _13: i8;
+    let _14: &&[u8]; // __self_0
+    let _15: isize;
+    let _16: &&[u8]; // __arg1_0
+    let _17: isize;
+    let _18: &&[u8];
+    let _19: &&[u8];
+    let _20: Ordering;
+    let _21: Ordering;
+    let _22: Option<Ordering>; // cmp
 
     bb0: {
         _5 = copy _1;
@@ -788,81 +792,113 @@ fn <Token<'a> as $crate0::cmp::PartialOrd>::partial_cmp(_1: &Token, _2: &Token) 
 
     bb2: {
         _6 = copy _7 as isize;
-        _10 = discriminant((*_1));
-        switchInt(copy _10) -> [1: bb5, otherwise: bb4];
+        _10 = &_3;
+        _11 = &_6;
+        _9 = partial_cmp::<isize, isize>(copy _10, copy _11) -> bb3;
     }
 
     bb3: {
+        _12 = discriminant(_9);
+        switchInt(copy _12) -> [1: bb6, otherwise: bb5];
+    }
+
+    bb4: {
+        StorageDead(_9);
         StorageDead(_6);
         StorageDead(_3);
         return;
     }
 
-    bb4: {
-        goto -> bb16;
-    }
-
     bb5: {
-        _9 = &((*_1) as #1).0;
-        goto -> bb6;
+        _22 = copy _9;
+        goto -> bb23;
     }
 
     bb6: {
-        _12 = discriminant((*_2));
-        switchInt(copy _12) -> [1: bb9, otherwise: bb8];
+        _13 = discriminant((_9 as #1).0);
+        switchInt(copy _13) -> [0: bb7, otherwise: bb5];
     }
 
     bb7: {
-        StorageDead(_9);
-        goto -> bb3;
+        goto -> bb8;
     }
 
     bb8: {
-        goto -> bb13;
+        _15 = discriminant((*_1));
+        switchInt(copy _15) -> [1: bb11, otherwise: bb10];
     }
 
     bb9: {
-        _11 = &((*_2) as #1).0;
-        goto -> bb10;
+        goto -> bb4;
     }
 
     bb10: {
-        _13 = copy _9;
-        _14 = copy _11;
-        _0 = partial_cmp::<&[u8], &[u8]>(copy _13, copy _14) -> bb11;
+        goto -> bb21;
     }
 
     bb11: {
-        StorageDead(_11);
-        goto -> bb7;
+        _14 = &((*_1) as #1).0;
+        goto -> bb12;
     }
 
     bb12: {
-        unreachable;
+        _17 = discriminant((*_2));
+        switchInt(copy _17) -> [1: bb15, otherwise: bb14];
     }
 
     bb13: {
-        _15 = &_3;
-        _16 = &_6;
-        _0 = partial_cmp::<isize, isize>(copy _15, copy _16) -> bb14;
+        StorageDead(_14);
+        goto -> bb9;
     }
 
     bb14: {
-        goto -> bb7;
+        goto -> bb19;
     }
 
     bb15: {
-        unreachable;
+        _16 = &((*_2) as #1).0;
+        goto -> bb16;
     }
 
     bb16: {
-        _17 = &_3;
-        _18 = &_6;
-        _0 = partial_cmp::<isize, isize>(copy _17, copy _18) -> bb17;
+        _18 = copy _14;
+        _19 = copy _16;
+        _0 = partial_cmp::<&[u8], &[u8]>(copy _18, copy _19) -> bb17;
     }
 
     bb17: {
-        goto -> bb3;
+        StorageDead(_16);
+        goto -> bb13;
+    }
+
+    bb18: {
+        unreachable;
+    }
+
+    bb19: {
+        _20 = Ordering::Equal;
+        _0 = Option::Some(copy _20);
+        goto -> bb13;
+    }
+
+    bb20: {
+        unreachable;
+    }
+
+    bb21: {
+        _21 = Ordering::Equal;
+        _0 = Option::Some(copy _21);
+        goto -> bb9;
+    }
+
+    bb22: {
+        unreachable;
+    }
+
+    bb23: {
+        _0 = copy _22;
+        StorageDead(_22);
+        goto -> bb4;
     }
 }
 
@@ -874,16 +910,17 @@ fn <Token<'a> as $crate0::cmp::Ord>::cmp(_1: &Token, _2: &Token) -> Ordering {
     let _6: isize; // __arg1_discr
     let _7: u128;
     let _8: &Token;
-    let _9: &&[u8]; // __self_0
-    let _10: isize;
-    let _11: &&[u8]; // __arg1_0
-    let _12: isize;
-    let _13: &&[u8];
-    let _14: &&[u8];
-    let _15: &isize;
-    let _16: &isize;
-    let _17: &isize;
-    let _18: &isize;
+    let _9: Ordering;
+    let _10: &isize;
+    let _11: &isize;
+    let _12: i8;
+    let _13: &&[u8]; // __self_0
+    let _14: isize;
+    let _15: &&[u8]; // __arg1_0
+    let _16: isize;
+    let _17: &&[u8];
+    let _18: &&[u8];
+    let _19: Ordering; // cmp
 
     bb0: {
         _5 = copy _1;
@@ -898,81 +935,106 @@ fn <Token<'a> as $crate0::cmp::Ord>::cmp(_1: &Token, _2: &Token) -> Ordering {
 
     bb2: {
         _6 = copy _7 as isize;
-        _10 = discriminant((*_1));
-        switchInt(copy _10) -> [1: bb5, otherwise: bb4];
+        _10 = &_3;
+        _11 = &_6;
+        _9 = cmp::<isize>(copy _10, copy _11) -> bb3;
     }
 
     bb3: {
+        _12 = discriminant(_9);
+        switchInt(copy _12) -> [0: bb6, otherwise: bb5];
+    }
+
+    bb4: {
+        StorageDead(_9);
         StorageDead(_6);
         StorageDead(_3);
         return;
     }
 
-    bb4: {
-        goto -> bb16;
-    }
-
     bb5: {
-        _9 = &((*_1) as #1).0;
-        goto -> bb6;
+        _19 = copy _9;
+        goto -> bb22;
     }
 
     bb6: {
-        _12 = discriminant((*_2));
-        switchInt(copy _12) -> [1: bb9, otherwise: bb8];
+        goto -> bb7;
     }
 
     bb7: {
-        StorageDead(_9);
-        goto -> bb3;
+        _14 = discriminant((*_1));
+        switchInt(copy _14) -> [1: bb10, otherwise: bb9];
     }
 
     bb8: {
-        goto -> bb13;
+        goto -> bb4;
     }
 
     bb9: {
-        _11 = &((*_2) as #1).0;
-        goto -> bb10;
+        goto -> bb20;
     }
 
     bb10: {
-        _13 = copy _9;
-        _14 = copy _11;
-        _0 = cmp::<&[u8]>(copy _13, copy _14) -> bb11;
+        _13 = &((*_1) as #1).0;
+        goto -> bb11;
     }
 
     bb11: {
-        StorageDead(_11);
-        goto -> bb7;
+        _16 = discriminant((*_2));
+        switchInt(copy _16) -> [1: bb14, otherwise: bb13];
     }
 
     bb12: {
-        unreachable;
+        StorageDead(_13);
+        goto -> bb8;
     }
 
     bb13: {
-        _15 = &_3;
-        _16 = &_6;
-        _0 = cmp::<isize>(copy _15, copy _16) -> bb14;
+        goto -> bb18;
     }
 
     bb14: {
-        goto -> bb7;
+        _15 = &((*_2) as #1).0;
+        goto -> bb15;
     }
 
     bb15: {
-        unreachable;
+        _17 = copy _13;
+        _18 = copy _15;
+        _0 = cmp::<&[u8]>(copy _17, copy _18) -> bb16;
     }
 
     bb16: {
-        _17 = &_3;
-        _18 = &_6;
-        _0 = cmp::<isize>(copy _17, copy _18) -> bb17;
+        StorageDead(_15);
+        goto -> bb12;
     }
 
     bb17: {
-        goto -> bb3;
+        unreachable;
+    }
+
+    bb18: {
+        _0 = Ordering::Equal;
+        goto -> bb12;
+    }
+
+    bb19: {
+        unreachable;
+    }
+
+    bb20: {
+        _0 = Ordering::Equal;
+        goto -> bb8;
+    }
+
+    bb21: {
+        unreachable;
+    }
+
+    bb22: {
+        _0 = copy _19;
+        StorageDead(_19);
+        goto -> bb4;
     }
 }
 

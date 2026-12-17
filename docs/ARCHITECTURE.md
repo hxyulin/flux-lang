@@ -1208,6 +1208,12 @@ the numbers behind the parameters before the first branch, and
 expression of `&`, `|` and `!`. The type of a reference says that what it points
 to can be read at any time, unless it holds a cell. keel's IR does not say so,
 and it kept a branch for each field, which random data makes unpredictable.
+Up to 16 values are read this way, which is two structs of eight fields.
+The order of two enums also reads their variants first, and the numbers in all
+variants: their bytes are there whichever variant a value has. A `bool`, `char`
+or reference in a variant is read only behind the test of the variant, and the
+whole function keeps its branches then. So does `==` of enums with fields,
+because the variants mostly tell two values apart.
 A function inlined here comes from a library, is generic, derived or
 `#[inline]`, or is a closure, so that an edit of an ordinary function changes no
 other function's code.

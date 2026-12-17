@@ -71,10 +71,10 @@ const INSTANCE: Limits = Limits {
 
 /// Into a comparison, if that leaves no call in it.
 const COMPARISON: Limits = Limits {
-    plain: 40,
-    hinted: 60,
-    always: 60,
-    growth: 400,
+    plain: 160,
+    hinted: 160,
+    always: 160,
+    growth: 600,
 };
 
 /// What [`inline_library`] did.

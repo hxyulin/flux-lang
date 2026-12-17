@@ -322,16 +322,20 @@ fn <Shape as $crate0::cmp::PartialOrd>::partial_cmp(_1: &Shape, _2: &Shape) -> O
     let _6: isize; // __arg1_discr
     let _7: u128;
     let _8: &Shape;
-    let _9: &i32; // __self_0
-    let _10: isize;
-    let _11: &i32; // __arg1_0
+    let _9: Option<Ordering>;
+    let _10: &isize;
+    let _11: &isize;
     let _12: isize;
-    let _13: &i32;
-    let _14: &i32;
-    let _15: &isize;
-    let _16: &isize;
-    let _17: &isize;
-    let _18: &isize;
+    let _13: i8;
+    let _14: &i32; // __self_0
+    let _15: isize;
+    let _16: &i32; // __arg1_0
+    let _17: isize;
+    let _18: &i32;
+    let _19: &i32;
+    let _20: Ordering;
+    let _21: Ordering;
+    let _22: Option<Ordering>; // cmp
 
     bb0: {
         _5 = copy _1;
@@ -346,81 +350,113 @@ fn <Shape as $crate0::cmp::PartialOrd>::partial_cmp(_1: &Shape, _2: &Shape) -> O
 
     bb2: {
         _6 = copy _7 as isize;
-        _10 = discriminant((*_1));
-        switchInt(copy _10) -> [1: bb5, otherwise: bb4];
+        _10 = &_3;
+        _11 = &_6;
+        _9 = partial_cmp::<isize, isize>(copy _10, copy _11) -> bb3;
     }
 
     bb3: {
+        _12 = discriminant(_9);
+        switchInt(copy _12) -> [1: bb6, otherwise: bb5];
+    }
+
+    bb4: {
+        StorageDead(_9);
         StorageDead(_6);
         StorageDead(_3);
         return;
     }
 
-    bb4: {
-        goto -> bb16;
-    }
-
     bb5: {
-        _9 = &((*_1) as #1).0;
-        goto -> bb6;
+        _22 = copy _9;
+        goto -> bb23;
     }
 
     bb6: {
-        _12 = discriminant((*_2));
-        switchInt(copy _12) -> [1: bb9, otherwise: bb8];
+        _13 = discriminant((_9 as #1).0);
+        switchInt(copy _13) -> [0: bb7, otherwise: bb5];
     }
 
     bb7: {
-        StorageDead(_9);
-        goto -> bb3;
+        goto -> bb8;
     }
 
     bb8: {
-        goto -> bb13;
+        _15 = discriminant((*_1));
+        switchInt(copy _15) -> [1: bb11, otherwise: bb10];
     }
 
     bb9: {
-        _11 = &((*_2) as #1).0;
-        goto -> bb10;
+        goto -> bb4;
     }
 
     bb10: {
-        _13 = copy _9;
-        _14 = copy _11;
-        _0 = partial_cmp::<i32, i32>(copy _13, copy _14) -> bb11;
+        goto -> bb21;
     }
 
     bb11: {
-        StorageDead(_11);
-        goto -> bb7;
+        _14 = &((*_1) as #1).0;
+        goto -> bb12;
     }
 
     bb12: {
-        unreachable;
+        _17 = discriminant((*_2));
+        switchInt(copy _17) -> [1: bb15, otherwise: bb14];
     }
 
     bb13: {
-        _15 = &_3;
-        _16 = &_6;
-        _0 = partial_cmp::<isize, isize>(copy _15, copy _16) -> bb14;
+        StorageDead(_14);
+        goto -> bb9;
     }
 
     bb14: {
-        goto -> bb7;
+        goto -> bb19;
     }
 
     bb15: {
-        unreachable;
+        _16 = &((*_2) as #1).0;
+        goto -> bb16;
     }
 
     bb16: {
-        _17 = &_3;
-        _18 = &_6;
-        _0 = partial_cmp::<isize, isize>(copy _17, copy _18) -> bb17;
+        _18 = copy _14;
+        _19 = copy _16;
+        _0 = partial_cmp::<i32, i32>(copy _18, copy _19) -> bb17;
     }
 
     bb17: {
-        goto -> bb3;
+        StorageDead(_16);
+        goto -> bb13;
+    }
+
+    bb18: {
+        unreachable;
+    }
+
+    bb19: {
+        _20 = Ordering::Equal;
+        _0 = Option::Some(copy _20);
+        goto -> bb13;
+    }
+
+    bb20: {
+        unreachable;
+    }
+
+    bb21: {
+        _21 = Ordering::Equal;
+        _0 = Option::Some(copy _21);
+        goto -> bb9;
+    }
+
+    bb22: {
+        unreachable;
+    }
+
+    bb23: {
+        _0 = copy _22;
+        StorageDead(_22);
+        goto -> bb4;
     }
 }
 

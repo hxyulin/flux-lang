@@ -856,8 +856,10 @@ fn derived_enum_body(
 /// `#[derive(Ord)]` makes for `strukt`, as rustc expands them: a struct's
 /// fields compared in order, the first unequal one deciding
 /// (`match PartialOrd::partial_cmp(&self.a, &other.a) { Some(Equal) =>
-/// .., cmp => cmp }`); an enum's discriminants, unless both are the same
-/// variant, whose fields are compared the same way. Each field's
+/// .., cmp => cmp }`); an enum's discriminants, and if those are equal the
+/// fields of the variant, the same way. rustc compares the discriminants
+/// last, for each variant that the other value may have, which is more code
+/// for the same result. Each field's
 /// comparison is at the field, where rustc reports one that does not
 /// implement the trait.
 fn derived_ord_body(
@@ -1021,12 +1023,13 @@ fn derived_ord_body(
                     body: same,
                 }];
                 if !single {
+                    // Never another variant: the discriminants are equal.
                     let wild = ctx.alloc_pat(Pat::Wild, at);
-                    let different = by_discriminant(&mut ctx, at);
+                    let equal = equal_value(&mut ctx, at);
                     inner.push(MatchArm {
                         pat: wild,
                         guard: None,
-                        body: different,
+                        body: equal,
                     });
                 }
                 let other = ctx.local(receivers[1], at);
@@ -1044,7 +1047,7 @@ fn derived_ord_body(
             } else {
                 if arms.len() < variants.len() {
                     let wild = ctx.alloc_pat(Pat::Wild, whole);
-                    let body = by_discriminant(&mut ctx, whole);
+                    let body = equal_value(&mut ctx, whole);
                     arms.push(MatchArm {
                         pat: wild,
                         guard: None,
@@ -1052,7 +1055,13 @@ fn derived_ord_body(
                     });
                 }
                 let scrutinee = ctx.local(receivers[0], whole);
-                ctx.match_(scrutinee, arms, whole)
+                let fields = ctx.match_(scrutinee, arms, whole);
+                if single {
+                    fields
+                } else {
+                    let variants = by_discriminant(&mut ctx, whole);
+                    chain(&mut ctx, vec![(variants, whole), (fields, whole)], whole)
+                }
             };
             (stmts, tail)
         }

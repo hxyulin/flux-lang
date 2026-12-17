@@ -93,6 +93,7 @@ fn partial_cmp(&Variants, &Variants) -> Option<Ordering>
     __arg1_0@5: &OnlyEq
     __self_0@6: &i32
     __arg1_0@7: &i32
+    cmp@8: Option<Ordering>
 const MAX: i32
 error 474..478: can't compare `NoEq` with `NoEq`
 error 590..599: can't compare `OnlyEq` with `OnlyEq`

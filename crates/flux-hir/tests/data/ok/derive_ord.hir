@@ -213,38 +213,44 @@ fn <Mixed as $crate0::cmp::Eq>::assert_receiver_is_total_eq(self@0: &Self) -> ()
 fn <Mixed as $crate0::cmp::PartialOrd>::partial_cmp(self@0: &Self, other@1: &Self) -> $crate0::option::Option<$crate0::cmp::Ordering> {
     let __self_discr@2 = (discriminant_value(self@0) as $crate0::primitive::isize);
     let __arg1_discr@3 = (discriminant_value(other@1) as $crate0::primitive::isize);
-    match self@0 {
-        Mixed::Tuple(__self_0@4, __self_1@5) => match other@1 {
-            Mixed::Tuple(__arg1_0@6, __arg1_1@7) => match PartialOrd::partial_cmp(__self_0@4, __arg1_0@6) {
-                Option::Some(Ordering::Equal) => PartialOrd::partial_cmp(__self_1@5, __arg1_1@7),
-                cmp@8 => cmp@8,
+    match PartialOrd::partial_cmp((&__self_discr@2), (&__arg1_discr@3)) {
+        Option::Some(Ordering::Equal) => match self@0 {
+            Mixed::Tuple(__self_0@4, __self_1@5) => match other@1 {
+                Mixed::Tuple(__arg1_0@6, __arg1_1@7) => match PartialOrd::partial_cmp(__self_0@4, __arg1_0@6) {
+                    Option::Some(Ordering::Equal) => PartialOrd::partial_cmp(__self_1@5, __arg1_1@7),
+                    cmp@8 => cmp@8,
+                },
+                _ => Option::Some(Ordering::Equal),
             },
-            _ => PartialOrd::partial_cmp((&__self_discr@2), (&__arg1_discr@3)),
+            Mixed::Record { a: __self_0@9 } => match other@1 {
+                Mixed::Record { a: __arg1_0@10 } => PartialOrd::partial_cmp(__self_0@9, __arg1_0@10),
+                _ => Option::Some(Ordering::Equal),
+            },
+            _ => Option::Some(Ordering::Equal),
         },
-        Mixed::Record { a: __self_0@9 } => match other@1 {
-            Mixed::Record { a: __arg1_0@10 } => PartialOrd::partial_cmp(__self_0@9, __arg1_0@10),
-            _ => PartialOrd::partial_cmp((&__self_discr@2), (&__arg1_discr@3)),
-        },
-        _ => PartialOrd::partial_cmp((&__self_discr@2), (&__arg1_discr@3)),
+        cmp@11 => cmp@11,
     }
 }
 
 fn <Mixed as $crate0::cmp::Ord>::cmp(self@0: &Self, other@1: &Self) -> $crate0::cmp::Ordering {
     let __self_discr@2 = (discriminant_value(self@0) as $crate0::primitive::isize);
     let __arg1_discr@3 = (discriminant_value(other@1) as $crate0::primitive::isize);
-    match self@0 {
-        Mixed::Tuple(__self_0@4, __self_1@5) => match other@1 {
-            Mixed::Tuple(__arg1_0@6, __arg1_1@7) => match Ord::cmp(__self_0@4, __arg1_0@6) {
-                Ordering::Equal => Ord::cmp(__self_1@5, __arg1_1@7),
-                cmp@8 => cmp@8,
+    match Ord::cmp((&__self_discr@2), (&__arg1_discr@3)) {
+        Ordering::Equal => match self@0 {
+            Mixed::Tuple(__self_0@4, __self_1@5) => match other@1 {
+                Mixed::Tuple(__arg1_0@6, __arg1_1@7) => match Ord::cmp(__self_0@4, __arg1_0@6) {
+                    Ordering::Equal => Ord::cmp(__self_1@5, __arg1_1@7),
+                    cmp@8 => cmp@8,
+                },
+                _ => Ordering::Equal,
             },
-            _ => Ord::cmp((&__self_discr@2), (&__arg1_discr@3)),
+            Mixed::Record { a: __self_0@9 } => match other@1 {
+                Mixed::Record { a: __arg1_0@10 } => Ord::cmp(__self_0@9, __arg1_0@10),
+                _ => Ordering::Equal,
+            },
+            _ => Ordering::Equal,
         },
-        Mixed::Record { a: __self_0@9 } => match other@1 {
-            Mixed::Record { a: __arg1_0@10 } => Ord::cmp(__self_0@9, __arg1_0@10),
-            _ => Ord::cmp((&__self_discr@2), (&__arg1_discr@3)),
-        },
-        _ => Ord::cmp((&__self_discr@2), (&__arg1_discr@3)),
+        cmp@11 => cmp@11,
     }
 }
 

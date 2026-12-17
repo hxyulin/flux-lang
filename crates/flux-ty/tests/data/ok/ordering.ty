@@ -88,6 +88,7 @@ fn partial_cmp(&Event, &Event) -> Option<Ordering>
     __arg1_0@5: &u64
     __self_0@6: &i32
     __arg1_0@7: &i32
+    cmp@8: Option<Ordering>
 fn cmp(&Event, &Event) -> Ordering
     self@0: &Event
     other@1: &Event
@@ -97,6 +98,7 @@ fn cmp(&Event, &Event) -> Ordering
     __arg1_0@5: &u64
     __self_0@6: &i32
     __arg1_0@7: &i32
+    cmp@8: Ordering
 fn eq(&Never, &Never) -> bool
     self@0: &Never
     other@1: &Never

@@ -20,9 +20,9 @@ use crate::{
 };
 
 /// The most blocks to pass on all paths together.
-const MAX_STEPS: usize = 160;
+const MAX_STEPS: usize = 400;
 /// The most operations of the result. Beyond this, leaving early is better.
-const MAX_OPERATIONS: usize = 24;
+const MAX_OPERATIONS: usize = 32;
 
 /// Replaces `body`, which has no loops, writes only its own locals and
 /// returns a `bool`, by one block that computes it. Does nothing, and
@@ -302,47 +302,100 @@ impl Paths<'_> {
         arms: &[(u128, BasicBlock)],
         otherwise: BasicBlock,
     ) -> Option<Option<Id>> {
-        let Some((&(value, target), arms)) = arms.split_first() else {
-            return self.follow(otherwise, state.clone());
-        };
         let ty = self.ty(id);
-        let (test, holds) = if ty == Ty::BOOL {
-            (id, value != 0)
-        } else {
-            let scalar = match ty.kind() {
-                TyKind::Int(int) => Scalar::Int(value, int),
-                TyKind::Char => Scalar::Char(char::from_u32(value as u32)?),
-                _ => return None,
+        let mut missed = state.clone();
+        let mut taken = Vec::with_capacity(arms.len());
+        for (index, &(value, target)) in arms.iter().enumerate() {
+            let (test, holds) = if ty == Ty::BOOL {
+                if index > 0 {
+                    // Neither `true` nor `false` is left.
+                    let last = self.follow(target, missed)?;
+                    return Some(self.join(taken, last));
+                }
+                (id, value != 0)
+            } else {
+                let scalar = match ty.kind() {
+                    TyKind::Int(int) => Scalar::Int(value, int),
+                    TyKind::Char => Scalar::Char(char::from_u32(value as u32)?),
+                    _ => return None,
+                };
+                let value = self.add(Expression::Constant(scalar));
+                (self.binary(BinOp::Eq, id, value, Ty::BOOL), true)
             };
-            let value = self.add(Expression::Constant(scalar));
-            (self.binary(BinOp::Eq, id, value, Ty::BOOL), true)
-        };
-        let after = |holds| {
-            let mut state = state.clone();
-            state.tests.push((test, holds));
-            state
-        };
-        let hit = self.follow(target, after(holds))?;
-        let missed = after(!holds);
-        let miss = if ty == Ty::BOOL && !arms.is_empty() {
-            let last = arms[0].1;
-            self.follow(last, missed)?
-        } else {
-            self.branch(&missed, id, arms, otherwise)?
-        };
-        let (Some(hit), Some(miss)) = (hit, miss) else {
-            return Some(hit.or(miss));
-        };
-        let (yes, no) = if holds { (hit, miss) } else { (miss, hit) };
-        Some(Some(self.choose(test, yes, no)))
+            let mut hit = state.clone();
+            hit.tests.push((test, holds));
+            missed.tests.push((test, !holds));
+            if let Some(result) = self.follow(target, hit)? {
+                let test = if holds { test } else { self.not(test) };
+                taken.push((test, result));
+            }
+        }
+        let last = self.follow(otherwise, missed)?;
+        Some(self.join(taken, last))
+    }
+
+    /// The result of a switch: that of the test that holds, of which there
+    /// is at most one, or else `last`. `None` is a case that can't happen.
+    fn join(&mut self, taken: Vec<(Id, Id)>, last: Option<Id>) -> Option<Id> {
+        let mut taken = taken.into_iter().rev();
+        let mut result = last.or_else(|| taken.next().map(|(_, result)| result))?;
+        // No more than one test holds, so where the last result is constant,
+        // the results of the others need no second test.
+        let last = self.as_bool(result);
+        for (test, value) in taken {
+            result = match (last, self.as_bool(value)) {
+                (Some(false), None) => {
+                    let value = self.binary(BinOp::BitAnd, test, value, Ty::BOOL);
+                    self.either(BinOp::BitOr, value, result)
+                }
+                (Some(true), None) => {
+                    let test = self.not(test);
+                    let value = self.binary(BinOp::BitOr, test, value, Ty::BOOL);
+                    self.either(BinOp::BitAnd, value, result)
+                }
+                _ => self.choose(test, value, result),
+            };
+        }
+        Some(result)
+    }
+
+    /// `left op right`, where `right` may be constant.
+    fn either(&mut self, op: BinOp, left: Id, right: Id) -> Id {
+        match (op, self.as_bool(right)) {
+            (BinOp::BitOr, Some(false)) | (BinOp::BitAnd, Some(true)) => left,
+            (_, Some(_)) => right,
+            _ => self.binary(op, left, right, Ty::BOOL),
+        }
     }
 
     /// `id`, or the constant it is after the tests of `state`.
     fn under(&mut self, state: &State, id: Id) -> Id {
-        match state.tests.iter().find(|&&(test, _)| test == id) {
-            Some(&(_, value)) => self.constant(value),
-            None => id,
+        if let Some(&(_, value)) = state.tests.iter().find(|&&(test, _)| test == id) {
+            return self.constant(value);
         }
+        // Equal numbers are the same one, but `0.0 == -0.0`.
+        if matches!(self.ty(id).kind(), TyKind::Float(_)) {
+            return id;
+        }
+        let expressions = &self.expressions;
+        let constant = |id: Id| matches!(expressions[id.0 as usize], Expression::Constant(_));
+        let equal = |id: Id| {
+            (state.tests.iter()).filter_map(move |&(test, holds)| {
+                let Expression::Binary(BinOp::Eq, left, right, _) = expressions[test.0 as usize]
+                else {
+                    return None;
+                };
+                match holds {
+                    true if left == id => Some(right),
+                    true if right == id => Some(left),
+                    _ => None,
+                }
+            })
+        };
+        let known = equal(id)
+            .find(|&other| constant(other))
+            .or_else(|| equal(id).flat_map(equal).find(|&other| constant(other)));
+        known.unwrap_or(id)
     }
 
     /// `if test { yes } else { no }`, of `bool`s.
@@ -411,6 +464,18 @@ impl Paths<'_> {
     fn binary(&mut self, op: BinOp, left: Id, right: Id, ty: Ty) -> Id {
         if left == right && matches!(op, BinOp::BitAnd | BinOp::BitOr) {
             return left;
+        }
+        // `a != b && a < b` is `a < b`.
+        if op == BinOp::BitAnd {
+            for (ne, strict) in [(left, right), (right, left)] {
+                if let Expression::Binary(BinOp::Ne, a, b, _) = self.expressions[ne.0 as usize]
+                    && let Expression::Binary(BinOp::Lt | BinOp::Gt, c, d, _) =
+                        self.expressions[strict.0 as usize]
+                    && ((a, b) == (c, d) || (a, b) == (d, c))
+                {
+                    return strict;
+                }
+            }
         }
         if let (&Expression::Constant(l), &Expression::Constant(r)) = (
             &self.expressions[left.0 as usize],
@@ -526,6 +591,14 @@ impl Paths<'_> {
             if let Constant::Int { bits, ty } = Constant::int(value, to) {
                 return self.scalar(Scalar::Int(bits, ty));
             }
+        }
+        // There and back through a wider type is the number itself.
+        if let Expression::Cast(inner, wide) = self.expressions[id.0 as usize]
+            && self.ty(inner) == ty
+            && let (TyKind::Int(wide), TyKind::Int(ty)) = (wide.kind(), ty.kind())
+            && wide.bits() >= ty.bits()
+        {
+            return Value::Scalar(inner);
         }
         Value::Scalar(self.add(Expression::Cast(id, ty)))
     }
@@ -647,7 +720,8 @@ mod tests {
             let place = match operand {
                 Operand::Copy(place) | Operand::Move(place) => place,
                 Operand::Const(Constant::Bool(value)) => return value.to_string(),
-                Operand::Const(_) => unreachable!("only `bool`s are compared"),
+                Operand::Const(Constant::Int { bits, .. }) => return bits.to_string(),
+                Operand::Const(_) => unreachable!("only `bool`s and integers are compared"),
             };
             let assigned = statements
                 .iter()
@@ -660,6 +734,7 @@ mod tests {
                 None => format!("_{}", place.local.index()),
                 Some(Rvalue::Use(operand)) => text(statements, operand),
                 Some(Rvalue::UnaryOp(_, operand)) => format!("!{}", text(statements, operand)),
+                Some(Rvalue::Cast(operand, ty)) => format!("({ty} {})", text(statements, operand)),
                 Some(Rvalue::BinaryOp(op, left, right)) => {
                     format!(
                         "({op:?} {} {})",
@@ -702,6 +777,119 @@ mod tests {
         ]);
         assert!(decided(&mut twice));
         assert_eq!(result(&twice), "(Ne _1 _2)");
+    }
+
+    fn number(value: u128) -> Operand {
+        let ty = IntTy::U32;
+        Operand::Const(Constant::Int { bits: value, ty })
+    }
+
+    /// Goes to the block of the value that `discr` has, or else to `otherwise`.
+    fn choose(discr: u32, targets: &[(u128, u32)], otherwise: u32) -> TerminatorKind {
+        TerminatorKind::SwitchInt {
+            discr: local(discr),
+            targets: (targets.iter())
+                .map(|&(value, block)| (value, BasicBlock::from_raw(block)))
+                .collect(),
+            otherwise: BasicBlock::from_raw(otherwise),
+            variants: None,
+        }
+    }
+
+    #[test]
+    fn equal_integers_have_the_same_value() {
+        // In the block for 7, `_2` is 7 as well, unless they are floats, of
+        // which two equal ones can differ.
+        let equal = |ty: Ty| {
+            let second = Rvalue::BinaryOp(BinOp::Eq, local(2), number(7));
+            let first = Rvalue::BinaryOp(BinOp::Eq, local(1), number(7));
+            let mut body = body(vec![
+                (vec![(3, compare(BinOp::Eq))], test(3, 1, 4)),
+                (vec![(4, first)], test(4, 2, 4)),
+                (vec![(5, second)], test(5, 3, 4)),
+                (vec![(0, known(true))], TerminatorKind::Return),
+                (vec![(0, known(false))], TerminatorKind::Return),
+            ]);
+            for local in [1, 2] {
+                body.locals[Local::from_raw(local)].ty = ty;
+            }
+            assert!(decided(&mut body));
+            result(&body)
+        };
+        assert_eq!(equal(Ty::int(IntTy::U32)), "(BitAnd (Eq _1 _2) (Eq _1 7))");
+        assert_eq!(
+            equal(Ty::new(TyKind::Float(FloatTy::F32))),
+            "(BitAnd (Eq _1 _2) (BitAnd (Eq _1 7) (Eq _2 7)))"
+        );
+    }
+
+    #[test]
+    fn the_arms_of_a_switch_exclude_each_other() {
+        let above = |than| Rvalue::BinaryOp(BinOp::Gt, local(2), number(than));
+        let switch = |otherwise| {
+            let mut body = body(vec![
+                (vec![], choose(1, &[(1, 1), (2, 2), (3, 3)], 4)),
+                (vec![(0, above(5))], TerminatorKind::Return),
+                (vec![(0, known(true))], TerminatorKind::Return),
+                (vec![(0, above(6))], TerminatorKind::Return),
+                (vec![(0, otherwise)], TerminatorKind::Return),
+            ]);
+            assert!(decided(&mut body));
+            result(&body)
+        };
+        assert_eq!(
+            switch(known(false)),
+            "(BitOr (BitAnd (Eq _1 1) (Gt _2 5)) \
+             (BitOr (Eq _1 2) (BitAnd (Eq _1 3) (Gt _2 6))))"
+        );
+        assert_eq!(
+            switch(known(true)),
+            "(BitAnd (BitOr (Ne _1 1) (Gt _2 5)) \
+             (BitOr (Eq _1 2) (BitOr (Ne _1 3) (Gt _2 6))))"
+        );
+        // What is left is not known, so each arm has to turn it off.
+        assert_eq!(
+            switch(above(7)),
+            "(BitOr (BitAnd (Eq _1 1) (Gt _2 5)) (BitAnd (Ne _1 1) \
+             (BitOr (Eq _1 2) (BitOr (BitAnd (Eq _1 3) (Gt _2 6)) \
+             (BitAnd (Ne _1 3) (Gt _2 7))))))"
+        );
+    }
+
+    #[test]
+    fn different_and_less_is_less() {
+        let mut body = body(vec![
+            (vec![(3, compare(BinOp::Eq))], test(3, 1, 2)),
+            (vec![(0, known(false))], TerminatorKind::Return),
+            (vec![(0, compare(BinOp::Lt))], TerminatorKind::Return),
+        ]);
+        assert!(decided(&mut body));
+        assert_eq!(result(&body), "(Lt _1 _2)");
+    }
+
+    #[test]
+    fn a_wider_type_and_back_is_the_number() {
+        let through = |ty: IntTy| {
+            let mut body = body(vec![
+                (vec![], goto(1)),
+                (
+                    vec![
+                        (7, Rvalue::Cast(local(1), Ty::int(ty))),
+                        (8, Rvalue::Cast(local(7), Ty::int(IntTy::U32))),
+                        (0, Rvalue::BinaryOp(BinOp::Lt, local(8), local(2))),
+                    ],
+                    TerminatorKind::Return,
+                ),
+            ]);
+            for ty in [ty, IntTy::U32] {
+                let (ty, kind) = (Ty::int(ty), LocalKind::Temp);
+                body.locals.alloc(LocalDecl { ty, kind });
+            }
+            assert!(decided(&mut body));
+            result(&body)
+        };
+        assert_eq!(through(IntTy::U128), "(Lt _1 _2)");
+        assert_eq!(through(IntTy::U8), "(Lt (u32 (u8 _1)) _2)");
     }
 
     #[test]

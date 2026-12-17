@@ -597,21 +597,40 @@ fn split<T, F: FnMut(&T, &T) -> bool>(
     // others, in reverse, from its end, so that both fit. The slice doesn't
     // change before every element is in the buffer, also if `is_less` panics.
     unsafe {
+        let pivot = base.add(pivot);
+        let kept;
+        let key = if is_copied::<T>() {
+            kept = ManuallyDrop::new(ptr::read(pivot));
+            &*kept
+        } else {
+            &*pivot
+        };
         let mut back = buffer.add(len);
         let mut pivot_copy = buffer;
         let mut less = 0;
-        let mut i = 0;
-        while i < len {
+        let mut next = base;
+        let mut end = pivot;
+        loop {
+            while next != end {
+                back = back.sub(1);
+                let goes_left = is_less(&*next, key);
+                let copy = if goes_left { buffer } else { back }.add(less);
+                ptr::copy_nonoverlapping(next, copy, 1);
+                less += goes_left as usize;
+                next = next.add(1);
+            }
+            if end != pivot {
+                break;
+            }
             back = back.sub(1);
-            let goes_left = is_less(&*base.add(i), &*base.add(pivot));
-            let copy = if goes_left { buffer } else { back }.add(less);
-            ptr::copy_nonoverlapping(base.add(i), copy, 1);
-            pivot_copy = if i == pivot { copy } else { pivot_copy };
+            let goes_left = is_less(&*next, key);
+            pivot_copy = if goes_left { buffer } else { back }.add(less);
             less += goes_left as usize;
-            i += 1;
+            next = next.add(1);
+            end = base.add(len);
         }
         // Later comparisons may have changed a cell in the pivot.
-        ptr::copy_nonoverlapping(base.add(pivot), pivot_copy, 1);
+        ptr::copy_nonoverlapping(pivot, pivot_copy, 1);
         ptr::copy_nonoverlapping(buffer, base, less);
         let mut i = less;
         while i < len {
@@ -787,6 +806,14 @@ fn partition_around<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], pivot: &T, is_less
     // SAFETY: `less` is below `i`, which is in the slice. The element taken
     // out goes back into the gap, also if `is_less` panics.
     unsafe {
+        // keel keeps the numbers of a local in registers.
+        let kept;
+        let pivot = if is_copied::<T>() {
+            kept = ManuallyDrop::new(ptr::read(pivot));
+            &*kept
+        } else {
+            pivot
+        };
         let first = ManuallyDrop::new(ptr::read(base));
         let first: *const T = &*first;
         let mut hole = Hole { element: first, dst: base };

@@ -17,6 +17,11 @@
 //! parameter refers to can be read at any time during the call, as LLVM's
 //! `dereferenceable` says, and only an `UnsafeCell` in it can change. So in a
 //! body that only reads and compares, all reads can come first.
+//!
+//! The order of two enums also needs their variants, and the fields that only
+//! some variants have. A number in a variant is in the memory of the enum
+//! whichever variant it has, and any bits are a number, so that too can be
+//! read first. The result uses it only if the variant is the right one.
 
 use rustc_hash::FxHashMap;
 
@@ -26,15 +31,14 @@ use flux_ty::{Signatures, Ty, TyKind};
 
 use crate::visit::{self, Use};
 use crate::{
-    AggregateKind, BasicBlock, Body, Discriminants, Local, LocalDecl, LocalKind, Operand, Place,
-    ProjectionElem, Rvalue, Statement, StatementKind, TerminatorKind, decide, simplify,
+    AggregateKind, BasicBlock, BinOp, Body, Discriminants, Local, LocalDecl, LocalKind, Operand,
+    Place, ProjectionElem, Rvalue, Statement, StatementKind, TerminatorKind, decide, simplify,
 };
 
 /// The most blocks of a body worth the analysis.
-const MAX_BLOCKS: usize = 48;
-/// The most values read first. Reading more costs more than it saves when the
-/// first fields already differ.
-const MAX_READS: usize = 8;
+const MAX_BLOCKS: usize = 96;
+/// The most values read first, which is eight fields of two structs.
+const MAX_READS: usize = 16;
 
 /// Whether a function from `body`'s parameters to its result may be a
 /// comparison: it takes references and returns a `bool` or an `Ordering`,
@@ -79,7 +83,21 @@ pub(crate) fn flatten(
     let Some(order) = without_loops(body) else {
         return false;
     };
-    let moved = read_first(items, sigs, body, &order);
+    // Reading the fields of every variant first only pays if no branch on the
+    // variant is left.
+    if body.locals[Body::RETURN].ty == Ty::BOOL && orders_enums(body) {
+        let mut flat = body.clone();
+        if read_first(items, sigs, &mut flat, &order, true) {
+            simplify::simplify(sigs, &mut flat);
+        }
+        if decide::decide(items, sigs, discriminants, &mut flat) {
+            simplify::simplify(sigs, &mut flat);
+            simplify::remove_unused_locals(&mut flat);
+            *body = flat;
+            return true;
+        }
+    }
+    let moved = read_first(items, sigs, body, &order, false);
     if moved {
         simplify::simplify(sigs, body);
     }
@@ -93,13 +111,41 @@ pub(crate) fn flatten(
     moved || decided
 }
 
+/// Whether `body` finds the order of two enums. If it only looks for equal
+/// ones, the variants mostly tell them apart, and leaving early is better.
+fn orders_enums(body: &Body) -> bool {
+    let has = |wanted: fn(&Rvalue) -> bool| {
+        (body.blocks.values().flat_map(|data| &data.statements)).any(
+            |statement| matches!(&statement.kind, StatementKind::Assign(_, value) if wanted(value)),
+        )
+    };
+    has(|value| matches!(value, Rvalue::Discriminant(place) if place.has_deref()))
+        && has(|value| {
+            matches!(
+                value,
+                Rvalue::BinaryOp(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..)
+            )
+        })
+}
+
 /// Moves the reads of numbers, `bool`s and `char`s behind the reference
 /// parameters of `body` to its start, for blocks in `order`. Returns false if
 /// they are there already.
-fn read_first(items: &ItemTree, sigs: &Signatures, body: &mut Body, order: &[BasicBlock]) -> bool {
+///
+/// With `payloads`, so are the variants of enums and the numbers in them,
+/// also in those that a value may not be of.
+fn read_first(
+    items: &ItemTree,
+    sigs: &Signatures,
+    body: &mut Body,
+    order: &[BasicBlock],
+    payloads: bool,
+) -> bool {
     let mut found = Reads {
         items,
         sigs,
+        payloads,
+        tags: Vec::new(),
         origins: origins(body),
         steady: FxHashMap::default(),
         places: Vec::new(),
@@ -117,8 +163,21 @@ fn read_first(items: &ItemTree, sigs: &Signatures, body: &mut Body, order: &[Bas
             visit::statement_places(statement, visit);
         }
         visit::terminator_places(&mut data.terminator, visit);
+        if payloads {
+            for statement in &data.statements {
+                if let StatementKind::Assign(dest, Rvalue::Discriminant(place)) = &statement.kind {
+                    found.record_tag(
+                        body,
+                        place,
+                        body.place_ty(dest, sigs),
+                        block == Body::entry(),
+                    );
+                }
+            }
+        }
     }
     if found.late {
+        let mut tags: Vec<(Place, Local)> = Vec::new();
         let mut names: Vec<(Place, Local)> = Vec::new();
         let mut first = Vec::new();
         for place in std::mem::take(&mut found.places) {
@@ -134,6 +193,29 @@ fn read_first(items: &ItemTree, sigs: &Signatures, body: &mut Body, order: &[Bas
                 range: TextRange::default(),
             });
             names.push((place, local));
+        }
+        for (place, ty) in std::mem::take(&mut found.tags) {
+            let local = body.locals.alloc(LocalDecl {
+                ty,
+                kind: LocalKind::Temp,
+            });
+            first.push(Statement {
+                kind: StatementKind::Assign(local.into(), Rvalue::Discriminant(place.clone())),
+                range: TextRange::default(),
+            });
+            tags.push((place, local));
+        }
+        if !tags.is_empty() {
+            for statement in blocks.values_mut().flat_map(|data| &mut data.statements) {
+                if let StatementKind::Assign(dest, rvalue) = &mut statement.kind
+                    && let Rvalue::Discriminant(place) = rvalue
+                    && let Some(origin) = found.origin(body, place)
+                    && let Some((_, local)) = tags.iter().find(|(read, _)| *read == origin)
+                    && body.locals[*local].ty == body.place_ty(dest, sigs)
+                {
+                    *rvalue = Rvalue::Use(Operand::Copy((*local).into()));
+                }
+            }
         }
         let visit = &mut |place: &mut Place, how| {
             if how == Use::Read
@@ -168,6 +250,10 @@ struct Reads<'a> {
     steady: FxHashMap<Ty, bool>,
     /// Places in terms of the parameters.
     places: Vec<Place>,
+    /// Whether to look into enums.
+    payloads: bool,
+    /// Enums whose variant is read, and the type of that.
+    tags: Vec<(Place, Ty)>,
     /// One of them is after a branch.
     late: bool,
 }
@@ -220,8 +306,24 @@ impl Reads<'_> {
             return;
         }
         // Fields are read in the order of the comparison.
-        if self.places.len() < MAX_READS {
+        if self.places.len() + self.tags.len() < MAX_READS {
             self.places.push(place);
+            self.late |= !entry;
+        }
+    }
+
+    /// Like [`Reads::record`], for the variant of `place`, read as a `ty`.
+    fn record_tag(&mut self, body: &Body, place: &Place, ty: Ty, entry: bool) {
+        let Some(place) = self.origin(body, place) else {
+            return;
+        };
+        if self.tags.iter().any(|(tag, _)| *tag == place)
+            || !self.can_come_first(body, &place, entry)
+        {
+            return;
+        }
+        if self.places.len() + self.tags.len() < MAX_READS {
+            self.tags.push((place, ty));
             self.late |= !entry;
         }
     }
@@ -229,6 +331,7 @@ impl Reads<'_> {
     /// Whether `place`, behind a parameter, can be read before anything else.
     fn can_come_first(&mut self, body: &Body, place: &Place, entry: bool) -> bool {
         let mut references = 0;
+        let mut payload = false;
         for (i, elem) in place.projection.iter().enumerate() {
             let outer = body.place_ty(
                 &Place {
@@ -246,8 +349,11 @@ impl Reads<'_> {
                         return false;
                     }
                 }
+                // The bytes of a variant are there whichever variant it is,
+                // and a number can have any bits. A reference can't.
+                ProjectionElem::Downcast(_) if self.payloads && !payload => payload = true,
                 ProjectionElem::Deref => {
-                    if !self.is_steady(outer) {
+                    if payload || !self.is_steady(outer) {
                         return false;
                     }
                     // A reference behind a reference has to be good once the
@@ -266,6 +372,11 @@ impl Reads<'_> {
             }
         }
         references > 0
+            && (!payload
+                || matches!(
+                    body.place_ty(place, self.sigs).kind(),
+                    TyKind::Int(_) | TyKind::Float(_)
+                ))
     }
 
     /// Whether `ty` is a reference to memory that keeps its value during the
@@ -365,7 +476,7 @@ fn without_loops(body: &Body) -> Option<Vec<BasicBlock>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BasicBlockData, BinOp, Constant, Terminator, UnwindAction};
+    use crate::{BasicBlockData, Constant, Terminator, UnwindAction};
     use flux_ty::{IntTy, Mutability};
 
     /// `a.0 == b.0 && a.1 == b.1`, where `a` and `b` have type `param`.
@@ -453,7 +564,13 @@ mod tests {
         let order = without_loops(body);
         only_compares(body)
             && order.is_some_and(|order| {
-                read_first(&ItemTree::default(), &Signatures::default(), body, &order)
+                read_first(
+                    &ItemTree::default(),
+                    &Signatures::default(),
+                    body,
+                    &order,
+                    false,
+                )
             })
     }
 
