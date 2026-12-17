@@ -1086,7 +1086,7 @@ fn output_tokens(
     }
     fn push(
         out: &mut Vec<ProcMacroToken>,
-        text: &str,
+        text: String,
         span: Span,
         joint: bool,
         reply: &mut Reply<'_>,
@@ -1110,28 +1110,28 @@ fn output_tokens(
             out.push(ProcMacroToken {
                 edition: invocation.source.edition,
                 kind: SyntaxKind::ERROR,
-                text: text.into(),
+                text,
                 joint,
                 origin,
             });
             return Ok(());
         }
-        if let Some(&kind) = reply.kinds.get(text) {
+        if let Some(&kind) = reply.kinds.get(&text) {
             out.push(ProcMacroToken {
                 edition: invocation.source.edition,
                 kind,
-                text: text.into(),
+                text,
                 joint,
                 origin,
             });
             return Ok(());
         }
-        let lexed = flux_syntax::LexedStr::with_edition(text, invocation.source.edition);
+        let lexed = flux_syntax::LexedStr::with_edition(&text, invocation.source.edition);
         if !lexed.errors().is_empty() || (0..lexed.len()).any(|i| lexed.kind(i).is_trivia()) {
             return Err("invalid token from local procedural macro".into());
         }
         if lexed.len() == 1 {
-            reply.kinds.insert(text.to_owned(), lexed.kind(0));
+            reply.kinds.insert(text.clone(), lexed.kind(0));
         }
         let significant: Vec<_> = (0..lexed.len())
             .filter(|&i| !lexed.kind(i).is_trivia())
@@ -1169,10 +1169,11 @@ fn output_tokens(
                         Delimiter::Brace => ("{", "}"),
                         Delimiter::Bracket => ("[", "]"),
                     };
-                    let span = group.span();
+                    let (delimiter, span) = (group.delimiter(), group.span());
+                    let span_close = group.span_close();
                     push(
                         out,
-                        open,
+                        open.into(),
                         if span.byte_end() == 0 {
                             span
                         } else {
@@ -1181,25 +1182,25 @@ fn output_tokens(
                         false,
                         reply,
                     )?;
-                    if group.delimiter() == Delimiter::None
+                    if delimiter == Delimiter::None
                         && let Some(token) = out.last_mut()
                     {
                         token.origin.range = TextRange::empty(invocation.call.start());
                         token.origin.group = 1;
                     }
-                    flatten(group.stream(), out, reply, depth + 1)?;
+                    flatten(group.__flux_into_stream(), out, reply, depth + 1)?;
                     push(
                         out,
-                        close,
+                        close.into(),
                         if span.byte_end() == 0 {
                             span
                         } else {
-                            group.span_close()
+                            span_close
                         },
                         false,
                         reply,
                     )?;
-                    if group.delimiter() == Delimiter::None
+                    if delimiter == Delimiter::None
                         && let Some(token) = out.last_mut()
                     {
                         token.origin.range = TextRange::empty(invocation.call.end());
@@ -1207,14 +1208,16 @@ fn output_tokens(
                     }
                 }
                 TokenTree::Ident(token) => {
-                    push(out, &token.to_string(), token.span(), false, reply)?
+                    let span = token.span();
+                    push(out, token.__flux_into_text(), span, false, reply)?
                 }
                 TokenTree::Literal(token) => {
-                    push(out, &token.to_string(), token.span(), false, reply)?
+                    let span = token.span();
+                    push(out, token.__flux_into_text(), span, false, reply)?
                 }
                 TokenTree::Punct(token) => push(
                     out,
-                    &token.as_char().to_string(),
+                    token.as_char().into(),
                     token.span(),
                     token.spacing() == Spacing::Joint,
                     reply,
@@ -1230,7 +1233,7 @@ fn output_tokens(
         kinds: std::collections::HashMap::new(),
     };
     flatten(output, &mut flat, &mut reply, 0)?;
-    let mut joined: Vec<ProcMacroToken> = Vec::new();
+    let mut joined: Vec<ProcMacroToken> = Vec::with_capacity(flat.len());
     for token in flat {
         if let Some(previous) = joined.last_mut()
             && previous.text == "'"

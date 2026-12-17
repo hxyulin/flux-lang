@@ -378,6 +378,11 @@ impl Group {
     pub fn stream(&self) -> TokenStream {
         self.stream.clone()
     }
+    /// The group's tokens, without the copy that `stream` makes.
+    #[doc(hidden)]
+    pub fn __flux_into_stream(self) -> TokenStream {
+        self.stream
+    }
     pub fn span(&self) -> Span {
         self.span
     }
@@ -435,6 +440,11 @@ impl Ident {
         let mut ident = Self::new(text, span);
         ident.text.insert_str(0, "r#");
         ident
+    }
+    /// The spelling, without a copy.
+    #[doc(hidden)]
+    pub fn __flux_into_text(self) -> String {
+        self.text
     }
     pub fn span(&self) -> Span {
         self.span
@@ -504,6 +514,11 @@ impl Literal {
             text,
             span: Span::call_site(),
         }
+    }
+    /// The spelling, without a copy.
+    #[doc(hidden)]
+    pub fn __flux_into_text(self) -> String {
+        self.text
     }
     pub fn string(value: &str) -> Self {
         Self::new(format!("{value:?}"))
