@@ -601,34 +601,36 @@ fn fold(sigs: &Signatures, body: &Body, rvalue: &Rvalue) -> Option<Constant> {
             Some(Constant::Bool(!value))
         }
         Rvalue::BinaryOp(op, Operand::Const(left), Operand::Const(right)) => {
-            let order = match (*left, *right) {
-                (Constant::Int { bits: l, ty }, Constant::Int { bits: r, ty: other })
-                    if ty == other =>
-                {
-                    if ty.is_signed() {
-                        // Compared with the sign bit in the top position.
-                        let shift = 128 - ty.bits();
-                        ((l << shift) as i128).cmp(&((r << shift) as i128))
-                    } else {
-                        l.cmp(&r)
-                    }
-                }
-                (Constant::Bool(l), Constant::Bool(r)) => l.cmp(&r),
-                _ => return None,
-            };
-            let value = match op {
-                BinOp::Eq => order.is_eq(),
-                BinOp::Ne => order.is_ne(),
-                BinOp::Lt => order.is_lt(),
-                BinOp::Le => order.is_le(),
-                BinOp::Gt => order.is_gt(),
-                BinOp::Ge => order.is_ge(),
-                _ => return None,
-            };
-            Some(Constant::Bool(value))
+            fold_comparison(*op, *left, *right).map(Constant::Bool)
         }
         _ => None,
     }
+}
+
+/// The result of comparing two constants, if `op` does that.
+pub(crate) fn fold_comparison(op: BinOp, left: Constant, right: Constant) -> Option<bool> {
+    let order = match (left, right) {
+        (Constant::Int { bits: l, ty }, Constant::Int { bits: r, ty: other }) if ty == other => {
+            if ty.is_signed() {
+                // Compared with the sign bit in the top position.
+                let shift = 128 - ty.bits();
+                ((l << shift) as i128).cmp(&((r << shift) as i128))
+            } else {
+                l.cmp(&r)
+            }
+        }
+        (Constant::Bool(l), Constant::Bool(r)) => l.cmp(&r),
+        _ => return None,
+    };
+    Some(match op {
+        BinOp::Eq => order.is_eq(),
+        BinOp::Ne => order.is_ne(),
+        BinOp::Lt => order.is_lt(),
+        BinOp::Le => order.is_le(),
+        BinOp::Gt => order.is_gt(),
+        BinOp::Ge => order.is_ge(),
+        _ => return None,
+    })
 }
 
 /// Appends each block that only one jump reaches to the block that jumps.

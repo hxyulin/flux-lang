@@ -499,6 +499,7 @@ pub(super) fn pointer_intrinsic_wrapper(items: &flux_hir::ItemTree, body: &Body)
 
 pub(super) fn build_inline_copy(ctx: &mut Ctx<'_>, instance: Instance) -> (String, Function) {
     let body = flux_mir::mono::body_of(ctx.hir, &ctx.typed.sigs, ctx.mir, instance);
+    let body = ctx.flat_comparison(instance, body);
     let mut function = ctx.function(instance, &body, false);
     let original = function.name.clone();
     function.name = format!("__flux_small_body_copy_{original}");

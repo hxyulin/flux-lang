@@ -2474,6 +2474,8 @@ struct Inputs<'a> {
 struct Ctx<'a> {
     /// The object is for a debug build, so keel runs few passes or none.
     debug_optimization: bool,
+    /// Writes comparisons so that keel needs no branches, in release builds.
+    comparisons: Option<flux_mir::inline::InstanceInliner<'a>>,
     /// Inlines small library functions, in debug builds.
     inliner: Option<flux_mir::inline::InstanceInliner<'a>>,
     last_and_unwrap: Option<(FunctionId, FunctionId)>,
@@ -2559,6 +2561,8 @@ impl<'a> Ctx<'a> {
         } = inputs;
         Ctx {
             debug_optimization: inputs.debug_optimization,
+            comparisons: (!inputs.debug_optimization)
+                .then(|| flux_mir::inline::InstanceInliner::for_comparisons(hir, &typed.sigs, mir)),
             inliner: inputs
                 .inline_library
                 .then(|| flux_mir::inline::InstanceInliner::new(hir, &typed.sigs, mir)),
@@ -2630,6 +2634,22 @@ impl<'a> Ctx<'a> {
         };
         let body = inliner.inline(instance, body, &mut |callee| self.resolve_instance(callee));
         self.inliner = Some(inliner);
+        body
+    }
+
+    /// `body`, of `instance`, without branches and calls if it is a
+    /// comparison and the build asks for speed.
+    fn flat_comparison<'b>(
+        &mut self,
+        instance: Instance,
+        body: std::borrow::Cow<'b, Body>,
+    ) -> std::borrow::Cow<'b, Body> {
+        let Some(mut comparisons) = self.comparisons.take() else {
+            return body;
+        };
+        let body =
+            comparisons.comparison(instance, body, &mut |callee| self.resolve_instance(callee));
+        self.comparisons = Some(comparisons);
         body
     }
 

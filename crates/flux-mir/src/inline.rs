@@ -36,7 +36,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     BasicBlock, Body, Constant, FileMir, Local, LocalDecl, Operand, Place, Rvalue, Statement,
-    StatementKind, Terminator, TerminatorKind, UnwindAction, simplify, visit,
+    StatementKind, Terminator, TerminatorKind, UnwindAction, comparison, simplify, visit,
 };
 
 /// The sizes up to which functions are inlined, in the units of
@@ -67,6 +67,14 @@ const INSTANCE: Limits = Limits {
     hinted: 14,
     always: 40,
     growth: 300,
+};
+
+/// Into a comparison, if that leaves no call in it.
+const COMPARISON: Limits = Limits {
+    plain: 40,
+    hinted: 60,
+    always: 60,
+    growth: 400,
 };
 
 /// What [`inline_library`] did.
@@ -138,6 +146,10 @@ fn positioned_methods(items: &ItemTree) -> FxHashSet<FunctionId> {
 /// Which functions can be inlined.
 struct Rules<'a> {
     items: &'a ItemTree,
+    /// Closures, and functions whose types name one, can be inlined. Their
+    /// bodies are found through the function they are written in, so what
+    /// they call is only known once everything is collected.
+    closures: bool,
     /// The functions the compiler looks up by name.
     named: FxHashSet<FunctionId>,
     /// The functions that may take the position they are called from.
@@ -156,6 +168,7 @@ impl<'a> Rules<'a> {
     fn new(items: &'a ItemTree) -> Self {
         Rules {
             items,
+            closures: false,
             named: items
                 .lang_fns
                 .values()
@@ -189,10 +202,10 @@ impl<'a> Rules<'a> {
             || !function.legacy_const_generics.is_empty()
             || self.named.contains(&id)
             || !body.inline_constants.is_empty()
-            || body.upvars.is_some()
             || body.blocks.is_empty()
             || body.locals[Body::RETURN].ty == Ty::NEVER
-            || body.locals.values().any(|local| has_closure(local.ty))
+            || !self.closures
+                && (body.upvars.is_some() || body.locals.values().any(|l| has_closure(l.ty)))
         {
             return None;
         }
@@ -521,6 +534,11 @@ impl Inliner<'_> {
 /// functions that report a source position, whose panics would name the
 /// program's code instead.
 pub struct InstanceInliner<'a> {
+    limits: Limits,
+    /// The result is only used if it calls nothing, so it doesn't matter
+    /// which position a callee would report, and functions of other crates
+    /// than the libraries are inlined too if [`is_interface`] holds.
+    flattens: bool,
     hir: &'a flux_hir::Hir,
     sigs: &'a Signatures,
     mir: &'a FileMir,
@@ -532,12 +550,45 @@ pub struct InstanceInliner<'a> {
 impl<'a> InstanceInliner<'a> {
     pub fn new(hir: &'a flux_hir::Hir, sigs: &'a Signatures, mir: &'a FileMir) -> Self {
         InstanceInliner {
+            limits: INSTANCE,
+            flattens: false,
             hir,
             sigs,
             mir,
             rules: Rules::new(&hir.items),
             bodies: FxHashMap::default(),
         }
+    }
+
+    /// For [`InstanceInliner::comparison`].
+    pub fn for_comparisons(hir: &'a flux_hir::Hir, sigs: &'a Signatures, mir: &'a FileMir) -> Self {
+        let mut inliner = InstanceInliner::new(hir, sigs, mir);
+        inliner.limits = COMPARISON;
+        inliner.flattens = true;
+        inliner.rules.closures = true;
+        inliner
+    }
+
+    /// `body`, of `instance`, in a form that keel can compile without
+    /// branches, if it only compares what its reference parameters refer to;
+    /// `resolve` finds the function a call runs.
+    pub fn comparison<'b>(
+        &mut self,
+        instance: Instance,
+        body: Cow<'b, Body>,
+        resolve: &mut dyn FnMut(Instance) -> Instance,
+    ) -> Cow<'b, Body> {
+        let items = &self.hir.items;
+        if !comparison::may_compare(items, &body) {
+            return body;
+        }
+        let flat = self.inline(instance, Cow::Borrowed(&*body), resolve);
+        let mut flat = flat.into_owned();
+        simplify::simplify(self.sigs, &mut flat);
+        if !comparison::flatten(items, self.sigs, &self.mir.discriminants, &mut flat) {
+            return body;
+        }
+        Cow::Owned(flat)
     }
 
     /// The body of library function `instance`, if it is small.
@@ -559,7 +610,8 @@ impl<'a> InstanceInliner<'a> {
 
     fn prepare(&self, instance: Instance) -> Option<(Candidate, Body)> {
         let items = &self.hir.items;
-        if instance.function.index() >= items.core.functions as usize
+        let library = instance.function.index() < items.core.functions as usize;
+        if !(library || self.flattens && is_interface(items, instance))
             || crate::vtable::virtual_call(items, instance).is_some()
             || crate::mono::is_builtin_shim(items, instance)
         {
@@ -572,17 +624,20 @@ impl<'a> InstanceInliner<'a> {
         let (template, _) = self.mir.instance_body(items, instance)?;
         // Types can decide tests in the body, which shrinks it.
         let doubled = Limits {
-            plain: 2 * INSTANCE.plain,
-            hinted: 2 * INSTANCE.hinted,
-            always: 2 * INSTANCE.always,
-            growth: INSTANCE.growth,
+            plain: 2 * self.limits.plain,
+            hinted: 2 * self.limits.hinted,
+            always: 2 * self.limits.always,
+            growth: self.limits.growth,
         };
         self.rules.candidate(instance.function, template, doubled)?;
         let mut body = crate::mono::body_of(self.hir, self.sigs, self.mir, instance).into_owned();
         simplify::simplify(self.sigs, &mut body);
         simplify::remove_unused_locals(&mut body);
-        let candidate = self.rules.candidate(instance.function, &body, INSTANCE)?;
-        (!candidate.positioned || candidate.track_caller).then_some((candidate, body))
+        let candidate = self
+            .rules
+            .candidate(instance.function, &body, self.limits)?;
+        (self.flattens || !candidate.positioned || candidate.track_caller)
+            .then_some((candidate, body))
     }
 
     /// `body`, of `instance`, with the small library functions it calls
@@ -601,9 +656,9 @@ impl<'a> InstanceInliner<'a> {
         let is_call = |data: &crate::BasicBlockData| {
             matches!(data.terminator.kind, TerminatorKind::Call { .. })
         };
-        let mut pending: Vec<(BasicBlock, Vec<FunctionId>)> = (body.blocks.iter().rev())
+        let mut pending: Vec<(BasicBlock, Vec<Instance>)> = (body.blocks.iter().rev())
             .filter(|(_, data)| is_call(data))
-            .map(|(block, _)| (block, vec![instance.function]))
+            .map(|(block, _)| (block, vec![instance]))
             .collect();
         let mut body = body;
         let mut usage = None;
@@ -622,21 +677,29 @@ impl<'a> InstanceInliner<'a> {
                 function: func,
                 args: generic_args,
             });
-            if from.contains(&callee.function) {
+            // Every closure is called through the same functions.
+            let is_closure = |called: Instance| {
+                (called.args.first()).is_some_and(|ty| matches!(ty.kind(), TyKind::Closure(..)))
+            };
+            if from.iter().any(|&called| {
+                called.function == callee.function
+                    && (called.args == callee.args || !is_closure(callee))
+            }) {
                 continue;
             }
             let Some(found) = self.small(callee) else {
                 continue;
             };
             let (candidate, small) = &*found;
-            if grown + candidate.cost > INSTANCE.growth || !candidate.allowed_in(track_caller) {
+            let allowed = self.flattens || candidate.allowed_in(track_caller);
+            if grown + candidate.cost > self.limits.growth || !allowed {
                 continue;
             }
             grown += candidate.cost.max(1);
             let body = body.to_mut();
             let usage = usage.get_or_insert_with(|| simplify::Locals::of(body));
             let added = splice(body, usage, block, small.clone());
-            from.push(callee.function);
+            from.push(callee);
             for block in added.rev().map(BasicBlock::from_raw) {
                 if is_call(&body.blocks[block]) {
                     pending.push((block, from.clone()));
@@ -650,6 +713,16 @@ impl<'a> InstanceInliner<'a> {
         }
         body
     }
+}
+
+/// Whether the interface of its crate covers the body of `instance`. An edit
+/// of any other body can leave the instances that call it as they were, so
+/// nothing of it may end up in them.
+fn is_interface(items: &ItemTree, instance: Instance) -> bool {
+    let function = &items.functions[instance.function];
+    !instance.args.is_empty()
+        || function.derived.is_some()
+        || matches!(function.inline, Some(InlineHint::Hint | InlineHint::Always))
 }
 
 /// Whether `ty` names a closure. A closure's body is found through the

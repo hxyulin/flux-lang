@@ -1199,6 +1199,19 @@ With a native object in the suite (`build-builtins --native-object`), debug
 builds do too: the object keeps its statics to itself, so a function that names
 one has to run there.
 
+Lowering for an optimized build still rewrites one kind of function, the
+comparisons: those that take references and return a `bool` or an `Ordering`.
+Their small callees and closures are inlined. If only reads, comparisons and
+branches are left, [`comparison`](../crates/flux-mir/src/comparison.rs) reads
+the numbers behind the parameters before the first branch, and
+[`decide`](../crates/flux-mir/src/decide.rs) writes a `bool` result as one
+expression of `&`, `|` and `!`. The type of a reference says that what it points
+to can be read at any time, unless it holds a cell. keel's IR does not say so,
+and it kept a branch for each field, which random data makes unpredictable.
+A function inlined here comes from a library, is generic, derived or
+`#[inline]`, or is a closure, so that an edit of an ordinary function changes no
+other function's code.
+
 Inlining must not be visible. Inlined code has the position of the call it
 replaces, so `#[track_caller]` works as before, and a function that can panic
 at a position of its own is not inlined where that position would be lost.
