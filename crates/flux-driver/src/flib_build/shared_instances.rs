@@ -69,9 +69,11 @@ pub(super) fn outgrown(module: &flux_codegen::LoweredCrate) -> bool {
 pub(super) struct Graph(std::thread::JoinHandle<Result<DependencyState, String>>);
 
 impl Graph {
-    /// Starts the load if the crate graph has an idle slot.
+    /// Starts the load if the crate graph has an idle slot. It goes on from
+    /// `prefix`, the part that a library already loaded.
     pub(super) fn start(
         dependencies: &Arc<semantic::DependencyInputs>,
+        prefix: Option<semantic::ImportPrefix>,
         strategy: flux_syntax::PanicStrategy,
         defer_closures: bool,
     ) -> Option<Self> {
@@ -81,7 +83,7 @@ impl Graph {
             let _slot = slot;
             let _strategy = crate::builtins::strategy_scope(strategy)?;
             crate::backend_workers::with_idle_slots(Duration::ZERO, || {
-                load(&dependencies, defer_closures)
+                load(&dependencies, prefix, defer_closures)
             })
         };
         (std::thread::Builder::new())
@@ -98,8 +100,13 @@ impl Graph {
 
 fn load(
     dependencies: &semantic::DependencyInputs,
+    prefix: Option<semantic::ImportPrefix>,
     defer_closures: bool,
 ) -> Result<DependencyState, String> {
+    if let Some(prefix) = prefix {
+        let defer = dependencies::defers_dependency_mir();
+        return prefix.load_suffix(dependencies, defer, defer_closures);
+    }
     let state = DependencyState::new()?;
     if defer_closures {
         state.load_deferred_inputs(dependencies, false, true, None)
@@ -192,7 +199,7 @@ pub(super) fn build(
     let (state, types, mut imported) = timings.time("shared instance dependency IR", || {
         let mut state = match inputs.graph.and_then(Graph::finish) {
             Some(state) => state,
-            None => load(inputs.dependencies, inputs.defer_closures)?,
+            None => load(inputs.dependencies, None, inputs.defer_closures)?,
         };
         if state.items.counts() != inputs.dependency_counts {
             return Err("the dependency graph changed during the build".to_owned());
@@ -262,7 +269,8 @@ pub(super) struct Lowered {
 
 enum RegistryPart {
     Kept(specialization_object::Registry),
-    New([u8; 32], Box<flux_codegen::LoweredCrate>),
+    /// The key, the instances, and what both lowerings followed.
+    New([u8; 32], Box<flux_codegen::LoweredCrate>, Vec<String>),
 }
 
 impl Lowered {
@@ -280,9 +288,15 @@ impl Lowered {
         let registry = match self.registry {
             None => None,
             Some(RegistryPart::Kept(registry)) => Some(registry),
-            Some(RegistryPart::New(key, module)) => Some(
-                specialization_object::Registry::compile(key, *module, output, policy, timings)
-                    .ok_or("cannot compile the shared instances of registry packages")?,
+            Some(RegistryPart::New(key, module, followed)) => Some(
+                specialization_object::Registry::compile(
+                    key,
+                    (*module, &followed),
+                    output,
+                    policy,
+                    timings,
+                )
+                .ok_or("cannot compile the shared instances of registry packages")?,
             ),
         };
         cache
@@ -338,63 +352,99 @@ impl Parts<'_> {
         };
         let mut graph = specialization_object::Graph::new((state.items, types, imported), &hashes)
             .ok_or("cannot identify the crates of shared instances")?;
-        timings
-            .time("dependency specialization lowering", || {
-                let Some((key, kept)) = registry else {
-                    let module = graph.lower(None, definitions, compilation, self.optimization)?;
-                    return Some(Lowered {
-                        module,
-                        registry: None,
-                    });
-                };
-                if let Some(kept) = kept {
-                    let module = graph.lower(
-                        None,
-                        flux_codegen::NativeDefinitions {
-                            specializations: Some(&kept.symbols),
-                            shared: flux_codegen::SharedDefinitions::Kept,
-                            edited: Some(&workspace),
-                            ..definitions
-                        },
-                        compilation,
-                        self.optimization,
-                    )?;
-                    if !outgrown(&module) {
-                        return Some(Lowered {
-                            module,
-                            registry: Some(RegistryPart::Kept(kept)),
-                        });
-                    }
-                }
-                let mut module = graph.lower(
-                    None,
-                    flux_codegen::NativeDefinitions {
-                        specializations: Some(&HashSet::new()),
-                        shared: flux_codegen::SharedDefinitions::Defer,
-                        edited: Some(&workspace),
-                        ..definitions
-                    },
-                    compilation,
-                    self.optimization,
-                )?;
-                let shared = std::mem::take(&mut module.required_instances);
-                let registry = if shared.is_empty() {
-                    None
-                } else {
-                    let module = graph.lower(
-                        Some(&shared),
-                        flux_codegen::NativeDefinitions {
-                            specialization_roots: None,
-                            visit_native: self.live.is_some(),
-                            ..definitions
-                        },
-                        compilation,
-                        self.optimization,
-                    )?;
-                    Some(RegistryPart::New(key, Box::new(module)))
-                };
-                Some(Lowered { module, registry })
-            })
-            .ok_or_else(|| "cannot lower shared instances".to_owned())
+        self.lower_parts(
+            &mut graph,
+            (definitions, compilation),
+            &workspace,
+            registry,
+            timings,
+        )
+        .ok_or_else(|| "cannot lower shared instances".to_owned())
+    }
+    fn lower_parts(
+        &self,
+        graph: &mut specialization_object::Graph<'_>,
+        (definitions, compilation): (
+            flux_codegen::NativeDefinitions<'_>,
+            flux_codegen::Compilation<'_>,
+        ),
+        workspace: &[flux_hir::CrateId],
+        registry: Option<([u8; 32], Option<specialization_object::Registry>)>,
+        timings: &mut crate::build::Timings,
+    ) -> Option<Lowered> {
+        let mut lower = |instances: Option<&[_]>,
+                         definitions: flux_codegen::NativeDefinitions<'_>| {
+            graph.lower(
+                instances,
+                definitions,
+                compilation,
+                self.optimization,
+                timings,
+            )
+        };
+        let Some((key, kept)) = registry else {
+            let module = lower(None, definitions)?;
+            return Some(Lowered {
+                module,
+                registry: None,
+            });
+        };
+        if let Some(kept) = kept {
+            let missing = self.live.map(|live| {
+                (live.iter())
+                    .filter(|name| !kept.settled().contains(*name))
+                    .cloned()
+                    .collect()
+            });
+            let module = lower(
+                None,
+                flux_codegen::NativeDefinitions {
+                    specializations: Some(kept.settled()),
+                    specialization_roots: missing.as_ref(),
+                    shared: flux_codegen::SharedDefinitions::Kept,
+                    edited: Some(workspace),
+                    ..definitions
+                },
+            )?;
+            if !outgrown(&module) {
+                return Some(Lowered {
+                    module,
+                    registry: Some(RegistryPart::Kept(kept)),
+                });
+            }
+        }
+        let mut module = lower(
+            None,
+            flux_codegen::NativeDefinitions {
+                specializations: Some(&HashSet::new()),
+                shared: flux_codegen::SharedDefinitions::Defer,
+                edited: Some(workspace),
+                ..definitions
+            },
+        )?;
+        let shared = std::mem::take(&mut module.required_instances);
+        if shared.is_empty() {
+            return Some(Lowered {
+                module,
+                registry: None,
+            });
+        }
+        let mut registry = lower(
+            Some(&shared),
+            flux_codegen::NativeDefinitions {
+                specialization_roots: None,
+                edited: Some(workspace),
+                visit_native: self.live.is_some(),
+                ..definitions
+            },
+        )?;
+        let mut followed = std::mem::take(&mut module.followed);
+        followed.append(&mut registry.followed);
+        followed.sort_unstable();
+        followed.dedup();
+        Some(Lowered {
+            module,
+            registry: Some(RegistryPart::New(key, Box::new(registry), followed)),
+        })
     }
 }

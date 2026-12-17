@@ -20,12 +20,14 @@ use flux_metadata::flib;
 use flux_metadata::flib::executable::Stamp;
 
 /// The dependency graph key, the digest of all that follows it, the key of
-/// the registry part and the length of the units. The packed units follow,
-/// and after them the packed objects of the registry part, if there is one.
-pub(crate) const HEADER_LEN: usize = 104;
+/// the registry part and the lengths of the units and of the registry part's
+/// objects. The packed units follow, then those objects, and then the lines of
+/// [`Registry::followed`]. The last two are empty without a registry part.
+pub(crate) const HEADER_LEN: usize = 112;
 const DIGEST: Range<usize> = 32..64;
 const REGISTRY_KEY: Range<usize> = 64..96;
-const UNITS_LEN: Range<usize> = 96..HEADER_LEN;
+const UNITS_LEN: Range<usize> = 96..104;
+const REGISTRY_LEN: Range<usize> = 104..HEADER_LEN;
 const MAX_RETAINED_DEMAND_BYTES: u64 = 96 * 1024 * 1024;
 struct RetainedDemand {
     // Only a read of a settled file can bind a stamp to these bytes.
@@ -219,12 +221,12 @@ pub(crate) fn unit_ranges(path: &Path, count: usize) -> Option<Vec<Range<usize>>
     let mut file = File::open(path).ok()?;
     let mut header = [0; HEADER_LEN];
     file.read_exact(&mut header).ok()?;
-    let end = HEADER_LEN.checked_add(units_len(&header)?)?;
+    let end = HEADER_LEN.checked_add(length(&header, UNITS_LEN)?)?;
     flib::ArchiveIndex::unit_ranges(&mut file, HEADER_LEN..end, count)
 }
 
-fn units_len(entry: &[u8]) -> Option<usize> {
-    let length = u64::from_le_bytes(entry.get(UNITS_LEN)?.try_into().ok()?);
+fn length(entry: &[u8], field: Range<usize>) -> Option<usize> {
+    let length = u64::from_le_bytes(entry.get(field)?.try_into().ok()?);
     usize::try_from(length).ok()
 }
 
@@ -251,14 +253,19 @@ pub(super) struct Registry {
     key: [u8; 32],
     /// Packed, as in the kept object.
     objects: Vec<u8>,
-    pub(super) symbols: HashSet<String>,
+    /// The definitions in the packages' own objects whose references led to
+    /// this part, one in each line. It has all that they need, so a build that
+    /// keeps the part does not follow them again.
+    followed: String,
+    /// What the part defines, and what it followed.
+    settled: HashSet<String>,
 }
 
 impl Registry {
     /// The key for the published hashes of the immutable packages.
     pub(super) fn key(checksums: &[u8], options: crate::BuildOptions) -> Option<[u8; 32]> {
         let mut checksums = checksums.to_vec();
-        checksums.extend_from_slice(b"flux-registry-part-v1");
+        checksums.extend_from_slice(b"flux-registry-part-v2");
         Cache::key(&checksums, options)
     }
 
@@ -273,24 +280,35 @@ impl Registry {
         if !has_valid_digest(&entry) {
             return None;
         }
-        let start = HEADER_LEN.checked_add(units_len(&entry)?)?;
-        Self::new(key, entry.get(start..)?.to_vec())
+        let [_, objects, followed] = regions(&entry)?;
+        Self::new(
+            key,
+            objects.to_vec(),
+            std::str::from_utf8(followed).ok()?.to_owned(),
+        )
     }
 
-    fn new(key: [u8; 32], objects: Vec<u8>) -> Option<Self> {
-        let mut symbols = HashSet::new();
-        add_symbols(&objects, &mut symbols)?;
+    fn new(key: [u8; 32], objects: Vec<u8>, followed: String) -> Option<Self> {
+        let mut settled = followed.lines().map(str::to_owned).collect();
+        add_symbols(&objects, &mut settled)?;
         Some(Self {
             key,
             objects,
-            symbols,
+            followed,
+            settled,
         })
     }
 
-    /// Compiles the instances that `module` defines.
+    /// The definitions that need no more instances while the part is kept.
+    pub(super) fn settled(&self) -> &HashSet<String> {
+        &self.settled
+    }
+
+    /// Compiles the instances that `module` defines. The lowering also
+    /// followed the definitions in `followed`.
     pub(super) fn compile(
         key: [u8; 32],
-        mut module: LoweredCrate,
+        (mut module, followed): (LoweredCrate, &[String]),
         output: &Path,
         policy: (Target, ObjectOptions, std::num::NonZeroUsize),
         timings: &mut Timings,
@@ -310,7 +328,7 @@ impl Registry {
                 )
             })
             .ok()?;
-        Self::new(key, flib::pack_objects(objects).ok()?)
+        Self::new(key, flib::pack_objects(objects).ok()?, followed.join("\n"))
     }
 }
 
@@ -551,8 +569,11 @@ impl Cache {
         entry[..32].copy_from_slice(&self.key);
         entry[UNITS_LEN].copy_from_slice(&units.to_le_bytes());
         if let Some(registry) = registry {
+            let length = registry.objects.len() as u64;
             entry[REGISTRY_KEY].copy_from_slice(&registry.key);
+            entry[REGISTRY_LEN].copy_from_slice(&length.to_le_bytes());
             entry.extend_from_slice(&registry.objects);
+            entry.extend_from_slice(registry.followed.as_bytes());
         }
         let digest = blake3::hash(&entry[DIGEST.end..]);
         entry[DIGEST].copy_from_slice(digest.as_bytes());
@@ -599,30 +620,37 @@ impl<'a> Graph<'a> {
         definitions: NativeDefinitions<'_>,
         compilation: Compilation<'_>,
         optimization: ObjectOptimization,
+        timings: &mut Timings,
     ) -> Option<LoweredCrate> {
         let inlined = optimization.is_debug() && !compilation.builtin_object;
+        let phase = match instances {
+            None => "dependency specialization lowering",
+            Some(_) => "registry instance lowering",
+        };
         let (hir, typed) = (&self.hir, &self.typed);
-        (self.imported).with_codegen_inputs(inlined, |mir, required_instances| {
-            let required_instances = instances.unwrap_or(required_instances);
-            if required_instances.is_empty() {
-                return None;
-            }
-            flux_ty::Ty::with_substitution_cache(|| {
-                flux_codegen::lower_native_object(
-                    hir,
-                    typed,
-                    mir,
-                    Compilation {
-                        kind: OutputKind::DependencySpecializations,
-                        required_functions: &[],
-                        required_instances,
-                        ..compilation
-                    },
-                    definitions,
-                    optimization,
-                    None,
-                )
-                .ok()
+        timings.time_lowering_phase(phase, |parts| {
+            (self.imported).with_codegen_inputs(inlined, |mir, required_instances| {
+                let required_instances = instances.unwrap_or(required_instances);
+                if required_instances.is_empty() {
+                    return None;
+                }
+                flux_ty::Ty::with_substitution_cache(|| {
+                    flux_codegen::lower_native_object(
+                        hir,
+                        typed,
+                        mir,
+                        Compilation {
+                            kind: OutputKind::DependencySpecializations,
+                            required_functions: &[],
+                            required_instances,
+                            ..compilation
+                        },
+                        definitions,
+                        optimization,
+                        Some(parts),
+                    )
+                    .ok()
+                })
             })
         })
     }
@@ -636,22 +664,20 @@ pub(super) fn lower_dependencies(
     optimization: ObjectOptimization,
     timings: &mut Timings,
 ) -> Option<LoweredCrate> {
-    let mut graph = Graph::new(graph, compilation.crate_hashes)?;
-    timings.time("dependency specialization lowering", || {
-        graph.lower(
-            None,
-            NativeDefinitions {
-                dependencies: native,
-                specializations: None,
-                specialization_roots: roots,
-                shared: flux_codegen::SharedDefinitions::Compile,
-                edited: None,
-                visit_native: false,
-            },
-            compilation,
-            optimization,
-        )
-    })
+    Graph::new(graph, compilation.crate_hashes)?.lower(
+        None,
+        NativeDefinitions {
+            dependencies: native,
+            specializations: None,
+            specialization_roots: roots,
+            shared: flux_codegen::SharedDefinitions::Compile,
+            edited: None,
+            visit_native: false,
+        },
+        compilation,
+        optimization,
+        timings,
+    )
 }
 
 fn read_specializations(path: &Path, key: [u8; 32], retain: bool) -> Option<Specializations> {
@@ -736,16 +762,20 @@ pub(super) fn read_linked(output: &Path, payload: [u8; 32]) -> Option<Specializa
         .filter(|object| object.revisions().1 == payload)
 }
 
-/// The packed units of an entry, and its registry part if it has one.
-fn parts(entry: &[u8]) -> Option<Vec<&[u8]>> {
-    let (units, registry) = entry
+/// What follows the header of an entry: the packed units, the packed objects
+/// of the registry part, and the names that it followed.
+fn regions(entry: &[u8]) -> Option<[&[u8]; 3]> {
+    let (units, rest) = entry
         .get(HEADER_LEN..)?
-        .split_at_checked(units_len(entry)?)?;
-    Some(
-        std::iter::once(units)
-            .chain((!registry.is_empty()).then_some(registry))
-            .collect(),
-    )
+        .split_at_checked(length(entry, UNITS_LEN)?)?;
+    let (registry, followed) = rest.split_at_checked(length(entry, REGISTRY_LEN)?)?;
+    Some([units, registry, followed])
+}
+
+/// The packed objects of an entry.
+fn parts(entry: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+    let [units, registry, _] = regions(entry)?;
+    Some(std::iter::once(units).chain((!registry.is_empty()).then_some(registry)))
 }
 
 struct Payload {
@@ -774,7 +804,8 @@ impl Specializations {
         &self.payload.symbols
     }
 
-    /// All objects, with the headers of their archives.
+    /// All objects, with the headers of their archives, and the names of
+    /// the definitions that led to them.
     pub(super) fn bytes(&self) -> &[u8] {
         &self.payload.entry[HEADER_LEN..]
     }

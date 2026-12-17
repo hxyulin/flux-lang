@@ -1633,6 +1633,7 @@ impl DebugApp {
         self.f.run(expected.as_bytes());
         let log = String::from_utf8(built.stderr).unwrap();
         assert!(!log.contains("not using the flux daemon"), "{log}");
+        assert!(!log.contains("cannot keep shared instances"), "{log}");
         log
     }
 
@@ -1802,6 +1803,59 @@ fn a_library_edit_keeps_what_registry_packages_determine(strategy: &str) {
     app.stock("1.0.1", &stock(10));
     let log = app.build(&main("b"), "b 40 120 14\n");
     assert!(log.contains(COMPILED), "{log}");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn a_library_edit_finds_what_newly_called_package_functions_need(strategy: &str) {
+    // The instances of the standard library that these functions use belong to
+    // the executable. With so many of them it compiles only what it links.
+    // They also call `size` through a shim, which has no body in a library.
+    let stock: String = (1..=300)
+        .map(|n| {
+            format!(
+                "pub fn f{n}(count: usize) -> usize {{\n\
+                     let mut rows: Vec<[u8; {n}]> = Vec::new();\n\
+                     for at in 0..count {{ rows.push([at as u8; {n}]); }}\n\
+                     rows.retain(|row| row[0] != 1);\n\
+                     rows.iter().map(size).sum()\n\
+                 }}\n"
+            )
+        })
+        .chain(["fn size<const N: usize>(_: &[u8; N]) -> usize { N }\n".to_owned()])
+        .collect();
+    let helper = |calls: &str| {
+        format!(
+            "#[derive(Clone)] struct Row(u32);\n\
+             pub fn total() -> usize {{ vec![Row(1); 2].len() + {calls} }}\n\
+             pub fn pass<T>(value: T) -> T {{ value }}\n"
+        )
+    };
+    let main = "fn main() { println!(\"{}\", helper::pass(helper::total())); }\n";
+    let app = DebugApp::new(strategy, &helper("stock::f3(3)"));
+    app.stock("1.0.0", &stock);
+    let compiled = "registry instance backend";
+    let log = app.build(main, "8\n");
+    assert!(log.contains("specialization probe link"), "{log}");
+    assert!(log.contains(compiled), "{log}");
+    // The generic function makes each edit change the published hash.
+    let mut round = 0;
+    let mut edit = |calls: &str, expected: &str| {
+        round += 1;
+        let source = helper(calls).replace("{ value }", &format!("{{ let _ = {round}; value }}"));
+        app.f.write("helper/src/lib.rs", &source);
+        let log = app.build(main, expected);
+        assert!(!log.contains(compiled), "{log}");
+        assert!(
+            log.contains("reused 1 loaded dependency archives for app"),
+            "{log}"
+        );
+    };
+    edit("stock::f3(4)", "11\n");
+    edit("stock::f3(4) + stock::f7(3)", "25\n");
+    edit("stock::f7(3)", "16\n");
+    edit("stock::f9(2) + stock::f3(3)", "17\n");
+    edit("0", "2\n");
+    edit("stock::f3(3)", "8\n");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1982,6 +2036,7 @@ with_strategies! {
     debug_edits_reuse_the_instances_that_do_not_name_the_edited_crate,
     a_private_dependency_edit_links_the_kept_instances_again,
     a_library_edit_keeps_what_registry_packages_determine,
+    a_library_edit_finds_what_newly_called_package_functions_need,
     a_daemon_links_debug_edits_against_the_dependencies_it_holds,
     kept_instances_never_hold_code_of_the_edited_crate,
     kept_instances_use_the_global_allocator_of_the_executable,

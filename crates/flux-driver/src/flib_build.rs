@@ -525,6 +525,7 @@ pub fn compile_native_pipelined(
         specialization_checksums,
         demand_inputs,
         shared_inputs,
+        shared_prefix,
         check_dependencies,
         body_checksums,
         delta_checksum,
@@ -600,7 +601,12 @@ pub fn compile_native_pipelined(
         .then_some(shared_inputs.as_ref())
         .flatten()
         .and_then(|inputs| {
-            shared_instances::Graph::start(inputs, options.panic_strategy, defer_link_closures)
+            shared_instances::Graph::start(
+                inputs,
+                shared_prefix,
+                options.panic_strategy,
+                defer_link_closures,
+            )
         });
     let dependency_items = (demand_cache.is_none()
         && specialization_cache

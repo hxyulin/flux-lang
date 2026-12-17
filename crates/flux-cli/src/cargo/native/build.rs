@@ -1360,6 +1360,29 @@ fn run_in_directory(
         // A binary normally inherits the package library's dependencies,
         // then adds that library as its final input.
         artifacts.plan_import_prefix(&requests[producer].output, output);
+    } else if !library
+        && !check
+        && !shared_outputs
+        && !optimize_root
+        && !options.optimized()
+        && !crate::flib_build::whole_program(native, options)
+    {
+        // An edited library loads the packages that did not change. The
+        // executable needs them as well, so it starts from that graph if
+        // they come first in its own.
+        let mut largest = None;
+        for &index in requests.keys() {
+            let dependencies = &sources[index].dependencies;
+            if index != root
+                && !done.contains(&index)
+                && dependencies.iter().all(|(_, id)| done.contains(id))
+            {
+                largest = largest.max(Some((needed_units(sources, index)?.len(), index)));
+            }
+        }
+        if let Some((2.., producer)) = largest {
+            artifacts.plan_import_prefix(&requests[&producer].output, output);
+        }
     }
     let scratch = pipeline
         .then(|| super::fetch::Temporary::with_prefix(directory, "pipeline"))

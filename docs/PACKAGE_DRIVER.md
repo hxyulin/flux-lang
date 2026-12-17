@@ -354,7 +354,9 @@ stderr holds only the program's.
   The other part holds the rest. After an edit that changes the published hash
   of a library in the workspace, Flux takes the registry part from the old
   object and compiles what it lacks. When that is more than 256 instances of
-  its own kind, Flux compiles the registry part again.
+  its own kind, Flux compiles the registry part again. The part also names the
+  package functions whose calls Flux followed to find its instances. It has
+  everything those functions need, so the next build does not follow them again.
 - `FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS=1` selects an earlier form that keeps
   only the instances the libraries' objects need. Options below that ask for
   debug specializations refer to it. The first build prepares the cache, which
@@ -396,6 +398,10 @@ stderr holds only the program's.
   generation reaches it. `FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES=0` reads all of
   it while loading. With native debug specializations enabled, the value `1`
   also lets an executable continue the graph that its package library loaded.
+- After an edit of a library, a debug executable starts from the dependency
+  graph that the library loaded, if the archives of that graph come first in the
+  executable's own. Of the libraries whose dependencies are all fresh, Flux
+  picks the one that loads the most.
 - The daemon keeps the dependency graph of the last debug executable that it
   built with kept shared instances. The next build of an executable whose
   dependency archives all have the same checksums starts from that graph.

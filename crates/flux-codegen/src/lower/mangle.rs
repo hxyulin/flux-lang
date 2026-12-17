@@ -834,6 +834,18 @@ pub(super) fn mangle(path: &[&str]) -> String {
     symbol
 }
 
+/// The segments of a name that [`mangle`] made, or of one that starts so.
+pub(super) fn segments(symbol: &str) -> impl Iterator<Item = &str> {
+    let mut rest = symbol.strip_prefix("_ZN").unwrap_or_default();
+    std::iter::from_fn(move || {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let end = digits + rest[..digits].parse::<usize>().ok()?;
+        let segment = rest.get(digits..end)?;
+        rest = &rest[end..];
+        Some(segment)
+    })
+}
+
 fn push_mangled_segment(symbol: &mut String, segment: &str) {
     use std::fmt::Write;
     write!(symbol, "{}{segment}", segment.len()).expect("writing to a string succeeds");

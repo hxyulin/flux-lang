@@ -227,6 +227,10 @@ pub struct LoweredCrate {
     pub(crate) rust_entry: Option<String>,
     pub(crate) edited_symbol: Option<String>,
     pub required_instances: Vec<Instance>,
+    /// The definitions of other objects that the collection followed, if they
+    /// name nothing of the edited crates. All that they refer to is in an
+    /// object of shared instances or in the dependencies' own.
+    pub followed: Vec<String>,
     /// See [`LoweredCrate::repeated_instances`].
     repeated_instances: usize,
     pub call_hints: crate::slice_last::CallHints,
@@ -616,7 +620,8 @@ pub enum SharedDefinitions {
     Compile,
     /// It leaves all of them to another object and lists them as requirements.
     Defer,
-    /// `specializations` are the definitions of that other object.
+    /// `specializations` are the definitions of that other object, and the
+    /// [`LoweredCrate::followed`] definitions from the build that made it.
     Kept,
 }
 
@@ -904,7 +909,7 @@ fn lower_inner(
     let left_out = compilation
         .filter(|c| c.defer_shared && matches!(c.kind, OutputKind::Library(_)))
         .map(|_| shared::SharedInstances::new(items, &main_crate));
-    // The admitted instances that no dependency's object defines.
+    // The admitted instances that an object of shared instances settles.
     let elsewhere = std::cell::RefCell::new(FxHashSet::default());
     // The object of the built-in functions keeps their statics to itself,
     // so a function that names one has to run there.
@@ -966,15 +971,18 @@ fn lower_inner(
         if !ordinary && cached.is_none() {
             return false;
         }
+        let defined_natively = |name: &String| {
+            let native = provided.dependencies.contains(name);
+            if native && kept.is_some() && cached.is_some_and(|names| names.contains(name)) {
+                elsewhere.borrow_mut().insert(instance);
+            }
+            native
+        };
         let native = ordinary
             && if instance.args.is_empty() {
-                provided
-                    .dependencies
-                    .contains(&symbols.function(instance.function).name)
+                defined_natively(&symbols.function(instance.function).name)
             } else {
-                provided
-                    .dependencies
-                    .contains(&instance_symbol(hir, &symbols, instance))
+                defined_natively(&instance_symbol(hir, &symbols, instance))
             };
         let held = !native
             && (cached.is_some_and(|names| {
@@ -1207,12 +1215,21 @@ fn lower_inner(
                 .iter()
                 .map(|name| name.strip_suffix(".__flux_reify").unwrap_or(name))
                 .collect();
+            // The names of the functions are cheaper still to compare.
+            let parts: FxHashSet<_> = (candidates.iter())
+                .flat_map(|name| mangle::segments(name).chain([*name]))
+                .collect();
             roots.extend(
                 compilation
                     .required_instances
                     .iter()
                     .copied()
                     .filter(|&instance| {
+                        let function = &items.functions[instance.function];
+                        let name = function.link_name.unwrap_or(function.name);
+                        if !parts.contains(name.as_str()) {
+                            return false;
+                        }
                         let function = symbols.function(instance.function);
                         if !candidates.contains(function.name.as_str())
                             && function.instance_path().is_some_and(|path| {
@@ -1425,6 +1442,45 @@ fn lower_inner(
             .filter(|&&instance| !admitted.contains(&instance) && kept.can_define(instance))
             .count()
     });
+    let followed = provided_symbols
+        .as_ref()
+        .filter(|provided| {
+            provided.shared != SharedDefinitions::Kept
+                && (specialization_roots.is_some() || visit_native)
+        })
+        .and_then(|provided| provided.edited)
+        .map(|edited| shared::SharedInstances::new(items, edited))
+        // The next build would not look for an instance that only this
+        // object has and that does not follow from the edited crates.
+        .filter(|shared| {
+            provided_symbols.as_ref().map(|it| it.shared) != Some(SharedDefinitions::Defer)
+                || compilation.is_none_or(|compilation| {
+                    !collected.instances.iter().any(|&instance| {
+                        !admitted.contains(&instance)
+                            && owns_instance(items, instance, compilation)
+                            && shared.is_shared(instance)
+                    })
+                })
+        })
+        .map_or_else(Vec::new, |shared| {
+            let elsewhere = elsewhere.borrow();
+            let mut names: Vec<_> = (admitted.iter())
+                .filter(|instance| {
+                    !elsewhere.contains(instance)
+                        && mir.has_function_body(instance.function)
+                        && shared.can_define(**instance)
+                })
+                .map(|&instance| {
+                    if instance.args.is_empty() {
+                        symbols.function(instance.function).name.clone()
+                    } else {
+                        instance_symbol(hir, &symbols, instance)
+                    }
+                })
+                .collect();
+            names.sort_unstable();
+            names
+        });
     let retain_native = library_reachability.is_some_and(|library| library.retain_code)
         && provided_symbols.is_none()
         && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_NATIVE_REUSE").is_some();
@@ -1754,6 +1810,7 @@ fn lower_inner(
             rust_entry: None,
             edited_symbol,
             required_instances,
+            followed: Vec::new(),
             repeated_instances: 0,
             call_hints: crate::CallHints::default(),
             library,
@@ -1796,6 +1853,7 @@ fn lower_inner(
             rust_entry: None,
             edited_symbol: None,
             required_instances: Vec::new(),
+            followed: Vec::new(),
             repeated_instances: 0,
             call_hints: crate::CallHints::default(),
             library: None,
@@ -2077,6 +2135,7 @@ fn lower_inner(
         rust_entry,
         edited_symbol,
         required_instances,
+        followed,
         repeated_instances,
         call_hints: ctx.call_hints,
         library,

@@ -90,13 +90,12 @@ impl CompileMode {
             && defer_functions
             && std::env::var_os("FLUX_EXPERIMENT_DEFER_NATIVE_CLOSURES")
                 .is_none_or(|value| value != "0");
-        // An unoptimized whole program and its package library load their
-        // common dependencies the same way, so the executable can start from
-        // the library's loaded graph.
-        let build_prefix = defer_closures
-            && !check
+        // An unoptimized program and a library that it uses load their common
+        // dependencies the same way, so the executable can start from the
+        // library's loaded graph.
+        let build_prefix = !check
             && !options.optimized()
-            && (whole_program || (kind == CrateType::Lib && metadata_only));
+            && (defer_closures && (whole_program || kind == CrateType::Lib) || defer_link_closures);
         let split_archives = kind == CrateType::Bin
             && defer_functions
             && std::env::var_os("FLUX_EXPERIMENT_SPLIT_LINK_ARCHIVES").is_some();
@@ -176,6 +175,8 @@ pub(super) struct LoadedDependencies<'a> {
     pub(super) demand_inputs: Option<semantic::DependencyInputs>,
     /// What an object of shared instances is built from.
     pub(super) shared_inputs: Option<std::sync::Arc<semantic::DependencyInputs>>,
+    /// The part of the graph of `shared_inputs` that a library already loaded.
+    pub(super) shared_prefix: Option<semantic::ImportPrefix>,
     pub(super) check_dependencies: Option<CheckDependencies>,
     pub(super) body_checksums: Option<Vec<u8>>,
     pub(super) delta_checksum: Option<Vec<u8>>,
@@ -388,6 +389,7 @@ pub(super) fn load_dependency_stage<'a>(
                 state.sigs = types.signatures().fork_for_extension();
                 Some((state, imports.mir))
             });
+            let mut shared_prefix = None;
             let (state, check_dependencies) = if let Some((state, mir)) = checked_graph {
                 if options.timings {
                     eprintln!("reused checked dependency graph for {}", input.name);
@@ -420,27 +422,33 @@ pub(super) fn load_dependency_stage<'a>(
             } else {
                 let mut state = if (check || native_prefix || build_prefix)
                     && !defer_ir
-                    && let Some((prefix, count)) = libraries
+                    && let Some(mut prefix) = libraries
                         .cache
                         .and_then(|cache| cache.take_import_prefix(output, &dependencies))
                 {
+                    let count = prefix.archives();
                     if options.timings {
                         let mode = if check {
                             "checked"
-                        } else if build_prefix {
-                            "loaded"
-                        } else {
+                        } else if native_prefix {
                             "native"
+                        } else {
+                            "loaded"
                         };
                         eprintln!(
                             "reused {count} {mode} dependency archives for {}",
                             input.name
                         );
                     }
-                    let mut extended = prefix.load_import_suffix(
+                    if keep_shared {
+                        // Only the object of shared instances needs to know
+                        // what the dependencies' objects require.
+                        shared_prefix = prefix.fork();
+                        prefix.only_count_requirements();
+                    }
+                    let mut extended = prefix.load_suffix(
                         &dependencies,
                         defer_functions,
-                        count,
                         defer_closures || defer_link_closures,
                     )?;
                     if defer_link_closures {
@@ -547,6 +555,7 @@ pub(super) fn load_dependency_stage<'a>(
                 specialization_checksums,
                 demand_inputs,
                 shared_inputs,
+                shared_prefix,
                 check_dependencies,
                 body_checksums,
                 delta_checksum,

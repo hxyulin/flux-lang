@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use flux_hir::{CrateId, ItemTree, ModuleId};
+use flux_hir::{CrateId, ItemTree, ModuleId, Owner};
 use flux_mir::mono::Instance;
 use flux_ty::{ClosureOwner, Ty, TyKind};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -52,14 +52,22 @@ impl<'a> SharedInstances<'a> {
     /// Whether an object of shared instances can define `instance`.
     pub(super) fn can_define(&self, instance: Instance) -> bool {
         let function = &self.items.functions[instance.function];
+        // The compiler makes the body of some trait methods, such as the call
+        // of a closure through a reference.
+        let has_body = function.has_body || matches!(function.owner, Some(Owner::Trait(_)));
         // A linker name selects between definitions of the whole program.
         !function.is_extern
-            && function.has_body
+            && has_body
             && function.intrinsic.is_none()
             && function.link_name.is_none()
             && !runtime_fallback(self.items, function)
-            && !self.is_own(function.loc.module)
-            && instance.args.iter().all(|&ty| self.shares(ty))
+            && self.is_shared(instance)
+    }
+
+    /// Whether `instance` names nothing of the crates.
+    pub(super) fn is_shared(&self, instance: Instance) -> bool {
+        let function = &self.items.functions[instance.function];
+        !self.is_own(function.loc.module) && instance.args.iter().all(|&ty| self.shares(ty))
     }
 
     /// The admitted instances among `collected`, in its order.

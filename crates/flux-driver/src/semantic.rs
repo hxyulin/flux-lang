@@ -2096,7 +2096,7 @@ mod dependency_tests {
         let retained = Arc::downgrade(&object);
         drop(object);
         assert!(retained.upgrade().is_some());
-        *LAST_IMPORT_PREFIX.lock().unwrap() = Some(SavedImportPrefix {
+        *LAST_IMPORT_PREFIX.lock().unwrap() = Some(ImportPrefix {
             archives: 1,
             checksums: exact.to_vec(),
             state: DependencyState::new().unwrap(),
@@ -3308,7 +3308,7 @@ impl DependencyState {
             self.load_range(inputs, 0..count, (false, true, false, true), None)?
         };
         if let Some(prefix) = state.fork_prefix() {
-            let saved = SavedImportPrefix {
+            let saved = ImportPrefix {
                 checksums,
                 archives: count,
                 state: prefix,
@@ -3683,7 +3683,7 @@ pub struct FreshArtifacts {
     cold_check: std::sync::OnceLock<ColdCheckRetention>,
     staged_archive: Option<std::sync::Mutex<Option<staged_archive::StagedArchive>>>,
     rebound: std::sync::OnceLock<ReboundArchives>,
-    import_prefix: std::sync::OnceLock<ImportPrefix>,
+    import_prefix: std::sync::OnceLock<PlannedPrefix>,
 }
 
 struct ColdCheckRetention {
@@ -3691,10 +3691,10 @@ struct ColdCheckRetention {
     shared: std::collections::BTreeSet<PathBuf>,
 }
 
-struct ImportPrefix {
+struct PlannedPrefix {
     producer: std::path::PathBuf,
     consumer: std::path::PathBuf,
-    saved: std::sync::Mutex<Option<SavedImportPrefix>>,
+    saved: std::sync::Mutex<Option<ImportPrefix>>,
 }
 
 fn incremental_check_enabled() -> bool {
@@ -3702,13 +3702,44 @@ fn incremental_check_enabled() -> bool {
         && std::env::var_os("FLUX_EXPERIMENT_CHECK_PREFIX_CACHE").is_some()
 }
 
-static LAST_IMPORT_PREFIX: std::sync::Mutex<Option<SavedImportPrefix>> =
-    std::sync::Mutex::new(None);
+static LAST_IMPORT_PREFIX: std::sync::Mutex<Option<ImportPrefix>> = std::sync::Mutex::new(None);
 
-struct SavedImportPrefix {
+/// The loaded graph of the first of a crate's dependencies.
+pub(crate) struct ImportPrefix {
     checksums: Vec<u8>,
     archives: usize,
     state: DependencyState,
+}
+
+impl ImportPrefix {
+    /// How many archives of the crate it stands for.
+    pub(crate) fn archives(&self) -> usize {
+        self.archives
+    }
+
+    pub(crate) fn fork(&mut self) -> Option<Self> {
+        Some(Self {
+            checksums: self.checksums.clone(),
+            archives: self.archives,
+            state: self.state.fork_prefix()?,
+        })
+    }
+
+    /// See [`DependencyState::count_requirements`].
+    pub(crate) fn only_count_requirements(&mut self) {
+        self.state.count_requirements = true;
+        self.state.required_instances = Vec::new();
+    }
+
+    /// Loads the rest of `inputs`.
+    pub(crate) fn load_suffix(
+        self,
+        inputs: &DependencyInputs,
+        defer_functions: bool,
+        defer_closures: bool,
+    ) -> Result<DependencyState, String> {
+        (self.state).load_import_suffix(inputs, defer_functions, self.archives, defer_closures)
+    }
 }
 
 struct StampedArtifact {
@@ -4047,10 +4078,11 @@ impl FreshArtifacts {
             .is_some_and(|prefix| prefix.producer == output)
     }
 
-    /// Share dependency imports between a package library and its binary
-    /// for this request only. The consumer still opens its own archives.
+    /// Share dependency imports between a library and an executable that
+    /// uses it, for this request only. The consumer still opens its own
+    /// archives.
     pub fn plan_import_prefix(&self, producer: &std::path::Path, consumer: &std::path::Path) {
-        self.import_prefix.get_or_init(|| ImportPrefix {
+        self.import_prefix.get_or_init(|| PlannedPrefix {
             producer: producer.to_owned(),
             consumer: consumer.to_owned(),
             saved: Default::default(),
@@ -4073,7 +4105,7 @@ impl FreshArtifacts {
         if inputs.artifacts.is_empty() {
             return;
         }
-        let copy = state.fork_prefix().map(|state| SavedImportPrefix {
+        let copy = state.fork_prefix().map(|state| ImportPrefix {
             checksums: inputs.checksums(),
             archives: inputs.artifacts.len(),
             state,
@@ -4085,7 +4117,7 @@ impl FreshArtifacts {
         &self,
         output: &std::path::Path,
         inputs: &DependencyInputs,
-    ) -> Option<(DependencyState, usize)> {
+    ) -> Option<ImportPrefix> {
         let prefix = self
             .import_prefix
             .get()
@@ -4100,7 +4132,7 @@ impl FreshArtifacts {
         (saved.archives < inputs.artifacts.len()
             && saved.state.mir.panic_strategy == flux_metadata::builtins::selected_strategy()
             && inputs.checksums().starts_with(&saved.checksums))
-        .then_some((saved.state, saved.archives))
+        .then_some(saved)
     }
 
     pub fn output_lock(&self, path: &std::path::Path) -> OutputLock {
