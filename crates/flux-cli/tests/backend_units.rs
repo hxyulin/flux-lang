@@ -911,11 +911,13 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
         assert_eq!(actual.stdout, b"30 2 25 n0,n1,n2\ndropped 3\n", "{mode:?}");
         String::from_utf8(output.stderr).unwrap()
     };
+    // Each mode keeps an archive of the library under a name of its own, so
+    // the last build wrote the newest one.
     let object = || {
         let library = std::fs::read_dir(root.join("target/flux/release/deps"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .find(|path| {
+            .filter(|path| {
                 path.extension().is_some_and(|e| e == "flib")
                     && path
                         .file_name()
@@ -923,6 +925,7 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
                         .to_string_lossy()
                         .contains("helper")
             })
+            .max_by_key(|path| path.metadata().unwrap().modified().unwrap())
             .expect("the library's archive");
         let archive = flux_cli::flib::Archive::decode(&std::fs::read(library).unwrap()).unwrap();
         archive.object
