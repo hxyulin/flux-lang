@@ -85,10 +85,13 @@ constant evaluation.
 The first executable of a build compiles the libraries. Executables that need
 no other library then compile beside each other: at most one for every three
 jobs, each with an equal share of them, and all borrow idle slots from one
-pool. They start only while the library files that they read stay below
-256 MiB together, because each holds its whole program in memory. Checks run
-beside each other in the same way, without that limit. A daemon handles
-executables in turn, since it keeps the state of the last one.
+pool. In a release build they start as soon as the libraries are built, beside
+the first one. Without optimization they start when the first one is done,
+because it also compiles the instances that the others link. They start only
+while the library files that they read stay below 256 MiB together, because each
+holds its whole program in memory. Checks run beside each other in the same way,
+without that limit. A daemon handles executables in turn, since it keeps the
+state of the last one.
 Tests run when all executables are built, and documentation tests run last.
 
 Freshness records reuse complete crate artifacts and executables. Release

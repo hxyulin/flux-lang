@@ -538,6 +538,7 @@ pub(crate) fn run(
         &BTreeMap::new(),
         None,
         None,
+        None,
     )
 }
 
@@ -553,6 +554,7 @@ pub(super) fn run_with_early_libraries(
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
     graph: Option<preflight::Probe<'_>>,
     late: Option<LateSources<'_>>,
+    beside: Option<&Beside<'_>>,
 ) -> Result<ExitCode, String> {
     let parent = output.parent().ok_or("build output has no parent")?;
     let artifacts = FreshArtifacts::for_package_outputs(parent, output);
@@ -567,6 +569,7 @@ pub(super) fn run_with_early_libraries(
             optimize_root: false,
             early_libraries,
             late,
+            beside,
             mode: Mode::Build(graph),
         },
         options,
@@ -606,6 +609,7 @@ pub(super) fn check(
             optimize_root: false,
             early_libraries: &BTreeMap::new(),
             late: None,
+            beside: None,
             mode: Mode::Check(target.graph),
         },
         options,
@@ -637,6 +641,7 @@ pub(super) fn run_script(
             optimize_root: options.optimize_build_script,
             early_libraries: &BTreeMap::new(),
             late: None,
+            beside: None,
             mode: Mode::Build(None),
         },
         BuildOptions {
@@ -659,6 +664,15 @@ pub(super) enum Mode<'scope> {
     Check(Option<check_graph::Probe<'scope>>),
 }
 
+/// How an executable makes room for others that need no library besides its
+/// own.
+pub(super) struct Beside<'a> {
+    /// Called when its libraries are built, so that the others can start.
+    pub(super) libraries_built: &'a (dyn Fn() + Sync),
+    /// Its job slots from then on.
+    pub(super) jobs: usize,
+}
+
 struct Destination<'a, 'scope> {
     output: &'a Path,
     dependencies: &'a Path,
@@ -667,6 +681,7 @@ struct Destination<'a, 'scope> {
     optimize_root: bool,
     early_libraries: &'a BTreeMap<PathBuf, PathBuf>,
     late: Option<LateSources<'a>>,
+    beside: Option<&'a Beside<'a>>,
     mode: Mode<'scope>,
 }
 
@@ -681,6 +696,7 @@ fn run_in_directory(
         optimize_root,
         early_libraries,
         late,
+        beside,
         mode,
     }: Destination<'_, '_>,
     options: BuildOptions,
@@ -1547,7 +1563,11 @@ fn run_in_directory(
                         && !started.contains(&root)
                         && started.len() + 1 == requests.len();
                     let producer = specialization_producer == Some(index);
-                    let workers = if tail_dependency
+                    let workers = if index == root
+                        && let Some(beside) = beside
+                    {
+                        beside.jobs.min(jobs)
+                    } else if tail_dependency
                         || sole_ready_library
                         || producer
                         || (index == root && done.len() + 1 == requests.len())
@@ -1567,6 +1587,9 @@ fn run_in_directory(
                             std::fs::rename(&path, output)
                                 .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
                             artifacts.publish_staged_archive(&path, output);
+                        }
+                        if let Some(beside) = beside {
+                            (beside.libraries_built)();
                         }
                     }
                     let early_inputs = if let Some(dir) = &scratch

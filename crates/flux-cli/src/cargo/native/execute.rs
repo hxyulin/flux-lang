@@ -855,6 +855,7 @@ pub(super) fn run<'scope>(
                                     &OnceLock::new(),
                                     &BTreeMap::new(),
                                     Some(late),
+                                    None,
                                 )
                             })
                             .map_err(|error| format!("cannot start the target graph: {error}"))?,
@@ -989,6 +990,7 @@ pub(super) fn run<'scope>(
                     super::build::Mode::Check(Some(graph)),
                     &macro_server,
                     &early_libraries,
+                    None,
                     None,
                 );
             }
@@ -2654,11 +2656,20 @@ fn compile_plan(
             failed |= run_tests(prepared, options, cli, std::mem::take(&mut tests))?;
         }
         let mut beside = 1;
+        let libraries_built = libraries(root).all(|library| built.contains(&library));
         if jobs > 1 && !crate::daemon::serving() {
             let mut paths: BTreeSet<_> = tests.iter().map(|&test| path(test)).collect();
+            // Optimized executables share their compiled units, so the others
+            // can compile beside the first one, once it has built the
+            // libraries. Without optimization the first one also compiles
+            // the instances that the others link.
+            let mut available = built.clone();
+            if executable(root) && options.release() && !cli.check_mode {
+                available.extend(libraries(root));
+            }
             let mut ready = |root: usize| {
                 executable(root)
-                    && libraries(root).all(|library| built.contains(&library))
+                    && libraries(root).all(|library| available.contains(&library))
                     && paths.insert(path(root))
             };
             beside = (roots.iter().take_while(|&&root| ready(root)).count()).max(1);
@@ -2669,6 +2680,7 @@ fn compile_plan(
             compile_roots(
                 prepared,
                 now,
+                libraries_built,
                 options,
                 jobs,
                 cli.check_mode,
@@ -2676,7 +2688,7 @@ fn compile_plan(
                 early_libraries,
             )?
         } else {
-            let status = compile_one_root(
+            compile_one_root(
                 prepared,
                 root,
                 options,
@@ -2684,12 +2696,11 @@ fn compile_plan(
                 cli,
                 macro_server,
                 early_libraries,
-            )?;
-            if executable(root) {
-                built.extend(libraries(root));
-            }
-            status
+            )?
         };
+        if executable(root) {
+            built.extend(libraries(root));
+        }
         if status != ExitCode::SUCCESS {
             return Ok(status);
         }
@@ -2758,16 +2769,49 @@ fn compile_one_root(
             macro_server,
             early_libraries,
             None,
+            None,
         )
     })
 }
 
-/// Compiles or checks executables whose libraries are all built beside each other. Much
-/// of the work on one program runs on one thread, so each gets a share of the
-/// job slots and borrows what the others leave idle.
+/// Whether the libraries of several executables are built. The executable that
+/// builds them opens the gate, and the others wait at it.
+#[derive(Default)]
+struct Libraries {
+    built: std::sync::Mutex<Option<bool>>,
+    changed: std::sync::Condvar,
+}
+
+impl Libraries {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<bool>> {
+        (self.built.lock()).unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lets the others start, or go home if there is nothing to start from.
+    /// Only the first call counts.
+    fn finish(&self, built: bool) {
+        self.lock().get_or_insert(built);
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) -> bool {
+        (self.changed)
+            .wait_while(self.lock(), |built| built.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expect("waited for the libraries")
+    }
+}
+
+/// Compiles or checks executables beside each other. Their libraries are all
+/// built, or the first one builds them with every job slot and the others
+/// start when it is done with that. Much of the work on one program runs on
+/// one thread, so each gets a share of the job slots and borrows what the
+/// others leave idle.
+#[allow(clippy::too_many_arguments)]
 fn compile_roots(
     prepared: &Prepared<'_>,
     roots: &[usize],
+    libraries_built: bool,
     options: crate::BuildOptions,
     jobs: usize,
     check: bool,
@@ -2781,14 +2825,39 @@ fn compile_roots(
     let next = AtomicUsize::new(0);
     let statuses = std::sync::Mutex::new(BTreeMap::new());
     let strategy = crate::builtins::selected_strategy();
+    let share = (jobs / builders).max(1);
+    let libraries = Libraries::default();
+    if libraries_built {
+        libraries.finish(true);
+    }
+    let beside = super::build::Beside {
+        libraries_built: &|| libraries.finish(true),
+        jobs: share,
+    };
     let build = || {
-        while let Some(&root) = roots.get(next.fetch_add(1, Ordering::Relaxed)) {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&root) = roots.get(index) else {
+                break;
+            };
+            let builds_libraries = index == 0 && !libraries_built;
+            if !builds_libraries && !libraries.wait() {
+                break;
+            }
+            // Also when its build panics, the others do not wait for ever.
+            struct Failed<'a>(&'a Libraries);
+            impl Drop for Failed<'_> {
+                fn drop(&mut self) {
+                    self.0.finish(false);
+                }
+            }
+            let failed = builds_libraries.then(|| Failed(&libraries));
             let status = crate::builtins::strategy_scope(strategy).and_then(|_strategy| {
                 compile_root(
                     prepared,
                     root,
                     options,
-                    (jobs / builders).max(1),
+                    if builds_libraries { jobs } else { share },
                     if check {
                         super::build::Mode::Check(None)
                     } else {
@@ -2797,15 +2866,20 @@ fn compile_roots(
                     macro_server,
                     early_libraries,
                     None,
+                    builds_libraries.then_some(&beside),
                 )
             });
-            if !status
+            if status
                 .as_ref()
                 .is_ok_and(|status| *status == ExitCode::SUCCESS)
             {
+                // It also finishes without a start when nothing changed.
+                libraries.finish(true);
+            } else {
                 // Later roots do not start. Those that compile now finish.
                 next.store(roots.len(), Ordering::Relaxed);
             }
+            drop(failed);
             (statuses.lock().expect("root status lock poisoned")).insert(root, status);
         }
     };
@@ -3040,6 +3114,7 @@ fn compile_root(
     macro_server: &OnceLock<Result<PathBuf>>,
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
     late_hosts: Option<LateHosts>,
+    beside: Option<&super::build::Beside<'_>>,
 ) -> Result<ExitCode> {
     let plan = prepared.plan;
     if plan.units[root_unit].target.kind == "proc-macro" {
@@ -3281,6 +3356,7 @@ fn compile_root(
         early_libraries,
         graph,
         late,
+        beside,
     )
 }
 
