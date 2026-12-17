@@ -144,7 +144,7 @@ pub fn lend<T>(slots: usize, wait: impl FnOnce() -> T) -> T {
 }
 
 /// Threads that lowering and one backend unit can use well.
-const MOST_THREADS: usize = 8;
+pub const MOST_THREADS: usize = 8;
 
 /// Runs a phase that divides its work by [`limit`] with the slots of this job
 /// and with idle ones. It waits at most `wait` for each slot.

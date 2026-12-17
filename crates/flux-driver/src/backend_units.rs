@@ -1,6 +1,7 @@
 //! Compiles one binary as several cached units under the native graph's worker budget.
 
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
@@ -72,6 +73,9 @@ pub(crate) fn summarized_instances(units: NonZeroUsize) -> Result<usize, String>
         (_, None) => Program::Whole { lto: false }.min_functions(false),
     })
 }
+
+/// What an edit leaves to compile. More units than this are a new program.
+const FEW_UNITS: usize = 8;
 
 /// The lowering summaries that a program's last build stored, read on a
 /// thread of their own while the program's front end runs.
@@ -602,6 +606,9 @@ pub(crate) fn compile_program_files(
                 eprintln!("partition planning borrowed {} workers", helpers.len());
             }
             flux_codegen::workers::with_limit(workers + helpers.len(), plan)
+        } else if matches!(kind, Program::Whole { .. }) {
+            // Smaller executables of the build may be done by now.
+            flux_codegen::workers::with_idle_slots(std::time::Duration::ZERO, plan)
         } else {
             plan()
         }
@@ -701,7 +708,7 @@ pub(crate) fn compile_program_files(
         Owned(flux_codegen::OwnedPartition),
     }
     // A rebuild after an edit compiles a few units; name them and their sizes.
-    let counts: Vec<(usize, usize)> = if timings && missing.len() <= 8 {
+    let counts: Vec<(usize, usize)> = if timings && missing.len() <= FEW_UNITS {
         (0..program.len())
             .map(|unit| program.function_counts(unit))
             .collect()
@@ -804,8 +811,28 @@ pub(crate) fn compile_program_files(
         Units::Borrowed(program)
     };
     let total: usize = missing.iter().map(|&(weight, _)| weight).sum();
-    let jobs = workers.min(missing.len()).max(1);
-    let threads = Threads::new(workers);
+    // An edit leaves a few units. They are done soon, so a program that
+    // compiles beside others takes the slots that those leave idle.
+    let idle: Vec<_> = if matches!(kind, Program::Whole { .. }) && missing.len() <= FEW_UNITS {
+        (workers..missing.len() * flux_codegen::workers::MOST_THREADS)
+            .map_while(|_| flux_codegen::workers::borrow(std::time::Duration::ZERO))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let capacity = workers + idle.len();
+    let jobs = capacity.min(missing.len()).max(1);
+    let threads = Threads::new(capacity);
+    let share = |weight: usize| {
+        let share = (weight * capacity).div_ceil(total.max(1)).max(1);
+        if jobs < missing.len() {
+            share..=share
+        } else {
+            // All units start at once: the largest leaves a thread for each
+            // of the others, and those take what is left.
+            1..=share.min(capacity + 1 - jobs)
+        }
+    };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(missing.len()));
     let compile = |unit: usize| {
@@ -847,8 +874,7 @@ pub(crate) fn compile_program_files(
         for _ in 0..jobs {
             let work = || {
                 while let Some(&(weight, unit)) = claim() {
-                    let share = (weight * workers).div_ceil(total.max(1));
-                    threads.run(share, || compile(unit));
+                    threads.run(share(weight), || compile(unit));
                 }
             };
             std::thread::Builder::new()
@@ -875,6 +901,7 @@ pub(crate) fn compile_program_files(
         }
         Ok(())
     })?;
+    drop(idle);
     for (unit, result, file) in results.into_inner().expect("backend results lock poisoned") {
         objects[unit] = Some(result.map_err(|e| e.to_string())?);
         files[unit] = file;
@@ -947,8 +974,9 @@ impl Threads {
         }
     }
 
-    /// Waits for `share` threads and runs `work` with them.
-    fn run<T>(&self, share: usize, work: impl FnOnce() -> T) -> T {
+    /// Waits until as many threads as the start of `share` are idle, and runs
+    /// `work` with at most as many as its end.
+    fn run<T>(&self, share: RangeInclusive<usize>, work: impl FnOnce() -> T) -> T {
         struct Release<'a>(&'a Threads, usize);
         impl Drop for Release<'_> {
             fn drop(&mut self) {
@@ -956,12 +984,13 @@ impl Threads {
                 self.0.released.notify_all();
             }
         }
-        let share = share.clamp(1, self.count);
+        let least = (*share.start()).min(self.count);
         let idle = self.idle.lock().expect("thread count lock poisoned");
         let mut idle = self
             .released
-            .wait_while(idle, |idle| *idle < share)
+            .wait_while(idle, |idle| *idle < least)
             .expect("thread count lock poisoned");
+        let share = (*share.end()).min(*idle);
         *idle -= share;
         drop(idle);
         let _release = Release(self, share);
