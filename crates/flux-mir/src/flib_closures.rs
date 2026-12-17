@@ -60,31 +60,39 @@ pub(super) fn encode(
     let indexed = items.is_some();
     (if indexed { INDEXED_HEADER } else { HEADER }).encode(e)?;
     rows.len().encode(e)?;
+    let encode_group = |group: &[ClosureRef<'_>], record: &mut Encoder| {
+        if let Some(items) = items {
+            for (key, _) in group {
+                key.encode(record)?;
+            }
+            Summary::collect(items, group.iter().copied()).encode(record)?;
+        }
+        for (key, body) in group {
+            if !indexed {
+                key.encode(record)?;
+            }
+            encode_stripped_body(body, record)?;
+        }
+        Ok(())
+    };
+    let Some(recording) = recording else {
+        return e.independent_groups(
+            rows.len().div_ceil(GROUP_SIZE),
+            flux_hir::workers::limit().get(),
+            |_, _| Ok(()),
+            |index, record| {
+                let start = index * GROUP_SIZE;
+                encode_group(&rows[start..rows.len().min(start + GROUP_SIZE)], record)
+            },
+        );
+    };
     let keys = || rows.iter().map(|&(key, _)| *key);
-    let previous = recording
-        .as_ref()
-        .and_then(|recording| recording.previous.as_ref())
-        .filter(|previous| {
-            indexed == previous.encoded.indexed && keys().eq(previous.encoded.keys.iter().copied())
-        });
+    let previous = recording.previous.as_ref().filter(|previous| {
+        indexed == previous.encoded.indexed && keys().eq(previous.encoded.keys.iter().copied())
+    });
     let mut groups = Vec::new();
     let mut reused = 0;
     for (index, group) in rows.chunks(GROUP_SIZE).enumerate() {
-        let encode = |record: &mut Encoder| {
-            if let Some(items) = items {
-                for (key, _) in group {
-                    key.encode(record)?;
-                }
-                Summary::collect(items, group.iter().copied()).encode(record)?;
-            }
-            for (key, body) in group {
-                if !indexed {
-                    key.encode(record)?;
-                }
-                encode_stripped_body(body, record)?;
-            }
-            Ok(())
-        };
         if let Some(previous) = previous.filter(|previous| {
             group.iter().all(|(key, _)| {
                 !matches!(key.0.owner, ClosureOwner::Function(owner) if previous.changed.contains(&owner))
@@ -92,20 +100,16 @@ pub(super) fn encode(
         }) {
             groups.push(e.copy_record_group(previous.bytes, &previous.encoded.groups[index])?);
             reused += 1;
-        } else if recording.is_some() {
-            groups.push(e.record_group(encode)?);
         } else {
-            e.independent_records(encode)?;
+            groups.push(e.record_group(|record| encode_group(group, record))?);
         }
     }
-    if let Some(recording) = recording {
-        recording.encoded = Some(EncodedGroups {
-            indexed,
-            keys: keys().collect(),
-            groups,
-            reused,
-        });
-    }
+    recording.encoded = Some(EncodedGroups {
+        indexed,
+        keys: keys().collect(),
+        groups,
+        reused,
+    });
     Ok(())
 }
 

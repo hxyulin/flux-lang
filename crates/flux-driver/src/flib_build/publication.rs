@@ -42,7 +42,7 @@ pub(super) struct LibraryOutput<'a> {
     pub mir: &'a flux_mir::FileMir,
     pub published: [u8; 32],
     pub object_requirements: Vec<flux_ty::Instance>,
-    pub function_summary: &'a std::cell::OnceCell<Option<flux_mir::imported::FunctionSummary>>,
+    pub function_summary: &'a std::sync::OnceLock<Option<flux_mir::imported::FunctionSummary>>,
     pub native_namespace: Option<[u8; 32]>,
 }
 
@@ -250,7 +250,14 @@ impl Publication<'_> {
                 } else {
                     drop(sections);
                 }
-                archive.map_or(Ok(()), |archive| archive.write_atomic(destination))
+                match archive {
+                    Some(archive) if check_cache && crate::flib::use_check_cache_sync() => {
+                        let bytes = archive.encode().map_err(|e| e.to_string())?;
+                        crate::flib::write_check_cache(destination, &bytes)
+                    }
+                    Some(archive) => archive.write_atomic(destination),
+                    None => Ok(()),
+                }
             } else {
                 let checked = CheckedCrate {
                     items: &hir.items,

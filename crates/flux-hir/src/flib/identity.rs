@@ -254,12 +254,7 @@ impl CrateIndices {
             if indices.len() > 1usize << shift {
                 return Err(Error("too many artifact items"));
             }
-            for (local, &source) in indices.iter().enumerate() {
-                map.insert(kind, source, (slot << shift) | local as u32);
-                if slot == 0 {
-                    map.mark_owned(kind, source);
-                }
-            }
+            map.insert_rows(kind, indices, slot << shift, slot == 0);
         }
         for &(file, start, end) in &self.source_ranges {
             map.add_source_range(file, start, end);

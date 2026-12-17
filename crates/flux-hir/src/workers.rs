@@ -184,6 +184,44 @@ pub fn share<T: Send>(
     })
 }
 
+/// Runs `first` on this thread and `second` beside it, if the job has another
+/// slot or borrows an idle one, and after it otherwise. Each gets half of the
+/// job's slots.
+pub fn join<A, B: Send>(first: impl FnOnce() -> A, second: impl FnOnce() -> B + Send) -> (A, B) {
+    let own = limit().get();
+    let slot = if own > 1 {
+        None
+    } else if let Some(slot) = borrow(Duration::ZERO) {
+        Some(slot)
+    } else {
+        return (first(), second());
+    };
+    let others = own / 2;
+    // A thread that does not start leaves `second` to this one.
+    let second = Mutex::new(Some(second));
+    let run = |limit| {
+        let second = second.lock().unwrap_or_else(PoisonError::into_inner).take();
+        second.map(|second| with_limit(limit, second))
+    };
+    std::thread::scope(|scope| {
+        let helper = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let _slot = slot;
+                run(others)
+            });
+        let Ok(helper) = helper else {
+            let first = first();
+            return (first, run(own).expect("no helper took the second job"));
+        };
+        let first = with_limit(own - others, first);
+        let second = helper
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (first, second.expect("the helper ran the second job"))
+    })
+}
+
 /// The pool belongs to the process, and tests run on several threads.
 #[cfg(test)]
 pub(crate) static GRAPH: Mutex<()> = Mutex::new(());
@@ -305,6 +343,23 @@ mod tests {
             }
         });
         assert!(helpers >= 5, "{helpers}");
+        assert_eq!(pool().borrowed, 0);
+    }
+
+    #[test]
+    fn joined_jobs_share_the_slots_of_their_caller() {
+        let _graph = GRAPH.lock().unwrap_or_else(PoisonError::into_inner);
+        let here = || (std::thread::current().id(), limit().get());
+        let this = std::thread::current().id();
+        assert_eq!(join(here, here), ((this, 1), (this, 1)), "no slot is idle");
+        let (first, second) = with_limit(5, || join(here, here));
+        assert_eq!((first, second.1), ((this, 3), 2));
+        assert_ne!(second.0, this);
+        let _pool = open_pool(2);
+        reserve(1);
+        let (first, second) = join(here, here);
+        assert_eq!((first, second.1), ((this, 1), 1));
+        assert_ne!(second.0, this);
         assert_eq!(pool().borrowed, 0);
     }
 

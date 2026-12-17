@@ -619,10 +619,7 @@ pub fn write_cache(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 /// file before renaming it without flushing the whole device per crate.
 pub fn write_check_cache(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    if !cfg!(target_vendor = "apple")
-        || !crate::env::daemon_serving()
-        || std::env::var_os("FLUX_EXPERIMENT_SYNC_CHECK_CACHE").is_none()
-    {
+    if !use_check_cache_sync() {
         return write_atomic(path, bytes);
     }
     replace_file(path, false, |file| {
@@ -632,6 +629,13 @@ pub fn write_check_cache(path: &std::path::Path, bytes: &[u8]) -> std::io::Resul
         })?;
         Ok(())
     })
+}
+
+/// Whether [`write_check_cache`] differs from [`write_atomic`].
+pub fn use_check_cache_sync() -> bool {
+    cfg!(target_vendor = "apple")
+        && crate::env::daemon_serving()
+        && std::env::var_os("FLUX_EXPERIMENT_SYNC_CHECK_CACHE").is_some()
 }
 
 /// Uses ordinary file synchronization for regenerable staged dependencies.

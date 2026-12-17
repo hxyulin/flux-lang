@@ -84,12 +84,13 @@ enum CompactMappings {
 /// Explicit mappings between process and artifact-local indices.
 #[derive(Debug, Clone, Default)]
 pub struct IdMap {
-    entries: FxHashMap<(IdKind, u32), u32>,
+    // Encoders on several threads share one crate's mappings.
+    entries: Arc<FxHashMap<(IdKind, u32), u32>>,
     // Independent section and MIR chunk readers share these immutable rows.
     compact: Option<Arc<CompactMappings>>,
     extra_slot_bits: u32,
     strict: bool,
-    owned: FxHashSet<(IdKind, u32)>,
+    owned: Arc<FxHashSet<(IdKind, u32)>>,
     source_ranges: Vec<(u32, u32, u32)>,
 }
 impl IdMap {
@@ -138,7 +139,19 @@ impl IdMap {
     /// Records one reference mapping.
     pub fn insert(&mut self, kind: IdKind, from: u32, to: u32) {
         self.expand_compact();
-        self.entries.insert((kind, from), to);
+        Arc::make_mut(&mut self.entries).insert((kind, from), to);
+    }
+
+    /// Maps each of `sources` to its position counted from `first`, and marks
+    /// it as this artifact's own item if `owned`.
+    pub(super) fn insert_rows(&mut self, kind: IdKind, sources: &[u32], first: u32, owned: bool) {
+        self.expand_compact();
+        Arc::make_mut(&mut self.entries).extend(
+            (sources.iter().enumerate()).map(|(local, &from)| ((kind, from), first | local as u32)),
+        );
+        if owned {
+            Arc::make_mut(&mut self.owned).extend(sources.iter().map(|&from| (kind, from)));
+        }
     }
 
     /// Installs a vacant wire slot whose rows are strictly increasing.
@@ -242,8 +255,8 @@ impl IdMap {
                 extra_slot_bits: self.extra_slot_bits,
                 ..Self::default()
             };
-            self.entries.extend(old.mappings());
-            self.owned.extend(old.owned_entries());
+            Arc::make_mut(&mut self.entries).extend(old.mappings());
+            Arc::make_mut(&mut self.owned).extend(old.owned_entries());
         }
     }
     /// Registers the process coordinates of an included diagnostic source.
@@ -264,7 +277,7 @@ impl IdMap {
         self.strict
     }
     pub fn mark_owned(&mut self, kind: IdKind, index: u32) {
-        self.owned.insert((kind, index));
+        Arc::make_mut(&mut self.owned).insert((kind, index));
     }
     pub fn contains_owned(&self, kind: IdKind, index: u32) -> bool {
         self.owned.contains(&(kind, index))
@@ -278,8 +291,8 @@ impl IdMap {
     }
     pub fn extend(&mut self, other: &Self) {
         self.expand_compact();
-        self.entries.extend(other.mappings());
-        self.owned.extend(other.owned_entries());
+        Arc::make_mut(&mut self.entries).extend(other.mappings());
+        Arc::make_mut(&mut self.owned).extend(other.owned_entries());
         self.source_ranges
             .extend(other.source_ranges.iter().copied());
     }
@@ -301,12 +314,13 @@ impl IdMap {
     /// Returns the inverse mapping, rejecting ambiguous destination indices.
     pub fn inverse(&self) -> Result<Self, Error> {
         let mut result = self.empty_strict();
+        let entries = Arc::make_mut(&mut result.entries);
         for ((kind, from), to) in self.mappings() {
-            if result.entries.insert((kind, to), from).is_some() {
+            if entries.insert((kind, to), from).is_some() {
                 return Err(Error("duplicate item reference"));
             }
         }
-        result.owned.extend(self.owned_entries());
+        Arc::make_mut(&mut result.owned).extend(self.owned_entries());
         result.source_ranges = self.source_ranges.clone();
         Ok(result)
     }

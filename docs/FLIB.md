@@ -163,14 +163,15 @@ An executable links its dependencies' code, so its own hash and freshness use
 their crate hashes. Optimized dependents copy small bodies of any function and
 inspect others, so an optimized library publishes its crate hash.
 
-The v3 source and interface hashes each bind a local SHA-256 digest to
-the length-prefixed request configuration and the dependency identities
+The v3 source hash and the v4 interface hash each bind a local SHA-256
+digest to the length-prefixed request configuration and the dependency identities
 in slot order. Package source aliases and macro origins use archive
 order. Standalone source hashes sort resolved dependencies by hash so
 that the order of extern arguments does not matter. An incremental
 build can recompute both identities after proving that a dependency
-edit leaves the local records unchanged. The archive format still stores
-only the final hashes. The compiler identity invalidates archives from
+edit leaves the local records unchanged. The local interface digest covers
+two others, of the declarations and of the code, which are computed side by
+side. The archive format still stores only the final hashes. The compiler identity invalidates archives from
 earlier compilers.
 
 ## Remapping and loading

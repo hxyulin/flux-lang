@@ -111,43 +111,49 @@ pub(super) fn encode(
     recording: Option<&mut GroupRecording<'_>>,
 ) -> Result<(), Error> {
     let ids = || bodies.iter().map(|&(id, _)| id);
-    let previous = recording
-        .as_ref()
-        .and_then(|recording| recording.previous.as_ref())
-        .filter(|previous| {
-            previous.groups.size == size && ids().eq(previous.groups.functions.iter().copied())
-        });
+    let Some(recording) = recording else {
+        let group = |index: usize| {
+            let start = index * size.rows();
+            &bodies[start..bodies.len().min(start + size.rows())]
+        };
+        return e.independent_groups(
+            bodies.len().div_ceil(size.rows()),
+            flux_hir::workers::limit().get(),
+            |index, e| group(index)[0].0.encode(e),
+            |index, record| encode_rows(group(index), record),
+        );
+    };
+    let previous = recording.previous.as_ref().filter(|previous| {
+        previous.groups.size == size && ids().eq(previous.groups.functions.iter().copied())
+    });
     let mut groups = Vec::new();
     let mut reused = 0;
     for (index, group) in bodies.chunks(size.rows()).enumerate() {
         group[0].0.encode(e)?;
-        let encode = |record: &mut Encoder| {
-            for &(id, body) in group {
-                id.encode(record)?;
-                encode_stripped_body(body, record)?;
-            }
-            Ok(())
-        };
         if let Some(previous) =
             previous.filter(|previous| group.iter().all(|(id, _)| !previous.changed.contains(id)))
         {
             groups.push(e.copy_record_group(previous.bytes, &previous.groups.groups[index])?);
             reused += 1;
-        } else if recording.is_some() {
-            groups.push(e.record_group(encode)?);
         } else {
-            e.independent_records(encode)?;
+            groups.push(e.record_group(|record| encode_rows(group, record))?);
         }
     }
-    if let Some(recording) = recording {
-        recording.encoded = Some(EncodedFunctionGroups {
-            size,
-            functions: ids().collect(),
-            groups,
-            reused,
-            tail: None,
-            reused_tail: false,
-        });
+    recording.encoded = Some(EncodedFunctionGroups {
+        size,
+        functions: ids().collect(),
+        groups,
+        reused,
+        tail: None,
+        reused_tail: false,
+    });
+    Ok(())
+}
+
+fn encode_rows(group: &[(FunctionId, &Body)], record: &mut Encoder) -> Result<(), Error> {
+    for &(id, body) in group {
+        id.encode(record)?;
+        encode_stripped_body(body, record)?;
     }
     Ok(())
 }

@@ -258,6 +258,65 @@ impl Encoder {
         self.record_group(encode).map(drop)
     }
 
+    /// Writes `count` groups with fresh reference tables, as
+    /// [`Encoder::independent_records`] does for each, on up to `workers`
+    /// threads and idle slots. `before` writes to this stream what precedes a
+    /// group.
+    pub fn independent_groups(
+        &mut self,
+        count: usize,
+        workers: usize,
+        mut before: impl FnMut(usize, &mut Encoder) -> Result<(), Error>,
+        encode: impl Fn(usize, &mut Encoder) -> Result<(), Error> + Sync,
+    ) -> Result<(), Error> {
+        /// A thread starts in less time than a group of 32 bodies takes.
+        const MIN_GROUPS_PER_WORKER: usize = 2;
+        if count < 2 * MIN_GROUPS_PER_WORKER
+            || self.omitted_ranges.is_some()
+            || self.closure_ordinals.is_some()
+            || !crate::workers::can_share(workers)
+        {
+            for index in 0..count {
+                before(index, self)?;
+                self.independent_records(|record| encode(index, record))?;
+            }
+            return Ok(());
+        }
+        let (ids, positions) = (&self.ids, &self.positions);
+        let trusted_builtin_suite = self.trusted_builtin_suite;
+        let (own, helpers) =
+            crate::workers::share(count, workers, MIN_GROUPS_PER_WORKER, |next, _| {
+                let mut groups = Vec::new();
+                while let Some(index) = next() {
+                    let mut record = Self::with_ids(ids.clone());
+                    record.trusted_builtin_suite = trusted_builtin_suite;
+                    record.positions = positions.clone();
+                    let result = encode(index, &mut record)
+                        .map(|()| (record.bytes, record.expanded_allocation_bytes));
+                    groups.push((index, result));
+                }
+                groups
+            });
+        let mut groups: Vec<_> = (0..count).map(|_| None).collect();
+        let helpers = helpers
+            .into_iter()
+            .flat_map(|groups| groups.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        for (index, group) in own.into_iter().chain(helpers) {
+            groups[index] = Some(group);
+        }
+        for (index, group) in groups.into_iter().enumerate() {
+            let (bytes, expansion) = group.expect("each group is encoded once")?;
+            before(index, self)?;
+            self.charge_allocation_expansion(expansion[0], 1)?;
+            self.charge_integer_table_expansion(expansion[1], 1)?;
+            let size = u32::try_from(bytes.len())
+                .map_err(|_| Error("metadata record group is too large"))?;
+            self.write(&size.to_le_bytes());
+            self.write(&bytes);
+        }
+        Ok(())
+    }
+
     /// Writes a fresh group and records the information needed to copy it.
     pub fn record_group(
         &mut self,

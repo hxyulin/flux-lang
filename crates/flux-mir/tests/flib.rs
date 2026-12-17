@@ -157,3 +157,32 @@ fn inline_constants_keep_checked_bodies_in_metadata() {
         assert_eq!(bytes, encoder.into_bytes(), "{name}");
     }
 }
+
+/// Function and closure groups written on several threads take the same bytes
+/// as on one, so the number of job slots never changes an artifact.
+#[test]
+fn encoding_does_not_depend_on_the_number_of_threads() {
+    let mut source = String::new();
+    for index in 0..300 {
+        source.push_str(&format!(
+            "pub fn f{index}(x: u32) -> u32 {{ let add = move |y: u32| x + y + {index}; add(1) }}\n"
+        ));
+    }
+    let (_db, _, hir) = flux_hir::lower_text("groups.rs", &source);
+    let typed = flux_mir::check_file(&hir);
+    assert!(typed.diagnostics.is_empty(), "{:?}", typed.diagnostics);
+    let mir = flux_mir::build_file(&hir, &typed);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+    let encode = |jobs| {
+        flux_hir::workers::with_limit(jobs, || {
+            let mut e = Encoder::new();
+            mir.encode_crate_flib(&mut e, true, &hir.items, &typed.sigs)
+                .unwrap();
+            e.into_bytes()
+        })
+    };
+    let one = encode(1);
+    for jobs in [2, 4, 16] {
+        assert!(one == encode(jobs), "{jobs} threads wrote other bytes");
+    }
+}

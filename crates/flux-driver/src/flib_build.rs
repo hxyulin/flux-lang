@@ -1332,15 +1332,19 @@ pub fn compile_native_pipelined(
     let retain_interface = separate_interface
         && build_configuration.is_some()
         && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_INTERFACE_REUSE").is_some();
+    let retain_mir_groups = build_configuration.is_some()
+        && body_cache.is_some()
+        && std::env::var_os("FLUX_EXPERIMENT_MIR_GROUPS").is_some();
     let reused_interface = retain_interface && previous_interface.is_some();
-    let function_summary = std::cell::OnceCell::new();
+    let function_summary = std::sync::OnceLock::new();
+    let mut pipeline_sections = None;
     let interface = if let Some(interface) = previous_interface.filter(|_| retain_interface) {
         if options.timings {
             eprintln!("reused library interface for {}", input.name);
         }
         Some(interface)
     } else if separate_interface {
-        let checked = CheckedCrate {
+        let mut checked = CheckedCrate {
             items: &hir.items,
             sigs: &typed.sigs,
             mir: &mir,
@@ -1358,17 +1362,51 @@ pub fn compile_native_pipelined(
         }
         let track_positions =
             retain_interface && std::env::var_os("FLUX_EXPERIMENT_RELOCATED_INTERFACE").is_some();
-        Some(timings.time("interface hash", || {
+        let ids = match archive_ids.take() {
+            Some(ids) => ids,
+            None => semantic::artifact_ids(&own_indices, own, &state.dependencies)?,
+        };
+        let interface_hash = |checked: &CheckedCrate<'_>, ids| {
             semantic::interface_hash(
-                &checked,
-                &own_indices,
+                checked,
+                (&own_indices, ids),
                 &configuration,
                 &function_summary,
                 |function| instantiated(&hir.items, function),
                 check,
                 track_positions,
             )
-        })?)
+        };
+        // A library that only writes metadata has nothing left to make but
+        // its archive, of which just the first section names this hash.
+        let interface = if metadata_only && object_requirements.is_empty() && !retain_mir_groups {
+            timings.time("interface hash and archive sections", || {
+                let (sections, interface) = flux_hir::workers::join(
+                    || {
+                        semantic::encode_checked_sections(
+                            &checked,
+                            &own_indices,
+                            &function_summary,
+                            Default::default(),
+                            false,
+                            native_namespace,
+                            Some(ids.clone()),
+                        )
+                    },
+                    || interface_hash(&checked, ids.clone()),
+                );
+                let interface = interface?;
+                let mut sections = sections?;
+                checked.hash = interface.hash;
+                sections.publish_as(&checked)?;
+                pipeline_sections = Some(sections);
+                Ok::<_, String>(interface)
+            })?
+        } else {
+            timings.time("interface hash", || interface_hash(&checked, ids.clone()))?
+        };
+        archive_ids = Some(ids);
+        Some(interface)
     } else {
         None
     };
@@ -1409,13 +1447,9 @@ pub fn compile_native_pipelined(
         None
     };
     let mut delta = None;
-    let mut pipeline_sections = None;
     let mut metadata_published = false;
     let stream_archive = std::env::var_os("FLUX_EXPERIMENT_STREAM_LIBRARY_ARCHIVE").is_some();
     let mut retained_sections = publication::RetainedSections::default();
-    let retain_mir_groups = build_configuration.is_some()
-        && body_cache.is_some()
-        && std::env::var_os("FLUX_EXPERIMENT_MIR_GROUPS").is_some();
     let mut library_code = None;
     let mut native_roots = None;
     let mut linked = None;
@@ -2044,7 +2078,7 @@ pub fn compile_native_pipelined(
                             .spawn_scoped(scope, || {
                                 let now = std::time::Instant::now();
                                 let sections = encode_sections(
-                                    &std::cell::OnceCell::new(),
+                                    &std::sync::OnceLock::new(),
                                     std::mem::take(&mut previous_sections),
                                 );
                                 (sections, now.elapsed())

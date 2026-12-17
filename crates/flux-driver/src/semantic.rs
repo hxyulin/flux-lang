@@ -483,14 +483,14 @@ pub struct CheckedCrate<'a> {
 /// Writes already checked metadata. This function never checks or lowers source.
 pub fn write_checked(checked: CheckedCrate<'_>) -> Result<Vec<u8>, String> {
     let indices = CrateIndices::collect(checked.items, checked.krate);
-    write_checked_with_indices(checked, &indices, &[], &std::cell::OnceCell::new(), None)
+    write_checked_with_indices(checked, &indices, &[], &std::sync::OnceLock::new(), None)
 }
 
 pub(crate) fn write_checked_with_indices(
     checked: CheckedCrate<'_>,
     indices: &CrateIndices,
     checked_dependencies: &[u8],
-    function_summary: &std::cell::OnceCell<Option<flux_mir::imported::FunctionSummary>>,
+    function_summary: &std::sync::OnceLock<Option<flux_mir::imported::FunctionSummary>>,
     native_namespace: Option<[u8; 32]>,
 ) -> Result<Vec<u8>, String> {
     let archive = encode_checked_sections(
@@ -547,6 +547,21 @@ pub(crate) struct EncodedDeclarations {
 }
 
 impl CheckedSections {
+    /// Sets the hash that dependents see, if it was not known when the
+    /// sections of `checked` were encoded.
+    pub(crate) fn publish_as(&mut self, checked: &CheckedCrate<'_>) -> Result<(), String> {
+        let identity = encode_identity(
+            checked.items.crates[checked.krate.0 as usize].name.as_str(),
+            checked.hash,
+            checked.dependencies.iter().map(|d| d.hash),
+            checked.content,
+            checked.immutable,
+        )
+        .map_err(|e| e.to_string())?;
+        self.metadata.sections[0].bytes = identity.into_bytes();
+        Ok(())
+    }
+
     pub(crate) fn archive(
         &mut self,
         object: Option<Vec<u8>>,
@@ -705,7 +720,7 @@ fn encode_identity(
 pub(crate) fn encode_checked_sections(
     checked: &CheckedCrate<'_>,
     indices: &CrateIndices,
-    function_summary: &std::cell::OnceCell<Option<flux_mir::imported::FunctionSummary>>,
+    function_summary: &std::sync::OnceLock<Option<flux_mir::imported::FunctionSummary>>,
     previous: PriorSections,
     retain_mir: bool,
     native_namespace: Option<[u8; 32]>,
@@ -733,76 +748,9 @@ pub(crate) fn encode_checked_sections(
         checked.immutable,
     )
     .map_err(|e| e.to_string())?;
-    let mut names = Encoder::with_ids(ids);
-    flib::time("HIR encode", || {
-        flux_hir::flib::write_items_with_indices(items, krate, indices, &mut names)
-    })
-    .map_err(|e| names.describe(&e, items))?;
-    let ids = std::mem::take(&mut names.ids);
-    let (ids, types) = if let Some(bytes) = previous.declarations.signatures {
-        flib::time("reused encoded signatures", || (ids, bytes))
-    } else {
-        let mut types = Encoder::with_ids(ids);
-        flib::time("signature encode", || sigs.encode_flib(&mut types))
-            .map_err(|e| types.describe(&e, items))?;
-        (std::mem::take(&mut types.ids), types.into_bytes())
-    };
-    let requirements = previous.requirements.and_then(|old| {
-        flib::time("object requirements lookup", || {
-            (old.instances.as_ref() == required_instances).then_some(old.bytes)
-        })
-    });
-    let (ids, requirements) = if let Some(bytes) = requirements {
-        flib::time("reused object requirements", || (ids, bytes.into_vec()))
-    } else {
-        flib::time("object requirements encode", || {
-            flib::time("object requirements validation", || {
-                validate_required_instances(items, required_instances)
-            })?;
-            let mut encoder = Encoder::with_ids(ids);
-            required_instances
-                .encode(&mut encoder)
-                .map_err(|e| e.to_string())?;
-            let ids = std::mem::take(&mut encoder.ids);
-            Ok::<_, String>((ids, encoder.into_bytes()))
-        })?
-    };
-    let mut bodies = Encoder::with_ids(ids);
-    let mir_groups = flib::time("MIR encode", || {
-        let encoded = if retain_mir {
-            let previous = previous.mir.as_ref().map(|edit| FunctionGroupReuse {
-                bytes: &edit.previous.bytes,
-                groups: &edit.previous.groups,
-                changed: &edit.changed,
-                changed_closures: edit.changed_closures.as_ref(),
-            });
-            mir.encode_crate_flib_reusing(&mut bodies, items, sigs, previous)
-        } else {
-            mir.encode_crate_flib(&mut bodies, true, items, sigs)
-                .map(|()| None)
-        };
-        if let Ok(groups) = encoded {
-            if groups
-                .as_ref()
-                .is_some_and(EncodedFunctionGroups::reused_tail)
-            {
-                flib::time("reused MIR constants", || ());
-            }
-            return Ok(groups);
-        }
-        // Restarted allocation tables can require more space than a
-        // single stream when functions share a large constant.
-        bodies = Encoder::with_ids(std::mem::take(&mut bodies.ids));
-        mir.encode_crate_flib(&mut bodies, false, items, sigs)?;
-        Ok::<_, flux_hir::flib::Error>(None)
-    })
-    .map_err(|e| e.to_string())?;
-    drop(previous.mir);
-    let summary = if let Some(bytes) = previous.declarations.summary {
-        flib::time("reused encoded function summary", || bytes)
-    } else {
+    let encode_summary = |ids| {
         flib::time("function summary encode", || {
-            let mut encoder = Encoder::with_ids(std::mem::take(&mut bodies.ids));
+            let mut encoder = Encoder::with_ids(ids);
             if let Some(summary) = function_summary.get_or_init(|| {
                 flux_mir::imported::FunctionSummary::collect(mir, items, &indices.functions)
             }) && summary.encode(&mut encoder).is_ok()
@@ -813,6 +761,93 @@ pub(crate) fn encode_checked_sections(
             }
         })
     };
+    let PriorSections {
+        requirements: previous_requirements,
+        mir: previous_mir,
+        declarations: previous_declarations,
+    } = previous;
+    let bodies_ids = ids.clone();
+    // Each section has reference tables of its own, so the bodies can be
+    // written beside the rest.
+    let (bodies, declarations) = flux_hir::workers::join(
+        || {
+            let mut bodies = Encoder::with_ids(bodies_ids);
+            let mir_groups = flib::time("MIR encode", || {
+                let encoded = if retain_mir {
+                    let previous = previous_mir.as_ref().map(|edit| FunctionGroupReuse {
+                        bytes: &edit.previous.bytes,
+                        groups: &edit.previous.groups,
+                        changed: &edit.changed,
+                        changed_closures: edit.changed_closures.as_ref(),
+                    });
+                    mir.encode_crate_flib_reusing(&mut bodies, items, sigs, previous)
+                } else {
+                    mir.encode_crate_flib(&mut bodies, true, items, sigs)
+                        .map(|()| None)
+                };
+                if let Ok(groups) = encoded {
+                    if groups
+                        .as_ref()
+                        .is_some_and(EncodedFunctionGroups::reused_tail)
+                    {
+                        flib::time("reused MIR constants", || ());
+                    }
+                    return Ok(groups);
+                }
+                // Restarted allocation tables can require more space than a
+                // single stream when functions share a large constant.
+                bodies = Encoder::with_ids(std::mem::take(&mut bodies.ids));
+                mir.encode_crate_flib(&mut bodies, false, items, sigs)?;
+                Ok::<_, flux_hir::flib::Error>(None)
+            })
+            .map_err(|e| e.to_string())?;
+            Ok::<_, String>((bodies, mir_groups))
+        },
+        || {
+            let mut names = Encoder::with_ids(ids);
+            flib::time("HIR encode", || {
+                flux_hir::flib::write_items_with_indices(items, krate, indices, &mut names)
+            })
+            .map_err(|e| names.describe(&e, items))?;
+            let ids = std::mem::take(&mut names.ids);
+            let (ids, types) = if let Some(bytes) = previous_declarations.signatures {
+                flib::time("reused encoded signatures", || (ids, bytes))
+            } else {
+                let mut types = Encoder::with_ids(ids);
+                flib::time("signature encode", || sigs.encode_flib(&mut types))
+                    .map_err(|e| types.describe(&e, items))?;
+                (std::mem::take(&mut types.ids), types.into_bytes())
+            };
+            let requirements = previous_requirements.and_then(|old| {
+                flib::time("object requirements lookup", || {
+                    (old.instances.as_ref() == required_instances).then_some(old.bytes)
+                })
+            });
+            let (ids, requirements) = if let Some(bytes) = requirements {
+                flib::time("reused object requirements", || (ids, bytes.into_vec()))
+            } else {
+                flib::time("object requirements encode", || {
+                    flib::time("object requirements validation", || {
+                        validate_required_instances(items, required_instances)
+                    })?;
+                    let mut encoder = Encoder::with_ids(ids);
+                    required_instances
+                        .encode(&mut encoder)
+                        .map_err(|e| e.to_string())?;
+                    let ids = std::mem::take(&mut encoder.ids);
+                    Ok::<_, String>((ids, encoder.into_bytes()))
+                })?
+            };
+            let summary = if let Some(bytes) = previous_declarations.summary {
+                flib::time("reused encoded function summary", || bytes)
+            } else {
+                encode_summary(ids)
+            };
+            Ok::<_, String>((names, types, requirements, summary))
+        },
+    );
+    let (mut names, types, requirements, summary) = declarations?;
+    let (mut bodies, mir_groups) = bodies?;
     let mut summary = Some(summary);
     let mut types = Some(types);
     let sections = (1..=9)
@@ -878,9 +913,9 @@ pub(crate) struct LibraryInterface {
 /// so they use the crate hash instead.
 pub(crate) fn interface_hash(
     checked: &CheckedCrate<'_>,
-    indices: &CrateIndices,
+    (indices, ids): (&CrateIndices, IdMap),
     configuration: &[u8],
-    function_summary: &std::cell::OnceCell<Option<flux_mir::imported::FunctionSummary>>,
+    function_summary: &std::sync::OnceLock<Option<flux_mir::imported::FunctionSummary>>,
     instantiated: impl Fn(flux_hir::FunctionId) -> bool,
     checked_only: bool,
     track_positions: bool,
@@ -896,7 +931,7 @@ pub(crate) fn interface_hash(
     } = *checked;
     let error = |e: flux_hir::flib::Error| e.to_string();
     let mut e = Encoder::new();
-    "flux-interface-v3".encode(&mut e).map_err(error)?;
+    "flux-interface-v4".encode(&mut e).map_err(error)?;
     compiler_identity()?
         .as_slice()
         .encode(&mut e)
@@ -905,63 +940,75 @@ pub(crate) fn interface_hash(
         .name
         .encode(&mut e)
         .map_err(error)?;
-    let mut section = Encoder::with_ids(artifact_ids(indices, krate, dependencies)?);
-    section.positions = Positions::Omitted;
-    flux_hir::flib::write_items_with_indices(items, krate, indices, &mut section)
-        .map_err(|e| section.describe(&e, items))?;
-    sigs.encode_flib(&mut section)
-        .map_err(|e| section.describe(&e, items))?;
-    if let Some(summary) = function_summary.get_or_init(|| {
-        flux_mir::imported::FunctionSummary::collect(mir, items, &indices.functions)
-    }) {
-        summary.encode(&mut section).map_err(error)?;
-    }
+    let hash_declarations = {
+        let ids = ids.clone();
+        || {
+            let mut section = Encoder::with_ids(ids);
+            section.positions = Positions::Omitted;
+            flux_hir::flib::write_items_with_indices(items, krate, indices, &mut section)
+                .and_then(|()| sigs.encode_flib(&mut section))
+                .map_err(|e| section.describe(&e, items))?;
+            Ok::<_, String>(flib::digest(&section.into_bytes()))
+        }
+    };
     let mut lines = SourceLines::new(items, &indices.files);
     if track_positions {
         lines.track_offsets();
     }
     let lines = std::sync::Arc::new(lines);
-    let named_closures = |function: flux_hir::FunctionId| {
-        let data = &items.functions[function];
-        !checked_only || data.is_async || !data.opaques.is_empty() || instantiated(function)
-    };
-    let uses_source_positions = flux_codegen::closure_source_positions(items);
-    mir.encode_interface(
-        &mut section,
-        &instantiated,
-        named_closures,
-        Some((items, sigs)),
-        |owner, body| {
-            let file = match owner {
-                flux_ty::ClosureOwner::Function(f) => {
-                    let function = &items.functions[f];
-                    if !instantiated(f)
-                        && !function.const_unstable
-                        && !function.is_async
-                        && function.opaques.is_empty()
-                        && !uses_source_positions(body)
-                    {
-                        return Positions::Omitted;
-                    }
-                    function.loc.file
-                }
-                flux_ty::ClosureOwner::Const(c) => items.consts[c].loc.file,
-            };
-            Positions::Lines(lines.clone(), file)
-        },
-    )
-    .map_err(error)?;
-    // A call through a pointer reports a `#[track_caller]` function's
-    // definition as its location.
-    for &index in &indices.functions {
-        let function = &items.functions[flux_hir::FunctionId::from_raw(index)];
-        if function.track_caller {
-            section.positions = Positions::Lines(lines.clone(), function.loc.file);
-            function.def_range.encode(&mut section).map_err(error)?;
+    let hash_code = || {
+        let mut section = Encoder::with_ids(ids);
+        section.positions = Positions::Omitted;
+        if let Some(summary) = function_summary.get_or_init(|| {
+            flux_mir::imported::FunctionSummary::collect(mir, items, &indices.functions)
+        }) {
+            summary.encode(&mut section).map_err(error)?;
         }
+        let named_closures = |function: flux_hir::FunctionId| {
+            let data = &items.functions[function];
+            !checked_only || data.is_async || !data.opaques.is_empty() || instantiated(function)
+        };
+        let uses_source_positions = flux_codegen::closure_source_positions(items);
+        mir.encode_interface(
+            &mut section,
+            &instantiated,
+            named_closures,
+            Some((items, sigs)),
+            |owner, body| {
+                let file = match owner {
+                    flux_ty::ClosureOwner::Function(f) => {
+                        let function = &items.functions[f];
+                        if !instantiated(f)
+                            && !function.const_unstable
+                            && !function.is_async
+                            && function.opaques.is_empty()
+                            && !uses_source_positions(body)
+                        {
+                            return Positions::Omitted;
+                        }
+                        function.loc.file
+                    }
+                    flux_ty::ClosureOwner::Const(c) => items.consts[c].loc.file,
+                };
+                Positions::Lines(lines.clone(), file)
+            },
+        )
+        .map_err(error)?;
+        // A call through a pointer reports a `#[track_caller]` function's
+        // definition as its location.
+        for &index in &indices.functions {
+            let function = &items.functions[flux_hir::FunctionId::from_raw(index)];
+            if function.track_caller {
+                section.positions = Positions::Lines(lines.clone(), function.loc.file);
+                function.def_range.encode(&mut section).map_err(error)?;
+            }
+        }
+        Ok::<_, String>(flib::digest(&section.into_bytes()))
+    };
+    let (code, declarations) = flux_hir::workers::join(hash_code, hash_declarations);
+    for digest in [declarations?, code?] {
+        digest.as_slice().encode(&mut e).map_err(error)?;
     }
-    let section = flib::digest(&section.into_bytes());
-    section.as_slice().encode(&mut e).map_err(error)?;
     let local = LocalHash(flib::digest(&e.into_bytes()));
     Ok(LibraryInterface {
         hash: local.bind(configuration, dependencies.iter().map(|d| d.hash)),
