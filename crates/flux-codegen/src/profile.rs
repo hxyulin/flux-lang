@@ -16,6 +16,8 @@ mod local_indirect;
 #[path = "widened_products.rs"]
 mod widened_products;
 
+#[path = "assembly.rs"]
+mod assembly;
 #[path = "dead_stores.rs"]
 mod dead_stores;
 #[path = "loop_counters.rs"]
@@ -31,8 +33,11 @@ mod thread_jumps;
 #[path = "vector_slots.rs"]
 mod vector_slots;
 
-/// Flux's own function passes, scheduled by name among keel's.
-static PASSES: [&dyn Pass; 6] = [
+/// Flux's own function passes, scheduled by name among keel's, and the passes
+/// of keel's that it changes.
+static PASSES: [&dyn Pass; 8] = [
+    &assembly::BesideAssembly("stack-forward"),
+    &assembly::BesideAssembly("stack-promote-large"),
     &dead_stores::DeadStores,
     &thread_jumps::ThreadJumps,
     &thread_jumps::CounterFirst,
