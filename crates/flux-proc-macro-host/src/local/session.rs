@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,31 +20,7 @@ struct InvocationCrate {
     environment: BTreeMap<String, String>,
 }
 
-type Slot = Mutex<Result<Exchange, String>>;
-type SessionSlot = Arc<Slot>;
-
-/// Sessions that record replies, so [`save_expansions`] can write them.
-static RECORDING: Mutex<Vec<Weak<Slot>>> = Mutex::new(Vec::new());
-
-/// Writes the replies that idle hosts gave since the last call, for the next
-/// run to reuse. Sessions also do this when they end, which a process that
-/// exits first never reaches.
-pub fn save_expansions() {
-    let sessions: Vec<_> = {
-        let mut recording = RECORDING.lock().unwrap_or_else(|error| error.into_inner());
-        recording.retain(|session| session.strong_count() > 0);
-        recording.iter().filter_map(Weak::upgrade).collect()
-    };
-    for session in sessions {
-        // A session that is answering a request belongs to a crate that has
-        // not reached its own call yet.
-        if let Ok(mut session) = session.try_lock()
-            && let Ok(exchange) = &mut *session
-        {
-            exchange.save();
-        }
-    }
-}
+type SessionSlot = Arc<Mutex<Result<Exchange, String>>>;
 
 /// Whether recorded replies may answer requests. `FLUX_NO_EXPANSION_REUSE`
 /// makes every request run its host, for comparing the two.
@@ -216,6 +192,22 @@ impl Catalog {
         }
     }
 
+    /// Ends the session of one invocation crate, which writes its replies and
+    /// stops its host.
+    pub(super) fn end(&self, index: u32, directory: &Path, environment: &BTreeMap<String, String>) {
+        let key = InvocationCrate {
+            index,
+            directory: directory.to_owned(),
+            environment: environment.clone(),
+        };
+        let session = self
+            .sessions
+            .lock()
+            .expect("local macro catalog poisoned")
+            .remove(&key);
+        drop(session);
+    }
+
     /// Answers `request` for the invocation's crate. `reuse` gives the
     /// host's content hash and what flux proved about it, if its replies
     /// may be recorded; it is asked once per session.
@@ -258,8 +250,7 @@ impl Catalog {
                         answered: Vec::new(),
                         stopped: false,
                     });
-                let recording = reuse.is_some();
-                let session = Arc::new(Mutex::new(Ok(Exchange {
+                Arc::new(Mutex::new(Ok(Exchange {
                     executable: executable.to_owned(),
                     protocol: self.protocol,
                     directory: invocation.current_dir.clone(),
@@ -268,14 +259,7 @@ impl Catalog {
                     reuse,
                     counts: Counts::default(),
                     reported: Counts::default(),
-                })));
-                if recording {
-                    RECORDING
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push(Arc::downgrade(&session));
-                }
-                session
+                })))
             })
             .clone();
         let mut session = session.lock().expect("local macro session poisoned");

@@ -1508,6 +1508,40 @@ fn describe_token(kind: SyntaxKind, text: Symbol, toks: &[Tok], g: tt::Glued) ->
     describe_kind(kind, text.as_str())
 }
 
+impl ItemTree {
+    /// The directory and environment that `krate`'s host macros run in.
+    fn host_macro_context(
+        &self,
+        krate: CrateId,
+    ) -> std::io::Result<(
+        std::path::PathBuf,
+        std::collections::BTreeMap<String, String>,
+    )> {
+        let krate = &self.crates[krate.0 as usize];
+        let directory = (krate.compilation_dir.clone()).map_or_else(std::env::current_dir, Ok)?;
+        let environment = krate.environment.as_deref().cloned().unwrap_or_default();
+        Ok((directory, environment))
+    }
+
+    /// Ends the processes that expanded host macros for `krate`, whose bodies
+    /// are all lowered. They remove their directories, and keep their replies
+    /// for the next run.
+    pub fn end_macro_hosts(&self, krate: CrateId) {
+        if !self.crates[krate.0 as usize].expanded_host_macros() {
+            return;
+        }
+        // Expansion reported a directory that cannot be read.
+        let Ok((directory, environment)) = self.host_macro_context(krate) else {
+            return;
+        };
+        for (_, definition) in self.macros.iter() {
+            if let MacroKind::ProcMacro(host) = &definition.kind {
+                host.expander.end_crate(krate.0, &directory, &environment);
+            }
+        }
+    }
+}
+
 pub(crate) fn expand_proc(
     host: &crate::ProcMacro,
     tokens: &[Tok],
@@ -1533,18 +1567,8 @@ pub(crate) fn expand_proc(
     };
     let mixed = fresh_ctxt();
     contexts.push((mixed, 0));
-    let environment = site.items.crates[site.krate.0 as usize]
-        .environment
-        .as_deref()
-        .cloned()
-        .unwrap_or_default();
-    let current_dir = match site.items.crates[site.krate.0 as usize]
-        .compilation_dir
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-    {
-        Ok(directory) => directory,
+    let (current_dir, environment) = match site.items.host_macro_context(site.krate) {
+        Ok(context) => context,
         Err(error) => {
             diagnostics.push(Diagnostic::new(
                 call,

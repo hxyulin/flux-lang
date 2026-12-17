@@ -63,6 +63,17 @@ pub trait ProcMacroExpander: std::fmt::Debug + Send + Sync {
         })
     }
 
+    /// Ends the process that answered for one crate, after its last expansion:
+    /// the [`ProcMacroInput::invocation_crate`], directory and environment of
+    /// its invocations. A process otherwise ends with its last expander.
+    fn end_crate(
+        &self,
+        _invocation_crate: u32,
+        _current_dir: &std::path::Path,
+        _environment: &BTreeMap<String, String>,
+    ) {
+    }
+
     /// Returns a private, immutable host identity that a graph-scoped resolver can restore.
     /// Custom expanders without a persistent host return `None`.
     fn flib_descriptor(&self) -> Option<Vec<u8>> {

@@ -3,10 +3,9 @@
 mod cache;
 mod session;
 pub use cache::{Purity, forget_purity, record_purity};
-pub use session::save_expansions;
 pub(super) use session::{Catalog, SessionProtocol};
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -663,6 +662,17 @@ impl ProcMacroExpander for LocalHost {
             identity.verify()?;
         }
         output_tokens(output, &invocation, &frame)
+    }
+
+    fn end_crate(
+        &self,
+        invocation_crate: u32,
+        current_dir: &Path,
+        environment: &BTreeMap<String, String>,
+    ) {
+        if let Some(catalog) = &self.catalog {
+            catalog.end(invocation_crate, current_dir, environment);
+        }
     }
 
     /// Flux's `proc_macro` has no `tracked` API, so a host reports no inputs.

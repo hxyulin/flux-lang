@@ -775,9 +775,10 @@ pub fn compile_native_pipelined(
             input.name
         );
     }
-    // Every macro of this crate has run. Its hosts end with the item tree,
-    // which a process that exits first does not wait for.
-    flux_proc_macro_host::local::save_expansions();
+    // Every macro of this crate has run. Its hosts write their replies and
+    // remove their directories as they end. The process may exit before it
+    // drops the item tree, so they do not wait for that.
+    crate::flib::time("end macro hosts", || hir.items.end_macro_hosts(own));
     let body_observed_inputs =
         hir.items.crates[own.0 as usize].observation_count() != observation_count;
     // Falling back here also prevents a build with body-side observations
@@ -2328,26 +2329,15 @@ pub fn compile_native_pipelined(
     // release. Use a reserved slot once the output no longer borrows them.
     if workers > 1 && (kind == CrateType::Bin || state.dependencies.len() >= 32) {
         let db = state.db;
-        // The macro hosts of this crate end with its item tree, and remove
-        // their directories then. The process may exit right after this job,
-        // so a thread that nobody waits for cannot do that.
-        let hosts = hir.items.crates[own.0 as usize].expanded_host_macros();
         if check || kind == CrateType::Bin {
             // Nothing after a check or an executable needs this memory, so
             // the job does not wait for it. A library does, also one that
             // only writes metadata: the next crate would hold its own
             // tables and these at once.
-            let sources = (hir, db);
-            let sources = if hosts {
-                crate::flib::time("end macro hosts", || drop(sources));
-                None
-            } else {
-                Some(sources)
-            };
             let inputs = (state.objects, shared_inputs, roots);
             let _ = std::thread::Builder::new().spawn(move || {
                 drop((mir, typed, loaded));
-                drop((sources, inputs));
+                drop((hir, db, inputs));
             });
         } else {
             std::thread::scope(|scope| {

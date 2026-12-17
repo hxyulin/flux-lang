@@ -68,6 +68,13 @@ impl Catalog {
         state.crates.insert(id, service.clone());
         Ok(service)
     }
+
+    fn end_crate(&self, id: u32) {
+        let mut state = self.processes.lock().expect("proc-macro catalog poisoned");
+        let service = state.crates.remove(&id);
+        drop(state);
+        drop(service);
+    }
 }
 /// Loads the host export catalog for one source graph using the matching toolchain.
 /// Each invocation crate receives a separate persistent host process.
@@ -206,6 +213,15 @@ impl ProcMacroExpander for Host {
             Reply::Expansion(expansion) => Ok(expansion),
             _ => Err("unexpected proc-macro expansion reply".into()),
         }
+    }
+
+    fn end_crate(
+        &self,
+        invocation_crate: u32,
+        _: &Path,
+        _: &std::collections::BTreeMap<String, String>,
+    ) {
+        self.catalog.end_crate(invocation_crate);
     }
 }
 
