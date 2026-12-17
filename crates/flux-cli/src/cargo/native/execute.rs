@@ -405,11 +405,11 @@ pub(super) fn run<'scope>(
     let mut host_graphs = 0;
     // Workers can share SDK discovery, but must capture their own link inputs.
     let worker_inputs = crate::host_cache::LinkInputs::new(false);
-    // Build scripts decide the configuration, generated sources and link
-    // inputs of the target crates, so the target graph waits for all of
-    // them. Macro hosts only supply the exports of their own macro crates.
-    // In a build that has to compile a macro host, the target graph starts
-    // beside the hosts and shares the job budget with them.
+    // A build script decides the configuration and the generated sources of
+    // its own package, and a macro host supplies the exports of its crate. In
+    // a build that has to compile a host, the target graph starts beside the
+    // host jobs and shares the job budget with them. A crate there waits for
+    // its own host only, as in Cargo.
     let overlap_root = build.filter(|_| {
         native_macros
             && jobs > 1
@@ -418,9 +418,23 @@ pub(super) fn run<'scope>(
             && plan.root_units.len() == 1
             && plan.units[plan.root_units[0]].target.kind != "proc-macro"
     });
+    // The root's own script configures the root. A script with a `links` key
+    // usually asks for native libraries, which changes how every library is
+    // compiled. The target graph waits for those scripts.
+    let decides_root = |index: usize| {
+        let unit = &plan_ref.units[index];
+        unit.target.kind == "build-script"
+            && (plan_ref.packages[unit.package].links.is_some()
+                || (plan_ref.root_units.iter())
+                    .any(|&root| plan_ref.units[root].package == unit.package))
+    };
+    let links =
+        |output: &Output| (output.script.as_ref()).is_some_and(|script| !script.linker.is_empty());
     let mut target_graph = None;
-    type HostExports = std::sync::mpsc::Sender<(usize, Vec<flux_hir::ProcMacro>)>;
-    let mut late_hosts: Option<(HostExports, Arc<std::sync::atomic::AtomicUsize>)> = None;
+    // Set when a script asked for a native library after the graph started.
+    let mut outdated_graph = false;
+    type HostOutputs = std::sync::mpsc::Sender<(usize, Output)>;
+    let mut late_hosts: Option<(HostOutputs, Arc<std::sync::atomic::AtomicUsize>)> = None;
     let mut host_capacity = jobs;
     let outer = scope;
     let hosts_result = std::thread::scope(|scope| -> Result<()> {
@@ -440,14 +454,22 @@ pub(super) fn run<'scope>(
                             outputs[index] = output;
                         }
                         done[index] = true;
+                        if links(&outputs[index])
+                            && let Some((hosts, host_jobs)) = late_hosts.take()
+                        {
+                            // The graph ends when no host can report to it.
+                            outdated_graph = true;
+                            release_host_jobs(&host_jobs, 0);
+                            drop(hosts);
+                        }
                         if let Some((hosts, host_jobs)) = &late_hosts {
                             let remaining = (0..plan.units.len())
                                 .filter(|&index| selected[index] && !done[index])
                                 .count();
                             host_capacity = host_capacity.min(remaining);
                             release_host_jobs(host_jobs, host_capacity);
-                            let exports = outputs[index].macros.clone().unwrap_or_default();
-                            let _: std::result::Result<_, _> = hosts.send((index, exports));
+                            let _: std::result::Result<_, _> =
+                                hosts.send((index, outputs[index].clone()));
                         }
                     }
                     Err(error) => {
@@ -601,6 +623,12 @@ pub(super) fn run<'scope>(
                             .collect();
                         ready_hosts.sort_by_key(|&index| script(index));
                         let ready_count = ready_hosts.len();
+                        // The target graph can start beside these scripts and
+                        // lends them its idle slots.
+                        let beside_graph = overlap_root.is_some()
+                            && (0..plan.units.len()).all(|index| {
+                                !selected[index] || done[index] || !decides_root(index)
+                            });
                         for (position, index) in ready_hosts.into_iter().enumerate() {
                             if running >= host_capacity {
                                 break;
@@ -622,7 +650,13 @@ pub(super) fn run<'scope>(
                                 // Leave a slot for each other ready script, and
                                 // most of them for target crates that can start.
                                 let other_scripts = ready_count - position - 1;
-                                let most = if shared_dependencies { 4 } else { jobs / 4 };
+                                let most = if beside_graph {
+                                    1
+                                } else if shared_dependencies {
+                                    4
+                                } else {
+                                    jobs / 4
+                                };
                                 (jobs - running)
                                     .saturating_sub(other_scripts)
                                     .clamp(1, most.clamp(1, 4))
@@ -740,7 +774,7 @@ pub(super) fn run<'scope>(
                 }
             }
             if failure.is_none()
-                && parallel_hosts
+                && (parallel_hosts || !serial_macro_hosts)
                 && target_graph.is_none()
                 && running != 0
                 && running < jobs
@@ -750,8 +784,18 @@ pub(super) fn run<'scope>(
                 let pending: BTreeSet<usize> = (0..plan.units.len())
                     .filter(|&index| waiting(index))
                     .collect();
-                let host = |index: usize| root.join(unit_name(&plan, index, &version)).join("host");
-                if (pending.iter()).all(|&index| plan.units[index].target.kind == "proc-macro")
+                let script = |index: usize| plan.units[index].target.kind == "build-script";
+                let scripts = pending.iter().filter(|&&index| script(index)).count();
+                let host = |index: usize| {
+                    let name = if script(index) {
+                        "build-script"
+                    } else {
+                        "host"
+                    };
+                    root.join(unit_name(&plan, index, &version)).join(name)
+                };
+                if !pending.iter().any(|&index| decides_root(index))
+                    && (scripts == 0 || !outputs.iter().any(links))
                     && pending
                         .iter()
                         .any(|&index| matches!(host(index).try_exists(), Ok(false)))
@@ -759,14 +803,15 @@ pub(super) fn run<'scope>(
                     // The target graph reads finished outputs. A waiting macro
                     // crate has its host's path, and gets the exports later.
                     let mut inputs = outputs.clone();
-                    for &index in &pending {
+                    for &index in pending.iter().filter(|&&index| !script(index)) {
                         inputs[index] = Output {
                             artifact: Some(host(index)),
                             macros: Some(Vec::new()),
                             ..Output::default()
                         };
                     }
-                    host_capacity = pending.len().min(host_graph_limit).clamp(running, jobs - 1);
+                    host_capacity = (scripts + (pending.len() - scripts).min(host_graph_limit))
+                        .clamp(running, jobs - 1);
                     let host_jobs = Arc::new(std::sync::atomic::AtomicUsize::new(host_capacity));
                     let (sender, hosts) = std::sync::mpsc::channel();
                     let late = LateHosts {
@@ -776,7 +821,12 @@ pub(super) fn run<'scope>(
                     };
                     late_hosts = Some((sender, host_jobs));
                     if start.is_some() {
-                        eprintln!("started the target graph beside the macro hosts");
+                        let hosts = if scripts == 0 {
+                            "macro hosts"
+                        } else {
+                            "build scripts"
+                        };
+                        eprintln!("started the target graph beside the {hosts}");
                     }
                     let plan = Arc::clone(&plan);
                     let rustc = version.clone();
@@ -911,8 +961,13 @@ pub(super) fn run<'scope>(
                     start.elapsed()
                 );
             }
-            if let Some(graph) = target_graph {
-                let status = graph.join().expect("target graph panicked")?;
+            let graph = target_graph.map(|graph| graph.join().expect("target graph panicked"));
+            if outdated_graph {
+                if start.is_some() {
+                    eprintln!("building again for the native libraries of a build script");
+                }
+            } else if let Some(status) = graph {
+                let status = status?;
                 if status != ExitCode::SUCCESS {
                     return Ok(status);
                 }
@@ -1004,10 +1059,11 @@ fn append_fresh_host(status: &mut String, plan: &Plan, index: usize, output: &Ou
     .expect("writing to a string");
 }
 
-/// Macro hosts that are still compiling when the target graph starts.
+/// Build scripts and macro hosts that are not done when the target graph
+/// starts.
 struct LateHosts {
     units: BTreeSet<usize>,
-    hosts: std::sync::mpsc::Receiver<(usize, Vec<flux_hir::ProcMacro>)>,
+    hosts: std::sync::mpsc::Receiver<(usize, Output)>,
     host_jobs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -2306,6 +2362,17 @@ fn unit_cfg(plan: &Plan, unit: usize, script: Option<&ScriptOutput>) -> Result<f
     crate::cargo::cfg(&cfgs, &plan.units[unit].features)
 }
 
+/// The configuration of a procedural macro crate that a target crate imports.
+fn macro_cfg(
+    plan: &Plan,
+    unit: usize,
+    script: Option<&ScriptOutput>,
+) -> Result<flux_hir::CrateCfg> {
+    let mut cfg = unit_cfg(plan, unit, script)?;
+    cfg.names.push(flux_intern::Symbol::intern("proc_macro"));
+    Ok(cfg)
+}
+
 fn environment(package: &PlannedPackage, target: &Target) -> Result<BTreeMap<String, String>> {
     let mut env = BTreeMap::from([
         (
@@ -2702,8 +2769,7 @@ fn target_macro_catalog(
     let script = unit
         .build_script
         .and_then(|id| prepared.outputs[id].script.as_ref());
-    let mut cfg = unit_cfg(prepared.plan, id, script)?;
-    cfg.names.push(flux_intern::Symbol::intern("proc_macro"));
+    let cfg = macro_cfg(prepared.plan, id, script)?;
     let output = &prepared.outputs[id];
     let server = if output.macros.is_none() {
         Some(
@@ -2999,12 +3065,36 @@ fn compile_root(
         }
     };
     let output = directory.join(name);
-    let late_macros = late_hosts.map(|late| super::build::LateMacros {
-        sources: (late.units.iter())
-            .filter_map(|unit| Some((*unit, *indices.get(unit)?)))
-            .collect(),
-        hosts: late.hosts,
-        host_jobs: late.host_jobs,
+    let late = late_hosts.map(|late| {
+        // The hosts that each source still waits for. A macro crate with a
+        // build script waits for both.
+        let mut waiting = BTreeMap::<usize, (usize, SourceInput, BTreeSet<usize>)>::new();
+        for (&unit, &source) in &indices {
+            let planned = &plan.units[unit];
+            let macro_host = (planned.target.kind == "proc-macro").then_some(unit);
+            let hosts: BTreeSet<usize> = (planned.build_script.into_iter())
+                .chain(macro_host)
+                .filter(|host| late.units.contains(host))
+                .collect();
+            if !hosts.is_empty() {
+                waiting.insert(source, (unit, sources[source].clone(), hosts));
+            }
+        }
+        super::build::LateSources {
+            waiting: waiting.keys().copied().collect(),
+            hosts: Box::new(late.hosts.into_iter().map(move |(host, output)| {
+                for (unit, source, hosts) in waiting.values_mut() {
+                    if hosts.remove(&host) {
+                        complete_source(plan, *unit, source, &output)?;
+                    }
+                }
+                let completed = waiting.extract_if(.., |_, (_, _, hosts)| hosts.is_empty());
+                Ok(completed
+                    .map(|(index, (_, source, _))| (index, source))
+                    .collect())
+            })),
+            host_jobs: late.host_jobs,
+        }
     });
     super::build::run_with_early_libraries(
         &sources,
@@ -3016,8 +3106,28 @@ fn compile_root(
         &native,
         early_libraries,
         graph,
-        late_macros,
+        late,
     )
+}
+
+/// Adds what a host job produced to the source of a crate that waited for it.
+fn complete_source(
+    plan: &Plan,
+    unit: usize,
+    source: &mut SourceInput,
+    output: &Output,
+) -> Result<()> {
+    if let Some(script) = &output.script {
+        source.cfg = if plan.units[unit].target.kind == "proc-macro" {
+            macro_cfg(plan, unit, Some(script))?
+        } else {
+            unit_cfg(plan, unit, Some(script))?
+        };
+        source.environment = Some(unit_environment(plan, unit, Some(script))?);
+    } else {
+        source.host_macros = Some(output.macros.clone().ok_or("missing host macro")?);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

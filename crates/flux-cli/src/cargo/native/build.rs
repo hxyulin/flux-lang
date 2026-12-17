@@ -57,20 +57,23 @@ impl Macro {
     }
 }
 
-/// Procedural macro crates whose hosts are still compiling when the target
+/// Crates whose build script or macro host is still running when the target
 /// graph starts. Every other crate is scheduled as usual; these become ready
-/// when their host reports its exports.
-pub(super) struct LateMacros {
-    /// The source index of each waiting macro crate, by host job.
-    pub(super) sources: BTreeMap<usize, usize>,
-    /// The exports of each host job as it finishes, with its number. The
-    /// sender closes the channel when no host job is left. A crate still
+/// when their host job is done.
+pub(super) struct LateSources<'a> {
+    /// The source indices that wait for a host job.
+    pub(super) waiting: BTreeSet<usize>,
+    /// One item for each host job as it finishes: the sources that it
+    /// completes. The items end when no host job is left. A crate still
     /// waiting then has a failed host.
-    pub(super) hosts: std::sync::mpsc::Receiver<(usize, Vec<ProcMacro>)>,
+    pub(super) hosts: Box<dyn Iterator<Item = LateHost> + Send + 'a>,
     /// Job slots the host jobs still occupy. It only decreases, and every
-    /// decrease is followed by a message on `hosts`.
+    /// decrease is followed by an item of `hosts`.
     pub(super) host_jobs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// The sources that one host job completes, by index.
+pub(super) type LateHost = Result<Vec<(usize, SourceInput)>, String>;
 
 /// Reports a failed job during unwinding too, so the scheduler can stop
 /// waiting before the thread scope propagates the worker's panic.
@@ -498,7 +501,7 @@ pub(super) fn run_with_early_libraries(
     native: &flux_codegen::NativeLink,
     early_libraries: &BTreeMap<PathBuf, PathBuf>,
     graph: Option<preflight::Probe<'_>>,
-    late_macros: Option<LateMacros>,
+    late: Option<LateSources<'_>>,
 ) -> Result<ExitCode, String> {
     let parent = output.parent().ok_or("build output has no parent")?;
     let artifacts = FreshArtifacts::for_package_outputs(parent, output);
@@ -512,7 +515,7 @@ pub(super) fn run_with_early_libraries(
             shared_outputs: false,
             optimize_root: false,
             early_libraries,
-            late_macros,
+            late,
             mode: Mode::Build(graph),
         },
         options,
@@ -551,7 +554,7 @@ pub(super) fn check(
             shared_outputs: false,
             optimize_root: false,
             early_libraries: &BTreeMap::new(),
-            late_macros: None,
+            late: None,
             mode: Mode::Check(target.graph),
         },
         options,
@@ -582,7 +585,7 @@ pub(super) fn run_script(
             shared_outputs: true,
             optimize_root: options.optimize_build_script,
             early_libraries: &BTreeMap::new(),
-            late_macros: None,
+            late: None,
             mode: Mode::Build(None),
         },
         BuildOptions {
@@ -612,7 +615,7 @@ struct Destination<'a, 'scope> {
     shared_outputs: bool,
     optimize_root: bool,
     early_libraries: &'a BTreeMap<PathBuf, PathBuf>,
-    late_macros: Option<LateMacros>,
+    late: Option<LateSources<'a>>,
     mode: Mode<'scope>,
 }
 
@@ -626,7 +629,7 @@ fn run_in_directory(
         shared_outputs,
         optimize_root,
         early_libraries,
-        late_macros,
+        late,
         mode,
     }: Destination<'_, '_>,
     options: BuildOptions,
@@ -640,13 +643,13 @@ fn run_in_directory(
     };
     // The reuse paths below read every request before the graph starts.
     // With hosts still compiling, only the dependency scheduler runs.
-    let hosts_ready = late_macros.is_none();
-    let (late_sources, late_hosts, host_jobs) = match late_macros {
-        Some(late) => (late.sources, Some(late.hosts), Some(late.host_jobs)),
-        None => (BTreeMap::new(), None, None),
+    let hosts_ready = late.is_none();
+    let (waiting, late_hosts, host_jobs) = match late {
+        Some(late) => (late.waiting, Some(late.hosts), Some(late.host_jobs)),
+        None => (BTreeSet::new(), None, None),
     };
     if !hosts_ready && check {
-        return Err("a check cannot start before its macro hosts".into());
+        return Err("a check cannot start before its hosts".into());
     }
     let sync_cache = !library
         && !check
@@ -799,11 +802,24 @@ fn run_in_directory(
             }
         }
     }
+    // A crate whose host is still running gets its request when it starts: a
+    // build script chooses `cfg`s, and they name the crate's output. A direct
+    // dependent then names that output too.
+    let late_requests: BTreeMap<usize, std::sync::OnceLock<Request>> = (requests.keys())
+        .filter(|&&index| {
+            waiting.contains(&index)
+                || (sources[index].dependencies.iter()).any(|(_, id)| waiting.contains(id))
+        })
+        .map(|&index| (index, std::sync::OnceLock::new()))
+        .collect();
+    let request_of = |index: usize| {
+        (late_requests.get(&index).and_then(|late| late.get())).unwrap_or(&requests[&index])
+    };
     let dependency_files = |index| -> Result<Vec<&Path>, String> {
         Ok(needed_units(sources, index)?
             .into_iter()
             .filter(|&dependency| dependency != index)
-            .map(|dependency| requests[&dependency].output.as_path())
+            .map(|dependency| request_of(dependency).output.as_path())
             .collect())
     };
     if !check
@@ -1111,8 +1127,8 @@ fn run_in_directory(
     enum Phase {
         Metadata(PathBuf),
         Finished(bool),
-        /// A host job finished. Its macro crate, if it has one, can start.
-        Host(Vec<ProcMacro>),
+        /// A host job finished. The crates that waited for it can start.
+        Host(Vec<(usize, SourceInput)>),
         HostsFinished,
     }
     // An executable's dependencies can start from each other's metadata. The
@@ -1144,8 +1160,8 @@ fn run_in_directory(
         }
     }
     let prepare_specializations = |producer: usize, workers| {
-        let root_request = &requests[&root];
-        let library = &requests[&producer].output;
+        let root_request = request_of(root);
+        let library = &request_of(producer).output;
         if crate::flib_build::specialization_object::defer_to_executable(
             library,
             &root_request.output,
@@ -1313,12 +1329,7 @@ fn run_in_directory(
     let mut failure = None;
     let mut diagnosed = false;
     let _pool = crate::backend_workers::open_pool(jobs);
-    // A waiting macro crate gets its request when its host reports.
-    let late_requests: BTreeMap<usize, std::sync::OnceLock<Request>> = late_sources
-        .values()
-        .filter(|index| requests.contains_key(index))
-        .map(|&index| (index, std::sync::OnceLock::new()))
-        .collect();
+    let mut arrived = BTreeMap::<usize, Request>::new();
     let mut hosts_running = late_hosts.is_some();
     let host_jobs = || {
         host_jobs.as_ref().map_or(0, |slots| {
@@ -1334,19 +1345,17 @@ fn run_in_directory(
     std::thread::scope(|scope| -> Result<(), String> {
         if let Some(hosts) = late_hosts {
             let finished = finished.clone();
-            let late_sources = &late_sources;
             std::thread::Builder::new()
                 .spawn_scoped(scope, move || {
-                    for (host, exports) in hosts {
-                        // Other host jobs only return their slot.
-                        let index = late_sources.get(&host).copied().unwrap_or(usize::MAX);
-                        if finished.send((index, Ok(Phase::Host(exports)))).is_err() {
+                    for completed in hosts {
+                        let completed = completed.map(Phase::Host);
+                        if finished.send((usize::MAX, completed)).is_err() {
                             return;
                         }
                     }
                     let _ = finished.send((usize::MAX, Ok(Phase::HostsFinished)));
                 })
-                .map_err(|error| format!("cannot wait for macro hosts: {error}"))?;
+                .map_err(|error| format!("cannot wait for host jobs: {error}"))?;
         }
         let one_ready_library = || {
             requests
@@ -1407,9 +1416,7 @@ fn run_in_directory(
             if failure.is_none() && !diagnosed {
                 let ready = |index: usize, started: &BTreeSet<usize>| {
                     !started.contains(&index)
-                        && late_requests
-                            .get(&index)
-                            .is_none_or(|request| request.get().is_some())
+                        && (!waiting.contains(&index) || arrived.contains_key(&index))
                         && if index == root && !library {
                             done.len() + 1 == requests.len()
                         } else {
@@ -1429,8 +1436,19 @@ fn run_in_directory(
                     if !ready(index, &started) {
                         continue;
                     }
-                    let request = late_requests.get(&index).map_or(request, |request| {
-                        request.get().expect("a ready macro crate has its exports")
+                    let request = late_requests.get(&index).map_or(request, |late| {
+                        late.get_or_init(|| {
+                            let mut request =
+                                arrived.get(&index).cloned().unwrap_or(request.clone());
+                            for (name, path) in &mut request.externs {
+                                let dependency = (sources[index].dependencies.iter())
+                                    .find(|(alias, _)| alias == name);
+                                if let Some((_, id)) = dependency {
+                                    path.clone_from(&request_of(*id).output);
+                                }
+                            }
+                            request
+                        })
                     });
                     let prefetched = if index == root
                         && let Some(reader) = relink_reads.take()
@@ -1470,7 +1488,7 @@ fn run_in_directory(
                         // Every producer succeeded, so their objects can be
                         // published before the executable links them.
                         for (index, path) in std::mem::take(&mut staged) {
-                            let output = &requests[&index].output;
+                            let output = &request_of(index).output;
                             std::fs::rename(&path, output)
                                 .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
                             artifacts.publish_staged_archive(&path, output);
@@ -1481,7 +1499,7 @@ fn run_in_directory(
                     {
                         let artifact = |id: usize| {
                             if done.contains(&id) {
-                                staged.get(&id).unwrap_or(&requests[&id].output).clone()
+                                staged.get(&id).unwrap_or(&request_of(id).output).clone()
                             } else {
                                 early[&id].clone()
                             }
@@ -1611,14 +1629,24 @@ fn run_in_directory(
             }
             let (index, result) = completions.recv().map_err(|e| e.to_string())?;
             match result {
-                Ok(Phase::Host(exports)) => {
-                    if let Some(request) = late_requests.get(&index) {
-                        match Macro::exports(&exports) {
-                            Ok(macros) => {
-                                let _ = request.set(Request {
-                                    macros: Some(macros),
-                                    ..requests[&index].clone()
-                                });
+                Ok(Phase::Host(completed)) => {
+                    for (index, source) in completed {
+                        let Some(expected) = requests.get(&index) else {
+                            continue;
+                        };
+                        let request = Request::new(&source, options).and_then(|request| {
+                            let mut request = Request {
+                                externs: expected.externs.clone(),
+                                library: expected.library,
+                                metadata_only: expected.metadata_only,
+                                ..request
+                            };
+                            request.output = request.library_output(directory, None)?;
+                            Ok(request)
+                        });
+                        match request {
+                            Ok(request) => {
+                                arrived.insert(index, request);
                             }
                             Err(error) => {
                                 failure.get_or_insert(error);
@@ -1629,12 +1657,16 @@ fn run_in_directory(
                 }
                 Ok(Phase::HostsFinished) => {
                     hosts_running = false;
-                    if late_requests
-                        .values()
-                        .any(|request| request.get().is_none())
+                    if (waiting.iter())
+                        .any(|index| requests.contains_key(index) && !arrived.contains_key(index))
                     {
-                        failure.get_or_insert("a procedural macro host was not built".into());
+                        failure.get_or_insert("a build script or macro host failed".into());
                     }
+                    continue;
+                }
+                // Only the thread that waits for the hosts has no unit.
+                Err(error) if index == usize::MAX => {
+                    failure.get_or_insert(error);
                     continue;
                 }
                 _ => {}
@@ -1689,12 +1721,12 @@ fn run_in_directory(
     // A worker can finish against metadata from a producer whose backend
     // later fails. Publish these archives only after all producers succeed.
     for (index, path) in staged {
-        let output = &requests[&index].output;
+        let output = &request_of(index).output;
         std::fs::rename(&path, output)
             .map_err(|e| format!("cannot publish {}: {e}", output.display()))?;
     }
     if library && !check {
-        let request = &requests[&root];
+        let request = request_of(root);
         let files = dependency_files(root)?;
         if !shared_outputs && crate::flib_build::supports_dependency_specializations(options) {
             crate::backend_workers::with_limit(jobs, || {

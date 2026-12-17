@@ -344,9 +344,13 @@ them has to compile or run, the remaining independent host jobs run together
 within the `-j` limit, each after the build scripts and macro hosts it reads.
 At most a quarter of the jobs, and at least two, compile macro hosts at once,
 because each keeps its source graph in memory. In a `flux build` or `flux run`
-of one target that has to compile a macro host, the target crates start when
-the last build script finishes. A procedural macro crate and its dependents
-wait for its host, and the host jobs keep their share of the `-j` limit.
+of one target that has to compile a host, the target crates start beside the
+host jobs, which keep their share of the `-j` limit. A crate waits for its own
+build script and, if it is a procedural macro, for its host. The target crates
+wait for two kinds of build scripts: those of the target's own package, and
+those of packages with a `links` key. If another script asks for a native
+library after the target crates started, Flux builds them again, because the
+library changes how every crate is compiled.
 Host tools use optimization level 0. Target builds use dev or release optimization and their
 `debug-assertions` setting. Build scripts receive the selected profile through
 `PROFILE`, `OPT_LEVEL` and `DEBUG`. Custom profiles, arbitrary profile settings

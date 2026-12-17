@@ -725,8 +725,7 @@ fn files_read_ahead_never_hide_an_edit() {
 }
 
 /// A workspace whose binary uses a library and a procedural macro whose crate
-/// has a build script. Without `plain_script` that is the only build script,
-/// so its macro host is the last host job and always overlaps the target graph.
+/// has a build script. With `plain_script` the library has one too.
 fn overlap_workspace(f: &Fixture, plain_script: bool) {
     f.write(
         "Cargo.toml",
@@ -798,15 +797,11 @@ fn target_crates_start_while_macro_hosts_compile() {
         let clean = build_overlap_workspace(&f, "-j4");
         support::oracle::success(&clean, "clean build beside macro hosts");
         let log = String::from_utf8_lossy(&clean.stderr);
-        // The library's own build script can outlast the macro host. Then
-        // the target graph starts after the hosts, as with one job.
-        if !plain_script {
-            assert!(
-                log.contains("started the target graph beside the macro hosts"),
-                "{log}"
-            );
-        }
-        // The macro crate and its consumer wait for the host.
+        assert!(
+            log.contains("started the target graph beside the build scripts"),
+            "{log}"
+        );
+        // Each crate waits for its own host, and the consumer for both.
         let position = |text: &str| log.find(text).unwrap_or_else(|| panic!("{text}: {log}"));
         if plain_script {
             assert!(
@@ -844,6 +839,172 @@ fn target_crates_start_while_macro_hosts_compile() {
             "the executable depends on the host schedule"
         );
     }
+}
+
+/// A binary whose libraries are `plain`, with no build script, and `middle`,
+/// which uses `scripted`. The script of `scripted` is `script`.
+fn late_script_workspace(f: &Fixture, scripted_manifest: &str, script: &str) {
+    f.write(
+        "Cargo.toml",
+        "[workspace]\nmembers=['app','plain','middle','scripted']\ndefault-members=['app']\nresolver='3'\n",
+    );
+    f.write(
+        "app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nplain={path='../plain'}\nmiddle={path='../middle'}\n",
+    );
+    f.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{} {}\", plain::value(), middle::value()); }\n",
+    );
+    f.write(
+        "plain/Cargo.toml",
+        "[package]\nname='plain'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    f.write("plain/src/lib.rs", "pub fn value() -> u32 { 1 }\n");
+    f.write(
+        "middle/Cargo.toml",
+        "[package]\nname='middle'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nscripted={path='../scripted'}\n",
+    );
+    f.write(
+        "middle/src/lib.rs",
+        "pub fn value() -> u32 { scripted::VALUE + scripted::generated() }\n",
+    );
+    f.write(
+        "scripted/Cargo.toml",
+        &format!(
+            "[package]\nname='scripted'\nversion='0.1.0'\nedition='2024'\n{scripted_manifest}"
+        ),
+    );
+    f.write("scripted/build.rs", script);
+    f.write(
+        "scripted/src/lib.rs",
+        "#[cfg(wide)] pub const VALUE: u32 = 40;\n#[cfg(not(wide))] pub const VALUE: u32 = 20;\ninclude!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+    );
+    f.write("Cargo.lock", "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['middle','plain']\n[[package]]\nname='middle'\nversion='0.1.0'\ndependencies=['scripted']\n[[package]]\nname='plain'\nversion='0.1.0'\n[[package]]\nname='scripted'\nversion='0.1.0'\n");
+}
+
+/// A build script that writes a source file, sets a `cfg` and takes longer
+/// than `plain` needs to compile.
+fn slow_script(value: u32, directives: &str) -> String {
+    format!(
+        r#"fn main() {{
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let directory = std::env::var("OUT_DIR").unwrap();
+    let source = "pub fn generated() -> u32 {{ {value} }}";
+    std::fs::write(std::path::Path::new(&directory).join("generated.rs"), source).unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    {directives}
+}}
+"#
+    )
+}
+
+#[test]
+fn a_target_crate_waits_only_for_its_own_build_script() {
+    let wide = r#"println!("cargo:rustc-cfg=wide");"#;
+    let f = Fixture::new();
+    late_script_workspace(&f, "", &slow_script(2, wide));
+    let executable = f.path().join("target/flux/debug/app");
+    let run = || {
+        let output = Command::new(&executable).output().unwrap();
+        support::oracle::success(&output, "script consumer");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let clean = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&clean, "clean build beside a build script");
+    let log = String::from_utf8_lossy(&clean.stderr);
+    let position = |text: &str| log.find(text).unwrap_or_else(|| panic!("{text}: {log}"));
+    assert!(
+        position("Compiling plain\n") < position("build script scripted run"),
+        "{log}"
+    );
+    assert!(
+        position("build script scripted run") < position("Compiling scripted\n"),
+        "{log}"
+    );
+    assert!(
+        position("Compiling scripted\n") < position("Compiling middle\n"),
+        "{log}"
+    );
+    assert_eq!(run(), "1 42\n");
+    let overlapped = std::fs::read(&executable).unwrap();
+
+    // The archives have the names that a build after the script gives them.
+    let fresh = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&fresh, "fresh build");
+    let log = String::from_utf8_lossy(&fresh.stderr);
+    for name in ["plain", "scripted", "middle", "app"] {
+        assert!(log.contains(&format!("Fresh {name}\n")), "{name}: {log}");
+    }
+    std::fs::remove_dir_all(f.path().join("target")).unwrap();
+    let serial = build_overlap_workspace(&f, "-j1");
+    support::oracle::success(&serial, "clean build with one job");
+    assert!(
+        overlapped == std::fs::read(&executable).unwrap(),
+        "the executable depends on the host schedule"
+    );
+
+    // The script that runs again chooses another `cfg` and source.
+    f.write("scripted/build.rs", &slow_script(3, ""));
+    let edited = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&edited, "build after a script edit");
+    assert_eq!(run(), "1 23\n");
+}
+
+#[test]
+fn a_late_build_script_can_ask_for_a_native_library() {
+    let native = r#"println!("cargo:rustc-link-lib=System");"#;
+    let f = Fixture::new();
+    late_script_workspace(&f, "", &slow_script(2, native));
+    let executable = f.path().join("target/flux/debug/app");
+    let clean = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&clean, "clean build with a late native library");
+    let log = String::from_utf8_lossy(&clean.stderr);
+    assert!(
+        log.contains("building again for the native libraries of a build script"),
+        "{log}"
+    );
+    let output = Command::new(&executable).output().unwrap();
+    assert_eq!(output.stdout, b"1 22\n");
+    let overlapped = std::fs::read(&executable).unwrap();
+    let fresh = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&fresh, "fresh build with a native library");
+    let log = String::from_utf8_lossy(&fresh.stderr);
+    assert!(log.contains("Fresh app\n"), "{log}");
+    std::fs::remove_dir_all(f.path().join("target")).unwrap();
+    let serial = build_overlap_workspace(&f, "-j1");
+    support::oracle::success(&serial, "serial build with a native library");
+    assert!(overlapped == std::fs::read(&executable).unwrap());
+
+    // A package with a `links` key says so beforehand.
+    let f = Fixture::new();
+    late_script_workspace(&f, "links='System'\n", &slow_script(2, native));
+    let clean = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&clean, "clean build of a `links` package");
+    let log = String::from_utf8_lossy(&clean.stderr);
+    assert!(!log.contains("started the target graph"), "{log}");
+    assert!(!log.contains("building again"), "{log}");
+}
+
+#[test]
+fn a_failed_build_script_stops_a_started_target_graph() {
+    let f = Fixture::new();
+    late_script_workspace(&f, "", &slow_script(2, r#"panic!("the script gives up");"#));
+    let failed = build_overlap_workspace(&f, "-j4");
+    let log = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{log}");
+    assert!(log.contains("started the target graph"), "{log}");
+    assert!(log.contains("the script gives up"), "{log}");
+    assert!(!log.contains("Compiling scripted\n"), "{log}");
+    assert!(!log.contains("Compiling app\n"), "{log}");
+
+    f.write("scripted/build.rs", &slow_script(2, ""));
+    let fixed = build_overlap_workspace(&f, "-j4");
+    support::oracle::success(&fixed, "build after fixing the script");
+    let output = Command::new(f.path().join("target/flux/debug/app"))
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"1 22\n");
 }
 
 #[test]
