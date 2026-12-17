@@ -113,17 +113,24 @@ fn read_summaries(file: &Path) -> Option<flux_codegen::StoredSummaries> {
     flux_codegen::StoredSummaries::decode(&std::fs::read(file).ok()?)
 }
 
-/// Threads that are writing the summaries of programs this process built.
-static SUMMARY_WRITERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Threads that update the caches of programs this process built.
+static CACHE_WRITERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
-/// Waits until the summaries of every program built so far are stored.
-pub(crate) fn finish_summaries() {
-    let writers = std::mem::take(&mut *SUMMARY_WRITERS.lock().unwrap_or_else(|e| e.into_inner()));
+fn add_cache_writer(writer: std::thread::JoinHandle<()>) {
+    let mut writers = CACHE_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    writers.push(writer);
+}
+
+/// Waits until the caches of every program built so far are up to date.
+pub(crate) fn finish_caches() {
+    let writers = std::mem::take(&mut *CACHE_WRITERS.lock().unwrap_or_else(|e| e.into_inner()));
     for writer in writers {
-        // A build without stored summaries lowers every instance again.
+        // A build without stored summaries lowers every instance again, and
+        // unused units only take space.
         let _ = writer.join();
     }
 }
+
 /// What [`compile_program`] compiles, which decides when it splits and what
 /// each unit copies.
 #[derive(Clone, Copy)]
@@ -777,8 +784,7 @@ pub(crate) fn compile_program_files(
                 let _ = flib::write_cache(&file, &bytes);
             });
             if let Some(writer) = record.keep(store) {
-                let mut writers = SUMMARY_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-                writers.push(writer);
+                add_cache_writer(writer);
             }
         }
         // Executables that compile at the same time divide the units they

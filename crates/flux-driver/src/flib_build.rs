@@ -4247,8 +4247,9 @@ fn link_native_executable(
         });
         (warnings, native)
     };
-    // The writer of a whole program's lowering summaries ran beside the link.
-    crate::backend_units::finish_summaries();
+    // A whole program's summaries were stored, and unused units removed,
+    // beside the link.
+    crate::backend_units::finish_caches();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if !link.options.optimized()
         && link.specialization.is_some()

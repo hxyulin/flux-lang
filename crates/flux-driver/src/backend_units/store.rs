@@ -165,13 +165,19 @@ impl Drop for Store {
         };
         open.programs -= 1;
         // Objects that a program has written and not listed yet look unused,
-        // so only the last one removes any. The lock keeps others from
-        // opening the store meanwhile.
+        // so only the last one removes any. Its link does not wait for that.
         if open.programs == 0 {
             let changed = open.changed;
             stores.remove(&self.directory);
             if changed {
-                prune(&self.directory);
+                let directory = std::mem::take(&mut self.directory);
+                let pruner = std::thread::Builder::new()
+                    .name("flux unit store".into())
+                    .spawn(move || prune_closed(&directory));
+                // Without a thread, the next change removes the objects.
+                if let Ok(pruner) = pruner {
+                    super::add_cache_writer(pruner);
+                }
             }
         }
     }
@@ -229,6 +235,17 @@ fn read(path: &Path) -> Option<Vec<u8>> {
     let intact = blake3::hash(&bytes[..length]).as_bytes() == &bytes[length..];
     bytes.truncate(length);
     intact.then_some(bytes)
+}
+
+/// Removes the unused objects of a store that no program has open. The lock
+/// keeps programs from opening it meanwhile.
+fn prune_closed(directory: &Path) {
+    let mut stores = open_stores();
+    match stores.as_mut().and_then(|open| open.get_mut(directory)) {
+        // The last of the programs that opened it since then does it.
+        Some(open) => open.changed = true,
+        None => prune(directory),
+    }
 }
 
 /// Removes the objects that no program lists.
@@ -302,10 +319,20 @@ mod tests {
         first.keep(&[[4; 32]]);
         assert_eq!(objects(directory), 4, "another program may be open");
         drop(first);
+        super::super::finish_caches();
         assert_eq!(objects(directory), 3);
         let first = Store::open(&directory.join("first")).unwrap();
         assert!(first.read(&[1; 32]).is_none());
         assert_eq!(first.read(&[2; 32]).unwrap(), b"two");
+
+        // While a program has the store open, nothing is removed.
+        first.keep(&[[2; 32]]);
+        compile(&first, [5; 32], b"five");
+        prune_closed(directory.join(".backend-units").as_path());
+        assert!(first.read(&[5; 32]).is_some());
+        drop(first);
+        super::super::finish_caches();
+        assert_eq!(objects(directory), 2);
     }
 
     #[test]
