@@ -937,10 +937,16 @@ pub(crate) fn compile_program_files(
         let keys: Vec<_> = entries.iter().flatten().map(|entry| entry.key).collect();
         store.keep(&keys);
     }
-    if timings || missing.len() < objects.len() {
+    // Units with the same content, such as none, have one key.
+    let key = |unit: usize| Some(entries[unit].as_ref()?.key);
+    let compiled: std::collections::HashSet<_> =
+        missing.iter().map(|&(_, unit)| key(unit)).collect();
+    let reused = (0..objects.len())
+        .filter(|&unit| !compiled.contains(&key(unit)))
+        .count();
+    if timings || reused != 0 {
         eprintln!(
-            "backend units reused: {}/{}, {functions} functions, planned in {planned:.2?}, total {:.2?}",
-            objects.len() - missing.len(),
+            "backend units reused: {reused}/{}, {functions} functions, planned in {planned:.2?}, total {:.2?}",
             objects.len(),
             start.elapsed()
         );

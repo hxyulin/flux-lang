@@ -207,6 +207,40 @@ fn persistent_units_reuse_unchanged_code_and_reject_corrupt_objects() {
     assert!(!fourth.contains("backend units reused: 8/8"), "{fourth}");
 }
 
+/// Small programs have units without functions, which all have one key.
+#[test]
+fn first_builds_reuse_no_unit() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-empty-units"));
+    let root = scratch.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    let manifest = "[package]\nname='empty-units'\nversion='0.1.0'\nedition='2024'\n";
+    std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    let lock = "version=4\n[[package]]\nname='empty-units'\nversion='0.1.0'\n";
+    std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+    std::fs::write(
+        root.join("src/main.rs"),
+        "fn main() { println!(\"{}\", 1); }\n",
+    )
+    .unwrap();
+    let output = support::process::run(
+        Command::new(env!("CARGO_BIN_EXE_flux"))
+            .args(["build", "--offline", "--release", "--manifest-path"])
+            .arg(root.join("Cargo.toml"))
+            .env("FLUX_BACKEND_UNITS", "256"),
+        root,
+        "build",
+        Duration::from_secs(120),
+    )
+    .completed();
+    support::oracle::success(&output, "empty units");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("units reused"), "{stderr}");
+    let actual = Command::new(root.join("target/flux/release/empty-units"))
+        .output()
+        .unwrap();
+    assert_eq!(actual.stdout, b"1\n");
+}
+
 #[test]
 fn private_literal_edits_replace_only_the_consuming_cached_unit() {
     let scratch =
