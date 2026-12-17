@@ -76,6 +76,12 @@ impl ReadAhead {
         // A daemon keeps the decoded built-in libraries.
         if !crate::session::daemon_serving() {
             compile_ahead::begin(jobs);
+            if previous.is_empty() {
+                // No request has finished here, so every crate compiles. The
+                // first jobs would decode the built-in libraries on one thread
+                // while the others wait for them.
+                compile_ahead::edited();
+            }
         }
         // Library records name the compiler. Each thread would hash it
         // without a stamp.

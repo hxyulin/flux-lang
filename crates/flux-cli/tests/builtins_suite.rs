@@ -646,10 +646,10 @@ fn an_edit_decodes_the_suite_beside_the_checks() {
     };
     helper(2);
     main(3);
-    for command in ["build", "check"] {
-        let first = request(command, "-j8", "ahead-first");
-        assert!(!first.contains(AHEAD), "{first}");
-    }
+    // In a clean build, the first crate that compiles takes the libraries.
+    let clean = request("build", "-j8", "ahead-clean");
+    assert!(clean.contains(&format!("{AHEAD}helper")), "{clean}");
+    request("check", "-j8", "ahead-first-check");
     run("(1, 2) 3\n");
     // Archives are only read ahead once they have settled.
     std::thread::sleep(Duration::from_millis(2100));

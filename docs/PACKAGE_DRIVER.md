@@ -640,6 +640,8 @@ they run side by side; `-j 1` keeps them on one thread.
   with: it decodes the built-in libraries, and it reads and verifies the
   dependency archives, up to 128 MiB of them. The job takes an archive only if
   the file still has the stamp under which it was read, and reads it otherwise.
+  In a clean build it decodes the built-in libraries at once, with the threads
+  of all jobs, because the first crates all need them.
 - Flux asks `xcrun` for the SDK of the selected Command Line Tools once and
   keeps a hash in `target/flux/sdk`. The hash covers what `xcrun` derives its
   answer from: the selection links, the `xcrun` and `xcode-select` programs,

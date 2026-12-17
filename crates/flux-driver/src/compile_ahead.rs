@@ -6,6 +6,9 @@
 //! the job decodes do not depend on those checks. Neither do the checksums of
 //! its dependencies, which are taken under the stamp of the settled file that
 //! was read. A job that does not find its input here loads it as before.
+//!
+//! A clean build has nothing to check. Its first jobs all need the built-in
+//! libraries, which one load with the threads of all jobs gives them sooner.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
