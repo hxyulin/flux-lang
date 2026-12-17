@@ -7,8 +7,8 @@
 //! Whatever `is_less` answers, and if it panics, a slice keeps the elements
 //! it had.
 //!
-//! `merge_up`, `merge_down`, the order of merges and the choice of a pivot
-//! are adapted from rustc's `core::slice::sort`, by the Rust Project
+//! `merge_up`, `merge_down`, `sort_four`, the order of merges and the choice
+//! of a pivot are adapted from rustc's `core::slice::sort`, by the Rust Project
 //! Contributors, MIT OR Apache-2.0.
 
 use crate::mem::{ManuallyDrop, MaybeUninit, size_of};
@@ -21,13 +21,24 @@ use crate::ptr;
 /// sorts slices of up to 20 elements.
 const INSERTION: usize = 20;
 
-/// Where the unstable quicksort stops splitting numbers: a sorting network
-/// and a merge without branches sort this many, as in rustc.
+/// Where a quicksort stops splitting elements that [`is_copied`]: merges
+/// without branches sort this many, as in rustc.
 const NETWORK: usize = 32;
 
-/// How many elements the unstable quicksort leaves to [`small`].
-const fn small_len<T>() -> usize {
-    if super::bytes::is_scalar::<T>() { NETWORK } else { INSERTION }
+/// The room that [`merged`] needs: for [`NETWORK`] elements and two times 8.
+const MERGED: usize = 48;
+
+/// Whether a few elements are sorted in copies of them. Those are cheap, and
+/// a `Copy` type has no cell that a comparison could change in one only.
+#[inline(always)]
+fn is_copied<T>() -> bool {
+    crate::intrinsics::is_copy::<T>() && size_of::<T>() <= 64
+}
+
+/// How many elements a quicksort leaves to [`small`] or [`merged`].
+#[inline(always)]
+fn small_len<T>() -> usize {
+    if is_copied::<T>() { NETWORK } else { INSERTION }
 }
 
 /// Sorts what the unstable quicksort leaves, at most [`small_len`] elements.
@@ -35,7 +46,155 @@ fn small<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
     if super::bytes::is_scalar::<T>() && v.len() >= 9 {
         network(v, is_less);
     } else {
+        small_stable(v, is_less);
+    }
+}
+
+/// Sorts what the stable quicksort leaves, at most [`small_len`] elements.
+fn small_stable<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
+    if is_copied::<T>() && v.len() >= 8 {
+        merged(v, is_less);
+    } else {
         insertion(v, 1, is_less);
+    }
+}
+
+/// Sorts 8 to [`NETWORK`] elements stably: the start of each half by merges
+/// and the rest by insertion, then both halves by a merge from both ends.
+/// No step but the insertion has a branch that depends on the elements.
+fn merged<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
+    let len = v.len();
+    assert!(len >= 8 && len <= NETWORK);
+    let half = len / 2;
+    let mut buffer = MaybeUninit::<[T; MERGED]>::uninit();
+    let buffer = buffer.as_mut_ptr() as *mut T;
+    let base = v.as_mut_ptr();
+    // SAFETY: each half has the 4 or 8 elements that are sorted first, and
+    // the buffer has room for all and for 16 more behind them. The slice
+    // doesn't change before the buffer holds its elements.
+    unsafe {
+        let sorted = if len >= 16 && size_of::<T>() <= 16 {
+            let spare = buffer.add(NETWORK);
+            sort_eight(base, buffer, spare, is_less);
+            sort_eight(base.add(half), buffer.add(half), spare.add(8), is_less);
+            8
+        } else {
+            sort_four(base, buffer, is_less);
+            sort_four(base.add(half), buffer.add(half), is_less);
+            4
+        };
+        let mut start = 0;
+        while start < len {
+            let end = if start == 0 { half } else { len };
+            let from = start + sorted;
+            ptr::copy_nonoverlapping(base.add(from), buffer.add(from), end - from);
+            let part = super::from_raw_parts_mut(buffer.add(start), end - start);
+            insertion(part, sorted, is_less);
+            start = end;
+        }
+        // Puts the elements back if `is_less` panics or has no order.
+        let gap = Gap { start: buffer, end: buffer.add(len), dst: base };
+        if merge_halves(buffer, len, base, is_less) {
+            crate::mem::forget(gap);
+        }
+    }
+}
+
+/// Sorts the 4 elements at `from` stably into `to`, without a branch.
+///
+/// # Safety
+/// `from` points to 4 elements that [`is_copied`] accepts, and `to` to room
+/// for them.
+unsafe fn sort_four<T, F: FnMut(&T, &T) -> bool>(from: *const T, to: *mut T, is_less: &mut F) {
+    // SAFETY: the positions are below 4.
+    unsafe {
+        let swap_first = is_less(&*from.add(1), &*from);
+        let swap_last = is_less(&*from.add(3), &*from.add(2));
+        // `a <= b` and `c <= d`.
+        let a = from.add(swap_first as usize);
+        let b = from.add(!swap_first as usize);
+        let c = from.add(2 + swap_last as usize);
+        let d = from.add(2 + !swap_last as usize);
+        let c_least = is_less(&*c, &*a);
+        let b_greatest = is_less(&*d, &*b);
+        let least = if c_least { c } else { a };
+        let greatest = if b_greatest { b } else { d };
+        // The two others, in the order they came in.
+        let left = if c_least { a } else if b_greatest { c } else { b };
+        let right = if b_greatest { d } else if c_least { b } else { c };
+        let swap = is_less(&*right, &*left);
+        ptr::copy_nonoverlapping(least, to, 1);
+        ptr::copy_nonoverlapping(if swap { right } else { left }, to.add(1), 1);
+        ptr::copy_nonoverlapping(if swap { left } else { right }, to.add(2), 1);
+        ptr::copy_nonoverlapping(greatest, to.add(3), 1);
+    }
+}
+
+/// Sorts the 8 elements at `from` stably into `to`, through `spare`.
+///
+/// # Safety
+/// `from` points to 8 elements that [`is_copied`] accepts, and `to` and
+/// `spare` to room for them.
+unsafe fn sort_eight<T, F: FnMut(&T, &T) -> bool>(
+    from: *const T,
+    to: *mut T,
+    spare: *mut T,
+    is_less: &mut F,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        sort_four(from, spare, is_less);
+        sort_four(from.add(4), spare.add(4), is_less);
+        if !merge_halves(spare, 8, to, is_less) {
+            ptr::copy_nonoverlapping(spare, to, 8);
+        }
+    }
+}
+
+/// Merges the two sorted halves of the `len` elements at `from` stably into
+/// `to`, from both ends and without a branch on the elements. Returns false
+/// if `is_less` has no order, which can leave some of them out.
+///
+/// # Safety
+/// `from` points to `len` elements, at least 2, and `to` to room for them.
+#[inline]
+unsafe fn merge_halves<T, F: FnMut(&T, &T) -> bool>(
+    from: *const T,
+    len: usize,
+    to: *mut T,
+    is_less: &mut F,
+) -> bool {
+    let half = len / 2;
+    // SAFETY: each half has at least `half` elements, so that every position
+    // compared is one of them.
+    unsafe {
+        let (mut left, mut right, mut low) = (from, from.add(half), to);
+        let (mut left_last, mut right_last) = (right.sub(1), from.add(len - 1));
+        let mut high = to.add(len - 1);
+        let mut i = 0;
+        while i < half {
+            let from_right = is_less(&*right, &*left);
+            ptr::copy_nonoverlapping(if from_right { right } else { left }, low, 1);
+            right = right.add(from_right as usize);
+            left = left.add(!from_right as usize);
+            low = low.add(1);
+            let from_left = is_less(&*right_last, &*left_last);
+            ptr::copy_nonoverlapping(if from_left { left_last } else { right_last }, high, 1);
+            left_last = left_last.wrapping_sub(from_left as usize);
+            right_last = right_last.wrapping_sub(!from_left as usize);
+            high = high.sub(1);
+            i += 1;
+        }
+        let left_end = left_last.wrapping_add(1);
+        let right_end = right_last.wrapping_add(1);
+        if len % 2 != 0 {
+            let from_left = left < left_end;
+            ptr::copy_nonoverlapping(if from_left { left } else { right }, low, 1);
+            left = left.wrapping_add(from_left as usize);
+            right = right.wrapping_add(!from_left as usize);
+        }
+        // Without a total order, the two ends may not meet.
+        left == left_end && right == right_end
     }
 }
 
@@ -167,39 +326,10 @@ fn network<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: &mut F) {
     let mut buffer = MaybeUninit::<[T; NETWORK]>::uninit();
     let buffer = buffer.as_mut_ptr() as *mut T;
     let base = v.as_mut_ptr();
-    // SAFETY: each half has at least `half` numbers, so every position
-    // compared is in the slice, and the buffer has room for all. The slice
-    // doesn't change before the buffer holds its elements, also if `is_less`
-    // panics.
+    // SAFETY: the buffer has room for all numbers. If the merge can't hold
+    // them all, the slice stays as it is.
     unsafe {
-        let (mut left, mut right, mut low) = (base as *const T, base.add(half) as *const T, buffer);
-        let (mut left_last, mut right_last) = (right.sub(1), base.add(len - 1) as *const T);
-        let mut high = buffer.add(len - 1);
-        let mut i = 0;
-        while i < half {
-            let from_right = is_less(&*right, &*left);
-            ptr::copy_nonoverlapping(if from_right { right } else { left }, low, 1);
-            right = right.add(from_right as usize);
-            left = left.add(!from_right as usize);
-            low = low.add(1);
-            let from_left = is_less(&*right_last, &*left_last);
-            ptr::copy_nonoverlapping(if from_left { left_last } else { right_last }, high, 1);
-            left_last = left_last.wrapping_sub(from_left as usize);
-            right_last = right_last.wrapping_sub(!from_left as usize);
-            high = high.sub(1);
-            i += 1;
-        }
-        let left_end = left_last.wrapping_add(1);
-        let right_end = right_last.wrapping_add(1);
-        if len % 2 != 0 {
-            let from_left = left < left_end;
-            ptr::copy_nonoverlapping(if from_left { left } else { right }, low, 1);
-            left = left.wrapping_add(from_left as usize);
-            right = right.wrapping_add(!from_left as usize);
-        }
-        // Without a total order, the two ends may not meet. The slice then
-        // stays as it is, which keeps its elements.
-        if left == left_end && right == right_end {
+        if merge_halves(base, len, buffer, is_less) {
             ptr::copy_nonoverlapping(buffer, base, len);
         }
     }
@@ -429,7 +559,7 @@ fn quicksort_into<T, F: FnMut(&T, &T) -> bool>(
     mut limit: u32,
     is_less: &mut F,
 ) {
-    while v.len() > INSERTION {
+    while v.len() > small_len::<T>() {
         if limit == 0 {
             merge_runs(v, scratch, true, is_less);
             return;
@@ -447,7 +577,7 @@ fn quicksort_into<T, F: FnMut(&T, &T) -> bool>(
         quicksort_into(right, scratch, limit, is_less);
         v = left;
     }
-    insertion(v, 1, is_less);
+    small_stable(v, is_less);
 }
 
 /// Moves the elements that `is_less` says are less than the one at `pivot`

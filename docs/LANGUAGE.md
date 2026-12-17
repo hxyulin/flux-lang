@@ -549,7 +549,8 @@ zero gives the complete prefix and an empty suffix),
 ends), `copy_within` (with any range, `core::ops::RangeBounds`), `binary_search`
 (`_by`, `_by_key`, rustc's algorithm, so it finds the same one of equal
 elements), `is_sorted`, and the `sort_unstable` forms, an in-place
-quicksort that sorts up to 20 elements by insertion as rustc does, and
+quicksort that sorts up to 20 elements by insertion as rustc does (and up to
+32 of a `Copy` type by merges, inside longer slices), and
 may order equal elements differently beyond. `sort`, `sort_by` and
 `sort_by_key` are in `alloc`: a stable merge sort through a buffer. Slices are
 `PartialEq`, `Eq`, `PartialOrd` and `Ord`, comparing elements in turn

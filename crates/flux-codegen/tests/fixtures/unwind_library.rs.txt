@@ -147,6 +147,44 @@ mod library_checks {
         println!("sorts");
     }
 
+    /// The same for elements that are sorted in copies of them.
+    fn sorts_in_copies() {
+        type Pair = (u32, u32);
+        type Sort = fn(&mut [Pair], &mut dyn FnMut(&Pair, &Pair) -> Ordering);
+        let sorts: [Sort; 2] = [|v, f| v.sort_by(f), |v, f| v.sort_unstable_by(f)];
+        for sort in sorts {
+            for len in [2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 50, 333] {
+                for order in 0..4 {
+                    for at in [0, 1, 5, 19, 60, 77, 200, 777, usize::MAX] {
+                        let mut pairs: Vec<Pair> = (0..len).map(|i| (i * 7919 % len, i)).collect();
+                        let mut random = 1u32;
+                        let failed = panics(at, || {
+                            sort(&mut pairs, &mut |a, b| {
+                                random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                                burn();
+                                match order {
+                                    0 => a.0.cmp(&b.0),
+                                    1 => Ordering::Less,
+                                    2 if random >> 16 & 1 == 0 => Ordering::Less,
+                                    2 => Ordering::Greater,
+                                    _ => (a.0 ^ b.0).cmp(&(b.0 | 3)),
+                                }
+                            });
+                        });
+                        assert!(!failed || at != usize::MAX || order != 0);
+                        if at == usize::MAX && order == 0 {
+                            assert!(pairs.is_sorted_by_key(|pair| pair.0));
+                        }
+                        let mut seen: Vec<u32> = pairs.iter().map(|pair| pair.1).collect();
+                        seen.sort();
+                        assert!(seen.iter().enumerate().all(|(i, &at)| i == at as usize));
+                    }
+                }
+            }
+        }
+        println!("sorts in copies");
+    }
+
     /// Callers that wait for an initializer take over when it panics.
     fn initializers() {
         let cell = std::sync::OnceLock::new();
@@ -176,6 +214,7 @@ mod library_checks {
         drains();
         heaps();
         sorts();
+        sorts_in_copies();
         initializers();
     }
 }
