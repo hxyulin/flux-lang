@@ -206,3 +206,118 @@ fn check_closure_edits(native: bool) {
     let (_, output) = build_source(root, &source(3, 20), false);
     assert_eq!(output, "18 25\n");
 }
+
+const REACHED: &str = r#"
+macro_rules! forty { () => { 40 } }
+#[macro_export] macro_rules! named { ($x:expr) => { $crate::value() + $x } }
+mod inner {
+    #[derive(Clone, Debug)] pub struct Part { pub size: u32 }
+    impl Part { pub fn double(&self) -> u32 { self.size * 2 } }
+    #[derive(Clone)] pub struct Count(pub u32);
+    impl Iterator for Count {
+        type Item = u32;
+        fn next(&mut self) -> Option<u32> { self.0 = self.0.checked_sub(1)?; Some(self.0) }
+    }
+}
+pub struct Whole { pub part: inner::Part }
+pub trait Measure { const UNIT: u32; fn measure(&self) -> u32 { Self::UNIT } }
+impl Measure for Whole { const UNIT: u32 = 3; fn measure(&self) -> u32 { self.part.double() * Self::UNIT } }
+impl Whole { pub fn new(size: u32) -> Self { Self { part: inner::Part { size } } } }
+const fn limit() -> u32 { 4 }
+pub const LIMIT: usize = limit() as usize;
+pub fn count() -> impl Iterator<Item = u32> + Clone { inner::Count(forty!()) }
+pub fn value() -> u32 { 1 }
+pub fn last<T: Measure>(x: &T) -> u32 { x.measure() + 1 }
+"#;
+
+const REACHED_MID: &str = r#"
+pub fn twice() -> u32 {
+    let whole = base::Whole::new(7);
+    let parts = [whole.part.clone(); 1];
+    base::last(&whole) + parts[0].double() + base::Measure::measure(&whole)
+}
+pub fn small() -> u32 { [1u32; base::LIMIT].iter().sum::<u32>() + base::count().sum::<u32>() + base::named!(5) }
+"#;
+
+/// Items that no dependent can reach do not cause checks or builds of
+/// dependents, though they move the items that dependents use. Items that
+/// they reach do, also without a name that they could write.
+#[test]
+fn unreachable_items_recheck_no_dependent() {
+    let scratch =
+        support::scratch::Scratch::new(std::env::temp_dir().join("flux-interface-unreachable"));
+    let root = scratch.path();
+    package(root);
+    // A program that links a native library is compiled as a whole.
+    std::fs::write(
+        root.join("base/build.rs"),
+        "fn main() { println!(\"cargo:rustc-link-lib=m\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("mid/src/lib.rs"), REACHED_MID).unwrap();
+    let (_, expected) = build_source(root, REACHED, false);
+    assert_eq!(expected, "99 790\n");
+    // The first check after an edit writes artifacts apart from the build's.
+    check_source(root, &REACHED.replace("{ 1 }", "{ 2 }"));
+    check_source(root, REACHED);
+
+    let unreachable = [
+        "fn added(x: u32) -> u32 { x + 1 }\n",
+        "#[derive(Clone, Debug, PartialEq)] struct Pair { a: u32 }\n",
+        "enum Kind { One, Two(String) }\nimpl Kind { pub fn one() -> Self { Self::One } }\n",
+        "trait Extra { fn extra(&self) -> u32; }\n\
+         impl Extra for Whole { fn extra(&self) -> u32 { 1 } }\n",
+        "struct Unit;\nimpl Measure for Unit { const UNIT: u32 = 9; }\n",
+        "const LIST: &[u32] = &[1, 2, 3];\nstatic TABLE: [fn() -> u32; 1] = [value];\n",
+        "impl Whole { fn hidden(&self) -> u32 { 1 } const HIDDEN: u32 = 2; }\n",
+        "type Parts = Vec<inner::Part>;\nuse std::collections::BTreeMap as Map;\n",
+        "pub(crate) mod texts {\n\
+             pub fn text() -> String { format!(\"{}\", super::value()) }\n\
+         }\n",
+        "fn outer() -> u32 { fn nested() -> u32 { 3 } struct Local(u32); Local(nested()).0 }\n",
+    ];
+    for added in unreachable {
+        let stderr = check_source(root, &(added.to_owned() + REACHED));
+        assert!(stderr.contains("Checking base"), "{added}: {stderr}");
+        assert!(!stderr.contains("Checking mid"), "{added}: {stderr}");
+    }
+    let moved = unreachable.concat() + REACHED;
+    let (stderr, output) = build_source(root, &moved, false);
+    assert!(!stderr.contains("Compiling mid"), "{stderr}");
+    assert_eq!(output, expected);
+    // A new `mid` refers to items behind the unreachable ones.
+    let edited = REACHED_MID.to_owned() + "// edited\n";
+    std::fs::write(root.join("mid/src/lib.rs"), edited).unwrap();
+    let (stderr, output) = build_source(root, &moved, false);
+    assert!(stderr.contains("Compiling mid"), "{stderr}");
+    assert_eq!(output, expected);
+    let (stderr, output) = build_source(root, REACHED, false);
+    assert!(!stderr.contains("Compiling mid"), "{stderr}");
+    assert_eq!(output, expected);
+    check_source(root, REACHED);
+
+    let mut source = REACHED.to_owned();
+    for (from, to, result) in [
+        ("pub trait", "pub fn added() {}\npub trait", None),
+        ("pub size: u32", "pub size: u32, pub more: ()", None),
+        ("pub fn double", "pub fn added() {} pub fn double", None),
+        ("{ 4 }", "{ 5 }", Some("99 791\n")),
+        ("UNIT: u32 = 3", "UNIT: u32 = 4", Some("127 791\n")),
+        ("#[derive(Clone)]", "#[derive(Clone, Debug)]", None),
+        (
+            "pub const LIMIT",
+            "impl From<Whole> for u32 { fn from(_: Whole) -> u32 { 1 } }\npub const LIMIT",
+            None,
+        ),
+    ] {
+        source = source.replacen(from, to, 1);
+        if to.contains("more") {
+            source = source.replace("Part { size }", "Part { size, more: () }");
+        }
+        let stderr = check_source(root, &source);
+        assert!(stderr.contains("Checking mid"), "{to}: {stderr}");
+        if let Some(result) = result {
+            assert_eq!(build_source(root, &source, false).1, result, "{to}");
+        }
+    }
+}

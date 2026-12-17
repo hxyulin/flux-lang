@@ -33,10 +33,10 @@ fn builtin_identity_preserves_the_unowned_file_sentinel() {
 }
 
 impl DecodeRow {
-    fn sorted(indices: &[u32]) -> Self {
+    fn new(indices: std::borrow::Cow<'_, [u32]>) -> Self {
         let first = indices.first().copied().unwrap_or(0);
         let len = indices.len() as u32;
-        if indices.last().is_none_or(|&last| last - first == len - 1) {
+        if (indices.windows(2)).all(|pair| pair[1] == pair[0] + 1) {
             Self::Span { first, len }
         } else {
             Self::Sparse(indices.into())
@@ -50,6 +50,7 @@ impl DecodeRow {
         }
     }
 
+    /// Whether a row of the artifact's own crate, which are in order, has it.
     fn contains(&self, index: u32) -> bool {
         match self {
             Self::Span { first, len } => index.wrapping_sub(*first) < *len,
@@ -82,6 +83,9 @@ enum CompactMappings {
     Renumbered(Renumbering),
 }
 
+/// By table, the positions of the hidden rows and the number of the others.
+type HiddenRows = [(Vec<u32>, u32); 10];
+
 /// Explicit mappings between process and artifact-local indices.
 #[derive(Debug, Clone, Default)]
 pub struct IdMap {
@@ -93,9 +97,12 @@ pub struct IdMap {
     strict: bool,
     owned: Arc<FxHashSet<(IdKind, u32)>>,
     source_ranges: Vec<(u32, u32, u32)>,
-    /// The artifact's modules and files that are not private to bodies,
-    /// when all others count as one unowned row behind them.
-    public: Option<(u32, u32)>,
+    /// The artifact's own rows that a hash leaves out, if it is one of what
+    /// dependents read.
+    hidden: Option<Arc<HiddenRows>>,
+    /// By dependency, the number of rows in each table that are not hidden,
+    /// if it is an error to refer to the others.
+    reachable: Option<Arc<[[u32; 10]]>>,
     /// What an encoder writes for an item instead of its mapping.
     names: Option<Arc<ItemNames>>,
 }
@@ -167,25 +174,49 @@ impl IdMap {
         (self.name(kind, raw)?).ok_or(Error("items go by number"))
     }
 
-    /// Maps the artifact's own rows from these positions on to one unowned
-    /// row each. Only for hashing, with the rows of
-    /// [`CrateIndices::public`](super::CrateIndices::public).
-    pub fn hide_private(&mut self, public: &super::CrateIndices) {
-        self.public = Some((public.modules.len() as u32, public.files.len() as u32));
+    /// Leaves out the artifact's own rows of `kinds` that
+    /// [`CrateIndices::hidden`](super::CrateIndices::hidden) lists, and
+    /// numbers the others as dependents do. Hidden modules and files count as
+    /// one unowned row behind the others. A reference to any other hidden row
+    /// is an error. Only for hashing.
+    pub fn hide(&mut self, indices: &super::CrateIndices, kinds: &[IdKind]) {
+        let tables = indices.tables();
+        self.hidden = Some(Arc::new(std::array::from_fn(|table| {
+            let (kind, rows) = tables[table];
+            let hidden = match kinds.contains(&kind) {
+                true => indices.hidden[table].clone(),
+                false => Vec::new(),
+            };
+            let others = (rows.len() - hidden.len()) as u32;
+            (hidden, others)
+        })));
     }
 
-    /// Whether [`IdMap::hide_private`] applies: the bytes stand for what
-    /// dependents read.
+    /// Makes a reference to a hidden row of a dependency an error. `indices`
+    /// are those of all dependencies, in the order of their slots.
+    pub fn refuse_hidden<'a>(&mut self, indices: impl Iterator<Item = &'a super::CrateIndices>) {
+        let reachable = indices.map(|indices| {
+            let tables = indices.tables();
+            std::array::from_fn(|table| {
+                (tables[table].1.len() - indices.hidden[table].len()) as u32
+            })
+        });
+        self.reachable = Some(reachable.collect());
+    }
+
+    /// Whether [`IdMap::hide`] applies: the bytes stand for what dependents
+    /// read.
     pub(crate) fn hides_private(&self) -> bool {
-        self.public.is_some()
+        self.hidden.is_some()
     }
 
-    fn public_rows(&self, kind: IdKind) -> Option<u32> {
-        let (modules, files) = self.public?;
-        match kind {
-            IdKind::Module => Some(modules),
-            IdKind::File => Some(files),
-            _ => None,
+    /// How dependents number the artifact's own row at `position`, or the
+    /// number of rows they do if it is hidden.
+    fn place(hidden: &HiddenRows, kind: IdKind, position: u32) -> Result<u32, u32> {
+        let (hidden, others) = &hidden[kind as usize - 1];
+        match hidden.binary_search(&position) {
+            Ok(_) => Err(*others),
+            Err(before) => Ok(position - before as u32),
         }
     }
 
@@ -207,8 +238,13 @@ impl IdMap {
         }
     }
 
-    /// Installs a vacant wire slot whose rows are strictly increasing.
-    pub(super) fn add_decode_slot(&mut self, slot: u32, krate: u32, rows: [&[u32]; 10]) -> bool {
+    /// Installs a vacant wire slot. The rows of slot zero are in order.
+    pub(super) fn add_decode_slot<'a>(
+        &mut self,
+        slot: u32,
+        krate: u32,
+        rows: impl Fn(usize) -> std::borrow::Cow<'a, [u32]>,
+    ) -> bool {
         let slot = slot as usize;
         if !self.entries.is_empty()
             || self.identity_limits().is_some()
@@ -227,7 +263,7 @@ impl IdMap {
         }
         slots[slot] = Some(DecodeSlot {
             krate,
-            rows: rows.map(DecodeRow::sorted),
+            rows: std::array::from_fn(|table| DecodeRow::new(rows(table))),
         });
         true
     }
@@ -332,10 +368,17 @@ impl IdMap {
     pub fn mark_owned(&mut self, kind: IdKind, index: u32) {
         Arc::make_mut(&mut self.owned).insert((kind, index));
     }
+    /// Whether [`IdMap::hide`] leaves out this row.
+    pub fn is_hidden(&self, kind: IdKind, index: u32) -> bool {
+        let Some(hidden) = self.hidden.as_ref().filter(|_| kind != IdKind::Crate) else {
+            return false;
+        };
+        (self.find(kind, index)).is_some_and(|wire| {
+            wire >> self.slot_shift() == 0 && Self::place(hidden, kind, wire).is_err()
+        })
+    }
     pub fn contains_owned(&self, kind: IdKind, index: u32) -> bool {
-        if let Some(rows) = self.public_rows(kind)
-            && self.get(kind, index).is_ok_and(|wire| wire == rows)
-        {
+        if self.is_hidden(kind, index) {
             return false;
         }
         self.owned.contains(&(kind, index))
@@ -354,24 +397,44 @@ impl IdMap {
         self.source_ranges
             .extend(other.source_ranges.iter().copied());
     }
-    /// Resolves a reference, rejecting missing mappings in a strict map.
-    pub fn get(&self, kind: IdKind, from: u32) -> Result<u32, Error> {
-        let found = match self.compact.as_deref() {
+    fn find(&self, kind: IdKind, from: u32) -> Option<u32> {
+        match self.compact.as_deref() {
             Some(CompactMappings::Slots(_)) => self.decode_get(kind, from),
             Some(CompactMappings::BuiltinIdentity(limits)) => (from < limits[kind as usize]
                 || (kind == IdKind::File && from == u32::MAX))
                 .then_some(from),
             Some(CompactMappings::Renumbered(renumbering)) => renumbering.get(kind, from),
             None => self.entries.get(&(kind, from)).copied(),
-        };
-        match found {
-            Some(to) => Ok(match self.public_rows(kind) {
-                Some(rows) if to >> self.slot_shift() == 0 => to.min(rows),
-                _ => to,
-            }),
-            None if self.strict => Err(Error("unmapped item reference")),
-            None => Ok(from),
         }
+    }
+    /// Resolves a reference, rejecting missing mappings in a strict map.
+    pub fn get(&self, kind: IdKind, from: u32) -> Result<u32, Error> {
+        let Some(to) = self.find(kind, from) else {
+            return match self.strict {
+                true => Err(Error("unmapped item reference")),
+                false => Ok(from),
+            };
+        };
+        if kind == IdKind::Crate {
+            return Ok(to);
+        }
+        let slot = to >> self.slot_shift();
+        if slot == 0 {
+            let place = (self.hidden.as_ref()).map(|hidden| Self::place(hidden, kind, to));
+            return match place {
+                Some(Err(_)) if !matches!(kind, IdKind::Module | IdKind::File) => {
+                    Err(Error("reference to a hidden item"))
+                }
+                Some(Ok(place) | Err(place)) => Ok(place),
+                None => Ok(to),
+            };
+        }
+        let reachable = (self.reachable.as_ref()).and_then(|slots| slots.get(slot as usize - 1));
+        if reachable.is_some_and(|rows| to - (slot << self.slot_shift()) >= rows[kind as usize - 1])
+        {
+            return Err(Error("reference to a hidden item of a dependency"));
+        }
+        Ok(to)
     }
     /// Returns the inverse mapping, rejecting ambiguous destination indices.
     pub fn inverse(&self) -> Result<Self, Error> {

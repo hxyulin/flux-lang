@@ -24,7 +24,7 @@ fn short(digest: [u8; 32]) -> u64 {
 
 /// Runs `work` for every index below `count` on the threads this job may use,
 /// and returns the results in order.
-fn parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let workers = flux_hir::workers::limit().get();
     let jobs = count.div_ceil(CHUNK);
     let (own, helpers) = flux_hir::workers::share(jobs, workers, 2, |next, _| {
@@ -162,8 +162,8 @@ pub(crate) fn collect(
         own_rows.push(named);
     }
     ids.use_names(Arc::new(names));
-    // Only bodies use the others, and only dependents read this crate data.
-    ids.hide_private(&indices.public());
+    // Lowering reads no modules or files, nor all of the crate's data.
+    ids.hide(indices, &[IdKind::Module, IdKind::File]);
     let hashes = Hashes::new(checked, indices, ids);
     let impl_names = own_rows.pop().expect("the last names are the blocks'");
     let mut special = Vec::new();
@@ -291,7 +291,7 @@ fn is_special(items: &ItemTree, kind: IdKind, raw: u32) -> bool {
     }
 }
 
-struct Hashes<'a> {
+pub(crate) struct Hashes<'a> {
     checked: &'a CheckedCrate<'a>,
     indices: &'a CrateIndices,
     ids: IdMap,
@@ -302,7 +302,11 @@ struct Hashes<'a> {
 }
 
 impl<'a> Hashes<'a> {
-    fn new(checked: &'a CheckedCrate<'a>, indices: &'a CrateIndices, ids: IdMap) -> Self {
+    pub(crate) fn new(
+        checked: &'a CheckedCrate<'a>,
+        indices: &'a CrateIndices,
+        ids: IdMap,
+    ) -> Self {
         let encoder = Encoder::with_ids(ids);
         let coroutines = flux_mir::coroutine_owners(checked.items, checked.mir, |owner| {
             let (kind, raw) = match owner {
@@ -332,9 +336,9 @@ impl<'a> Hashes<'a> {
         Ok(digest(&e.into_bytes()))
     }
 
-    /// Hashes what compiled code that uses an item reads of it. This includes
+    /// Writes what compiled code that uses an item reads of it. This includes
     /// the code that constant evaluation and the layout of a coroutine need.
-    fn item(&self, kind: IdKind, raw: u32) -> Result<u64, Error> {
+    fn write_item(&self, kind: IdKind, raw: u32, e: &mut Encoder) -> Result<(), Error> {
         let CheckedCrate {
             items, sigs, mir, ..
         } = *self.checked;
@@ -344,50 +348,79 @@ impl<'a> Hashes<'a> {
                 false => Positions::Omitted,
             }
         };
-        let digest = self.hash(|e| {
-            sigs.encode_item(kind, raw, &self.inferred, e)?;
-            match kind {
-                IdKind::Function => {
-                    let id = flux_hir::FunctionId::from_raw(raw);
-                    let function = &items.functions[id];
-                    function.encode(e)?;
-                    self.owner(function.owner, e)?;
-                    let owner = ClosureOwner::Function(id);
-                    let evaluated = function.is_const || self.coroutines.contains(&owner);
-                    let file = function.loc.file;
-                    if evaluated {
-                        mir.encode_function(id, positions(file), e)?;
-                    }
-                    if evaluated || function.is_async || !function.opaques.is_empty() {
-                        mir.encode_closures(owner, &self.closures, positions(file), e)?;
-                    }
-                    // A call through a pointer gives the definition as its
-                    // location.
-                    if function.track_caller && function.is_const {
-                        e.positions = Positions::Lines(self.lines.clone(), file);
-                        function.def_range.encode(e)?;
-                    }
-                    Ok(())
+        sigs.encode_item(kind, raw, &self.inferred, e)?;
+        match kind {
+            IdKind::Function => {
+                let id = flux_hir::FunctionId::from_raw(raw);
+                let function = &items.functions[id];
+                function.encode(e)?;
+                self.owner(function.owner, e)?;
+                let owner = ClosureOwner::Function(id);
+                let evaluated = function.is_const || self.coroutines.contains(&owner);
+                let file = function.loc.file;
+                if evaluated {
+                    mir.encode_function(id, positions(file), e)?;
                 }
-                IdKind::Const => {
-                    let id = flux_hir::ConstId::from_raw(raw);
-                    let konst = &items.consts[id];
-                    konst.encode(e)?;
-                    self.owner(konst.owner, e)?;
-                    let file = konst.loc.file;
-                    mir.encode_constant((items, sigs), id, positions(file), e)?;
-                    let owner = ClosureOwner::Const(id);
-                    mir.encode_closures(owner, &self.closures, positions(file), e)
+                if evaluated || function.is_async || !function.opaques.is_empty() {
+                    mir.encode_closures(owner, &self.closures, positions(file), e)?;
                 }
-                IdKind::Struct => {
-                    let id = flux_hir::StructId::from_raw(raw);
-                    items.structs[id].encode(e)?;
-                    mir.discriminants.get(id).encode(e)
+                // A call through a pointer gives the definition as its
+                // location.
+                if function.track_caller && function.is_const {
+                    e.positions = Positions::Lines(self.lines.clone(), file);
+                    function.def_range.encode(e)?;
                 }
-                _ => items.traits[flux_hir::TraitId::from_raw(raw)].encode(e),
+                Ok(())
             }
-        })?;
-        Ok(short(digest))
+            IdKind::Const => {
+                let id = flux_hir::ConstId::from_raw(raw);
+                let konst = &items.consts[id];
+                konst.encode(e)?;
+                self.owner(konst.owner, e)?;
+                let file = konst.loc.file;
+                mir.encode_constant((items, sigs), id, positions(file), e)?;
+                let owner = ClosureOwner::Const(id);
+                mir.encode_closures(owner, &self.closures, positions(file), e)
+            }
+            IdKind::Struct => {
+                let id = flux_hir::StructId::from_raw(raw);
+                items.structs[id].encode(e)?;
+                mir.discriminants.get(id).encode(e)
+            }
+            _ => items.traits[flux_hir::TraitId::from_raw(raw)].encode(e),
+        }
+    }
+
+    fn item(&self, kind: IdKind, raw: u32) -> Result<u64, Error> {
+        Ok(short(self.hash(|e| self.write_item(kind, raw, e))?))
+    }
+
+    /// The items that a row names, without the private items of an inherent
+    /// block.
+    pub(crate) fn references(&self, kind: IdKind, raw: u32) -> Result<Vec<(IdKind, u32)>, Error> {
+        let items = self.checked.items;
+        Encoder::references(self.ids.clone(), |e| match kind {
+            IdKind::Module => items.modules[flux_hir::ModuleId::from_raw(raw)].encode(e),
+            IdKind::TypeAlias => items.type_aliases[flux_hir::TypeAliasId::from_raw(raw)].encode(e),
+            IdKind::Macro => items.macros[flux_hir::MacroId::from_raw(raw)].encode(e),
+            IdKind::MacroScope => {
+                items.macro_scopes[flux_hir::MacroScopeId::from_raw(raw)].encode(e)
+            }
+            IdKind::Impl => {
+                let block = &items.impls[flux_hir::ImplId::from_raw(raw)];
+                (self.checked.sigs).encode_item(kind, raw, &self.inferred, e)?;
+                match block.trait_ref {
+                    Some(_) => block.encode(e),
+                    None => flux_hir::Impl {
+                        functions: Vec::new(),
+                        consts: Vec::new(),
+                        ..block.clone()
+                    }
+                    .encode(e),
+                }
+            }
+            _ => self.write_item(kind, raw, e),
+        })
     }
 
     /// Writes the inherent block that an item is in. It has no row of its own,

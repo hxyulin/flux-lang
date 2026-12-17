@@ -669,7 +669,7 @@ pub fn compile_native_pipelined(
         macro_freshness,
     )?;
     let own_indices = crate::flib::time("source ownership indices", || {
-        flux_hir::flib::CrateIndices::collect(&collected.items, own).private_last(&collected.items)
+        flux_hir::flib::CrateIndices::collect(&collected.items, own)
     });
     let reused_library = |hash, minimum| {
         !stale_source
@@ -1338,6 +1338,38 @@ pub fn compile_native_pipelined(
         && !options.optimized()
         && input.host_macros.is_none()
         && hir.items.crates[own.0 as usize].package.is_some();
+    // Dependents of a library that has no object file make none either.
+    let dependents = match check || metadata_only {
+        true => semantic::Dependents::Check,
+        false => semantic::Dependents::Compile,
+    };
+    let mut own_indices = own_indices;
+    if separate_interface && !immutable {
+        let checked = CheckedCrate {
+            items: &hir.items,
+            sigs: &typed.sigs,
+            mir: &mir,
+            krate: own,
+            hash,
+            content: hash,
+            dependencies: &state.dependencies,
+            immutable,
+            object: None,
+            required_instances: &[],
+            freshness: None,
+        };
+        let mut ids = match archive_ids.take() {
+            Some(ids) => ids,
+            None => semantic::artifact_ids(&own_indices, own, &state.dependencies)?,
+        };
+        if dependents == semantic::Dependents::Check {
+            ids.refuse_hidden(state.dependencies.iter().map(|dep| &dep.indices));
+        }
+        archive_ids = Some(ids.clone());
+        own_indices.hidden = timings.time("items that dependents reach", || {
+            crate::visible_items::hidden_rows(&checked, &own_indices, ids)
+        })?;
+    }
     let retain_interface = separate_interface
         && build_configuration.is_some()
         && std::env::var_os("FLUX_EXPERIMENT_LIBRARY_INTERFACE_REUSE").is_some();
@@ -1382,12 +1414,7 @@ pub fn compile_native_pipelined(
                 &configuration,
                 &function_summary,
                 |function| instantiated(&hir.items, function),
-                // Dependents of a library that has no object file make none
-                // either.
-                match check || metadata_only {
-                    true => semantic::Dependents::Check,
-                    false => semantic::Dependents::Compile,
-                },
+                dependents,
                 track_positions,
             )
         };

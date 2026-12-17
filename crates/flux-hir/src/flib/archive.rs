@@ -13,6 +13,29 @@ fn read_counts(d: &mut Decoder<'_>) -> Result<[usize; 10], Error> {
     Ok(counts)
 }
 
+/// Reads the positions of each table's hidden rows.
+fn read_hidden(d: &mut Decoder<'_>, counts: &[usize; 10]) -> Result<[Vec<u32>; 10], Error> {
+    let mut hidden: [Vec<u32>; 10] = Default::default();
+    for (hidden, &count) in hidden.iter_mut().zip(counts) {
+        *hidden = Decode::decode(d)?;
+        let ascending = hidden.windows(2).all(|pair| pair[0] < pair[1]);
+        if !ascending || hidden.last().is_some_and(|&last| last as usize >= count) {
+            return Err(Error("invalid hidden item positions"));
+        }
+    }
+    Ok(hidden)
+}
+
+/// The [`CrateIndices::hidden`] rows of an item section.
+///
+/// # Errors
+/// Returns an error if the section does not start with valid tables.
+pub fn hidden_rows(bytes: &[u8]) -> Result<[Vec<u32>; 10], Error> {
+    let mut d = Decoder::new(bytes);
+    let counts = read_counts(&mut d)?;
+    read_hidden(&mut d, &counts)
+}
+
 /// A diagnostic source whose path and text still have to be checked and copied.
 struct Source<'a> {
     path: &'a [u8],
@@ -50,7 +73,9 @@ fn utf8(bytes: &[u8]) -> Result<&str, Error> {
 /// declarations. The caller must authenticate the enclosing archive first.
 pub fn archived_source(bytes: &[u8], path: &std::path::Path) -> Option<Arc<str>> {
     let mut d = Decoder::new(bytes);
-    for _ in 0..read_counts(&mut d).ok()?[9] {
+    let counts = read_counts(&mut d).ok()?;
+    read_hidden(&mut d, &counts).ok()?;
+    for _ in 0..counts[9] {
         let source = Source::read(&mut d).ok()?;
         if source.path().ok()? == path && !source.included && source.expansion.is_none() {
             return source.text().ok();
@@ -126,6 +151,7 @@ fn write_item_records(
     for (_, table) in indices.tables() {
         table.len().encode(e)?;
     }
+    (indices.hidden.iter()).try_for_each(|hidden| hidden.encode(e))?;
     for &index in &indices.files {
         let file = items
             .files
@@ -159,25 +185,48 @@ fn write_item_records(
     table!(functions);
     table!(structs);
     table!(traits);
-    table!(impls);
+    for &index in &indices.impls {
+        let id: crate::ImplId = Idx::from_raw(index);
+        let block = &items.impls[id];
+        let private = |block: &crate::Impl| {
+            let functions = block
+                .functions
+                .iter()
+                .map(|id| (IdKind::Function, id.into_raw()));
+            let consts = block.consts.iter().map(|id| (IdKind::Const, id.into_raw()));
+            (functions.chain(consts)).any(|(kind, raw)| !e.ids.contains_owned(kind, raw))
+        };
+        // Dependents do not see the private items of an inherent block.
+        if e.ids.hides_private() && block.trait_ref.is_none() && private(block) {
+            let mut block = block.clone();
+            let ids = &e.ids;
+            (block.functions).retain(|id| ids.contains_owned(IdKind::Function, id.into_raw()));
+            (block.consts).retain(|id| ids.contains_owned(IdKind::Const, id.into_raw()));
+            e.item(id, &block)?;
+        } else {
+            e.item(id, block)?;
+        }
+    }
     table!(consts);
     table!(type_aliases);
     table!(macros);
     table!(macro_scopes);
     for &index in &indices.modules {
-        items
-            .def_map
-            .scopes
+        let scope = (items.def_map.scopes)
             .get(index as usize)
-            .ok_or(Error("missing module scope"))?
-            .encode(e)?;
+            .ok_or(Error("missing module scope"))?;
+        match e.ids.hides_private() {
+            true => visible_names(scope, &e.ids).encode(e)?,
+            false => scope.encode(e)?,
+        }
     }
-    let uses: Vec<_> = items
-        .uses
-        .iter()
-        .filter(|x| e.ids.contains_owned(IdKind::Module, x.module.into_raw()))
-        .collect();
-    uses.encode(e)?;
+    // Only their own crate reads them.
+    if !e.ids.hides_private() {
+        let uses: Vec<_> = (items.uses.iter())
+            .filter(|x| (e.ids).contains_owned(IdKind::Module, x.module.into_raw()))
+            .collect();
+        uses.encode(e)?;
+    }
     let sized: rustc_hash::FxHashMap<_, _> = items
         .sized_dispatch
         .iter()
@@ -271,6 +320,31 @@ fn write_item_records(
     assembly.encode(e)
 }
 
+/// The names of a scope that other crates can use. A public name in a private
+/// module can mean an item that nothing else makes visible.
+fn visible_names(scope: &crate::def_map::Scope, ids: &super::IdMap) -> crate::def_map::Scope {
+    use crate::def_map::{Binding, Def};
+    let mut scope = scope.clone();
+    let visible = |binding: &Binding| {
+        let (kind, raw) = match binding.def {
+            Def::Primitive(_) => return binding.vis == crate::Visibility::Public,
+            Def::Module(id) => (IdKind::Module, id.into_raw()),
+            Def::Struct(id) | Def::Variant(id, _) => (IdKind::Struct, id.into_raw()),
+            Def::Trait(id) => (IdKind::Trait, id.into_raw()),
+            Def::Function(id) => (IdKind::Function, id.into_raw()),
+            Def::Const(id) | Def::Static(id) => (IdKind::Const, id.into_raw()),
+            Def::TypeAlias(id) => (IdKind::TypeAlias, id.into_raw()),
+            Def::Macro(id) => (IdKind::Macro, id.into_raw()),
+        };
+        binding.vis == crate::Visibility::Public && !ids.is_hidden(kind, raw)
+    };
+    for names in [&mut scope.types, &mut scope.values, &mut scope.macros] {
+        names.retain(|_, binding| visible(binding));
+    }
+    scope.anonymous_traits.retain(visible);
+    scope
+}
+
 /// Appends decoded records. Dependency mappings must already be installed.
 /// Returns the loaded crate and its process ownership map for downstream imports.
 pub fn read_items(
@@ -327,7 +401,10 @@ impl ItemArchiveLayout {
         let starts = *self;
         let krate = CrateId(u32::try_from(self.crates).map_err(|_| Error("too many crates"))?);
         let next_crate = self.crates.checked_add(1).ok_or(Error("too many crates"))?;
-        let mut indices = CrateIndices::default();
+        let mut indices = CrateIndices {
+            hidden: read_hidden(d, &counts)?,
+            ..CrateIndices::default()
+        };
         for (n, table) in [
             &mut indices.modules,
             &mut indices.functions,

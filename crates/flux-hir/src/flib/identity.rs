@@ -31,93 +31,44 @@ pub struct CrateIndices {
     pub files: Vec<u32>,
     /// File IDs and half-open process coordinate intervals of included sources.
     pub source_ranges: Vec<(u32, u32, u32)>,
-    /// How many of the last `modules` and `files` only bodies use. See
-    /// [`CrateIndices::private_last`].
-    pub private: (usize, usize),
+    /// The positions in each table, in the order of [`CrateIndices::tables`],
+    /// of the rows that no dependent can reach. Dependents number the other
+    /// rows first, so that a new hidden row moves nothing they refer to.
+    pub hidden: [Vec<u32>; 10],
 }
 impl CrateIndices {
-    /// Moves the modules and files that only bodies use behind the others:
-    /// blocks without declarations, and macro expansions without any. Their
-    /// number changes with edits to bodies, and dependents refer to the
-    /// others by position.
-    ///
-    /// Rows of a decoded artifact already have this order.
-    pub fn private_last(mut self, items: &ItemTree) -> Self {
-        use flux_arena::Idx;
-        use rustc_hash::FxHashSet;
-        let mut modules = FxHashSet::default();
-        let mut files = FxHashSet::default();
-        let mut module = |mut id: crate::ModuleId| {
-            while modules.insert(id) {
-                match items.modules[id].parent {
-                    Some(parent) => id = parent,
-                    None => break,
-                }
-            }
+    /// The tables without their hidden rows.
+    pub fn declared(&self) -> Self {
+        let mut declared = Self {
+            hidden: Default::default(),
+            ..self.clone()
         };
-        macro_rules! declared {
-            ($table:ident, $row:ident => $module:expr, $file:expr) => {
-                for &index in &self.$table {
-                    let $row = &items.$table[Idx::from_raw(index)];
-                    module($module);
-                    files.insert($file);
-                }
-            };
+        for (table, hidden) in declared.tables_mut().into_iter().zip(&self.hidden) {
+            let mut position = 0;
+            table.retain(|_| {
+                position += 1;
+                hidden.binary_search(&(position - 1)).is_err()
+            });
         }
-        declared!(functions, x => x.loc.module, x.loc.file);
-        declared!(structs, x => x.loc.module, x.loc.file);
-        declared!(traits, x => x.loc.module, x.loc.file);
-        declared!(impls, x => x.module, x.file);
-        declared!(consts, x => x.loc.module, x.loc.file);
-        declared!(type_aliases, x => x.loc.module, x.loc.file);
-        for &index in &self.macros {
-            files.insert(items.macros[Idx::from_raw(index)].file);
-        }
-        for &index in &self.modules {
-            let id = Idx::from_raw(index);
-            if items.modules[id].block.is_none() {
-                module(id);
-            }
-        }
-        files.extend((self.modules.iter()).filter_map(|&index| {
-            let id = Idx::from_raw(index);
-            modules.contains(&id).then(|| items.modules[id].file)
-        }));
-        files.extend(
-            (items.uses.iter())
-                .filter(|x| modules.contains(&x.module))
-                .map(|x| x.file),
-        );
-        let origin = |file| items.files.get(&file).and_then(|x| x.expansion_of);
-        let mut pending: Vec<_> = files.iter().copied().collect();
-        while let Some(file) = pending.pop() {
-            pending.extend(origin(file).filter(|&parent| files.insert(parent)));
-        }
-        let split = |rows: &mut Vec<u32>, public: &dyn Fn(u32) -> bool| {
-            let (mut kept, private): (Vec<_>, Vec<_>) = rows.iter().partition(|&&x| public(x));
-            kept.extend(&private);
-            *rows = kept;
-            private.len()
-        };
-        self.private = (
-            split(&mut self.modules, &|x| modules.contains(&Idx::from_raw(x))),
-            split(&mut self.files, &|x| {
-                let file = crate::FileId(x);
-                files.contains(&file) || origin(file).is_none()
-            }),
-        );
-        self
+        declared
     }
 
-    /// The tables without the rows that only bodies use.
-    pub fn public(&self) -> Self {
-        let (modules, files) = self.private;
-        Self {
-            modules: self.modules[..self.modules.len() - modules].to_vec(),
-            files: self.files[..self.files.len() - files].to_vec(),
-            private: (0, 0),
-            ..self.clone()
+    /// A table in the order in which dependents number it.
+    fn for_dependents(&self, table: usize) -> std::borrow::Cow<'_, [u32]> {
+        let rows = self.rows()[table];
+        let hidden = &self.hidden[table];
+        if hidden.is_empty() {
+            return rows.into();
         }
+        let mut ordered = Vec::with_capacity(rows.len());
+        let mut start = 0;
+        for &position in hidden {
+            ordered.extend_from_slice(&rows[start..position as usize]);
+            start = position as usize + 1;
+        }
+        ordered.extend_from_slice(&rows[start..]);
+        ordered.extend(hidden.iter().map(|&position| rows[position as usize]));
+        ordered.into()
     }
 
     /// Finds crate ownership without assuming contiguous process arena slices.
@@ -266,19 +217,7 @@ impl CrateIndices {
     /// Reads indices into tables of these lengths.
     pub(super) fn decode_runs(counts: &[usize], d: &mut Decoder<'_>) -> Result<Self, Error> {
         let mut indices = Self::default();
-        let tables = [
-            &mut indices.modules,
-            &mut indices.functions,
-            &mut indices.structs,
-            &mut indices.traits,
-            &mut indices.impls,
-            &mut indices.consts,
-            &mut indices.type_aliases,
-            &mut indices.macros,
-            &mut indices.macro_scopes,
-            &mut indices.files,
-        ];
-        for (table, &count) in tables.into_iter().zip(counts) {
+        for (table, &count) in indices.tables_mut().into_iter().zip(counts) {
             for (start, length) in Vec::<(u32, u32)>::decode(d)? {
                 let end = (start.checked_add(length))
                     .filter(|&end| end as usize <= count)
@@ -310,9 +249,25 @@ impl CrateIndices {
             &self.files,
         ]
     }
+
+    fn tables_mut(&mut self) -> [&mut Vec<u32>; 10] {
+        [
+            &mut self.modules,
+            &mut self.functions,
+            &mut self.structs,
+            &mut self.traits,
+            &mut self.impls,
+            &mut self.consts,
+            &mut self.type_aliases,
+            &mut self.macros,
+            &mut self.macro_scopes,
+            &mut self.files,
+        ]
+    }
+
     /// Adds process-to-wire mappings. Slot zero is the artifact's own crate.
     pub fn add_mapping(&self, map: &mut IdMap, krate: CrateId, slot: u32) -> Result<(), Error> {
-        self.add_mappings(map, krate, slot, self.tables())
+        self.add_mappings(map, krate, slot, ITEM_KINDS)
     }
 
     /// Maps only the crate and file references that token origins can encode.
@@ -322,26 +277,31 @@ impl CrateIndices {
         krate: CrateId,
         slot: u32,
     ) -> Result<(), Error> {
-        self.add_mappings(map, krate, slot, [(IdKind::File, self.files.as_slice())])
+        self.add_mappings(map, krate, slot, [IdKind::File])
     }
 
-    fn add_mappings<'a>(
+    fn add_mappings(
         &self,
         map: &mut IdMap,
         krate: CrateId,
         slot: u32,
-        tables: impl IntoIterator<Item = (IdKind, &'a [u32])>,
+        kinds: impl IntoIterator<Item = IdKind>,
     ) -> Result<(), Error> {
         let shift = map.slot_shift();
         if slot > u32::MAX >> shift {
             return Err(Error("too many artifact dependencies"));
         }
         map.insert(IdKind::Crate, krate.0, slot);
-        for (kind, indices) in tables {
+        for kind in kinds {
+            let table = kind as usize - 1;
+            let indices = match slot {
+                0 => self.rows()[table].into(),
+                _ => self.for_dependents(table),
+            };
             if indices.len() > 1usize << shift {
                 return Err(Error("too many artifact items"));
             }
-            map.insert_rows(kind, indices, slot << shift, slot == 0);
+            map.insert_rows(kind, &indices, slot << shift, slot == 0);
         }
         for &(file, start, end) in &self.source_ranges {
             map.add_source_range(file, start, end);
@@ -368,7 +328,10 @@ impl CrateIndices {
         if rows
             .iter()
             .any(|indices| indices.windows(2).any(|pair| pair[0] >= pair[1]))
-            || !map.add_decode_slot(slot, krate.0, rows)
+            || !map.add_decode_slot(slot, krate.0, |table| match slot {
+                0 => rows[table].into(),
+                _ => self.for_dependents(table),
+            })
         {
             let mut encoder = map.empty_strict();
             self.add_mapping(&mut encoder, krate, slot)?;

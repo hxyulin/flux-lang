@@ -17,6 +17,7 @@ pub mod proc_macro_native;
 pub mod read_ahead;
 pub mod semantic;
 pub mod session;
+mod visible_items;
 
 pub use options::{BuildOptions, CrateType};
 pub use session::{

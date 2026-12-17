@@ -1436,3 +1436,55 @@ fn one_pass_gives_each_crate_the_rows_it_owns() {
     );
     assert_eq!(total(|crates| crates.macros.len()), items.macros.len());
 }
+
+#[test]
+fn dependents_number_the_items_they_can_reach_first() {
+    use flux_hir::flib::IdKind::{Function, Struct};
+    let mut db = SourceDb::new();
+    let file = db.add(
+        "hidden.rs",
+        "fn a() {} pub fn b() {} fn c() {} pub fn d() {}",
+    );
+    let hir = flux_hir::lower(&mut db, file, Symbol::intern("hidden"));
+    let krate = hir.items.main_crate();
+    let mut indices = CrateIndices::collect(&hir.items, krate);
+    let [a, b, c, d] = indices.functions[..] else {
+        panic!("{:?}", indices.functions)
+    };
+    indices.hidden[Function as usize - 1] = vec![0, 2];
+    assert_eq!(indices.declared().functions, [b, d]);
+
+    // The artifact keeps the order of its own rows.
+    let mut own = IdMap::strict();
+    indices.add_mapping(&mut own, krate, 0).unwrap();
+    let mut encoder = Encoder::with_ids(own.clone());
+    flux_hir::flib::write_items_with_indices(&hir.items, krate, &indices, &mut encoder).unwrap();
+    let stored = flux_hir::flib::hidden_rows(&encoder.into_bytes()).unwrap();
+    assert_eq!(stored, indices.hidden);
+    let place = |ids: &IdMap, raw| ids.get(Function, raw).ok();
+    assert_eq!(
+        [a, b, c, d].map(|raw| place(&own, raw).unwrap()),
+        [0, 1, 2, 3]
+    );
+    own.hide(&indices, &[Function, Struct]);
+    assert_eq!(
+        [a, b, c, d].map(|raw| place(&own, raw)),
+        [None, Some(0), None, Some(1)]
+    );
+    assert!(own.is_hidden(Function, a) && !own.is_hidden(Function, b));
+    assert!(!own.contains_owned(Function, c) && own.contains_owned(Function, d));
+
+    let mut encode = IdMap::strict();
+    indices.add_mapping(&mut encode, krate, 1).unwrap();
+    let mut decode = IdMap::strict();
+    indices.add_decode_mapping(&mut decode, krate, 1).unwrap();
+    for (raw, wire) in [(b, 0), (d, 1), (a, 2), (c, 3)] {
+        assert_eq!(encode.get(Function, raw), Ok(1 << 24 | wire));
+        assert_eq!(decode.get(Function, 1 << 24 | wire), Ok(raw));
+    }
+    encode.refuse_hidden(std::iter::once(&indices));
+    assert_eq!(
+        [a, b, c, d].map(|raw| encode.get(Function, raw).is_ok()),
+        [false, true, false, true]
+    );
+}

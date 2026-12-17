@@ -969,13 +969,11 @@ pub(crate) fn interface_hash(
         .name
         .encode(&mut e)
         .map_err(error)?;
-    // Macro calls and their blocks come and go with edits to bodies.
     let mut ids = ids;
     let declared = match dependents {
         Dependents::Check => {
-            let public = indices.public();
-            ids.hide_private(&public);
-            std::borrow::Cow::Owned(public)
+            ids.hide(indices, &indices.tables().map(|(kind, _)| kind));
+            std::borrow::Cow::Owned(indices.declared())
         }
         Dependents::Compile => std::borrow::Cow::Borrowed(indices),
     };
@@ -1065,7 +1063,7 @@ pub(crate) fn interface_hash(
         // A call through a pointer reports a `#[track_caller]` function's
         // definition as its location. Only its own code has that location,
         // unless constant evaluation makes the call.
-        for &index in &indices.functions {
+        for &index in &declared.functions {
             let function = &items.functions[flux_hir::FunctionId::from_raw(index)];
             if function.track_caller && (dependents == Dependents::Compile || function.is_const) {
                 section.positions = Positions::Lines(lines.clone(), function.loc.file);
@@ -1800,9 +1798,15 @@ impl Resolved {
         let view = self.view()?;
         let krate = items.main_crate();
         let mut names = Encoder::with_ids(artifact_ids(indices, krate, dependencies)?);
+        let stored = view.section(3)?;
+        // What dependents can reach is not known before the bodies are.
+        let indices = &CrateIndices {
+            hidden: flux_hir::flib::hidden_rows(stored).map_err(|error| error.to_string())?,
+            ..indices.clone()
+        };
         flux_hir::flib::write_items_with_indices(items, krate, indices, &mut names)
             .map_err(|error| error.to_string())?;
-        if names.into_bytes() != view.section(3)? {
+        if names.into_bytes() != stored {
             return Err("checked declarations or macro expansions changed".into());
         }
         let dependency = Dependency {

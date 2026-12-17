@@ -149,8 +149,9 @@ sections with source positions left out, the function summary, the MIR of
 generic, `#[inline]` and `const` functions and of every closure and constant,
 and the dependencies' published hashes. A built program compiles its
 dependencies' outstanding generic instances, closure bodies included, so every
-closure counts. A checked library (`flux check`) has dependents that generate
-no code, so its hash covers only the closures they can name: those of the
+closure counts. The dependents of a checked library (`flux check`), and of one
+that a debug build compiles with the whole program, generate no code. The hash
+of such a library covers only the closures they can name: those of the
 functions above and of functions that return `impl Trait` or are `async`. Those
 bodies record each position as a file, line and column, which is what a panic
 location shows. A `#[track_caller]`
@@ -159,11 +160,23 @@ reports it. An edit to any other function's body keeps the interface hash, so
 dependent libraries stay fresh. The library also names its symbols with its
 published hash, so a dependent's object still links.
 
+That narrower hash also covers only the items that such dependents can reach.
+They reach what public modules export, all macros, and then everything that the
+rows of a reached item refer to. This includes the private types of fields, the
+hidden types of `impl Trait`, and the functions that constants call. They also
+reach the public items in the inherent `impl` blocks of a reached type, and
+every `impl` of a reached trait, unless it is for an unreached type of the same
+crate. The other items are hidden: a library can add, change or remove a
+private function, method or type, and its dependents stay fresh. Every package
+library built without optimization records which rows are hidden. A dependent
+that writes a reference to a hidden row of a library with the narrower hash
+fails to encode.
+
 An executable links its dependencies' code, so its own hash and freshness use
 their crate hashes. Optimized dependents copy small bodies of any function and
 inspect others, so an optimized library publishes its crate hash.
 
-The v3 source hash and the v4 interface hash each bind a local SHA-256
+The source hash and the interface hash each bind a local SHA-256
 digest to the length-prefixed request configuration and the dependency identities
 in slot order. Package source aliases and macro origins use archive
 order. Standalone source hashes sort resolved dependencies by hash so
@@ -178,10 +191,10 @@ earlier compilers.
 
 Artifact item references are `(crate slot, item kind, local index)`. Slot zero
 means this crate; other slots name exact dependency hashes. Assign local indices
-in deterministic arena order, with the modules and files that only function
-bodies use (blocks without items, and macro expansions in them) behind the
-others, so that an edit to a body moves nothing a dependent refers to. The
-interface hash that checks and metadata-only builds publish omits them. Use
+in deterministic arena order. The item section lists the positions of the hidden
+rows of each table (see [Interface hashes](#interface-hashes)). Dependents
+number the other rows first and the hidden ones after them, so a new private
+item moves nothing a dependent refers to. Use
 explicit ownership maps rather than assuming that every crate occupies a
 contiguous range in every process table. Dependencies are loaded first and
 deduplicated by identity and hash; aliases do not duplicate them.

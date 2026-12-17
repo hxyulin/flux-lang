@@ -711,7 +711,8 @@ A checked binary or test records its result in
 `target/flux/<profile>/check-<panic strategy>-<target>`. A library whose
 interface is unchanged leaves its dependents fresh, as in builds. A checked
 library's interface leaves out the closures of ordinary function bodies,
-because its dependents generate no code. `--timings` prints the planning and
+because its dependents generate no code, and the items that its dependents
+cannot reach. `--timings` prints the planning and
 per-crate phases, as for `flux build`.
 
 ## Build daemon

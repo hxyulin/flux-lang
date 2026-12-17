@@ -14,8 +14,8 @@ mod items;
 mod macros;
 mod rows;
 pub use archive::{
-    DecodedItems, ItemArchiveLayout, PreparedItems, archived_source, read_items, write_items,
-    write_items_with_indices, write_items_with_omitted_ranges,
+    DecodedItems, ItemArchiveLayout, PreparedItems, archived_source, hidden_rows, read_items,
+    write_items, write_items_with_indices, write_items_with_omitted_ranges,
 };
 pub use digest::digest;
 pub use id_map::IdMap;
@@ -100,8 +100,9 @@ pub struct SourceLines {
 
 #[derive(Debug)]
 struct FileLines {
-    /// Its position among the crate's files.
-    index: u32,
+    /// The first half of a hash of its path. Edits to bodies change how many
+    /// files the crate has, as macro expansions have their own.
+    path: [u32; 4],
     source: std::sync::Arc<crate::SourceFile>,
     last_offset: std::sync::atomic::AtomicU32,
 }
@@ -111,15 +112,17 @@ impl SourceLines {
         let mut included = Vec::new();
         let files = files
             .iter()
-            .enumerate()
-            .filter_map(|(index, &file)| {
+            .filter_map(|&file| {
                 let file = crate::FileId(file);
                 let source = items.files.get(&file)?;
                 if source.range_base != 0 {
                     included.push(file);
                 }
+                let path = digest::digest(source.path.as_os_str().as_encoded_bytes());
                 let lines = FileLines {
-                    index: index as u32,
+                    path: std::array::from_fn(|word| {
+                        u32::from_le_bytes(std::array::from_fn(|byte| path[4 * word + byte]))
+                    }),
                     source: source.clone(),
                     last_offset: 0.into(),
                 };
@@ -151,9 +154,9 @@ impl SourceLines {
         })
     }
 
-    /// The file index, one-based line and one-based column in characters of
+    /// The file's path, one-based line and one-based column in characters of
     /// `offset` in `file`, as code generation computes a panic location.
-    fn locate(&self, file: crate::FileId, offset: u32) -> [u32; 3] {
+    fn locate(&self, file: crate::FileId, offset: u32) -> ([u32; 4], [u32; 2]) {
         use std::sync::atomic::Ordering::Relaxed;
 
         // An included fragment has coordinates of its own above every file's.
@@ -178,12 +181,12 @@ impl SourceLines {
                     if self.track_offsets {
                         self.missing_file.store(true, Relaxed);
                     }
-                    return [u32::MAX, 0, offset];
+                    return ([0; 4], [0, offset]);
                 }
             },
         };
         let (line, column) = lines.source.text_position(offset);
-        [lines.index, line, column]
+        (lines.path, [line, column])
     }
 }
 
@@ -218,6 +221,7 @@ pub struct Encoder {
     next_allocation: u32,
     expanded_allocation_bytes: [usize; 2],
     failed_item: Option<(IdKind, u32)>,
+    references: Option<Vec<(IdKind, u32)>>,
 }
 
 /// Location and allocation charge of an independently encoded record group.
@@ -247,10 +251,27 @@ impl Encoder {
             next_allocation: 0,
             expanded_allocation_bytes: [0; 2],
             failed_item: None,
+            references: None,
         }
     }
+
+    /// The items that `encode` writes references to.
+    pub fn references(
+        ids: IdMap,
+        encode: impl FnOnce(&mut Encoder) -> Result<(), Error>,
+    ) -> Result<Vec<(IdKind, u32)>, Error> {
+        let mut e = Self::with_ids(ids);
+        e.positions = Positions::Omitted;
+        e.references = Some(Vec::new());
+        encode(&mut e)?;
+        Ok(e.references.unwrap_or_default())
+    }
+
     /// Writes a reference to an item.
     fn id(&mut self, kind: IdKind, raw: u32) -> Result<(), Error> {
+        if let Some(references) = &mut self.references {
+            references.push((kind, raw));
+        }
         match self.ids.name(kind, raw)? {
             Some(name) => name.encode(self),
             None => self.ids.get(kind, raw)?.encode(self),
@@ -1018,8 +1039,8 @@ impl Encode for flux_syntax::TextRange {
                     lines.locate(*file, self.end()),
                 );
                 3u8.encode(e)?;
-                for value in start.into_iter().chain(end) {
-                    value.encode(e)?;
+                for (path, place) in [start, end] {
+                    (path.into_iter().chain(place)).try_for_each(|value| value.encode(e))?;
                 }
                 return Ok(());
             }

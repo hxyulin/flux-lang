@@ -132,13 +132,17 @@ Unit placement and unit keys read a definition's name, what it refers to, a
 hash of its contents and a few flags, never its body. A build keeps these
 summaries, with the definitions each instance made, in
 `<executable>.lowering-summaries`. Lowering an instance reads its own MIR body,
-what the crates' interface hashes cover, and which instances are reified,
-because that picks a callee's calling convention. The environment key hashes
-the compiler, the configuration, every dependency's published hash, the
-crate's own hash against those, and the reified symbols. A body inside a
-crate's interface needs no identity of its own; any other body is identified
-by its crate's content hash. In the next build, an instance with the same
-environment, symbol and body identity is not lowered: its functions, and the
+what the rows of the crates' items cover, and which instances are reified,
+because that picks a callee's calling convention. A library's artifact holds a
+row for each item (`flux-driver/src/crate_rows.rs`): its path and a hash of the
+declaration, signature, constant or evaluated body that compiled code reads of
+it. The environment key hashes the compiler, the configuration, the names of
+the crates and the reified symbols. With an equal key, the build compares the
+rows of both builds. Items may be new or gone, also `impl` blocks whose header
+names a type or trait that only one build has. If any other row differs, every
+instance is lowered. A body that rows cover needs no identity of its own; any
+other body is identified by a hash of its crate's code. An instance with the same
+symbol and body identity is not lowered: its functions, and the
 helpers and data they reach, enter the module as names with summaries. The
 units are planned from summaries and lowered definitions alike. The
 definitions that the units without a cached object hold or declare are then
@@ -154,12 +158,12 @@ same.
 The same file holds the graph of the program's instances
 (`flux-mir/src/mono/graph.rs`): what each one uses, in the order a scan finds
 it. Scanning an instance reads what lowering it reads, except the reified set,
-so a use list is valid for the same environment and body identity. The next
+so a use list is valid for the same rows and body identity. The next
 build walks the graph from the program's roots and scans only the instances
 whose bodies changed and the ones that are new. The walk follows the lists in
 order, so it gives the instances of a full scan in the same order. The graph
-stores items by number. The environment fixes these numbers, because an
-interface hash covers every item of its crate in order. An instance known from
+stores items by number, and the next build renumbers them by their rows if
+items were added or removed. An instance known from
 the graph also keeps its summaries without its symbol being made again, and
 its calls through C pointers are not checked again. A later graph adds its new
 instances after the old ones and is dropped once most of it is unused.
