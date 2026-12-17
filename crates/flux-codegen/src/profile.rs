@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use keel_ir::{InstData, Module, Target};
 use keel_opt::{
-    OptError, OptimizationContext, OptimizationReport, OptimizationTier, Pass, Pipeline,
-    VectorTarget,
+    InlineLimits, OptError, OptimizationContext, OptimizationReport, OptimizationTier, Pass,
+    Pipeline, VectorTarget,
 };
 
 use crate::{Error, Stage, workers};
@@ -143,6 +143,25 @@ const LATE_LOOPS: [&str; 12] = [
     "split-small-switches",
 ];
 
+/// What a release build inlines, more than keel does by default. A Rust loop
+/// over iterators and slices reaches hundreds of small functions, so keel's
+/// 128 calls per caller run out inside of it: whether the rounds of SHA-512
+/// were inlined completely depended on how the program was divided, and a hash
+/// took 2.6 or 3.0 ms. With 512 calls, 25 kernels ran 0.5% faster on average
+/// and their size did not change.
+///
+/// Callees of 12 blocks and 96 instructions instead of 8 and 64 made the
+/// kernels another 0.5% faster, and one that hashes strings 4 to 8%. They make
+/// `fluxc` 3% larger and the kernels 6 to 11%, and builds take 1% longer. With
+/// 24 blocks and 192 instructions, and larger copies between units, two
+/// kernels lost their vectorized loops and ran 2.4 and 4.7 times slower.
+const INLINE_LIMITS: InlineLimits = InlineLimits {
+    callee_blocks: 12,
+    callee_instructions: 96,
+    caller_calls: 512,
+    caller_growth: 8192,
+};
+
 pub(crate) fn optimize(
     module: &mut Module,
     tier: OptimizationTier,
@@ -154,9 +173,14 @@ pub(crate) fn optimize(
         mark_faults_undefined(module);
         suggest_inlining(module);
     }
+    let limits = if full {
+        INLINE_LIMITS
+    } else {
+        InlineLimits::default()
+    };
     let directory = std::env::var_os("FLUX_KEEL_PROFILE");
     let directory = directory.as_deref().map(Path::new);
-    optimize_pipeline(module, &passes(tier), context, directory)?;
+    optimize_pipeline(module, &passes(tier), context, limits, directory)?;
     if full && local_indirect::run(module) {
         optimize_pipeline(
             module,
@@ -176,6 +200,7 @@ pub(crate) fn optimize(
                 "compact-unused-functions",
             ],
             context,
+            limits,
             directory,
         )?;
     }
@@ -184,11 +209,12 @@ pub(crate) fn optimize(
             module,
             &["dce", "instcombine", "gvn", "dce"],
             context,
+            limits,
             directory,
         )?;
     }
     if full {
-        optimize_pipeline(module, &LATE_LOOPS, context, directory)?;
+        optimize_pipeline(module, &LATE_LOOPS, context, limits, directory)?;
     }
     // Only the passes above use what references promise. keel's code
     // generation gives a function that still says so a fixed signature.
@@ -238,13 +264,15 @@ fn optimize_pipeline(
     module: &mut Module,
     schedule: &[&str],
     context: OptimizationContext,
+    limits: InlineLimits,
     directory: Option<&Path>,
 ) -> Result<(), Error> {
     if let Some(directory) = directory {
-        return record(module, schedule, context, directory);
+        return record(module, schedule, context, limits, directory);
     }
     pipeline(schedule)?
         .context(context)
+        .inline_limits(limits)
         .workers(workers::limit())
         .run(module)
         .map_err(Error::optimize)
@@ -282,6 +310,7 @@ fn record(
     module: &mut Module,
     schedule: &[&str],
     context: OptimizationContext,
+    limits: InlineLimits,
     directory: &Path,
 ) -> Result<(), Error> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -299,6 +328,7 @@ fn record(
     let mut report = OptimizationReport::default();
     let result = pipeline(schedule)?
         .context(context)
+        .inline_limits(limits)
         .report(&mut report)
         .run(module);
     std::fs::write(stem.with_extension("json"), report.to_json()).map_err(io)?;
@@ -354,6 +384,7 @@ mod tests {
             &mut module,
             &passes(OptimizationTier::Full),
             context(Target::Aarch64AppleDarwin),
+            INLINE_LIMITS,
             &directory,
         )
         .unwrap();
