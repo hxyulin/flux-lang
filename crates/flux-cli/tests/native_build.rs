@@ -1498,6 +1498,9 @@ struct DebugApp {
     f: Fixture,
     wrapper: std::path::PathBuf,
     daemon: Option<ServingDaemon>,
+    /// Whether builds read dependency MIR on first use, as those of a release
+    /// compiler do. A test compiler verifies all of it otherwise.
+    defer_dependency_mir: bool,
     _staged: scratch::Scratch,
 }
 
@@ -1547,6 +1550,7 @@ impl DebugApp {
             f,
             wrapper,
             daemon: None,
+            defer_dependency_mir: false,
             _staged: staged,
         }
     }
@@ -1616,6 +1620,9 @@ impl DebugApp {
             .env_remove("FLUX_BUILTINS_SOURCE")
             .env_remove("FLUX_EXPERIMENT_DEBUG_SPECIALIZATIONS")
             .current_dir(self.f.path());
+        if self.defer_dependency_mir {
+            command.env("FLUX_DEFER_DEPENDENCY_MIR", "1");
+        }
         match &self.daemon {
             Some(daemon) => command
                 .env_remove("FLUX_DAEMON")
@@ -1831,7 +1838,8 @@ fn a_library_edit_finds_what_newly_called_package_functions_need(strategy: &str)
         )
     };
     let main = "fn main() { println!(\"{}\", helper::pass(helper::total())); }\n";
-    let app = DebugApp::new(strategy, &helper("stock::f3(3)"));
+    let mut app = DebugApp::new(strategy, &helper("stock::f3(3)"));
+    app.defer_dependency_mir = true;
     app.stock("1.0.0", &stock);
     let compiled = "registry instance backend";
     let log = app.build(main, "8\n");
