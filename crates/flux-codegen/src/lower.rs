@@ -42,6 +42,7 @@ mod lazy;
 mod library_collection;
 mod library_ir;
 mod mangle;
+pub(crate) use mangle::{CLOSURE_OWNER_CHARS, CLOSURE_TAG};
 mod neon_asm;
 mod pool;
 mod reuse;
@@ -897,41 +898,16 @@ fn lower_inner(
         )
     });
     let debug_optimization = optimization.is_some_and(crate::ObjectOptimization::is_debug);
-    // Inserting an argument before a closure shifts its HIR expression
-    // number. That must not rename every downstream generic instance. Only
-    // the executable can name closures owned by its own source functions.
-    // A library's closures keep their number in every crate, and so does an
-    // unoptimized whole program, whose summaries are kept by symbol.
     let optimized = matches!(
         optimization,
         Some(crate::ObjectOptimization::Tier(
             crate::OptimizationTier::Full
         ))
     );
-    let executable = provided_symbols.is_some()
-        && compilation.is_some_and(|c| matches!(c.kind, OutputKind::Executable));
-    let mut closure_ordinals = FxHashMap::default();
-    if (executable && (debug_optimization || optimized)) || (program.is_some() && optimized) {
-        let own = items.main_crate();
-        for (function, (body, _)) in hir.bodies.iter() {
-            if items.modules[items.functions[function].loc.module].krate != own {
-                continue;
-            }
-            let owner = flux_ty::ClosureOwner::Function(function);
-            let mut ordinal = 0;
-            for (expr, node) in body.exprs.iter() {
-                if matches!(node, flux_hir::Expr::Closure { .. }) {
-                    closure_ordinals.insert(flux_ty::ClosureId { owner, expr }, ordinal);
-                    ordinal += 1;
-                }
-            }
-        }
-    }
     let type_keys = mangle::TypeKeys::default();
     let naming = Naming {
         known_instances: None,
         type_keys: &type_keys,
-        closure_ordinals: &closure_ordinals,
         items,
         separate: stable_names,
         program: program.is_some(),
@@ -6448,13 +6424,11 @@ mod partition_identity_tests {
 
         let hir = graph("fn main() {}");
         let hashes = [(hir.items.main_crate(), [7; 32])];
-        let closure_ordinals = FxHashMap::default();
         let type_keys = super::mangle::TypeKeys::default();
         let symbols = Symbols::new(
             Naming {
                 known_instances: None,
                 type_keys: &type_keys,
-                closure_ordinals: &closure_ordinals,
                 items: &hir.items,
                 separate: true,
                 program: false,

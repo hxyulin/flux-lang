@@ -223,7 +223,7 @@ fn closure_returns_capture() -> () {
     }
 }
 
-fn closure_returns_capture::{closure#3} as Fn(_1: &{closure}, _2: ()) -> &i32 {
+fn closure_returns_capture::{closure#0} as Fn(_1: &{closure}, _2: ()) -> &i32 {
     let mut _0: &i32;
 
     bb0: {
@@ -232,7 +232,7 @@ fn closure_returns_capture::{closure#3} as Fn(_1: &{closure}, _2: ()) -> &i32 {
     }
 }
 
-fn closure_returns_capture::{closure#3} as FnMut(_1: &mut {closure}, _2: ()) -> &i32 {
+fn closure_returns_capture::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> &i32 {
     let mut _0: &i32;
     let _3: &{closure};
 
@@ -246,7 +246,7 @@ fn closure_returns_capture::{closure#3} as FnMut(_1: &mut {closure}, _2: ()) -> 
     }
 }
 
-fn closure_returns_capture::{closure#3} as FnOnce(_1: {closure}, _2: ()) -> &i32 {
+fn closure_returns_capture::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> &i32 {
     let mut _0: &i32;
     let _3: &{closure};
 

@@ -31,7 +31,7 @@ fn shared() -> () {
     }
 }
 
-fn shared::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn shared::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -43,7 +43,7 @@ fn shared::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn shared::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn shared::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -94,7 +94,7 @@ fn mutable() -> () {
     }
 }
 
-fn mutable::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn mutable::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -106,7 +106,7 @@ fn mutable::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn mutable::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn mutable::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -157,7 +157,7 @@ fn read() -> () {
     }
 }
 
-fn read::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn read::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -169,7 +169,7 @@ fn read::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn read::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn read::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -230,7 +230,7 @@ fn second_closure() -> () {
     }
 }
 
-fn second_closure::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn second_closure::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -242,7 +242,7 @@ fn second_closure::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn second_closure::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn second_closure::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -260,7 +260,7 @@ fn second_closure::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
     }
 }
 
-fn second_closure::{closure#12} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn second_closure::{closure#1} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -272,7 +272,7 @@ fn second_closure::{closure#12} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn second_closure::{closure#12} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn second_closure::{closure#1} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -331,7 +331,7 @@ fn shared_mut_binding() -> () {
     }
 }
 
-fn shared_mut_binding::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn shared_mut_binding::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -343,7 +343,7 @@ fn shared_mut_binding::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn shared_mut_binding::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn shared_mut_binding::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -412,7 +412,7 @@ fn second_closure_mut_binding() -> () {
     }
 }
 
-fn second_closure_mut_binding::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn second_closure_mut_binding::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -424,7 +424,7 @@ fn second_closure_mut_binding::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) 
     }
 }
 
-fn second_closure_mut_binding::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn second_closure_mut_binding::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -442,7 +442,7 @@ fn second_closure_mut_binding::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> (
     }
 }
 
-fn second_closure_mut_binding::{closure#12} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn second_closure_mut_binding::{closure#1} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -454,7 +454,7 @@ fn second_closure_mut_binding::{closure#12} as FnMut(_1: &mut {closure}, _2: ())
     }
 }
 
-fn second_closure_mut_binding::{closure#12} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn second_closure_mut_binding::{closure#1} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -502,7 +502,7 @@ fn plain_local() -> () {
     }
 }
 
-fn plain_local::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn plain_local::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -514,7 +514,7 @@ fn plain_local::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn plain_local::{closure#4} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn plain_local::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -572,7 +572,7 @@ fn plain_two() -> () {
     }
 }
 
-fn plain_two::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn plain_two::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -584,7 +584,7 @@ fn plain_two::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn plain_two::{closure#4} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn plain_two::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -602,7 +602,7 @@ fn plain_two::{closure#4} as FnOnce(_1: {closure}, _2: ()) -> () {
     }
 }
 
-fn plain_two::{closure#8} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn plain_two::{closure#1} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -614,7 +614,7 @@ fn plain_two::{closure#8} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn plain_two::{closure#8} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn plain_two::{closure#1} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -665,7 +665,7 @@ fn shared_then_closure() -> () {
     }
 }
 
-fn shared_then_closure::{closure#9} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn shared_then_closure::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: i32;
 
@@ -677,7 +677,7 @@ fn shared_then_closure::{closure#9} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn shared_then_closure::{closure#9} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn shared_then_closure::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 

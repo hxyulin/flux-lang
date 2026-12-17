@@ -4116,7 +4116,7 @@ mod review_regression_tests {
         };
         let cid = ClosureId {
             owner: ClosureOwner::Function(owner_fn),
-            expr: flux_hir::ExprId::from_raw(0),
+            index: 0,
         };
         let closure = Ty::closure(
             cid,

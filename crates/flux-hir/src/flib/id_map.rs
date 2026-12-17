@@ -92,6 +92,9 @@ pub struct IdMap {
     strict: bool,
     owned: Arc<FxHashSet<(IdKind, u32)>>,
     source_ranges: Vec<(u32, u32, u32)>,
+    /// The artifact's modules and files that are not private to bodies,
+    /// when all others count as one unowned row behind them.
+    public: Option<(u32, u32)>,
 }
 impl IdMap {
     /// Creates a map that rejects references without an explicit mapping.
@@ -133,6 +136,28 @@ impl IdMap {
                 counts.map(|count| count as u32),
             ))),
             ..Self::strict()
+        }
+    }
+
+    /// Maps the artifact's own rows from these positions on to one unowned
+    /// row each. Only for hashing, with the rows of
+    /// [`CrateIndices::public`](super::CrateIndices::public).
+    pub fn hide_private(&mut self, public: &super::CrateIndices) {
+        self.public = Some((public.modules.len() as u32, public.files.len() as u32));
+    }
+
+    /// Whether [`IdMap::hide_private`] applies: the bytes stand for what
+    /// dependents read.
+    pub(crate) fn hides_private(&self) -> bool {
+        self.public.is_some()
+    }
+
+    fn public_rows(&self, kind: IdKind) -> Option<u32> {
+        let (modules, files) = self.public?;
+        match kind {
+            IdKind::Module => Some(modules),
+            IdKind::File => Some(files),
+            _ => None,
         }
     }
 
@@ -280,6 +305,11 @@ impl IdMap {
         Arc::make_mut(&mut self.owned).insert((kind, index));
     }
     pub fn contains_owned(&self, kind: IdKind, index: u32) -> bool {
+        if let Some(rows) = self.public_rows(kind)
+            && self.get(kind, index).is_ok_and(|wire| wire == rows)
+        {
+            return false;
+        }
         self.owned.contains(&(kind, index))
             || self
                 .identity_limits()
@@ -306,7 +336,10 @@ impl IdMap {
             None => self.entries.get(&(kind, from)).copied(),
         };
         match found {
-            Some(to) => Ok(to),
+            Some(to) => Ok(match self.public_rows(kind) {
+                Some(rows) if to >> self.slot_shift() == 0 => to.min(rows),
+                _ => to,
+            }),
             None if self.strict => Err(Error("unmapped item reference")),
             None => Ok(from),
         }

@@ -65,7 +65,7 @@ fn copy_part_of_element() -> () {
     }
 }
 
-fn copy_part_of_element::{closure#17} as Fn(_1: &{closure}, _2: ()) -> bool {
+fn copy_part_of_element::{closure#0} as Fn(_1: &{closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: usize;
     let _4: i32;
@@ -81,7 +81,7 @@ fn copy_part_of_element::{closure#17} as Fn(_1: &{closure}, _2: ()) -> bool {
     }
 }
 
-fn copy_part_of_element::{closure#17} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
+fn copy_part_of_element::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &{closure};
 
@@ -95,7 +95,7 @@ fn copy_part_of_element::{closure#17} as FnMut(_1: &mut {closure}, _2: ()) -> bo
     }
 }
 
-fn copy_part_of_element::{closure#17} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn copy_part_of_element::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &{closure};
 
@@ -149,7 +149,7 @@ fn copy_part_through_let() -> () {
     }
 }
 
-fn copy_part_through_let::{closure#12} as Fn(_1: &{closure}, _2: ()) -> i32 {
+fn copy_part_through_let::{closure#0} as Fn(_1: &{closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: i32; // a
     let _4: usize;
@@ -163,7 +163,7 @@ fn copy_part_through_let::{closure#12} as Fn(_1: &{closure}, _2: ()) -> i32 {
     }
 }
 
-fn copy_part_through_let::{closure#12} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
+fn copy_part_through_let::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -177,7 +177,7 @@ fn copy_part_through_let::{closure#12} as FnMut(_1: &mut {closure}, _2: ()) -> i
     }
 }
 
-fn copy_part_through_let::{closure#12} as FnOnce(_1: {closure}, _2: ()) -> i32 {
+fn copy_part_through_let::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -237,7 +237,7 @@ fn element_method_mut() -> () {
     }
 }
 
-fn element_method_mut::{closure#18} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn element_method_mut::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: usize;
     let _4: i32;
@@ -251,7 +251,7 @@ fn element_method_mut::{closure#18} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn element_method_mut::{closure#18} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn element_method_mut::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -303,7 +303,7 @@ fn move_whole_drop_value() -> () {
     }
 }
 
-fn move_whole_drop_value::{closure#11} as Fn(_1: &{closure}, _2: ()) -> i32 {
+fn move_whole_drop_value::{closure#0} as Fn(_1: &{closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &D; // r
 
@@ -315,7 +315,7 @@ fn move_whole_drop_value::{closure#11} as Fn(_1: &{closure}, _2: ()) -> i32 {
     }
 }
 
-fn move_whole_drop_value::{closure#11} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
+fn move_whole_drop_value::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -329,7 +329,7 @@ fn move_whole_drop_value::{closure#11} as FnMut(_1: &mut {closure}, _2: ()) -> i
     }
 }
 
-fn move_whole_drop_value::{closure#11} as FnOnce(_1: {closure}, _2: ()) -> i32 {
+fn move_whole_drop_value::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -381,7 +381,7 @@ fn move_copy_field_of_drop_value() -> () {
     }
 }
 
-fn move_copy_field_of_drop_value::{closure#7} as Fn(_1: &{closure}, _2: ()) -> i32 {
+fn move_copy_field_of_drop_value::{closure#0} as Fn(_1: &{closure}, _2: ()) -> i32 {
     let mut _0: i32;
 
     bb0: {
@@ -390,7 +390,7 @@ fn move_copy_field_of_drop_value::{closure#7} as Fn(_1: &{closure}, _2: ()) -> i
     }
 }
 
-fn move_copy_field_of_drop_value::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
+fn move_copy_field_of_drop_value::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -404,7 +404,7 @@ fn move_copy_field_of_drop_value::{closure#7} as FnMut(_1: &mut {closure}, _2: (
     }
 }
 
-fn move_copy_field_of_drop_value::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> i32 {
+fn move_copy_field_of_drop_value::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -459,7 +459,7 @@ fn raw_pointer_needs_no_mut() -> () {
     }
 }
 
-fn raw_pointer_needs_no_mut::{closure#8} as Fn(_1: &{closure}, _2: ()) -> () {
+fn raw_pointer_needs_no_mut::{closure#0} as Fn(_1: &{closure}, _2: ()) -> () {
     let mut _0: ();
 
     bb0: {
@@ -469,7 +469,7 @@ fn raw_pointer_needs_no_mut::{closure#8} as Fn(_1: &{closure}, _2: ()) -> () {
     }
 }
 
-fn raw_pointer_needs_no_mut::{closure#8} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn raw_pointer_needs_no_mut::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 
@@ -483,7 +483,7 @@ fn raw_pointer_needs_no_mut::{closure#8} as FnMut(_1: &mut {closure}, _2: ()) ->
     }
 }
 
-fn raw_pointer_needs_no_mut::{closure#8} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn raw_pointer_needs_no_mut::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 

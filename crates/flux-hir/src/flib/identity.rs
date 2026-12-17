@@ -31,8 +31,95 @@ pub struct CrateIndices {
     pub files: Vec<u32>,
     /// File IDs and half-open process coordinate intervals of included sources.
     pub source_ranges: Vec<(u32, u32, u32)>,
+    /// How many of the last `modules` and `files` only bodies use. See
+    /// [`CrateIndices::private_last`].
+    pub private: (usize, usize),
 }
 impl CrateIndices {
+    /// Moves the modules and files that only bodies use behind the others:
+    /// blocks without declarations, and macro expansions without any. Their
+    /// number changes with edits to bodies, and dependents refer to the
+    /// others by position.
+    ///
+    /// Rows of a decoded artifact already have this order.
+    pub fn private_last(mut self, items: &ItemTree) -> Self {
+        use flux_arena::Idx;
+        use rustc_hash::FxHashSet;
+        let mut modules = FxHashSet::default();
+        let mut files = FxHashSet::default();
+        let mut module = |mut id: crate::ModuleId| {
+            while modules.insert(id) {
+                match items.modules[id].parent {
+                    Some(parent) => id = parent,
+                    None => break,
+                }
+            }
+        };
+        macro_rules! declared {
+            ($table:ident, $row:ident => $module:expr, $file:expr) => {
+                for &index in &self.$table {
+                    let $row = &items.$table[Idx::from_raw(index)];
+                    module($module);
+                    files.insert($file);
+                }
+            };
+        }
+        declared!(functions, x => x.loc.module, x.loc.file);
+        declared!(structs, x => x.loc.module, x.loc.file);
+        declared!(traits, x => x.loc.module, x.loc.file);
+        declared!(impls, x => x.module, x.file);
+        declared!(consts, x => x.loc.module, x.loc.file);
+        declared!(type_aliases, x => x.loc.module, x.loc.file);
+        for &index in &self.macros {
+            files.insert(items.macros[Idx::from_raw(index)].file);
+        }
+        for &index in &self.modules {
+            let id = Idx::from_raw(index);
+            if items.modules[id].block.is_none() {
+                module(id);
+            }
+        }
+        files.extend((self.modules.iter()).filter_map(|&index| {
+            let id = Idx::from_raw(index);
+            modules.contains(&id).then(|| items.modules[id].file)
+        }));
+        files.extend(
+            (items.uses.iter())
+                .filter(|x| modules.contains(&x.module))
+                .map(|x| x.file),
+        );
+        let origin = |file| items.files.get(&file).and_then(|x| x.expansion_of);
+        let mut pending: Vec<_> = files.iter().copied().collect();
+        while let Some(file) = pending.pop() {
+            pending.extend(origin(file).filter(|&parent| files.insert(parent)));
+        }
+        let split = |rows: &mut Vec<u32>, public: &dyn Fn(u32) -> bool| {
+            let (mut kept, private): (Vec<_>, Vec<_>) = rows.iter().partition(|&&x| public(x));
+            kept.extend(&private);
+            *rows = kept;
+            private.len()
+        };
+        self.private = (
+            split(&mut self.modules, &|x| modules.contains(&Idx::from_raw(x))),
+            split(&mut self.files, &|x| {
+                let file = crate::FileId(x);
+                files.contains(&file) || origin(file).is_none()
+            }),
+        );
+        self
+    }
+
+    /// The tables without the rows that only bodies use.
+    pub fn public(&self) -> Self {
+        let (modules, files) = self.private;
+        Self {
+            modules: self.modules[..self.modules.len() - modules].to_vec(),
+            files: self.files[..self.files.len() - files].to_vec(),
+            private: (0, 0),
+            ..self.clone()
+        }
+    }
+
     /// Finds crate ownership without assuming contiguous process arena slices.
     pub fn collect(items: &ItemTree, krate: CrateId) -> Self {
         let first = krate.0 as usize;

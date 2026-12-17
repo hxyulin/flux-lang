@@ -106,7 +106,7 @@ fn ap3<F>(_1: F) -> usize {
     }
 }
 
-fn ap3<F>::{closure#2} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
+fn ap3<F>::{closure#0} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &u8; // x
 
@@ -117,7 +117,7 @@ fn ap3<F>::{closure#2} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn ap3<F>::{closure#2} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
+fn ap3<F>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -131,7 +131,7 @@ fn ap3<F>::{closure#2} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn ap3<F>::{closure#2} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
+fn ap3<F>::{closure#0} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -211,7 +211,7 @@ fn ap5<F>(_1: F) -> usize {
     }
 }
 
-fn ap5<F>::{closure#2} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
+fn ap5<F>::{closure#0} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &u8; // x
 
@@ -222,7 +222,7 @@ fn ap5<F>::{closure#2} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn ap5<F>::{closure#2} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
+fn ap5<F>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -236,7 +236,7 @@ fn ap5<F>::{closure#2} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn ap5<F>::{closure#2} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
+fn ap5<F>::{closure#0} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -356,7 +356,7 @@ fn b1() -> usize {
     }
 }
 
-fn b1::{closure#2} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str)) -> &str {
+fn b1::{closure#0} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str)) -> &str {
     let mut _0: &str;
     let _3: Box<dyn Iterator<Item = &u8>>; // _it
     let _4: &str; // s
@@ -373,7 +373,7 @@ fn b1::{closure#2} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &st
     }
 }
 
-fn b1::{closure#2} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str)) -> &str {
+fn b1::{closure#0} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -387,7 +387,7 @@ fn b1::{closure#2} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8
     }
 }
 
-fn b1::{closure#2} as FnOnce(_1: {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str)) -> &str {
+fn b1::{closure#0} as FnOnce(_1: {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -421,7 +421,7 @@ fn b2(_1: &str) -> usize {
     }
 }
 
-fn b2::{closure#3} as Fn(_1: &{closure}, _2: (&str, &str)) -> &str {
+fn b2::{closure#0} as Fn(_1: &{closure}, _2: (&str, &str)) -> &str {
     let mut _0: &str;
     let _3: &str; // _it
     let _4: &str; // s
@@ -434,7 +434,7 @@ fn b2::{closure#3} as Fn(_1: &{closure}, _2: (&str, &str)) -> &str {
     }
 }
 
-fn b2::{closure#3} as FnMut(_1: &mut {closure}, _2: (&str, &str)) -> &str {
+fn b2::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -448,7 +448,7 @@ fn b2::{closure#3} as FnMut(_1: &mut {closure}, _2: (&str, &str)) -> &str {
     }
 }
 
-fn b2::{closure#3} as FnOnce(_1: {closure}, _2: (&str, &str)) -> &str {
+fn b2::{closure#0} as FnOnce(_1: {closure}, _2: (&str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -480,7 +480,7 @@ fn b3() -> usize {
     }
 }
 
-fn b3::{closure#2} as Fn(_1: &{closure}, _2: (fn(&u8) -> &u8, &str)) -> &str {
+fn b3::{closure#0} as Fn(_1: &{closure}, _2: (fn(&u8) -> &u8, &str)) -> &str {
     let mut _0: &str;
     let _3: fn(&u8) -> &u8; // _it
     let _4: &str; // s
@@ -493,7 +493,7 @@ fn b3::{closure#2} as Fn(_1: &{closure}, _2: (fn(&u8) -> &u8, &str)) -> &str {
     }
 }
 
-fn b3::{closure#2} as FnMut(_1: &mut {closure}, _2: (fn(&u8) -> &u8, &str)) -> &str {
+fn b3::{closure#0} as FnMut(_1: &mut {closure}, _2: (fn(&u8) -> &u8, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -507,7 +507,7 @@ fn b3::{closure#2} as FnMut(_1: &mut {closure}, _2: (fn(&u8) -> &u8, &str)) -> &
     }
 }
 
-fn b3::{closure#2} as FnOnce(_1: {closure}, _2: (fn(&u8) -> &u8, &str)) -> &str {
+fn b3::{closure#0} as FnOnce(_1: {closure}, _2: (fn(&u8) -> &u8, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -543,7 +543,7 @@ fn b4() -> usize {
     }
 }
 
-fn b4::{closure#3} as Fn(_1: &{closure}, _2: (&u8,)) -> u8 {
+fn b4::{closure#0} as Fn(_1: &{closure}, _2: (&u8,)) -> u8 {
     let mut _0: u8;
     let _3: &u8; // x
 
@@ -554,7 +554,7 @@ fn b4::{closure#3} as Fn(_1: &{closure}, _2: (&u8,)) -> u8 {
     }
 }
 
-fn b4::{closure#3} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> u8 {
+fn b4::{closure#0} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> u8 {
     let mut _0: u8;
     let _3: &{closure};
 
@@ -568,7 +568,7 @@ fn b4::{closure#3} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> u8 {
     }
 }
 
-fn b4::{closure#3} as FnOnce(_1: {closure}, _2: (&u8,)) -> u8 {
+fn b4::{closure#0} as FnOnce(_1: {closure}, _2: (&u8,)) -> u8 {
     let mut _0: u8;
     let _3: &{closure};
 
@@ -586,7 +586,7 @@ fn b4::{closure#3} as FnOnce(_1: {closure}, _2: (&u8,)) -> u8 {
     }
 }
 
-fn b4::{closure#5} as Fn(_1: &{closure}, _2: (fn(&u8) -> u8, &str)) -> &str {
+fn b4::{closure#1} as Fn(_1: &{closure}, _2: (fn(&u8) -> u8, &str)) -> &str {
     let mut _0: &str;
     let _3: fn(&u8) -> u8; // _it
     let _4: &str; // s
@@ -599,7 +599,7 @@ fn b4::{closure#5} as Fn(_1: &{closure}, _2: (fn(&u8) -> u8, &str)) -> &str {
     }
 }
 
-fn b4::{closure#5} as FnMut(_1: &mut {closure}, _2: (fn(&u8) -> u8, &str)) -> &str {
+fn b4::{closure#1} as FnMut(_1: &mut {closure}, _2: (fn(&u8) -> u8, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -613,7 +613,7 @@ fn b4::{closure#5} as FnMut(_1: &mut {closure}, _2: (fn(&u8) -> u8, &str)) -> &s
     }
 }
 
-fn b4::{closure#5} as FnOnce(_1: {closure}, _2: (fn(&u8) -> u8, &str)) -> &str {
+fn b4::{closure#1} as FnOnce(_1: {closure}, _2: (fn(&u8) -> u8, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -645,7 +645,7 @@ fn b5() -> usize {
     }
 }
 
-fn b5::{closure#2} as Fn(_1: &{closure}, _2: (&dyn Fn(&u8) -> &u8, &str)) -> &str {
+fn b5::{closure#0} as Fn(_1: &{closure}, _2: (&dyn Fn(&u8) -> &u8, &str)) -> &str {
     let mut _0: &str;
     let _3: &dyn Fn(&u8) -> &u8; // _it
     let _4: &str; // s
@@ -658,7 +658,7 @@ fn b5::{closure#2} as Fn(_1: &{closure}, _2: (&dyn Fn(&u8) -> &u8, &str)) -> &st
     }
 }
 
-fn b5::{closure#2} as FnMut(_1: &mut {closure}, _2: (&dyn Fn(&u8) -> &u8, &str)) -> &str {
+fn b5::{closure#0} as FnMut(_1: &mut {closure}, _2: (&dyn Fn(&u8) -> &u8, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -672,7 +672,7 @@ fn b5::{closure#2} as FnMut(_1: &mut {closure}, _2: (&dyn Fn(&u8) -> &u8, &str))
     }
 }
 
-fn b5::{closure#2} as FnOnce(_1: {closure}, _2: (&dyn Fn(&u8) -> &u8, &str)) -> &str {
+fn b5::{closure#0} as FnOnce(_1: {closure}, _2: (&dyn Fn(&u8) -> &u8, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -704,7 +704,7 @@ fn b6() -> usize {
     }
 }
 
-fn b6::{closure#2} as Fn(_1: &{closure}, _2: (&str, Box<dyn Iterator<Item = &u8>>)) -> &str {
+fn b6::{closure#0} as Fn(_1: &{closure}, _2: (&str, Box<dyn Iterator<Item = &u8>>)) -> &str {
     let mut _0: &str;
     let _3: &str; // s
     let _4: Box<dyn Iterator<Item = &u8>>; // _it
@@ -721,7 +721,7 @@ fn b6::{closure#2} as Fn(_1: &{closure}, _2: (&str, Box<dyn Iterator<Item = &u8>
     }
 }
 
-fn b6::{closure#2} as FnMut(_1: &mut {closure}, _2: (&str, Box<dyn Iterator<Item = &u8>>)) -> &str {
+fn b6::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str, Box<dyn Iterator<Item = &u8>>)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -735,7 +735,7 @@ fn b6::{closure#2} as FnMut(_1: &mut {closure}, _2: (&str, Box<dyn Iterator<Item
     }
 }
 
-fn b6::{closure#2} as FnOnce(_1: {closure}, _2: (&str, Box<dyn Iterator<Item = &u8>>)) -> &str {
+fn b6::{closure#0} as FnOnce(_1: {closure}, _2: (&str, Box<dyn Iterator<Item = &u8>>)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -771,7 +771,7 @@ fn b7<'a>(_1: &str, _2: &str) -> &str {
     }
 }
 
-fn b7<'a>::{closure#4} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b7<'a>::{closure#0} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: Box<dyn Iterator<Item = &u8>>;
     let _4: &str; // _t
@@ -790,7 +790,7 @@ fn b7<'a>::{closure#4} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>,
     }
 }
 
-fn b7<'a>::{closure#4} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b7<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -804,7 +804,7 @@ fn b7<'a>::{closure#4} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item =
     }
 }
 
-fn b7<'a>::{closure#4} as FnOnce(_1: {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b7<'a>::{closure#0} as FnOnce(_1: {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -840,7 +840,7 @@ fn b8<'a>(_1: &str, _2: &str) -> &str {
     }
 }
 
-fn b8<'a>::{closure#4} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b8<'a>::{closure#0} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: Box<dyn Iterator<Item = &u8>>;
     let _4: &str; // t
@@ -859,7 +859,7 @@ fn b8<'a>::{closure#4} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>,
     }
 }
 
-fn b8<'a>::{closure#4} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b8<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -873,7 +873,7 @@ fn b8<'a>::{closure#4} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item =
     }
 }
 
-fn b8<'a>::{closure#4} as FnOnce(_1: {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b8<'a>::{closure#0} as FnOnce(_1: {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -917,7 +917,7 @@ fn b9(_1: &str, _2: &str) -> usize {
     }
 }
 
-fn b9::{closure#4} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b9::{closure#0} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: Box<dyn Iterator<Item = &u8>>;
     let _4: &str; // t
@@ -936,7 +936,7 @@ fn b9::{closure#4} as Fn(_1: &{closure}, _2: (Box<dyn Iterator<Item = &u8>>, &st
     }
 }
 
-fn b9::{closure#4} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b9::{closure#0} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -950,7 +950,7 @@ fn b9::{closure#4} as FnMut(_1: &mut {closure}, _2: (Box<dyn Iterator<Item = &u8
     }
 }
 
-fn b9::{closure#4} as FnOnce(_1: {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
+fn b9::{closure#0} as FnOnce(_1: {closure}, _2: (Box<dyn Iterator<Item = &u8>>, &str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -993,7 +993,7 @@ fn b0(_1: &str, _2: &str) -> usize {
     }
 }
 
-fn b0::{closure#3} as Fn(_1: &{closure}, _2: (&str, &str)) -> &str {
+fn b0::{closure#0} as Fn(_1: &{closure}, _2: (&str, &str)) -> &str {
     let mut _0: &str;
     let _3: &str; // t
     let _4: &str; // _s
@@ -1006,7 +1006,7 @@ fn b0::{closure#3} as Fn(_1: &{closure}, _2: (&str, &str)) -> &str {
     }
 }
 
-fn b0::{closure#3} as FnMut(_1: &mut {closure}, _2: (&str, &str)) -> &str {
+fn b0::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1020,7 +1020,7 @@ fn b0::{closure#3} as FnMut(_1: &mut {closure}, _2: (&str, &str)) -> &str {
     }
 }
 
-fn b0::{closure#3} as FnOnce(_1: {closure}, _2: (&str, &str)) -> &str {
+fn b0::{closure#0} as FnOnce(_1: {closure}, _2: (&str, &str)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1067,7 +1067,7 @@ fn c1<'a>(_1: Box<dyn Fn(&str) -> &str>, _2: &str) -> &str {
     }
 }
 
-fn c1<'a>::{closure#2} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
+fn c1<'a>::{closure#0} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &str; // s
     let _4: &str;
@@ -1079,7 +1079,7 @@ fn c1<'a>::{closure#2} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c1<'a>::{closure#2} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
+fn c1<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1093,7 +1093,7 @@ fn c1<'a>::{closure#2} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c1<'a>::{closure#2} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
+fn c1<'a>::{closure#0} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1169,7 +1169,7 @@ fn c2<'a>(_1: Box<dyn Fn(&u8)>, _2: &str, _3: &str) -> &str {
     }
 }
 
-fn c2<'a>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
+fn c2<'a>::{closure#0} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &str; // s
     let _4: bool;
@@ -1202,7 +1202,7 @@ fn c2<'a>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c2<'a>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
+fn c2<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1216,7 +1216,7 @@ fn c2<'a>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c2<'a>::{closure#11} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
+fn c2<'a>::{closure#0} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1254,7 +1254,7 @@ fn c3<'a>(_1: Box<dyn Iterator<Item = &u8>>, _2: &str, _3: &str) -> &str {
     }
 }
 
-fn c3<'a>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
+fn c3<'a>::{closure#0} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &str; // s
     let _4: bool;
@@ -1287,7 +1287,7 @@ fn c3<'a>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c3<'a>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
+fn c3<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1301,7 +1301,7 @@ fn c3<'a>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c3<'a>::{closure#11} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
+fn c3<'a>::{closure#0} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1339,7 +1339,7 @@ fn c4<'a>(_1: fn(&u8) -> u8, _2: &str, _3: &str) -> &str {
     }
 }
 
-fn c4<'a>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
+fn c4<'a>::{closure#0} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &str; // s
     let _4: bool;
@@ -1372,7 +1372,7 @@ fn c4<'a>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c4<'a>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
+fn c4<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1386,7 +1386,7 @@ fn c4<'a>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c4<'a>::{closure#11} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
+fn c4<'a>::{closure#0} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1424,7 +1424,7 @@ fn c5<'a, 'b>(_1: Box<dyn Iterator<Item = &u8>>, _2: &str, _3: &str) -> &str {
     }
 }
 
-fn c5<'a, 'b>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
+fn c5<'a, 'b>::{closure#0} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &str; // s
     let _4: bool;
@@ -1457,7 +1457,7 @@ fn c5<'a, 'b>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c5<'a, 'b>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
+fn c5<'a, 'b>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1471,7 +1471,7 @@ fn c5<'a, 'b>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c5<'a, 'b>::{closure#11} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
+fn c5<'a, 'b>::{closure#0} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1509,7 +1509,7 @@ fn c6<'a, 'b>(_1: Box<dyn Iterator<Item = &u8>>, _2: &str, _3: &str) -> &str {
     }
 }
 
-fn c6<'a, 'b>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
+fn c6<'a, 'b>::{closure#0} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &str; // s
     let _4: bool;
@@ -1542,7 +1542,7 @@ fn c6<'a, 'b>::{closure#11} as Fn(_1: &{closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c6<'a, 'b>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
+fn c6<'a, 'b>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 
@@ -1556,7 +1556,7 @@ fn c6<'a, 'b>::{closure#11} as FnMut(_1: &mut {closure}, _2: (&str,)) -> &str {
     }
 }
 
-fn c6<'a, 'b>::{closure#11} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
+fn c6<'a, 'b>::{closure#0} as FnOnce(_1: {closure}, _2: (&str,)) -> &str {
     let mut _0: &str;
     let _3: &{closure};
 

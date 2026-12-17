@@ -746,7 +746,7 @@ impl Ctx<'_> {
         }
         // A closure whose signature did not fit was reported.
         if let TyKind::Closure(id, _) = source.kind()
-            && self.mismatched_closures.contains(&id.expr)
+            && (self.closure_expr(id)).is_some_and(|expr| self.mismatched_closures.contains(&expr))
         {
             return true;
         }

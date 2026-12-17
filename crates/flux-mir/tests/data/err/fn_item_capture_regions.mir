@@ -101,7 +101,7 @@ fn assigned() -> () {
     }
 }
 
-fn assigned::{closure#23} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn assigned::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: fn(&u8) -> &u8 {id::<&u8>}; // g
     let _4: &mut &u8; // s2
@@ -251,7 +251,7 @@ fn dropped() -> () {
     }
 }
 
-fn dropped::{closure#27} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn dropped::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: fn(&u8) -> &u8 {id::<&u8>}; // g
     let _4: &mut &String; // s2

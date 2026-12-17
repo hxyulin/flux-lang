@@ -675,7 +675,7 @@ mod tests {
         let closure = Ty::new(TyKind::Closure(
             crate::ClosureId {
                 owner: crate::ClosureOwner::Function(function),
-                expr: flux_arena::Idx::from_raw(0),
+                index: 0,
             },
             &[],
         ));

@@ -229,7 +229,7 @@ fn written<'de, A>() -> i32 {
     }
 }
 
-fn written<'de, A>::{closure#12} as FnOnce(_1: {closure}, _2: (<A as MapAccess>::Error,)) -> i32 {
+fn written<'de, A>::{closure#0} as FnOnce(_1: {closure}, _2: (<A as MapAccess>::Error,)) -> i32 {
     let mut _0: i32;
     let _3: <A as MapAccess>::Error; // e
     let _4: &<A as MapAccess>::Error;

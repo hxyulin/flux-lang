@@ -165,7 +165,7 @@ impl<'a> Found<'a> {
         let graph = replay
             .graph
             .filter(|graph| (node as usize) < graph.nodes.len())?;
-        graph.uses(node, (replay.body)(self.instances[index].function))
+        graph.uses(node, (replay.body)(self.instances[index]))
     }
 
     /// Adds the `uses` of the instance at `index`, which the last build
@@ -218,7 +218,7 @@ impl<'a> Found<'a> {
             return Err(error);
         }
         if let Some(replay) = self.replay {
-            let body = (replay.body)(self.instances[index].function);
+            let body = (replay.body)(self.instances[index]);
             self.replayed
                 .scanned(self.nodes[index], body, targets.into_iter());
         }

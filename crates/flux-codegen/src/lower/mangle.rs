@@ -154,7 +154,6 @@ impl FunctionSymbol {
 #[derive(Clone, Copy)]
 pub(super) struct Naming<'a> {
     pub(super) known_instances: Option<&'a FxHashMap<Instance, String>>,
-    pub(super) closure_ordinals: &'a FxHashMap<flux_ty::ClosureId, u32>,
     pub(super) items: &'a flux_hir::ItemTree,
     pub(super) separate: bool,
     /// No other object names these symbols, so short keys suffice.
@@ -662,6 +661,15 @@ pub(super) fn owns_static(
     }
 }
 
+/// Starts the hash of an instance that names a closure. The function or
+/// constant with the closure's body decides the first characters, so that the
+/// instances around one body can share a backend unit: a new closure there
+/// renames those of the closures after it.
+pub(crate) const CLOSURE_TAG: char = 'k';
+const CLOSURE_OWNER_BYTES: usize = 5;
+/// The characters of `CLOSURE_OWNER_BYTES` in base32.
+pub(crate) const CLOSURE_OWNER_CHARS: usize = 8;
+
 /// The symbol of `instance`, disambiguating generic arguments and impls.
 /// Separate objects hash stable identities. Private whole-program instances
 /// use an ordinal from this module's instance table.
@@ -718,12 +726,25 @@ fn instance_symbol_uncached(hir: &Hir, symbols: &Symbols<'_>, instance: Instance
     }
     let digest = crate::digest::digest(&key);
     let digest = &digest[..if symbols.naming.program { 16 } else { 32 }];
-    let hash = crate::digest::symbol_hash(digest);
+    let mut hash = crate::digest::symbol_hash(digest);
+    let mut tag = 'h';
+    if let Some(owner) = instance.args.iter().find_map(|ty| ty.closure_owner()) {
+        use flux_hir::flib::IdKind;
+        let mut definitions = symbols.definitions.borrow_mut();
+        let owner = match owner {
+            flux_ty::ClosureOwner::Function(f) => definitions.key(IdKind::Function, f.into_raw()),
+            flux_ty::ClosureOwner::Const(c) => definitions.key(IdKind::Const, c.into_raw()),
+        };
+        let owner = crate::digest::digest(owner.expect("resolved closure owner"));
+        let owner = crate::digest::symbol_hash(&owner[..CLOSURE_OWNER_BYTES]);
+        hash.replace_range(..owner.len(), &owner);
+        tag = CLOSURE_TAG;
+    }
     // The instance hash already includes the definition's full identity.
     let path = function_symbol
         .instance_path()
         .unwrap_or_else(|| &base[..base.len() - 1]);
-    format!("{path}{}h{hash}E", hash.len() + 1)
+    format!("{path}{}{tag}{hash}E", hash.len() + 1)
 }
 
 pub(super) fn encode_type(ty: Ty, symbols: &Symbols<'_>, feed: &mut impl FnMut(&[u8])) {
@@ -782,12 +803,12 @@ pub(super) fn cache_link_types(
             TyKind::Slice(_) => vec![6],
             _ => {
                 // The canonical encoding starts with "flux-type-id" and
-                // handles closure ordinals, function signatures, constants
-                // and the stable ordering of trait bounds.
+                // handles closures, function signatures, constants and the
+                // stable ordering of trait bounds.
                 let bytes = symbols
                     .definitions
                     .borrow_mut()
-                    .instance_key(ty, symbols.naming.closure_ordinals)
+                    .stable_key(ty)
                     .expect("code generation uses fully resolved types");
                 let key = crate::digest::digest(&bytes);
                 shared.insert(ty, key);

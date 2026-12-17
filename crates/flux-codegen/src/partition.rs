@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::CallHints;
 use crate::digest::ShaHasher;
-use crate::lower::OwnDefinitions;
+use crate::lower::{CLOSURE_OWNER_CHARS, CLOSURE_TAG, OwnDefinitions};
 use crate::summary::{self, Summaries};
 
 /// Upper bound on instructions copied for a generic or `#[inline]` template,
@@ -541,8 +541,8 @@ impl<'a> Partition<'a> {
             })
         });
         let by_name = |symbol: usize| match is_own(symbol) {
-            true => spread_instance(name(symbol)),
-            false => spread(name(symbol), count),
+            true => spread_instance(placement_key(name(symbol))),
+            false => spread(placement_key(name(symbol)), count),
         };
         // What the executable's own code uses has no effect on the place of
         // a shared definition.
@@ -604,7 +604,7 @@ impl<'a> Partition<'a> {
                     groups[symbol].map(|unit| part(unit, module_path(name(symbol))))
                 });
                 let whole = &home;
-                let among_parts = |symbol: usize| part(whole[symbol], name(symbol));
+                let among_parts = |symbol: usize| part(whole[symbol], placement_key(name(symbol)));
                 let (split, split_users) =
                     place(&references, &groups, copied_data, counts, among_parts);
                 home = split;
@@ -1519,15 +1519,32 @@ fn part_of(key: &str, parts: usize) -> usize {
     (hash % parts as u64) as usize
 }
 
-/// `h` and the lowercase base32 digits of a 128-bit hash (whole programs)
+/// What decides the unit of a generic instance that does not follow its
+/// users: its name, or for one that names a closure, the closure's owner.
+fn placement_key(symbol: &str) -> &str {
+    let Some(end) = symbol.rfind('E') else {
+        return symbol;
+    };
+    (["27", "53"].into_iter().zip([26usize, 52]))
+        .find_map(|(digits, length)| {
+            let start = end.checked_sub(length)?;
+            let path = symbol.get(..start)?.strip_suffix(CLOSURE_TAG)?;
+            (path.ends_with(digits)).then(|| &symbol[start..start + CLOSURE_OWNER_CHARS])
+        })
+        .unwrap_or(symbol)
+}
+
+/// `h`, or [`CLOSURE_TAG`], and the lowercase base32 digits of a 128-bit hash (whole programs)
 /// or a 256-bit one (executables linked with dependency objects).
 fn is_instance_hash(segment: &str) -> bool {
-    segment.strip_prefix('h').is_some_and(|hash| {
-        matches!(hash.len(), 26 | 52)
-            && hash
-                .bytes()
-                .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
-    })
+    segment
+        .strip_prefix(['h', CLOSURE_TAG])
+        .is_some_and(|hash| {
+            matches!(hash.len(), 26 | 52)
+                && hash
+                    .bytes()
+                    .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
+        })
 }
 
 fn spread(name: &str, count: NonZeroUsize) -> usize {
@@ -2887,6 +2904,17 @@ mod tests {
         assert_eq!(source_group(&long), None);
         assert_eq!(source_group(&format!("{long}.__flux_reify")), None);
         assert_eq!(source_group("_ZN4core4iter3mapE"), Some("_ZN4core4iter"));
+        // Those that name a closure are placed by its owner.
+        for (digits, length) in [(27, 26), (53, 52)] {
+            let hash = "owner234".to_owned() + &"x".repeat(length - 8);
+            let closure = format!("_ZN4core4iter3map{digits}k{hash}E");
+            assert_eq!(source_group(&closure), None);
+            assert_eq!(placement_key(&closure), "owner234");
+            let reified = format!("{closure}.__flux_reify");
+            assert_eq!(placement_key(&reified), "owner234");
+        }
+        assert_eq!(placement_key(&long), long);
+        assert_eq!(placement_key("_ZN4core4iter3mapE"), "_ZN4core4iter3mapE");
 
         let module = format!("_ZN4core27h{}", "a".repeat(26));
         assert_eq!(

@@ -10,7 +10,7 @@ use crate::{BuildOptions, CrateType};
 use flux_hir::flib::{Encode, Encoder};
 use flux_metadata::diagnostics::report_all;
 use flux_mir::imported::ImportedMir;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -669,7 +669,7 @@ pub fn compile_native_pipelined(
         macro_freshness,
     )?;
     let own_indices = crate::flib::time("source ownership indices", || {
-        flux_hir::flib::CrateIndices::collect(&collected.items, own)
+        flux_hir::flib::CrateIndices::collect(&collected.items, own).private_last(&collected.items)
     });
     let reused_library = |hash, minimum| {
         !stale_source
@@ -1382,7 +1382,12 @@ pub fn compile_native_pipelined(
                 &configuration,
                 &function_summary,
                 |function| instantiated(&hir.items, function),
-                check,
+                // Dependents of a library that has no object file make none
+                // either.
+                match check || metadata_only {
+                    true => semantic::Dependents::Check,
+                    false => semantic::Dependents::Compile,
+                },
                 track_positions,
             )
         };
@@ -2581,34 +2586,46 @@ fn compile_executable_object(
     })
 }
 
-/// Whether other crates can compile their own copy of `function`'s body: a
-/// generic, `#[inline]` or `const` function's.
-/// A program's key, its environment, and the identity of each function body
-/// the environment does not cover.
+/// A program's key, its environment, and the identity of the bodies that each
+/// instance is made from.
 type ProgramBodies<'a> = (
     [u8; 32],
     [u8; 32],
-    Box<dyn Fn(flux_hir::FunctionId) -> Option<[u8; 32]> + Sync + 'a>,
+    Box<dyn Fn(flux_mir::mono::Instance) -> Option<[u8; 32]> + Sync + 'a>,
 );
 
-/// What lets a whole program reuse the instances of its last build in this
-/// process. The environment covers the compiler, the configuration, every
-/// dependency's published hash and this crate's hash against those. A body
-/// outside a dependency's interface is identified by that crate's content.
+/// What lets a whole program reuse the instances of its last build. The
+/// environment covers the compiler, the configuration and the items,
+/// signatures and constants of every crate. [`BodyIdentities`] covers the
+/// other bodies.
 fn program_reuse<'a>(
-    items: &'a flux_hir::ItemTree,
-    output: &Path,
-    own: flux_hir::CrateId,
+    checked: &semantic::CheckedCrate<'a>,
     own_indices: &flux_hir::flib::CrateIndices,
-    dependencies: &[semantic::Dependency],
+    output: &Path,
     configuration: &[u8],
     identities: &[(flux_hir::CrateId, [u8; 32])],
 ) -> Result<ProgramBodies<'a>, String> {
-    let own_hash =
-        semantic::crate_hash_with_indices(items, own, own_indices, dependencies, configuration)?;
+    let semantic::CheckedCrate {
+        items,
+        krate: own,
+        dependencies,
+        ..
+    } = *checked;
+    let interface = semantic::interface_hash(
+        checked,
+        (
+            own_indices,
+            semantic::artifact_ids(own_indices, own, dependencies)?,
+        ),
+        configuration,
+        &std::sync::OnceLock::new(),
+        |_| false,
+        semantic::Dependents::Check,
+        false,
+    )?;
     let mut e = Encoder::new();
     let encode = |result: Result<(), flux_hir::flib::Error>| result.map_err(|e| e.to_string());
-    encode("flux-program-reuse-v1".encode(&mut e))?;
+    encode("flux-program-reuse-v2".encode(&mut e))?;
     encode(crate::flib::compiler_identity()?.as_slice().encode(&mut e))?;
     let builtins = crate::builtins::payload_checksum();
     encode(builtins.as_ref().map(|hash| hash.as_slice()).encode(&mut e))?;
@@ -2617,31 +2634,107 @@ fn program_reuse<'a>(
         encode(dependency.krate.0.encode(&mut e))?;
         encode(dependency.hash.as_slice().encode(&mut e))?;
     }
-    encode(own_hash.as_slice().encode(&mut e))?;
+    encode(interface.hash.as_slice().encode(&mut e))?;
     for (krate, identity) in identities {
         encode(krate.0.encode(&mut e))?;
         encode(identity.as_slice().encode(&mut e))?;
     }
     let environment = crate::flib::digest(&e.into_bytes());
     let program = crate::flib::digest(output.as_os_str().as_encoded_bytes());
-    let mut contents = vec![None; items.crates.len()];
+    let mut contents: Vec<_> = (items.crates.iter())
+        // The compiler and the built-in suite cover the built-in crates.
+        .map(|data| (data.root.into_raw() < items.core.modules).then_some(flux_codegen::COVERED))
+        .collect();
     for dependency in dependencies {
         contents[dependency.krate.0 as usize] = Some(dependency.content);
     }
-    contents[own.0 as usize] = Some(flux_codegen::COVERED);
-    let core = items.core.functions;
-    let bodies = move |function: flux_hir::FunctionId| {
-        // The compiler identity and the built-in suite cover `core`, and the
-        // interface hashes cover generic and inline bodies.
-        if function.into_raw() < core || instantiated(items, function) {
-            return Some(flux_codegen::COVERED);
-        }
-        let krate = items.modules[items.functions[function].loc.module].krate;
-        contents.get(krate.0 as usize).copied().flatten()
+    contents[own.0 as usize] = Some(crate_hash_with_indices(
+        items,
+        own,
+        own_indices,
+        dependencies,
+        configuration,
+    )?);
+    let bodies = BodyIdentities {
+        items,
+        contents,
+        closures: std::sync::RwLock::default(),
     };
-    Ok((program, environment, Box::new(bodies)))
+    Ok((
+        program,
+        environment,
+        Box::new(move |instance| bodies.of(instance)),
+    ))
 }
 
+/// Identifies the bodies that instances are made from by the content of their
+/// crates: an instance's own function's, and those of the closures that its
+/// generic arguments name, because a call of a closure is an instance of a
+/// trait's method.
+struct BodyIdentities<'a> {
+    items: &'a flux_hir::ItemTree,
+    /// The content of each crate, if it is known.
+    contents: Vec<Option<[u8; 32]>>,
+    /// The crates of the closures in each type that has some, ascending.
+    closures: std::sync::RwLock<HashMap<flux_ty::Ty, std::sync::Arc<[u32]>>>,
+}
+
+impl BodyIdentities<'_> {
+    fn of(&self, instance: flux_mir::mono::Instance) -> Option<[u8; 32]> {
+        let function = self.function_crate(instance.function);
+        let mut identity = self.contents[function as usize]?;
+        if !instance.args.iter().any(|ty| ty.has_closures()) {
+            return Some(identity);
+        }
+        let mut crates = vec![function];
+        for &ty in instance.args.iter().filter(|ty| ty.has_closures()) {
+            for &krate in &*self.closure_crates(ty) {
+                if !crates.contains(&krate) {
+                    crates.push(krate);
+                }
+            }
+        }
+        for &krate in &crates[1..] {
+            // The contents are independent digests, so their sum changes
+            // when any of them does.
+            let content = self.contents[krate as usize]?;
+            identity.iter_mut().zip(content).for_each(|(a, b)| *a ^= b);
+        }
+        Some(identity)
+    }
+
+    fn function_crate(&self, function: flux_hir::FunctionId) -> u32 {
+        self.items.modules[self.items.functions[function].loc.module]
+            .krate
+            .0
+    }
+
+    fn closure_crates(&self, ty: flux_ty::Ty) -> std::sync::Arc<[u32]> {
+        let known = self.closures.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(crates) = known.get(&ty) {
+            return std::sync::Arc::clone(crates);
+        }
+        drop(known);
+        let mut crates = std::collections::BTreeSet::new();
+        ty.closure_owners(&mut |owner| {
+            crates.insert(match owner {
+                flux_ty::ClosureOwner::Function(function) => self.function_crate(function),
+                flux_ty::ClosureOwner::Const(konst) => {
+                    self.items.modules[self.items.consts[konst].loc.module]
+                        .krate
+                        .0
+                }
+            });
+        });
+        let crates: std::sync::Arc<[u32]> = crates.into_iter().collect();
+        let mut known = self.closures.write().unwrap_or_else(|e| e.into_inner());
+        known.insert(ty, std::sync::Arc::clone(&crates));
+        crates
+    }
+}
+
+/// Whether other crates can compile their own copy of `function`'s body: a
+/// generic, `#[inline]` or `const` function's.
 fn instantiated(items: &flux_hir::ItemTree, function: flux_hir::FunctionId) -> bool {
     let data = &items.functions[function];
     data.is_const

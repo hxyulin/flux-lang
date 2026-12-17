@@ -92,6 +92,18 @@ pub struct Body {
     pub move_captures: ArenaMap<Binding, ()>,
     /// Coroutines constructed by async closures, with their written move mode.
     pub async_closure_bodies: ArenaMap<Expr, bool>,
+    /// Its closures and async blocks, ascending, so inner ones first. Their
+    /// position identifies them outside the body: unlike an expression's
+    /// number, it does not change with the code around them.
+    pub closures: Box<[ExprId]>,
+}
+
+impl Body {
+    /// The position in [`Body::closures`] of the closure `expr`.
+    pub fn closure_index(&self, expr: ExprId) -> u32 {
+        let found = self.closures.binary_search(&expr);
+        found.expect("the expression is a closure") as u32
+    }
 }
 
 /// Where each node of a [`Body`] came from. Desugared nodes map to the

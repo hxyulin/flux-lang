@@ -797,7 +797,7 @@ pub(crate) fn check_recursive_layouts(
             (kind == ClosureKind::FnOnce
                 && source_body(id).is_some_and(|(body, _)| {
                     matches!(
-                        body.exprs[id.expr],
+                        body.exprs[body.closures[id.index as usize]],
                         flux_hir::Expr::Closure { is_async: true, .. }
                     )
                 }))
@@ -810,7 +810,7 @@ pub(crate) fn check_recursive_layouts(
                 ClosureOwner::Function(f) => (0, f.index()),
                 ClosureOwner::Const(c) => (1, c.index()),
             },
-            id.expr.index(),
+            id.index,
         )
     });
     let indices: FxHashMap<_, _> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
@@ -934,14 +934,16 @@ pub(crate) fn check_recursive_layouts(
             if !cyclic[index] && !exhausted[index] {
                 return None;
             }
-            let (_, map) = source_body(id)?;
+            let (body, map) = source_body(id)?;
             let file = match id.owner {
                 ClosureOwner::Function(f) => hir.items.functions[f].loc.file,
                 ClosureOwner::Const(c) => hir.items.consts[c].loc.file,
             };
             Some(flux_hir::Diagnostic {
                 file,
-                range: map.exprs.get(id.expr).copied().unwrap_or_default(),
+                range: (map.exprs.get(body.closures[id.index as usize]))
+                    .copied()
+                    .unwrap_or_default(),
                 message: if cyclic[index] {
                     "recursion in an async function requires boxing"
                 } else {

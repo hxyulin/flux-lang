@@ -65,23 +65,14 @@ record!(ParamTy { index, name });
 impl Encode for ClosureId {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
         self.owner.encode(e)?;
-        if !matches!(e.positions, flux_hir::flib::Positions::Exact)
-            && let Some((function, closures)) = &e.closure_ordinals
-            && self.owner == ClosureOwner::Function(*function)
-        {
-            let ordinal = closures
-                .binary_search(&self.expr)
-                .map_err(|_| Error::new("missing closure ordinal"))?;
-            return (ordinal as u32).encode(e);
-        }
-        self.expr.into_raw().encode(e)
+        self.index.encode(e)
     }
 }
 impl Decode for ClosureId {
     fn decode(d: &mut Decoder<'_>) -> Result<Self, Error> {
         Ok(Self {
             owner: Decode::decode(d)?,
-            expr: flux_hir::ExprId::from_raw(u32::decode(d)?),
+            index: Decode::decode(d)?,
         })
     }
 }
@@ -576,18 +567,6 @@ impl Decode for FnSigTy {
 }
 impl Encode for Ty {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
-        self.encode_with_closure_ordinal(e, None)
-    }
-}
-
-impl Ty {
-    /// An executable symbol may number a closure within its owner. Keep
-    /// the real type as the interning key, including in nested signatures.
-    pub(crate) fn encode_with_closure_ordinal(
-        &self,
-        e: &mut Encoder,
-        ordinal: Option<u32>,
-    ) -> Result<(), Error> {
         e.nested(|e| {
             let raw = self.flib_cache_key();
             if let Some((wire, _)) = e.type_reference(raw)? {
@@ -680,11 +659,7 @@ impl Ty {
                 }
                 TyKind::Closure(a0, a1) => {
                     19u8.encode(e)?;
-                    let mut id = a0;
-                    if let Some(ordinal) = ordinal {
-                        id.expr = flux_hir::ExprId::from_raw(ordinal);
-                    }
-                    id.encode(e)?;
+                    a0.encode(e)?;
                     a1.encode(e)?;
                     Ok(())
                 }
@@ -1095,7 +1070,7 @@ impl Signatures {
                 ClosureOwner::Function(f) => (0u8, f.into_raw()),
                 ClosureOwner::Const(c) => (1u8, c.into_raw()),
             };
-            (kind, raw, id.expr.into_raw())
+            (kind, raw, id.index)
         });
         witnesses.len().encode(e)?;
         for (id, value) in witnesses {
@@ -1512,14 +1487,14 @@ mod tests {
     fn coroutine_witnesses_round_trip_and_append_resets_projecting_structs() {
         let owner_src = FunctionId::from_raw(3);
         let owner_dst = FunctionId::from_raw(11);
-        let expr = flux_hir::ExprId::from_raw(7);
+        let index = 7;
         let closure_src = ClosureId {
             owner: ClosureOwner::Function(owner_src),
-            expr,
+            index,
         };
         let closure_dst = ClosureId {
             owner: ClosureOwner::Function(owner_dst),
-            expr,
+            index,
         };
         let mut sigs = Signatures::default();
         sigs.coroutine_witnesses
@@ -1629,22 +1604,7 @@ mod type_form_tests {
     use flux_intern::Symbol;
 
     #[test]
-    fn closure_ordinals_only_affect_native_hashes() {
-        let entry = FunctionId::from_raw(4);
-        let owner = ClosureOwner::Function(entry);
-        let encode = |raw, hashing| {
-            let expr = flux_hir::ExprId::from_raw(raw);
-            let mut encoder = Encoder::new();
-            encoder.closure_ordinals = Some((entry, vec![expr]));
-            if hashing {
-                encoder.positions = flux_hir::flib::Positions::Omitted;
-            }
-            ClosureId { owner, expr }.encode(&mut encoder).unwrap();
-            encoder.into_bytes()
-        };
-        assert_eq!(encode(5, true), encode(6, true));
-        assert_ne!(encode(5, false), encode(6, false));
-
+    fn type_ids_record_the_closures_they_name() {
         let (_, _, hir) = flux_hir::lower_text("main.rs", "fn closure_identity_owner() {}");
         let function = hir
             .items
@@ -1656,10 +1616,7 @@ mod type_form_tests {
             .unwrap();
         let owner = ClosureOwner::Function(function);
         let types = crate::type_identity::TypeIds::default();
-        let id = ClosureId {
-            owner,
-            expr: flux_hir::ExprId::from_raw(5),
-        };
+        let id = ClosureId { owner, index: 5 };
         let ty = Ty::tuple(&[Ty::closure(
             id,
             &[ClosureKind::Fn.as_ty(), Ty::UNIT, Ty::UNIT],
@@ -1739,7 +1696,7 @@ mod type_form_tests {
             Ty::closure(
                 ClosureId {
                     owner: ClosureOwner::Const(ConstId::from_raw(5)),
-                    expr: flux_hir::ExprId::from_raw(6),
+                    index: 6,
                 },
                 &[
                     ClosureKind::Fn.as_ty(),

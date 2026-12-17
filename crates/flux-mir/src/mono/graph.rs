@@ -1,9 +1,10 @@
 //! What every instance of a program uses, kept for the program's next build.
 //!
-//! Scanning an instance reads its own MIR body and what the crates'
-//! interfaces cover. While those interfaces are the same, an instance whose
-//! body is unchanged uses what it used in the last build. The collection
-//! then takes the answer from a [`Graph`] and scans only the other instances.
+//! Scanning an instance reads the MIR bodies that identify it and the
+//! program's items, signatures and constants. While those are the same, an
+//! instance with unchanged bodies uses what it used in the last build. The
+//! collection then takes the answer from a [`Graph`] and scans only the other
+//! instances.
 //!
 //! The graph names instances by their number, its *node*. A later graph of
 //! the same program keeps the nodes of the earlier one and adds its own, so
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use flux_hir::flib::{Decode, Decoder, Encode, Encoder};
 use rustc_hash::FxHashMap;
 
-use super::{FunctionId, Instance};
+use super::Instance;
 
 /// No node, instance or identity.
 pub const ABSENT: u32 = u32::MAX;
@@ -47,9 +48,9 @@ pub struct Graph {
 pub struct Replay<'a> {
     /// The last build's graph. Without one, every instance is scanned.
     pub graph: Option<&'a Arc<Graph>>,
-    /// The identity of a function's body, or `None` when it is unknown and
-    /// the instance must be scanned again.
-    pub body: &'a (dyn Fn(FunctionId) -> Option<[u8; 32]> + Sync),
+    /// The identity of the bodies that an instance is made from, or `None`
+    /// when it is unknown and the instance must be scanned again.
+    pub body: &'a (dyn Fn(Instance) -> Option<[u8; 32]> + Sync),
 }
 
 /// What a collection with a [`Replay`] found, besides its instances.
@@ -94,6 +95,26 @@ impl Graph {
             };
             &self.uses[start..self.use_ends[node] as usize]
         })
+    }
+
+    /// For each node, whether it is one of `nodes`, uses one of them, or has
+    /// no known uses.
+    pub fn affected_by(&self, nodes: &[u32]) -> Vec<bool> {
+        let mut affected: Vec<bool> = self.bodies.iter().map(|&body| body == ABSENT).collect();
+        let mut named = vec![false; self.nodes.len()];
+        for &node in nodes {
+            if let Some(named) = named.get_mut(node as usize) {
+                *named = true;
+                affected[node as usize] = true;
+            }
+        }
+        let mut start = 0;
+        for (node, &end) in self.use_ends.iter().enumerate() {
+            let uses = &self.uses[start..end as usize];
+            affected[node] |= (uses.iter()).any(|&used| named[(used & !REIFIED) as usize]);
+            start = end as usize;
+        }
+        affected
     }
 
     /// The graph after a build that started with `replayed.base`. A node
@@ -418,8 +439,8 @@ mod tests {
             mir,
             bodies,
         } = program;
-        let body = |function: FunctionId| {
-            let name = hir.items.functions[function].name;
+        let body = |instance: Instance| {
+            let name = hir.items.functions[instance.function].name;
             let edited = bodies.iter().find(|(edited, _)| *edited == name);
             Some(edited.map_or([0; 32], |(_, body)| *body))
         };
@@ -485,7 +506,7 @@ mod tests {
     fn an_unknown_body_is_scanned_again() {
         let program = program("side(1)", "0");
         let last = stored(&collect(&program, None, 1)).unwrap();
-        let body = |_: FunctionId| None;
+        let body = |_: Instance| None;
         let replay = Replay {
             graph: Some(&last),
             body: &body,

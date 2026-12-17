@@ -66,7 +66,7 @@ fn W::i2<'s>(_1: &W) -> Filter<Chars, {closure}> {
     }
 }
 
-fn W::i2<'s>::{closure#8} as FnMut(_1: &mut {closure}, _2: (&char,)) -> bool {
+fn W::i2<'s>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&char,)) -> bool {
     let mut _0: bool;
     let _3: &char; // c
     let _4: &str;
@@ -84,7 +84,7 @@ fn W::i2<'s>::{closure#8} as FnMut(_1: &mut {closure}, _2: (&char,)) -> bool {
     }
 }
 
-fn W::i2<'s>::{closure#8} as FnOnce(_1: {closure}, _2: (&char,)) -> bool {
+fn W::i2<'s>::{closure#0} as FnOnce(_1: {closure}, _2: (&char,)) -> bool {
     let mut _0: bool;
     let _3: &mut {closure};
 
@@ -186,7 +186,7 @@ fn a6<'a, 'b, T>(_1: &u32, _2: &u32, _3: &T) -> {closure} {
     }
 }
 
-fn a6<'a, 'b, T>::{closure#4} as Fn(_1: &{closure}, _2: ()) -> (&u32, &u32) {
+fn a6<'a, 'b, T>::{closure#0} as Fn(_1: &{closure}, _2: ()) -> (&u32, &u32) {
     let mut _0: (&u32, &u32);
     let _3: &u32;
     let _4: &u32;
@@ -199,7 +199,7 @@ fn a6<'a, 'b, T>::{closure#4} as Fn(_1: &{closure}, _2: ()) -> (&u32, &u32) {
     }
 }
 
-fn a6<'a, 'b, T>::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> (&u32, &u32) {
+fn a6<'a, 'b, T>::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> (&u32, &u32) {
     let mut _0: (&u32, &u32);
     let _3: &{closure};
 
@@ -213,7 +213,7 @@ fn a6<'a, 'b, T>::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> (&u32, &u3
     }
 }
 
-fn a6<'a, 'b, T>::{closure#4} as FnOnce(_1: {closure}, _2: ()) -> (&u32, &u32) {
+fn a6<'a, 'b, T>::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> (&u32, &u32) {
     let mut _0: (&u32, &u32);
     let _3: &{closure};
 
@@ -240,7 +240,7 @@ fn a7<'a, 'b, T>(_1: &u32, _2: &T) -> {closure} {
     }
 }
 
-fn a7<'a, 'b, T>::{closure#1} as Fn(_1: &{closure}, _2: ()) -> &u32 {
+fn a7<'a, 'b, T>::{closure#0} as Fn(_1: &{closure}, _2: ()) -> &u32 {
     let mut _0: &u32;
 
     bb0: {
@@ -249,7 +249,7 @@ fn a7<'a, 'b, T>::{closure#1} as Fn(_1: &{closure}, _2: ()) -> &u32 {
     }
 }
 
-fn a7<'a, 'b, T>::{closure#1} as FnMut(_1: &mut {closure}, _2: ()) -> &u32 {
+fn a7<'a, 'b, T>::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> &u32 {
     let mut _0: &u32;
     let _3: &{closure};
 
@@ -263,7 +263,7 @@ fn a7<'a, 'b, T>::{closure#1} as FnMut(_1: &mut {closure}, _2: ()) -> &u32 {
     }
 }
 
-fn a7<'a, 'b, T>::{closure#1} as FnOnce(_1: {closure}, _2: ()) -> &u32 {
+fn a7<'a, 'b, T>::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> &u32 {
     let mut _0: &u32;
     let _3: &{closure};
 
@@ -338,7 +338,7 @@ fn b7<'a, T>(_1: T, _2: &u32) -> Map<<T as IntoIterator>::IntoIter, {closure}> {
     }
 }
 
-fn b7<'a, T>::{closure#5} as FnMut(_1: &mut {closure}, _2: (&u32,)) -> Option<&u32> {
+fn b7<'a, T>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&u32,)) -> Option<&u32> {
     let mut _0: Option<&u32>;
     let _3: &u32;
 
@@ -349,7 +349,7 @@ fn b7<'a, T>::{closure#5} as FnMut(_1: &mut {closure}, _2: (&u32,)) -> Option<&u
     }
 }
 
-fn b7<'a, T>::{closure#5} as FnOnce(_1: {closure}, _2: (&u32,)) -> Option<&u32> {
+fn b7<'a, T>::{closure#0} as FnOnce(_1: {closure}, _2: (&u32,)) -> Option<&u32> {
     let mut _0: Option<&u32>;
     let _3: &mut {closure};
 

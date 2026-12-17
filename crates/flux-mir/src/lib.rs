@@ -38,6 +38,7 @@
 
 mod alignment;
 mod auto_traits;
+pub use auto_traits::coroutine_owners;
 mod bitset;
 pub mod borrowck;
 mod build;

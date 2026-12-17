@@ -1829,7 +1829,7 @@ impl FileMir {
                     ClosureOwner::Function(f) => (0, f.into_raw()),
                     ClosureOwner::Const(c) => (1, c.into_raw()),
                 },
-                id.expr.into_raw(),
+                id.index,
                 *kind as u8,
             )
         });
@@ -1989,7 +1989,7 @@ impl FileMir {
                     flux_ty::ClosureOwner::Function(f) => (0, f.into_raw()),
                     flux_ty::ClosureOwner::Const(c) => (1, c.into_raw()),
                 },
-                id.expr.into_raw(),
+                id.index,
                 match kind {
                     ClosureKind::Fn => 0,
                     ClosureKind::FnMut => 1,

@@ -62,7 +62,7 @@ fn main() -> () {
     }
 }
 
-fn main::{closure#6} as Fn(_1: &{closure}, _2: ()) -> i32 {
+fn main::{closure#0} as Fn(_1: &{closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &S;
 
@@ -76,7 +76,7 @@ fn main::{closure#6} as Fn(_1: &{closure}, _2: ()) -> i32 {
     }
 }
 
-fn main::{closure#6} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
+fn main::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -90,7 +90,7 @@ fn main::{closure#6} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
     }
 }
 
-fn main::{closure#6} as FnOnce(_1: {closure}, _2: ()) -> i32 {
+fn main::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -108,7 +108,7 @@ fn main::{closure#6} as FnOnce(_1: {closure}, _2: ()) -> i32 {
     }
 }
 
-fn main::{closure#18} as Fn(_1: &{closure}, _2: ()) -> usize {
+fn main::{closure#1} as Fn(_1: &{closure}, _2: ()) -> usize {
     let mut _0: usize;
     let _3: &[S; 1];
     let _4: &[S];
@@ -124,7 +124,7 @@ fn main::{closure#18} as Fn(_1: &{closure}, _2: ()) -> usize {
     }
 }
 
-fn main::{closure#18} as FnMut(_1: &mut {closure}, _2: ()) -> usize {
+fn main::{closure#1} as FnMut(_1: &mut {closure}, _2: ()) -> usize {
     let mut _0: usize;
     let _3: &{closure};
 
@@ -138,7 +138,7 @@ fn main::{closure#18} as FnMut(_1: &mut {closure}, _2: ()) -> usize {
     }
 }
 
-fn main::{closure#18} as FnOnce(_1: {closure}, _2: ()) -> usize {
+fn main::{closure#1} as FnOnce(_1: {closure}, _2: ()) -> usize {
     let mut _0: usize;
     let _3: &{closure};
 
@@ -261,7 +261,7 @@ fn copy_deref() -> () {
     }
 }
 
-fn copy_deref::{closure#5} as Fn(_1: &{closure}, _2: ()) -> i32 {
+fn copy_deref::{closure#0} as Fn(_1: &{closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &Wrap<i32>;
     let _4: &i32;
@@ -282,7 +282,7 @@ fn copy_deref::{closure#5} as Fn(_1: &{closure}, _2: ()) -> i32 {
     }
 }
 
-fn copy_deref::{closure#5} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
+fn copy_deref::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -296,7 +296,7 @@ fn copy_deref::{closure#5} as FnMut(_1: &mut {closure}, _2: ()) -> i32 {
     }
 }
 
-fn copy_deref::{closure#5} as FnOnce(_1: {closure}, _2: ()) -> i32 {
+fn copy_deref::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -359,7 +359,7 @@ fn wildcard_index() -> () {
     }
 }
 
-fn wildcard_index::{closure#9} as Fn(_1: &{closure}, _2: ()) -> () {
+fn wildcard_index::{closure#0} as Fn(_1: &{closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &Wrap<[i32; 2]>;
     let _4: &[i32; 2];
@@ -384,7 +384,7 @@ fn wildcard_index::{closure#9} as Fn(_1: &{closure}, _2: ()) -> () {
     }
 }
 
-fn wildcard_index::{closure#9} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn wildcard_index::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 
@@ -398,7 +398,7 @@ fn wildcard_index::{closure#9} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn wildcard_index::{closure#9} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn wildcard_index::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 
@@ -501,7 +501,7 @@ fn mutable_index() -> () {
     }
 }
 
-fn mutable_index::{closure#12} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn mutable_index::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut i32; // n
     let _4: &mut Wrap<[i32; 2]>;
@@ -527,7 +527,7 @@ fn mutable_index::{closure#12} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn mutable_index::{closure#12} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn mutable_index::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 

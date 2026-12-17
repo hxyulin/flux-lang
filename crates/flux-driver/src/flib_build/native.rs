@@ -106,22 +106,33 @@ pub(super) fn lower_native(
             && !options.optimized()
             && summaries != crate::backend_units::SummaryMode::Off
         {
-            Some(program_reuse(
-                &hir.items,
-                output,
-                own,
-                own_indices,
+            let checked = CheckedCrate {
+                items: &hir.items,
+                sigs: &typed.sigs,
+                mir,
+                krate: own,
+                hash: flux_codegen::COVERED,
+                content: flux_codegen::COVERED,
                 dependencies,
+                immutable: false,
+                object: None,
+                required_instances: &[],
+                freshness: None,
+            };
+            Some(program_reuse(
+                &checked,
+                own_indices,
+                output,
                 configuration,
                 identities,
             )?)
         } else {
             None
         };
-        let body = |function| {
+        let body = |instance| {
             reuse
                 .as_ref()
-                .and_then(|(_, _, bodies): &ProgramBodies| bodies(function))
+                .and_then(|(_, _, bodies): &ProgramBodies| bodies(instance))
         };
         let stored = || stored_summaries?.take();
         let min_instances = crate::backend_units::summarized_instances(units)?;

@@ -176,7 +176,7 @@ pub(super) fn assemble(
             None => (false, hash_function_declaration(&module.functions[symbol])),
             Some(data) => (true, hash_data_declaration(&module.data[data])),
         };
-        // Whoever refers to the definition was lowered against the old one.
+        // A kept definition that refers to it was lowered against the old one.
         let same = table.has(entry, summary::DATA) == data
             && table.declarations[entry] == declaration
             && (!data
@@ -185,10 +185,11 @@ pub(super) fn assemble(
         Some((entry, same))
     });
     let mut symbols = vec![ABSENT; definitions];
+    let mut redeclared = vec![false; definitions];
     for (symbol, &entry) in entries.iter().enumerate() {
         match (entry, lowered[symbol]) {
             (ABSENT, Some((entry, same))) => {
-                lazy.stale |= !same;
+                redeclared[entry] = !same;
                 symbols[entry] = symbol as u32;
             }
             (ABSENT, None) => {}
@@ -217,7 +218,9 @@ pub(super) fn assemble(
     for &entry in entries.iter().filter(|&&entry| entry != ABSENT) {
         for &target in table.references(entry as usize) {
             match (target as usize).checked_sub(definitions) {
-                None => lazy.stale |= symbols[target as usize] == ABSENT,
+                None => {
+                    lazy.stale |= symbols[target as usize] == ABSENT || redeclared[target as usize];
+                }
                 Some(decl) if decls[decl] == ABSENT => {
                     decls[decl] = 0;
                     undeclared.push(decl);
@@ -584,8 +587,8 @@ mod tests {
     /// identifies the bodies of the functions outside `core`.
     fn lower(program: &Program, stored: &Mutex<Option<Vec<u8>>>, revision: u8) -> LoweredCrate {
         let core = program.hir.items.core.functions;
-        let body = |function: FunctionId| {
-            Some(match function.into_raw() < core {
+        let body = |instance: Instance| {
+            Some(match instance.function.into_raw() < core {
                 true => COVERED,
                 false => [revision; 32],
             })

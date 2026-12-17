@@ -217,7 +217,7 @@ fn main() -> () {
     }
 }
 
-fn main::{closure#8} as Fn(_1: &{closure}, _2: (&Buf,)) -> bool {
+fn main::{closure#0} as Fn(_1: &{closure}, _2: (&Buf,)) -> bool {
     let mut _0: bool;
     let _3: &Buf; // b
     let _4: &str;
@@ -233,7 +233,7 @@ fn main::{closure#8} as Fn(_1: &{closure}, _2: (&Buf,)) -> bool {
     }
 }
 
-fn main::{closure#8} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> bool {
+fn main::{closure#0} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> bool {
     let mut _0: bool;
     let _3: &{closure};
 
@@ -247,7 +247,7 @@ fn main::{closure#8} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> bool {
     }
 }
 
-fn main::{closure#8} as FnOnce(_1: {closure}, _2: (&Buf,)) -> bool {
+fn main::{closure#0} as FnOnce(_1: {closure}, _2: (&Buf,)) -> bool {
     let mut _0: bool;
     let _3: &{closure};
 
@@ -265,7 +265,7 @@ fn main::{closure#8} as FnOnce(_1: {closure}, _2: (&Buf,)) -> bool {
     }
 }
 
-fn main::{closure#18} as Fn(_1: &{closure}, _2: (&Buf,)) -> Result<usize, ()> {
+fn main::{closure#1} as Fn(_1: &{closure}, _2: (&Buf,)) -> Result<usize, ()> {
     let mut _0: Result<usize, ()>;
     let _3: &Buf; // b
     let _4: usize;
@@ -283,7 +283,7 @@ fn main::{closure#18} as Fn(_1: &{closure}, _2: (&Buf,)) -> Result<usize, ()> {
     }
 }
 
-fn main::{closure#18} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> Result<usize, ()> {
+fn main::{closure#1} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> Result<usize, ()> {
     let mut _0: Result<usize, ()>;
     let _3: &{closure};
 
@@ -297,7 +297,7 @@ fn main::{closure#18} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> Result<usize,
     }
 }
 
-fn main::{closure#18} as FnOnce(_1: {closure}, _2: (&Buf,)) -> Result<usize, ()> {
+fn main::{closure#1} as FnOnce(_1: {closure}, _2: (&Buf,)) -> Result<usize, ()> {
     let mut _0: Result<usize, ()>;
     let _3: &{closure};
 
@@ -315,7 +315,7 @@ fn main::{closure#18} as FnOnce(_1: {closure}, _2: (&Buf,)) -> Result<usize, ()>
     }
 }
 
-fn main::{closure#39} as Fn(_1: &{closure}, _2: (&Buf,)) -> bool {
+fn main::{closure#2} as Fn(_1: &{closure}, _2: (&Buf,)) -> bool {
     let mut _0: bool;
     let _3: &Buf; // b
     let _4: &str;
@@ -331,7 +331,7 @@ fn main::{closure#39} as Fn(_1: &{closure}, _2: (&Buf,)) -> bool {
     }
 }
 
-fn main::{closure#39} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> bool {
+fn main::{closure#2} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> bool {
     let mut _0: bool;
     let _3: &{closure};
 
@@ -345,7 +345,7 @@ fn main::{closure#39} as FnMut(_1: &mut {closure}, _2: (&Buf,)) -> bool {
     }
 }
 
-fn main::{closure#39} as FnOnce(_1: {closure}, _2: (&Buf,)) -> bool {
+fn main::{closure#2} as FnOnce(_1: {closure}, _2: (&Buf,)) -> bool {
     let mut _0: bool;
     let _3: &{closure};
 

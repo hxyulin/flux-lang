@@ -25,9 +25,9 @@ pub(crate) fn file(mir: &FileMir, hir: &Hir) -> String {
             .iter()
             .filter(|((c, _), _)| c.owner == flux_ty::ClosureOwner::Function(id))
             .collect();
-        closures.sort_by_key(|((c, kind), _)| (c.expr.into_raw(), *kind));
+        closures.sort_by_key(|((c, kind), _)| (c.index, *kind));
         for ((c, kind), body) in closures {
-            let name = format!("{name}::{{closure#{}}} as {}", c.expr.index(), kind.name());
+            let name = format!("{name}::{{closure#{}}} as {}", c.index, kind.name());
             body_text(&mut out, hir, &mir.discriminants, &name, body);
             out.push('\n');
         }
@@ -39,15 +39,16 @@ pub(crate) fn file(mir: &FileMir, hir: &Hir) -> String {
             let flux_ty::ClosureOwner::Const(owner) = c.owner else {
                 return None;
             };
-            (owner.index() >= hir.items.core.consts as usize).then_some((owner, c.expr, kind, body))
+            (owner.index() >= hir.items.core.consts as usize)
+                .then_some((owner, c.index, kind, body))
         })
         .collect();
-    closures.sort_by_key(|(owner, expr, kind, _)| (owner.into_raw(), expr.into_raw(), **kind));
-    for (owner, expr, kind, body) in closures {
+    closures.sort_by_key(|(owner, index, kind, _)| (owner.into_raw(), *index, **kind));
+    for (owner, index, kind, body) in closures {
         let name = format!(
             "{}::{{closure#{}}} as {}",
             hir.items.const_name(owner),
-            expr.index(),
+            index,
             kind.name()
         );
         body_text(&mut out, hir, &mir.discriminants, &name, body);

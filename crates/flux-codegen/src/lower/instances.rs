@@ -171,7 +171,7 @@ fn reuse_or_lower(
     functions: &mut Vec<Function>,
     timings: Option<&mut LoweringTimings>,
 ) -> Record {
-    let body = session.body(instance.function);
+    let body = session.body(instance);
     let first = functions.len();
     let linked = (node.zip(body)).and_then(|(node, body)| session.linked(node, body));
     let (name, reused) = match linked {

@@ -623,7 +623,7 @@ fn b8<'a>(_1: M) -> {closure} {
     }
 }
 
-fn b8<'a>::{closure#5} as FnOnce(_1: {closure}, _2: ()) -> &String {
+fn b8<'a>::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> &String {
     let mut _0: &String;
     let _3: &Vec<String>;
     let _4: &String;

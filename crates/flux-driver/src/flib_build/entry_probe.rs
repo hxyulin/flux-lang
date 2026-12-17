@@ -138,16 +138,7 @@ pub(super) fn candidate(
         .ok()?;
     let mut e = Encoder::with_ids(ids);
     e.positions = Positions::Omitted;
-    let (body, _) = hir.bodies.get(entry)?;
-    e.closure_ordinals = Some((
-        entry,
-        body.exprs
-            .iter()
-            .filter_map(|(expr, node)| {
-                matches!(node, flux_hir::Expr::Closure { .. }).then_some(expr)
-            })
-            .collect(),
-    ));
+    hir.bodies.get(entry)?;
     flux_hir::flib::write_items_with_indices(items, own, demand.indices, &mut e).ok()?;
     typed.sigs.encode_flib(&mut e).ok()?;
     let lines = std::sync::Arc::new(SourceLines::new(items, &demand.indices.files));

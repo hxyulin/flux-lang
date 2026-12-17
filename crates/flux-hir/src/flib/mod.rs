@@ -201,9 +201,6 @@ pub struct Encoder {
     /// Anything other than [`Positions::Exact`] writes bytes for hashing
     /// only, which no decoder reads.
     pub positions: Positions,
-    /// Used only to hash native code inputs. On disk, closure identities
-    /// always retain their expression indices.
-    pub closure_ordinals: Option<(crate::FunctionId, Vec<crate::ExprId>)>,
     bytes: Vec<u8>,
     omitted_ranges: Option<Vec<u8>>,
     depth: u32,
@@ -233,7 +230,6 @@ impl Encoder {
         Self {
             trusted_builtin_suite: false,
             positions: Positions::Exact,
-            closure_ordinals: None,
             bytes: Vec::new(),
             omitted_ranges: None,
             depth: 0,
@@ -273,7 +269,6 @@ impl Encoder {
         const MIN_GROUPS_PER_WORKER: usize = 2;
         if count < 2 * MIN_GROUPS_PER_WORKER
             || self.omitted_ranges.is_some()
-            || self.closure_ordinals.is_some()
             || !crate::workers::can_share(workers)
         {
             for index in 0..count {
@@ -1158,19 +1153,39 @@ impl<K: Encode + Eq + std::hash::Hash, V: Encode, S: std::hash::BuildHasher> Enc
     for std::collections::HashMap<K, V, S>
 {
     fn encode(&self, e: &mut Encoder) -> Result<(), Error> {
-        let mut entries = Vec::new();
-        for (key, value) in self {
+        fn encoded(record: &impl Encode, e: &mut Encoder) -> Result<Vec<u8>, Error> {
             // Lend the map to the scratch encoder: cloning it per entry made
             // encoding quadratic in the number of mapped items.
             let mut wire = Encoder::with_ids(std::mem::take(&mut e.ids));
             wire.positions = e.positions.clone();
             wire.depth = e.depth;
-            let encoded = key.encode(&mut wire);
+            let result = record.encode(&mut wire);
             e.ids = std::mem::take(&mut wire.ids);
-            encoded?;
-            entries.push((wire.into_bytes(), key, value));
+            result.map(|()| wire.into_bytes())
+        }
+        let mut entries = Vec::new();
+        for (key, value) in self {
+            entries.push((encoded(key, e)?, key, value));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
+        // Keys that differ only in positions are equal when those are left
+        // out. Their values decide the order then, not the map's.
+        for run in entries.chunk_by_mut(|a, b| a.0 == b.0) {
+            if run.len() > 1 {
+                let mut values = Vec::with_capacity(run.len());
+                for entry in run.iter() {
+                    values.push(encoded(entry.2, e)?);
+                }
+                let mut order: Vec<_> = values
+                    .into_iter()
+                    .zip(run.iter().map(|x| (x.1, x.2)))
+                    .collect();
+                order.sort_by(|a, b| a.0.cmp(&b.0));
+                for (entry, (_, (key, value))) in run.iter_mut().zip(order) {
+                    (entry.1, entry.2) = (key, value);
+                }
+            }
+        }
         entries.len().encode(e)?;
         for (_, key, value) in entries {
             key.encode(e)?;

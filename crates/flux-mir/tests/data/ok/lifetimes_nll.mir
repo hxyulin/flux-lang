@@ -702,7 +702,7 @@ fn main() -> () {
     }
 }
 
-fn main::{closure#119} as Fn(_1: &{closure}, _2: (&i32,)) -> i32 {
+fn main::{closure#0} as Fn(_1: &{closure}, _2: (&i32,)) -> i32 {
     let mut _0: i32;
     let _3: &i32; // r
     let _4: i32;
@@ -717,7 +717,7 @@ fn main::{closure#119} as Fn(_1: &{closure}, _2: (&i32,)) -> i32 {
     }
 }
 
-fn main::{closure#119} as FnMut(_1: &mut {closure}, _2: (&i32,)) -> i32 {
+fn main::{closure#0} as FnMut(_1: &mut {closure}, _2: (&i32,)) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -731,7 +731,7 @@ fn main::{closure#119} as FnMut(_1: &mut {closure}, _2: (&i32,)) -> i32 {
     }
 }
 
-fn main::{closure#119} as FnOnce(_1: {closure}, _2: (&i32,)) -> i32 {
+fn main::{closure#0} as FnOnce(_1: {closure}, _2: (&i32,)) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -749,7 +749,7 @@ fn main::{closure#119} as FnOnce(_1: {closure}, _2: (&i32,)) -> i32 {
     }
 }
 
-fn main::{closure#129} as FnMut(_1: &mut {closure}, _2: (&i32,)) -> () {
+fn main::{closure#1} as FnMut(_1: &mut {closure}, _2: (&i32,)) -> () {
     let mut _0: ();
     let _3: &i32; // r
     let _4: i32;
@@ -765,7 +765,7 @@ fn main::{closure#129} as FnMut(_1: &mut {closure}, _2: (&i32,)) -> () {
     }
 }
 
-fn main::{closure#129} as FnOnce(_1: {closure}, _2: (&i32,)) -> () {
+fn main::{closure#1} as FnOnce(_1: {closure}, _2: (&i32,)) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 

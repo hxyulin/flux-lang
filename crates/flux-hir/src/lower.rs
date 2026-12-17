@@ -627,6 +627,10 @@ impl<'a> Ctx<'a> {
 
     fn finish(mut self, params: Vec<PatId>, root: ExprId) -> LoweredBody {
         let params = self.lists.alloc(params);
+        let closures = (self.exprs.iter())
+            .filter(|(_, expr)| matches!(expr, Expr::Closure { .. }))
+            .map(|(id, _)| id)
+            .collect();
         LoweredBody {
             body: Body {
                 lists: self.lists,
@@ -643,6 +647,7 @@ impl<'a> Ctx<'a> {
                 const_blocks: self.const_blocks,
                 move_captures: self.move_captures,
                 async_closure_bodies: self.async_closure_bodies,
+                closures,
             },
             source_map: self.source_map,
             diagnostics: self.diagnostics,

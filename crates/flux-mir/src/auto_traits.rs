@@ -175,6 +175,31 @@ fn local_async_owner(hir: &Hir, owner: ClosureOwner, result: &flux_ty::Inference
     })
 }
 
+/// The functions and constants with a body or a closure in `mir` that
+/// constructs a coroutine, of those that `owned` selects. Checking another
+/// crate reads these bodies, for what the coroutine holds while suspended.
+pub fn coroutine_owners(
+    items: &ItemTree,
+    mir: &crate::FileMir,
+    owned: impl Fn(ClosureOwner) -> bool,
+) -> FxHashSet<ClosureOwner> {
+    let functions = mir
+        .bodies
+        .iter()
+        .map(|(id, body)| (ClosureOwner::Function(id), body));
+    let constants = mir
+        .consts
+        .iter()
+        .map(|(id, body)| (ClosureOwner::Const(id), body));
+    let closures = (mir.closures.iter()).map(|((id, _), body)| (id.owner, body));
+    functions
+        .chain(constants)
+        .chain(closures)
+        .filter(|&(owner, body)| owned(owner) && constructs_coroutine(items, body))
+        .map(|(owner, _)| owner)
+        .collect()
+}
+
 pub(crate) fn constructs_coroutine(items: &ItemTree, body: &Body) -> bool {
     body.blocks.values().any(|block| matches!(block.terminator.kind,
         TerminatorKind::Call { func, .. } if items.functions[func].intrinsic == Some(Intrinsic::CoroutineNew)))

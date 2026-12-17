@@ -2,12 +2,11 @@
 //! the next build lowers only the instances whose inputs changed.
 //!
 //! Without optimization, lowering an instance of a whole program reads its
-//! own MIR body and what the crates' interface hashes cover: items,
-//! signatures, function summaries, generic and inline bodies, closures and
-//! constants. It also reads which instances are reified, because that picks
-//! a callee's calling convention. The caller hashes the interfaces and the
-//! configuration into an environment, and lowering adds the reified set.
-//! An instance is then keyed by its symbol and the identity of its body.
+//! own MIR body, the bodies of the closures that its generic arguments name,
+//! and the program's items, signatures and constants. It also reads whether
+//! it and what it uses are reified, because that picks a calling convention.
+//! The caller hashes the items, signatures, constants and the configuration
+//! into an environment, and identifies the bodies an instance is made from.
 //!
 //! A [`Generation`] holds, for each instance of one build, the entries of
 //! its functions in the build's [`Table`] and of the generated functions and
@@ -19,15 +18,15 @@
 //! Its [`Links`] hold the graph of what each instance uses, which depends on
 //! the same inputs. The next build collects its instances from that graph and
 //! scans only the changed bodies. An instance known from there also keeps its
-//! place in the generation, without its symbol being made again.
+//! place in the generation, without its symbol being made again, unless an
+//! instance it uses became reified or is no longer.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use flux_hir::FunctionId;
-use flux_mir::mono::Collected;
 use flux_mir::mono::graph::{Graph, Replay};
 use flux_mir::mono::graph::{read_bytes, read_u32s, write_bytes, write_u32s};
+use flux_mir::mono::{Collected, Instance};
 
 use crate::summary::{ABSENT, Strings, Table};
 
@@ -38,9 +37,10 @@ pub struct ProgramReuse<'a> {
     pub program: [u8; 32],
     /// Everything an instance reads besides its own body.
     pub environment: [u8; 32],
-    /// The identity of a function's body: [`COVERED`] when the environment
-    /// covers it, or `None` when it is unknown and must be lowered again.
-    pub body: &'a (dyn Fn(FunctionId) -> Option<[u8; 32]> + Sync),
+    /// The identity of the bodies an instance is made from: [`COVERED`] when
+    /// the environment covers them, or `None` when it is unknown and the
+    /// instance must be lowered again.
+    pub body: &'a (dyn Fn(Instance) -> Option<[u8; 32]> + Sync),
     /// What the last build stored, if it is still there. A process that
     /// [`enable`]d reuse keeps it in memory and does not ask.
     pub stored: &'a (dyn Fn() -> Option<StoredSummaries> + Sync),
@@ -65,7 +65,7 @@ impl StoredSummaries {
     }
 }
 
-/// The body identity of a function whose body the environment covers.
+/// The identity of an instance whose bodies the environment covers.
 pub const COVERED: [u8; 32] = [0; 32];
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -475,8 +475,11 @@ pub(super) fn replay<'a>(reuse: &ProgramReuse<'a>, last: Option<&'a Generation>)
 
 /// One build's view of the last build's generation.
 pub(super) struct Session<'a> {
-    body: &'a (dyn Fn(FunctionId) -> Option<[u8; 32]> + Sync),
+    body: &'a (dyn Fn(Instance) -> Option<[u8; 32]> + Sync),
     pub(super) previous: Option<Arc<Generation>>,
+    /// The nodes that use an instance whose convention changed since the last
+    /// build, or empty if none did.
+    affected: Vec<bool>,
     reused: AtomicUsize,
 }
 
@@ -492,6 +495,25 @@ pub(crate) struct Recorder {
 /// Receives the encoded summaries of a build outside a long-lived process.
 pub type StoreSummaries = Box<dyn FnOnce(Vec<u8>) + Send>;
 
+/// What only one of two ascending lists has.
+fn differences(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+    let mut found = Vec::new();
+    loop {
+        let only = match (a.peek(), b.peek()) {
+            (None, None) => return found,
+            (Some(x), Some(y)) if x == y => {
+                a.next();
+                b.next();
+                continue;
+            }
+            (Some(x), y) if y.is_none_or(|y| x < y) => a.next(),
+            _ => b.next(),
+        };
+        found.extend(only);
+    }
+}
+
 impl<'a> Session<'a> {
     /// `last` is the generation that the instances were `collected` with.
     /// `reified` gives the symbols of the reified instances.
@@ -503,11 +525,16 @@ impl<'a> Session<'a> {
     ) -> (Self, Recorder) {
         let sequence = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         // The same nodes are the same instances.
-        let same = last.as_ref().filter(|last| {
-            (last.links.as_ref())
-                .zip(collected.replayed.as_ref())
-                .is_some_and(|(links, replayed)| links.reified == replayed.reified)
+        let toggled = last.as_ref().and_then(|last| {
+            let (links, replayed) = last.links.as_ref().zip(collected.replayed.as_ref())?;
+            Some((links, differences(&links.reified, &replayed.reified)))
         });
+        let affected = match &toggled {
+            Some((links, toggled)) if !toggled.is_empty() => links.graph.affected_by(toggled),
+            _ => Vec::new(),
+        };
+        let replayed = toggled.is_some();
+        let same = last.as_ref().filter(|_| replayed && affected.is_empty());
         let environment = match same {
             Some(last) => last.environment,
             None => {
@@ -523,10 +550,11 @@ impl<'a> Session<'a> {
                 crate::digest::digest(&key)
             }
         };
-        let previous = last.filter(|last| last.environment == environment);
+        let previous = last.filter(|last| replayed || last.environment == environment);
         let session = Session {
             body: reuse.body,
             previous: previous.clone(),
+            affected,
             reused: AtomicUsize::new(0),
         };
         let recorder = Recorder {
@@ -539,13 +567,17 @@ impl<'a> Session<'a> {
         (session, recorder)
     }
 
-    /// The identity of `function`'s body, if it is known.
-    pub(super) fn body(&self, function: FunctionId) -> Option<[u8; 32]> {
-        (self.body)(function)
+    /// The identity of the bodies `instance` is made from, if it is known.
+    pub(super) fn body(&self, instance: Instance) -> Option<[u8; 32]> {
+        (self.body)(instance)
     }
 
     /// The last build's instance named `symbol`, if its body is unchanged.
     pub(super) fn reusable(&self, symbol: &str, body: [u8; 32]) -> Option<usize> {
+        if !self.affected.is_empty() {
+            // The instance has no node to look up.
+            return None;
+        }
         let instance = self.previous.as_ref()?.find(symbol, body)?;
         self.reused.fetch_add(1, Ordering::Relaxed);
         Some(instance)
@@ -555,6 +587,9 @@ impl<'a> Session<'a> {
     /// unchanged.
     pub(super) fn linked(&self, node: u32, body: [u8; 32]) -> Option<usize> {
         let previous = self.previous.as_ref()?;
+        if !self.affected.is_empty() && self.affected.get(node as usize) != Some(&false) {
+            return None;
+        }
         let instance = *previous.links.as_ref()?.instances.get(node as usize)? as usize;
         if previous.bodies.get(instance)? != &body {
             return None;

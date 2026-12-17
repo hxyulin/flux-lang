@@ -61,7 +61,7 @@ fn move_binding(_1: S) -> () {
     }
 }
 
-fn move_binding::{closure#8} as Fn(_1: &{closure}, _2: ()) -> bool {
+fn move_binding::{closure#0} as Fn(_1: &{closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &S; // r
     let _4: u8;
@@ -75,7 +75,7 @@ fn move_binding::{closure#8} as Fn(_1: &{closure}, _2: ()) -> bool {
     }
 }
 
-fn move_binding::{closure#8} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
+fn move_binding::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &{closure};
 
@@ -89,7 +89,7 @@ fn move_binding::{closure#8} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     }
 }
 
-fn move_binding::{closure#8} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn move_binding::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &{closure};
 
@@ -161,7 +161,7 @@ fn move_noncopy_field(_1: Pair) -> () {
     }
 }
 
-fn move_noncopy_field::{closure#5} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn move_noncopy_field::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: S;
 
@@ -231,7 +231,7 @@ fn mutate_copy_field(_1: S) -> () {
     }
 }
 
-fn mutate_copy_field::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
+fn mutate_copy_field::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: ();
     let _4: u8;
@@ -245,7 +245,7 @@ fn mutate_copy_field::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     }
 }
 
-fn mutate_copy_field::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn mutate_copy_field::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &mut {closure};
 
@@ -319,7 +319,7 @@ fn borrow_binding(_1: S) -> () {
     }
 }
 
-fn borrow_binding::{closure#8} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
+fn borrow_binding::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &mut S; // r
     let _4: u8;
@@ -333,7 +333,7 @@ fn borrow_binding::{closure#8} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     }
 }
 
-fn borrow_binding::{closure#8} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn borrow_binding::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &mut {closure};
 
@@ -408,7 +408,7 @@ fn mutate_copy_binding(_1: u8) -> () {
     }
 }
 
-fn mutate_copy_binding::{closure#6} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
+fn mutate_copy_binding::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: ();
     let _4: u8;
@@ -422,7 +422,7 @@ fn mutate_copy_binding::{closure#6} as FnMut(_1: &mut {closure}, _2: ()) -> bool
     }
 }
 
-fn mutate_copy_binding::{closure#6} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn mutate_copy_binding::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &mut {closure};
 
@@ -497,7 +497,7 @@ fn move_ref_mut(_1: S) -> () {
     }
 }
 
-fn move_ref_mut::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn move_ref_mut::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &mut S; // r
     let _4: u8;
@@ -570,7 +570,7 @@ fn mutate_ref_mut(_1: S) -> () {
     }
 }
 
-fn mutate_ref_mut::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
+fn mutate_ref_mut::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: ();
     let _4: u8;
@@ -584,7 +584,7 @@ fn mutate_ref_mut::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     }
 }
 
-fn mutate_ref_mut::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn mutate_ref_mut::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &mut {closure};
 
@@ -703,7 +703,7 @@ fn nested_guard_binding() -> () {
     }
 }
 
-fn nested_guard_binding::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
+fn nested_guard_binding::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: ();
     let _4: u8;
@@ -719,7 +719,7 @@ fn nested_guard_binding::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> boo
     }
 }
 
-fn nested_guard_binding::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> bool {
+fn nested_guard_binding::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> bool {
     let mut _0: bool;
     let _3: &mut {closure};
 

@@ -31,7 +31,7 @@ fn captured<'a>(_1: &u8) -> {closure} {
     }
 }
 
-fn captured<'a>::{closure#1} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
+fn captured<'a>::{closure#0} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
 
     bb0: {
@@ -40,7 +40,7 @@ fn captured<'a>::{closure#1} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn captured<'a>::{closure#1} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
+fn captured<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -54,7 +54,7 @@ fn captured<'a>::{closure#1} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn captured<'a>::{closure#1} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
+fn captured<'a>::{closure#0} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -219,7 +219,7 @@ fn unrelated<'a, 'b>(_1: &&u8, _2: &u8) -> &u8 {
     }
 }
 
-fn unrelated<'a, 'b>::{closure#3} as Fn(_1: &{closure}, _2: (&&u8,)) -> &u8 {
+fn unrelated<'a, 'b>::{closure#0} as Fn(_1: &{closure}, _2: (&&u8,)) -> &u8 {
     let mut _0: &u8;
 
     bb0: {
@@ -228,7 +228,7 @@ fn unrelated<'a, 'b>::{closure#3} as Fn(_1: &{closure}, _2: (&&u8,)) -> &u8 {
     }
 }
 
-fn unrelated<'a, 'b>::{closure#3} as FnMut(_1: &mut {closure}, _2: (&&u8,)) -> &u8 {
+fn unrelated<'a, 'b>::{closure#0} as FnMut(_1: &mut {closure}, _2: (&&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -242,7 +242,7 @@ fn unrelated<'a, 'b>::{closure#3} as FnMut(_1: &mut {closure}, _2: (&&u8,)) -> &
     }
 }
 
-fn unrelated<'a, 'b>::{closure#3} as FnOnce(_1: {closure}, _2: (&&u8,)) -> &u8 {
+fn unrelated<'a, 'b>::{closure#0} as FnOnce(_1: {closure}, _2: (&&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -519,7 +519,7 @@ fn main() -> () {
     }
 }
 
-fn main::{closure#5} as Fn(_1: &{closure}, _2: (&u8, &u8)) -> &u8 {
+fn main::{closure#0} as Fn(_1: &{closure}, _2: (&u8, &u8)) -> &u8 {
     let mut _0: &u8;
     let _3: &u8; // value
 
@@ -530,7 +530,7 @@ fn main::{closure#5} as Fn(_1: &{closure}, _2: (&u8, &u8)) -> &u8 {
     }
 }
 
-fn main::{closure#5} as FnMut(_1: &mut {closure}, _2: (&u8, &u8)) -> &u8 {
+fn main::{closure#0} as FnMut(_1: &mut {closure}, _2: (&u8, &u8)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -544,7 +544,7 @@ fn main::{closure#5} as FnMut(_1: &mut {closure}, _2: (&u8, &u8)) -> &u8 {
     }
 }
 
-fn main::{closure#5} as FnOnce(_1: {closure}, _2: (&u8, &u8)) -> &u8 {
+fn main::{closure#0} as FnOnce(_1: {closure}, _2: (&u8, &u8)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -562,7 +562,7 @@ fn main::{closure#5} as FnOnce(_1: {closure}, _2: (&u8, &u8)) -> &u8 {
     }
 }
 
-fn main::{closure#28} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
+fn main::{closure#1} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
 
     bb0: {
@@ -571,7 +571,7 @@ fn main::{closure#28} as Fn(_1: &{closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn main::{closure#28} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
+fn main::{closure#1} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -585,7 +585,7 @@ fn main::{closure#28} as FnMut(_1: &mut {closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn main::{closure#28} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
+fn main::{closure#1} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -603,7 +603,7 @@ fn main::{closure#28} as FnOnce(_1: {closure}, _2: (&u8,)) -> &u8 {
     }
 }
 
-fn main::{closure#60} as Fn(_1: &{closure}, _2: (&dyn Value,)) -> &u8 {
+fn main::{closure#2} as Fn(_1: &{closure}, _2: (&dyn Value,)) -> &u8 {
     let mut _0: &u8;
 
     bb0: {
@@ -612,7 +612,7 @@ fn main::{closure#60} as Fn(_1: &{closure}, _2: (&dyn Value,)) -> &u8 {
     }
 }
 
-fn main::{closure#60} as FnMut(_1: &mut {closure}, _2: (&dyn Value,)) -> &u8 {
+fn main::{closure#2} as FnMut(_1: &mut {closure}, _2: (&dyn Value,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -626,7 +626,7 @@ fn main::{closure#60} as FnMut(_1: &mut {closure}, _2: (&dyn Value,)) -> &u8 {
     }
 }
 
-fn main::{closure#60} as FnOnce(_1: {closure}, _2: (&dyn Value,)) -> &u8 {
+fn main::{closure#2} as FnOnce(_1: {closure}, _2: (&dyn Value,)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -644,7 +644,7 @@ fn main::{closure#60} as FnOnce(_1: {closure}, _2: (&dyn Value,)) -> &u8 {
     }
 }
 
-fn main::{closure#86} as Fn(_1: &{closure}, _2: (&u8, &u8)) -> &u8 {
+fn main::{closure#3} as Fn(_1: &{closure}, _2: (&u8, &u8)) -> &u8 {
     let mut _0: &u8;
     let _3: &u8; // value
 
@@ -655,7 +655,7 @@ fn main::{closure#86} as Fn(_1: &{closure}, _2: (&u8, &u8)) -> &u8 {
     }
 }
 
-fn main::{closure#86} as FnMut(_1: &mut {closure}, _2: (&u8, &u8)) -> &u8 {
+fn main::{closure#3} as FnMut(_1: &mut {closure}, _2: (&u8, &u8)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -669,7 +669,7 @@ fn main::{closure#86} as FnMut(_1: &mut {closure}, _2: (&u8, &u8)) -> &u8 {
     }
 }
 
-fn main::{closure#86} as FnOnce(_1: {closure}, _2: (&u8, &u8)) -> &u8 {
+fn main::{closure#3} as FnOnce(_1: {closure}, _2: (&u8, &u8)) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 

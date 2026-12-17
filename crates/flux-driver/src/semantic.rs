@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use flux_hir::flib::{
-    CrateIndices, Decode, DecodedItems, Decoder, Encode, Encoder, IdMap, ItemArchiveLayout,
+    CrateIndices, Decode, DecodedItems, Decoder, Encode, Encoder, IdKind, IdMap, ItemArchiveLayout,
     PreparedItems,
 };
 use flux_hir::{CrateId, ItemTree, SourceDb};
@@ -899,17 +899,28 @@ pub(crate) struct LibraryInterface {
     pub(crate) source_ends: Option<Vec<(flux_hir::FileId, u32)>>,
 }
 
+/// What the dependents of a library do with it. See [`interface_hash`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dependents {
+    /// They only check against it. An executable that compiles the whole
+    /// program from it also goes by [`Dependency::content`].
+    Check,
+    /// They compile their own copies of its generic functions and closures.
+    Compile,
+}
+
 /// Hashes what a dependent compiled without optimization reads from a
-/// library: its items and signatures without source positions, the bodies
-/// `instantiated` selects plus every closure and constant, with source
-/// positions where they can affect code, and its dependencies' interface
-/// hashes. An edit to a private body can keep the hash and reuse dependents.
+/// library: its items and signatures without source positions, its constants
+/// and the functions that constant evaluation can call, and its dependencies'
+/// interface hashes. An edit to a body can keep the hash and reuse dependents.
 ///
-/// A `checked` library's dependents generate no code, so they read only the
-/// closures they can name: those of functions they instantiate and of
-/// functions that return `impl Trait` or are `async`. A built program
-/// compiles every dependency's outstanding generic instances, closures
-/// included, so a built library hashes all of them.
+/// A check of a dependent also reads the bodies that construct a coroutine,
+/// and can name the closures of functions that return `impl Trait`.
+///
+/// For [`Dependents::Compile`], the hash covers all closures and the bodies
+/// that `instantiated` selects, with source positions where they can affect
+/// code: a built program compiles every dependency's outstanding generic
+/// instances, closures included.
 ///
 /// Optimized dependents also copy small function bodies and query others,
 /// so they use the crate hash instead.
@@ -919,10 +930,11 @@ pub(crate) fn interface_hash(
     configuration: &[u8],
     function_summary: &std::sync::OnceLock<Option<flux_mir::imported::FunctionSummary>>,
     instantiated: impl Fn(flux_hir::FunctionId) -> bool,
-    checked_only: bool,
+    dependents: Dependents,
     track_positions: bool,
 ) -> Result<LibraryInterface, String> {
     use flux_hir::flib::{Positions, SourceLines};
+    use flux_ty::ClosureOwner;
     let CheckedCrate {
         items,
         sigs,
@@ -933,7 +945,11 @@ pub(crate) fn interface_hash(
     } = *checked;
     let error = |e: flux_hir::flib::Error| e.to_string();
     let mut e = Encoder::new();
-    "flux-interface-v4".encode(&mut e).map_err(error)?;
+    let version = match dependents {
+        Dependents::Check => "flux-checked-interface-v1",
+        Dependents::Compile => "flux-interface-v4",
+    };
+    version.encode(&mut e).map_err(error)?;
     compiler_identity()?
         .as_slice()
         .encode(&mut e)
@@ -942,12 +958,22 @@ pub(crate) fn interface_hash(
         .name
         .encode(&mut e)
         .map_err(error)?;
+    // Macro calls and their blocks come and go with edits to bodies.
+    let mut ids = ids;
+    let declared = match dependents {
+        Dependents::Check => {
+            let public = indices.public();
+            ids.hide_private(&public);
+            std::borrow::Cow::Owned(public)
+        }
+        Dependents::Compile => std::borrow::Cow::Borrowed(indices),
+    };
     let hash_declarations = {
         let ids = ids.clone();
         || {
             let mut section = Encoder::with_ids(ids);
             section.positions = Positions::Omitted;
-            flux_hir::flib::write_items_with_indices(items, krate, indices, &mut section)
+            flux_hir::flib::write_items_with_indices(items, krate, &declared, &mut section)
                 .and_then(|()| sigs.encode_flib(&mut section))
                 .map_err(|e| section.describe(&e, items))?;
             Ok::<_, String>(flib::digest(&section.into_bytes()))
@@ -958,49 +984,79 @@ pub(crate) fn interface_hash(
         lines.track_offsets();
     }
     let lines = std::sync::Arc::new(lines);
-    let hash_code = || {
-        let mut section = Encoder::with_ids(ids);
-        section.positions = Positions::Omitted;
+    let file = |owner| match owner {
+        ClosureOwner::Function(f) => items.functions[f].loc.file,
+        ClosureOwner::Const(c) => items.consts[c].loc.file,
+    };
+    let hash_checked = |mut section: Encoder| {
+        let coroutines = flux_mir::coroutine_owners(items, mir, |owner| match owner {
+            ClosureOwner::Function(f) => section.ids.contains_owned(IdKind::Function, f.into_raw()),
+            ClosureOwner::Const(_) => false,
+        });
+        let read = |function| {
+            items.functions[function].is_const
+                || coroutines.contains(&ClosureOwner::Function(function))
+        };
+        let named_closures = |function| {
+            let data = &items.functions[function];
+            read(function) || data.is_async || !data.opaques.is_empty()
+        };
+        mir.encode_interface(
+            &mut section,
+            read,
+            named_closures,
+            Some((items, sigs)),
+            |owner, body| match evaluates_location(items, body) {
+                true => Positions::Lines(lines.clone(), file(owner)),
+                false => Positions::Omitted,
+            },
+        )
+        .map_err(error)?;
+        Ok::<_, String>(section)
+    };
+    let hash_compiled = |mut section: Encoder| {
         if let Some(summary) = function_summary.get_or_init(|| {
             flux_mir::imported::FunctionSummary::collect(mir, items, &indices.functions)
         }) {
             summary.encode(&mut section).map_err(error)?;
         }
-        let named_closures = |function: flux_hir::FunctionId| {
-            let data = &items.functions[function];
-            !checked_only || data.is_async || !data.opaques.is_empty() || instantiated(function)
-        };
         let uses_source_positions = flux_codegen::closure_source_positions(items);
         mir.encode_interface(
             &mut section,
             &instantiated,
-            named_closures,
+            |_| true,
             Some((items, sigs)),
             |owner, body| {
-                let file = match owner {
-                    flux_ty::ClosureOwner::Function(f) => {
-                        let function = &items.functions[f];
-                        if !instantiated(f)
-                            && !function.const_unstable
-                            && !function.is_async
-                            && function.opaques.is_empty()
-                            && !uses_source_positions(body)
-                        {
-                            return Positions::Omitted;
-                        }
-                        function.loc.file
+                if let ClosureOwner::Function(f) = owner {
+                    let function = &items.functions[f];
+                    if !instantiated(f)
+                        && !function.const_unstable
+                        && !function.is_async
+                        && function.opaques.is_empty()
+                        && !uses_source_positions(body)
+                    {
+                        return Positions::Omitted;
                     }
-                    flux_ty::ClosureOwner::Const(c) => items.consts[c].loc.file,
-                };
-                Positions::Lines(lines.clone(), file)
+                }
+                Positions::Lines(lines.clone(), file(owner))
             },
         )
         .map_err(error)?;
+        Ok::<_, String>(section)
+    };
+    let hash_code = || {
+        let mut section = Encoder::with_ids(ids);
+        section.positions = Positions::Omitted;
+        let mut section = match dependents {
+            Dependents::Check => hash_checked(section)?,
+            Dependents::Compile => hash_compiled(section)?,
+        };
         // A call through a pointer reports a `#[track_caller]` function's
-        // definition as its location.
+        // definition as its location. Only its own code has that location,
+        // unless constant evaluation makes the call.
         for &index in &indices.functions {
             let function = &items.functions[flux_hir::FunctionId::from_raw(index)];
-            if function.track_caller {
+            if function.track_caller && (dependents == Dependents::Compile || function.is_const) {
                 section.positions = Positions::Lines(lines.clone(), function.loc.file);
                 function.def_range.encode(&mut section).map_err(error)?;
             }
@@ -1017,6 +1073,28 @@ pub(crate) fn interface_hash(
         local,
         source_ends: lines.encoded_offsets(),
     })
+}
+
+/// Whether evaluating `body` can give a value that depends on where it is
+/// written: `Location::caller` gives the place of a call. Other functions of
+/// the compiler's libraries only show that place when they panic, which is an
+/// error in a constant.
+fn evaluates_location(items: &ItemTree, body: &flux_mir::Body) -> bool {
+    !body.inline_constants.is_empty()
+        || body
+            .blocks
+            .values()
+            .any(|block| match block.terminator.kind {
+                flux_mir::TerminatorKind::Call { func, .. } => {
+                    let callee = &items.functions[func];
+                    let library = func.index() < items.core.functions as usize;
+                    callee.intrinsic == Some(flux_hir::Intrinsic::CallerLocation)
+                        || matches!(callee.owner, Some(flux_hir::Owner::Trait(_)))
+                        || callee.track_caller && (!library || callee.name.as_str() == "caller")
+                }
+                flux_mir::TerminatorKind::CallIndirect { .. } => true,
+                _ => false,
+            })
 }
 
 fn identity_bytes(e: &mut Encoder) -> Vec<u8> {

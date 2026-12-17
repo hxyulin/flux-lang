@@ -7,7 +7,7 @@ use flux_hir::{CrateId, ItemTree};
 use flux_intern::Symbol;
 use rustc_hash::FxHashMap;
 
-use crate::{ClosureId, ClosureOwner, Ty, TyKind};
+use crate::{ClosureOwner, Ty, TyKind};
 
 /// Exact identities supplied by an artifact compilation graph.
 pub type CrateHashes = Vec<(CrateId, [u8; 32])>;
@@ -663,21 +663,6 @@ impl<'a> DefinitionKeys<'a> {
         })
     }
 
-    /// A linker name for a concrete type, with executable-local closures
-    /// numbered in expression order within their enclosing function.
-    /// Runtime type IDs and serialized metadata keep the original expression IDs.
-    pub fn instance_key(
-        &mut self,
-        canonical_ty: Ty,
-        closures: &FxHashMap<ClosureId, u32>,
-    ) -> Result<Vec<u8>, &'static str> {
-        encode_key(
-            canonical_ty,
-            |kind, raw| self.key(kind, raw).map(<[u8]>::to_vec),
-            Some(closures),
-        )
-    }
-
     /// How many earlier definitions of its crate share this one's path.
     pub fn ordinal(&mut self, kind: IdKind, raw: u32) -> Result<u32, &'static str> {
         let index = Arc::clone(self.index(kind)?);
@@ -737,15 +722,7 @@ pub fn stable_key(
 
 pub(crate) fn stable_key_with(
     canonical_ty: Ty,
-    definition_key: impl FnMut(IdKind, u32) -> Result<Vec<u8>, &'static str>,
-) -> Result<Vec<u8>, &'static str> {
-    encode_key(canonical_ty, definition_key, None)
-}
-
-fn encode_key(
-    canonical_ty: Ty,
     mut definition_key: impl FnMut(IdKind, u32) -> Result<Vec<u8>, &'static str>,
-    closures: Option<&FxHashMap<ClosureId, u32>>,
 ) -> Result<Vec<u8>, &'static str> {
     let mut refs = std::collections::BTreeSet::new();
     let postorder = identity_postorder(canonical_ty)?;
@@ -844,12 +821,7 @@ fn encode_key(
     // contain only completed type references, so the wire nesting budget does
     // not impose a stricter limit than the semantic type-depth budget.
     for ty in ordered_postorder {
-        let ordinal = match ty.kind() {
-            TyKind::Closure(id, _) => closures.and_then(|map| map.get(&id)).copied(),
-            _ => None,
-        };
-        ty.encode_with_closure_ordinal(&mut e, ordinal)
-            .map_err(|error| error.0)?;
+        ty.encode(&mut e).map_err(|error| error.0)?;
     }
     prefix.write(&e.into_bytes());
     Ok(prefix.into_bytes())

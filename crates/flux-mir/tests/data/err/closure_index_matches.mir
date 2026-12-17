@@ -29,7 +29,7 @@ fn wildcard_let() -> () {
     }
 }
 
-fn wildcard_let::{closure#7} as Fn(_1: &{closure}, _2: ()) -> () {
+fn wildcard_let::{closure#0} as Fn(_1: &{closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: usize;
 
@@ -41,7 +41,7 @@ fn wildcard_let::{closure#7} as Fn(_1: &{closure}, _2: ()) -> () {
     }
 }
 
-fn wildcard_let::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn wildcard_let::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 
@@ -55,7 +55,7 @@ fn wildcard_let::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn wildcard_let::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn wildcard_let::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 
@@ -107,7 +107,7 @@ fn wildcard_match() -> () {
     }
 }
 
-fn wildcard_match::{closure#13} as Fn(_1: &{closure}, _2: ()) -> () {
+fn wildcard_match::{closure#0} as Fn(_1: &{closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: usize;
 
@@ -130,7 +130,7 @@ fn wildcard_match::{closure#13} as Fn(_1: &{closure}, _2: ()) -> () {
     }
 }
 
-fn wildcard_match::{closure#13} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn wildcard_match::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 
@@ -144,7 +144,7 @@ fn wildcard_match::{closure#13} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn wildcard_match::{closure#13} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn wildcard_match::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 
@@ -194,7 +194,7 @@ fn ref_mut_binding() -> () {
     }
 }
 
-fn ref_mut_binding::{closure#11} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn ref_mut_binding::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: usize;
     let _4: &mut i32; // x
@@ -223,7 +223,7 @@ fn ref_mut_binding::{closure#11} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn ref_mut_binding::{closure#11} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn ref_mut_binding::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 
@@ -275,7 +275,7 @@ fn let_ref_mut() -> () {
     }
 }
 
-fn let_ref_mut::{closure#15} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn let_ref_mut::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut i32; // a
     let _4: usize;
@@ -292,7 +292,7 @@ fn let_ref_mut::{closure#15} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn let_ref_mut::{closure#15} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn let_ref_mut::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 

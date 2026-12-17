@@ -70,7 +70,7 @@ fn a6<'a>(_1: X) -> () {
     }
 }
 
-fn a6<'a>::{closure#3} as Fn(_1: &{closure}, _2: ()) -> () {
+fn a6<'a>::{closure#0} as Fn(_1: &{closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &X; // _y
 
@@ -82,7 +82,7 @@ fn a6<'a>::{closure#3} as Fn(_1: &{closure}, _2: ()) -> () {
     }
 }
 
-fn a6<'a>::{closure#3} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn a6<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 
@@ -96,7 +96,7 @@ fn a6<'a>::{closure#3} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn a6<'a>::{closure#3} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn a6<'a>::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &{closure};
 

@@ -106,6 +106,15 @@ pub struct ClosureInfo {
     pub hinted: bool,
 }
 
+impl ClosureInfo {
+    pub fn id(&self) -> ClosureId {
+        match self.ty.kind() {
+            TyKind::Closure(id, _) => id,
+            _ => unreachable!("closures have closure types"),
+        }
+    }
+}
+
 /// The signature a closure is expected to have: from the bounds of the
 /// parameter of the call it is passed to.
 #[derive(Debug, Clone, Copy)]
@@ -310,7 +319,8 @@ impl Ctx<'_> {
             .map(|(i, &name)| Ty::param(i as u32, name))
             .collect();
         args.extend([kind, sig, upvars]);
-        let ty = Ty::closure(ClosureId { owner, expr: id }, &args);
+        let index = self.body.closure_index(id);
+        let ty = Ty::closure(ClosureId { owner, index }, &args);
         for (&pat, &ty) in params.iter().zip(&types) {
             self.check_pat(pat, ty, false);
         }
@@ -976,16 +986,21 @@ impl Ctx<'_> {
         let parts = ClosureArgs::split(args);
         if !self.unify_callable_types(params, parts.params()) {
             // Reported at the closure already.
-            return self.mismatched_closures.contains(&id.expr);
+            return (self.closure_expr(id))
+                .is_some_and(|expr| self.mismatched_closures.contains(&expr));
         }
         match ClosureKind::from_ty(self.shallow(parts.kind)) {
             Some(actual) if actual > kind => {
-                self.report_closure_kind(id.expr, kind, actual);
+                if let Some(expr) = self.closure_expr(id) {
+                    self.report_closure_kind(expr, kind, actual);
+                }
                 true
             }
             Some(_) => true,
             None => {
-                self.kind_requirements.push((id.expr, kind));
+                if let Some(expr) = self.closure_expr(id) {
+                    self.kind_requirements.push((expr, kind));
+                }
                 true
             }
         }
@@ -1012,8 +1027,10 @@ impl Ctx<'_> {
         pending.sort_by_key(|c| c.expr.into_raw());
         let mut calls: rustc_hash::FxHashMap<ExprId, Vec<ClosureCall>> = Default::default();
         for call in std::mem::take(&mut self.closure_calls) {
-            if let TyKind::Closure(id, _) = call.closure.kind() {
-                calls.entry(id.expr).or_default().push(call);
+            if let TyKind::Closure(id, _) = call.closure.kind()
+                && let Some(expr) = self.closure_expr(id)
+            {
+                calls.entry(expr).or_default().push(call);
             }
         }
         let mut required: rustc_hash::FxHashMap<ExprId, Vec<ClosureKind>> = Default::default();
@@ -1063,9 +1080,14 @@ impl Ctx<'_> {
 
     fn shallow_closure_expr(&mut self, ty: Ty) -> Option<ExprId> {
         match self.shallow(ty).kind() {
-            TyKind::Closure(id, _) => Some(id.expr),
+            TyKind::Closure(id, _) => self.closure_expr(id),
             _ => None,
         }
+    }
+
+    /// The expression of a closure of this body.
+    pub(super) fn closure_expr(&self, id: ClosureId) -> Option<ExprId> {
+        (id.owner == self.closure_owner).then(|| self.body.closures[id.index as usize])
     }
 
     /// Integer and float variables take their defaults, `i32` and

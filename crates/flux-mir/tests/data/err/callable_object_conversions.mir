@@ -180,7 +180,7 @@ fn b7<'a>(_1: &u8) -> Box<dyn Fn() -> &u8> {
     }
 }
 
-fn b7<'a>::{closure#2} as Fn(_1: &{closure}, _2: ()) -> &u8 {
+fn b7<'a>::{closure#0} as Fn(_1: &{closure}, _2: ()) -> &u8 {
     let mut _0: &u8;
 
     bb0: {
@@ -189,7 +189,7 @@ fn b7<'a>::{closure#2} as Fn(_1: &{closure}, _2: ()) -> &u8 {
     }
 }
 
-fn b7<'a>::{closure#2} as FnMut(_1: &mut {closure}, _2: ()) -> &u8 {
+fn b7<'a>::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 
@@ -203,7 +203,7 @@ fn b7<'a>::{closure#2} as FnMut(_1: &mut {closure}, _2: ()) -> &u8 {
     }
 }
 
-fn b7<'a>::{closure#2} as FnOnce(_1: {closure}, _2: ()) -> &u8 {
+fn b7<'a>::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> &u8 {
     let mut _0: &u8;
     let _3: &{closure};
 

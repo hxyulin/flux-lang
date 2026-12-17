@@ -27,7 +27,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use flux_arena::StaticSliceArena;
 
-use flux_hir::{ConstId, ExprId, FunctionId, StructId, TraitId};
+use flux_hir::{ConstId, FunctionId, StructId, TraitId};
 use flux_intern::{Symbol, sym};
 
 /// A type: a handle to its [`TyKind`].
@@ -676,11 +676,12 @@ pub enum ClosureOwner {
     Const(ConstId),
 }
 
-/// A closure: its enclosing item body and its expression there.
+/// A closure: its enclosing item body and its position among the closures
+/// there (`Body::closures`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClosureId {
     pub owner: ClosureOwner,
-    pub expr: ExprId,
+    pub index: u32,
 }
 
 /// Which of the `Fn`-family traits a closure implements: all three for
@@ -1005,6 +1006,8 @@ const HAS_OPAQUE: u8 = 8;
 const HAS_ERROR: u8 = 16;
 /// The type contains a function item.
 const HAS_FN_DEF: u8 = 32;
+/// The type contains a closure or an opaque type, which may hide one.
+const HAS_CLOSURE: u8 = 64;
 
 /// Interned in this order, so the constants below are their indices.
 const PREDEFINED: [TyKind; 6] = [
@@ -1059,7 +1062,8 @@ impl Interner {
             TyKind::Param(_) => HAS_PARAM,
             TyKind::Infer(_) => HAS_INFER,
             TyKind::Alias(_) => HAS_ALIAS,
-            TyKind::Opaque(_) => HAS_OPAQUE,
+            TyKind::Opaque(_) => HAS_OPAQUE | HAS_CLOSURE,
+            TyKind::Closure(..) => HAS_CLOSURE,
             TyKind::Error => HAS_ERROR,
             TyKind::FnDef(_) => HAS_FN_DEF,
             _ => 0,
@@ -1266,6 +1270,42 @@ impl Ty {
     #[inline]
     pub fn has_function_items(self) -> bool {
         self.flags() & HAS_FN_DEF != 0
+    }
+
+    /// Calls `f` with the function or constant that has the body of each
+    /// closure and each opaque type in the type.
+    pub fn closure_owners(self, f: &mut dyn FnMut(ClosureOwner)) {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut pending = vec![self];
+        while let Some(ty) = pending.pop() {
+            if ty.flags() & HAS_CLOSURE == 0 || !seen.insert(ty) {
+                continue;
+            }
+            match ty.kind() {
+                TyKind::Closure(id, _) => f(id.owner),
+                TyKind::Opaque(opaque) => f(ClosureOwner::Function(opaque.function)),
+                _ => {}
+            }
+            pending.extend(ty.children());
+        }
+    }
+
+    /// The first of [`Ty::closure_owners`], from the outside in.
+    pub fn closure_owner(self) -> Option<ClosureOwner> {
+        let mut ty = self;
+        loop {
+            match ty.kind() {
+                TyKind::Closure(id, _) => return Some(id.owner),
+                TyKind::Opaque(opaque) => return Some(ClosureOwner::Function(opaque.function)),
+                _ => ty = ty.children().find(|child| child.has_closures())?,
+            }
+        }
+    }
+
+    /// Whether [`Ty::closure_owners`] finds any.
+    #[inline]
+    pub fn has_closures(self) -> bool {
+        self.flags() & HAS_CLOSURE != 0
     }
 
     pub fn opaque(opaque: OpaqueTy) -> Ty {

@@ -62,7 +62,7 @@ fn wrong_mutation() -> () {
     }
 }
 
-fn wrong_mutation::{closure#7} as Fn(_1: &{closure}, _2: (u8,)) -> u8 {
+fn wrong_mutation::{closure#0} as Fn(_1: &{closure}, _2: (u8,)) -> u8 {
     let mut _0: u8;
     let _3: u8; // x
     let _4: ();
@@ -80,7 +80,7 @@ fn wrong_mutation::{closure#7} as Fn(_1: &{closure}, _2: (u8,)) -> u8 {
     }
 }
 
-fn wrong_mutation::{closure#7} as FnMut(_1: &mut {closure}, _2: (u8,)) -> u8 {
+fn wrong_mutation::{closure#0} as FnMut(_1: &mut {closure}, _2: (u8,)) -> u8 {
     let mut _0: u8;
     let _3: &{closure};
 
@@ -94,7 +94,7 @@ fn wrong_mutation::{closure#7} as FnMut(_1: &mut {closure}, _2: (u8,)) -> u8 {
     }
 }
 
-fn wrong_mutation::{closure#7} as FnOnce(_1: {closure}, _2: (u8,)) -> u8 {
+fn wrong_mutation::{closure#0} as FnOnce(_1: {closure}, _2: (u8,)) -> u8 {
     let mut _0: u8;
     let _3: &{closure};
 
@@ -134,7 +134,7 @@ fn wrong_move() -> () {
     }
 }
 
-fn wrong_move::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
+fn wrong_move::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: String;
 
@@ -148,7 +148,7 @@ fn wrong_move::{closure#7} as FnMut(_1: &mut {closure}, _2: ()) -> () {
     }
 }
 
-fn wrong_move::{closure#7} as FnOnce(_1: {closure}, _2: ()) -> () {
+fn wrong_move::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> () {
     let mut _0: ();
     let _3: &mut {closure};
 

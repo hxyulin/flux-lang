@@ -26,11 +26,18 @@ impl Encode for CrateData {
         self.package.encode(e)?;
         self.environment.encode(e)?;
         self.cfg.encode(e)?;
-        self.loaded_externs
-            .0
-            .lock()
-            .expect("loaded crates lock poisoned")
-            .encode(e)?;
+        let dependents_only = e.ids.hides_private();
+        // These tell other crates only whether one without std loads it.
+        if !dependents_only || self.no_std {
+            self.loaded_externs
+                .0
+                .lock()
+                .expect("loaded crates lock poisoned")
+                .encode(e)?;
+        }
+        if dependents_only {
+            return Ok(());
+        }
         self.with_tracked_inputs(|tracked| tracked.encode(e))
     }
 }

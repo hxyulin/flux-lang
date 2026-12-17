@@ -41,7 +41,7 @@ fn Bag::evens(_1: &Bag) -> Filter<Copied<Iter<u32>>, {closure}> {
     }
 }
 
-fn Bag::evens::{closure#13} as FnMut(_1: &mut {closure}, _2: (&u32,)) -> bool {
+fn Bag::evens::{closure#0} as FnMut(_1: &mut {closure}, _2: (&u32,)) -> bool {
     let mut _0: bool;
     let _3: &u32; // x
     let _4: u32;
@@ -59,7 +59,7 @@ fn Bag::evens::{closure#13} as FnMut(_1: &mut {closure}, _2: (&u32,)) -> bool {
     }
 }
 
-fn Bag::evens::{closure#13} as FnOnce(_1: {closure}, _2: (&u32,)) -> bool {
+fn Bag::evens::{closure#0} as FnOnce(_1: {closure}, _2: (&u32,)) -> bool {
     let mut _0: bool;
     let _3: &mut {closure};
 
@@ -113,7 +113,7 @@ fn adder(_1: i32) -> {closure} {
     }
 }
 
-fn adder::{closure#3} as Fn(_1: &{closure}, _2: (i32,)) -> i32 {
+fn adder::{closure#0} as Fn(_1: &{closure}, _2: (i32,)) -> i32 {
     let mut _0: i32;
     let _3: i32; // x
     let _4: i32;
@@ -128,7 +128,7 @@ fn adder::{closure#3} as Fn(_1: &{closure}, _2: (i32,)) -> i32 {
     }
 }
 
-fn adder::{closure#3} as FnMut(_1: &mut {closure}, _2: (i32,)) -> i32 {
+fn adder::{closure#0} as FnMut(_1: &mut {closure}, _2: (i32,)) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -142,7 +142,7 @@ fn adder::{closure#3} as FnMut(_1: &mut {closure}, _2: (i32,)) -> i32 {
     }
 }
 
-fn adder::{closure#3} as FnOnce(_1: {closure}, _2: (i32,)) -> i32 {
+fn adder::{closure#0} as FnOnce(_1: {closure}, _2: (i32,)) -> i32 {
     let mut _0: i32;
     let _3: &{closure};
 
@@ -209,7 +209,7 @@ fn owned() -> Map<IntoIter<u32, 3>, {closure}> {
     }
 }
 
-fn owned::{closure#8} as FnMut(_1: &mut {closure}, _2: (u32,)) -> u32 {
+fn owned::{closure#0} as FnMut(_1: &mut {closure}, _2: (u32,)) -> u32 {
     let mut _0: u32;
     let _3: u32; // x
     let _4: u32;
@@ -222,7 +222,7 @@ fn owned::{closure#8} as FnMut(_1: &mut {closure}, _2: (u32,)) -> u32 {
     }
 }
 
-fn owned::{closure#8} as FnOnce(_1: {closure}, _2: (u32,)) -> u32 {
+fn owned::{closure#0} as FnOnce(_1: {closure}, _2: (u32,)) -> u32 {
     let mut _0: u32;
     let _3: &mut {closure};
 

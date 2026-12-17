@@ -503,13 +503,10 @@ fn edits_of_a_whole_program(directory: &str, deferred: bool) {
         "fn main(){println!(\"cargo:rustc-link-search=native={}\",std::env::var(\"CARGO_MANIFEST_DIR\").unwrap());}",
     )
     .unwrap();
-    std::fs::write(
-        root.join("src/main.rs"),
-        "fn main() {\n\
+    const MAIN: &str = "fn main() {\n\
          println!(\"{} {} {}\", base::value(), base::generic(5u8), base::text());\n\
-         assert_eq!(base::limit(), base::LIMITS[0]);\n}\n",
-    )
-    .unwrap();
+         assert_eq!(base::limit(), base::LIMITS[0]);\n}\n";
+    std::fs::write(root.join("src/main.rs"), MAIN).unwrap();
     let write_base = |value: &str, text: &str, limit: u32| {
         std::fs::write(
             root.join("base/src/lib.rs"),
@@ -519,7 +516,8 @@ fn edits_of_a_whole_program(directory: &str, deferred: bool) {
                  pub fn add_one(x: u32) -> u32 {{ x + 1 }}\n\
                  pub static LIMITS: [u32; 2] = [{limit}, 2];\n\
                  pub fn limit() -> u32 {{ LIMITS.iter().copied().max().unwrap() }}\n\
-                 pub fn generic<T: Into<u32>>(x: T) -> u32 {{ x.into() + 10 }}\n"
+                 pub fn generic<T: Into<u32>>(x: T) -> u32 {{ x.into() + 10 }}\n\
+                 pub fn tracked(x: &[u32]) -> Option<u32> {{ x.iter().map(|x| x + 1).max() }}\n"
             ),
         )
         .unwrap();
@@ -620,16 +618,57 @@ fn edits_of_a_whole_program(directory: &str, deferred: bool) {
         matches_full_lowering(expected);
     }
 
-    // Other crates can evaluate a static, so its value is in the interface,
-    // and so is a closure, which shifts the numbers of those after it.
+    // Other crates can evaluate a static, so its value is in the interface.
     write_base("add_one(5)", "two words", 8);
     let (stderr, reused) = build(None, "6 15 two words\n");
     assert_eq!(reused.unwrap().0, 0, "{stderr}");
     matches_full_lowering("6 15 two words\n");
-    write_base("(|x| add_one(x))(6)", "two words", 8);
-    let (stderr, reused) = build(None, "7 15 two words\n");
-    assert_eq!(reused.unwrap().0, 0, "{stderr}");
-    matches_full_lowering("7 15 two words\n");
+
+    // Closures, also ones that take the numbers of others, the lines of what
+    // follows them, and functions that become reified or are no longer.
+    for (value, expected) in [
+        ("(|x| add_one(x))(6)", "7 15 two words\n"),
+        (
+            "[1, 2].iter().map(|x| add_one(*x)).sum()",
+            "5 15 two words\n",
+        ),
+        (
+            "let n = 2;\n let twice = move |x: u32| x * n;\n\n\
+             [1, 2].iter().map(|x| add_one(twice(*x))).sum()",
+            "8 15 two words\n",
+        ),
+        (
+            "let f: fn(u32) -> u32 = add_one;\n std::hint::black_box(f)(7)",
+            "8 15 two words\n",
+        ),
+        (
+            "let f: &dyn Fn(u32) -> u32 = &|x| add_one(x);\n f(8)",
+            "9 15 two words\n",
+        ),
+        ("\n\n add_one(9)", "10 15 two words\n"),
+    ] {
+        write_base(value, "two words", 8);
+        let (stderr, reused) = build(Some("verify"), expected);
+        let (reused, total) = reused.unwrap();
+        assert!(total / 2 < reused && reused < total, "{stderr}");
+        assert!(!stderr.contains("out of date"), "{stderr}");
+        matches_full_lowering(expected);
+    }
+
+    // The program's own crate is like any other.
+    std::fs::write(
+        root.join("src/main.rs"),
+        MAIN.replace(
+            "base::value()",
+            "\n[base::value()].iter().map(|x| x + 1).max().unwrap()",
+        ),
+    )
+    .unwrap();
+    let (stderr, reused) = build(Some("verify"), "11 15 two words\n");
+    let (reused, total) = reused.unwrap();
+    assert!(total / 2 < reused && reused < total, "{stderr}");
+    matches_full_lowering("11 15 two words\n");
+    std::fs::write(root.join("src/main.rs"), MAIN).unwrap();
 
     // Half a file is no summaries at all.
     let bytes = std::fs::read(&summaries).unwrap();

@@ -94,7 +94,7 @@ fn a4<'x>(_1: &String) -> &String {
     }
 }
 
-fn a4<'x>::{closure#2} as Fn(_1: &{closure}, _2: ()) -> &String {
+fn a4<'x>::{closure#0} as Fn(_1: &{closure}, _2: ()) -> &String {
     let mut _0: &String;
 
     bb0: {
@@ -103,7 +103,7 @@ fn a4<'x>::{closure#2} as Fn(_1: &{closure}, _2: ()) -> &String {
     }
 }
 
-fn a4<'x>::{closure#2} as FnMut(_1: &mut {closure}, _2: ()) -> &String {
+fn a4<'x>::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> &String {
     let mut _0: &String;
     let _3: &{closure};
 
@@ -117,7 +117,7 @@ fn a4<'x>::{closure#2} as FnMut(_1: &mut {closure}, _2: ()) -> &String {
     }
 }
 
-fn a4<'x>::{closure#2} as FnOnce(_1: {closure}, _2: ()) -> &String {
+fn a4<'x>::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> &String {
     let mut _0: &String;
     let _3: &{closure};
 
@@ -270,7 +270,7 @@ fn p4<'x>(_1: &String) -> &String {
     }
 }
 
-fn p4<'x>::{closure#4} as Fn(_1: &{closure}, _2: ()) -> (&String, &String) {
+fn p4<'x>::{closure#0} as Fn(_1: &{closure}, _2: ()) -> (&String, &String) {
     let mut _0: (&String, &String);
     let _3: &String;
     let _4: &String;
@@ -283,7 +283,7 @@ fn p4<'x>::{closure#4} as Fn(_1: &{closure}, _2: ()) -> (&String, &String) {
     }
 }
 
-fn p4<'x>::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> (&String, &String) {
+fn p4<'x>::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> (&String, &String) {
     let mut _0: (&String, &String);
     let _3: &{closure};
 
@@ -297,7 +297,7 @@ fn p4<'x>::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> (&String, &String
     }
 }
 
-fn p4<'x>::{closure#4} as FnOnce(_1: {closure}, _2: ()) -> (&String, &String) {
+fn p4<'x>::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> (&String, &String) {
     let mut _0: (&String, &String);
     let _3: &{closure};
 
@@ -334,7 +334,7 @@ fn p5<'x>(_1: &String) -> &String {
     }
 }
 
-fn p5<'x>::{closure#4} as Fn(_1: &{closure}, _2: ()) -> (&String, i32) {
+fn p5<'x>::{closure#0} as Fn(_1: &{closure}, _2: ()) -> (&String, i32) {
     let mut _0: (&String, i32);
     let _3: &String;
 
@@ -345,7 +345,7 @@ fn p5<'x>::{closure#4} as Fn(_1: &{closure}, _2: ()) -> (&String, i32) {
     }
 }
 
-fn p5<'x>::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> (&String, i32) {
+fn p5<'x>::{closure#0} as FnMut(_1: &mut {closure}, _2: ()) -> (&String, i32) {
     let mut _0: (&String, i32);
     let _3: &{closure};
 
@@ -359,7 +359,7 @@ fn p5<'x>::{closure#4} as FnMut(_1: &mut {closure}, _2: ()) -> (&String, i32) {
     }
 }
 
-fn p5<'x>::{closure#4} as FnOnce(_1: {closure}, _2: ()) -> (&String, i32) {
+fn p5<'x>::{closure#0} as FnOnce(_1: {closure}, _2: ()) -> (&String, i32) {
     let mut _0: (&String, i32);
     let _3: &{closure};
 

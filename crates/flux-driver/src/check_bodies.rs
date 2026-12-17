@@ -734,7 +734,7 @@ impl<'a> Cache<'a> {
                 ClosureOwner::Function(id) => (false, id.into_raw()),
                 ClosureOwner::Const(id) => (true, id.into_raw()),
             };
-            (owner, id.expr)
+            (owner, id.index)
         });
         witnesses.len().encode(&mut e).ok()?;
         for (id, fields) in witnesses {

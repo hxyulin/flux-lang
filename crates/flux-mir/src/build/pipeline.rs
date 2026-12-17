@@ -483,9 +483,12 @@ fn build_and_check_file(
             .into_iter()
             .flatten()
             .copied()
-            .filter(|((c, kind), _)| typed.bodies[id].closures[c.expr].kind == *kind)
+            .filter(|((c, kind), _)| {
+                let expr = closure_body(hir, c.owner).0.closures[c.index as usize];
+                typed.bodies[id].closures[expr].kind == *kind
+            })
             .collect();
-        own.sort_by_key(|((c, _), _)| c.expr.into_raw());
+        own.sort_by_key(|((c, _), _)| c.index);
         let mut requirements = crate::borrowck::Requirements::default();
         let mut closure_errors = Vec::new();
         for ((c, _), closure) in own {
@@ -968,13 +971,7 @@ fn check_clean_bodies_inner(
             );
             let (found, required) = check_body(hir, typed, &closure, false, &requirements);
             errors.extend(found);
-            requirements.insert(
-                flux_ty::ClosureId {
-                    owner: ClosureOwner::Function(id),
-                    expr,
-                },
-                required,
-            );
+            requirements.insert(result.closures[expr].id(), required);
         }
         let (found, _) = check_body(hir, typed, &body, data.is_const, &requirements);
         diagnostics.extend(
@@ -1467,13 +1464,10 @@ impl CheckedFunction {
         let closures = types
             .closures
             .iter()
-            .map(|(expr, info)| {
+            .map(|(_, info)| {
                 use crate::ClosureKind;
 
-                let id = flux_ty::ClosureId {
-                    owner: ClosureOwner::Function(function),
-                    expr,
-                };
+                let id = info.id();
                 let kind = info.kind;
                 let body = retain(mir.closures.get(&(id, kind))?)?;
                 let shims = [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce]
@@ -1552,7 +1546,7 @@ impl Built {
         let closures = found
             .into_iter()
             .map(|expr| BuiltClosure {
-                id: flux_ty::ClosureId { owner, expr },
+                id: closure_types(typed, owner).closures[expr].id(),
                 kind: closure_types(typed, owner).closures[expr].kind,
                 body: build_closure_with_imports(hir, typed, owner, expr, strategy, imported),
                 shims: if strategy == crate::PanicStrategy::Abort {
