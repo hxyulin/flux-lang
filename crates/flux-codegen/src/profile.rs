@@ -24,6 +24,8 @@ mod dead_stores;
 mod loop_counters;
 #[path = "private_returns.rs"]
 mod private_returns;
+#[path = "short_loops.rs"]
+mod short_loops;
 #[path = "small_switches.rs"]
 mod small_switches;
 #[path = "terminal_regions.rs"]
@@ -37,9 +39,11 @@ mod vector_slots;
 
 /// Flux's own function passes, scheduled by name among keel's, and the passes
 /// of keel's that it changes.
-static PASSES: [&dyn Pass; 8] = [
+static PASSES: [&dyn Pass; 10] = [
     &assembly::BesideAssembly("stack-forward"),
     &assembly::BesideAssembly("stack-promote-large"),
+    &short_loops::ShortLoops { late: false },
+    &short_loops::ShortLoops { late: true },
     &dead_stores::DeadStores,
     &thread_jumps::ThreadJumps,
     &thread_jumps::CounterFirst,
@@ -86,7 +90,7 @@ const PROLOGUE: [&str; 6] = [
 /// many small functions deep, and their state lives in stack slots until
 /// "stack-promote-large" moves it to registers; only then do the next calls
 /// look cheap enough to inline.
-const INLINE_ROUND: [&str; 22] = [
+const INLINE_ROUND: [&str; 23] = [
     "inline-cheap-reserve",
     "compact-unused-functions",
     "simplify-cfg",
@@ -108,11 +112,14 @@ const INLINE_ROUND: [&str; 22] = [
     "canonicalize",
     "instcombine",
     "simplify-cfg",
+    // The next round's slot passes keep the arrays that the copies index
+    // with constants in registers.
+    "unroll-short-loops",
     "dce",
 ];
 
 /// Vectorizes the loops that the rounds before it have laid bare.
-const VECTORIZE: [&str; 14] = [
+const VECTORIZE: [&str; 15] = [
     "gvn",
     "branch-facts",
     "simplify-cfg",
@@ -127,6 +134,7 @@ const VECTORIZE: [&str; 14] = [
     "loop-jam",
     "loop-vectorize",
     "loop-reduce",
+    "unroll-short-loops-late",
 ];
 
 /// The end of keel's full pipeline, from its first pass after the inlining
@@ -135,12 +143,14 @@ const KEEL_EPILOGUE: &str = "stack-promote-large";
 
 /// Runs after every pass that can still change a loop's shape, because
 /// rotation only accepts a simplified loop.
-const LATE_LOOPS: [&str; 18] = [
+const LATE_LOOPS: [&str; 19] = [
     // The end of keel's pipeline decides the last checks, such as the one in
     // `bytes[..8].try_into().unwrap()`, and so joins the blocks between the
     // store of a slot and its load.
     "stack-forward",
     "stack-promote-large",
+    // keel's last inliners add loops that no round before has seen.
+    "unroll-short-loops-late",
     "vector-slots",
     "phi-simplify",
     "instcombine",
