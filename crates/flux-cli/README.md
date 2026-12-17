@@ -266,17 +266,20 @@ actual source change. It does not provide per-body frontend incrementality.
 
 Native linker requests stay in the artifact graph. Binaries with build-script
 linker requests, and all release binaries, lower the whole program from
-checked-MIR dependency artifacts. A program of at least 4096 functions, or 1024
-in release, then compiles as 64 units in parallel, and
+checked-MIR dependency artifacts. A program of at least 4096 functions then
+compiles as 64 units in parallel, and one of at least 512 in release as 128.
 `<executable>.backend-units` keeps each unit's object for the next build. Units
 copy the small functions they call, so inlining still crosses crates. In
 release that is functions of up to 96 instructions, 64 calls deep. A program of
 100,000 functions or more copies less, up to 64 instructions and 8 calls deep,
 because copies made `fluxc` a third larger.
 `FLUX_BACKEND_UNITS` sets the number of units for any program size; 1 restores a
-single backend module. With `-O`, a unit keeps each generic instance with the
-functions that use it, so that they can inline it, and a unit that holds more
-than 600,000 IR values splits again by module: `fluxc` builds as 77 units.
+single backend module. A unit keeps each generic instance with the functions
+that use it. A unit with more than twice its share of the program's functions
+gives its instances to other units instead, so that an edit of one function does
+not compile them all. A release program of 100,000 functions or more does not do
+that. With `-O`, a unit that holds more than 600,000 IR values splits again by
+module.
 `FLUX_BACKEND_UNIT_VALUES` sets that limit. Without `-O`, such a program also
 keeps `<executable>.lowering-summaries`: the next build lowers only the
 instances an edit changed and the definitions of the units that compile.

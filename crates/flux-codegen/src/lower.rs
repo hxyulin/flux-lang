@@ -758,6 +758,7 @@ pub fn lower_native_entry(
             instructions: 0,
             templates: false,
             depth: 64,
+            spread: true,
         },
         "0",
     )?;
@@ -6303,6 +6304,7 @@ mod partition_identity_tests {
                     instructions: 0,
                     templates: false,
                     depth: 0,
+                    spread: true,
                 },
                 "0",
             )
@@ -6393,6 +6395,7 @@ mod partition_identity_tests {
             instructions: 0,
             templates: false,
             depth: 0,
+            spread: true,
         };
         let units = crate::Partition::with_separate_entry(&before, count, copies, "0").unwrap();
         assert_eq!(units.len(), count.get());

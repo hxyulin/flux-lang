@@ -36,6 +36,10 @@ pub struct InlineCopies {
     pub templates: bool,
     /// How many calls deep the copies go.
     pub depth: usize,
+    /// Whether a unit with more than twice its share of the functions gives
+    /// its generic instances to other units. Otherwise they stay with the
+    /// functions that use them.
+    pub spread: bool,
 }
 
 /// A program and the units it compiles as.
@@ -496,10 +500,11 @@ impl<'a> Partition<'a> {
         });
         let by_name = |symbol: usize| spread(name(symbol), count);
         let (mut home, mut users) = place(&references, &groups, copied_data, by_name);
-        if copies.instructions == 0 && !copies.templates {
+        if copies.spread {
             // One entry point can pull thousands of generic instances into
-            // the same unit. Keep balanced groups together: scattering their
-            // callees duplicates symbol strings and relocations across units.
+            // the same unit, and each edit of it compiles them all. Keep
+            // balanced groups together: scattering their callees duplicates
+            // symbol strings and relocations across units.
             let mut load = vec![0; count.get()];
             for &unit in &home[..functions] {
                 load[unit] += 1;
@@ -2047,6 +2052,7 @@ mod tests {
         instructions: 4,
         templates: false,
         depth: 1,
+        spread: false,
     };
 
     /// `big` calls `tiny` from another source module; both read a literal.
@@ -2377,6 +2383,7 @@ mod tests {
         let hints = CallHints::default();
         let copies = InlineCopies {
             instructions: 0,
+            spread: true,
             ..COPIES
         };
         let old = Partition::new(&before, &hints, COUNT, copies, "0").unwrap();
@@ -2408,6 +2415,7 @@ mod tests {
         let hints = CallHints::default();
         let copies = InlineCopies {
             instructions: 0,
+            spread: true,
             ..COPIES
         };
         // Start with a small shared unit. Its first edit should isolate the
@@ -2570,8 +2578,8 @@ mod tests {
     }
 
     #[test]
-    fn debug_units_split_only_overloaded_generic_callers() {
-        let occupied = |instances: u8| {
+    fn units_split_only_overloaded_generic_callers() {
+        let occupied = |instances: u8, instructions: usize| {
             let mut ir = String::new();
             let mut calls = String::new();
             for id in 0..instances {
@@ -2588,7 +2596,8 @@ mod tests {
             let module = keel_ir::parse(&ir).unwrap();
             let hints = CallHints::default();
             let copies = InlineCopies {
-                instructions: 0,
+                instructions,
+                spread: true,
                 ..COPIES
             };
             let program = Partition::new(&module, &hints, COUNT, copies, "0").unwrap();
@@ -2596,8 +2605,11 @@ mod tests {
                 .filter(|&unit| !program.module(unit).functions.is_empty())
                 .count()
         };
-        assert_eq!(occupied(1), 1);
-        assert!(occupied(64) > 1);
+        // In a debug build, and in a release build that copies small functions.
+        for instructions in [0, 1] {
+            assert_eq!(occupied(1, instructions), 1);
+            assert!(occupied(64, instructions) > 1);
+        }
     }
 
     #[test]
@@ -2768,6 +2780,7 @@ mod tests {
             instructions: 64,
             templates: true,
             depth: 4,
+            spread: false,
         };
         let hints = CallHints::default();
         let program = Partition::new(&module, &hints, COUNT, copies, "0").unwrap();
@@ -2809,6 +2822,7 @@ mod tests {
             instructions: 4,
             templates: true,
             depth: 2,
+            spread: false,
         };
         let hints = CallHints::default();
         let program = Partition::new(&module, &hints, COUNT, copies, "0").unwrap();

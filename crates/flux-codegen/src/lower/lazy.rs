@@ -527,6 +527,7 @@ mod tests {
         instructions: 0,
         templates: false,
         depth: 8,
+        spread: true,
     };
 
     struct Program {

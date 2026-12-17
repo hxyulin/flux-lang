@@ -615,7 +615,7 @@ fn compile_lowered(
                 .ok_or("flux can only compile for arm64 macOS and x86-64 Linux hosts")?;
             let units = crate::backend_units::count(options.fast_build)?;
             let program = crate::backend_units::Program::Executable;
-            let host_units = program.units(options.codegen_units)?;
+            let host_units = program.units(options.codegen_units, options.release())?;
             let builtin_object = suite.is_some_and(|s| s.use_object(options.optimized()));
             // A host's own lowering emits all functions that it reaches, which
             // a staged object would define a second time.

@@ -397,7 +397,7 @@ impl Cache {
         });
         if !options.optimized() {
             let units = crate::backend_units::Program::Library
-                .units(options.codegen_units)
+                .units(options.codegen_units, options.release())
                 .ok()?;
             hash.update(&units.get().to_le_bytes());
         }

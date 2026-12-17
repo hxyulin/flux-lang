@@ -2623,7 +2623,7 @@ fn instantiated(items: &flux_hir::ItemTree, function: flux_hir::FunctionId) -> b
 }
 
 fn library_units(options: BuildOptions) -> Result<std::num::NonZeroUsize, String> {
-    crate::backend_units::Program::Library.units(options.codegen_units)
+    crate::backend_units::Program::Library.units(options.codegen_units, options.release())
 }
 
 fn compile_object(
@@ -3275,7 +3275,8 @@ fn specialization_symbol_digest(
     native: &HashSet<String>,
     calls: &HashSet<String>,
 ) -> Result<[u8; 32], String> {
-    let units = crate::backend_units::Program::Executable.units(options.codegen_units)?;
+    let units = crate::backend_units::Program::Executable
+        .units(options.codegen_units, options.release())?;
     let mut digest = blake3::Hasher::new();
     digest.update(&(units.get() as u64).to_le_bytes());
     hash_symbols(&mut digest, native);
@@ -3292,7 +3293,7 @@ fn specialization_reuse_key(dependencies: [u8; 32], names: &HashSet<String>) -> 
 
 fn specialization_probe_key(link: [u8; 32], options: BuildOptions) -> Option<[u8; 32]> {
     let units = crate::backend_units::Program::Executable
-        .units(options.codegen_units)
+        .units(options.codegen_units, options.release())
         .ok()?;
     let mut digest = blake3::Hasher::new();
     digest.update(&link);
@@ -4414,7 +4415,7 @@ fn backend_units(
     whole_program: bool,
 ) -> Result<std::num::NonZeroUsize, String> {
     if whole_program {
-        crate::backend_units::Program::Whole.units(options.codegen_units)
+        crate::backend_units::Program::Whole.units(options.codegen_units, options.release())
     } else {
         crate::backend_units::count(kind == CrateType::Bin && options.fast_build)
     }

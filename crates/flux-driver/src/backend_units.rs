@@ -115,8 +115,8 @@ impl Program {
     fn min_functions(self, full: bool) -> usize {
         match self {
             Program::Whole if !full => 4096,
-            Program::Whole
-            | Program::Executable
+            Program::Whole => 512,
+            Program::Executable
             | Program::Library
             | Program::DependencySpecializations
             | Program::RegistryInstances => 1024,
@@ -129,11 +129,20 @@ impl Program {
     /// and an edit rebuild from 0.8 s to 0.4 s, and the kernels ran 4%
     /// slower with 7% more code. Each unit repeats the copies it needs, so
     /// more units cost more backend time: an executable of 8,300 functions
-    /// compiled in 0.25 s as 16 units and in 0.5 s as 64. A profile's
-    /// `codegen-units` bounds the count, and `codegen-units = 1` compiles
-    /// each crate as one module.
-    pub(crate) fn units(self, profile: Option<NonZeroUsize>) -> Result<NonZeroUsize, String> {
+    /// compiled in 0.25 s as 16 units and in 0.5 s as 64. An edit of an
+    /// optimized whole program waits for the one unit that holds `main`, so
+    /// smaller units pay off there: with 128 rather than 64, programs of 900
+    /// and 15,600 functions built in 56 rather than 94 ms and in 245 rather
+    /// than 290 ms after an edit, and their clean builds took as long. A
+    /// profile's `codegen-units` bounds the count, and `codegen-units = 1`
+    /// compiles each crate as one module.
+    pub(crate) fn units(
+        self,
+        profile: Option<NonZeroUsize>,
+        full: bool,
+    ) -> Result<NonZeroUsize, String> {
         let default = match self {
+            Program::Whole if full => 128,
             Program::Whole => 64,
             Program::Executable
             | Program::Library
@@ -184,28 +193,28 @@ impl Program {
     /// most: 64 instructions and 8 calls deep, the same kernels ran 14%
     /// slower than 96 instructions and 64 calls deep, which made them 7%
     /// larger. Generic functions of any size added nothing to that.
+    ///
+    /// The unit of `main` held 1,801 of the 6,948 functions of a program that
+    /// uses `toml`. When such a unit gives its instances away, a build after
+    /// an edit of `main` took 165 instead of 386 ms, and the kernels ran
+    /// within 1%. In `fluxc`, the units that then depend on one module are
+    /// more: an edit in `flux-cli` took 4.3 instead of 3.1 s.
     fn copies(self, full: bool, functions: usize) -> flux_codegen::InlineCopies {
-        let (instructions, templates, depth) = match self {
-            _ if !full => (
-                0,
-                false,
-                if matches!(self, Program::Whole) {
-                    8
-                } else {
-                    64
-                },
-            ),
-            Program::Whole if functions >= LARGE_PROGRAM_FUNCTIONS => (64, false, 8),
-            Program::Whole => (96, false, 64),
+        let (instructions, templates, depth, spread) = match self {
+            Program::Whole if !full => (0, false, 8, true),
+            _ if !full => (0, false, 64, true),
+            Program::Whole if functions >= LARGE_PROGRAM_FUNCTIONS => (64, false, 8, false),
+            Program::Whole => (96, false, 64, true),
             Program::Executable
             | Program::Library
             | Program::DependencySpecializations
-            | Program::RegistryInstances => (96, true, 64),
+            | Program::RegistryInstances => (96, true, 64, false),
         };
         flux_codegen::InlineCopies {
             instructions,
             templates,
             depth,
+            spread,
         }
     }
 }
@@ -240,7 +249,7 @@ pub(crate) fn executable_units(
         return Ok(NonZeroUsize::new(4).expect("nonzero"));
     }
     let program = Program::Executable;
-    let units = program.units(options.codegen_units)?;
+    let units = program.units(options.codegen_units, options.release())?;
     // Even a small executable can link a large set of dependency objects.
     // Keep its editable unit separate so the daemon can reuse the other
     // objects after pruning unreachable builtins from the executable.
