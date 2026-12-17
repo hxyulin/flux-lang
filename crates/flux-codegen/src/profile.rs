@@ -22,6 +22,8 @@ mod dead_stores;
 mod loop_counters;
 #[path = "private_returns.rs"]
 mod private_returns;
+#[path = "small_switches.rs"]
+mod small_switches;
 #[path = "terminal_regions.rs"]
 mod terminal_regions;
 #[path = "thread_jumps.rs"]
@@ -30,12 +32,13 @@ mod thread_jumps;
 mod vector_slots;
 
 /// Flux's own function passes, scheduled by name among keel's.
-static PASSES: [&dyn Pass; 5] = [
+static PASSES: [&dyn Pass; 6] = [
     &dead_stores::DeadStores,
     &thread_jumps::ThreadJumps,
     &thread_jumps::CounterFirst,
     &loop_counters::LoopCounters,
     &vector_slots::VectorSlots,
+    &small_switches::SplitSmallSwitches,
 ];
 
 /// keel's passes by name, and flux's own.
@@ -124,7 +127,7 @@ const KEEL_EPILOGUE: &str = "stack-promote-large";
 
 /// Runs after every pass that can still change a loop's shape, because
 /// rotation only accepts a simplified loop.
-const LATE_LOOPS: [&str; 11] = [
+const LATE_LOOPS: [&str; 12] = [
     "dead-stores",
     "dce",
     "counter-first",
@@ -136,6 +139,8 @@ const LATE_LOOPS: [&str; 11] = [
     "phi-simplify",
     "gcm",
     "dce",
+    // Other passes know a switch, and form one again from its compares.
+    "split-small-switches",
 ];
 
 pub(crate) fn optimize(
