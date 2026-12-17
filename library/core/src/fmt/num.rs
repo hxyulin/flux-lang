@@ -4,23 +4,96 @@
 use super::*;
 use crate::marker::PhantomData;
 
-macro_rules! decimal_digits {
-    ($name:ident, $ty:ty) => {
-        fn $name(buf: &mut [u8], mut n: $ty) -> usize {
-            let mut curr = buf.len();
-            loop {
-                curr -= 1;
-                buf[curr] = b'0' + (n % 10) as u8;
-                n /= 10;
-                if n == 0 {
-                    return curr;
-                }
-            }
-        }
-    };
+/// The numbers from 0 to 99, in two digits each.
+const PAIRS: &[u8; 200] = b"\
+      0001020304050607080910111213141516171819\
+      2021222324252627282930313233343536373839\
+      4041424344454647484950515253545556575859\
+      6061626364656667686970717273747576777879\
+      8081828384858687888990919293949596979899";
+
+/// The greatest power of ten in a `u64`, and how many zeros it has.
+const CHUNK: u64 = 10_000_000_000_000_000_000;
+const CHUNK_DIGITS: usize = 19;
+
+/// Writes the two digits of `n`, which is less than 100, at `at`.
+///
+/// # Safety
+/// `buf` must have room for both.
+unsafe fn write_pair(buf: &mut [u8], at: usize, n: u32) {
+    // SAFETY: as the caller guarantees, and the table has 100 pairs.
+    unsafe {
+        let pair = PAIRS.as_ptr().add(n as usize * 2);
+        crate::ptr::copy_nonoverlapping(pair, buf.as_mut_ptr().add(at), 2);
+    }
 }
-decimal_digits!(write_u64, u64);
-decimal_digits!(write_u128, u128);
+
+/// Writes the digits of `n` before `buf[end]`, and returns where they start.
+///
+/// # Safety
+/// `end` must be within `buf`, with room for the digits before it.
+unsafe fn write_before(buf: &mut [u8], end: usize, n: u64) -> usize {
+    let mut curr = end;
+    let mut n = n;
+    // SAFETY: each write is of digits of `n`, which the caller has room for.
+    unsafe {
+        while n >= 10_000 {
+            let rest = n / 10_000;
+            let four = (n - rest * 10_000) as u32;
+            n = rest;
+            curr -= 4;
+            write_pair(buf, curr, four / 100);
+            write_pair(buf, curr + 2, four % 100);
+        }
+        let mut n = n as u32;
+        if n >= 100 {
+            curr -= 2;
+            write_pair(buf, curr, n % 100);
+            n /= 100;
+        }
+        if n >= 10 {
+            curr -= 2;
+            write_pair(buf, curr, n);
+        } else {
+            curr -= 1;
+            buf.as_mut_ptr().add(curr).write(b'0' + n as u8);
+        }
+    }
+    curr
+}
+
+/// Writes the digits of `n` at the end of `buf`, and returns where they start.
+///
+/// # Safety
+/// `buf` must have room for the digits.
+unsafe fn write_u64(buf: &mut [u8], n: u64) -> usize {
+    let end = buf.len();
+    // SAFETY: as the caller guarantees.
+    unsafe { write_before(buf, end, n) }
+}
+
+/// [`write_u64`] for a `u128`.
+///
+/// # Safety
+/// `buf` must have room for the digits.
+unsafe fn write_u128(buf: &mut [u8], n: u128) -> usize {
+    let mut end = buf.len();
+    let mut n = n;
+    while n > u64::MAX as u128 {
+        let rest = n / CHUNK as u128;
+        let chunk = (n - rest * CHUNK as u128) as u64;
+        n = rest;
+        // SAFETY: more digits follow before these, so all 19 have room.
+        let mut start = unsafe { write_before(buf, end, chunk) };
+        end -= CHUNK_DIGITS;
+        while start > end {
+            start -= 1;
+            buf[start] = b'0';
+        }
+    }
+    // SAFETY: as the caller guarantees.
+    unsafe { write_before(buf, end, n as u64) }
+}
 
 fn decimal_str(buf: &[u8], start: usize) -> &str {
     // SAFETY: the writer filled the suffix with ASCII decimal digits and
@@ -29,9 +102,13 @@ fn decimal_str(buf: &[u8], start: usize) -> &str {
 }
 
 /// Writes `n`'s decimal digits, after a `-` unless `is_nonnegative`.
+///
+/// Every integer type but the two of 128 bits uses this one copy.
+#[inline(never)]
 fn fmt_u64(n: u64, is_nonnegative: bool, f: &mut Formatter<'_>) -> Result {
     let mut buf = [0u8; 20];
-    let start = write_u64(&mut buf, n);
+    // SAFETY: a `u64` has at most 20 digits.
+    let start = unsafe { write_u64(&mut buf, n) };
     let digits = decimal_str(&buf, start);
     f.pad_integral(is_nonnegative, "", digits)
 }
@@ -41,7 +118,8 @@ fn fmt_u128(n: u128, is_nonnegative: bool, f: &mut Formatter<'_>) -> Result {
         return fmt_u64(n as u64, is_nonnegative, f);
     }
     let mut buf = [0u8; 39];
-    let start = write_u128(&mut buf, n);
+    // SAFETY: a `u128` has at most 39 digits.
+    let start = unsafe { write_u128(&mut buf, n) };
     let digits = decimal_str(&buf, start);
     f.pad_integral(is_nonnegative, "", digits)
 }
@@ -71,11 +149,8 @@ impl<T: NumBufferType> Debug for NumBuffer<T> {
 }
 
 fn format_decimal(buffer: &mut [u8], magnitude: u128, negative: bool) -> &str {
-    let mut start = if magnitude <= u64::MAX as u128 {
-        write_u64(buffer, magnitude as u64)
-    } else {
-        write_u128(buffer, magnitude)
-    };
+    // SAFETY: each type's buffer has room for its longest number.
+    let mut start = unsafe { write_u128(buffer, magnitude) };
     if negative {
         start -= 1;
         buffer[start] = b'-';

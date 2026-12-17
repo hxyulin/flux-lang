@@ -240,6 +240,15 @@ impl<'a> Formatter<'a> {
     /// padded to the width as integers are: `{:0}` puts zeros after the
     /// sign and prefix.
     pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
+        // What `{}` asks for.
+        if self.options.width == 0
+            && self.options.flags & (flags::SIGN_PLUS_FLAG | flags::ALTERNATE_FLAG) == 0
+        {
+            if !is_nonnegative {
+                self.buf.write_char('-')?;
+            }
+            return self.buf.write_str(buf);
+        }
         let mut width = buf.len();
         let mut sign = None;
         if !is_nonnegative {
