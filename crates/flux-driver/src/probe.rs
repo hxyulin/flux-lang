@@ -49,7 +49,34 @@ pub fn run() -> ExitCode {
             }
         }));
     }
+    if let Some((print, rest)) = args.split_first()
+        && print == "--print"
+        && let Some((kind, rest)) = rest.split_first()
+        && kind == "target-features"
+    {
+        return finish(print_target_features(rest));
+    }
     finish(compile(Probe::parse()))
+}
+
+/// Lists the features `target_feature` accepts. Like rustc, any target may be
+/// named: build scripts ask about one whose standard library is not there.
+fn print_target_features(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let host = flux_metadata::target::host()?;
+    let target = match args {
+        [] => host,
+        [flag, target] if flag == "--target" => target.to_str().ok_or("invalid target")?,
+        _ => return Err("expected `--target` and a target".into()),
+    };
+    let arch = target.split('-').next().unwrap_or_default();
+    let mut names: Vec<_> = flux_hir::target_feature_names(arch).collect();
+    names.sort_unstable();
+    println!("Features supported by fluxc for this target:");
+    for name in names {
+        println!("    {name}");
+    }
+    println!();
+    Ok(())
 }
 
 fn print_version(verbose: bool) -> Result<(), String> {

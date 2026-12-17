@@ -266,6 +266,17 @@ fn compiler_probes_check_flux_capabilities_without_a_toolchain() {
             .unwrap()
             .contains("panic=\"abort\"")
     );
+    // cpufeatures reads the names between the heading and an empty line.
+    for (target, name) in [
+        ("aarch64-unknown-linux-gnu", "sha3"),
+        ("x86_64-unknown-linux-gnu", "avx2"),
+    ] {
+        let features = invoke(&["--print", "target-features", "--target", target]);
+        support::oracle::success(&features, "Flux probe target features");
+        let features = String::from_utf8(features.stdout).unwrap();
+        let mut names = (features.lines().skip(1)).take_while(|line| !line.is_empty());
+        assert!(names.any(|line| line.trim() == name), "{features}");
+    }
     for (file, succeeds) in [("valid.rs", true), ("invalid.rs", false), ("span.rs", true)] {
         let output = invoke(&[
             "--edition=2024",

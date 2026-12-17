@@ -358,18 +358,23 @@ const X86_64_FEATURES: &[(&str, &[&str])] = &[
     ("xsaves", &["xsave"]),
 ];
 
-fn target_features() -> &'static [(&'static str, &'static [&'static str])] {
-    match std::env::consts::ARCH {
+fn target_features(arch: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    match arch {
         "aarch64" => AARCH64_FEATURES,
         "x86_64" => X86_64_FEATURES,
         _ => &[],
     }
 }
 
+/// The names `target_feature` accepts on `arch`.
+pub fn target_feature_names(arch: &str) -> impl Iterator<Item = &'static str> {
+    target_features(arch).iter().map(|(name, _)| *name)
+}
+
 /// Whether enabling target feature `enabled` enables `feature` too.
 pub fn enables_target_feature(enabled: &str, feature: &str) -> bool {
     enabled == feature
-        || target_features()
+        || target_features(std::env::consts::ARCH)
             .iter()
             .filter(|(name, _)| *name == enabled)
             .flat_map(|(_, implied)| *implied)
@@ -441,7 +446,10 @@ pub(super) fn target_feature_attr(
         match crate::literal::unescape_str(value.text.as_str()) {
             Ok(features) => {
                 for feature in features.split(',') {
-                    if !target_features().iter().any(|(name, _)| *name == feature) {
+                    if !target_features(std::env::consts::ARCH)
+                        .iter()
+                        .any(|(name, _)| *name == feature)
+                    {
                         diagnostics.push(Diagnostic::new(
                             value.range(),
                             format!("target feature `{feature}` is not supported yet"),

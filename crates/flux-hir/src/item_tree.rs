@@ -10,12 +10,12 @@ mod generics;
 mod imports;
 mod sized_dispatch;
 
-pub use attributes::enables_target_feature;
 pub(crate) use attributes::{attr_name, check_attr, check_attrs};
 use attributes::{
     check_inert_attrs, check_inner_attrs, enum_repr, non_exhaustive_attr, repr_attr, struct_repr,
     target_feature_attr, target_feature_inline,
 };
+pub use attributes::{enables_target_feature, target_feature_names};
 pub(crate) use generics::lower_type;
 use generics::{collect_generics, collect_impl_generics};
 pub use imports::Uses;
