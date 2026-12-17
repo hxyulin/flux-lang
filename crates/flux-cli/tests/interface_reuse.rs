@@ -225,6 +225,8 @@ impl Measure for Whole { const UNIT: u32 = 3; fn measure(&self) -> u32 { self.pa
 impl Whole { pub fn new(size: u32) -> Self { Self { part: inner::Part { size } } } }
 const fn limit() -> u32 { 4 }
 pub const LIMIT: usize = limit() as usize;
+fn one() -> u32 { 1 }
+pub static CALLS: [fn() -> u32; 2] = [one, value];
 pub fn count() -> impl Iterator<Item = u32> + Clone { inner::Count(forty!()) }
 pub fn value() -> u32 { 1 }
 pub fn last<T: Measure>(x: &T) -> u32 { x.measure() + 1 }
@@ -234,7 +236,7 @@ const REACHED_MID: &str = r#"
 pub fn twice() -> u32 {
     let whole = base::Whole::new(7);
     let parts = [whole.part.clone(); 1];
-    base::last(&whole) + parts[0].double() + base::Measure::measure(&whole)
+    base::last(&whole) + parts[0].double() + base::Measure::measure(&whole) + (base::CALLS[0])()
 }
 pub fn small() -> u32 { [1u32; base::LIMIT].iter().sum::<u32>() + base::count().sum::<u32>() + base::named!(5) }
 "#;
@@ -256,7 +258,7 @@ fn unreachable_items_recheck_no_dependent() {
     .unwrap();
     std::fs::write(root.join("mid/src/lib.rs"), REACHED_MID).unwrap();
     let (_, expected) = build_source(root, REACHED, false);
-    assert_eq!(expected, "99 790\n");
+    assert_eq!(expected, "100 790\n");
     // The first check after an edit writes artifacts apart from the build's.
     check_source(root, &REACHED.replace("{ 1 }", "{ 2 }"));
     check_source(root, REACHED);
@@ -301,8 +303,8 @@ fn unreachable_items_recheck_no_dependent() {
         ("pub trait", "pub fn added() {}\npub trait", None),
         ("pub size: u32", "pub size: u32, pub more: ()", None),
         ("pub fn double", "pub fn added() {} pub fn double", None),
-        ("{ 4 }", "{ 5 }", Some("99 791\n")),
-        ("UNIT: u32 = 3", "UNIT: u32 = 4", Some("127 791\n")),
+        ("{ 4 }", "{ 5 }", Some("100 791\n")),
+        ("UNIT: u32 = 3", "UNIT: u32 = 4", Some("128 791\n")),
         ("#[derive(Clone)]", "#[derive(Clone, Debug)]", None),
         (
             "pub const LIMIT",

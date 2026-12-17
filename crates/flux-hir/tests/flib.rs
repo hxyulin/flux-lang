@@ -1488,3 +1488,17 @@ fn dependents_number_the_items_they_can_reach_first() {
         [false, true, false, true]
     );
 }
+
+#[test]
+fn references_include_those_of_nested_records() {
+    use flux_hir::flib::{Encode, IdKind};
+    let own = flux_hir::FunctionId::from_raw(3);
+    let nested = flux_hir::FunctionId::from_raw(4);
+    let found = Encoder::references(IdMap::default(), |e| {
+        own.encode(e)?;
+        e.independent_records(|e| nested.encode(e))?;
+        e.independent_groups(1, 1, |_, _| Ok(()), |_, e| nested.encode(e))
+    });
+    let function = |id: flux_hir::FunctionId| (IdKind::Function, id.into_raw());
+    assert_eq!(found.unwrap(), [own, nested, nested].map(function));
+}

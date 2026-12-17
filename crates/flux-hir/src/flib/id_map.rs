@@ -1,6 +1,6 @@
 //! Reference mappings between metadata and process arenas.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -105,7 +105,13 @@ pub struct IdMap {
     reachable: Option<Arc<[[u32; 10]]>>,
     /// What an encoder writes for an item instead of its mapping.
     names: Option<Arc<ItemNames>>,
+    references: Option<References>,
 }
+
+/// The items that encoders with one map referred to. Large records have an
+/// encoder of their own, with a copy of the map.
+pub(super) type References = Arc<Mutex<Vec<(IdKind, u32)>>>;
+
 impl IdMap {
     /// Creates a map that rejects references without an explicit mapping.
     pub fn strict() -> Self {
@@ -159,6 +165,18 @@ impl IdMap {
     /// Makes an encoder write these names for items. Only for hashing.
     pub fn use_names(&mut self, names: Arc<ItemNames>) {
         self.names = Some(names);
+    }
+
+    /// Makes encoders with this map list what they refer to.
+    pub(super) fn record(&mut self) -> References {
+        self.references.insert(References::default()).clone()
+    }
+
+    pub(super) fn refer(&self, kind: IdKind, raw: u32) {
+        if let Some(references) = &self.references {
+            let mut references = references.lock().unwrap_or_else(|e| e.into_inner());
+            references.push((kind, raw));
+        }
     }
 
     /// The name to write for an item, if items go by names.

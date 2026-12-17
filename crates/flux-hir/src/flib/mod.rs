@@ -222,7 +222,6 @@ pub struct Encoder {
     next_allocation: u32,
     expanded_allocation_bytes: [usize; 2],
     failed_item: Option<(IdKind, u32)>,
-    references: Option<Vec<(IdKind, u32)>>,
 }
 
 /// Location and allocation charge of an independently encoded record group.
@@ -252,7 +251,6 @@ impl Encoder {
             next_allocation: 0,
             expanded_allocation_bytes: [0; 2],
             failed_item: None,
-            references: None,
         }
     }
 
@@ -261,18 +259,18 @@ impl Encoder {
         ids: IdMap,
         encode: impl FnOnce(&mut Encoder) -> Result<(), Error>,
     ) -> Result<Vec<(IdKind, u32)>, Error> {
+        let mut ids = ids;
+        let references = ids.record();
         let mut e = Self::with_ids(ids);
         e.positions = Positions::Omitted;
-        e.references = Some(Vec::new());
         encode(&mut e)?;
-        Ok(e.references.unwrap_or_default())
+        let mut references = references.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(std::mem::take(&mut references))
     }
 
     /// Writes a reference to an item.
     fn id(&mut self, kind: IdKind, raw: u32) -> Result<(), Error> {
-        if let Some(references) = &mut self.references {
-            references.push((kind, raw));
-        }
+        self.ids.refer(kind, raw);
         match self.ids.name(kind, raw)? {
             Some(name) => name.encode(self),
             None => self.ids.get(kind, raw)?.encode(self),
