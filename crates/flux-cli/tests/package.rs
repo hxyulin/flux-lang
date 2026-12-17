@@ -1026,20 +1026,28 @@ fn package_timings_cover_compilation_and_exclude_program_execution() {
         success(&output);
         assert_eq!(output.stdout, b"probe=42\n");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        for scope in [
+        // With `-O`, even this program compiles as several units.
+        let backend = if flags.contains(&"-O") {
+            &["backend units (parallel inclusive)"][..]
+        } else {
+            &[
+                "backend (inclusive)",
+                "backend verify",
+                "backend optimize",
+                "backend native codegen",
+                "backend assemble",
+            ]
+        };
+        let scopes = [
             "manifest loading",
             "planning (inclusive of manifest loading)",
             "dependency artifact load",
             "hir (includes module load/parse)",
-            "backend (inclusive)",
-            "backend verify",
-            "backend optimize",
-            "backend native codegen",
-            "backend assemble",
             "link",
             "compile scoped elapsed",
             "package compile scoped elapsed",
-        ] {
+        ];
+        for scope in scopes.iter().chain(backend) {
             assert!(stderr.contains(scope), "missing {scope}: {stderr}");
         }
     }
