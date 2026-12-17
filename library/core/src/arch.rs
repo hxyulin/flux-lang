@@ -348,7 +348,13 @@ pub mod aarch64 {
     /// Concatenates the low and high pairs of signed words.
     #[target_feature(enable = "neon")]
     pub fn vcombine_s32(low: int32x2_t, high: int32x2_t) -> int32x4_t {
-        int32x4_t([low.0[0], low.0[1], high.0[0], high.0[1]])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("zip1 {0:v}.2d, {1:v}.2d, {2:v}.2d", lateout(vreg) result, in(vreg) low, in(vreg) high,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Constructs one doubleword lane from its bits.
@@ -360,21 +366,37 @@ pub mod aarch64 {
     /// Duplicates a signed word into two lanes.
     #[target_feature(enable = "neon")]
     pub fn vdup_n_s32(value: i32) -> int32x2_t {
-        int32x2_t([value; 2])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("dup {0:v}.2s, {1:w}", lateout(vreg) result, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Duplicates a signed byte into sixteen lanes.
     #[target_feature(enable = "neon")]
     pub fn vdupq_n_s8(value: i8) -> int8x16_t {
-        int8x16_t([value; 16])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("dup {0:v}.16b, {1:w}", lateout(vreg) result, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Extracts the lower eight byte lanes.
     #[target_feature(enable = "neon")]
     pub fn vget_low_u8(a: uint8x16_t) -> uint8x8_t {
-        uint8x8_t([
-            a.0[0], a.0[1], a.0[2], a.0[3], a.0[4], a.0[5], a.0[6], a.0[7],
-        ])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("fmov {0:d}, {1:d}", lateout(vreg) result, in(vreg) a,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Reinterprets lane bits without changing them.
@@ -450,56 +472,75 @@ pub mod aarch64 {
     /// Replaces lane N; the immediate must be 0 or 1.
     #[rustc_legacy_const_generics(2)]
     #[target_feature(enable = "neon")]
-    pub fn vsetq_lane_u64<const N: i32>(value: u64, a: uint64x2_t) -> uint64x2_t {
-        let mut result = a.0;
-        result[N as usize] = value;
-        uint64x2_t(result)
+    pub fn vsetq_lane_u64<const N: i32>(value: u64, mut a: uint64x2_t) -> uint64x2_t {
+        // SAFETY: the instruction writes only the lane, whose index is checked.
+        unsafe {
+            crate::arch::asm!("ins {0:v}.d[{2}], {1:x}", inout(vreg) a, in(reg) value, const N,
+                             options(nomem, nostack));
+        }
+        a
     }
 
     /// Replaces byte lane N.
     #[rustc_legacy_const_generics(2)]
     #[target_feature(enable = "neon")]
-    pub fn vsetq_lane_u8<const N: i32>(value: u8, a: uint8x16_t) -> uint8x16_t {
-        let mut lanes = a.0;
-        lanes[N as usize] = value;
-        uint8x16_t(lanes)
+    pub fn vsetq_lane_u8<const N: i32>(value: u8, mut a: uint8x16_t) -> uint8x16_t {
+        // SAFETY: the instruction writes only the lane, whose index is checked.
+        unsafe {
+            crate::arch::asm!("ins {0:v}.b[{2}], {1:w}", inout(vreg) a, in(reg) value, const N,
+                             options(nomem, nostack));
+        }
+        a
     }
 
     /// Widens halfwords and shifts left; N must be in 0..=16.
     #[rustc_legacy_const_generics(1)]
     #[target_feature(enable = "neon")]
     pub fn vshll_n_u16<const N: i32>(a: uint16x4_t) -> uint32x4_t {
-        uint32x4_t([
-            (a.0[0] as u32) << N,
-            (a.0[1] as u32) << N,
-            (a.0[2] as u32) << N,
-            (a.0[3] as u32) << N,
-        ])
+        let result;
+        // SAFETY: widening first makes every permitted immediate fit the lanes.
+        unsafe {
+            crate::arch::asm!("ushll {0:v}.4s, {1:v}.4h, #0", "shl {0:v}.4s, {0:v}.4s, #{2}", out(vreg) result, in(vreg) a, const N,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Shifts word lanes right; N must be in 1..=32.
     #[rustc_legacy_const_generics(1)]
     #[target_feature(enable = "neon")]
     pub fn vshr_n_u32<const N: i32>(a: uint32x2_t) -> uint32x2_t {
-        if N == 32 {
-            uint32x2_t([0, 0])
-        } else {
-            uint32x2_t([a.0[0] >> N, a.0[1] >> N])
+        let result;
+        // SAFETY: monomorphization checks the immediate for this operation.
+        unsafe {
+            crate::arch::asm!("ushr {0:v}.2s, {1:v}.2s, #{2}", lateout(vreg) result, in(vreg) a, const N,
+                             options(nomem, nostack));
         }
+        result
     }
 
     /// Accumulates a halfword, starting with its least significant byte.
     #[target_feature(enable = "crc")]
     pub fn __crc32h(crc: u32, value: u16) -> u32 {
-        let crc = __crc32b(crc, value as u8);
-        __crc32b(crc, (value >> 8) as u8)
+        let result;
+        // SAFETY: the instruction uses only the given general registers.
+        unsafe {
+            crate::arch::asm!("crc32h {0:w}, {1:w}, {2:w}", lateout(reg) result, in(reg) crc, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Accumulates a word, starting with its least significant byte.
     #[target_feature(enable = "crc")]
     pub fn __crc32w(crc: u32, value: u32) -> u32 {
-        let crc = __crc32h(crc, value as u16);
-        __crc32h(crc, (value >> 16) as u16)
+        let result;
+        // SAFETY: the instruction uses only the given general registers.
+        unsafe {
+            crate::arch::asm!("crc32w {0:w}, {1:w}, {2:w}", lateout(reg) result, in(reg) crc, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Sixteen unsigned byte lanes, with Rust's NEON size and alignment.
@@ -545,8 +586,8 @@ pub mod aarch64 {
         // SAFETY: the AES target feature enables 64-bit PMULL.
         unsafe {
             crate::arch::asm!("pmull {out}.1q, {left}.1d, {right}.1d",
-                out = lateout(vreg) result, left = in(vreg) uint64x2_t([a, 0]),
-                right = in(vreg) uint64x2_t([b, 0]), options(nomem, nostack, preserves_flags));
+                out = lateout(vreg) result, left = in(vreg) vcreate_u64(a),
+                right = in(vreg) vcreate_u64(b), options(nomem, nostack, preserves_flags));
         }
         (result.0[0] as u128) | ((result.0[1] as u128) << 64)
     }
@@ -617,56 +658,83 @@ pub mod aarch64 {
     /// Adds corresponding lanes modulo 2^32.
     #[target_feature(enable = "neon")]
     pub fn vaddq_u32(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
-        uint32x4_t([
-            a.0[0].wrapping_add(b.0[0]),
-            a.0[1].wrapping_add(b.0[1]),
-            a.0[2].wrapping_add(b.0[2]),
-            a.0[3].wrapping_add(b.0[3]),
-        ])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("add {0:v}.4s, {1:v}.4s, {2:v}.4s", lateout(vreg) result, in(vreg) a, in(vreg) b,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Adds corresponding lanes modulo 2^64.
     #[target_feature(enable = "neon")]
     pub fn vaddq_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-        uint64x2_t([a.0[0].wrapping_add(b.0[0]), a.0[1].wrapping_add(b.0[1])])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("add {0:v}.2d, {1:v}.2d, {2:v}.2d", lateout(vreg) result, in(vreg) a, in(vreg) b,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Duplicates a scalar into both unsigned word lanes.
     #[target_feature(enable = "neon")]
     pub fn vmov_n_u32(value: u32) -> uint32x2_t {
-        uint32x2_t([value; 2])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("dup {0:v}.2s, {1:w}", lateout(vreg) result, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Keeps the low 32 bits of each unsigned doubleword lane.
     #[target_feature(enable = "neon")]
     pub fn vmovn_u64(value: uint64x2_t) -> uint32x2_t {
-        uint32x2_t([value.0[0] as u32, value.0[1] as u32])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("xtn {0:v}.2s, {1:v}.2d", lateout(vreg) result, in(vreg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Multiplies two unsigned words per vector and adds their widened products.
     #[target_feature(enable = "neon")]
-    pub fn vmlal_u32(acc: uint64x2_t, lhs: uint32x2_t, rhs: uint32x2_t) -> uint64x2_t {
-        uint64x2_t([
-            acc.0[0].wrapping_add(lhs.0[0] as u64 * rhs.0[0] as u64),
-            acc.0[1].wrapping_add(lhs.0[1] as u64 * rhs.0[1] as u64),
-        ])
+    pub fn vmlal_u32(mut acc: uint64x2_t, lhs: uint32x2_t, rhs: uint32x2_t) -> uint64x2_t {
+        // SAFETY: the instruction updates only the accumulator's register.
+        unsafe {
+            crate::arch::asm!("umlal {0:v}.2d, {1:v}.2s, {2:v}.2s", inout(vreg) acc, in(vreg) lhs, in(vreg) rhs,
+                             options(nomem, nostack));
+        }
+        acc
     }
 
     /// Multiplies the upper unsigned word lanes and adds their widened products.
     #[target_feature(enable = "neon")]
-    pub fn vmlal_high_u32(acc: uint64x2_t, lhs: uint32x4_t, rhs: uint32x4_t) -> uint64x2_t {
-        vmlal_u32(acc, uint32x2_t([lhs.0[2], lhs.0[3]]), uint32x2_t([rhs.0[2], rhs.0[3]]))
+    pub fn vmlal_high_u32(mut acc: uint64x2_t, lhs: uint32x4_t, rhs: uint32x4_t) -> uint64x2_t {
+        // SAFETY: the instruction updates only the accumulator's register.
+        unsafe {
+            crate::arch::asm!("umlal2 {0:v}.2d, {1:v}.4s, {2:v}.4s", inout(vreg) acc, in(vreg) lhs, in(vreg) rhs,
+                             options(nomem, nostack));
+        }
+        acc
     }
 
     /// Subtracts corresponding signed lanes modulo 2^32.
     #[target_feature(enable = "neon")]
     pub fn vsubq_s32(a: int32x4_t, b: int32x4_t) -> int32x4_t {
-        int32x4_t([
-            a.0[0].wrapping_sub(b.0[0]),
-            a.0[1].wrapping_sub(b.0[1]),
-            a.0[2].wrapping_sub(b.0[2]),
-            a.0[3].wrapping_sub(b.0[3]),
-        ])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("sub {0:v}.4s, {1:v}.4s, {2:v}.4s", lateout(vreg) result, in(vreg) a, in(vreg) b,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Reads four signed words without requiring pointer alignment.
@@ -675,8 +743,8 @@ pub mod aarch64 {
     /// The pointer must address sixteen readable initialized bytes and NEON must be available.
     #[target_feature(enable = "neon")]
     pub unsafe fn vld1q_s32(ptr: *const i32) -> int32x4_t {
-        // SAFETY: the caller provides the complete initialized byte range.
-        int32x4_t(unsafe { crate::ptr::read_unaligned(ptr.cast::<[i32; 4]>()) })
+        // SAFETY: the caller provides sixteen initialized bytes.
+        unsafe { crate::ptr::read_unaligned(ptr.cast::<int32x4_t>()) }
     }
 
     /// Writes four signed words without requiring pointer alignment.
@@ -685,8 +753,8 @@ pub mod aarch64 {
     /// The pointer must address sixteen writable bytes and NEON must be available.
     #[target_feature(enable = "neon")]
     pub unsafe fn vst1q_s32(ptr: *mut i32, value: int32x4_t) {
-        // SAFETY: the caller provides the complete writable byte range.
-        unsafe { crate::ptr::write_unaligned(ptr.cast::<[i32; 4]>(), value.0) }
+        // SAFETY: the caller provides sixteen writable bytes.
+        unsafe { crate::ptr::write_unaligned(ptr.cast::<int32x4_t>(), value) }
     }
 
     /// Reads four words, without requiring pointer alignment.
@@ -694,15 +762,8 @@ pub mod aarch64 {
     /// # Safety
     /// `ptr` must address sixteen readable initialized bytes.
     pub unsafe fn vld1q_u32(ptr: *const u32) -> uint32x4_t {
-        // SAFETY: each unaligned word is within the caller's readable region.
-        unsafe {
-            uint32x4_t([
-                crate::ptr::read_unaligned(ptr),
-                crate::ptr::read_unaligned(ptr.add(1)),
-                crate::ptr::read_unaligned(ptr.add(2)),
-                crate::ptr::read_unaligned(ptr.add(3)),
-            ])
-        }
+        // SAFETY: the caller provides sixteen initialized bytes.
+        unsafe { crate::ptr::read_unaligned(ptr.cast::<uint32x4_t>()) }
     }
 
     /// Reads two doublewords, without requiring pointer alignment.
@@ -710,13 +771,8 @@ pub mod aarch64 {
     /// # Safety
     /// `ptr` must address sixteen readable initialized bytes.
     pub unsafe fn vld1q_u64(ptr: *const u64) -> uint64x2_t {
-        // SAFETY: both unaligned words are within the caller's readable region.
-        unsafe {
-            uint64x2_t([
-                crate::ptr::read_unaligned(ptr),
-                crate::ptr::read_unaligned(ptr.add(1)),
-            ])
-        }
+        // SAFETY: the caller provides sixteen initialized bytes.
+        unsafe { crate::ptr::read_unaligned(ptr.cast::<uint64x2_t>()) }
     }
 
     /// Reinterprets the same sixteen bytes as four words.
@@ -724,6 +780,78 @@ pub mod aarch64 {
     pub fn vreinterpretq_u32_u8(a: uint8x16_t) -> uint32x4_t {
         // SAFETY: size/alignment agree and every destination bit pattern is valid.
         unsafe { *(&a as *const uint8x16_t as *const uint32x4_t) }
+    }
+
+    /// How an instruction names the lanes of a vector, or of one lane of it.
+    macro_rules! neon_lanes {
+        (int8x8_t) => { "8b" }; (uint8x8_t) => { "8b" }; (poly8x8_t) => { "8b" };
+        (int8x16_t) => { "16b" }; (uint8x16_t) => { "16b" }; (poly8x16_t) => { "16b" };
+        (int16x4_t) => { "4h" }; (uint16x4_t) => { "4h" }; (poly16x4_t) => { "4h" };
+        (float16x4_t) => { "4h" }; (float16x8_t) => { "8h" };
+        (int16x8_t) => { "8h" }; (uint16x8_t) => { "8h" }; (poly16x8_t) => { "8h" };
+        (int32x2_t) => { "2s" }; (uint32x2_t) => { "2s" }; (float32x2_t) => { "2s" };
+        (int32x4_t) => { "4s" }; (uint32x4_t) => { "4s" }; (float32x4_t) => { "4s" };
+        (int64x2_t) => { "2d" }; (uint64x2_t) => { "2d" }; (poly64x2_t) => { "2d" };
+        (float64x2_t) => { "2d" };
+    }
+    macro_rules! neon_lane {
+        (1) => { "b" }; (2) => { "h" }; (4) => { "s" }; (8) => { "d" };
+    }
+
+    /// Repeats a number in every lane.
+    macro_rules! neon_broadcast {
+        ($value:expr, $scalar:ident, $vector:ident, 1) => { $vector([$value]) };
+        ($value:expr, f32, $vector:ident, $lanes:tt) => {
+            neon_broadcast!(@ $value, vreg, "{1:v}.s[0]", $vector)
+        };
+        ($value:expr, f64, $vector:ident, $lanes:tt) => {
+            neon_broadcast!(@ $value, vreg, "{1:v}.d[0]", $vector)
+        };
+        ($value:expr, i64, $vector:ident, $lanes:tt) => {
+            neon_broadcast!(@ $value, reg, "{1:x}", $vector)
+        };
+        ($value:expr, u64, $vector:ident, $lanes:tt) => {
+            neon_broadcast!(@ $value, reg, "{1:x}", $vector)
+        };
+        ($value:expr, $scalar:ident, $vector:ident, $lanes:tt) => {
+            neon_broadcast!(@ $value, reg, "{1:w}", $vector)
+        };
+        (@ $value:expr, $class:ident, $from:literal, $vector:ident) => {{
+            let value = $value;
+            let result: $vector;
+            // SAFETY: the instruction uses only the given registers.
+            unsafe {
+                crate::arch::asm!(concat!("dup {0:v}.", neon_lanes!($vector), ", ", $from),
+                                  lateout(vreg) result, in($class) value, options(nomem, nostack));
+            }
+            result
+        }};
+    }
+
+    /// Replaces the lane of a vector that a checked constant selects.
+    macro_rules! neon_insert {
+        ($vector:expr, $lane:ident, $value:expr, u8) => { neon_insert!(@ $vector, $lane, $value, reg, "b", "{1:w}") };
+        ($vector:expr, $lane:ident, $value:expr, i8) => { neon_insert!(@ $vector, $lane, $value, reg, "b", "{1:w}") };
+        ($vector:expr, $lane:ident, $value:expr, u16) => { neon_insert!(@ $vector, $lane, $value, reg, "h", "{1:w}") };
+        ($vector:expr, $lane:ident, $value:expr, i16) => { neon_insert!(@ $vector, $lane, $value, reg, "h", "{1:w}") };
+        ($vector:expr, $lane:ident, $value:expr, u32) => { neon_insert!(@ $vector, $lane, $value, reg, "s", "{1:w}") };
+        ($vector:expr, $lane:ident, $value:expr, i32) => { neon_insert!(@ $vector, $lane, $value, reg, "s", "{1:w}") };
+        ($vector:expr, $lane:ident, $value:expr, u64) => { neon_insert!(@ $vector, $lane, $value, reg, "d", "{1:x}") };
+        ($vector:expr, $lane:ident, $value:expr, i64) => { neon_insert!(@ $vector, $lane, $value, reg, "d", "{1:x}") };
+        ($vector:expr, $lane:ident, $value:expr, f32) => { neon_insert!(@ $vector, $lane, $value, vreg, "s", "{1:v}.s[0]") };
+        ($vector:expr, $lane:ident, $value:expr, f64) => { neon_insert!(@ $vector, $lane, $value, vreg, "d", "{1:v}.d[0]") };
+        (@ $vector:expr, $lane:ident, $value:expr, $class:ident, $size:literal, $from:literal) => {{
+            let value = $value;
+            let mut vector = $vector;
+            // SAFETY: the instruction writes only the lane, whose number the
+            // compiler checks.
+            unsafe {
+                crate::arch::asm!(concat!("ins {0:v}.", $size, "[{2}], ", $from),
+                                  inout(vreg) vector, in($class) value, const $lane,
+                                  options(nomem, nostack));
+            }
+            vector
+        }};
     }
 
     macro_rules! neon_reinterpret {
@@ -753,11 +881,13 @@ pub mod aarch64 {
     #[rustc_legacy_const_generics(1)]
     #[target_feature(enable = "neon")]
     pub fn vshrq_n_u64<const N: i32>(a: uint64x2_t) -> uint64x2_t {
-        if N == 64 {
-            uint64x2_t([0, 0])
-        } else {
-            uint64x2_t([a.0[0] >> N, a.0[1] >> N])
+        let result;
+        // SAFETY: monomorphization checks the immediate for this operation.
+        unsafe {
+            crate::arch::asm!("ushr {0:v}.2d, {1:v}.2d, #{2}", lateout(vreg) result, in(vreg) a, const N,
+                             options(nomem, nostack));
         }
+        result
     }
 
     /// Extracts a word lane. The compiler checks the immediate index.
@@ -769,10 +899,14 @@ pub mod aarch64 {
     #[rustc_legacy_const_generics(2)]
     #[target_feature(enable = "neon")]
     pub fn vextq_u64<const N: i32>(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-        // The existing lane intrinsic checks N after monomorphization,
-        // including when this wrapper is reified as a function pointer.
-        let first = __neon_vgetq_lane_u64::<N>(a);
-        uint64x2_t([first, if N == 0 { a.0[1] } else { b.0[0] }])
+        const { assert!(N >= 0 && N < 2); }
+        let result;
+        // SAFETY: the byte offset lies within the first vector.
+        unsafe {
+            crate::arch::asm!("ext {0:v}.16b, {1:v}.16b, {2:v}.16b, #{3}", lateout(vreg) result, in(vreg) a, in(vreg) b, const N * 8,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Eight unsigned byte lanes.
@@ -796,7 +930,13 @@ pub mod aarch64 {
     /// Combines the low and high unsigned doubleword lanes.
     #[target_feature(enable = "neon")]
     pub fn vcombine_u64(low: uint64x1_t, high: uint64x1_t) -> uint64x2_t {
-        uint64x2_t([low.0[0], high.0[0]])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("zip1 {0:v}.2d, {1:v}.2d, {2:v}.2d", lateout(vreg) result, in(vreg) low, in(vreg) high,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     /// Reads eight bytes without an alignment requirement.
@@ -1078,7 +1218,7 @@ pub mod aarch64 {
     #[target_feature(enable = "neon")]
     pub unsafe fn vld1_u16(pointer: *const u16) -> uint16x4_t {
         // SAFETY: the caller provides four initialized halfwords.
-        uint16x4_t(unsafe { crate::ptr::read_unaligned(pointer.cast::<[u16; 4]>()) })
+        unsafe { crate::ptr::read_unaligned(pointer.cast::<uint16x4_t>()) }
     }
 
     /// Extracts one word lane. N selects lane 0 or 1.
@@ -1259,7 +1399,13 @@ pub mod aarch64 {
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn vdupq_n_u16(value: u16) -> uint16x8_t {
-        uint16x8_t([value; 8])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("dup {0:v}.8h, {1:w}", lateout(vreg) result, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     neon_binary!(vcgtq_u32, uint32x4_t, uint32x4_t, uint32x4_t,
@@ -1276,7 +1422,13 @@ pub mod aarch64 {
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn vdupq_n_u32(value: u32) -> uint32x4_t {
-        uint32x4_t([value; 4])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("dup {0:v}.4s, {1:w}", lateout(vreg) result, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     neon_binary!(vcgtq_u64, uint64x2_t, uint64x2_t, uint64x2_t,
@@ -1293,7 +1445,13 @@ pub mod aarch64 {
     #[inline]
     #[target_feature(enable = "neon")]
     pub fn vdupq_n_u64(value: u64) -> uint64x2_t {
-        uint64x2_t([value; 2])
+        let result;
+        // SAFETY: the instruction uses only the given SIMD registers.
+        unsafe {
+            crate::arch::asm!("dup {0:v}.2d, {1:x}", lateout(vreg) result, in(reg) value,
+                             options(nomem, nostack));
+        }
+        result
     }
 
     macro_rules! neon_select {
@@ -1569,24 +1727,13 @@ pub mod aarch64 {
     #[target_feature(enable = "neon")]
     pub fn vextq_u32<const N: i32>(a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
         const { assert!(N >= 0 && N < 4); }
-        macro_rules! extract {
-            ($bytes:literal) => {{
-                let result;
-                // SAFETY: the byte offset lies within the first vector.
-                unsafe {
-                    crate::arch::asm!(concat!("ext {0:v}.16b, {1:v}.16b, {2:v}.16b, #", $bytes),
-                                     lateout(vreg) result, in(vreg) a, in(vreg) b,
-                                     options(nomem, nostack));
-                }
-                result
-            }};
+        let result;
+        // SAFETY: the byte offset lies within the first vector.
+        unsafe {
+            crate::arch::asm!("ext {0:v}.16b, {1:v}.16b, {2:v}.16b, #{3}", lateout(vreg) result, in(vreg) a, in(vreg) b, const N * 4,
+                             options(nomem, nostack));
         }
-        match N {
-            0 => a,
-            1 => extract!("4"),
-            2 => extract!("8"),
-            _ => extract!("12"),
-        }
+        result
     }
 
     /// Interleaves the even and odd halfword lanes into separate vectors.

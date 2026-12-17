@@ -39,10 +39,10 @@ fn transpose<T: Copy, const ROWS: usize, const COLS: usize>(
 }
 
 macro_rules! memory_ops {
-    ($scalar:ty, $vector:ident, $lanes:literal; $($op:ident($($args:tt)*);)*) => {
+    ($scalar:ident, $vector:ident, $lanes:tt; $($op:ident($($args:tt)*);)*) => {
         $(memory_ops!($op, $scalar, $vector, $lanes, $($args)*);)*
     };
-    (load, $scalar:ty, $vector:ident, $lanes:literal, $name:ident, $shape:ty, $features:literal) => {
+    (load, $scalar:ident, $vector:ident, $lanes:tt, $name:ident, $shape:ty, $features:literal) => {
         /// Loads consecutive lanes in memory order.
         /// # Safety
         /// The pointer must provide readable, initialized storage for the full result.
@@ -52,7 +52,7 @@ macro_rules! memory_ops {
             unsafe { read_unaligned(pointer.cast::<$shape>()) }
         }
     };
-    (store, $scalar:ty, $vector:ident, $lanes:literal, $name:ident, $shape:ty, $features:literal) => {
+    (store, $scalar:ident, $vector:ident, $lanes:tt, $name:ident, $shape:ty, $features:literal) => {
         /// Stores consecutive lanes in memory order.
         /// # Safety
         /// The pointer must provide writable storage for all input lanes.
@@ -62,30 +62,28 @@ macro_rules! memory_ops {
             unsafe { write_unaligned(pointer.cast::<$shape>(), value) }
         }
     };
-    (load_dup, $scalar:ty, $vector:ident, $lanes:literal, $name:ident, $features:literal) => {
+    (load_dup, $scalar:ident, $vector:ident, $lanes:tt, $name:ident, $features:literal) => {
         /// Loads one scalar and repeats it in every lane.
         /// # Safety
         /// The pointer must provide one readable, initialized scalar.
         #[target_feature(enable = $features)]
         pub unsafe fn $name(pointer: *const $scalar) -> $vector {
             // SAFETY: the caller provides one initialized scalar.
-            $vector([unsafe { read_unaligned(pointer) }; $lanes])
+            neon_broadcast!(unsafe { read_unaligned(pointer) }, $scalar, $vector, $lanes)
         }
     };
-    (load_lane, $scalar:ty, $vector:ident, $lanes:literal, $name:ident, $features:literal) => {
+    (load_lane, $scalar:ident, $vector:ident, $lanes:tt, $name:ident, $features:literal) => {
         /// Loads a scalar into a single lane, retaining the other lanes.
         /// # Safety
         /// The pointer must provide one readable, initialized scalar.
         #[rustc_legacy_const_generics(2)]
         #[target_feature(enable = $features)]
-        pub unsafe fn $name<const LANE: i32>(pointer: *const $scalar, mut value: $vector) -> $vector {
-            let lane = LANE as usize;
+        pub unsafe fn $name<const LANE: i32>(pointer: *const $scalar, value: $vector) -> $vector {
             // SAFETY: the caller provides one initialized scalar.
-            value.0[lane] = unsafe { read_unaligned(pointer) };
-            value
+            neon_insert!(value, LANE, unsafe { read_unaligned(pointer) }, $scalar)
         }
     };
-    (store_lane, $scalar:ty, $vector:ident, $lanes:literal, $name:ident, $features:literal) => {
+    (store_lane, $scalar:ident, $vector:ident, $lanes:tt, $name:ident, $features:literal) => {
         /// Stores one selected lane.
         /// # Safety
         /// The pointer must provide writable storage for one scalar.
@@ -97,7 +95,7 @@ macro_rules! memory_ops {
             unsafe { write_unaligned(pointer, value.0[lane]) }
         }
     };
-    (load_interleaved, $scalar:ty, $vector:ident, $lanes:literal, $name:ident,
+    (load_interleaved, $scalar:ident, $vector:ident, 1, $name:ident,
         $tuple:ident, $channels:literal, ($($slot:tt),+), $features:literal) => {
         /// Loads interleaved lanes into one vector per channel.
         /// # Safety
@@ -105,24 +103,120 @@ macro_rules! memory_ops {
         #[target_feature(enable = $features)]
         pub unsafe fn $name(pointer: *const $scalar) -> $tuple {
             // SAFETY: the caller provides the complete array of interleaved lanes.
-            let rows = unsafe { read_unaligned(pointer.cast::<[[$scalar; $channels]; $lanes]>()) };
+            let rows = unsafe { read_unaligned(pointer.cast::<[[$scalar; $channels]; 1]>()) };
             let values = transpose(rows);
             $tuple($($vector(values[$slot])),+)
         }
     };
-    (store_interleaved, $scalar:ty, $vector:ident, $lanes:literal, $name:ident,
+    (load_interleaved, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
+        $tuple:ident, 2, (0, 1), $features:literal) => {
+        /// Loads interleaved lanes into one vector per channel.
+        /// # Safety
+        /// The pointer must provide initialized, readable storage for all channels and lanes.
+        #[target_feature(enable = $features)]
+        pub unsafe fn $name(pointer: *const $scalar) -> $tuple {
+            let (a, b);
+            // SAFETY: the caller provides the complete array of interleaved lanes.
+            unsafe {
+                crate::arch::asm!(concat!("ld2 {{", "v0.", neon_lanes!($vector), ", v1.", neon_lanes!($vector), "}}, [{0}]"),
+                                  in(reg) pointer, out("v0") a, out("v1") b,
+                                  options(readonly, nostack, preserves_flags));
+            }
+            $tuple(a, b)
+        }
+    };
+    (load_interleaved, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
+        $tuple:ident, 3, (0, 1, 2), $features:literal) => {
+        /// Loads interleaved lanes into one vector per channel.
+        /// # Safety
+        /// The pointer must provide initialized, readable storage for all channels and lanes.
+        #[target_feature(enable = $features)]
+        pub unsafe fn $name(pointer: *const $scalar) -> $tuple {
+            let (a, b, c);
+            // SAFETY: the caller provides the complete array of interleaved lanes.
+            unsafe {
+                crate::arch::asm!(concat!("ld3 {{", "v0.", neon_lanes!($vector), ", v1.", neon_lanes!($vector), ", v2.", neon_lanes!($vector), "}}, [{0}]"),
+                                  in(reg) pointer, out("v0") a, out("v1") b, out("v2") c,
+                                  options(readonly, nostack, preserves_flags));
+            }
+            $tuple(a, b, c)
+        }
+    };
+    (load_interleaved, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
+        $tuple:ident, 4, (0, 1, 2, 3), $features:literal) => {
+        /// Loads interleaved lanes into one vector per channel.
+        /// # Safety
+        /// The pointer must provide initialized, readable storage for all channels and lanes.
+        #[target_feature(enable = $features)]
+        pub unsafe fn $name(pointer: *const $scalar) -> $tuple {
+            let (a, b, c, d);
+            // SAFETY: the caller provides the complete array of interleaved lanes.
+            unsafe {
+                crate::arch::asm!(concat!("ld4 {{", "v0.", neon_lanes!($vector), ", v1.", neon_lanes!($vector), ", v2.", neon_lanes!($vector), ", v3.", neon_lanes!($vector), "}}, [{0}]"),
+                                  in(reg) pointer, out("v0") a, out("v1") b, out("v2") c, out("v3") d,
+                                  options(readonly, nostack, preserves_flags));
+            }
+            $tuple(a, b, c, d)
+        }
+    };
+    (store_interleaved, $scalar:ident, $vector:ident, 1, $name:ident,
         $tuple:ident, $channels:literal, ($($slot:tt),+), $features:literal) => {
         /// Stores the lanes of each channel interleaved in memory.
         /// # Safety
         /// The pointer must provide writable storage for all channels and lanes.
         #[target_feature(enable = $features)]
         pub unsafe fn $name(pointer: *mut $scalar, value: $tuple) {
-            let rows: [[$scalar; $channels]; $lanes] = transpose([$(value.$slot .0),+]);
+            let rows: [[$scalar; $channels]; 1] = transpose([$(value.$slot .0),+]);
             // SAFETY: the caller provides storage for the complete interleaved result.
             unsafe { write_unaligned(pointer.cast(), rows) }
         }
     };
-    (load_interleaved_dup, $scalar:ty, $vector:ident, $lanes:literal, $name:ident,
+    (store_interleaved, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
+        $tuple:ident, 2, (0, 1), $features:literal) => {
+        /// Stores the lanes of each channel interleaved in memory.
+        /// # Safety
+        /// The pointer must provide writable storage for all channels and lanes.
+        #[target_feature(enable = $features)]
+        pub unsafe fn $name(pointer: *mut $scalar, value: $tuple) {
+            // SAFETY: the caller provides storage for the complete interleaved result.
+            unsafe {
+                crate::arch::asm!(concat!("st2 {{", "v0.", neon_lanes!($vector), ", v1.", neon_lanes!($vector), "}}, [{0}]"),
+                                  in(reg) pointer, in("v0") value.0, in("v1") value.1,
+                                  options(nostack, preserves_flags));
+            }
+        }
+    };
+    (store_interleaved, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
+        $tuple:ident, 3, (0, 1, 2), $features:literal) => {
+        /// Stores the lanes of each channel interleaved in memory.
+        /// # Safety
+        /// The pointer must provide writable storage for all channels and lanes.
+        #[target_feature(enable = $features)]
+        pub unsafe fn $name(pointer: *mut $scalar, value: $tuple) {
+            // SAFETY: the caller provides storage for the complete interleaved result.
+            unsafe {
+                crate::arch::asm!(concat!("st3 {{", "v0.", neon_lanes!($vector), ", v1.", neon_lanes!($vector), ", v2.", neon_lanes!($vector), "}}, [{0}]"),
+                                  in(reg) pointer, in("v0") value.0, in("v1") value.1, in("v2") value.2,
+                                  options(nostack, preserves_flags));
+            }
+        }
+    };
+    (store_interleaved, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
+        $tuple:ident, 4, (0, 1, 2, 3), $features:literal) => {
+        /// Stores the lanes of each channel interleaved in memory.
+        /// # Safety
+        /// The pointer must provide writable storage for all channels and lanes.
+        #[target_feature(enable = $features)]
+        pub unsafe fn $name(pointer: *mut $scalar, value: $tuple) {
+            // SAFETY: the caller provides storage for the complete interleaved result.
+            unsafe {
+                crate::arch::asm!(concat!("st4 {{", "v0.", neon_lanes!($vector), ", v1.", neon_lanes!($vector), ", v2.", neon_lanes!($vector), ", v3.", neon_lanes!($vector), "}}, [{0}]"),
+                                  in(reg) pointer, in("v0") value.0, in("v1") value.1, in("v2") value.2, in("v3") value.3,
+                                  options(nostack, preserves_flags));
+            }
+        }
+    };
+    (load_interleaved_dup, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
         $tuple:ident, $channels:literal, ($($slot:tt),+), $features:literal) => {
         /// Loads one scalar per channel and repeats each in every lane.
         /// # Safety
@@ -130,26 +224,22 @@ macro_rules! memory_ops {
         #[target_feature(enable = $features)]
         pub unsafe fn $name(pointer: *const $scalar) -> $tuple {
             // SAFETY: the caller provides one initialized scalar per channel.
-            let values = unsafe { read_unaligned(pointer.cast::<[$scalar; $channels]>()) };
-            $tuple($($vector([values[$slot]; $lanes])),+)
+            unsafe { $tuple($(neon_broadcast!(read_unaligned(pointer.add($slot)), $scalar, $vector, $lanes)),+) }
         }
     };
-    (load_interleaved_lane, $scalar:ty, $vector:ident, $lanes:literal, $name:ident,
+    (load_interleaved_lane, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
         $tuple:ident, $channels:literal, ($($slot:tt),+), $features:literal) => {
         /// Loads one scalar per channel into the selected lane.
         /// # Safety
         /// The pointer must provide one readable, initialized scalar per channel.
         #[rustc_legacy_const_generics(2)]
         #[target_feature(enable = $features)]
-        pub unsafe fn $name<const LANE: i32>(pointer: *const $scalar, mut value: $tuple) -> $tuple {
-            let lane = LANE as usize;
+        pub unsafe fn $name<const LANE: i32>(pointer: *const $scalar, value: $tuple) -> $tuple {
             // SAFETY: the caller provides one initialized scalar per channel.
-            let values = unsafe { read_unaligned(pointer.cast::<[$scalar; $channels]>()) };
-            $(value.$slot .0[lane] = values[$slot];)+
-            value
+            unsafe { $tuple($(neon_insert!(value.$slot, LANE, read_unaligned(pointer.add($slot)), $scalar)),+) }
         }
     };
-    (store_interleaved_lane, $scalar:ty, $vector:ident, $lanes:literal, $name:ident,
+    (store_interleaved_lane, $scalar:ident, $vector:ident, $lanes:tt, $name:ident,
         $tuple:ident, $channels:literal, ($($slot:tt),+), $features:literal) => {
         /// Stores the selected lane of each channel, consecutively in memory.
         /// # Safety

@@ -357,14 +357,26 @@ pub fn vmlaq_lane_f32<const N: i32>(a: float32x4_t, b: float32x4_t, c: float32x2
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vdupq_n_f32(value: f32) -> float32x4_t {
-    float32x4_t([value; 4])
+    let result;
+    // SAFETY: the instruction uses only the given SIMD registers.
+    unsafe {
+        crate::arch::asm!("dup {0:v}.4s, {1:v}.s[0]", lateout(vreg) result, in(vreg) value,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// Broadcasts a signed word to all lanes.
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vdupq_n_s32(value: i32) -> int32x4_t {
-    int32x4_t([value; 4])
+    let result;
+    // SAFETY: the instruction uses only the given SIMD registers.
+    unsafe {
+        crate::arch::asm!("dup {0:v}.4s, {1:w}", lateout(vreg) result, in(reg) value,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// Broadcasts one lane of a two-lane vector.
@@ -372,7 +384,13 @@ pub fn vdupq_n_s32(value: i32) -> int32x4_t {
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vdupq_lane_f32<const N: i32>(value: float32x2_t) -> float32x4_t {
-    vdupq_n_f32(vget_lane_f32::<N>(value))
+    let result;
+    // SAFETY: monomorphization checks the lane for this operation.
+    unsafe {
+        crate::arch::asm!("dup {0:v}.4s, {1:v}.s[{2}]", lateout(vreg) result, in(vreg) value, const N,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// Broadcasts one lane of a four-lane vector.
@@ -380,7 +398,13 @@ pub fn vdupq_lane_f32<const N: i32>(value: float32x2_t) -> float32x4_t {
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vdupq_laneq_f32<const N: i32>(value: float32x4_t) -> float32x4_t {
-    vdupq_n_f32(vgetq_lane_f32::<N>(value))
+    let result;
+    // SAFETY: monomorphization checks the lane for this operation.
+    unsafe {
+        crate::arch::asm!("dup {0:v}.4s, {1:v}.s[{2}]", lateout(vreg) result, in(vreg) value, const N,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// Multiplies both lanes of `a` by one lane of `b`.
@@ -388,15 +412,26 @@ pub fn vdupq_laneq_f32<const N: i32>(value: float32x4_t) -> float32x4_t {
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vmul_lane_f32<const N: i32>(a: float32x2_t, b: float32x2_t) -> float32x2_t {
-    let lane = vget_lane_f32::<N>(b);
-    float32x2_t([a.0[0] * lane, a.0[1] * lane])
+    let result;
+    // SAFETY: monomorphization checks the lane for this operation.
+    unsafe {
+        crate::arch::asm!("fmul {0:v}.2s, {1:v}.2s, {2:v}.s[{3}]", lateout(vreg) result, in(vreg) a, in(vreg) b, const N,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// Multiplies each lane of `a` by a scalar.
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vmulq_n_f32(a: float32x4_t, b: f32) -> float32x4_t {
-    vmulq_f32(a, vdupq_n_f32(b))
+    let result;
+    // SAFETY: the instruction uses only the given SIMD registers.
+    unsafe {
+        crate::arch::asm!("fmul {0:v}.4s, {1:v}.4s, {2:v}.s[0]", lateout(vreg) result, in(vreg) a, in(vreg) b,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// Multiplies a scalar by one vector lane.
@@ -411,14 +446,26 @@ pub fn vmuls_laneq_f32<const N: i32>(a: f32, b: float32x4_t) -> f32 {
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vget_low_f32(value: float32x4_t) -> float32x2_t {
-    float32x2_t([value.0[0], value.0[1]])
+    let result;
+    // SAFETY: the instruction uses only the given SIMD registers.
+    unsafe {
+        crate::arch::asm!("fmov {0:d}, {1:d}", lateout(vreg) result, in(vreg) value,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// Returns the high two lanes.
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vget_high_f32(value: float32x4_t) -> float32x2_t {
-    float32x2_t([value.0[2], value.0[3]])
+    let result;
+    // SAFETY: the instruction uses only the given SIMD registers.
+    unsafe {
+        crate::arch::asm!("dup {0:d}, {1:v}.d[1]", lateout(vreg) result, in(vreg) value,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// Extracts one lane of a two-lane vector.
@@ -442,7 +489,11 @@ pub fn vgetq_lane_f32<const N: i32>(value: float32x4_t) -> f32 {
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vsetq_lane_f32<const N: i32>(lane: f32, mut value: float32x4_t) -> float32x4_t {
-    value.0[N as usize] = lane;
+    // SAFETY: the instruction writes only the lane, whose index is checked.
+    unsafe {
+        crate::arch::asm!("ins {0:v}.s[{2}], {1:v}.s[0]", inout(vreg) value, in(vreg) lane, const N,
+                         options(nomem, nostack));
+    }
     value
 }
 
@@ -451,7 +502,11 @@ pub fn vsetq_lane_f32<const N: i32>(lane: f32, mut value: float32x4_t) -> float3
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vsetq_lane_u32<const N: i32>(lane: u32, mut value: uint32x4_t) -> uint32x4_t {
-    value.0[N as usize] = lane;
+    // SAFETY: the instruction writes only the lane, whose index is checked.
+    unsafe {
+        crate::arch::asm!("ins {0:v}.s[{2}], {1:w}", inout(vreg) value, in(reg) lane, const N,
+                         options(nomem, nostack));
+    }
     value
 }
 

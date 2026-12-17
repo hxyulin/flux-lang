@@ -3,34 +3,32 @@ use super::*;
 use crate::arch::asm;
 
 macro_rules! combine {
-    ($name:ident, $half:ident, $full:ident, $lanes:literal, $total:literal) => {
+    ($name:ident, $half:ident, $full:ident) => {
         #[inline]
         #[target_feature(enable = "neon")]
         pub fn $name(low: $half, high: $half) -> $full {
-            let mut result = [low.0[0]; $total];
-            let mut i = 0;
-            while i < $lanes {
-                result[i] = low.0[i];
-                result[$lanes + i] = high.0[i];
-                i += 1;
+            let result;
+            // SAFETY: the instruction uses only the given SIMD registers.
+            unsafe {
+                asm!("zip1 {0:v}.2d, {1:v}.2d, {2:v}.2d", lateout(vreg) result, in(vreg) low,
+                     in(vreg) high, options(nomem, nostack));
             }
-            $full(result)
+            result
         }
     };
 }
 
 macro_rules! half {
-    ($name:ident, $full:ident, $half:ident, $start:literal, $lanes:literal) => {
+    ($name:ident, $full:ident, $half:ident, $instruction:literal) => {
         #[inline]
         #[target_feature(enable = "neon")]
         pub fn $name(value: $full) -> $half {
-            let mut result = [value.0[$start]; $lanes];
-            let mut i = 0;
-            while i < $lanes {
-                result[i] = value.0[$start + i];
-                i += 1;
+            let result;
+            // SAFETY: the instruction uses only the given SIMD registers.
+            unsafe {
+                asm!($instruction, lateout(vreg) result, in(vreg) value, options(nomem, nostack));
             }
-            $half(result)
+            result
         }
     };
 }
@@ -47,11 +45,11 @@ macro_rules! lane {
 }
 
 macro_rules! broadcast {
-    ($name:ident, $scalar:ty, $output:ident, $lanes:literal) => {
+    ($name:ident, $scalar:ident, $output:ident, $lanes:tt) => {
         #[inline]
         #[target_feature(enable = "neon")]
         pub fn $name(value: $scalar) -> $output {
-            $output([value; $lanes])
+            neon_broadcast!(value, $scalar, $output, $lanes)
         }
     };
 }
@@ -219,18 +217,13 @@ table_lookup!(
 #[target_feature(enable = "neon")]
 pub fn vextq_u16<const N: i32>(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
     const { assert!(N >= 0 && N < 8); }
-    let mut lanes = [0; 8];
-    let mut i = 0;
-    while i < 8 {
-        let start = i + N as usize;
-        lanes[i] = if start < 8 {
-            a.0[start]
-        } else {
-            b.0[start - 8]
-        };
-        i += 1;
+    let result;
+    // SAFETY: the byte offset lies within the first vector.
+    unsafe {
+        crate::arch::asm!("ext {0:v}.16b, {1:v}.16b, {2:v}.16b, #{3}", lateout(vreg) result, in(vreg) a, in(vreg) b, const N * 2,
+                         options(nomem, nostack));
     }
-    uint16x8_t(lanes)
+    result
 }
 
 /// Shifts each lane right before truncating it to a word.
@@ -238,7 +231,13 @@ pub fn vextq_u16<const N: i32>(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vshrn_n_u64<const N: i32>(a: uint64x2_t) -> uint32x2_t {
-    uint32x2_t([(a.0[0] >> N) as u32, (a.0[1] >> N) as u32])
+    let result;
+    // SAFETY: monomorphization checks the immediate for this operation.
+    unsafe {
+        crate::arch::asm!("shrn {0:v}.2s, {1:v}.2d, #{2}", lateout(vreg) result, in(vreg) a, const N,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 permute_pair!(vuzpq_s16, int16x8_t, int16x8x2_t, "8h", "uzp1", "uzp2", "neon");
@@ -251,24 +250,24 @@ bit_select!(vbslq_f64, uint64x2_t, float64x2_t, "16b", "neon");
 bit_select!(vbslq_u16, uint16x8_t, uint16x8_t, "16b", "neon");
 bit_select!(vbslq_u32, uint32x4_t, uint32x4_t, "16b", "neon");
 bit_select!(vbslq_u64, uint64x2_t, uint64x2_t, "16b", "neon");
-combine!(vcombine_s16, int16x4_t, int16x8_t, 4, 8);
-combine!(vcombine_s8, int8x8_t, int8x16_t, 8, 16);
-combine!(vcombine_u16, uint16x4_t, uint16x8_t, 4, 8);
-combine!(vcombine_u32, uint32x2_t, uint32x4_t, 2, 4);
-combine!(vcombine_u8, uint8x8_t, uint8x16_t, 8, 16);
-half!(vget_high_s16, int16x8_t, int16x4_t, 4, 4);
-half!(vget_high_s32, int32x4_t, int32x2_t, 2, 2);
-half!(vget_high_s8, int8x16_t, int8x8_t, 8, 8);
-half!(vget_high_u16, uint16x8_t, uint16x4_t, 4, 4);
-half!(vget_high_u32, uint32x4_t, uint32x2_t, 2, 2);
-half!(vget_high_u64, uint64x2_t, uint64x1_t, 1, 1);
-half!(vget_high_u8, uint8x16_t, uint8x8_t, 8, 8);
-half!(vget_low_s16, int16x8_t, int16x4_t, 0, 4);
-half!(vget_low_s32, int32x4_t, int32x2_t, 0, 2);
-half!(vget_low_s8, int8x16_t, int8x8_t, 0, 8);
-half!(vget_low_u16, uint16x8_t, uint16x4_t, 0, 4);
-half!(vget_low_u32, uint32x4_t, uint32x2_t, 0, 2);
-half!(vget_low_u64, uint64x2_t, uint64x1_t, 0, 1);
+combine!(vcombine_s16, int16x4_t, int16x8_t);
+combine!(vcombine_s8, int8x8_t, int8x16_t);
+combine!(vcombine_u16, uint16x4_t, uint16x8_t);
+combine!(vcombine_u32, uint32x2_t, uint32x4_t);
+combine!(vcombine_u8, uint8x8_t, uint8x16_t);
+half!(vget_high_s16, int16x8_t, int16x4_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_s32, int32x4_t, int32x2_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_s8, int8x16_t, int8x8_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_u16, uint16x8_t, uint16x4_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_u32, uint32x4_t, uint32x2_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_u64, uint64x2_t, uint64x1_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_u8, uint8x16_t, uint8x8_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_low_s16, int16x8_t, int16x4_t, "fmov {0:d}, {1:d}");
+half!(vget_low_s32, int32x4_t, int32x2_t, "fmov {0:d}, {1:d}");
+half!(vget_low_s8, int8x16_t, int8x8_t, "fmov {0:d}, {1:d}");
+half!(vget_low_u16, uint16x8_t, uint16x4_t, "fmov {0:d}, {1:d}");
+half!(vget_low_u32, uint32x4_t, uint32x2_t, "fmov {0:d}, {1:d}");
+half!(vget_low_u64, uint64x2_t, uint64x1_t, "fmov {0:d}, {1:d}");
 lane!(vgetq_lane_f64, float64x2_t, f64);
 lane!(vget_lane_s16, int16x4_t, i16);
 lane!(vget_lane_u16, uint16x4_t, u16);
@@ -313,7 +312,8 @@ permute_pair!(vtrnq_s32, int32x4_t, int32x4x2_t, "4s", "trn1", "trn2", "neon");
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vcreate_s16(bits: u64) -> int16x4_t {
-    int16x4_t([bits as i16, (bits >> 16) as i16, (bits >> 32) as i16, (bits >> 48) as i16])
+    // SAFETY: the vector occupies exactly 64 bits and accepts any bit pattern.
+    unsafe { crate::mem::transmute(bits) }
 }
 
 macro_rules! load_pair {
@@ -341,8 +341,8 @@ load_pair!(vld1q_s32_x2, i32, int32x4x2_t, vld1q_s32, 4);
 #[inline]
 #[target_feature(enable = "neon")]
 pub unsafe fn vst1q_s16(pointer: *mut i16, value: int16x8_t) {
-    // SAFETY: the caller supplies space for the complete lane array.
-    unsafe { crate::ptr::write_unaligned(pointer.cast::<[i16; 8]>(), value.0) }
+    // SAFETY: the caller supplies space for the complete vector.
+    unsafe { crate::ptr::write_unaligned(pointer.cast::<int16x8_t>(), value) }
 }
 
 /// Stores two consecutive halfword vectors.
@@ -384,30 +384,43 @@ store_interleaved!(vst4q_u8, uint8x16x4_t,
     "st4 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{0}]", "v0", 0, "v1", 1, "v2", 2, "v3", 3);
 
 macro_rules! set_lane {
-    ($name:ident, $vector:ident, $scalar:ty) => {
+    ($name:ident, $vector:ident, $scalar:ident) => {
         #[rustc_legacy_const_generics(2)]
         #[inline]
         #[target_feature(enable = "neon")]
-        pub fn $name<const LANE: i32>(value: $scalar, mut dest: $vector) -> $vector {
-            dest.0[LANE as usize] = value;
-            dest
+        pub fn $name<const LANE: i32>(value: $scalar, dest: $vector) -> $vector {
+            neon_insert!(dest, LANE, value, $scalar)
         }
     };
 }
 
 macro_rules! duplicate_lane {
-    ($name:ident, $feature:literal, $dest:ident, $source:ident, $lanes:literal) => {
+    ($name:ident, $feature:literal, $dest:ident, $source:ident, 1) => {
         #[rustc_legacy_const_generics(1)]
         #[inline]
         #[target_feature(enable = $feature)]
         pub fn $name<const LANE: i32>(value: $source) -> $dest {
-            $dest([value.0[LANE as usize]; $lanes])
+            $dest([value.0[LANE as usize]])
+        }
+    };
+    ($name:ident, $feature:literal, $dest:ident, $source:ident, $lanes:tt, $size:tt) => {
+        #[rustc_legacy_const_generics(1)]
+        #[inline]
+        #[target_feature(enable = $feature)]
+        pub fn $name<const LANE: i32>(value: $source) -> $dest {
+            let result;
+            // SAFETY: the compiler checks the lane's number.
+            unsafe {
+                asm!(concat!("dup {0:v}.", neon_lanes!($dest), ", {1:v}.", neon_lane!($size), "[{2}]"),
+                     lateout(vreg) result, in(vreg) value, const LANE, options(nomem, nostack));
+            }
+            result
         }
     };
 }
 
 macro_rules! copy_lane {
-    ($name:ident, $dest:ident, $source:ident) => {
+    ($name:ident, $dest:ident, $source:ident, $size:tt) => {
         #[rustc_legacy_const_generics(1, 3)]
         #[inline]
         #[target_feature(enable = "neon")]
@@ -415,30 +428,41 @@ macro_rules! copy_lane {
             mut dest: $dest,
             source: $source,
         ) -> $dest {
-            dest.0[DEST as usize] = source.0[SOURCE as usize];
+            // SAFETY: the compiler checks the lanes' numbers.
+            unsafe {
+                asm!(concat!("ins {0:v}.", neon_lane!($size), "[{2}], {1:v}.", neon_lane!($size), "[{3}]"),
+                     inout(vreg) dest, in(vreg) source, const DEST, const SOURCE,
+                     options(nomem, nostack));
+            }
             dest
         }
     };
 }
 
 macro_rules! extract {
-    ($name:ident, $feature:literal, $vector:ident, $lanes:literal $(, $qualifier:ident)?) => {
+    ($name:ident, $feature:literal, $vector:ident, 1 $(, $qualifier:ident)?) => {
         #[rustc_legacy_const_generics(2)]
         #[inline]
         #[target_feature(enable = $feature)]
-        pub $($qualifier)? fn $name<const START: i32>(a: $vector, b: $vector) -> $vector {
+        pub $($qualifier)? fn $name<const START: i32>(a: $vector, _: $vector) -> $vector {
+            const { assert!(START == 0); }
+            a
+        }
+    };
+    ($name:ident, $feature:literal, $vector:ident, $lanes:tt, $size:tt, $bytes:literal) => {
+        #[rustc_legacy_const_generics(2)]
+        #[inline]
+        #[target_feature(enable = $feature)]
+        pub fn $name<const START: i32>(a: $vector, b: $vector) -> $vector {
             const { assert!(START >= 0 && START < $lanes); }
-            let start = START as usize;
-            let mut result = a.0;
-            for i in 0..$lanes {
-                let lane = start + i;
-                result[i] = if lane < $lanes {
-                    a.0[lane]
-                } else {
-                    b.0[lane - $lanes]
-                };
+            let result;
+            // SAFETY: the first byte lies within the first vector.
+            unsafe {
+                asm!(concat!("ext {0:v}.", $bytes, ", {1:v}.", $bytes, ", {2:v}.", $bytes, ", #{3}"),
+                     lateout(vreg) result, in(vreg) a, in(vreg) b, const START * $size,
+                     options(nomem, nostack));
             }
-            $vector(result)
+            result
         }
     };
 }
@@ -494,144 +518,144 @@ set_lane!(vsetq_lane_s64, int64x2_t, i64);
 set_lane!(vsetq_lane_s8, int8x16_t, i8);
 set_lane!(vsetq_lane_u16, uint16x8_t, u16);
 
-duplicate_lane!(vdup_lane_f16, "neon,fp16", float16x4_t, float16x4_t, 4);
-duplicate_lane!(vdup_lane_f32, "neon", float32x2_t, float32x2_t, 2);
+duplicate_lane!(vdup_lane_f16, "neon,fp16", float16x4_t, float16x4_t, 4, 2);
+duplicate_lane!(vdup_lane_f32, "neon", float32x2_t, float32x2_t, 2, 4);
 duplicate_lane!(vdup_lane_f64, "neon", float64x1_t, float64x1_t, 1);
-duplicate_lane!(vdup_lane_p16, "neon", poly16x4_t, poly16x4_t, 4);
+duplicate_lane!(vdup_lane_p16, "neon", poly16x4_t, poly16x4_t, 4, 2);
 duplicate_lane!(vdup_lane_p64, "neon", poly64x1_t, poly64x1_t, 1);
-duplicate_lane!(vdup_lane_p8, "neon", poly8x8_t, poly8x8_t, 8);
-duplicate_lane!(vdup_lane_s16, "neon", int16x4_t, int16x4_t, 4);
-duplicate_lane!(vdup_lane_s32, "neon", int32x2_t, int32x2_t, 2);
+duplicate_lane!(vdup_lane_p8, "neon", poly8x8_t, poly8x8_t, 8, 1);
+duplicate_lane!(vdup_lane_s16, "neon", int16x4_t, int16x4_t, 4, 2);
+duplicate_lane!(vdup_lane_s32, "neon", int32x2_t, int32x2_t, 2, 4);
 duplicate_lane!(vdup_lane_s64, "neon", int64x1_t, int64x1_t, 1);
-duplicate_lane!(vdup_lane_s8, "neon", int8x8_t, int8x8_t, 8);
-duplicate_lane!(vdup_lane_u16, "neon", uint16x4_t, uint16x4_t, 4);
-duplicate_lane!(vdup_lane_u32, "neon", uint32x2_t, uint32x2_t, 2);
+duplicate_lane!(vdup_lane_s8, "neon", int8x8_t, int8x8_t, 8, 1);
+duplicate_lane!(vdup_lane_u16, "neon", uint16x4_t, uint16x4_t, 4, 2);
+duplicate_lane!(vdup_lane_u32, "neon", uint32x2_t, uint32x2_t, 2, 4);
 duplicate_lane!(vdup_lane_u64, "neon", uint64x1_t, uint64x1_t, 1);
-duplicate_lane!(vdup_lane_u8, "neon", uint8x8_t, uint8x8_t, 8);
+duplicate_lane!(vdup_lane_u8, "neon", uint8x8_t, uint8x8_t, 8, 1);
 
-duplicate_lane!(vdup_laneq_f16, "neon,fp16", float16x4_t, float16x8_t, 4);
-duplicate_lane!(vdup_laneq_f32, "neon", float32x2_t, float32x4_t, 2);
+duplicate_lane!(vdup_laneq_f16, "neon,fp16", float16x4_t, float16x8_t, 4, 2);
+duplicate_lane!(vdup_laneq_f32, "neon", float32x2_t, float32x4_t, 2, 4);
 duplicate_lane!(vdup_laneq_f64, "neon", float64x1_t, float64x2_t, 1);
-duplicate_lane!(vdup_laneq_p16, "neon", poly16x4_t, poly16x8_t, 4);
+duplicate_lane!(vdup_laneq_p16, "neon", poly16x4_t, poly16x8_t, 4, 2);
 duplicate_lane!(vdup_laneq_p64, "neon", poly64x1_t, poly64x2_t, 1);
-duplicate_lane!(vdup_laneq_p8, "neon", poly8x8_t, poly8x16_t, 8);
-duplicate_lane!(vdup_laneq_s16, "neon", int16x4_t, int16x8_t, 4);
-duplicate_lane!(vdup_laneq_s32, "neon", int32x2_t, int32x4_t, 2);
+duplicate_lane!(vdup_laneq_p8, "neon", poly8x8_t, poly8x16_t, 8, 1);
+duplicate_lane!(vdup_laneq_s16, "neon", int16x4_t, int16x8_t, 4, 2);
+duplicate_lane!(vdup_laneq_s32, "neon", int32x2_t, int32x4_t, 2, 4);
 duplicate_lane!(vdup_laneq_s64, "neon", int64x1_t, int64x2_t, 1);
-duplicate_lane!(vdup_laneq_s8, "neon", int8x8_t, int8x16_t, 8);
-duplicate_lane!(vdup_laneq_u16, "neon", uint16x4_t, uint16x8_t, 4);
-duplicate_lane!(vdup_laneq_u32, "neon", uint32x2_t, uint32x4_t, 2);
+duplicate_lane!(vdup_laneq_s8, "neon", int8x8_t, int8x16_t, 8, 1);
+duplicate_lane!(vdup_laneq_u16, "neon", uint16x4_t, uint16x8_t, 4, 2);
+duplicate_lane!(vdup_laneq_u32, "neon", uint32x2_t, uint32x4_t, 2, 4);
 duplicate_lane!(vdup_laneq_u64, "neon", uint64x1_t, uint64x2_t, 1);
-duplicate_lane!(vdup_laneq_u8, "neon", uint8x8_t, uint8x16_t, 8);
+duplicate_lane!(vdup_laneq_u8, "neon", uint8x8_t, uint8x16_t, 8, 1);
 
-duplicate_lane!(vdupq_lane_f16, "neon,fp16", float16x8_t, float16x4_t, 8);
-duplicate_lane!(vdupq_lane_f64, "neon", float64x2_t, float64x1_t, 2);
-duplicate_lane!(vdupq_lane_p16, "neon", poly16x8_t, poly16x4_t, 8);
-duplicate_lane!(vdupq_lane_p64, "neon", poly64x2_t, poly64x1_t, 2);
-duplicate_lane!(vdupq_lane_p8, "neon", poly8x16_t, poly8x8_t, 16);
-duplicate_lane!(vdupq_lane_s16, "neon", int16x8_t, int16x4_t, 8);
-duplicate_lane!(vdupq_lane_s32, "neon", int32x4_t, int32x2_t, 4);
-duplicate_lane!(vdupq_lane_s64, "neon", int64x2_t, int64x1_t, 2);
-duplicate_lane!(vdupq_lane_s8, "neon", int8x16_t, int8x8_t, 16);
-duplicate_lane!(vdupq_lane_u16, "neon", uint16x8_t, uint16x4_t, 8);
-duplicate_lane!(vdupq_lane_u32, "neon", uint32x4_t, uint32x2_t, 4);
-duplicate_lane!(vdupq_lane_u64, "neon", uint64x2_t, uint64x1_t, 2);
-duplicate_lane!(vdupq_lane_u8, "neon", uint8x16_t, uint8x8_t, 16);
+duplicate_lane!(vdupq_lane_f16, "neon,fp16", float16x8_t, float16x4_t, 8, 2);
+duplicate_lane!(vdupq_lane_f64, "neon", float64x2_t, float64x1_t, 2, 8);
+duplicate_lane!(vdupq_lane_p16, "neon", poly16x8_t, poly16x4_t, 8, 2);
+duplicate_lane!(vdupq_lane_p64, "neon", poly64x2_t, poly64x1_t, 2, 8);
+duplicate_lane!(vdupq_lane_p8, "neon", poly8x16_t, poly8x8_t, 16, 1);
+duplicate_lane!(vdupq_lane_s16, "neon", int16x8_t, int16x4_t, 8, 2);
+duplicate_lane!(vdupq_lane_s32, "neon", int32x4_t, int32x2_t, 4, 4);
+duplicate_lane!(vdupq_lane_s64, "neon", int64x2_t, int64x1_t, 2, 8);
+duplicate_lane!(vdupq_lane_s8, "neon", int8x16_t, int8x8_t, 16, 1);
+duplicate_lane!(vdupq_lane_u16, "neon", uint16x8_t, uint16x4_t, 8, 2);
+duplicate_lane!(vdupq_lane_u32, "neon", uint32x4_t, uint32x2_t, 4, 4);
+duplicate_lane!(vdupq_lane_u64, "neon", uint64x2_t, uint64x1_t, 2, 8);
+duplicate_lane!(vdupq_lane_u8, "neon", uint8x16_t, uint8x8_t, 16, 1);
 
-duplicate_lane!(vdupq_laneq_f16, "neon,fp16", float16x8_t, float16x8_t, 8);
-duplicate_lane!(vdupq_laneq_f64, "neon", float64x2_t, float64x2_t, 2);
-duplicate_lane!(vdupq_laneq_p16, "neon", poly16x8_t, poly16x8_t, 8);
-duplicate_lane!(vdupq_laneq_p64, "neon", poly64x2_t, poly64x2_t, 2);
-duplicate_lane!(vdupq_laneq_p8, "neon", poly8x16_t, poly8x16_t, 16);
-duplicate_lane!(vdupq_laneq_s16, "neon", int16x8_t, int16x8_t, 8);
-duplicate_lane!(vdupq_laneq_s32, "neon", int32x4_t, int32x4_t, 4);
-duplicate_lane!(vdupq_laneq_s64, "neon", int64x2_t, int64x2_t, 2);
-duplicate_lane!(vdupq_laneq_s8, "neon", int8x16_t, int8x16_t, 16);
-duplicate_lane!(vdupq_laneq_u16, "neon", uint16x8_t, uint16x8_t, 8);
-duplicate_lane!(vdupq_laneq_u32, "neon", uint32x4_t, uint32x4_t, 4);
-duplicate_lane!(vdupq_laneq_u64, "neon", uint64x2_t, uint64x2_t, 2);
-duplicate_lane!(vdupq_laneq_u8, "neon", uint8x16_t, uint8x16_t, 16);
+duplicate_lane!(vdupq_laneq_f16, "neon,fp16", float16x8_t, float16x8_t, 8, 2);
+duplicate_lane!(vdupq_laneq_f64, "neon", float64x2_t, float64x2_t, 2, 8);
+duplicate_lane!(vdupq_laneq_p16, "neon", poly16x8_t, poly16x8_t, 8, 2);
+duplicate_lane!(vdupq_laneq_p64, "neon", poly64x2_t, poly64x2_t, 2, 8);
+duplicate_lane!(vdupq_laneq_p8, "neon", poly8x16_t, poly8x16_t, 16, 1);
+duplicate_lane!(vdupq_laneq_s16, "neon", int16x8_t, int16x8_t, 8, 2);
+duplicate_lane!(vdupq_laneq_s32, "neon", int32x4_t, int32x4_t, 4, 4);
+duplicate_lane!(vdupq_laneq_s64, "neon", int64x2_t, int64x2_t, 2, 8);
+duplicate_lane!(vdupq_laneq_s8, "neon", int8x16_t, int8x16_t, 16, 1);
+duplicate_lane!(vdupq_laneq_u16, "neon", uint16x8_t, uint16x8_t, 8, 2);
+duplicate_lane!(vdupq_laneq_u32, "neon", uint32x4_t, uint32x4_t, 4, 4);
+duplicate_lane!(vdupq_laneq_u64, "neon", uint64x2_t, uint64x2_t, 2, 8);
+duplicate_lane!(vdupq_laneq_u8, "neon", uint8x16_t, uint8x16_t, 16, 1);
 
-copy_lane!(vcopy_lane_f32, float32x2_t, float32x2_t);
-copy_lane!(vcopy_lane_f64, float64x1_t, float64x1_t);
-copy_lane!(vcopy_lane_p16, poly16x4_t, poly16x4_t);
-copy_lane!(vcopy_lane_p64, poly64x1_t, poly64x1_t);
-copy_lane!(vcopy_lane_p8, poly8x8_t, poly8x8_t);
-copy_lane!(vcopy_lane_s16, int16x4_t, int16x4_t);
-copy_lane!(vcopy_lane_s32, int32x2_t, int32x2_t);
-copy_lane!(vcopy_lane_s64, int64x1_t, int64x1_t);
-copy_lane!(vcopy_lane_s8, int8x8_t, int8x8_t);
-copy_lane!(vcopy_lane_u16, uint16x4_t, uint16x4_t);
-copy_lane!(vcopy_lane_u32, uint32x2_t, uint32x2_t);
-copy_lane!(vcopy_lane_u64, uint64x1_t, uint64x1_t);
-copy_lane!(vcopy_lane_u8, uint8x8_t, uint8x8_t);
+copy_lane!(vcopy_lane_f32, float32x2_t, float32x2_t, 4);
+copy_lane!(vcopy_lane_f64, float64x1_t, float64x1_t, 8);
+copy_lane!(vcopy_lane_p16, poly16x4_t, poly16x4_t, 2);
+copy_lane!(vcopy_lane_p64, poly64x1_t, poly64x1_t, 8);
+copy_lane!(vcopy_lane_p8, poly8x8_t, poly8x8_t, 1);
+copy_lane!(vcopy_lane_s16, int16x4_t, int16x4_t, 2);
+copy_lane!(vcopy_lane_s32, int32x2_t, int32x2_t, 4);
+copy_lane!(vcopy_lane_s64, int64x1_t, int64x1_t, 8);
+copy_lane!(vcopy_lane_s8, int8x8_t, int8x8_t, 1);
+copy_lane!(vcopy_lane_u16, uint16x4_t, uint16x4_t, 2);
+copy_lane!(vcopy_lane_u32, uint32x2_t, uint32x2_t, 4);
+copy_lane!(vcopy_lane_u64, uint64x1_t, uint64x1_t, 8);
+copy_lane!(vcopy_lane_u8, uint8x8_t, uint8x8_t, 1);
 
-copy_lane!(vcopy_laneq_f32, float32x2_t, float32x4_t);
-copy_lane!(vcopy_laneq_f64, float64x1_t, float64x2_t);
-copy_lane!(vcopy_laneq_p16, poly16x4_t, poly16x8_t);
-copy_lane!(vcopy_laneq_p64, poly64x1_t, poly64x2_t);
-copy_lane!(vcopy_laneq_p8, poly8x8_t, poly8x16_t);
-copy_lane!(vcopy_laneq_s16, int16x4_t, int16x8_t);
-copy_lane!(vcopy_laneq_s32, int32x2_t, int32x4_t);
-copy_lane!(vcopy_laneq_s64, int64x1_t, int64x2_t);
-copy_lane!(vcopy_laneq_s8, int8x8_t, int8x16_t);
-copy_lane!(vcopy_laneq_u16, uint16x4_t, uint16x8_t);
-copy_lane!(vcopy_laneq_u32, uint32x2_t, uint32x4_t);
-copy_lane!(vcopy_laneq_u64, uint64x1_t, uint64x2_t);
-copy_lane!(vcopy_laneq_u8, uint8x8_t, uint8x16_t);
+copy_lane!(vcopy_laneq_f32, float32x2_t, float32x4_t, 4);
+copy_lane!(vcopy_laneq_f64, float64x1_t, float64x2_t, 8);
+copy_lane!(vcopy_laneq_p16, poly16x4_t, poly16x8_t, 2);
+copy_lane!(vcopy_laneq_p64, poly64x1_t, poly64x2_t, 8);
+copy_lane!(vcopy_laneq_p8, poly8x8_t, poly8x16_t, 1);
+copy_lane!(vcopy_laneq_s16, int16x4_t, int16x8_t, 2);
+copy_lane!(vcopy_laneq_s32, int32x2_t, int32x4_t, 4);
+copy_lane!(vcopy_laneq_s64, int64x1_t, int64x2_t, 8);
+copy_lane!(vcopy_laneq_s8, int8x8_t, int8x16_t, 1);
+copy_lane!(vcopy_laneq_u16, uint16x4_t, uint16x8_t, 2);
+copy_lane!(vcopy_laneq_u32, uint32x2_t, uint32x4_t, 4);
+copy_lane!(vcopy_laneq_u64, uint64x1_t, uint64x2_t, 8);
+copy_lane!(vcopy_laneq_u8, uint8x8_t, uint8x16_t, 1);
 
-copy_lane!(vcopyq_lane_f32, float32x4_t, float32x2_t);
-copy_lane!(vcopyq_lane_f64, float64x2_t, float64x1_t);
-copy_lane!(vcopyq_lane_p16, poly16x8_t, poly16x4_t);
-copy_lane!(vcopyq_lane_p64, poly64x2_t, poly64x1_t);
-copy_lane!(vcopyq_lane_p8, poly8x16_t, poly8x8_t);
-copy_lane!(vcopyq_lane_s16, int16x8_t, int16x4_t);
-copy_lane!(vcopyq_lane_s32, int32x4_t, int32x2_t);
-copy_lane!(vcopyq_lane_s64, int64x2_t, int64x1_t);
-copy_lane!(vcopyq_lane_s8, int8x16_t, int8x8_t);
-copy_lane!(vcopyq_lane_u16, uint16x8_t, uint16x4_t);
-copy_lane!(vcopyq_lane_u32, uint32x4_t, uint32x2_t);
-copy_lane!(vcopyq_lane_u64, uint64x2_t, uint64x1_t);
-copy_lane!(vcopyq_lane_u8, uint8x16_t, uint8x8_t);
+copy_lane!(vcopyq_lane_f32, float32x4_t, float32x2_t, 4);
+copy_lane!(vcopyq_lane_f64, float64x2_t, float64x1_t, 8);
+copy_lane!(vcopyq_lane_p16, poly16x8_t, poly16x4_t, 2);
+copy_lane!(vcopyq_lane_p64, poly64x2_t, poly64x1_t, 8);
+copy_lane!(vcopyq_lane_p8, poly8x16_t, poly8x8_t, 1);
+copy_lane!(vcopyq_lane_s16, int16x8_t, int16x4_t, 2);
+copy_lane!(vcopyq_lane_s32, int32x4_t, int32x2_t, 4);
+copy_lane!(vcopyq_lane_s64, int64x2_t, int64x1_t, 8);
+copy_lane!(vcopyq_lane_s8, int8x16_t, int8x8_t, 1);
+copy_lane!(vcopyq_lane_u16, uint16x8_t, uint16x4_t, 2);
+copy_lane!(vcopyq_lane_u32, uint32x4_t, uint32x2_t, 4);
+copy_lane!(vcopyq_lane_u64, uint64x2_t, uint64x1_t, 8);
+copy_lane!(vcopyq_lane_u8, uint8x16_t, uint8x8_t, 1);
 
-copy_lane!(vcopyq_laneq_f32, float32x4_t, float32x4_t);
-copy_lane!(vcopyq_laneq_f64, float64x2_t, float64x2_t);
-copy_lane!(vcopyq_laneq_p16, poly16x8_t, poly16x8_t);
-copy_lane!(vcopyq_laneq_p64, poly64x2_t, poly64x2_t);
-copy_lane!(vcopyq_laneq_p8, poly8x16_t, poly8x16_t);
-copy_lane!(vcopyq_laneq_s16, int16x8_t, int16x8_t);
-copy_lane!(vcopyq_laneq_s32, int32x4_t, int32x4_t);
-copy_lane!(vcopyq_laneq_s64, int64x2_t, int64x2_t);
-copy_lane!(vcopyq_laneq_s8, int8x16_t, int8x16_t);
-copy_lane!(vcopyq_laneq_u16, uint16x8_t, uint16x8_t);
-copy_lane!(vcopyq_laneq_u32, uint32x4_t, uint32x4_t);
-copy_lane!(vcopyq_laneq_u64, uint64x2_t, uint64x2_t);
-copy_lane!(vcopyq_laneq_u8, uint8x16_t, uint8x16_t);
+copy_lane!(vcopyq_laneq_f32, float32x4_t, float32x4_t, 4);
+copy_lane!(vcopyq_laneq_f64, float64x2_t, float64x2_t, 8);
+copy_lane!(vcopyq_laneq_p16, poly16x8_t, poly16x8_t, 2);
+copy_lane!(vcopyq_laneq_p64, poly64x2_t, poly64x2_t, 8);
+copy_lane!(vcopyq_laneq_p8, poly8x16_t, poly8x16_t, 1);
+copy_lane!(vcopyq_laneq_s16, int16x8_t, int16x8_t, 2);
+copy_lane!(vcopyq_laneq_s32, int32x4_t, int32x4_t, 4);
+copy_lane!(vcopyq_laneq_s64, int64x2_t, int64x2_t, 8);
+copy_lane!(vcopyq_laneq_s8, int8x16_t, int8x16_t, 1);
+copy_lane!(vcopyq_laneq_u16, uint16x8_t, uint16x8_t, 2);
+copy_lane!(vcopyq_laneq_u32, uint32x4_t, uint32x4_t, 4);
+copy_lane!(vcopyq_laneq_u64, uint64x2_t, uint64x2_t, 8);
+copy_lane!(vcopyq_laneq_u8, uint8x16_t, uint8x16_t, 1);
 
-extract!(vext_f16, "neon,fp16", float16x4_t, 4);
-extract!(vext_f32, "neon", float32x2_t, 2);
+extract!(vext_f16, "neon,fp16", float16x4_t, 4, 2, "8b");
+extract!(vext_f32, "neon", float32x2_t, 2, 4, "8b");
 extract!(vext_f64, "neon", float64x1_t, 1);
-extract!(vext_p16, "neon", poly16x4_t, 4);
+extract!(vext_p16, "neon", poly16x4_t, 4, 2, "8b");
 extract!(vext_p64, "neon", poly64x1_t, 1);
-extract!(vext_p8, "neon", poly8x8_t, 8);
-extract!(vext_s16, "neon", int16x4_t, 4);
-extract!(vext_s32, "neon", int32x2_t, 2);
+extract!(vext_p8, "neon", poly8x8_t, 8, 1, "8b");
+extract!(vext_s16, "neon", int16x4_t, 4, 2, "8b");
+extract!(vext_s32, "neon", int32x2_t, 2, 4, "8b");
 extract!(vext_s64, "neon", int64x1_t, 1, unsafe);
-extract!(vext_s8, "neon", int8x8_t, 8);
-extract!(vext_u16, "neon", uint16x4_t, 4);
-extract!(vext_u32, "neon", uint32x2_t, 2);
+extract!(vext_s8, "neon", int8x8_t, 8, 1, "8b");
+extract!(vext_u16, "neon", uint16x4_t, 4, 2, "8b");
+extract!(vext_u32, "neon", uint32x2_t, 2, 4, "8b");
 extract!(vext_u64, "neon", uint64x1_t, 1, unsafe);
-extract!(vext_u8, "neon", uint8x8_t, 8);
+extract!(vext_u8, "neon", uint8x8_t, 8, 1, "8b");
 
-extract!(vextq_f16, "neon,fp16", float16x8_t, 8);
-extract!(vextq_f64, "neon", float64x2_t, 2);
-extract!(vextq_p16, "neon", poly16x8_t, 8);
-extract!(vextq_p64, "neon", poly64x2_t, 2);
-extract!(vextq_p8, "neon", poly8x16_t, 16);
-extract!(vextq_s16, "neon", int16x8_t, 8);
-extract!(vextq_s32, "neon", int32x4_t, 4);
-extract!(vextq_s64, "neon", int64x2_t, 2);
-extract!(vextq_s8, "neon", int8x16_t, 16);
+extract!(vextq_f16, "neon,fp16", float16x8_t, 8, 2, "16b");
+extract!(vextq_f64, "neon", float64x2_t, 2, 8, "16b");
+extract!(vextq_p16, "neon", poly16x8_t, 8, 2, "16b");
+extract!(vextq_p64, "neon", poly64x2_t, 2, 8, "16b");
+extract!(vextq_p8, "neon", poly8x16_t, 16, 1, "16b");
+extract!(vextq_s16, "neon", int16x8_t, 8, 2, "16b");
+extract!(vextq_s32, "neon", int32x4_t, 4, 4, "16b");
+extract!(vextq_s64, "neon", int64x2_t, 2, 8, "16b");
+extract!(vextq_s8, "neon", int8x16_t, 16, 1, "16b");
 
 from_bits!(vcreate_f16, "neon,fp16", float16x4_t);
 from_bits!(vcreate_f32, "neon", float32x2_t);
@@ -1146,25 +1170,25 @@ neon_binary!(vtstq_u32, uint32x4_t, uint32x4_t, uint32x4_t, "cmtst {0:v}.4s, {1:
 neon_binary!(vtstq_u64, uint64x2_t, uint64x2_t, uint64x2_t, "cmtst {0:v}.2d, {1:v}.2d, {2:v}.2d");
 neon_binary!(vtstq_u8, uint8x16_t, uint8x16_t, uint8x16_t, "cmtst {0:v}.16b, {1:v}.16b, {2:v}.16b");
 
-combine!(vcombine_f16, float16x4_t, float16x8_t, 4, 8);
-combine!(vcombine_f32, float32x2_t, float32x4_t, 2, 4);
-combine!(vcombine_f64, float64x1_t, float64x2_t, 1, 2);
-combine!(vcombine_p16, poly16x4_t, poly16x8_t, 4, 8);
-combine!(vcombine_p64, poly64x1_t, poly64x2_t, 1, 2);
-combine!(vcombine_p8, poly8x8_t, poly8x16_t, 8, 16);
-combine!(vcombine_s64, int64x1_t, int64x2_t, 1, 2);
-half!(vget_high_f16, float16x8_t, float16x4_t, 4, 4);
-half!(vget_high_f64, float64x2_t, float64x1_t, 1, 1);
-half!(vget_high_p16, poly16x8_t, poly16x4_t, 4, 4);
-half!(vget_high_p64, poly64x2_t, poly64x1_t, 1, 1);
-half!(vget_high_p8, poly8x16_t, poly8x8_t, 8, 8);
-half!(vget_high_s64, int64x2_t, int64x1_t, 1, 1);
-half!(vget_low_f16, float16x8_t, float16x4_t, 0, 4);
-half!(vget_low_f64, float64x2_t, float64x1_t, 0, 1);
-half!(vget_low_p16, poly16x8_t, poly16x4_t, 0, 4);
-half!(vget_low_p64, poly64x2_t, poly64x1_t, 0, 1);
-half!(vget_low_p8, poly8x16_t, poly8x8_t, 0, 8);
-half!(vget_low_s64, int64x2_t, int64x1_t, 0, 1);
+combine!(vcombine_f16, float16x4_t, float16x8_t);
+combine!(vcombine_f32, float32x2_t, float32x4_t);
+combine!(vcombine_f64, float64x1_t, float64x2_t);
+combine!(vcombine_p16, poly16x4_t, poly16x8_t);
+combine!(vcombine_p64, poly64x1_t, poly64x2_t);
+combine!(vcombine_p8, poly8x8_t, poly8x16_t);
+combine!(vcombine_s64, int64x1_t, int64x2_t);
+half!(vget_high_f16, float16x8_t, float16x4_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_f64, float64x2_t, float64x1_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_p16, poly16x8_t, poly16x4_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_p64, poly64x2_t, poly64x1_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_p8, poly8x16_t, poly8x8_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_high_s64, int64x2_t, int64x1_t, "dup {0:d}, {1:v}.d[1]");
+half!(vget_low_f16, float16x8_t, float16x4_t, "fmov {0:d}, {1:d}");
+half!(vget_low_f64, float64x2_t, float64x1_t, "fmov {0:d}, {1:d}");
+half!(vget_low_p16, poly16x8_t, poly16x4_t, "fmov {0:d}, {1:d}");
+half!(vget_low_p64, poly64x2_t, poly64x1_t, "fmov {0:d}, {1:d}");
+half!(vget_low_p8, poly8x16_t, poly8x8_t, "fmov {0:d}, {1:d}");
+half!(vget_low_s64, int64x2_t, int64x1_t, "fmov {0:d}, {1:d}");
 
 lane!(vdupb_lane_p8, poly8x8_t, u8);
 lane!(vdupb_lane_s8, int8x8_t, i8);

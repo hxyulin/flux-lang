@@ -32,30 +32,19 @@ macro_rules! accumulate_lane {
     };
 }
 
-macro_rules! sha3_word {
-    (bit_clear_xor, $left:expr, $middle:expr, $right:expr) => {
-        $left ^ ($middle & !$right)
-    };
-    (xor_three, $left:expr, $middle:expr, $right:expr) => {
-        $left ^ $middle ^ $right
-    };
-}
-
 macro_rules! sha3_op {
-    ($name:ident, $vector:ty, $op:ident) => {
+    ($name:ident, $vector:ty, $first:literal, $second:literal) => {
         #[inline]
         #[target_feature(enable = "neon,sha3")]
         pub fn $name(a: $vector, b: $vector, c: $vector) -> $vector {
-            // SAFETY: every source and destination is a 128-bit integer vector.
+            let result;
+            // SAFETY: the early output keeps every input live for both
+            // instructions, which use only SIMD registers.
             unsafe {
-                let a: uint64x2_t = crate::mem::transmute(a);
-                let b: uint64x2_t = crate::mem::transmute(b);
-                let c: uint64x2_t = crate::mem::transmute(c);
-                crate::mem::transmute(uint64x2_t([
-                    sha3_word!($op, a.0[0], b.0[0], c.0[0]),
-                    sha3_word!($op, a.0[1], b.0[1], c.0[1]),
-                ]))
+                crate::arch::asm!($first, $second, out(vreg) result, in(vreg) a, in(vreg) b,
+                                  in(vreg) c, options(nomem, nostack));
             }
+            result
         }
     };
 }
@@ -64,7 +53,13 @@ macro_rules! sha3_op {
 #[inline]
 #[target_feature(enable = "neon,sha3")]
 pub fn vrax1q_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    uint64x2_t([a.0[0] ^ b.0[0].rotate_left(1), a.0[1] ^ b.0[1].rotate_left(1)])
+    let result;
+    // SAFETY: the early output keeps both inputs live for every instruction.
+    unsafe {
+        crate::arch::asm!("add {0:v}.2d, {2:v}.2d, {2:v}.2d", "sri {0:v}.2d, {2:v}.2d, #63", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b", out(vreg) result, in(vreg) a, in(vreg) b,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 /// XORs pairs of lanes and rotates each result right by the immediate.
@@ -72,20 +67,34 @@ pub fn vrax1q_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
 #[inline]
 #[target_feature(enable = "neon,sha3")]
 pub fn vxarq_u64<const IMM6: i32>(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
-    uint64x2_t([
-        (a.0[0] ^ b.0[0]).rotate_right(IMM6 as u32),
-        (a.0[1] ^ b.0[1]).rotate_right(IMM6 as u32),
-    ])
+    let both = veorq_u64(a, b);
+    let result;
+    // Rotating by nothing inserts no bits.
+    // SAFETY: the early output keeps the input live for both instructions.
+    unsafe {
+        crate::arch::asm!("shl {0:v}.2d, {1:v}.2d, #{2}", "sri {0:v}.2d, {1:v}.2d, #{3}", out(vreg) result, in(vreg) both, const (64 - IMM6) % 64,
+                         const if IMM6 == 0 { 64 } else { IMM6 },
+                         options(nomem, nostack));
+    }
+    result
 }
 
-sha3_op!(vbcaxq_s16, int16x8_t, bit_clear_xor);
-sha3_op!(vbcaxq_s32, int32x4_t, bit_clear_xor);
-sha3_op!(vbcaxq_s64, int64x2_t, bit_clear_xor);
-sha3_op!(vbcaxq_s8, int8x16_t, bit_clear_xor);
-sha3_op!(vbcaxq_u16, uint16x8_t, bit_clear_xor);
-sha3_op!(vbcaxq_u32, uint32x4_t, bit_clear_xor);
-sha3_op!(vbcaxq_u64, uint64x2_t, bit_clear_xor);
-sha3_op!(vbcaxq_u8, uint8x16_t, bit_clear_xor);
+sha3_op!(vbcaxq_s16, int16x8_t,
+    "bic {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(vbcaxq_s32, int32x4_t,
+    "bic {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(vbcaxq_s64, int64x2_t,
+    "bic {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(vbcaxq_s8, int8x16_t,
+    "bic {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(vbcaxq_u16, uint16x8_t,
+    "bic {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(vbcaxq_u32, uint32x4_t,
+    "bic {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(vbcaxq_u64, uint64x2_t,
+    "bic {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(vbcaxq_u8, uint8x16_t,
+    "bic {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
 accumulate_lane!(
     vdot_lane_s32, int32x2_t, int8x8_t, int8x8_t,
     "neon,dotprod", "sdot {0:v}.2s, {1:v}.8b, v0.4b[{lane}]"
@@ -134,14 +143,22 @@ accumulate_vector!(
     vdotq_u32, uint32x4_t, uint8x16_t, uint8x16_t,
     "neon,dotprod", "udot {0:v}.4s, {1:v}.16b, {2:v}.16b"
 );
-sha3_op!(veor3q_s16, int16x8_t, xor_three);
-sha3_op!(veor3q_s32, int32x4_t, xor_three);
-sha3_op!(veor3q_s64, int64x2_t, xor_three);
-sha3_op!(veor3q_s8, int8x16_t, xor_three);
-sha3_op!(veor3q_u16, uint16x8_t, xor_three);
-sha3_op!(veor3q_u32, uint32x4_t, xor_three);
-sha3_op!(veor3q_u64, uint64x2_t, xor_three);
-sha3_op!(veor3q_u8, uint8x16_t, xor_three);
+sha3_op!(veor3q_s16, int16x8_t,
+    "eor {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(veor3q_s32, int32x4_t,
+    "eor {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(veor3q_s64, int64x2_t,
+    "eor {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(veor3q_s8, int8x16_t,
+    "eor {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(veor3q_u16, uint16x8_t,
+    "eor {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(veor3q_u32, uint32x4_t,
+    "eor {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(veor3q_u64, uint64x2_t,
+    "eor {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
+sha3_op!(veor3q_u8, uint8x16_t,
+    "eor {0:v}.16b, {2:v}.16b, {3:v}.16b", "eor {0:v}.16b, {0:v}.16b, {1:v}.16b");
 accumulate_vector!(
     vfmlal_high_f16, float32x2_t, float16x4_t, float16x4_t,
     "neon,fp16,fhm", "fmlal2 {0:v}.2s, {1:v}.2h, {2:v}.2h"

@@ -1103,6 +1103,24 @@ impl Builder<'_> {
         self.register_inline_constant(expr, self.inline_parameters())
     }
 
+    /// The constant that a `const` operand of `asm!` gives, which is a
+    /// constant of its own unless it names one.
+    pub(super) fn assembly_constant(&mut self, expr: ExprId) -> Operand {
+        let computed = match self.body.exprs[expr] {
+            Expr::Literal(_) | Expr::Path(_) => false,
+            Expr::Unary { operand, .. } => !matches!(self.body.exprs[operand], Expr::Literal(_)),
+            _ => true,
+        };
+        let parameters = self.inline_parameters();
+        (self.closed_inline_constant(expr))
+            .or_else(|| {
+                computed
+                    .then(|| self.register_inline_constant(expr, parameters))
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.lower_operand(expr))
+    }
+
     pub(super) fn register_inline_constant(
         &mut self,
         expr: ExprId,

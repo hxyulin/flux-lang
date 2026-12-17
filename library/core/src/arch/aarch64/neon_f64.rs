@@ -1,11 +1,17 @@
 //! AArch64 double-precision arithmetic and lane access.
-use super::{float64x2_t, int64x2_t, uint64x2_t};
+use super::*;
 use crate::arch::asm;
 
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vdupq_n_f64(value: f64) -> float64x2_t {
-    float64x2_t([value; 2])
+    let result;
+    // SAFETY: the instruction uses only the given SIMD registers.
+    unsafe {
+        crate::arch::asm!("dup {0:v}.2d, {1:v}.d[0]", lateout(vreg) result, in(vreg) value,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 pub use self::vdupq_n_f64 as vmovq_n_f64;
@@ -13,7 +19,13 @@ pub use self::vdupq_n_f64 as vmovq_n_f64;
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vmulq_n_f64(value: float64x2_t, multiplier: f64) -> float64x2_t {
-    float64x2_t([value.0[0] * multiplier, value.0[1] * multiplier])
+    let result;
+    // SAFETY: the instruction uses only the given SIMD registers.
+    unsafe {
+        crate::arch::asm!("fmul {0:v}.2d, {1:v}.2d, {2:v}.d[0]", lateout(vreg) result, in(vreg) value, in(vreg) multiplier,
+                         options(nomem, nostack));
+    }
+    result
 }
 
 #[inline]
@@ -36,7 +48,7 @@ pub fn vfmaq_laneq_f64<const LANE: i32>(
     b: float64x2_t,
     c: float64x2_t,
 ) -> float64x2_t {
-    vfmaq_f64(a, b, vdupq_n_f64(c.0[LANE as usize]))
+    vfmaq_f64(a, b, vdupq_laneq_f64::<LANE>(c))
 }
 
 /// # Safety
@@ -73,11 +85,10 @@ pub unsafe fn vst1q_f64(pointer: *mut f64, value: float64x2_t) {
 #[target_feature(enable = "neon")]
 pub unsafe fn vld1q_lane_f64<const LANE: i32>(
     pointer: *const f64,
-    mut value: float64x2_t,
+    value: float64x2_t,
 ) -> float64x2_t {
     // SAFETY: the caller supplies a readable lane. Alignment is unrestricted.
-    value.0[LANE as usize] = unsafe { crate::ptr::read_unaligned(pointer) };
-    value
+    neon_insert!(value, LANE, unsafe { crate::ptr::read_unaligned(pointer) }, f64)
 }
 
 /// # Safety

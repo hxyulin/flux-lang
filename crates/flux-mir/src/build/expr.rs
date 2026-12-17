@@ -414,9 +414,7 @@ impl Builder<'_> {
                                 self.register_inline_constant(operand, parameters)
                                     .unwrap_or_else(|| self.lower_operand(operand))
                             }
-                            flux_hir::AsmRegister::Const => self
-                                .closed_inline_constant(operand)
-                                .unwrap_or_else(|| self.lower_operand(operand)),
+                            flux_hir::AsmRegister::Const => self.assembly_constant(operand),
                             flux_hir::AsmRegister::Sym => {
                                 let ty = self.own_ty(operand);
                                 Operand::Const(match (&body.exprs[operand], ty.kind()) {

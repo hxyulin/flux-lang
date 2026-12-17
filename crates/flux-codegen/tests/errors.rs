@@ -333,17 +333,22 @@ fn main() {
             .find(|f| f.name.contains("vshrn_n_u16"))
             .unwrap();
         use keel_ir::{InstData, MemoryFlags, NeonIntrinsic, Type, VectorBinaryOp, VectorType};
+        // Vectors move at the alignment of their places.
+        let unaligned = |flags: &MemoryFlags| MemoryFlags {
+            align: MemoryFlags::default().align,
+            ..*flags
+        };
         let mut loads = Vec::new();
         let mut stores = Vec::new();
         let mut shifts = Vec::new();
         for (_, inst) in narrow.layout_insts() {
             match narrow.inst_data(inst) {
                 InstData::Load { ty, flags, .. } => {
-                    assert_eq!(*flags, MemoryFlags::default());
+                    assert_eq!(unaligned(flags), MemoryFlags::default());
                     loads.push(*ty);
                 }
                 InstData::Store { value, flags, .. } => {
-                    assert_eq!(*flags, MemoryFlags::default());
+                    assert_eq!(unaligned(flags), MemoryFlags::default());
                     stores.push(narrow.value_type(*value));
                 }
                 InstData::Neon { op, ty, args } => {
@@ -356,9 +361,11 @@ fn main() {
                 _ => {}
             }
         }
-        assert_eq!(loads, [Type::Vector(VectorType::I16x8)]);
+        // The argument is copied in one vector move.
+        let moved = Type::Vector(VectorType::I8x16);
+        assert_eq!(loads, [moved, Type::Vector(VectorType::I16x8)], "{narrow}");
         // The narrowed half is eight bytes, stored as one word.
-        assert_eq!(stores, [Type::I64]);
+        assert_eq!(stores, [moved, Type::I64]);
         assert_eq!(shifts, [NeonIntrinsic::Shrn]);
         let pair = module
             .functions
@@ -385,18 +392,19 @@ fn main() {
         for (_, inst) in pair.layout_insts() {
             match pair.inst_data(inst) {
                 InstData::Load { ty, flags, .. } => {
-                    assert_eq!(*flags, MemoryFlags::default());
+                    assert_eq!(unaligned(flags), MemoryFlags::default());
                     pair_loads.push(*ty);
                 }
                 InstData::Store { value, flags, .. } => {
-                    assert_eq!(*flags, MemoryFlags::default());
+                    assert_eq!(unaligned(flags), MemoryFlags::default());
                     pair_stores.push(pair.value_type(*value));
                 }
                 _ => {}
             }
         }
-        assert_eq!(pair_loads, [Type::Vector(VectorType::I8x16); 2]);
-        assert_eq!(pair_stores, [Type::Vector(VectorType::I8x16)]);
+        // Each argument is copied in one vector move, then read.
+        assert_eq!(pair_loads, [moved; 4], "{pair}");
+        assert_eq!(pair_stores, [moved; 3]);
         let narrow_name = narrow.name.clone();
         let pair_name = pair.name.clone();
         // Inspect these bodies even after inlining removes their last calls.

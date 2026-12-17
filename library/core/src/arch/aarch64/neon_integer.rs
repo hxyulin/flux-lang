@@ -605,7 +605,7 @@ neon_binary!(
 #[inline]
 #[target_feature(enable = "neon")]
 pub fn vqrdmulhq_n_s16(a: int16x8_t, b: i16) -> int16x8_t {
-    vqrdmulhq_s16(a, int16x8_t([b; 8]))
+    vqrdmulhq_s16(a, vdupq_n_s16(b))
 }
 
 // Widening and pairwise operations used by the NEON Adler-32 path.

@@ -3726,6 +3726,14 @@ impl Lower<'_, '_, '_> {
         if size == 0 || to == from {
             return;
         }
+        // A vector stays in a vector register, whatever its lanes.
+        if let Some(packed) = self.packed_vector(ty) {
+            let flags = address_flags(&self.address_align, from, packed);
+            let value = self.b.ins().load_with_flags(packed, from, flags);
+            let flags = address_flags(&self.address_align, to, packed);
+            self.b.ins().store_with_flags(value, to, flags);
+            return;
+        }
         // keel expands small copies in a pass that debug builds do not run,
         // and would call `memmove` for them.
         let keel_expands = if self.ctx.debug_optimization {
@@ -3760,6 +3768,17 @@ impl Lower<'_, '_, '_> {
         }
         let len = self.b.ins().iconst(Type::I64, size as i64);
         self.b.ins().intrinsic(Intrinsic::Memmove, &[to, from, len]);
+    }
+
+    /// The type in which a vector register holds the `ty`, a vector.
+    fn packed_vector(&mut self, ty: Ty) -> Option<Type> {
+        let TyKind::Adt(..) = ty.kind() else {
+            return None;
+        };
+        let layout = self.ctx.layouts.of(ty);
+        let fits = matches!(layout.size, 8 | 16) && layout.align == layout.size;
+        (fits && flux_ty::inline_asm::is_vector(&self.ctx.hir.items, ty))
+            .then(|| neon_asm::packed(layout.size))
     }
 
     /// Flags for `bytes` at `at`, `offset` bytes into a value aligned
@@ -4999,11 +5018,7 @@ impl Lower<'_, '_, '_> {
             if vector {
                 // Rust SIMD wrappers use aggregate storage. Pack only at the
                 // assembly boundary, preserving every byte of the register.
-                let packed = Type::Vector(match self.ctx.layouts.of(ty).size {
-                    8 => keel_ir::VectorType::I8x8,
-                    16 => keel_ir::VectorType::I8x16,
-                    _ => unreachable!("validated assembly vector width"),
-                });
+                let packed = neon_asm::packed(self.ctx.layouts.of(ty).size);
                 value = self.b.ins().load_with_flags(
                     packed,
                     value,
@@ -5118,13 +5133,24 @@ impl Lower<'_, '_, '_> {
                 }
             }
         }
-        let results = if options.nomem
-            && output_count == 1
-            && is_aarch64(self.ctx.target)
-            && let Some(operation) = neon_asm::operation(template, registers)
-            && let Some(result) = self.neon_operation(&operation, inputs, &operand_values)
-        {
-            vec![result]
+        let computes = options.nomem && output_count != 0 && is_aarch64(self.ctx.target);
+        let plan = computes.then(|| {
+            let types: SmallVec<[Option<Type>; 6]> = (operand_values.iter())
+                .map(|value| Some(self.b.function().value_type((*value)?)))
+                .collect();
+            let constant = |index: usize| {
+                let value = self.ctx.assembly_integer(self.body, &inputs[index])?;
+                value.parse().ok()
+            };
+            neon_asm::plan(template, registers, &types, constant)
+        });
+        let transfer = is_aarch64(self.ctx.target)
+            .then(|| neon_asm::transfer(template, registers))
+            .flatten();
+        let results = if let Some(plan) = plan.flatten() {
+            self.neon_plan(&plan, &operand_values)
+        } else if let Some(transfer) = transfer {
+            self.neon_transfer(&transfer, &operand_values)
         } else {
             let asm = keel_ir::InlineAsm::new(&text, &constraints.join(","), &types)
                 .expect("checked assembly operands");
@@ -6049,6 +6075,13 @@ impl Lower<'_, '_, '_> {
                         // promise alignment one and do not promise fault freedom.
                         let value = self.b.ins().load(scalar, address);
                         self.write(dest, &[value]);
+                    } else if let Some(packed) = self.packed_vector(ty) {
+                        let value = self.b.ins().load(packed, address);
+                        let (Location::Memory(to), _) = self.locate(dest) else {
+                            unreachable!("vectors live in memory")
+                        };
+                        let flags = address_flags(&self.address_align, to, packed);
+                        self.b.ins().store_with_flags(value, to, flags);
                     } else {
                         // Copy raw storage before interpreting its represented
                         // fields. This preserves padding and pointer values and

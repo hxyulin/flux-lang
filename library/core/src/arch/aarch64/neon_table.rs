@@ -1,123 +1,678 @@
 //! Byte table lookup and table extension over one to four consecutive vectors.
 use super::*;
 
-#[inline]
-fn lookup<const TABLE: usize, const LANES: usize>(
-    table: [u8; TABLE],
-    indices: [u8; LANES],
-    mut result: [u8; LANES],
-) -> [u8; LANES] {
-    let mut lane = 0;
-    while lane < LANES {
-        let index = indices[lane] as usize;
-        if index < TABLE {
-            result[lane] = table[index];
-        }
-        lane += 1;
-    }
-    result
-}
-
+/// Looks up byte indices in the vectors `$part`, which the consecutive registers
+/// `$register` hold. Indices outside the table give zero.
 macro_rules! zero_lookup {
-    ($name:ident, $table:ty, $indices:ty, $out:ty, $bytes:literal, $lanes:literal) => {
-        /// Looks up byte indices, returning zero for indices outside the table.
+    ($name:ident, $table:ident: $tables:ty, $indices:ty, $out:ty, $shape:literal, $list:literal,
+     $($register:literal = $part:expr),+) => {
         #[inline]
         #[target_feature(enable = "neon")]
-        pub fn $name(table: $table, indices: $indices) -> $out {
-            // SAFETY: the vectors and table components are consecutive bytes.
-            // Signed and polynomial lanes preserve the same bit patterns.
+        pub fn $name($table: $tables, indices: $indices) -> $out {
+            let result;
+            // SAFETY: the instruction reads only the given registers.
             unsafe {
-                crate::mem::transmute(lookup::<$bytes, $lanes>(
-                    crate::mem::transmute(table), crate::mem::transmute(indices), [0u8; $lanes],
-                ))
+                crate::arch::asm!(concat!("tbl {0:v}.", $shape, ", {{", $list, "}}, {1:v}.", $shape),
+                                  lateout(vreg) result, in(vreg) indices, $(in($register) $part,)+
+                                  options(nomem, nostack));
             }
+            result
         }
     };
 }
 
+/// Like `zero_lookup`, but indices outside the table keep the input's byte.
 macro_rules! extend_lookup {
-    ($name:ident, $table:ty, $indices:ty, $out:ty, $bytes:literal, $lanes:literal) => {
-        /// Looks up byte indices, keeping the input lane for indices outside the table.
+    ($name:ident, $table:ident: $tables:ty, $indices:ty, $out:ty, $shape:literal, $list:literal,
+     $($register:literal = $part:expr),+) => {
         #[inline]
         #[target_feature(enable = "neon")]
-        pub fn $name(input: $out, table: $table, indices: $indices) -> $out {
-            // SAFETY: the vectors and table components are consecutive bytes.
-            // Signed and polynomial lanes preserve the same bit patterns.
+        pub fn $name(mut input: $out, $table: $tables, indices: $indices) -> $out {
+            // SAFETY: the instruction reads only the given registers.
             unsafe {
-                crate::mem::transmute(lookup::<$bytes, $lanes>(
-                    crate::mem::transmute(table), crate::mem::transmute(indices),
-                    crate::mem::transmute(input),
-                ))
+                crate::arch::asm!(concat!("tbx {0:v}.", $shape, ", {{", $list, "}}, {1:v}.", $shape),
+                                  inout(vreg) input, in(vreg) indices, $(in($register) $part,)+
+                                  options(nomem, nostack));
             }
+            input
         }
     };
 }
 
-zero_lookup!(vqtbl1_p8, poly8x16_t, uint8x8_t, poly8x8_t, 16, 8);
-zero_lookup!(vqtbl1_s8, int8x16_t, uint8x8_t, int8x8_t, 16, 8);
-zero_lookup!(vqtbl1_u8, uint8x16_t, uint8x8_t, uint8x8_t, 16, 8);
-zero_lookup!(vqtbl1q_p8, poly8x16_t, uint8x16_t, poly8x16_t, 16, 16);
-zero_lookup!(vqtbl1q_u8, uint8x16_t, uint8x16_t, uint8x16_t, 16, 16);
-zero_lookup!(vqtbl2_p8, poly8x16x2_t, uint8x8_t, poly8x8_t, 32, 8);
-zero_lookup!(vqtbl2_s8, int8x16x2_t, uint8x8_t, int8x8_t, 32, 8);
-zero_lookup!(vqtbl2_u8, uint8x16x2_t, uint8x8_t, uint8x8_t, 32, 8);
-zero_lookup!(vqtbl2q_p8, poly8x16x2_t, uint8x16_t, poly8x16_t, 32, 16);
-zero_lookup!(vqtbl2q_s8, int8x16x2_t, uint8x16_t, int8x16_t, 32, 16);
-zero_lookup!(vqtbl3_p8, poly8x16x3_t, uint8x8_t, poly8x8_t, 48, 8);
-zero_lookup!(vqtbl3_s8, int8x16x3_t, uint8x8_t, int8x8_t, 48, 8);
-zero_lookup!(vqtbl3_u8, uint8x16x3_t, uint8x8_t, uint8x8_t, 48, 8);
-zero_lookup!(vqtbl3q_p8, poly8x16x3_t, uint8x16_t, poly8x16_t, 48, 16);
-zero_lookup!(vqtbl3q_s8, int8x16x3_t, uint8x16_t, int8x16_t, 48, 16);
-zero_lookup!(vqtbl4_p8, poly8x16x4_t, uint8x8_t, poly8x8_t, 64, 8);
-zero_lookup!(vqtbl4_s8, int8x16x4_t, uint8x8_t, int8x8_t, 64, 8);
-zero_lookup!(vqtbl4_u8, uint8x16x4_t, uint8x8_t, uint8x8_t, 64, 8);
-zero_lookup!(vqtbl4q_p8, poly8x16x4_t, uint8x16_t, poly8x16_t, 64, 16);
-zero_lookup!(vqtbl4q_s8, int8x16x4_t, uint8x16_t, int8x16_t, 64, 16);
-extend_lookup!(vqtbx1_p8, poly8x16_t, uint8x8_t, poly8x8_t, 16, 8);
-extend_lookup!(vqtbx1_s8, int8x16_t, uint8x8_t, int8x8_t, 16, 8);
-extend_lookup!(vqtbx1_u8, uint8x16_t, uint8x8_t, uint8x8_t, 16, 8);
-extend_lookup!(vqtbx1q_p8, poly8x16_t, uint8x16_t, poly8x16_t, 16, 16);
-extend_lookup!(vqtbx1q_s8, int8x16_t, uint8x16_t, int8x16_t, 16, 16);
-extend_lookup!(vqtbx1q_u8, uint8x16_t, uint8x16_t, uint8x16_t, 16, 16);
-extend_lookup!(vqtbx2_p8, poly8x16x2_t, uint8x8_t, poly8x8_t, 32, 8);
-extend_lookup!(vqtbx2_s8, int8x16x2_t, uint8x8_t, int8x8_t, 32, 8);
-extend_lookup!(vqtbx2_u8, uint8x16x2_t, uint8x8_t, uint8x8_t, 32, 8);
-extend_lookup!(vqtbx2q_p8, poly8x16x2_t, uint8x16_t, poly8x16_t, 32, 16);
-extend_lookup!(vqtbx2q_s8, int8x16x2_t, uint8x16_t, int8x16_t, 32, 16);
-extend_lookup!(vqtbx2q_u8, uint8x16x2_t, uint8x16_t, uint8x16_t, 32, 16);
-extend_lookup!(vqtbx3_p8, poly8x16x3_t, uint8x8_t, poly8x8_t, 48, 8);
-extend_lookup!(vqtbx3_s8, int8x16x3_t, uint8x8_t, int8x8_t, 48, 8);
-extend_lookup!(vqtbx3_u8, uint8x16x3_t, uint8x8_t, uint8x8_t, 48, 8);
-extend_lookup!(vqtbx3q_p8, poly8x16x3_t, uint8x16_t, poly8x16_t, 48, 16);
-extend_lookup!(vqtbx3q_s8, int8x16x3_t, uint8x16_t, int8x16_t, 48, 16);
-extend_lookup!(vqtbx3q_u8, uint8x16x3_t, uint8x16_t, uint8x16_t, 48, 16);
-extend_lookup!(vqtbx4_p8, poly8x16x4_t, uint8x8_t, poly8x8_t, 64, 8);
-extend_lookup!(vqtbx4_s8, int8x16x4_t, uint8x8_t, int8x8_t, 64, 8);
-extend_lookup!(vqtbx4_u8, uint8x16x4_t, uint8x8_t, uint8x8_t, 64, 8);
-extend_lookup!(vqtbx4q_p8, poly8x16x4_t, uint8x16_t, poly8x16_t, 64, 16);
-extend_lookup!(vqtbx4q_s8, int8x16x4_t, uint8x16_t, int8x16_t, 64, 16);
-extend_lookup!(vqtbx4q_u8, uint8x16x4_t, uint8x16_t, uint8x16_t, 64, 16);
-zero_lookup!(vtbl1_p8, poly8x8_t, uint8x8_t, poly8x8_t, 8, 8);
-zero_lookup!(vtbl1_s8, int8x8_t, int8x8_t, int8x8_t, 8, 8);
-zero_lookup!(vtbl1_u8, uint8x8_t, uint8x8_t, uint8x8_t, 8, 8);
-zero_lookup!(vtbl2_p8, poly8x8x2_t, uint8x8_t, poly8x8_t, 16, 8);
-zero_lookup!(vtbl2_s8, int8x8x2_t, int8x8_t, int8x8_t, 16, 8);
-zero_lookup!(vtbl2_u8, uint8x8x2_t, uint8x8_t, uint8x8_t, 16, 8);
-zero_lookup!(vtbl3_p8, poly8x8x3_t, uint8x8_t, poly8x8_t, 24, 8);
-zero_lookup!(vtbl3_s8, int8x8x3_t, int8x8_t, int8x8_t, 24, 8);
-zero_lookup!(vtbl3_u8, uint8x8x3_t, uint8x8_t, uint8x8_t, 24, 8);
-zero_lookup!(vtbl4_p8, poly8x8x4_t, uint8x8_t, poly8x8_t, 32, 8);
-zero_lookup!(vtbl4_s8, int8x8x4_t, int8x8_t, int8x8_t, 32, 8);
-zero_lookup!(vtbl4_u8, uint8x8x4_t, uint8x8_t, uint8x8_t, 32, 8);
-extend_lookup!(vtbx1_p8, poly8x8_t, uint8x8_t, poly8x8_t, 8, 8);
-extend_lookup!(vtbx1_s8, int8x8_t, int8x8_t, int8x8_t, 8, 8);
-extend_lookup!(vtbx1_u8, uint8x8_t, uint8x8_t, uint8x8_t, 8, 8);
-extend_lookup!(vtbx2_p8, poly8x8x2_t, uint8x8_t, poly8x8_t, 16, 8);
-extend_lookup!(vtbx2_s8, int8x8x2_t, int8x8_t, int8x8_t, 16, 8);
-extend_lookup!(vtbx2_u8, uint8x8x2_t, uint8x8_t, uint8x8_t, 16, 8);
-extend_lookup!(vtbx3_p8, poly8x8x3_t, uint8x8_t, poly8x8_t, 24, 8);
-extend_lookup!(vtbx3_s8, int8x8x3_t, int8x8_t, int8x8_t, 24, 8);
-extend_lookup!(vtbx3_u8, uint8x8x3_t, uint8x8_t, uint8x8_t, 24, 8);
-extend_lookup!(vtbx4_p8, poly8x8x4_t, uint8x8_t, poly8x8_t, 32, 8);
-extend_lookup!(vtbx4_s8, int8x8x4_t, int8x8_t, int8x8_t, 32, 8);
-extend_lookup!(vtbx4_u8, uint8x8x4_t, uint8x8_t, uint8x8_t, 32, 8);
+/// Table extension for an odd number of 8-byte vectors: the last register is
+/// only half full, so indices from `$bytes` on keep the input's byte.
+macro_rules! extend_half_lookup {
+    ($name:ident, $extend:ident, $table:ident: $tables:ty, $indices:ty, $out:ty, $select:ident,
+     $bytes:literal, $value:expr) => {
+        #[inline]
+        #[target_feature(enable = "neon")]
+        pub fn $name(input: $out, $table: $tables, indices: $indices) -> $out {
+            // SAFETY: both types hold eight bytes.
+            let indices = unsafe { crate::mem::transmute::<$indices, uint8x8_t>(indices) };
+            let inside = vclt_u8(indices, vdup_n_u8($bytes));
+            $select(inside, $extend(input, $value, indices), input)
+        }
+    };
+}
+
+zero_lookup!(vqtbl1_p8, table: poly8x16_t, uint8x8_t, poly8x8_t, "8b", "v0.16b", "v0" = table);
+zero_lookup!(vqtbl1_s8, table: int8x16_t, uint8x8_t, int8x8_t, "8b", "v0.16b", "v0" = table);
+zero_lookup!(vqtbl1_u8, table: uint8x16_t, uint8x8_t, uint8x8_t, "8b", "v0.16b", "v0" = table);
+zero_lookup!(vqtbl1q_p8, table: poly8x16_t, uint8x16_t, poly8x16_t, "16b", "v0.16b", "v0" = table);
+zero_lookup!(vqtbl1q_u8, table: uint8x16_t, uint8x16_t, uint8x16_t, "16b", "v0.16b", "v0" = table);
+zero_lookup!(
+    vqtbl2_p8,
+    table: poly8x16x2_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+zero_lookup!(
+    vqtbl2_s8,
+    table: int8x16x2_t,
+    uint8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+zero_lookup!(
+    vqtbl2_u8,
+    table: uint8x16x2_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+zero_lookup!(
+    vqtbl2q_p8,
+    table: poly8x16x2_t,
+    uint8x16_t,
+    poly8x16_t,
+    "16b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+zero_lookup!(
+    vqtbl2q_s8,
+    table: int8x16x2_t,
+    uint8x16_t,
+    int8x16_t,
+    "16b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+zero_lookup!(
+    vqtbl3_p8,
+    table: poly8x16x3_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+zero_lookup!(
+    vqtbl3_s8,
+    table: int8x16x3_t,
+    uint8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+zero_lookup!(
+    vqtbl3_u8,
+    table: uint8x16x3_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+zero_lookup!(
+    vqtbl3q_p8,
+    table: poly8x16x3_t,
+    uint8x16_t,
+    poly8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+zero_lookup!(
+    vqtbl3q_s8,
+    table: int8x16x3_t,
+    uint8x16_t,
+    int8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+zero_lookup!(
+    vqtbl4_p8,
+    table: poly8x16x4_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+zero_lookup!(
+    vqtbl4_s8,
+    table: int8x16x4_t,
+    uint8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+zero_lookup!(
+    vqtbl4_u8,
+    table: uint8x16x4_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+zero_lookup!(
+    vqtbl4q_p8,
+    table: poly8x16x4_t,
+    uint8x16_t,
+    poly8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+zero_lookup!(
+    vqtbl4q_s8,
+    table: int8x16x4_t,
+    uint8x16_t,
+    int8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+extend_lookup!(vqtbx1_p8, table: poly8x16_t, uint8x8_t, poly8x8_t, "8b", "v0.16b", "v0" = table);
+extend_lookup!(vqtbx1_s8, table: int8x16_t, uint8x8_t, int8x8_t, "8b", "v0.16b", "v0" = table);
+extend_lookup!(vqtbx1_u8, table: uint8x16_t, uint8x8_t, uint8x8_t, "8b", "v0.16b", "v0" = table);
+extend_lookup!(
+    vqtbx1q_p8,
+    table: poly8x16_t,
+    uint8x16_t,
+    poly8x16_t,
+    "16b",
+    "v0.16b",
+    "v0" = table
+);
+extend_lookup!(vqtbx1q_s8, table: int8x16_t, uint8x16_t, int8x16_t, "16b", "v0.16b", "v0" = table);
+extend_lookup!(
+    vqtbx1q_u8,
+    table: uint8x16_t,
+    uint8x16_t,
+    uint8x16_t,
+    "16b",
+    "v0.16b",
+    "v0" = table
+);
+extend_lookup!(
+    vqtbx2_p8,
+    table: poly8x16x2_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+extend_lookup!(
+    vqtbx2_s8,
+    table: int8x16x2_t,
+    uint8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+extend_lookup!(
+    vqtbx2_u8,
+    table: uint8x16x2_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+extend_lookup!(
+    vqtbx2q_p8,
+    table: poly8x16x2_t,
+    uint8x16_t,
+    poly8x16_t,
+    "16b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+extend_lookup!(
+    vqtbx2q_s8,
+    table: int8x16x2_t,
+    uint8x16_t,
+    int8x16_t,
+    "16b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+extend_lookup!(
+    vqtbx2q_u8,
+    table: uint8x16x2_t,
+    uint8x16_t,
+    uint8x16_t,
+    "16b",
+    "v0.16b, v1.16b",
+    "v0" = table.0,
+    "v1" = table.1
+);
+extend_lookup!(
+    vqtbx3_p8,
+    table: poly8x16x3_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+extend_lookup!(
+    vqtbx3_s8,
+    table: int8x16x3_t,
+    uint8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+extend_lookup!(
+    vqtbx3_u8,
+    table: uint8x16x3_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+extend_lookup!(
+    vqtbx3q_p8,
+    table: poly8x16x3_t,
+    uint8x16_t,
+    poly8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+extend_lookup!(
+    vqtbx3q_s8,
+    table: int8x16x3_t,
+    uint8x16_t,
+    int8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+extend_lookup!(
+    vqtbx3q_u8,
+    table: uint8x16x3_t,
+    uint8x16_t,
+    uint8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2
+);
+extend_lookup!(
+    vqtbx4_p8,
+    table: poly8x16x4_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+extend_lookup!(
+    vqtbx4_s8,
+    table: int8x16x4_t,
+    uint8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+extend_lookup!(
+    vqtbx4_u8,
+    table: uint8x16x4_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+extend_lookup!(
+    vqtbx4q_p8,
+    table: poly8x16x4_t,
+    uint8x16_t,
+    poly8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+extend_lookup!(
+    vqtbx4q_s8,
+    table: int8x16x4_t,
+    uint8x16_t,
+    int8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+extend_lookup!(
+    vqtbx4q_u8,
+    table: uint8x16x4_t,
+    uint8x16_t,
+    uint8x16_t,
+    "16b",
+    "v0.16b, v1.16b, v2.16b, v3.16b",
+    "v0" = table.0,
+    "v1" = table.1,
+    "v2" = table.2,
+    "v3" = table.3
+);
+zero_lookup!(
+    vtbl1_p8,
+    table: poly8x8_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_p8(table, vcreate_p8(0))
+);
+zero_lookup!(
+    vtbl1_s8,
+    table: int8x8_t,
+    int8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_s8(table, vcreate_s8(0))
+);
+zero_lookup!(
+    vtbl1_u8,
+    table: uint8x8_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_u8(table, vcreate_u8(0))
+);
+zero_lookup!(
+    vtbl2_p8,
+    table: poly8x8x2_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_p8(table.0, table.1)
+);
+zero_lookup!(
+    vtbl2_s8,
+    table: int8x8x2_t,
+    int8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_s8(table.0, table.1)
+);
+zero_lookup!(
+    vtbl2_u8,
+    table: uint8x8x2_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_u8(table.0, table.1)
+);
+zero_lookup!(
+    vtbl3_p8,
+    table: poly8x8x3_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_p8(table.0, table.1),
+    "v1" = vcombine_p8(table.2, vcreate_p8(0))
+);
+zero_lookup!(
+    vtbl3_s8,
+    table: int8x8x3_t,
+    int8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_s8(table.0, table.1),
+    "v1" = vcombine_s8(table.2, vcreate_s8(0))
+);
+zero_lookup!(
+    vtbl3_u8,
+    table: uint8x8x3_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_u8(table.0, table.1),
+    "v1" = vcombine_u8(table.2, vcreate_u8(0))
+);
+zero_lookup!(
+    vtbl4_p8,
+    table: poly8x8x4_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_p8(table.0, table.1),
+    "v1" = vcombine_p8(table.2, table.3)
+);
+zero_lookup!(
+    vtbl4_s8,
+    table: int8x8x4_t,
+    int8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_s8(table.0, table.1),
+    "v1" = vcombine_s8(table.2, table.3)
+);
+zero_lookup!(
+    vtbl4_u8,
+    table: uint8x8x4_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_u8(table.0, table.1),
+    "v1" = vcombine_u8(table.2, table.3)
+);
+extend_half_lookup!(
+    vtbx1_p8,
+    vqtbx1_p8,
+    table: poly8x8_t,
+    uint8x8_t,
+    poly8x8_t,
+    vbsl_p8,
+    8,
+    vcombine_p8(table, vcreate_p8(0))
+);
+extend_half_lookup!(
+    vtbx1_s8,
+    vqtbx1_s8,
+    table: int8x8_t,
+    int8x8_t,
+    int8x8_t,
+    vbsl_s8,
+    8,
+    vcombine_s8(table, vcreate_s8(0))
+);
+extend_half_lookup!(
+    vtbx1_u8,
+    vqtbx1_u8,
+    table: uint8x8_t,
+    uint8x8_t,
+    uint8x8_t,
+    vbsl_u8,
+    8,
+    vcombine_u8(table, vcreate_u8(0))
+);
+extend_lookup!(
+    vtbx2_p8,
+    table: poly8x8x2_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_p8(table.0, table.1)
+);
+extend_lookup!(
+    vtbx2_s8,
+    table: int8x8x2_t,
+    int8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_s8(table.0, table.1)
+);
+extend_lookup!(
+    vtbx2_u8,
+    table: uint8x8x2_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b",
+    "v0" = vcombine_u8(table.0, table.1)
+);
+extend_half_lookup!(
+    vtbx3_p8,
+    vqtbx2_p8,
+    table: poly8x8x3_t,
+    uint8x8_t,
+    poly8x8_t,
+    vbsl_p8,
+    24,
+    poly8x16x2_t(vcombine_p8(table.0, table.1), vcombine_p8(table.2, vcreate_p8(0)))
+);
+extend_half_lookup!(
+    vtbx3_s8,
+    vqtbx2_s8,
+    table: int8x8x3_t,
+    int8x8_t,
+    int8x8_t,
+    vbsl_s8,
+    24,
+    int8x16x2_t(vcombine_s8(table.0, table.1), vcombine_s8(table.2, vcreate_s8(0)))
+);
+extend_half_lookup!(
+    vtbx3_u8,
+    vqtbx2_u8,
+    table: uint8x8x3_t,
+    uint8x8_t,
+    uint8x8_t,
+    vbsl_u8,
+    24,
+    uint8x16x2_t(vcombine_u8(table.0, table.1), vcombine_u8(table.2, vcreate_u8(0)))
+);
+extend_lookup!(
+    vtbx4_p8,
+    table: poly8x8x4_t,
+    uint8x8_t,
+    poly8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_p8(table.0, table.1),
+    "v1" = vcombine_p8(table.2, table.3)
+);
+extend_lookup!(
+    vtbx4_s8,
+    table: int8x8x4_t,
+    int8x8_t,
+    int8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_s8(table.0, table.1),
+    "v1" = vcombine_s8(table.2, table.3)
+);
+extend_lookup!(
+    vtbx4_u8,
+    table: uint8x8x4_t,
+    uint8x8_t,
+    uint8x8_t,
+    "8b",
+    "v0.16b, v1.16b",
+    "v0" = vcombine_u8(table.0, table.1),
+    "v1" = vcombine_u8(table.2, table.3)
+);
