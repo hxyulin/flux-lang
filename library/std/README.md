@@ -113,7 +113,7 @@ static type of its argument.
 `collections` reexports BTreeMap, BTreeSet, BinaryHeap, LinkedList, VecDeque and
 `TryReserveError` from alloc. Vec's `try_reserve` and `try_reserve_exact` return capacity or
 allocation errors without changing existing elements when reservation fails.
-BTreeMap supports balanced removal with slot reuse, ordered keys/values,
+BTreeMap supports balanced removal, ordered keys/values,
 borrowed and mutable range iteration, entry insertion/mutation, collection from
 iterators and equality.
 `HashMap<K, V, S>` and `HashSet<T, S>` supply probing storage, borrowed lookup,

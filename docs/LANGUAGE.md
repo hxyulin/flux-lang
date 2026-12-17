@@ -1327,8 +1327,8 @@ entry insertion/mutation, `FromIterator`, equality, Debug, and `Clone` for
 cloneable keys/values without an `Ord` bound. Replacement
 retains the original key; maps built from iterators keep the last of equal
 keys, as std's do. Storage is a B-tree like std's, with up to 11 entries per
-node, whose nodes live in a vector and link by index; freed nodes are reused.
-Drops and clones visit entries in key order, as std's do. Range and allocator APIs, remaining entry conveniences,
+node, and every node is an allocation of its own that is freed with its last
+entry. Drops and clones visit entries in key order, as std's do. Range and allocator APIs, remaining entry conveniences,
 and `String::drain` remain unsupported. Collecting an owning iterator does not
 reuse its source allocation as rustc sometimes does, so capacities can differ in those
 cases; a panic inside `alloc` that rustc reports at its own

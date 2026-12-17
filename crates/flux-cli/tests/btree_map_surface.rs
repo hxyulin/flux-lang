@@ -1,4 +1,4 @@
-//! Ordered-map operations and allocation-slot reuse match Rust ownership rules.
+//! Ordered-map operations and node storage match Rust ownership rules.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod support;
 
