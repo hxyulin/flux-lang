@@ -1,6 +1,6 @@
 //! Scoped levels for compiler lints. Type errors and const-evaluation errors
 //! never pass through this policy.
-use crate::{FileId, ItemTree, ModuleId};
+use crate::{CrateId, FileId, ItemTree, ModuleId};
 use flux_syntax::{
     NodeId, SyntaxNode, TextRange,
     ast::{self, AstNode},
@@ -410,14 +410,17 @@ fn enabled(
 }
 
 impl ItemTree {
-    fn lint_files(
-        &self,
-        krate: Option<crate::CrateId>,
-    ) -> std::collections::BTreeMap<FileId, ModuleId> {
+    fn lint_files(&self, krate: Option<CrateId>) -> std::collections::BTreeMap<FileId, ModuleId> {
         let mut files = std::collections::BTreeMap::new();
-        let included = |owner| {
-            krate.is_none_or(|wanted| wanted == owner) && !self.artifact_files.contains_key(&owner)
-        };
+        // Most items are of crates that were read from archives.
+        let crates: Vec<bool> = (0..self.crates.len() as u32)
+            .map(CrateId)
+            .map(|owner| {
+                krate.is_none_or(|wanted| wanted == owner)
+                    && !self.artifact_files.contains_key(&owner)
+            })
+            .collect();
+        let included = |owner: CrateId| crates[owner.0 as usize];
         for (module, data) in self.modules.iter() {
             if included(data.krate) {
                 files.entry(data.file).or_insert(module);
