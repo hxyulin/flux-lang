@@ -259,13 +259,17 @@ fn build_and_check_file(
     let mut consts = ArenaMap::new();
     let mut unchecked = Vec::new();
     let mut closures = rustc_hash::FxHashMap::default();
-    let mut add_closures = |built: Vec<BuiltClosure>, queue: &mut Vec<FunctionId>| {
-        for closure in built {
-            let mut callees = closure.body.callees();
-            callees.extend(closure.body.object_methods(&hir.items));
-            for callee in callees {
+    // The callees whose targets are queued already.
+    let mut expanded = rustc_hash::FxHashSet::default();
+    let mut expand = |callees: &[FunctionId], queue: &mut Vec<FunctionId>| {
+        for &callee in callees {
+            if expanded.insert(callee) {
                 queue.extend(flux_ty::call_targets(&hir.items, callee));
             }
+        }
+    };
+    let mut add_closures = |built: Vec<BuiltClosure>| {
+        for closure in built {
             closures.insert((closure.id, closure.kind), closure.body);
             for (mode, shim) in closure.shims {
                 closures.insert((closure.id, mode), shim);
@@ -283,7 +287,9 @@ fn build_and_check_file(
                 built
             }
         };
-        add_closures(built.closures, &mut queue);
+        let closures = built.closures.iter().map(|closure| &closure.body);
+        expand(&references(&hir.items, closures), &mut queue);
+        add_closures(built.closures);
         diagnostics.extend(built.closure_errors);
         if !built.errors.is_empty() {
             unchecked.push(id);
@@ -316,8 +322,6 @@ fn build_and_check_file(
             .filter(|&id| hir.is_program(id)),
     );
     let mut bodies = FunctionBodies::default();
-    // The callees whose targets are queued already.
-    let mut expanded = rustc_hash::FxHashSet::default();
     let mut lent = rustc_hash::FxHashSet::default();
     let mut reused = rustc_hash::FxHashSet::default();
     // The queue decides the order of the bodies and of what they reach. The
@@ -357,11 +361,8 @@ fn build_and_check_file(
         // A staged suite's function is borrowed, and its body may never be read.
         if let Some(callees) = imported.and_then(|i| i.staged_callees(id)) {
             if lent.insert(id) {
-                for callee in callees {
-                    if expanded.insert(callee) {
-                        queue.extend(flux_ty::call_targets(&hir.items, callee));
-                    }
-                }
+                let callees: Vec<_> = callees.collect();
+                expand(&callees, &mut queue);
             }
             continue;
         }
@@ -375,6 +376,7 @@ fn build_and_check_file(
             continue;
         }
         // Checked below, after the patterns, unless it is shared.
+        let mut found = None;
         let (body, built_closures) = if provider.is_none()
             && let Some(checked) = supplied
                 .remove(&id)
@@ -393,21 +395,22 @@ fn build_and_check_file(
                     built
                 }
                 None => match ahead.remove(&id) {
-                    Some(built) => built,
+                    Some((built, references)) => {
+                        found = Some(references);
+                        built
+                    }
                     None => Built::function(hir, typed, id, strategy, imported),
                 },
             };
             (built.body, built.closures)
         };
-        let mut callees = body.callees();
-        callees.extend(body.object_methods(&hir.items));
-        for callee in callees {
-            if expanded.insert(callee) {
-                queue.extend(flux_ty::call_targets(&hir.items, callee));
-            }
-        }
-        // Its closures, innermost first, and what they call.
-        add_closures(built_closures, &mut queue);
+        // What it calls, and what its closures call, innermost first.
+        let found = found.unwrap_or_else(|| {
+            let closures = built_closures.iter().map(|closure| &closure.body);
+            references(&hir.items, std::iter::once(&body).chain(closures))
+        });
+        expand(&found, &mut queue);
+        add_closures(built_closures);
         bodies.insert(id, body);
     }
     // Code that type checking should have ruled out, in a program
@@ -530,45 +533,55 @@ fn build_and_check_file(
             &mut discriminants,
             imported,
         ));
-        // Enum sizes can depend on the discriminants just evaluated.
-        let checked = bodies
+        let checked: Vec<_> = bodies
             .iter()
-            .map(|(f, body)| (ClosureOwner::Function(f), body))
-            .chain(closures.iter().map(|((c, _), body)| (c.owner, body)))
-            .chain(
-                consts
-                    .iter()
-                    .map(|(c, body)| (ClosureOwner::Const(c), body)),
-            );
-        for (owner, body) in checked {
-            if shared(owner).is_some() {
-                continue;
+            .map(|(id, body)| (ClosureOwner::Function(id), body, true))
+            .chain(closures.iter().map(|((c, _), body)| (c.owner, body, true)))
+            // rustc lints associated constants even where they are unused.
+            .chain(consts.iter().map(|(id, body)| {
+                let associated = hir.items.consts[id].owner.is_some();
+                (ClosureOwner::Const(id), body, associated)
+            }))
+            .collect();
+        let (mut found, helpers) = share_checks(hir, typed, checked.len(), workers, |next| {
+            let mut found = Vec::new();
+            while let Some(job) = next() {
+                let (owner, body, linted) = checked[job];
+                // Enum sizes can depend on the discriminants just evaluated.
+                let transmutes = if shared(owner).is_none() {
+                    let parameters = closure_unsized_parameters(hir, owner);
+                    let sigs = &typed.sigs;
+                    crate::transmute::check(&hir.items, sigs, body, &parameters, &discriminants)
+                } else {
+                    Vec::new()
+                };
+                let mut lints = Vec::new();
+                if linted {
+                    crate::lint::check(body, &typed.sigs, &const_values, |name, diagnostic| {
+                        lints.push((name, diagnostic));
+                    });
+                }
+                if !transmutes.is_empty() || !lints.is_empty() {
+                    found.push((job, transmutes, lints));
+                }
             }
-            let parameters = closure_unsized_parameters(hir, owner);
+            found
+        });
+        for helper in helpers {
+            found.extend(helper.expect("MIR lint checker panicked"));
+        }
+        found.sort_unstable_by_key(|&(job, ..)| job);
+        for (job, transmutes, _) in &mut found {
+            let file = closure_loc(hir, checked[*job].0).file;
             diagnostics.extend(
-                crate::transmute::check(&hir.items, &typed.sigs, body, &parameters, &discriminants)
-                    .into_iter()
-                    .map(|d| flux_hir::Diagnostic {
-                        file: closure_loc(hir, owner).file,
-                        ..d
-                    }),
+                transmutes
+                    .drain(..)
+                    .map(|d| flux_hir::Diagnostic { file, ..d }),
             );
         }
-        // rustc lints associated constants even where they are unused.
-        let linted = bodies
-            .iter()
-            .map(|(id, body)| (hir.items.functions[id].loc, body))
-            .chain(
-                closures
-                    .iter()
-                    .map(|((c, _), body)| (closure_loc(hir, c.owner), body)),
-            )
-            .chain(consts.iter().filter_map(|(id, body)| {
-                let data = &hir.items.consts[id];
-                data.owner.map(|_| (data.loc, body))
-            }));
-        for (loc, body) in linted {
-            crate::lint::check(body, &typed.sigs, &const_values, |name, mut diagnostic| {
+        for (job, _, lints) in found {
+            let loc = closure_loc(hir, checked[job].0);
+            for (name, mut diagnostic) in lints {
                 use flux_hir::LintLevel;
                 diagnostic.file = loc.file;
                 match hir
@@ -585,7 +598,7 @@ fn build_and_check_file(
                     LintLevel::Warn => warnings.push(diagnostic),
                     LintLevel::Deny | LintLevel::Forbid => diagnostics.push(diagnostic),
                 }
-            });
+            }
         }
         let (unfulfilled_errors, unfulfilled_warnings) =
             hir.items.lint_expectation_diagnostics(crate::lint::NAMES);
@@ -629,9 +642,23 @@ fn build_and_check_file(
     mir
 }
 
+/// The functions that `bodies` call, name as values or put in vtables, in order
+/// and with repeats.
+fn references<'a>(
+    items: &flux_hir::ItemTree,
+    bodies: impl Iterator<Item = &'a Body>,
+) -> Vec<FunctionId> {
+    let mut found = Vec::new();
+    for body in bodies {
+        found.extend(body.callees());
+        found.extend(body.object_methods(items));
+    }
+    found
+}
+
 /// Builds the MIR of `functions` and their closures on `workers` threads, this
 /// one included, and on idle slots. Each result is what [`Built::function`]
-/// returns for the function, whichever thread builds it.
+/// returns for the function, whichever thread builds it, with its references.
 fn build_functions_ahead(
     hir: &Hir,
     typed: &TypedFile,
@@ -639,7 +666,7 @@ fn build_functions_ahead(
     strategy: crate::PanicStrategy,
     functions: &[FunctionId],
     workers: usize,
-) -> rustc_hash::FxHashMap<FunctionId, Built> {
+) -> rustc_hash::FxHashMap<FunctionId, (Built, Vec<FunctionId>)> {
     if functions.len() < 2 * MIN_BODY_CHECKS_PER_WORKER {
         return Default::default();
     }
@@ -652,7 +679,11 @@ fn build_functions_ahead(
         let mut built = Vec::new();
         while let Some(job) = next() {
             let id = queue[job];
-            built.push((id, Built::function(hir, typed, id, strategy, imported)));
+            let function = Built::function(hir, typed, id, strategy, imported);
+            let closures = function.closures.iter().map(|closure| &closure.body);
+            let bodies = std::iter::once(&function.body).chain(closures);
+            let references = references(&hir.items, bodies);
+            built.push((id, (function, references)));
         }
         built
     });

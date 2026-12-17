@@ -96,6 +96,30 @@ fn auto_trait_lifetimes_match_rustc() {
             "trait Marker {} struct W<T: ?Sized>(T); struct Outer<T>(T); unsafe impl Send for W<dyn Marker> {}",
             "fn test<'a>() { send::<Outer<Box<W<dyn Marker + 'a>>>>(); }",
         ),
+        (
+            "captured_references",
+            true,
+            "struct W<'a>(&'a u8); struct Outer<'a, T>(Vec<W<'a>>, T); fn pass<T: Send>(_: T) {}",
+            "fn test<'a>(value: &Outer<'a, u8>, text: &mut String) { pass(move || { text.push('x'); value.0.len() + usize::from(value.1) }); }",
+        ),
+        (
+            "captured_reference_static",
+            true,
+            "struct W<'a>(&'a u8); unsafe impl Send for W<'static> {} fn pass<T: Send>(_: T) {}",
+            "fn test(value: W<'static>, text: &str) { pass(move || { drop(value); text.len() }); }",
+        ),
+        (
+            "captured_reference_short",
+            false,
+            "struct W<'a>(&'a u8); unsafe impl Send for W<'static> {} fn pass<T: Send>(_: T) {}",
+            "fn test<'a>(value: W<'a>, text: &str) { pass(move || { drop(value); text.len() }); }",
+        ),
+        (
+            "captured_repeated_type_short",
+            false,
+            "use std::cell::Cell; struct W<A,B>(Cell<A>,Cell<B>); unsafe impl<T> Send for W<T,T> {} fn pass<T: Send>(_: T) {}",
+            "fn test<'a>(value: W<&'a u8, &'static u8>) { pass(move || drop(value)); }",
+        ),
     ] {
         let source =
             format!("{declaration}\nfn send<T: Send + ?Sized>() {{}}\n{usage}\nfn main() {{}}");
