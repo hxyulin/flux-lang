@@ -19,6 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::CallHints;
 use crate::digest::ShaHasher;
+use crate::lower::OwnDefinitions;
 use crate::summary::{self, Summaries};
 
 /// Upper bound on instructions copied for a generic or `#[inline]` template,
@@ -482,7 +483,28 @@ impl<'a> Partition<'a> {
             &is_local,
             &is_external,
         );
-        let pinned_unit = pins.any.then_some(count.get());
+        // Every executable of a package repeats most of what it takes from
+        // the libraries. Units that hold none of the executable's own code
+        // come out equal there, and compile once for all of them.
+        let own = program
+            .and_then(|program| program.own.as_ref())
+            .map(|own| own_symbols(own, &references, functions, &name));
+        let own_functions = own
+            .as_ref()
+            .map_or(0, |own| own[..functions].iter().filter(|&&own| own).count());
+        let own_units = own_functions
+            .div_ceil(FUNCTIONS_PER_OWN_UNIT)
+            .next_power_of_two()
+            .min(count.get());
+        let own_units = NonZeroUsize::new(own_units).filter(|_| own_functions > 0);
+        let placed = count.get() + own_units.map_or(0, NonZeroUsize::get);
+        // Whether an executable's own unit holds `symbol`.
+        let is_own = |symbol: usize| own_units.is_some() && own.as_ref().is_some_and(|o| o[symbol]);
+        let spread_symbol = |symbol: usize, key: &str| match own_units {
+            Some(units) if is_own(symbol) => count.get() + spread(key, units),
+            _ => spread(key, count),
+        };
+        let pinned_unit = pins.any.then_some(placed);
         let copied_data = |symbol: usize| {
             !pins.pinned[symbol]
                 && has(symbol, summary::COPIED).unwrap_or_else(|| {
@@ -496,27 +518,36 @@ impl<'a> Partition<'a> {
             _ => module.functions[symbol].num_values(),
         };
         let groups: Vec<Option<usize>> = parallel(symbols, |symbol| {
-            source_group(name(symbol)).map(|group| spread(group, count))
+            source_group(name(symbol)).map(|group| spread_symbol(symbol, group))
         });
-        let by_name = |symbol: usize| spread(name(symbol), count);
-        let (mut home, mut users) = place(&references, &groups, copied_data, by_name);
+        let by_name = |symbol: usize| spread_symbol(symbol, name(symbol));
+        // What the executable's own code uses has no effect on the place of
+        // a shared definition.
+        let counts = |user: usize, target: usize| is_own(target) || !is_own(user);
+        let (mut home, mut users) = place(&references, &groups, copied_data, counts, by_name);
         if copies.spread {
             // One entry point can pull thousands of generic instances into
             // the same unit, and each edit of it compiles them all. Keep
             // balanced groups together: scattering their callees duplicates
             // symbol strings and relocations across units.
-            let mut load = vec![0; count.get()];
+            let mut load = vec![0; placed];
             for &unit in &home[..functions] {
                 load[unit] += 1;
             }
-            let limit = 2 * functions.div_ceil(count.get());
+            let limit = 2 * (functions - own_functions).div_ceil(count.get());
+            let own_limit = own_units.map_or(0, |units| 2 * own_functions.div_ceil(units.get()));
             for (symbol, unit) in home[..functions].iter_mut().enumerate() {
+                let limit = if *unit < count.get() {
+                    limit
+                } else {
+                    own_limit
+                };
                 if load[*unit] > limit && groups[symbol].is_none() {
-                    *unit = spread(name(symbol), count);
+                    *unit = by_name(symbol);
                 }
             }
         }
-        let isolated_unit = count.get() + usize::from(pins.any);
+        let isolated_unit = placed + usize::from(pins.any);
         let mut units = isolated_unit + usize::from(isolated.is_some());
         if let Some(limit) = limit.filter(|_| isolated.is_none()) {
             // A group's instances follow it, so a few groups can fill a unit
@@ -524,7 +555,7 @@ impl<'a> Partition<'a> {
             // all, and a clean build waits for it. Split such a unit by the
             // module or type of each function. Instances again follow their
             // users, and what several parts use stays among those parts.
-            let mut load = vec![0usize; count.get()];
+            let mut load = vec![0usize; placed];
             for (function, &unit) in home[..functions].iter().enumerate() {
                 load[unit] += weight(function);
             }
@@ -551,7 +582,8 @@ impl<'a> Partition<'a> {
                 });
                 let whole = &home;
                 let among_parts = |symbol: usize| part(whole[symbol], name(symbol));
-                let (split, split_users) = place(&references, &groups, copied_data, among_parts);
+                let (split, split_users) =
+                    place(&references, &groups, copied_data, counts, among_parts);
                 home = split;
                 users = split_users;
                 units = first;
@@ -1269,11 +1301,13 @@ fn rename(module: &mut Module, new: impl Fn(&str) -> Option<String>) {
 ///
 /// Ordinary functions group by source module. A generic instance, and anything
 /// else without a source module, joins its users when they share a unit, or
-/// its only user. `spread` places the rest.
+/// its only user. `spread` places the rest. A symbol that refers to another is
+/// a user of it if `counts` says so.
 fn place(
     references: &[Vec<usize>],
     groups: &[Option<usize>],
     copied: impl Fn(usize) -> bool + Sync,
+    counts: impl Fn(usize, usize) -> bool,
     spread: impl Fn(usize) -> usize + Sync,
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1289,6 +1323,9 @@ fn place(
     while let Some(symbol) = pending.pop() {
         let from = groups[symbol].map_or(users[symbol], Users::Unit);
         for &target in &references[symbol] {
+            if !counts(symbol, target) {
+                continue;
+            }
             let merged = match (users[target], from) {
                 (Users::None, from) => from,
                 (old, from) if old == from => old,
@@ -1306,7 +1343,7 @@ fn place(
     let mut user = vec![(0usize, 0usize); references.len()];
     for (symbol, targets) in references.iter().enumerate() {
         for &target in targets {
-            if target != symbol {
+            if target != symbol && counts(symbol, target) {
                 user[target] = (user[target].0 + 1, symbol);
             }
         }
@@ -1326,6 +1363,72 @@ fn place(
         spread(symbol)
     });
     (home, user)
+}
+
+/// How many functions of the executable's own crate a unit of them holds, on
+/// average. The number of units doubles when they are more, so that an edit
+/// seldom moves functions between units.
+const FUNCTIONS_PER_OWN_UNIT: usize = 32;
+
+/// Which symbols belong to the executable's own crate: the definitions that
+/// name it, and the generated functions and constants that refer to one of
+/// those or that nothing else uses.
+fn own_symbols<'n>(
+    own: &OwnDefinitions,
+    references: &[Vec<usize>],
+    functions: usize,
+    name: &impl Fn(usize) -> &'n str,
+) -> Vec<bool> {
+    let mut is_own = own.functions.clone();
+    is_own.resize(references.len(), false);
+    // Functions and statics whose crates are known. The rest is generated.
+    let mut settled = vec![false; references.len()];
+    settled[..own.functions.len()].fill(true);
+    for symbol in functions..references.len() {
+        if own.statics.contains(name(symbol)) {
+            is_own[symbol] = true;
+            settled[symbol] = true;
+        } else if own.shared_statics.contains(name(symbol)) {
+            settled[symbol] = true;
+        }
+    }
+    loop {
+        let mut changed = false;
+        for symbol in own.functions.len()..references.len() {
+            if !settled[symbol] && references[symbol].iter().any(|&target| is_own[target]) {
+                is_own[symbol] = true;
+                settled[symbol] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut used = vec![false; references.len()];
+    for targets in references {
+        for &target in targets {
+            used[target] = true;
+        }
+    }
+    let mut pending: Vec<usize> = (0..references.len())
+        .filter(|&symbol| !is_own[symbol] && (settled[symbol] || !used[symbol]))
+        .collect();
+    for &symbol in &pending {
+        settled[symbol] = true;
+    }
+    while let Some(symbol) = pending.pop() {
+        for &target in &references[symbol] {
+            if !settled[target] {
+                settled[target] = true;
+                pending.push(target);
+            }
+        }
+    }
+    for symbol in 0..references.len() {
+        is_own[symbol] |= !settled[symbol];
+    }
+    is_own
 }
 
 /// The crate and top module of an ordinary function's symbol. Generic

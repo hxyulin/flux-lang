@@ -241,6 +241,20 @@ pub struct LoweredCrate {
     native_roots: Option<NativeRootPlan>,
     /// The summaries of a whole program that keeps them between builds.
     pub(crate) lazy: Option<lazy::Lazy>,
+    /// Which definitions name the executable's crate, in an optimized whole
+    /// program. The others are the same in every executable that uses them.
+    pub(crate) own: Option<OwnDefinitions>,
+}
+
+/// The definitions of a whole program that name the executable's crate.
+pub(crate) struct OwnDefinitions {
+    /// For each function of an instance and the entry point, which come
+    /// first in the module, whether it is one of them.
+    pub(crate) functions: Vec<bool>,
+    /// The statics of the executable's crate.
+    pub(crate) statics: FxHashSet<String>,
+    /// The other statics.
+    pub(crate) shared_statics: FxHashSet<String>,
 }
 
 /// Roots and admitted instances from a successful native executable build.
@@ -1855,6 +1869,7 @@ fn lower_inner(
             library,
             native_roots,
             lazy: None,
+            own: None,
         });
     }
     let mut ctx = Ctx::new(inputs, &symbols, &names);
@@ -1898,6 +1913,7 @@ fn lower_inner(
             library: None,
             native_roots: None,
             lazy: None,
+            own: None,
         });
     }
     let defer_imports = compilation.is_some_and(|c| matches!(c.kind, OutputKind::Library(_)));
@@ -1984,6 +2000,28 @@ fn lower_inner(
     );
     check_decoded(mir)?;
     let instance_functions = module.functions.len();
+    let mut own = (program.is_some() && optimized).then(|| {
+        let shared = shared::SharedInstances::new(items, &main_crate);
+        let mut functions = Vec::with_capacity(instance_functions + 1);
+        for &instance in &owned {
+            let count = 1 + usize::from(ctx.has_pointer_wrapper(instance));
+            functions.extend(std::iter::repeat_n(!shared.is_shared(instance), count));
+        }
+        let names = |own: bool| {
+            (statics.iter())
+                .filter(|&(&id, _)| {
+                    let krate = items.modules[items.consts[id].loc.module].krate;
+                    (krate == main_crate[0]) == own
+                })
+                .map(|(_, name)| name.clone())
+                .collect()
+        };
+        OwnDefinitions {
+            functions,
+            statics: names(true),
+            shared_statics: names(false),
+        }
+    });
     if !deferred_inline.is_empty() {
         inline_copies = used_inline_copies(&mut ctx, &module.functions, &deferred_inline);
     }
@@ -2111,6 +2149,9 @@ fn lower_inner(
             rust_entry = Some(symbols.function(id).name.clone());
         }
         module.functions.push(entry);
+        if let Some(own) = &mut own {
+            own.functions.push(true);
+        }
     }
     // Workers may have made the same object; a definition replaces declarations.
     ctx.data
@@ -2177,6 +2218,7 @@ fn lower_inner(
         library,
         native_roots,
         lazy,
+        own,
     })
 }
 

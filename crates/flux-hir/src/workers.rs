@@ -121,6 +121,28 @@ pub fn borrow(timeout: Duration) -> Option<Borrowed> {
     })
 }
 
+/// Runs `wait` while the other jobs of the crate graph can borrow the `slots`
+/// that this one reserved.
+pub fn lend<T>(slots: usize, wait: impl FnOnce() -> T) -> T {
+    struct Reclaim(usize);
+    impl Drop for Reclaim {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                reserve(self.0);
+            }
+        }
+    }
+    let lent = {
+        let mut pool = pool();
+        let lent = slots.min(pool.reserved);
+        pool.reserved -= lent;
+        lent
+    };
+    RETURNED.notify_all();
+    let _reclaim = Reclaim(lent);
+    wait()
+}
+
 /// Threads that lowering and one backend unit can use well.
 const MOST_THREADS: usize = 8;
 
@@ -316,6 +338,23 @@ mod tests {
         assert_eq!(with_limit(2, threads), 4);
         assert_eq!(pool().borrowed, 0);
         assert_eq!(with_limit(MOST_THREADS + 1, threads), MOST_THREADS + 1);
+    }
+
+    #[test]
+    fn a_job_lends_its_slots_while_it_waits() {
+        let _graph = GRAPH.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Duration::ZERO;
+        assert!(lend(2, || borrow(now).is_none()), "no graph is building");
+        let _pool = open_pool(3);
+        reserve(3);
+        assert!(borrow(now).is_none());
+        let idle = lend(2, || {
+            let slots = [borrow(now), borrow(now), borrow(now)];
+            slots.iter().flatten().count()
+        });
+        assert_eq!(idle, 2);
+        assert!(borrow(now).is_none(), "the job has its slots again");
+        assert_eq!(pool().reserved, 3);
     }
 
     #[test]

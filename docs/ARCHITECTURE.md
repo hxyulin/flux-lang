@@ -200,6 +200,24 @@ indirect signatures, and validates object bytes before reuse. Opaque assembly
 and debug context keep one module and decline this cache. Each unit retains only
 its latest cached object.
 
+Executables of a package repeat most of what they take from libraries. Their
+whole programs keep compiled units in one store per output directory
+(`flux-driver/src/backend_units/store.rs`), each under its key, so a program
+finds the units that another one compiled. Programs that compile at the same
+time claim the units that are missing: the first one compiles a unit, and the
+others compile what nobody claimed, then give their job slots to the pool while
+they wait. An object ends in its own hash, which each use checks. A list per
+executable names its units. The last program of a process that closes the store
+removes the objects that no list names.
+
+In an optimized whole program, what names the executable's own crate has units
+of its own, one for every 32 such functions, rounded up to a power of two. This
+covers the instances over its types and the constants and generated functions
+that only its code uses. What its code refers to has no effect on the place of
+the other definitions, so executables that use the same part of their libraries
+get equal units. Of 129 units in each of six test executables of
+`regex-automata`, 128 are the same.
+
 A large whole program splits after lowering (`flux-codegen/src/partition.rs`),
 and so do large library objects, the own object of an executable linked with
 dependency objects, and that executable's object of dependency instances. A

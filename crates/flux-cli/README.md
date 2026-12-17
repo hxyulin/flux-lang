@@ -268,7 +268,9 @@ Native linker requests stay in the artifact graph. Binaries with build-script
 linker requests, and all release binaries, lower the whole program from
 checked-MIR dependency artifacts. A program of at least 4096 functions then
 compiles as 64 units in parallel, and one of at least 512 in release as 128.
-`<executable>.backend-units` keeps each unit's object for the next build. Units
+`.backend-units`, beside the executables, keeps each unit's object for the next
+build and for the other executables that need the same unit. In release, the code
+of the executable's own crate has units of its own, in addition to those. Units
 copy the small functions they call, so inlining still crosses crates. In
 release that is functions of up to 96 instructions, 64 calls deep. A program of
 100,000 functions or more copies less, up to 64 instructions and 8 calls deep,

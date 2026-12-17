@@ -5,8 +5,29 @@
 ))]
 mod support;
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+/// The units that the whole program at `executable` lists in the store of its
+/// directory. Each is the hash that names the unit's object.
+fn listed_units(executable: &Path) -> BTreeSet<[u8; 32]> {
+    let name = executable.file_name().unwrap().to_str().unwrap();
+    let list = executable.with_file_name(format!(".backend-units/{name}.units"));
+    let bytes = std::fs::read(list).unwrap();
+    let (units, rest) = bytes.as_chunks::<32>();
+    assert!(rest.is_empty());
+    units.iter().copied().collect()
+}
+
+/// The objects in the store of `directory`.
+fn stored_objects(directory: &Path) -> Vec<PathBuf> {
+    (std::fs::read_dir(directory.join(".backend-units")).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension() == Some("o".as_ref()))
+        .collect()
+}
 
 #[test]
 fn partitioned_aggregate_calls_data_vtables_and_drop_match_rustc() {
@@ -397,14 +418,13 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
         let actual = Command::new(&executable).output().unwrap();
         assert_eq!(actual.status.code(), expected.status.code(), "{name}");
         assert_eq!(actual.stdout, expected.stdout, "{name}");
-        // Each unit has one object and one record: eight units, and the
-        // parts of those over the limit.
-        let units = std::fs::read_dir(executable.with_extension("backend-units")).unwrap();
-        let files = units.count();
+        // Eight units, those of the program's own crate, and the parts of
+        // those over the limit.
+        let units = listed_units(&executable).len();
         if unit_values.is_some() {
-            assert!(files > 16 && files.is_multiple_of(2), "{name}: {files}");
+            assert!(units > 16, "{name}: {units}");
         } else {
-            assert_eq!(files, 16, "{name}");
+            assert!((9..=16).contains(&units), "{name}: {units}");
         }
     }
     let (name, _) = programs[0];
@@ -434,7 +454,7 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
         .parse()
         .unwrap();
     assert!(reused < units, "{stderr}");
-    assert_eq!(units > 8, unit_values.is_some(), "{stderr}");
+    assert_eq!(units > 16, unit_values.is_some(), "{stderr}");
 }
 
 /// A whole program in units keeps a summary of each lowered instance. After
@@ -689,21 +709,35 @@ fn pinned_unit_survives_edits(
             .map(|rest| rest[..rest.find(',').unwrap()].to_owned())
     };
     build(text, expected);
-    // Eight requested units and the pinned one, each an object and a record.
-    let units = std::fs::read_dir(executable.with_extension("backend-units")).unwrap();
-    assert_eq!(units.count(), 18, "{name}");
+    // Eight requested units and the pinned one. An optimized whole program
+    // also has units of its own crate.
+    let units = if release || whole {
+        listed_units(&executable).len()
+    } else {
+        // Each is an object and a record.
+        let files = std::fs::read_dir(executable.with_extension("backend-units")).unwrap();
+        files.count() / 2
+    };
+    if release {
+        assert!((10..=17).contains(&units), "{name}: {units}");
+    } else {
+        assert_eq!(units, 9, "{name}");
+    }
     let mut source = text.to_owned();
     for &(from, to, expected, pinned_only) in edits {
         assert!(source.contains(from), "{from}");
         source = source.replace(from, to);
         let reused = build(&source, expected).unwrap_or_else(|| panic!("{name}: {from}"));
         let (reused, total) = reused.split_once('/').unwrap();
-        assert_eq!(total, "9", "{name}: {from}");
+        assert_eq!(total, units.to_string(), "{name}: {from}");
         let reused: usize = reused.parse().unwrap();
         if pinned_only {
-            assert_eq!(reused, 8, "{name}: {from}");
+            assert_eq!(reused, units - 1, "{name}: {from}");
         } else {
-            assert!((5..9).contains(&reused), "{name}: {from}: {reused}");
+            assert!(
+                (units - 4..units).contains(&reused),
+                "{name}: {from}: {reused}"
+            );
         }
     }
 }
@@ -801,10 +835,158 @@ fn executable_units_keep_their_objects_across_edits_elsewhere() {
     // Symbols are named by the crate's identity, not its source, so a
     // comment changes no unit.
     let comment = build(&format!("{source}// comment\n"), b"70 2\n");
-    assert_eq!(comment.as_deref(), Some("8/8"));
+    let comment = comment.unwrap();
+    let (reused, total) = comment.split_once('/').unwrap();
+    assert_eq!(reused, total);
     let body = build(&source.replace("x * 7", "x * 9"), b"90 2\n").unwrap();
     let reused: usize = body.split('/').next().unwrap().parse().unwrap();
     assert!(reused >= 5, "{body}");
+}
+
+/// Executables of a package compile the units they have in common once, also
+/// when they build at the same time, and an edit of one leaves the others'.
+#[test]
+fn executables_of_a_package_share_the_units_of_their_libraries() {
+    let scratch = support::scratch::Scratch::new(std::env::temp_dir().join("flux-shared-units"));
+    let root = scratch.path();
+    std::fs::create_dir_all(root.join("src/bin")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='shared-units'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version=4\n[[package]]\nname='shared-units'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    let library = "pub fn words(text: &str) -> Vec<String> { \
+                       let mut words: Vec<_> = text.split(' ').map(str::to_owned).collect(); \
+                       words.sort(); words }\n\
+                   pub fn total(values: &[f64]) -> f64 { values.iter().map(|v| v * 2.0).sum() }\n";
+    std::fs::write(root.join("src/lib.rs"), library).unwrap();
+    // Each has a type of its own, so some instances differ, and the last one
+    // uses less of the library.
+    let program = |word: &str, both: bool| {
+        let total = match both {
+            true => "shared_units::total(&[1.5, 2.5])",
+            false => "0.5",
+        };
+        format!(
+            "#[derive(Debug, Clone, PartialEq)] struct Own(String);\n\
+             fn main() {{ let own: Vec<Own> = shared_units::words(\"b a {word}\")\n\
+                 .into_iter().map(Own).collect();\n\
+                 println!(\"{{own:?}} {{}}\", {total}); }}\n"
+        )
+    };
+    let names = ["first", "second", "third"];
+    let source = |name: &str| root.join(format!("src/bin/{name}.rs"));
+    for name in names {
+        std::fs::write(source(name), program(name, name != "third")).unwrap();
+    }
+    let release = root.join("target/flux/release");
+    let run = |name: &str| {
+        let output = Command::new(release.join(name)).output().unwrap();
+        support::oracle::success(&output, name);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let run_build = |arguments: &[&str]| {
+        support::process::run(
+            Command::new(env!("CARGO_BIN_EXE_flux"))
+                .args(["build", "--offline", "--release", "--manifest-path"])
+                .arg(root.join("Cargo.toml"))
+                .args(arguments)
+                .env("FLUX_BACKEND_UNITS", "16"),
+            root,
+            "build",
+            Duration::from_secs(300),
+        )
+        .completed()
+    };
+    let build = |arguments: &[&str]| {
+        let output = run_build(arguments);
+        support::oracle::success(&output, "executables that share units");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let stored = || {
+        let lists = names.map(|name| listed_units(&release.join(name)));
+        let all: BTreeSet<_> = lists.iter().flatten().copied().collect();
+        assert_eq!(stored_objects(&release).len(), all.len());
+        lists
+    };
+    // Six jobs build two executables beside each other.
+    build(&["-j6"]);
+    for name in names {
+        let total = if name == "third" { "0.5" } else { "8" };
+        let expected = format!("[Own(\"a\"), Own(\"b\"), Own(\"{name}\")] {total}\n");
+        assert_eq!(run(name), expected);
+    }
+    let first = stored();
+    let shared = first[0].intersection(&first[1]).count();
+    assert!(shared >= 12, "{shared} of {}", first[0].len());
+    assert!(first[0] != first[1]);
+    // Every executable alone gets the units it got beside the others.
+    std::fs::remove_dir_all(&release).unwrap();
+    for name in ["third", "second", "first"] {
+        let log = build(&["-j1", "--bin", name]);
+        assert!(log.contains(&format!("Compiling {name}")), "{log}");
+    }
+    assert_eq!(stored(), first);
+
+    // The edit of one executable replaces its units only.
+    let text = program("edited", true);
+    std::fs::write(source("second"), &text).unwrap();
+    build(&["-j6"]);
+    assert_eq!(
+        run("second"),
+        "[Own(\"a\"), Own(\"b\"), Own(\"edited\")] 8\n"
+    );
+    let edited = stored();
+    assert_eq!((&edited[0], &edited[2]), (&first[0], &first[2]));
+    assert!(edited[1] != first[1]);
+
+    // A damaged object compiles again.
+    for object in stored_objects(&release) {
+        let mut bytes = std::fs::read(&object).unwrap();
+        bytes[8] ^= 0x55;
+        std::fs::write(object, bytes).unwrap();
+    }
+    std::fs::write(source("second"), text.replace("edited", "final")).unwrap();
+    build(&["-j6"]);
+    assert_eq!(
+        run("second"),
+        "[Own(\"a\"), Own(\"b\"), Own(\"final\")] 8\n"
+    );
+
+    // Executables do not wait for ever for a library that does not compile,
+    // and an error in any of them fails the build.
+    let path = root.join("src/lib.rs");
+    for (path, text) in [
+        (path.clone(), library.to_owned()),
+        (source("first"), program("first", true)),
+        (source("third"), program("third", false)),
+    ] {
+        std::fs::write(
+            &path,
+            text.replace("let mut", "let")
+                .replace("let own:", "let own: &"),
+        )
+        .unwrap();
+        let output = run_build(&["-j6"]);
+        assert!(!output.status.success(), "{}", path.display());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(log.contains("error"), "{log}");
+        std::fs::write(&path, text).unwrap();
+        build(&["-j6"]);
+        assert_eq!(run("first"), "[Own(\"a\"), Own(\"b\"), Own(\"first\")] 8\n");
+    }
+    // An edit of the library reaches all of them.
+    std::fs::write(&path, library.replace("v * 2.0", "v * 4.0")).unwrap();
+    build(&["-j6"]);
+    for (name, total) in [("first", "16"), ("second", "16"), ("third", "0.5")] {
+        assert!(run(name).ends_with(&format!("] {total}\n")), "{name}");
+    }
+    stored();
 }
 
 #[test]
@@ -978,7 +1160,8 @@ fn split_libraries_publish_metadata_early_and_link_every_unit() {
         archive.object
     };
     let whole = release(None, Some("4"));
-    assert!(whole.contains("backend units reused: 0/4"), "{whole}");
+    // Four units, and one for the program's own crate.
+    assert!(whole.contains("backend units reused: 0/5"), "{whole}");
     assert!(object().is_none(), "nothing links the library's object");
 
     // The executable's dependency starts its backend after publishing its

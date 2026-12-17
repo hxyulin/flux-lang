@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use flux_metadata::flib;
 use flux_metadata::flib::ArchiveIndex;
 
+mod store;
+
 const VARIABLE: &str = "FLUX_BACKEND_UNITS";
 const VALUES_VARIABLE: &str = "FLUX_BACKEND_UNIT_VALUES";
 const SUMMARIES_VARIABLE: &str = "FLUX_LOWERING_SUMMARIES";
@@ -389,8 +391,10 @@ pub(crate) fn compile(
                                         panic_strategy,
                                     )
                                 });
-                            let cached =
-                                entry.as_ref().and_then(Entry::read).map(|(bytes, _)| bytes);
+                            let cached = entry
+                                .as_ref()
+                                .and_then(|entry| entry.read(None))
+                                .map(|(bytes, _)| bytes);
                             let hit = cached.is_some();
                             let result = if let Some(bytes) = cached {
                                 Ok(bytes)
@@ -632,7 +636,11 @@ pub(crate) fn compile_program_files(
     } else {
         None
     };
-    if cached {
+    // Other executables of the package can use the units of a whole program.
+    let store = matches!(kind, Program::Whole { .. })
+        .then(|| store::Store::open(output).map_err(|e| e.to_string()))
+        .transpose()?;
+    if cached && store.is_none() {
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     }
     let compiler = flux_metadata::flib::compiler_identity()?;
@@ -650,13 +658,15 @@ pub(crate) fn compile_program_files(
                     archive: output.to_owned(),
                     range: ranges.as_ref().map(|ranges| ranges[unit].clone()),
                 };
+            } else if store.is_some() {
+                entry.object = UnitObject::Stored;
             }
             Some(entry)
         })
         .collect();
     let planned = start.elapsed();
     let workers = flux_codegen::workers::limit().get();
-    let read_entry = |entry: &Option<Entry>| entry.as_ref()?.read();
+    let read_entry = |entry: &Option<Entry>| entry.as_ref()?.read(store.as_ref());
     let read: Vec<Option<(Vec<u8>, [u8; 32])>> = if !cached || workers <= 1 || entries.len() <= 1 {
         entries.iter().map(read_entry).collect()
     } else {
@@ -700,6 +710,11 @@ pub(crate) fn compile_program_files(
     };
     let isolated = program.isolates_entry_of(lowered);
     let record = lowered.summarize(&program);
+    // The units this program promised to compile, and those that another
+    // program compiles.
+    let mut claims: Vec<Mutex<Option<store::Pending>>> =
+        (0..objects.len()).map(|_| Mutex::new(None)).collect();
+    let mut awaited = Vec::new();
     let move_definitions = match kind {
         Program::DependencySpecializations | Program::RegistryInstances => true,
         Program::Library => !lowered.can_retain_library_code(),
@@ -759,6 +774,26 @@ pub(crate) fn compile_program_files(
                 writers.push(writer);
             }
         }
+        // Executables that compile at the same time divide the units they
+        // share. Nothing after this point makes a new plan, so a program
+        // breaks its promises only when its build fails.
+        if let Some(store) = &store {
+            missing.retain(|&(_, unit)| {
+                let Some(entry) = &entries[unit] else {
+                    return true;
+                };
+                match store.claim(entry.key) {
+                    store::Claim::Compile(pending) => {
+                        claims[unit] = Mutex::new(Some(pending));
+                        true
+                    }
+                    store::Claim::Wait(waiting) => {
+                        awaited.push((unit, waiting));
+                        false
+                    }
+                }
+            });
+        }
         let module = lowered.take_module_for_units();
         let units = plan.move_modules(module, missing.iter().map(|&(_, unit)| unit));
         if timings {
@@ -786,8 +821,13 @@ pub(crate) fn compile_program_files(
                 begin.elapsed()
             );
         }
-        let file = match (&result, &entries[unit]) {
-            (Ok(object), Some(entry)) => entry.record(object),
+        let claim = claims[unit].lock().expect("claim lock poisoned").take();
+        let file = match (&result, &entries[unit], claim) {
+            (Ok(object), _, Some(claim)) => {
+                claim.finish(object);
+                None
+            }
+            (Ok(object), Some(entry), None) => entry.record(object),
             _ => None,
         };
         results
@@ -839,6 +879,31 @@ pub(crate) fn compile_program_files(
         objects[unit] = Some(result.map_err(|e| e.to_string())?);
         files[unit] = file;
     }
+    // Every unit this program promised is done, so programs that wait for
+    // each other's units cannot wait for ever. Others compile meanwhile.
+    if !awaited.is_empty() {
+        let begin = std::time::Instant::now();
+        let waited = awaited.len();
+        flux_codegen::workers::lend(workers, || {
+            for (unit, waiting) in awaited {
+                let object = waiting.object().ok_or(
+                    "another executable of this build could not compile a unit that both use",
+                )?;
+                objects[unit] = Some(object);
+            }
+            Ok::<_, String>(())
+        })?;
+        if timings {
+            eprintln!(
+                "waited {:.2?} for {waited} units of other executables",
+                begin.elapsed()
+            );
+        }
+    }
+    if let Some(store) = &store {
+        let keys: Vec<_> = entries.iter().flatten().map(|entry| entry.key).collect();
+        store.keep(&keys);
+    }
     if timings || missing.len() < objects.len() {
         eprintln!(
             "backend units reused: {}/{}, {functions} functions, planned in {planned:.2?}, total {:.2?}",
@@ -855,7 +920,7 @@ pub(crate) fn compile_program_files(
         .zip(files)
         .map(|(entry, hash)| match &entry.as_ref()?.object {
             UnitObject::File(path) => Some((path.clone(), hash?)),
-            UnitObject::Member { .. } => None,
+            UnitObject::Member { .. } | UnitObject::Stored => None,
         })
         .collect();
     match units {
@@ -916,6 +981,8 @@ enum UnitObject {
         archive: PathBuf,
         range: Option<std::ops::Range<usize>>,
     },
+    /// In the store of the output directory, under the unit's key.
+    Stored,
 }
 
 struct Entry {
@@ -973,7 +1040,10 @@ impl Entry {
     }
 
     /// The cached object and its hash, when its key matches.
-    fn read(&self) -> Option<(Vec<u8>, [u8; 32])> {
+    fn read(&self, store: Option<&store::Store>) -> Option<(Vec<u8>, [u8; 32])> {
+        if let UnitObject::Stored = &self.object {
+            return Some((store?.read(&self.key)?, self.key));
+        }
         let record: Record = serde_json::from_slice(&std::fs::read(&self.metadata).ok()?).ok()?;
         if record.key != self.key {
             return None;
@@ -985,6 +1055,7 @@ impl Entry {
                 let mut file = std::fs::File::open(archive).ok()?;
                 ArchiveIndex::read_member(&mut file, range).ok()?
             }
+            UnitObject::Stored => return None,
         };
         (blake3::hash(&bytes).as_bytes() == &record.object).then_some((bytes, record.object))
     }
@@ -1000,6 +1071,7 @@ impl Entry {
         let result = match &self.object {
             UnitObject::File(path) => flib::write_cache(path, bytes),
             UnitObject::Member { .. } => Ok(()),
+            UnitObject::Stored => return None,
         }
         .and_then(|()| {
             let metadata =
@@ -1043,11 +1115,11 @@ mod tests {
         };
         for (index, object) in objects.iter().enumerate() {
             let entry = unit(index, [1; 32]);
-            assert!(entry.read().is_none());
+            assert!(entry.read(None).is_none());
             entry.record(object).unwrap();
             assert!(!scratch.path().join(format!("unit-{index}.o")).exists());
-            assert_eq!(entry.read().unwrap().0, *object);
-            assert!(unit(index, [2; 32]).read().is_none());
+            assert_eq!(entry.read(None).unwrap().0, *object);
+            assert!(unit(index, [2; 32]).read(None).is_none());
         }
 
         // Pause publication between the record and archive writes. A reader
@@ -1055,27 +1127,27 @@ mod tests {
         let mut old = std::fs::File::open(&archive).unwrap();
         let next = unit(0, [2; 32]);
         next.record(b"new").unwrap();
-        assert!(next.read().is_none());
+        assert!(next.read(None).is_none());
         packed[units[0].clone()].copy_from_slice(b"new");
         flib::write_cache(&archive, &packed).unwrap();
         assert_eq!(
             ArchiveIndex::read_member(&mut old, &units[0]).unwrap(),
             b"odd"
         );
-        assert_eq!(next.read().unwrap().0, b"new");
+        assert_eq!(next.read(None).unwrap().0, b"new");
 
         // The graph can change while individual units remain identical.
         packed[0] ^= 1;
         packed[units[0].start] ^= 1;
         std::fs::write(&archive, &packed).unwrap();
-        assert!(next.read().is_none());
-        assert_eq!(unit(1, [1; 32]).read().unwrap().0, objects[1]);
+        assert!(next.read(None).is_none());
+        assert_eq!(unit(1, [1; 32]).read(None).unwrap().0, objects[1]);
 
         std::fs::write(&archive, &packed[..packed.len() - 1]).unwrap();
         assert!(ranges(&archive).is_none());
-        assert!(unit(1, [1; 32]).read().is_none());
+        assert!(unit(1, [1; 32]).read(None).is_none());
         std::fs::remove_file(&archive).unwrap();
-        assert!(unit(1, [1; 32]).read().is_none());
+        assert!(unit(1, [1; 32]).read(None).is_none());
     }
 
     #[test]
