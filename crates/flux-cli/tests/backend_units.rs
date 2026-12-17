@@ -340,11 +340,17 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
         "fn main(){println!(\"cargo:rustc-link-search=native={}\",std::env::var(\"CARGO_MANIFEST_DIR\").unwrap());}",
     )
     .unwrap();
+    // The edit only changes a value. With another function, one of these few
+    // units can pass twice its share and give functions to all the others.
+    let abi = include_str!("../../../tests/run/backend_partition_abi.rs");
+    let editable = format!("{abi}\nfn edited() -> i32 {{ 7 }}\n").replacen(
+        "fn main() {",
+        "fn main() { assert!(std::hint::black_box(edited()) > 5);",
+        1,
+    );
+    assert!(editable.contains("black_box(edited())"));
     let programs = [
-        (
-            "abi",
-            include_str!("../../../tests/run/backend_partition_abi.rs"),
-        ),
+        ("abi", editable.as_str()),
         (
             "constants",
             include_str!("../../../tests/run/private_constants.rs"),
@@ -401,14 +407,11 @@ fn optimized_whole_programs(directory: &str, unit_values: Option<&str>) {
             assert_eq!(files, 16, "{name}");
         }
     }
-    let (name, text) = programs[0];
-    let edited = format!("fn added() -> i32 {{ 7 }}\n{text}").replacen(
-        "fn main() {",
-        "fn main() {\n    assert_eq!(std::hint::black_box(added()), 7);",
-        1,
-    );
-    assert!(edited.contains("black_box(added())"));
-    std::fs::write(root.join(format!("src/bin/{name}.rs")), edited).unwrap();
+    let (name, _) = programs[0];
+    let source = root.join(format!("src/bin/{name}.rs"));
+    let edited = std::fs::read_to_string(&source).unwrap();
+    assert!(edited.contains("{ 7 }"));
+    std::fs::write(source, edited.replace("{ 7 }", "{ 9 }")).unwrap();
     let stderr = build();
     let reused: usize = stderr
         .lines()
