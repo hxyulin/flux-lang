@@ -699,6 +699,7 @@ impl core::borrow::BorrowMut<str> for String {
 }
 
 impl core::hash::Hash for String {
+    #[inline(always)]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         core::hash::Hash::hash(self.as_str(), state);
     }

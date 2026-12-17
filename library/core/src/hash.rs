@@ -113,6 +113,11 @@ pub trait Hasher {
     }
 
     /// Feeds it a string: its bytes, then `0xff`, which no UTF-8 has.
+    ///
+    /// What only passes a string on is always inlined, so that a hasher decides
+    /// about its own `write`. With that inlined into it, such a function was
+    /// often too large to be inlined itself.
+    #[inline(always)]
     fn write_str(&mut self, s: &str) {
         self.write(s.as_bytes());
         self.write_u8(0xff);
@@ -124,6 +129,7 @@ impl<H: Hasher + ?Sized> Hasher for &mut H {
     fn finish(&self) -> u64 {
         (**self).finish()
     }
+    #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         (**self).write(bytes)
     }
@@ -179,6 +185,7 @@ impl<H: Hasher + ?Sized> Hasher for &mut H {
     fn write_length_prefix(&mut self, len: usize) {
         (**self).write_length_prefix(len)
     }
+    #[inline(always)]
     fn write_str(&mut self, s: &str) {
         (**self).write_str(s)
     }
@@ -397,6 +404,7 @@ impl Hash for char {
 }
 
 impl Hash for str {
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_str(self);
     }
@@ -558,12 +566,14 @@ impl<T: Hash, const N: usize> Hash for [T; N] {
 }
 
 impl<T: ?Sized + Hash> Hash for &T {
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         (**self).hash(state);
     }
 }
 
 impl<T: ?Sized + Hash> Hash for &mut T {
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         (**self).hash(state);
     }
