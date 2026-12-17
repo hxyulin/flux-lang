@@ -104,6 +104,29 @@ impl LineIndex {
 }
 
 impl SourceFile {
+    /// A source that an artifact keeps for diagnostics, without its syntax.
+    pub(crate) fn from_metadata(
+        path: PathBuf,
+        text: Arc<str>,
+        edition: flux_syntax::Edition,
+        range_base: u32,
+        expansion_of: Option<FileId>,
+    ) -> Self {
+        static EMPTY_PARSE: OnceLock<Parse> = OnceLock::new();
+        Self {
+            diagnostic_text: Some(text),
+            body_syntax: None,
+            path,
+            edition,
+            range_base,
+            parse: EMPTY_PARSE
+                .get_or_init(|| flux_syntax::parse_source_file(""))
+                .clone(),
+            expansion_of,
+            lines: OnceLock::new(),
+        }
+    }
+
     fn parse(path: PathBuf, text: String, edition: flux_syntax::Edition) -> Self {
         Self {
             diagnostic_text: None,
@@ -1442,36 +1465,42 @@ impl SourceDb {
         text: impl Into<Arc<str>>,
         edition: flux_syntax::Edition,
     ) -> FileId {
-        static EMPTY_PARSE: OnceLock<Parse> = OnceLock::new();
         let id = FileId(self.files.len() as u32);
-        self.files.push(Arc::new(SourceFile {
-            diagnostic_text: Some(text.into()),
-            body_syntax: None,
-            path,
-            edition,
-            range_base: 0,
-            parse: EMPTY_PARSE
-                .get_or_init(|| flux_syntax::parse_source_file(""))
-                .clone(),
-            expansion_of: None,
-            lines: OnceLock::new(),
-        }));
+        let file = SourceFile::from_metadata(path, text.into(), edition, 0, None);
+        self.files.push(Arc::new(file));
         id
     }
 
-    /// Assigns an included artifact source fresh coordinates in this compilation.
+    /// Reserves the identifier of an artifact source that another thread reads.
+    /// The file is empty until [`SourceDb::set_metadata_source`].
+    pub(crate) fn reserve_metadata_source(&mut self) -> FileId {
+        static EMPTY: OnceLock<Arc<SourceFile>> = OnceLock::new();
+        let empty = EMPTY.get_or_init(|| {
+            let (path, edition) = (PathBuf::new(), flux_syntax::Edition::E2024);
+            Arc::new(SourceFile::from_metadata(path, "".into(), edition, 0, None))
+        });
+        let id = FileId(self.files.len() as u32);
+        self.files.push(empty.clone());
+        id
+    }
+
+    pub(crate) fn set_metadata_source(&mut self, id: FileId, file: Arc<SourceFile>) {
+        self.files[id.0 as usize] = file;
+    }
+
+    /// Assigns an included artifact source of `length` bytes fresh coordinates
+    /// in this compilation.
     pub(crate) fn allocate_metadata_include(
         &mut self,
-        id: FileId,
+        length: usize,
     ) -> Result<u32, crate::flib::Error> {
-        let size = u32::try_from(self.file(id).text().len())
+        let size = u32::try_from(length)
             .map_err(|_| crate::flib::Error("included source is too large"))?;
         let base = self.next_include_offset;
         self.next_include_offset = base
             .checked_add(size)
             .and_then(|end| end.checked_add(1))
             .ok_or(crate::flib::Error("included source coordinate overflow"))?;
-        Arc::make_mut(&mut self.files[id.0 as usize]).range_base = base;
         Ok(base)
     }
 

@@ -947,11 +947,11 @@ impl DecodedSignatureRows {
         signatures
     }
 
-    /// Publishes records in dependency order, after their HIR is available.
-    pub fn append(self, sigs: &mut Signatures, items: &ItemTree) {
+    /// Publishes records in dependency order. After the last of them, and
+    /// before any lookup, call [`Signatures::append_flib_indexes`].
+    pub fn append(self, sigs: &mut Signatures) {
         self.move_into(sigs);
         sigs.projecting_structs = Default::default();
-        sigs.append_flib_indexes(items);
     }
 
     fn move_into(self, sigs: &mut Signatures) {
@@ -1170,7 +1170,9 @@ impl Signatures {
         Ok(())
     }
 
-    fn append_flib_indexes(&mut self, items: &ItemTree) {
+    /// Adds the appended archives' items to the lookup tables. `items` has the
+    /// items of all of them.
+    pub fn append_flib_indexes(&mut self, items: &ItemTree) {
         self.impl_index.append(items, &self.impls);
         self.traits_in_scope.append(items);
         self.builtins = Builtins::of(items);
@@ -1499,7 +1501,7 @@ mod tests {
         let mut d = Decoder::with_ids(&bytes, map);
         DecodedSignatureRows::decode(&mut d)
             .unwrap()
-            .append(&mut staged, &ItemTree::default());
+            .append(&mut staged);
         assert_eq!(staged.fns[excluded], signature);
         assert_eq!(staged.fns[loaded], signature);
         assert_eq!(staged.regions.fns[loaded], regions);
@@ -1549,7 +1551,7 @@ mod tests {
         let mut d = Decoder::with_ids(&bytes, map);
         DecodedSignatureRows::decode(&mut d)
             .unwrap()
-            .append(&mut staged, &ItemTree::default());
+            .append(&mut staged);
         assert_eq!(
             staged.coroutine_witnesses.get(&closure_dst).copied(),
             Some(Ty::list(&[Ty::BOOL, Ty::int(IntTy::U32)]))

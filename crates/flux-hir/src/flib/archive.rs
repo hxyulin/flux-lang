@@ -1,6 +1,6 @@
 //! Export and append one crate's semantic item records.
 use super::{CrateIndices, Decode, Decoder, Encode, Encoder, Error, IdKind};
-use crate::{CrateId, FileId, ItemTree, SourceDb};
+use crate::{CrateId, FileId, ItemTree, SourceDb, SourceFile};
 use flux_arena::Idx;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -13,24 +13,37 @@ fn read_counts(d: &mut Decoder<'_>) -> Result<[usize; 10], Error> {
     Ok(counts)
 }
 
-struct Source {
-    path: std::path::PathBuf,
-    text: Arc<str>,
+/// A diagnostic source whose path and text still have to be checked and copied.
+struct Source<'a> {
+    path: &'a [u8],
+    text: &'a [u8],
     edition: flux_syntax::Edition,
     included: bool,
     expansion: Option<u32>,
 }
 
-impl Source {
-    fn read(d: &mut Decoder<'_>) -> Result<Self, Error> {
+impl<'a> Source<'a> {
+    fn read(d: &mut Decoder<'a>) -> Result<Self, Error> {
         Ok(Self {
-            path: Decode::decode(d)?,
-            text: Decode::decode(d)?,
+            path: d.blob()?,
+            text: d.blob()?,
             edition: Decode::decode(d)?,
             included: Decode::decode(d)?,
             expansion: Decode::decode(d)?,
         })
     }
+
+    fn path(&self) -> Result<&'a std::path::Path, Error> {
+        utf8(self.path).map(std::path::Path::new)
+    }
+
+    fn text(&self) -> Result<Arc<str>, Error> {
+        utf8(self.text).map(Arc::from)
+    }
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str, Error> {
+    std::str::from_utf8(bytes).map_err(|_| Error("invalid metadata utf-8"))
 }
 
 /// Reads a physical source from the diagnostic file table without decoding
@@ -39,8 +52,8 @@ pub fn archived_source(bytes: &[u8], path: &std::path::Path) -> Option<Arc<str>>
     let mut d = Decoder::new(bytes);
     for _ in 0..read_counts(&mut d).ok()?[9] {
         let source = Source::read(&mut d).ok()?;
-        if source.path == path && !source.included && source.expansion.is_none() {
-            return Some(source.text);
+        if source.path().ok()? == path && !source.included && source.expansion.is_none() {
+            return source.text().ok();
         }
     }
     None
@@ -302,11 +315,11 @@ impl ItemArchiveLayout {
     }
 
     /// Reserves item identifiers and diagnostic source slots in archive order.
-    pub fn prepare(
+    pub fn prepare<'a>(
         &mut self,
         db: &mut SourceDb,
-        d: &mut Decoder<'_>,
-    ) -> Result<PreparedItems, Error> {
+        d: &mut Decoder<'a>,
+    ) -> Result<PreparedItems<'a>, Error> {
         if !d.ids.is_strict() {
             return Err(Error("item loading requires checked reference mappings"));
         }
@@ -344,39 +357,38 @@ impl ItemArchiveLayout {
         }
         // File slots are reserved by appending diagnostic-only records. They cannot
         // become semantic inputs if a later record rejects the artifact.
-        for source in &mut sources {
-            let len = source.text.len() as u32;
-            let file = db.add_metadata_source(
-                std::mem::take(&mut source.path),
-                std::mem::take(&mut source.text),
-                source.edition,
-            );
+        let mut bases = Vec::with_capacity(sources.len());
+        for source in &sources {
+            let file = db.reserve_metadata_source();
+            let mut base = 0;
             if source.included {
-                let base = db.allocate_metadata_include(file)?;
-                indices.source_ranges.push((file.0, base, base + len));
+                base = db.allocate_metadata_include(source.text.len())?;
+                let end = base + source.text.len() as u32;
+                indices.source_ranges.push((file.0, base, end));
             }
+            bases.push(base);
             indices.files.push(file.0);
         }
         indices.add_decode_mapping(&mut d.ids, krate, 0)?;
-        let source_expansions = sources.into_iter().map(|source| source.expansion).collect();
         Ok(PreparedItems {
             starts,
             krate,
             indices,
-            source_expansions,
+            sources: sources.into_iter().zip(bases).collect(),
         })
     }
 }
 
 /// An archive with reserved identifiers and sources, ready for independent decoding.
-pub struct PreparedItems {
+pub struct PreparedItems<'a> {
     starts: ItemArchiveLayout,
     krate: CrateId,
     indices: CrateIndices,
-    source_expansions: Vec<Option<u32>>,
+    /// The sources and the coordinates they start at.
+    sources: Vec<(Source<'a>, u32)>,
 }
 
-impl PreparedItems {
+impl PreparedItems<'_> {
     pub fn identity(&self) -> (CrateId, &CrateIndices) {
         (self.krate, &self.indices)
     }
@@ -385,7 +397,27 @@ impl PreparedItems {
     pub fn decode(self, d: &mut Decoder<'_>) -> Result<DecodedItems, Error> {
         d.symbols = Some(super::SymbolTable::Seen(Vec::new()));
         let result: Result<_, Error> = (|| {
+            let file = |(source, base): &(Source<'_>, u32)| {
+                let expansion = (source.expansion)
+                    .map(|wire| Ok(FileId(d.ids.get(IdKind::File, wire)?)))
+                    .transpose()?;
+                let path = source.path()?.to_owned();
+                let file = SourceFile::from_metadata(
+                    path,
+                    source.text()?,
+                    source.edition,
+                    *base,
+                    expansion,
+                );
+                Ok(Arc::new(file))
+            };
+            let files = self
+                .sources
+                .iter()
+                .map(file)
+                .collect::<Result<_, Error>>()?;
             Ok(DecodedItems {
+                files,
                 data: Decode::decode(d)?,
                 modules: d.records(self.indices.modules.len())?,
                 functions: d.records(self.indices.functions.len())?,
@@ -408,7 +440,9 @@ impl PreparedItems {
                 anonymous: Decode::decode(d)?,
                 native: Decode::decode(d)?,
                 assembly: Decode::decode(d)?,
-                prepared: self,
+                starts: self.starts,
+                krate: self.krate,
+                indices: self.indices,
             })
         })();
         d.symbols = None;
@@ -424,16 +458,14 @@ impl DecodedItems {
         db: &mut SourceDb,
         ids: &super::IdMap,
     ) -> Result<(CrateId, CrateIndices), Error> {
-        if self.prepared.starts != ItemArchiveLayout::new(items) {
+        if self.starts != ItemArchiveLayout::new(items) {
             return Err(Error("artifact item allocation order changed"));
         }
-        let PreparedItems {
+        let DecodedItems {
+            starts: _,
             krate,
             indices,
-            source_expansions,
-            ..
-        } = self.prepared;
-        let DecodedItems {
+            files,
             data,
             modules,
             functions,
@@ -456,7 +488,6 @@ impl DecodedItems {
             anonymous,
             native,
             assembly,
-            ..
         } = self;
         let own_module = |id: crate::ModuleId| ids.contains_owned(IdKind::Module, id.into_raw());
         if !own_module(data.root) {
@@ -573,9 +604,9 @@ impl DecodedItems {
             return Err(Error("invalid macro diagnostic file"));
         }
         let mut expansions = rustc_hash::FxHashMap::default();
-        for (&index, source) in indices.files.iter().zip(source_expansions) {
-            if let Some(wire) = source {
-                expansions.insert(FileId(index), FileId(ids.get(IdKind::File, wire)?));
+        for (&index, source) in indices.files.iter().zip(&files) {
+            if let Some(origin) = source.expansion_of {
+                expansions.insert(FileId(index), origin);
             }
         }
         for &index in &indices.files {
@@ -594,24 +625,17 @@ impl DecodedItems {
             }
         }
         items.crates.push(data);
-        macro_rules! append {
-            ($field:ident,$values:ident) => {
-                for value in $values {
-                    items.$field.alloc(value);
-                }
-            };
-        }
         for module in modules {
             items.alloc_module(module);
         }
-        append!(functions, functions);
-        append!(structs, structs);
-        append!(traits, traits);
-        append!(impls, impls);
-        append!(consts, consts);
-        append!(type_aliases, aliases);
-        append!(macros, macros);
-        append!(macro_scopes, scopes);
+        items.functions.append(functions);
+        items.structs.append(structs);
+        items.traits.append(traits);
+        items.impls.append(impls);
+        items.consts.append(consts);
+        items.type_aliases.append(aliases);
+        items.macros.append(macros);
+        items.macro_scopes.append(scopes);
         items
             .def_map
             .scopes
@@ -670,12 +694,9 @@ impl DecodedItems {
                 .or_default()
                 .push(id);
         }
-        for &index in &indices.files {
-            let file = FileId(index);
-            let expansion = expansions.get(&file).copied();
-            let base = db.file(file).range_base;
-            db.set_metadata_origin(file, base, expansion);
-            items.insert_file(file, Arc::new(db.file(file).clone()));
+        for (&index, source) in indices.files.iter().zip(files) {
+            db.set_metadata_source(FileId(index), source.clone());
+            items.insert_file(FileId(index), source);
         }
         items
             .artifact_files
@@ -694,7 +715,10 @@ impl DecodedItems {
 
 /// Independently decoded semantic records, awaiting ordered validation and insertion.
 pub struct DecodedItems {
-    prepared: PreparedItems,
+    starts: ItemArchiveLayout,
+    krate: CrateId,
+    indices: CrateIndices,
+    files: Vec<Arc<SourceFile>>,
     data: crate::item_tree::CrateData,
     modules: Vec<crate::Module>,
     functions: Vec<crate::Function>,

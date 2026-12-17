@@ -380,6 +380,7 @@ impl FileMir {
             checked(&written, &mut self.bodies)?;
             checked(&inlined, &mut crate::FunctionBodies::default())?;
         }
-        self.decode_after_functions(d, items, sigs, 1, None, &mut types)
+        let values = self.decode_after_functions(d, items, sigs, 1, None, &mut types)?;
+        self.validate_values(&values, items, sigs)
     }
 }

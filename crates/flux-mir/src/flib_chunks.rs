@@ -297,6 +297,21 @@ impl DeferredFunctions {
         self.locations.contains_key(&id)
     }
 
+    pub(super) fn functions(&self) -> impl Iterator<Item = FunctionId> + '_ {
+        self.locations.keys().copied()
+    }
+
+    /// Adds the archives of a newly decoded table, which names no suite.
+    pub(super) fn append(&mut self, other: Self) {
+        let offset = self.archives.len();
+        self.archives.extend(other.archives);
+        self.locations.extend(
+            (other.locations.into_iter())
+                .map(|(id, (archive, ordinal))| (id, (archive + offset, ordinal))),
+        );
+        self.closures.extend(&other.closures);
+    }
+
     pub(crate) fn error(&self) -> Option<&Error> {
         self.archives
             .iter()

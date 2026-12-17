@@ -14,7 +14,9 @@ use flux_hir::flib::{
 };
 use flux_hir::{CrateId, ItemTree, SourceDb};
 use flux_mir::FileMir;
-use flux_mir::flib::{DeferredMirFile, EncodedFunctionGroups, FunctionGroupReuse};
+use flux_mir::flib::{
+    ArchiveTables, DecodedArchive, DeferredMirFile, EncodedFunctionGroups, FunctionGroupReuse,
+};
 use flux_ty::Signatures;
 use flux_ty::flib::DecodedSignatureRows;
 
@@ -1055,23 +1057,7 @@ fn load_checked_with_resolver(
     append_indexes: bool,
 ) -> Result<Loaded, String> {
     let (dependency, ids) = load_hir(artifact, db, items, dependencies, resolver)?;
-    let ir = load_ir(
-        artifact,
-        items,
-        sigs,
-        mir,
-        &dependency,
-        ids,
-        (
-            if append_indexes {
-                SignatureInput::Append(None)
-            } else {
-                SignatureInput::Standalone
-            },
-            None,
-            false,
-        ),
-    )?;
+    let ir = load_ir(artifact, items, sigs, mir, &dependency, ids, append_indexes)?;
     Ok(Loaded {
         dependency,
         object: artifact.object().map(<[u8]>::to_vec),
@@ -1160,7 +1146,7 @@ struct PreparedHir<'a> {
     native_namespace: Option<[u8; 32]>,
     immutable: bool,
     names: Decoder<'a>,
-    prepared: PreparedItems,
+    prepared: PreparedItems<'a>,
 }
 
 struct DecodedHir<'a> {
@@ -1223,11 +1209,8 @@ struct LoadedIr {
     function_summary: Option<flux_mir::imported::FunctionSummary>,
 }
 
-enum SignatureInput {
-    Standalone,
-    Append(Option<Result<DecodedSignatureRows, String>>),
-}
-
+/// Loads the signatures and MIR of one archive whose items are the last of
+/// `items`. With `append_indexes`, the tables only had earlier imports added.
 fn load_ir(
     artifact: ArtifactView<'_>,
     items: &ItemTree,
@@ -1235,114 +1218,148 @@ fn load_ir(
     mir: &mut FileMir,
     dependency: &Dependency,
     ids: IdMap,
-    (signature_input, defer, count_requirements): (SignatureInput, Option<(&Resolved, bool)>, bool),
+    append_indexes: bool,
 ) -> Result<LoadedIr, String> {
-    let ids = match signature_input {
-        SignatureInput::Append(Some(rows)) => {
-            flib::time("signature append", || {
-                rows.map(|rows| rows.append(sigs, items))
-            })?;
-            ids
+    let mut types = Decoder::with_ids(artifact.section(5)?, ids);
+    flib::time("signature decode", || {
+        if append_indexes {
+            sigs.decode_appended_flib_into(&mut types, items)
+        } else {
+            sigs.decode_flib_into(&mut types, items)
         }
-        source => {
-            let mut types = Decoder::with_ids(artifact.section(5)?, ids);
-            flib::time("signature decode", || match source {
-                SignatureInput::Standalone => sigs.decode_flib_into(&mut types, items),
-                SignatureInput::Append(_) => sigs.decode_appended_flib_into(&mut types, items),
-            })
-            .map_err(|e| located(&e, &types, "signature"))?;
-            types.finish().map_err(|e| e.to_string())?;
-            types.ids
-        }
-    };
-    let requirements = artifact.requirements();
-    let requirement_count = requirement_count(requirements)?;
-    let (required_instances, ids) = if count_requirements {
-        (Vec::new(), ids)
-    } else {
-        decode_requirements(items, requirements, ids)?
-    };
-    let records = artifact.section(6)?;
-    let mir_bytes = artifact.section(8)?;
-    let source = defer
-        .filter(|_| !records.is_empty())
-        .map(|(source, defer_closures)| -> Result<_, String> {
-            let section = artifact
-                .index
-                .metadata
-                .section_range(8)
-                .expect("validated metadata has a MIR section");
-            let (bytes, section_end) = if let Some(file) = &source.backing_file {
-                let offset = artifact.index.archive.metadata_start() + section.start;
-                (
-                    flux_mir::flib::DeferredBytes::file(
-                        file.clone(),
-                        offset as u64,
-                        mir_bytes.len(),
-                    ),
-                    mir_bytes.len(),
-                )
-            } else {
-                (
-                    source.read_bytes()?.clone().into(),
-                    artifact.index.metadata_start() + section.end,
-                )
-            };
-            Ok(flux_mir::flib::DeferredFunctionSource {
-                bytes,
-                section_end,
-                functions: &dependency.indices.functions,
-                defer_closures,
-            })
-        })
-        .transpose()?;
-    let mut bodies = Decoder::with_ids(mir_bytes, ids);
-    flib::time("MIR decode and validation", || {
-        mir.decode_flib_for_import(
-            &mut bodies,
-            items,
-            sigs,
-            flux_codegen::workers::limit().get(),
-            source,
-        )
     })
-    .map_err(|e| e.to_string())?;
-    bodies.finish().map_err(|e| e.to_string())?;
-    for &raw in &dependency.indices.functions {
-        let id = flux_hir::FunctionId::from_raw(raw);
-        if items.functions[id].has_body && !mir.has_function_body(id) {
-            return Err("missing imported function MIR".into());
-        }
-    }
-    for &raw in &dependency.indices.consts {
-        let id = flux_hir::ConstId::from_raw(raw);
-        if items.consts[id].has_body
-            && mir.consts.get(id).is_none()
-            && !mir.has_exported_data_value(items, sigs, id)
-        {
-            return Err("missing imported constant MIR".into());
-        }
-    }
-    let function_summary = if records.is_empty() {
-        None
-    } else {
-        let mut summary = Decoder::with_ids(records, bodies.ids);
-        let facts = flux_mir::imported::FunctionSummary::decode(
-            &mut summary,
-            items,
-            mir,
-            sigs,
-            &dependency.indices.functions,
-        )
+    .map_err(|e| located(&e, &types, "signature"))?;
+    types.finish().map_err(|e| e.to_string())?;
+    let tables = ArchiveTables::new(items, sigs).map_err(|e| e.to_string())?;
+    let workers = flux_codegen::workers::limit().get();
+    let context = IrContext {
+        items,
+        sigs,
+        tables,
+        panic_strategy: mir.panic_strategy,
+        count_requirements: false,
+    };
+    let ir = context.decode(artifact, dependency, types.ids, None, workers)?;
+    mir.append_archive(ir.mir, &tables)
         .map_err(|e| e.to_string())?;
-        summary.finish().map_err(|e| e.to_string())?;
-        Some(facts)
-    };
-    Ok(LoadedIr {
-        required_instances,
-        requirement_count,
-        function_summary,
-    })
+    Ok(ir.loaded)
+}
+
+/// The complete items and signatures of a graph whose MIR is to be read.
+struct IrContext<'a> {
+    items: &'a ItemTree,
+    sigs: &'a Signatures,
+    tables: ArchiveTables<'a>,
+    panic_strategy: flux_mir::PanicStrategy,
+    count_requirements: bool,
+}
+
+struct DecodedIr {
+    mir: DecodedArchive,
+    loaded: LoadedIr,
+}
+
+impl IrContext<'_> {
+    /// Reads what an archive stores beside its items and signatures. With
+    /// `defer`, function bodies stay in the archive until something reads
+    /// them, and closures too if it says so.
+    fn decode(
+        &self,
+        artifact: ArtifactView<'_>,
+        dependency: &Dependency,
+        ids: IdMap,
+        defer: Option<(&Resolved, bool)>,
+        workers: usize,
+    ) -> Result<DecodedIr, String> {
+        let (items, sigs) = (self.items, self.sigs);
+        let requirements = artifact.requirements();
+        let requirement_count = requirement_count(requirements)?;
+        let (required_instances, ids) = if self.count_requirements {
+            (Vec::new(), ids)
+        } else {
+            decode_requirements(items, requirements, ids)?
+        };
+        let records = artifact.section(6)?;
+        let mir_bytes = artifact.section(8)?;
+        let source = defer
+            .filter(|_| !records.is_empty())
+            .map(|(source, defer_closures)| -> Result<_, String> {
+                let section = artifact
+                    .index
+                    .metadata
+                    .section_range(8)
+                    .expect("validated metadata has a MIR section");
+                let (bytes, section_end) = if let Some(file) = &source.backing_file {
+                    let offset = artifact.index.archive.metadata_start() + section.start;
+                    (
+                        flux_mir::flib::DeferredBytes::file(
+                            file.clone(),
+                            offset as u64,
+                            mir_bytes.len(),
+                        ),
+                        mir_bytes.len(),
+                    )
+                } else {
+                    (
+                        source.read_bytes()?.clone().into(),
+                        artifact.index.metadata_start() + section.end,
+                    )
+                };
+                Ok(flux_mir::flib::DeferredFunctionSource {
+                    bytes,
+                    section_end,
+                    functions: &dependency.indices.functions,
+                    defer_closures,
+                })
+            })
+            .transpose()?;
+        let mut bodies = Decoder::with_ids(mir_bytes, ids);
+        let decoded = flib::time("MIR decode and validation", || {
+            self.tables
+                .decode(self.panic_strategy, &mut bodies, workers, source)
+        })
+        .map_err(|e| e.to_string())?;
+        bodies.finish().map_err(|e| e.to_string())?;
+        let mir = decoded.mir();
+        for &raw in &dependency.indices.functions {
+            let id = flux_hir::FunctionId::from_raw(raw);
+            if items.functions[id].has_body && !mir.has_function_body(id) {
+                return Err("missing imported function MIR".into());
+            }
+        }
+        for &raw in &dependency.indices.consts {
+            let id = flux_hir::ConstId::from_raw(raw);
+            if items.consts[id].has_body
+                && mir.consts.get(id).is_none()
+                && !mir.has_exported_data_value(items, sigs, id)
+            {
+                return Err("missing imported constant MIR".into());
+            }
+        }
+        let function_summary = if records.is_empty() {
+            None
+        } else {
+            let mut summary = Decoder::with_ids(records, bodies.ids);
+            let facts = flux_mir::imported::FunctionSummary::decode(
+                &mut summary,
+                items,
+                mir,
+                sigs,
+                &dependency.indices.functions,
+            )
+            .map_err(|e| e.to_string())?;
+            summary.finish().map_err(|e| e.to_string())?;
+            Some(facts)
+        };
+        Ok(DecodedIr {
+            mir: decoded,
+            loaded: LoadedIr {
+                required_instances,
+                requirement_count,
+                function_summary,
+            },
+        })
+    }
 }
 
 /// One dependency's records of one kind, which decode on any thread.
@@ -1355,6 +1372,14 @@ struct DependencyWork<'a> {
 enum Records<'a> {
     Items(Box<PreparedHir<'a>>),
     Signatures(Result<&'a [u8], String>, IdMap),
+}
+
+impl Records<'_> {
+    fn decode_signatures(bytes: &[u8], ids: IdMap) -> Result<DecodedSignatureRows, String> {
+        let mut types = Decoder::with_ids(bytes, ids);
+        DecodedSignatureRows::decode(&mut types)
+            .map_err(|error| located(&error, &types, "signature"))
+    }
 }
 
 impl<'a> DependencyWork<'a> {
@@ -1373,13 +1398,9 @@ impl<'a> DependencyWork<'a> {
     fn decode(self) -> DecodedRecords<'a> {
         match self.records {
             Records::Items(hir) => DecodedRecords::Items(hir.decode().map(Box::new)),
-            Records::Signatures(bytes, ids) => {
-                DecodedRecords::Signatures(bytes.and_then(|bytes| {
-                    let mut types = Decoder::with_ids(bytes, ids);
-                    DecodedSignatureRows::decode(&mut types)
-                        .map_err(|error| located(&error, &types, "signature"))
-                }))
-            }
+            Records::Signatures(bytes, ids) => DecodedRecords::Signatures(
+                bytes.and_then(|bytes| Records::decode_signatures(bytes, ids)),
+            ),
         }
     }
 }
@@ -1717,15 +1738,7 @@ impl Resolved {
             panic_strategy,
             ..FileMir::default()
         };
-        let loaded = load_ir(
-            view,
-            items,
-            &mut sigs,
-            &mut mir,
-            &dependency,
-            ids,
-            (SignatureInput::Standalone, None, false),
-        )?;
+        let loaded = load_ir(view, items, &mut sigs, &mut mir, &dependency, ids, false)?;
         Ok((
             flux_ty::TypedFile {
                 sigs,
@@ -3034,7 +3047,6 @@ pub(crate) struct DecodedBatch<'a> {
     decode_signatures: bool,
     decoded: Vec<DecodedSlot<'a>>,
     receiver: std::sync::mpsc::Receiver<DecodedRow<'a>>,
-    running: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Decodes `artifacts` on up to `workers` threads of `scope`, of the `total`
@@ -3048,7 +3060,6 @@ fn decode_batch<'scope, 'a: 'scope>(
     decode_signatures: bool,
     (workers, total): (usize, usize),
 ) -> DecodedBatch<'a> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     // A cached graph needs only the validated identities. Read the bytes
     // in parallel when we have to decode a graph.
     if artifacts
@@ -3108,10 +3119,9 @@ fn decode_batch<'scope, 'a: 'scope>(
         )
     });
     let pending = std::sync::Arc::new(std::sync::Mutex::new(work.into_iter()));
-    let running = std::sync::Arc::new(AtomicUsize::new(0));
     let (sender, receiver) = std::sync::mpsc::channel();
     let drain = |sender: std::sync::mpsc::Sender<DecodedRow<'a>>| {
-        let (pending, running) = (pending.clone(), running.clone());
+        let pending = pending.clone();
         move || {
             loop {
                 let next = pending
@@ -3124,22 +3134,17 @@ fn decode_batch<'scope, 'a: 'scope>(
                     break;
                 }
             }
-            running.fetch_sub(1, Ordering::Release);
         }
     };
-    for _ in 0..helpers {
-        running.fetch_add(1, Ordering::Relaxed);
-        if std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn_scoped(scope, drain(sender.clone()))
-            .is_err()
-        {
-            running.fetch_sub(1, Ordering::Relaxed);
-            break;
-        }
-    }
-    if !streaming || running.load(Ordering::Acquire) == 0 {
-        running.fetch_add(1, Ordering::Relaxed);
+    let started = (0..helpers)
+        .take_while(|_| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, drain(sender.clone()))
+                .is_ok()
+        })
+        .count();
+    if !streaming || started == 0 {
         drain(sender)();
     }
     DecodedBatch {
@@ -3148,7 +3153,6 @@ fn decode_batch<'scope, 'a: 'scope>(
         decode_signatures,
         decoded,
         receiver,
-        running,
     }
 }
 
@@ -3460,9 +3464,11 @@ impl DependencyState {
         }
         let workers = total.min(artifacts.len() / 2);
         if workers <= 1 {
+            let mut ids = Vec::with_capacity(artifacts.len());
             for artifact in artifacts {
-                self.append_dependency(artifact, None, &resolver, flags)?;
+                ids.push(self.append_tables(artifact, None, &resolver, flags.0)?);
             }
+            self.append_ir(artifacts, ids, flags, total)?;
             return Ok(self);
         }
         std::thread::scope(|scope| {
@@ -3492,10 +3498,10 @@ impl DependencyState {
             decode_signatures,
             mut decoded,
             receiver,
-            running,
             ..
         } = batch;
         self.db = db;
+        let mut ids = Vec::with_capacity(artifacts.len());
         for (index, artifact) in artifacts.iter().enumerate() {
             while !decoded[index].is_ready(decode_signatures) {
                 let (ready, records) = receiver.recv().expect("dependency decoder stopped");
@@ -3508,30 +3514,22 @@ impl DependencyState {
                 hir: *hir,
                 signatures,
             };
-            // A decoder that has exited can lend its slot to the append
-            // stage, which also parallelizes large MIR sections.
-            let idle = total.saturating_sub(running.load(std::sync::atomic::Ordering::Acquire));
-            flux_codegen::workers::with_limit(idle.max(1), || {
-                self.append_dependency(artifact, Some(result), resolver, flags)
-            })?;
+            ids.push(self.append_tables(artifact, Some(result), resolver, flags.0)?);
         }
+        self.append_ir(artifacts, ids, flags, total)?;
         Ok(self)
     }
 
-    fn append_dependency(
+    /// Adds the items and the signatures of one archive. The signatures have
+    /// no lookup tables until [`DependencyState::append_ir`].
+    fn append_tables(
         &mut self,
         artifact: &Resolved,
         decoded: Option<DecodedDependency<'_>>,
         resolver: &std::sync::Arc<dyn flux_hir::ProcMacroResolver>,
-        (hir_only, defer_functions, link_dependency_objects, defer_closures): (
-            bool,
-            bool,
-            bool,
-            bool,
-        ),
-    ) -> Result<(), String> {
+        hir_only: bool,
+    ) -> Result<IdMap, String> {
         let context = |error| format!("{}: {error}", artifact.path.display());
-        let view = artifact.view().map_err(context)?;
         let ((dependency, ids), signatures) = if let Some(decoded) = decoded {
             let hir = flib::time("HIR append", || {
                 decoded.hir.append(&mut self.items, &mut self.db)
@@ -3540,7 +3538,7 @@ impl DependencyState {
             (hir, decoded.signatures)
         } else {
             let hir = load_hir(
-                view,
+                artifact.view().map_err(context)?,
                 &mut self.db,
                 &mut self.items,
                 &self.dependencies,
@@ -3553,30 +3551,93 @@ impl DependencyState {
             return Err(context("inconsistent artifact identity".into()));
         }
         if !hir_only {
-            let ir = load_ir(
-                view,
-                &self.items,
-                &mut self.sigs,
-                &mut self.mir,
-                &dependency,
-                ids,
-                (
-                    SignatureInput::Append(signatures),
-                    defer_functions.then_some((artifact, defer_closures)),
-                    self.count_requirements,
-                ),
-            )
+            let signatures = signatures.unwrap_or_else(|| {
+                let bytes = artifact.view()?.section(5)?;
+                Records::decode_signatures(bytes, ids.clone())
+            });
+            flib::time("signature append", || {
+                signatures.map(|rows| rows.append(&mut self.sigs))
+            })
             .map_err(context)?;
-            self.required_instances.extend(ir.required_instances);
-            self.requirement_count += ir.requirement_count;
-            self.function_summaries
-                .append(ir.function_summary, &dependency.indices.functions);
-            if link_dependency_objects {
-                artifact.append_native_objects(&mut self.objects)?;
-            }
         }
         self.dependencies.push(dependency);
-        Ok(())
+        Ok(ids)
+    }
+
+    /// Reads the MIR of `artifacts`, the last dependencies, whose items and
+    /// signatures are here. No archive's MIR refers to another's, so threads
+    /// read them in any order and this one adds them in dependency order.
+    fn append_ir(
+        &mut self,
+        artifacts: &[Resolved],
+        ids: Vec<IdMap>,
+        (hir_only, defer_functions, link_dependency_objects, defer_closures): (
+            bool,
+            bool,
+            bool,
+            bool,
+        ),
+        total: usize,
+    ) -> Result<(), String> {
+        if hir_only || artifacts.is_empty() {
+            return Ok(());
+        }
+        flib::time("signature indexes", || {
+            self.sigs.append_flib_indexes(&self.items)
+        });
+        let tables = ArchiveTables::new(&self.items, &self.sigs).map_err(|e| e.to_string())?;
+        let context = IrContext {
+            items: &self.items,
+            sigs: &self.sigs,
+            tables,
+            panic_strategy: self.mir.panic_strategy,
+            count_requirements: self.count_requirements,
+        };
+        let first = self.dependencies.len() - artifacts.len();
+        let workers = total.min(artifacts.len());
+        let decode = |index: usize, ids: IdMap| {
+            let artifact = &artifacts[index];
+            let defer = defer_functions.then_some((artifact, defer_closures));
+            let dependency = &self.dependencies[first + index];
+            context.decode(artifact.view()?, dependency, ids, defer, total / workers)
+        };
+        let size = |index: usize| {
+            let section = artifacts[index].index.metadata.section_range(8);
+            section.map_or(0, |bytes| bytes.len())
+        };
+        let mut work: Vec<_> = ids.into_iter().enumerate().collect();
+        // The largest last, so that threads take them first and end together.
+        work.sort_by_key(|&(index, _)| size(index));
+        let work = std::sync::Mutex::new(work);
+        let (own, helpers) =
+            flux_codegen::workers::share(artifacts.len(), workers, 1, |next, _| {
+                let mut decoded = Vec::new();
+                while next().is_some() {
+                    let row = work.lock().expect("dependency MIR queue poisoned").pop();
+                    let (index, ids) = row.expect("one row for each job");
+                    decoded.push((index, decode(index, ids)));
+                }
+                decoded
+            });
+        let helpers = (helpers.into_iter())
+            .flat_map(|rows| rows.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        let mut decoded: Vec<_> = own.into_iter().chain(helpers).collect();
+        decoded.sort_unstable_by_key(|&(index, _)| index);
+        flib::time("MIR append", || {
+            for ((index, ir), artifact) in decoded.into_iter().zip(artifacts) {
+                let error = |error| format!("{}: {error}", artifact.path.display());
+                let DecodedIr { mir, loaded } = ir.map_err(error)?;
+                (self.mir.append_archive(mir, &tables)).map_err(|e| error(e.to_string()))?;
+                self.required_instances.extend(loaded.required_instances);
+                self.requirement_count += loaded.requirement_count;
+                let functions = &self.dependencies[first + index].indices.functions;
+                (self.function_summaries).append(loaded.function_summary, functions);
+                if link_dependency_objects {
+                    artifact.append_native_objects(&mut self.objects)?;
+                }
+            }
+            Ok(())
+        })
     }
 }
 

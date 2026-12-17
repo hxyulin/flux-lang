@@ -1682,6 +1682,53 @@ fn validate_body_indices(body: &Body) -> Result<(), Error> {
     Ok(())
 }
 
+/// The complete tables of the crates whose archived MIR is to be read. The
+/// archives can then be decoded in any order, and on several threads.
+#[derive(Clone, Copy)]
+pub struct ArchiveTables<'a> {
+    items: &'a flux_hir::ItemTree,
+    sigs: &'a Signatures,
+}
+
+/// The MIR of one archive, which [`FileMir::append_archive`] adds to the MIR
+/// of the archives before it.
+#[derive(Debug)]
+pub struct DecodedArchive {
+    mir: FileMir,
+    /// Constants for [`FileMir::validate_values`].
+    values: Vec<flux_hir::ConstId>,
+}
+
+impl<'a> ArchiveTables<'a> {
+    pub fn new(items: &'a flux_hir::ItemTree, sigs: &'a Signatures) -> Result<Self, Error> {
+        boundary::variant_layouts(items, sigs)?;
+        Ok(Self { items, sigs })
+    }
+
+    /// Decodes one archive's MIR, as [`FileMir::decode_flib_for_import`].
+    pub fn decode(
+        &self,
+        panic_strategy: PanicStrategy,
+        d: &mut Decoder<'_>,
+        workers: usize,
+        source: Option<DeferredFunctionSource<'_>>,
+    ) -> Result<DecodedArchive, Error> {
+        let mut mir = FileMir {
+            panic_strategy,
+            ..FileMir::default()
+        };
+        let values = mir.decode_archive(d, self.items, self.sigs, workers, source)?;
+        Ok(DecodedArchive { mir, values })
+    }
+}
+
+impl DecodedArchive {
+    /// The archive's own bodies and constants.
+    pub fn mir(&self) -> &FileMir {
+        &self.mir
+    }
+}
+
 impl FileMir {
     /// Stores checked bodies and constants owned by the artifact's crate.
     pub fn encode_flib(&self, e: &mut Encoder) -> Result<(), Error> {
@@ -2104,6 +2151,22 @@ impl FileMir {
         workers: usize,
         source: Option<DeferredFunctionSource<'_>>,
     ) -> Result<(), Error> {
+        boundary::variant_layouts(items, sigs)?;
+        let values = self.decode_archive(d, items, sigs, workers, source)?;
+        self.validate_values(&values, items, sigs)
+    }
+
+    /// Reads one archive's MIR. The caller has checked the variant layouts of
+    /// `sigs`, and must validate the constants returned once the enum
+    /// discriminants of the archives before this one are here.
+    fn decode_archive(
+        &mut self,
+        d: &mut Decoder<'_>,
+        items: &flux_hir::ItemTree,
+        sigs: &Signatures,
+        workers: usize,
+        source: Option<DeferredFunctionSource<'_>>,
+    ) -> Result<Vec<flux_hir::ConstId>, Error> {
         let check_types = !d.mir_typing_staged();
         let prefix = u32::decode(d)?;
         let group_size = chunks::GroupSize::from_header(prefix);
@@ -2126,7 +2189,6 @@ impl FileMir {
             return Err(Error::new("panic strategy mismatch in MIR metadata"));
         }
         // Bodies and inline constants share one immutable signature table.
-        boundary::variant_layouts(items, sigs)?;
         let _fields = flux_solve::remember_field_types(sigs);
         let _queries = flux_solve::remember_solver_queries(items, sigs);
         // Local and operand types can repeat across all bodies in this
@@ -2158,7 +2220,8 @@ impl FileMir {
         self.decode_after_functions(d, items, sigs, workers, source, &mut validated_types)
     }
 
-    /// Reads what [`Self::encode_after_functions`] stored.
+    /// Reads what [`Self::encode_after_functions`] stored, and returns the
+    /// constants for [`Self::validate_values`].
     fn decode_after_functions(
         &mut self,
         d: &mut Decoder<'_>,
@@ -2167,7 +2230,7 @@ impl FileMir {
         workers: usize,
         source: Option<DeferredFunctionSource<'_>>,
         validated_types: &mut rustc_hash::FxHashSet<(Ty, u32)>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<flux_hir::ConstId>, Error> {
         let check_types = !d.mir_typing_staged();
         let prefix = u32::decode(d)?;
         if prefix == closures::INDEXED_HEADER {
@@ -2241,7 +2304,19 @@ impl FileMir {
             }
             self.discriminants.insert(id, values);
         }
-        for id in pending_values {
+        self.validate_imported_closures(&d.ids, sigs)?;
+        Ok(pending_values)
+    }
+
+    /// Checks constant values against their types. An enum of another archive
+    /// can decide a layout, so its discriminants must be loaded.
+    fn validate_values(
+        &self,
+        values: &[flux_hir::ConstId],
+        items: &flux_hir::ItemTree,
+        sigs: &Signatures,
+    ) -> Result<(), Error> {
+        for &id in values {
             let value = &self.const_values.items[id];
             let ty = *sigs
                 .consts
@@ -2249,8 +2324,70 @@ impl FileMir {
                 .ok_or_else(|| Error::new("missing constant signature"))?;
             boundary::value_for_with_discriminants(value, ty, items, sigs, &self.discriminants, 0)?;
         }
-        self.validate_imported_closures(&d.ids, sigs)?;
         Ok(())
+    }
+
+    /// Adds archives that [`ArchiveTables`] decoded, given in dependency
+    /// order, as if each had been decoded into this table.
+    pub fn append_archive(
+        &mut self,
+        archive: DecodedArchive,
+        tables: &ArchiveTables<'_>,
+    ) -> Result<(), Error> {
+        let DecodedArchive { mir, values } = archive;
+        let FileMir {
+            panic_strategy,
+            bodies,
+            deferred_functions,
+            closures,
+            consts,
+            const_values,
+            discriminants,
+            diagnostics: _,
+            warnings: _,
+            bugs: _,
+        } = mir;
+        if panic_strategy != self.panic_strategy {
+            return Err(Error::new("panic strategy mismatch in MIR metadata"));
+        }
+        if bodies.iter().any(|(id, _)| self.has_function_body(id))
+            || (deferred_functions.functions()).any(|id| self.has_function_body(id))
+        {
+            return Err(Error::new("duplicate imported MIR body"));
+        }
+        self.bodies.append(bodies);
+        if closures.keys().any(|key| self.has_closure(key))
+            || (deferred_functions.closures.keys()).any(|key| self.has_closure(&key))
+        {
+            return Err(Error::new("duplicate imported closure"));
+        }
+        self.closures.extend(closures);
+        self.deferred_functions.append(deferred_functions);
+        for (id, body) in consts.into_entries() {
+            if self.consts.insert(id, body).is_some() {
+                return Err(Error::new("duplicate imported constant body"));
+            }
+        }
+        let crate::eval::ConstValues {
+            items: own,
+            instances: _,
+            deferred,
+        } = const_values;
+        if (deferred.keys().chain(own.iter().map(|(id, _)| id)))
+            .any(|id| self.const_values.contains_item(id))
+        {
+            return Err(Error::new("duplicate imported constant value"));
+        }
+        self.const_values.deferred.extend(&deferred);
+        for (id, value) in own.into_entries() {
+            self.const_values.items.insert(id, value);
+        }
+        for (id, values) in discriminants.into_entries() {
+            if self.discriminants.insert(id, values).is_some() {
+                return Err(Error::new("duplicate imported discriminants"));
+            }
+        }
+        self.validate_values(&values, tables.items, tables.sigs)
     }
 
     fn decode_serial_closures(
