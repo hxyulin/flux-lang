@@ -176,6 +176,27 @@ fn reserved_workers_preserve_large_darwin_objects() {
 }
 
 #[test]
+fn small_objects_do_not_depend_on_the_number_of_workers() {
+    let text = r#"fn main() { println!("{:?}", vec![1u8, 2].iter().map(|n| n * 2).max()); }"#;
+    let (_, _, hir) = flux_hir::lower_text("main.rs", text);
+    let typed = flux_mir::check_file(&hir);
+    let mir = flux_mir::build_file(&hir, &typed);
+    let module = flux_codegen::lower_module(&hir, &typed, &mir).unwrap();
+    for target in [Target::Aarch64AppleDarwin, Target::X86_64LinuxGnu] {
+        for tier in [OptimizationTier::None, OptimizationTier::Full] {
+            // Workers also encode their chunks when there are many of them.
+            let [serial, few, many] = [1, 4, 16].map(|jobs| {
+                flux_codegen::workers::with_limit(jobs, || {
+                    flux_codegen::compile_object(&mut module.clone(), target, tier).unwrap()
+                })
+            });
+            assert!(few == serial, "{target:?} {tier:?}");
+            assert!(many == serial, "{target:?} {tier:?}");
+        }
+    }
+}
+
+#[test]
 fn opt_in_timings_preserve_objects_and_partial_verification_failure() {
     let (_, _, hir) = flux_hir::lower_text("main.rs", "fn main() { println!(\"timed\"); }");
     let typed = flux_mir::check_file(&hir);

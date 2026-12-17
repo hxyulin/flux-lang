@@ -285,6 +285,9 @@ enum Chunk {
     Encoded(Box<keel_asm::EncodedProgram>),
 }
 
+/// Functions that repay another code generation thread.
+const FUNCTIONS_PER_WORKER: usize = 16;
+
 /// Jobs from which codegen workers encode their own chunks. Measured on an
 /// 18-core machine: encoding on workers costs up to 7% of code generation
 /// with 2 to 12 jobs and saves 6% to 17% with 18.
@@ -516,10 +519,9 @@ fn compile_object_inner(
                 .collect(),
         }));
     }
-    let jobs = workers::limit().get();
-    let parallel = jobs > 1
-        && matches!(target, Target::Aarch64AppleDarwin | Target::X86_64LinuxGnu)
-        && module.functions.len() >= 1024;
+    let jobs = (workers::limit().get()).min(1 + module.functions.len() / FUNCTIONS_PER_WORKER);
+    let parallel =
+        jobs > 1 && matches!(target, Target::Aarch64AppleDarwin | Target::X86_64LinuxGnu);
     let result = if parallel {
         // Keep one slot for the coordinator, which assembles chunks in order.
         let workers = std::num::NonZeroUsize::new(jobs - 1).unwrap();
