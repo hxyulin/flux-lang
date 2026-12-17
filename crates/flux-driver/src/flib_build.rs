@@ -2372,11 +2372,12 @@ fn cache_specializations(
         && (supports_dependency_specializations(options) || debug_specializations(options))
 }
 
+/// Whether optimized executables link an object of the instances that their
+/// dependencies need. A whole program compiles those itself.
 pub fn supports_dependency_specializations(options: BuildOptions) -> bool {
     specialization_target()
-        && options.optimize
-        && !options.fast_build
-        && !options.optimize_build_script
+        && options.release()
+        && !whole_program(&flux_codegen::NativeLink::default(), options)
 }
 
 /// Whether an unoptimized executable keeps the instances that its
