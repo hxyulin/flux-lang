@@ -1785,10 +1785,30 @@ pub(crate) fn promote_local_data(object: &mut DataObject) {
     }
 }
 
+/// Bring a numeric writer and its helpers into the caller's unit. The
+/// inliner checks the actual buffer and the simplified body after the
+/// forwarding wrappers have disappeared.
+fn float_buffer_writer(f: &Function) -> bool {
+    use keel_ir::{CallConv, InstData, Type};
+    f.sig.cc == CallConv::Fast
+        && matches!(f.sig.params.as_slice(), [x, dst] if x.ty.is_float() && dst.ty == Type::Ptr)
+        && matches!(f.sig.returns.as_slice(), [end] if end.ty == Type::Ptr)
+        && f.entry_block().is_some_and(|entry| {
+            let dst = f.block_params(entry)[1];
+            f.layout_insts().take(MAX_TEMPLATE_COPY_INSTRUCTIONS).any(|(_, i)|
+                matches!(f.inst_data(i), InstData::Store { addr, flags, .. } if !flags.volatile && f.resolve(*addr) == dst))
+        })
+}
+
 fn is_small(function: &Function, limit: usize) -> bool {
     let attrs = &function.attrs;
     let limit = if attrs.inlinehint {
         limit.saturating_mul(4)
+    } else if (96..MAX_TEMPLATE_COPY_INSTRUCTIONS).contains(&limit) && float_buffer_writer(function)
+    {
+        // Use the template allowance at the normal release budget (96)
+        // and above. Large programs use a smaller copy budget.
+        MAX_TEMPLATE_COPY_INSTRUCTIONS
     } else {
         limit
     };
@@ -2650,6 +2670,31 @@ mod tests {
         let (after, decl) = caller(&module);
         assert_eq!(decl, "_ZN1b1y3bigE");
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn float_writers_use_the_bounded_template_budget() {
+        let writer = |n: usize| {
+            let stores = "    store v2, v1\n".repeat(n - 2);
+            keel_ir::parse(&format!(
+                "func @put(f64, ptr) -> ptr cc(fast) local {{
+block0(v0: f64, v1: ptr):
+    v2 = iconst.i8 0
+{stores}    return v1
+}}"
+            ))
+            .unwrap()
+        };
+        let mut m = writer(MAX_TEMPLATE_COPY_INSTRUCTIONS);
+        let f = &mut m.functions[0];
+        assert!(is_small(f, 96));
+        assert!(!is_small(f, 64));
+        f.attrs.noinline = true;
+        assert!(!is_small(f, 96));
+        assert!(!is_small(
+            &writer(MAX_TEMPLATE_COPY_INSTRUCTIONS + 1).functions[0],
+            96
+        ));
     }
 
     #[test]

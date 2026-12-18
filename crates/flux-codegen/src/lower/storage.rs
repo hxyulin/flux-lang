@@ -405,7 +405,7 @@ pub(super) struct Storage {
 }
 
 /// Checks whether any path to a call took the address of its result
-/// temporary since the last end of that temporary's storage lifetime.
+/// local since the last end of that local's storage lifetime.
 pub(super) fn result_slot_is_fresh(
     body: &Body,
     predecessors: &[Vec<flux_mir::BasicBlock>],
@@ -418,6 +418,12 @@ pub(super) fn result_slot_is_fresh(
     while let Some(block) = pending.pop() {
         // Each call block has its own mark, so searches can reuse this array.
         if visited[block.index()].replace(call) == Some(call) {
+            // A single assignment in the source can replace an earlier
+            // iteration's value. Keep it intact if the call unwinds.
+            if block == call && matches!(body.locals[local].kind, flux_mir::LocalKind::User { .. })
+            {
+                return false;
+            }
             continue;
         }
         let statements = &body.blocks[block].statements;
@@ -450,10 +456,10 @@ pub(super) fn result_slot_is_fresh(
 }
 
 impl Lower<'_, '_, '_> {
-    /// Permits a Rust call to write into a result temporary that is borrowed
+    /// Permits a Rust call to write into a local that is borrowed
     /// only after the call. The ordinary lowering checks its arguments before
-    /// passing the slot to the callee. If the call unwinds, the temporary was
-    /// never initialized, so no cleanup reads what the callee left in it.
+    /// passing the slot to the callee. Parameters already count as definitions.
+    /// If the call unwinds, no cleanup reads its unfinished result.
     pub(super) fn allow_fresh_return_slots(&mut self, borrowed: &[bool], definitions: &[usize]) {
         if !borrowed.iter().any(|&borrowed| borrowed) {
             return;
@@ -474,7 +480,10 @@ impl Lower<'_, '_, '_> {
             if !dest.projection.is_empty()
                 || !borrowed[index]
                 || definitions[index] != 1
-                || body.locals[dest.local].kind != flux_mir::LocalKind::Temp
+                || !matches!(
+                    body.locals[dest.local].kind,
+                    flux_mir::LocalKind::Temp | flux_mir::LocalKind::User { .. }
+                )
                 || self.ctx.hir.items.functions[*func].abi.is_c()
                 || !is_memory(self.sigs, body.locals[dest.local].ty)
             {

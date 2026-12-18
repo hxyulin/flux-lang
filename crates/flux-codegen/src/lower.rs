@@ -7358,6 +7358,40 @@ mod regression_tests {
     }
 
     #[test]
+    fn a_named_buffer_borrowed_after_construction_receives_the_result_directly() {
+        let source = r#"
+            #[inline(never)]
+            fn make() -> [u8; 24] { [1; 24] }
+            #[inline(never)]
+            fn consume(buf: &mut [u8; 24]) { buf[0] = 3; }
+            fn fresh() {
+                let mut buf = make();
+                consume(&mut buf);
+            }
+            fn main() { fresh(); }
+        "#;
+        let (hir, typed, mir) = compile_hir(source, flux_mir::PanicStrategy::Abort);
+        let module = lower_inner(&hir, &typed, &mir, LowerOptions::default())
+            .unwrap()
+            .module;
+        keel_ir::verify_module(&module).unwrap();
+        let f = module
+            .functions
+            .iter()
+            .find(|f| f.name.contains("fresh"))
+            .unwrap();
+        let pointers: Vec<_> = f
+            .layout_insts()
+            .filter_map(|(_, i)| match f.inst_data(i) {
+                keel_ir::InstData::Call { args, .. } => Some(f.resolve(args[0])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pointers.len(), 2, "{module}");
+        assert_eq!(pointers[0], pointers[1], "{module}");
+    }
+
+    #[test]
     fn references_to_memory_that_nothing_else_reaches_are_restricted() {
         let source = r#"
             use std::cell::Cell;
