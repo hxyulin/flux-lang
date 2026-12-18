@@ -573,9 +573,7 @@ GAT signature well-formedness and implicit Sized bounds, nested associated-value
 proofs, Copy-aware const-drop checks, receiver-correlated slice callbacks, and
 closure capture metadata that survives drop elaboration. Drop-generated enum
 reads have separate liveness from ordinary matches; payload borrow and destructor
-rejection cases remain covered. This is an assembler dependency milestone, not
-a complete compiler bootstrap. See the
-[readiness report](../crates/flux-cli/tests/fixtures/keel_asm/READINESS.md).
+rejection cases remain covered.
 
 The focused `gat_lending` native comparison exercises shared/mutable lending,
 iterator item families, nested symbol-table families, independent data/receiver

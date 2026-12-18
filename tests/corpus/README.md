@@ -45,7 +45,9 @@ and successful exit status with Rustc in debug, fast-build and release modes. Th
 sources avoid observing differences in debug assertions and overflow configuration.
 UUID generation is checked without comparing random UUID values between executions.
 
-Survey commands record failures and finish; they are not CI pass/fail gates.
-The successful UUID v4/Serde consumer is also a maintained regression in
-`flux-cli::corpus_crates`. Other feature consumers currently expose compilation
-blockers and remain survey inputs.
+Survey commands record failures and finish. For the maintained registry
+comparisons on arm64 macOS, run:
+
+```sh
+cargo test -p flux-cli --test corpus_crates
+```
