@@ -32,6 +32,9 @@ fn main() {
     let c = [0, 63, 128, 127, 1, 23, 31, 255];
     let mut b = [71u8; 10];
     unsafe {
+        // A group match must keep both ends of the eight-byte mask.
+        let matches = vceq_u8(vld1_u8(a.as_ptr()), vdup_n_u8(0));
+        assert_eq!(mask(matches), 0xff00_0000_0000_00ff);
         store(b.as_mut_ptr().add(1), equal(load(a.as_ptr()), load(c.as_ptr())));
     }
     assert_eq!(b, [71, 255, 0, 255, 0, 0, 255, 255, 0, 71]);

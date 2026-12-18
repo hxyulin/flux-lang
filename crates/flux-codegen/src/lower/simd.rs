@@ -359,20 +359,21 @@ impl Lower<'_, '_, '_> {
             .strip_prefix("__neon_")
             .expect("NEON intrinsic");
         let first = self.operand(&args[0])[0];
-        let bytes = Type::Vector(VectorType::I8x16);
-        let words = Type::Vector(VectorType::I64x2);
         let narrow = matches!(
             name,
             "vdup_n_u8" | "vceq_u8" | "vorr_u8" | "vcltz_s8" | "vcgez_s8"
         );
-        // Keel's generic lane operations use native NEON on 128-bit vectors.
-        // Duplicate an eight-byte input and keep only the low half of the
-        // result. Each lane is independent, and memory accesses stay 8 bytes.
+        let bytes = Type::Vector(if narrow {
+            VectorType::I8x8
+        } else {
+            VectorType::I8x16
+        });
+        // Keep the memory representation of eight-byte groups consistent
+        // with vld1_u8 and vget_lane_u64 so slot forwarding sees one type.
         let load_bytes = |builder: &mut FunctionBuilder<'_>, address| {
             if narrow {
                 let word = builder.ins().load(Type::I64, address);
-                let pair = builder.ins().vsplat(words, word);
-                builder.ins().convert(ConvertOp::Bitcast, bytes, pair)
+                builder.ins().convert(ConvertOp::Bitcast, bytes, word)
             } else {
                 builder.ins().load(bytes, address)
             }
@@ -459,8 +460,7 @@ impl Lower<'_, '_, '_> {
                 unreachable!("NEON aggregates live in memory")
             };
             let value = if narrow {
-                let pair = self.b.ins().convert(ConvertOp::Bitcast, words, value);
-                self.b.ins().vextract(pair, 0)
+                self.b.ins().convert(ConvertOp::Bitcast, Type::I64, value)
             } else {
                 value
             };
