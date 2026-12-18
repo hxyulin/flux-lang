@@ -33,6 +33,9 @@ fn main() {
     out = out * 3 + order(Some(y.cmp(&x))) + 1;
     out = out * 3 + order(Some("x".cmp("x"))) + 1;
     println!("{out}");
+    for (left, right) in [("", "a"), ("a", "ab"), ("z", "aa"), ("é", "z"), ("é", "ê")] {
+        println!("{:?} {:?}", left.cmp(right), right.as_bytes().cmp(left.as_bytes()));
+    }
     println!("{} {} {}", a.lt(&b), a.eq(b), x.ge(&y));
     println!("{} {}", a.max(b), x.min(y).len());
     let mut names = ["pear", "apple", "fig"];

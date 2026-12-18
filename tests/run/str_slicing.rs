@@ -47,11 +47,14 @@ fn main() {
         show(w);
     }
     unsafe { printf(c"\n".as_ptr()) };
-    let mut buf = [0u8; 4];
-    let e = 'é'.encode_utf8(&mut buf);
-    show(e);
-    let n = e.len();
-    unsafe { printf(c" %zu %d %d\n".as_ptr(), n, buf[0] as i32, buf[1] as i32) };
+    for ch in "\u{7f}\u{80}é\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}".chars() {
+        let mut buf = [0x55u8; 5];
+        let written = ch.encode_utf8(&mut buf);
+        show(written);
+        let len = written.len();
+        assert!(buf[len..].iter().all(|&byte| byte == 0x55));
+        show(ch.encode_utf8(&mut buf[..len]));
+    }
     let words = "x y z".split(' ').count();
     unsafe { printf(c"%zu\n".as_ptr(), words) };
 }

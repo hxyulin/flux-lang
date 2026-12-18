@@ -252,18 +252,34 @@ impl char {
 
     /// Writes the `char`'s UTF-8 bytes at the start of `dst`, which must
     /// be long enough (or this panics), and gives them as a `str`.
+    #[inline(always)]
     #[track_caller]
     pub const fn encode_utf8(self, dst: &mut [u8]) -> &mut str {
-        let len = self.len_utf8();
-        if dst.len() < len {
+        // Check short buffers before writing any bytes. A four-byte
+        // buffer holds every scalar, so it needs no separate width check.
+        if dst.len() < 4 && dst.len() < self.len_utf8() {
             crate::panicking::panic("encode_utf8: buffer too small")
         }
-        let bytes = crate::str::encode_utf8(self);
-        let mut i = 0;
-        while i < len {
-            dst[i] = bytes[i];
-            i += 1;
-        }
+        let code = self as u32;
+        let len = if code < 0x80 {
+            dst[0] = code as u8;
+            1
+        } else if code < 0x800 {
+            dst[0] = 0xC0 | (code >> 6) as u8;
+            dst[1] = 0x80 | (code & 0x3F) as u8;
+            2
+        } else if code < 0x10000 {
+            dst[0] = 0xE0 | (code >> 12) as u8;
+            dst[1] = 0x80 | ((code >> 6) & 0x3F) as u8;
+            dst[2] = 0x80 | (code & 0x3F) as u8;
+            3
+        } else {
+            dst[0] = 0xF0 | (code >> 18) as u8;
+            dst[1] = 0x80 | ((code >> 12) & 0x3F) as u8;
+            dst[2] = 0x80 | ((code >> 6) & 0x3F) as u8;
+            dst[3] = 0x80 | (code & 0x3F) as u8;
+            4
+        };
         // SAFETY: the initialized prefix contains the encoded character.
         unsafe { crate::str::from_utf8_unchecked_mut(dst.split_at_mut(len).0) }
     }

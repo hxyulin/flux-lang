@@ -94,10 +94,15 @@ pub(crate) unsafe fn equal<T, U>(a: *const T, b: *const U, count: usize) -> bool
 
 /// The order of two byte strings: by their first different byte, then by
 /// their length.
+#[inline(always)]
 pub(crate) fn compare(a: &[u8], b: &[u8]) -> Ordering {
     let common = if a.len() < b.len() { a.len() } else { b.len() };
+    // Short keys often differ at the first byte.
+    if common != 0 && a[0] != b[0] {
+        return a[0].cmp(&b[0]);
+    }
     // SAFETY: both slices have `common` bytes.
-    let order = if common == 0 { 0 } else { unsafe { memcmp(a.as_ptr(), b.as_ptr(), common) } };
+    let order = if common <= 1 { 0 } else { unsafe { memcmp(a.as_ptr(), b.as_ptr(), common) } };
     if order != 0 { order.cmp(&0) } else { a.len().cmp(&b.len()) }
 }
 

@@ -267,13 +267,15 @@ impl<'a> State<'a> {
 
     /// rustc's `CharSearcher`.
     pub(super) fn fmt_char(&self, needle: char, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut bytes = [0; 4];
+        let len = needle.encode_utf8(&mut bytes).len();
         f.debug_struct("CharSearcher")
             .field("haystack", &self.haystack)
             .field("finger", &self.rest.start)
             .field("finger_back", &self.rest.end)
             .field("needle", &needle)
-            .field("utf8_size", &needle.len_utf8())
-            .field("utf8_encoded", &super::encode_utf8(needle))
+            .field("utf8_size", &len)
+            .field("utf8_encoded", &bytes)
             .finish()
     }
 

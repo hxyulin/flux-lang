@@ -279,30 +279,6 @@ fn bytes_at(haystack: &[u8], at: usize, needle: &[u8]) -> bool {
         && unsafe { bytes::equal(haystack.as_ptr().add(at), needle.as_ptr(), needle.len()) }
 }
 
-/// `c`'s UTF-8 bytes, in the first `c.len_utf8()` of the array.
-pub(crate) const fn encode_utf8(c: char) -> [u8; 4] {
-    let code = c as u32;
-    if code < 0x80 {
-        [code as u8, 0, 0, 0]
-    } else if code < 0x800 {
-        [0xC0 | (code >> 6) as u8, 0x80 | (code & 0x3F) as u8, 0, 0]
-    } else if code < 0x10000 {
-        [
-            0xE0 | (code >> 12) as u8,
-            0x80 | ((code >> 6) & 0x3F) as u8,
-            0x80 | (code & 0x3F) as u8,
-            0,
-        ]
-    } else {
-        [
-            0xF0 | (code >> 18) as u8,
-            0x80 | ((code >> 12) & 0x3F) as u8,
-            0x80 | ((code >> 6) & 0x3F) as u8,
-            0x80 | (code & 0x3F) as u8,
-        ]
-    }
-}
-
 /// What `find`, `split`, `trim_matches` and the other searching
 /// methods look for: a `&str`, a `char`, an array or slice of `char`s
 /// (any of them), or a closure `FnMut(char) -> bool` (the characters it
@@ -407,8 +383,8 @@ impl Pattern for char {
             let at = bytes::find(*self as u8, haystack.as_bytes(), lo, hi)?;
             return Some((at, at + 1));
         }
-        let bytes = encode_utf8(*self);
-        let needle = unsafe { from_utf8_unchecked(&bytes[..self.len_utf8()]) };
+        let mut bytes = [0; 4];
+        let needle = self.encode_utf8(&mut bytes);
         search::find(haystack, needle, lo, hi)
     }
 
@@ -422,8 +398,8 @@ impl Pattern for char {
             let at = bytes::rfind(*self as u8, haystack.as_bytes(), lo, hi)?;
             return Some((at, at + 1));
         }
-        let bytes = encode_utf8(*self);
-        let needle = unsafe { from_utf8_unchecked(&bytes[..self.len_utf8()]) };
+        let mut bytes = [0; 4];
+        let needle = self.encode_utf8(&mut bytes);
         search::rfind(haystack, needle, lo, hi)
     }
 

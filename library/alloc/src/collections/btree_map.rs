@@ -831,31 +831,35 @@ impl<K, V> BTreeMap<K, V> {
     /// the way up. Returns where the entry ends up.
     #[inline]
     fn insert_at(&mut self, edge: Pos<K, V>, key: K, value: V) -> Pos<K, V> {
-        // SAFETY: the edge is of a leaf of this map, unless it is none.
+        if edge.is_none() {
+            return self.insert_first(key, value);
+        }
+        // SAFETY: the edge is of a leaf of this map.
         unsafe {
-            if !edge.is_none() && edge.node.len() < CAPACITY {
+            if edge.node.len() < CAPACITY {
                 edge.node.insert(edge.idx as usize, key, value);
                 self.len += 1;
                 return edge;
             }
         }
-        self.insert_growing(edge, key, value)
+        self.insert_splitting(edge, key, value)
     }
 
-    /// Adds an entry that needs a new node: the first one of the map, or one
-    /// whose leaf is full.
-    #[inline(never)]
-    fn insert_growing(&mut self, edge: Pos<K, V>, key: K, value: V) -> Pos<K, V> {
-        if edge.is_none() {
-            let root = Node::leaf();
-            // SAFETY: the leaf is new.
-            unsafe {
-                root.write(0, key, value);
-                root.set_len(1);
-            }
-            (self.root, self.len) = (root, 1);
-            return Pos::new(root, 0, 0);
+    /// Allocates the first leaf without setting up a node split.
+    fn insert_first(&mut self, key: K, value: V) -> Pos<K, V> {
+        let root = Node::leaf();
+        // SAFETY: the leaf is new.
+        unsafe {
+            root.write(0, key, value);
+            root.set_len(1);
         }
+        (self.root, self.len) = (root, 1);
+        Pos::new(root, 0, 0)
+    }
+
+    /// Inserts at a full leaf, splitting full ancestors on the way up.
+    #[inline(never)]
+    fn insert_splitting(&mut self, edge: Pos<K, V>, key: K, value: V) -> Pos<K, V> {
         // SAFETY: the edge is of a leaf of this map.
         unsafe {
             let leaf = edge.node;
@@ -966,7 +970,7 @@ impl<K, V> BTreeMap<K, V> {
     /// `fix_right_border` runs, nodes on the right border may be underfull.
     fn push_last(&mut self, leaf: &mut Node<K, V>, key: K, value: V) {
         if leaf.is_null() {
-            *leaf = self.insert_growing(Pos::NONE, key, value).node;
+            *leaf = self.insert_first(key, value).node;
             return;
         }
         // SAFETY: the leaf and the nodes above it are this map's.
