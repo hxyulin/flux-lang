@@ -607,13 +607,8 @@ impl<T, A: Allocator> Vec<T, A> {
             self.len = len + count;
             return;
         }
-        for x in other.iter() {
-            let len = self.len;
-            unsafe {
-                ptr::write(self.as_mut_ptr().add(len), x.clone());
-            }
-            self.len = len + 1;
-        }
+        // SAFETY: `reserve` made room for a clone of every element.
+        unsafe { self.extend_reserved(other.iter().cloned()) };
     }
 
     /// Adds `n` values: clones of `value`, then `value` itself, as
@@ -628,15 +623,18 @@ impl<T, A: Allocator> Vec<T, A> {
             self.len += n;
             return;
         }
+        let base = self.as_mut_ptr();
+        // The length stays in a register while the elements are written, and
+        // a clone that panics still leaves the ones before it in the vector.
+        let mut len = SetLenOnDrop { local: self.len, len: &mut self.len };
         unsafe {
-            let base = self.as_mut_ptr();
             for _ in 1..n {
-                ptr::write(base.add(self.len), value.clone());
-                self.len += 1;
+                ptr::write(base.add(len.local), value.clone());
+                len.local += 1;
             }
             if n > 0 {
-                ptr::write(base.add(self.len), value);
-                self.len += 1;
+                ptr::write(base.add(len.local), value);
+                len.local += 1;
             }
         }
     }

@@ -64,6 +64,29 @@ impl Drop for Counted<'_> {
     }
 }
 
+// Panics on its third clone.
+struct Fragile<'a> {
+    drops: &'a Cell<i32>,
+    clones: &'a Cell<i32>,
+}
+impl Clone for Fragile<'_> {
+    fn clone(&self) -> Self {
+        self.clones.set(self.clones.get() + 1);
+        if self.clones.get() == 3 {
+            panic!("third clone");
+        }
+        Fragile { drops: self.drops, clones: self.clones }
+    }
+}
+impl Drop for Fragile<'_> {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Id(u32);
+
 #[inline(never)]
 fn collect(v: &[u32]) -> Vec<u32> {
     v.iter().map(|x| x ^ 5).collect()
@@ -110,6 +133,29 @@ fn main() {
     fill('\0');
     fill(String::from("x"));
     fill(());
+
+    let mut ids = vec![Id(0); 37];
+    ids.resize(100, Id(7));
+    ids.resize(130, Id(0));
+    println!("{} {:?} {:?} {}", ids.len(), ids[36], ids[37], ids.iter().map(|x| x.0 as u64).sum::<u64>());
+
+    // `resize` keeps the clones made before one panics, and drops the rest.
+    let (drops, clones) = (Cell::new(0), Cell::new(0));
+    let mut fragile = vec![Fragile { drops: &drops, clones: &clones }];
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        fragile.resize(6, Fragile { drops: &drops, clones: &clones });
+    }));
+    println!("{} {} {}", result.is_err(), fragile.len(), drops.get());
+    drop(fragile);
+    println!("{}", drops.get());
+    let (drops, clones) = (Cell::new(0), Cell::new(0));
+    let source: Vec<Fragile> = (0..4).map(|_| Fragile { drops: &drops, clones: &clones }).collect();
+    let mut copies = Vec::new();
+    let result = catch_unwind(AssertUnwindSafe(|| copies.extend_from_slice(&source)));
+    println!("{} {} {}", result.is_err(), copies.len(), drops.get());
+    drop(copies);
+    drop(source);
+    println!("{}", drops.get());
 
     println!("{} {}", sieve(2), sieve(10_000));
     let bytes: Vec<u8> = (0..1000u32).map(|x| (x * 7) as u8).collect();
