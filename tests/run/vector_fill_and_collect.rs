@@ -108,6 +108,18 @@ fn collect_signed(n: i32) -> Vec<i32> {
 }
 
 fn main() {
+    // An unaligned source and a nonempty destination exercise both ends
+    // of short copies, including the lengths where the writes overlap.
+    let bytes = black_box(b"_abcdefghijk");
+    for n in [0, 1, 2, 3, 4, 5, 7, 8, 9] {
+        for capacity in [1, 16] {
+            let mut out = Vec::with_capacity(capacity);
+            out.push(b'_');
+            out.extend_from_slice(&bytes[1..1 + black_box(n)]);
+            assert_eq!(out.as_slice(), &bytes[..1 + n]);
+        }
+    }
+
     products!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize);
     println!("{PRODUCT:?} {TOO_LARGE:?} {:?}", "300".parse::<u8>().is_err());
 

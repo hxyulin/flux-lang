@@ -602,7 +602,24 @@ impl<T, A: Allocator> Vec<T, A> {
             // shared slice cannot overlap this vector's spare capacity,
             // and a `Copy` element's clone is its bytes.
             unsafe {
-                ptr::copy_nonoverlapping(other.as_ptr(), self.as_mut_ptr().add(len), count);
+                let src = other.as_ptr();
+                let dst = self.as_mut_ptr().add(len);
+                // Formatting and serialization append many short byte slices.
+                // Copy both ends inside the slice. Where the two writes meet,
+                // they copy the same bytes from the same source offsets.
+                if core::mem::size_of::<T>() == 1 && count < 8 {
+                    if count >= 4 {
+                        ptr::copy_nonoverlapping(src, dst, 4);
+                        ptr::copy_nonoverlapping(src.add(count - 4), dst.add(count - 4), 4);
+                    } else if count >= 2 {
+                        ptr::copy_nonoverlapping(src, dst, 2);
+                        ptr::copy_nonoverlapping(src.add(count - 2), dst.add(count - 2), 2);
+                    } else if count == 1 {
+                        ptr::copy_nonoverlapping(src, dst, 1);
+                    }
+                } else {
+                    ptr::copy_nonoverlapping(src, dst, count);
+                }
             }
             self.len = len + count;
             return;

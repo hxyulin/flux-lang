@@ -105,8 +105,26 @@ pub(crate) fn compare(a: &[u8], b: &[u8]) -> Ordering {
 /// not predict it.
 pub(crate) fn is_less(a: &[u8], b: &[u8]) -> bool {
     let common = if a.len() < b.len() { a.len() } else { b.len() };
-    // SAFETY: both slices have `common` bytes.
-    let order = if common == 0 { 0 } else { unsafe { memcmp(a.as_ptr(), b.as_ptr(), common) } };
+    // Most unrelated strings differ in the first word. Big-endian order
+    // gives the first differing byte the greatest weight.
+    // SAFETY: both slices contain the common prefix. The word loads need
+    // no alignment and the remaining comparison stays within that prefix.
+    let order = unsafe {
+        let start = if common >= 8 {
+            let x = u64::from_be(read_unaligned(a.as_ptr() as *const u64));
+            let y = u64::from_be(read_unaligned(b.as_ptr() as *const u64));
+            if x != y {
+                return x < y;
+            }
+            8
+        } else {
+            0
+        };
+        if start == common {
+            return a.len() < b.len();
+        }
+        memcmp(a.as_ptr().add(start), b.as_ptr().add(start), common - start)
+    };
     (order < 0) | ((order == 0) & (a.len() < b.len()))
 }
 

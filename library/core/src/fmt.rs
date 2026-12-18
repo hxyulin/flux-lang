@@ -240,8 +240,8 @@ impl<'a> Formatter<'a> {
     /// padded to the width as integers are: `{:0}` puts zeros after the
     /// sign and prefix.
     pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
-        // What `{}` asks for.
-        if self.options.width == 0
+        // The digits alone may already fill the requested width.
+        if self.options.width as usize <= buf.len()
             && self.options.flags & (flags::SIGN_PLUS_FLAG | flags::ALTERNATE_FLAG) == 0
         {
             if !is_nonnegative {

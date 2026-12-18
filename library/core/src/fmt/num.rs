@@ -196,8 +196,9 @@ format_into! { usize, 10, false; isize, 11, true; }
 
 /// Writes `n`'s digits in base `1 << shift` (hexadecimal, octal or
 /// binary), upper-case if `upper`, after `prefix` for `{:#}`.
-fn fmt_radix(n: u128, shift: u32, upper: bool, prefix: &str, f: &mut Formatter<'_>) -> Result {
-    let mut buf = [0u8; 128];
+fn fmt_radix<const N: usize>(n: u128, shift: u32, upper: bool, prefix: &str, f: &mut Formatter<'_>) -> Result {
+    // A u128 needs 32 hex digits, 43 octal digits or 128 binary digits.
+    let mut buf = [0u8; N];
     let mut curr = buf.len();
     let mut n = n;
     let mask = (1u8 << shift) - 1;
@@ -218,7 +219,7 @@ fn fmt_radix(n: u128, shift: u32, upper: bool, prefix: &str, f: &mut Formatter<'
             break;
         }
     }
-    let digits = unsafe { crate::str::from_utf8_unchecked(crate::intrinsics::subslice(&buf, curr, 128)) };
+    let digits = unsafe { crate::str::from_utf8_unchecked(crate::intrinsics::subslice(&buf, curr, N)) };
     f.pad_integral(true, prefix, digits)
 }
 
@@ -227,25 +228,25 @@ macro_rules! radix_impls {
         $(
             impl LowerHex for $t {
                 fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-                    fmt_radix(*self as $u as u128, 4, false, "0x", f)
+                    fmt_radix::<32>(*self as $u as u128, 4, false, "0x", f)
                 }
             }
 
             impl UpperHex for $t {
                 fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-                    fmt_radix(*self as $u as u128, 4, true, "0x", f)
+                    fmt_radix::<32>(*self as $u as u128, 4, true, "0x", f)
                 }
             }
 
             impl Octal for $t {
                 fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-                    fmt_radix(*self as $u as u128, 3, false, "0o", f)
+                    fmt_radix::<43>(*self as $u as u128, 3, false, "0o", f)
                 }
             }
 
             impl Binary for $t {
                 fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-                    fmt_radix(*self as $u as u128, 1, false, "0b", f)
+                    fmt_radix::<128>(*self as $u as u128, 1, false, "0b", f)
                 }
             }
 

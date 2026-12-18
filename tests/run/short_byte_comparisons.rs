@@ -25,6 +25,7 @@ macro_rules! literals {
             assert_eq!(&bytes[1..=LEN] == $text.as_bytes(), same);
             let order = text[1..=LEN].cmp($text);
             assert_eq!(order.is_eq(), same);
+            assert_eq!(text[1..=LEN].lt($text), order.is_lt());
             $count = $count * 3 + order as i64 + 1;
             $count %= 1_000_000_007;
         }
@@ -65,6 +66,16 @@ fn keyword(word: &str) -> u32 {
 }
 
 fn main() {
+    for (a, b) in [
+        ("12345678", "12345678z"),
+        ("12345678a", "12345678b"),
+        ("1234567z", "1234567é"),
+        ("a9999999", "b0000000"),
+    ] {
+        let (a, b) = black_box((a, b));
+        assert!(a.lt(b) && !b.lt(a));
+    }
+
     let mut count = 0i64;
     literals!(count, "" "0" "01" "012" "0123" "01234" "012345" "0123456" "01234567" "012345678"
         "0123456789a" "0123456789abcde" "0123456789abcdef" "0123456789abcdefg"

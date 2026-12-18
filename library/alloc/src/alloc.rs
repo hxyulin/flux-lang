@@ -88,10 +88,13 @@ mod libc {
 /// The alignment `malloc` gives every block on arm64 macOS.
 const MIN_ALIGN: usize = 16;
 
-unsafe fn aligned_malloc(layout: &Layout) -> *mut u8 {
+// Keep the output slot for posix_memalign off the ordinary malloc path.
+#[cold]
+#[inline(never)]
+unsafe fn aligned_malloc(size: usize, align: usize) -> *mut u8 {
     let mut out: *mut u8 = core::ptr::null_mut();
-    let align = if layout.align() < 8 { 8 } else { layout.align() };
-    let ret = unsafe { libc::posix_memalign(&mut out, align, layout.size()) };
+    let align = if align < 8 { 8 } else { align };
+    let ret = unsafe { libc::posix_memalign(&mut out, align, size) };
     if ret != 0 { core::ptr::null_mut() } else { out }
 }
 
@@ -158,7 +161,7 @@ pub unsafe fn __system_alloc(layout: Layout) -> *mut u8 {
     if layout.align() <= MIN_ALIGN && layout.align() <= layout.size() {
         unsafe { libc::malloc(layout.size()) }
     } else {
-        unsafe { aligned_malloc(&layout) }
+        unsafe { aligned_malloc(layout.size(), layout.align()) }
     }
 }
 

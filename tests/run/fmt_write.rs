@@ -77,6 +77,12 @@ fn fill(n: i32) -> Result<Buf, fmt::Error> {
 }
 
 fn main() {
+    let wide = std::hint::black_box(u128::MAX);
+    println!("{wide:x} {wide:X} {wide:o} {wide:b}");
+    for n in [0, 0xfff, 0x1000, 0x10000] {
+        println!("{n:04x} {n:#06x} {n:+04} {:04}", -n);
+    }
+
     let b = fill(255).unwrap();
     print!("{}", b.as_str());
     let mut small = Buf::new();
