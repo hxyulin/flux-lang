@@ -30,7 +30,8 @@ const MAX_TEMPLATE_COPY_INSTRUCTIONS: usize = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InlineCopies {
     /// The largest function copied, in instructions. One marked `#[inline]`
-    /// may be four times as large.
+    /// may be four times as large. Vector helpers can discount temporary
+    /// slot addresses up to a quarter of their budget.
     pub instructions: usize,
     /// Whether generic instances and functions marked `#[inline]` can use
     /// the template size limit. Iterator chains shrink only after inlining.
@@ -1803,12 +1804,39 @@ fn is_small(function: &Function, limit: usize) -> bool {
         && !attrs.retain
         && !attrs.used
         && !function.sig.variadic
-        && (attrs.alwaysinline
-            || function
-                .layout_insts()
-                .take(limit.saturating_add(1))
-                .count()
-                <= limit)
+        && (attrs.alwaysinline || fits_copy_budget(function, limit))
+}
+
+// Vector lowering introduces stack addresses for the inputs and results
+// of lane operations. The vector slot pass forwards those values once the
+// helper and its caller share a unit. Bound the discount to a quarter of
+// the budget and keep the template cap unchanged.
+fn fits_copy_budget(function: &Function, limit: usize) -> bool {
+    let allowance = (limit / 4).min(MAX_TEMPLATE_COPY_INSTRUCTIONS.saturating_sub(limit));
+    let total = function
+        .layout_insts()
+        .take(limit.saturating_add(allowance).saturating_add(1))
+        .count();
+    if total <= limit {
+        return true;
+    }
+    if total - limit > allowance || function.num_stack_slots() == 0 {
+        return false;
+    }
+    let mut vector = false;
+    let mut addresses = 0;
+    for (_, inst) in function.layout_insts() {
+        match *function.inst_data(inst) {
+            keel_ir::InstData::Load { ty, .. } => {
+                vector |= ty.is_vector() && ty.bytes() == Some(16)
+            }
+            keel_ir::InstData::StackAddr { slot } if function.stack_slot(slot).size == 16 => {
+                addresses += 1
+            }
+            _ => {}
+        }
+    }
+    vector && total - limit <= addresses
 }
 
 /// Rust imports are explicit in the IR. Keep other declarations in every
@@ -2622,6 +2650,38 @@ mod tests {
         let (after, decl) = caller(&module);
         assert_eq!(decl, "_ZN1b1y3bigE");
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn vector_temporaries_can_cross_the_copy_threshold() {
+        let source = "func @lanes(ptr) -> i32x4 local {
+    ss0 = stack_slot 16, align 16
+block0(v0: ptr):
+    v1 = stack_addr ss0
+    v2 = load.i32x4 v0
+    store v2, v1
+    v3 = load.i32x4 v1
+    return v3
+}";
+        let mut m = keel_ir::parse(source).unwrap();
+        let f = &mut m.functions[0];
+        assert!(is_small(f, 4));
+        assert!(!is_small(f, 3));
+        assert!(!is_small(f, 0));
+        f.attrs.noinline = true;
+        assert!(!is_small(f, 4));
+        f.attrs.noinline = false;
+        f.attrs.alwaysinline = true;
+        assert!(is_small(f, 0));
+
+        for other in [
+            source.replace("i32x4", "i64"),
+            source.replace("slot 16", "slot 32"),
+        ] {
+            let m = keel_ir::parse(&other).unwrap();
+            assert!(!is_small(&m.functions[0], 4));
+            assert!(is_small(&m.functions[0], 5));
+        }
     }
 
     #[test]

@@ -112,6 +112,14 @@ fn main() {
     // of short copies, including the lengths where the writes overlap.
     let bytes = black_box(b"_abcdefghijk");
     for n in [0, 1, 2, 3, 4, 5, 7, 8, 9] {
+        let mut digits = *bytes;
+        // The shift overlaps. Appending the shifted bytes must not copy
+        // the following digit, including at the eight-byte boundary.
+        digits.copy_within(1..1 + black_box(n), 0);
+        assert_eq!(digits[n], bytes[n]);
+        let mut shifted = vec![b':'];
+        shifted.extend_from_slice(&digits[..n]);
+        assert_eq!(&shifted[1..], &bytes[1..1 + n]);
         for capacity in [1, 16] {
             let mut out = Vec::with_capacity(capacity);
             out.push(b'_');

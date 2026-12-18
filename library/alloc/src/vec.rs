@@ -607,7 +607,7 @@ impl<T, A: Allocator> Vec<T, A> {
                 // Formatting and serialization append many short byte slices.
                 // Copy both ends inside the slice. Where the two writes meet,
                 // they copy the same bytes from the same source offsets.
-                if core::mem::size_of::<T>() == 1 && count < 8 {
+                if core::mem::size_of::<T>() == 1 && count <= 8 {
                     if count >= 4 {
                         ptr::copy_nonoverlapping(src, dst, 4);
                         ptr::copy_nonoverlapping(src.add(count - 4), dst.add(count - 4), 4);
